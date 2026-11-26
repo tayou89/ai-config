@@ -68,7 +68,7 @@ Apply these principles when writing or revising documents, plans, reports, and e
 
 ## Checks
 
-- Before handing a report over, run `python3 ~/.claude/scripts/report_check.py <file>`, which measures the opening, table cells and columns, repeated summaries, section-number references, and bare paths, and fix what it reports or say in the report why a finding stays (user decision, 2026-11-16).
+- Before handing a report over, run `python3 ~/.claude/scripts/report_check.py <file>`, which measures the opening, table cells and columns, repeated summaries, section-number references, bare paths, and the rows of shortening tables `rule-writing` asks for, and fix what it reports or say in the report why a finding stays (user decision, 2026-11-16).
 - In Claude Code, writing a report in a notes folder is refused until this skill is loaded, and a hook runs the same check after each write there.
 
 ## Notes folders
