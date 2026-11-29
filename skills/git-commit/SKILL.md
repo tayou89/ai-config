@@ -123,7 +123,7 @@ EOF
 )"
 ```
 
-`--no-stage` skips `git add` and commits the existing index as-is. File args are optional with `--no-stage`; when given, the wrapper still checks that only those files are staged.
+`--no-stage` skips `git add` and commits the existing index as-is. File args are optional with `--no-stage`; when given, the wrapper still checks that only those files are staged. Stage that index only with the paths this commit should take, named one by one (`git add -A` and `git add .` also take unrelated changes), and check `git diff --cached --stat` before running the wrapper.
 
 The wrapper checks the message, waits for this checkout's commit lock, stages exactly the listed files, enforces the scope, secret, and large-change checks of section 5, and commits; run it with a timeout long enough for the lock wait and the pre-commit check, or in the background. On `FAIL exit <n>`, read [references/wrapper-steps.md](references/wrapper-steps.md) for each step and exit code before retrying.
 
@@ -157,7 +157,7 @@ The wrapper enforces this, since sessions in one checkout commit as the same per
 
 ## 8. Push
 
-Push once per task, after its last commit rather than after each commit, and run `git push` as a command of its own, not chained with the commit or other steps (user decision, 2026-11-09). A routine push, the current branch to its own remote, runs without asking (user decision, 2026-11-09, replacing the 2026-11-08 push prompt). The shell guard still asks before force pushes, deletions, mirror and tag pushes, pushes to another remote or ref, and every push in a repository where `git config shellGuard.askBeforePush true` is set; if the user rejects it, stop and report. In a pull-request repository the shell guard asks before a push of the base branch. Where the hook is not installed, push routine pushes the same way and ask before the others yourself. On a push authentication failure, set up the SSH key or credential helper yourself.
+Push once per task, after its last commit rather than after each commit, and run `git push` as a command of its own, not chained with the commit or other steps (user decision, 2026-11-09). A routine push, the current branch to its own remote, runs without asking (user decision, 2026-11-09). The shell guard still asks before force pushes, deletions, mirror and tag pushes, pushes to another remote or ref, and every push in a repository where `git config shellGuard.askBeforePush true` is set; if the user rejects it, stop and report. In a pull-request repository the shell guard asks before a push of the base branch. Where the hook is not installed, push routine pushes the same way and ask before the others yourself. On a push authentication failure, set up the SSH key or credential helper yourself.
 
 ## 9. Cleanup
 
@@ -166,7 +166,6 @@ Remove a task's worktree only with `~/.claude/scripts/worktree-cleanup.py`, afte
 ## Rules
 
 - Never commit `.env`, auth keys, passwords
-- Never stage/commit unrelated changes
 - In a folder you will commit that is not yet a repository, run `git init` before writing its first file: the write record covers only files inside a repository, so lines written earlier count as not yours and the first commit asks about them
 - Use `git add -A` / `git add .` with caution (the wrapper stages exactly what argv specifies)
 - **No `Co-Authored-By`**, `Generated with ...`, or other auto-generated attribution in commit messages or pull request bodies, even when the tool or harness suggests it; `settings.json` sets `attribution` to empty strings to turn off the harness default
