@@ -36,6 +36,11 @@ GIT_REPOSITORY_NAME = re.compile(r"([^/]+?)(?:\.git)?/?$")
 SHEBANG = b"#!"
 SCRIPT_SUFFIXES = (".py", ".sh")
 NOT_EXECUTABLE_MODE = 0o644
+ORCA_COMMAND = '/bin/sh "${HOME-}/.orca/agent-hooks/claude-hook.sh" || :'
+PASEO_COMMAND = 'if [ -n "$PASEO_TERMINAL_ID" ]; then "${PASEO_HOOK_CLI:-paseo}" hooks claude Stop; fi'
+LOCAL_HOOK_COMMAND = "echo hook added on this computer"
+DROPPED_HOOK_COMMAND = 'python3 "$HOME/.claude/scripts/retired-hook.py"'
+OLD_COMMIT = "0123abc"
 SPECIFICATION = importlib.util.spec_from_file_location("install", INSTALL_SCRIPT)
 install = importlib.util.module_from_spec(SPECIFICATION)
 sys.modules[SPECIFICATION.name] = install
@@ -56,6 +61,7 @@ class StubCommands:
 
         self.calls: List[List[str]] = []
         self.git_config: dict = {}
+        self.committed_settings: dict = {}
         self._codex_config = codex_config
         self._marketplaces = [{"name": plugin.split("@", 1)[1]} for plugin in plugins]
         self._plugins = [{"id": plugin, "scope": "user"} for plugin in plugins]
@@ -79,6 +85,10 @@ class StubCommands:
         elif command[:1] == ["git"] and command[3:4] == ["config"]:
             self.git_config[command[4]] = command[5]
             return self._answer("")
+        elif command[:1] == ["git"] and command[3:4] == ["log"]:
+            return self._answer("\n".join(self.committed_settings))
+        elif command[:1] == ["git"] and command[3:4] == ["show"]:
+            return self._answer(self.committed_settings[command[4].split(":", 1)[0]])
         else:
             return self._answer("")
 
@@ -163,6 +173,22 @@ def read_settings(platform: "install.Platform") -> dict:
     return json.loads((platform.claude_home / "settings.json").read_text(encoding="utf-8"))
 
 
+def make_hook_group(command: str, matcher: str | None = None) -> dict:
+    group: dict = {"hooks": [{"type": "command", "command": command, "timeout": 10}]}
+
+    if matcher is not None:
+        group["matcher"] = matcher
+    return group
+
+
+def find_settings_record(platform: install.Platform) -> Path:
+    return platform.claude_home / install.STATE_DIRECTORY / install.BASE_DIRECTORY / "settings.json"
+
+
+def read_repository_hooks() -> dict:
+    return json.loads((REPOSITORY_ROOT / "settings.json").read_text(encoding="utf-8"))["hooks"]
+
+
 class DetectPlatformTest(unittest.TestCase):
     def test_macos_uses_home(self):
         detected = install.detect_platform({"HOME": "/Users/someone"}, "Darwin")
@@ -206,22 +232,29 @@ class DetectPlatformTest(unittest.TestCase):
 
 class MergeSettingsTest(unittest.TestCase):
     def test_merges_named_entries_and_keeps_local_keys(self):
+        old_hooks = {"PreToolUse": [make_hook_group("old hook", "Bash")]}
         installed = {
             "enabledPlugins": {"local@market": True, "shared@market": False},
-            "hooks": {"PreToolUse": ["old hook"]},
+            "hooks": {"PreToolUse": [*old_hooks["PreToolUse"], make_hook_group(ORCA_COMMAND, "*")]},
             "agentPushNotifEnabled": True,
         }
-        repository = {"enabledPlugins": {"shared@market": True}, "hooks": {"PreToolUse": ["new hook"]}}
-        merged = install.merge_settings(installed, repository, {})
+        repository = {
+            "enabledPlugins": {"shared@market": True},
+            "hooks": {"PreToolUse": [make_hook_group("new hook", "Bash")]},
+        }
+        merged = install.merge_settings(installed, repository, {}, install.list_hook_handlers(old_hooks))
 
         self.assertEqual(merged["enabledPlugins"], {"local@market": True, "shared@market": True})
-        self.assertEqual(merged["hooks"], {"PreToolUse": ["new hook"]})
+        self.assertEqual(
+            merged["hooks"],
+            {"PreToolUse": [make_hook_group("new hook", "Bash"), make_hook_group(ORCA_COMMAND, "*")]},
+        )
         self.assertTrue(merged["agentPushNotifEnabled"])
 
     def test_machine_values_fill_paths(self):
         mods = [install.Mod(name="usage-panel", marketplace="local-mods")]
         machine = install.make_machine_settings(Path("/Users/someone/.claude"), mods)
-        merged = install.merge_settings({}, {"env": {"WATCH": "1"}}, machine)
+        merged = install.merge_settings({}, {"env": {"WATCH": "1"}}, machine, set())
 
         self.assertEqual(merged["env"]["WATCH"], "1")
         self.assertEqual(merged["env"]["CLAUDE_CODE_PLUGIN_DIRS"], "/Users/someone/.claude/mods/usage-panel")
@@ -232,6 +265,76 @@ class MergeSettingsTest(unittest.TestCase):
 
     def test_no_mods_means_no_machine_values(self):
         self.assertEqual(install.make_machine_settings(Path("/Users/someone/.claude"), []), {})
+
+
+class MergeHooksTest(unittest.TestCase):
+    def test_puts_repository_groups_first_and_keeps_other_apps_groups(self):
+        installed = {
+            "Stop": [make_hook_group("ours"), make_hook_group(PASEO_COMMAND, "")],
+            "SubagentStart": [make_hook_group(ORCA_COMMAND)],
+        }
+        repository = {"Stop": [make_hook_group("ours, changed")], "SessionStart": [make_hook_group("ours too")]}
+        owned = install.list_hook_handlers({"Stop": [make_hook_group("ours")]})
+
+        self.assertEqual(
+            install.merge_hooks(installed, repository, owned),
+            {
+                "Stop": [make_hook_group("ours, changed"), make_hook_group(PASEO_COMMAND, "")],
+                "SessionStart": [make_hook_group("ours too")],
+                "SubagentStart": [make_hook_group(ORCA_COMMAND)],
+            },
+        )
+
+    def test_removes_a_hook_the_repository_dropped_and_its_empty_event(self):
+        installed = {"PostCompact": [make_hook_group(DROPPED_HOOK_COMMAND)], "Stop": [make_hook_group("ours")]}
+        repository = {"Stop": [make_hook_group("ours")]}
+        owned = install.list_hook_handlers(installed)
+
+        self.assertEqual(install.merge_hooks(installed, repository, owned), repository)
+
+    def test_splits_another_apps_handler_out_of_a_repository_group(self):
+        ours = {"type": "command", "command": "ours"}
+        theirs = {"type": "command", "command": ORCA_COMMAND}
+        installed = {"Stop": [{"matcher": "", "hooks": [ours, theirs]}]}
+        repository = {"Stop": [{"matcher": "", "hooks": [ours]}]}
+
+        self.assertEqual(
+            install.merge_hooks(installed, repository, set()),
+            {"Stop": [{"matcher": "", "hooks": [ours]}, {"matcher": "", "hooks": [theirs]}]},
+        )
+
+    def test_an_edited_repository_hook_is_replaced(self):
+        repository_group = make_hook_group("ours", "Bash")
+        let_through = {"hooks": [{"type": "command", "command": "ours", "onFailure": "continue"}]}
+        installed = {"Stop": [make_hook_group("ours", "Edit"), let_through]}
+
+        self.assertEqual(
+            install.merge_hooks(installed, {"Stop": [repository_group]}, set())["Stop"],
+            [repository_group],
+        )
+
+    def test_a_hook_without_a_command_is_known_by_its_whole_value(self):
+        prompt = {"hooks": [{"type": "prompt", "prompt": "check"}]}
+        changed = {"hooks": [{"type": "prompt", "prompt": "check again"}]}
+        installed = {"Stop": [prompt, changed]}
+
+        self.assertEqual(install.merge_hooks(installed, {"Stop": [prompt]}, set())["Stop"], [prompt, changed])
+
+    def test_keeps_an_entry_that_is_not_a_hook_group(self):
+        installed = {"Stop": ["not a group"], "Notification": "not a list"}
+
+        self.assertEqual(install.merge_hooks(installed, {}, set()), {"Stop": ["not a group"]})
+
+    def test_lists_kept_hooks_by_app(self):
+        kept = {"Stop": [make_hook_group(ORCA_COMMAND), make_hook_group(PASEO_COMMAND), "not a group"]}
+        hooks = install.list_kept_hooks(kept)
+
+        self.assertEqual([install.find_hook_app(handler) for _, handler in hooks], ["Orca", "Paseo", ""])
+        self.assertEqual(install.describe_hook(hooks[2][1]), '"not a group"')
+
+    def test_unreadable_committed_settings_hold_no_hooks(self):
+        self.assertEqual(install.parse_json_object("<<<<<<< HEAD"), {})
+        self.assertEqual(install.parse_json_object("[]"), {})
 
 
 class MergeInstructionFileTest(unittest.TestCase):
@@ -637,6 +740,125 @@ class InstallerTest(unittest.TestCase):
             "default.rules: lines the repository does not have (1)",
             "\n".join(self._check()[install.LOCAL_ONLY_SECTION]),
         )
+
+    def test_other_apps_hooks_survive_and_repository_hooks_install_unchanged(self):
+        repository_hooks = read_repository_hooks()
+        app_groups = {
+            "Stop": [make_hook_group(PASEO_COMMAND, ""), make_hook_group(ORCA_COMMAND)],
+            "SubagentStart": [make_hook_group(ORCA_COMMAND)],
+        }
+        installed_hooks = {event: [*repository_hooks.get(event, []), *groups] for event, groups in app_groups.items()}
+        settings = self._platform.claude_home / "settings.json"
+
+        write_settings(self._platform, {"hooks": installed_hooks})
+        self._run_installer(apply=True)
+        second = self._run_installer(apply=True)
+        hooks = read_settings(self._platform)["hooks"]
+
+        for event, groups in repository_hooks.items():
+            self.assertEqual(hooks[event][: len(groups)], groups)
+        for event, groups in app_groups.items():
+            self.assertEqual(hooks[event][len(repository_hooks.get(event, [])) :], groups)
+        self.assertFalse(any("settings.json" in change for change in second._changes))
+        self.assertEqual(
+            self._check(),
+            {
+                install.NOT_INSTALLED_SECTION: [],
+                install.LOCAL_ONLY_SECTION: [
+                    f"{settings}: hooks Orca added (2), kept by the install",
+                    f"{settings}: hooks Paseo added (1), kept by the install",
+                ],
+            },
+        )
+
+    def test_hook_added_here_is_kept_and_reported(self):
+        write_settings(self._platform, {"hooks": {"Notification": [make_hook_group(LOCAL_HOOK_COMMAND)]}})
+        self._run_installer(apply=True)
+        local_only = self._check()[install.LOCAL_ONLY_SECTION]
+        expected = f"{self._platform.claude_home / 'settings.json'}: hooks.Notification {LOCAL_HOOK_COMMAND}"
+
+        self.assertEqual(
+            read_settings(self._platform)["hooks"]["Notification"][-1],
+            make_hook_group(LOCAL_HOOK_COMMAND),
+        )
+        self.assertEqual([line for line in local_only if "hooks." in line], [expected])
+
+    def test_first_install_removes_hooks_an_earlier_version_installed(self):
+        old_hooks = {"PostCompact": [make_hook_group(DROPPED_HOOK_COMMAND)]}
+        installed_hooks = {"PostCompact": [*old_hooks["PostCompact"], make_hook_group(ORCA_COMMAND)]}
+        self._commands.committed_settings = {OLD_COMMIT: json.dumps({"hooks": old_hooks})}
+        write_settings(self._platform, {"hooks": installed_hooks})
+        self._run_installer(apply=True)
+        record = find_settings_record(self._platform).read_text(encoding="utf-8")
+
+        self.assertEqual(read_settings(self._platform)["hooks"]["PostCompact"], [make_hook_group(ORCA_COMMAND)])
+        self.assertEqual(record, (REPOSITORY_ROOT / "settings.json").read_text(encoding="utf-8"))
+
+    def test_recorded_hooks_the_repository_dropped_are_removed(self):
+        dropped = {"PostCompact": [make_hook_group(DROPPED_HOOK_COMMAND)]}
+
+        self._run_installer(apply=True)
+        settings = read_settings(self._platform)
+
+        settings["hooks"] = {**settings["hooks"], **dropped}
+        find_settings_record(self._platform).write_text(
+            json.dumps({"hooks": {**read_repository_hooks(), **dropped}}),
+            encoding="utf-8",
+        )
+        write_settings(self._platform, settings)
+        self._run_installer(apply=True)
+        self.assertNotIn("PostCompact", read_settings(self._platform)["hooks"])
+
+    def test_a_repository_hook_edited_here_is_set_back(self):
+        repository_hooks = read_repository_hooks()
+        edited_hooks = read_repository_hooks()
+        guards = [handler for groups in edited_hooks.values() for group in groups for handler in group["hooks"]]
+
+        for guard in guards:
+            if guard.get("onFailure") == "block":
+                guard["onFailure"] = "continue"
+        write_settings(self._platform, {"hooks": edited_hooks})
+        self._run_installer(apply=True)
+        self.assertNotEqual(edited_hooks, repository_hooks)
+        self.assertEqual(read_settings(self._platform)["hooks"], repository_hooks)
+        self.assertEqual(self._check(), {install.NOT_INSTALLED_SECTION: [], install.LOCAL_ONLY_SECTION: []})
+
+    def test_a_damaged_record_reads_the_history_instead(self):
+        record = find_settings_record(self._platform)
+        old_hooks = {"PostCompact": [make_hook_group(DROPPED_HOOK_COMMAND)]}
+        repository = (REPOSITORY_ROOT / "settings.json").read_text(encoding="utf-8")
+
+        self._commands.committed_settings = {OLD_COMMIT: json.dumps({"hooks": old_hooks})}
+        write_settings(self._platform, {"hooks": old_hooks})
+        record.parent.mkdir(parents=True, exist_ok=True)
+        record.write_text("{", encoding="utf-8")
+        self._run_installer(apply=True)
+        self.assertNotIn("PostCompact", read_settings(self._platform)["hooks"])
+        self.assertEqual(record.read_text(encoding="utf-8"), repository)
+
+    def test_codex_hooks_are_listed_and_their_trust_records_are_not(self):
+        config = self._platform.codex_home / "config.toml"
+        codex_hooks = self._platform.codex_home / "hooks.json"
+        trust = '[hooks.state."/x/.codex/hooks.json:stop:0:0"]\nenabled = true\ntrusted_hash = "h"\n'
+        groups = {"Stop": [make_hook_group(ORCA_COMMAND), make_hook_group(LOCAL_HOOK_COMMAND)]}
+
+        self._run_installer(apply=True)
+        config.write_text(config.read_text(encoding="utf-8") + trust, encoding="utf-8")
+        codex_hooks.write_text(json.dumps({"hooks": groups}), encoding="utf-8")
+        local_only = self._check()[install.LOCAL_ONLY_SECTION]
+
+        self.assertEqual(
+            [line for line in local_only if "hooks" in line],
+            [
+                f"{codex_hooks}: hooks.Stop {LOCAL_HOOK_COMMAND}",
+                f"{codex_hooks}: hooks Orca added (1), kept by the install",
+            ],
+        )
+
+    def test_dry_run_records_no_settings(self):
+        self._run_installer(apply=False)
+
+        self.assertFalse(find_settings_record(self._platform).exists())
 
     def test_vault_folder_setting_survives_and_is_not_reported(self):
         write_settings(self._platform, {"env": {VAULT_VARIABLE: FIRST_VAULT_FOLDER}})
