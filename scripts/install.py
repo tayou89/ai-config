@@ -124,6 +124,7 @@ RUNTIME_SCRIPTS = (
     "recommendation-change-hook.py",
     "report-check-hook.py",
     "report_check.py",
+    "shortening_rows.py",
     "session-notes-hook.py",
     "motion_values.py",
     "skill_gate_records.py",
