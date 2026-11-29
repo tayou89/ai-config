@@ -25,9 +25,14 @@ Files the repository owns (rules, skills, scripts, mods) are copied as they
 are, execute permission included; an installed copy whose content matches
 but whose execute permission differs only has its permission set.
 settings.json is merged key by key so lines only this computer has are
-kept. CLAUDE.md and the Codex AGENTS.md are merged three ways against the
-copy installed last time, so lines added on this computer survive and lines
-the repository removed disappear. When no earlier copy is recorded and the
+kept, and its hooks one handler at a time: the repository's hook groups
+are installed as they are, hooks it installed before and has dropped
+since are removed, and every other hook, such as one another app added,
+stays. The repository's settings.json is recorded at each install, and
+until that record exists every hook a committed settings.json held counts
+as the repository's. CLAUDE.md and the Codex AGENTS.md are merged three
+ways against the copy installed last time, so lines added on this computer
+survive and lines the repository removed disappear. When no earlier copy is recorded and the
 installed file differs, --first-merge says whether the differences are this
 computer's own lines (keep-local) or stale lines to replace (use-repository).
 
@@ -76,6 +81,7 @@ import tempfile
 import time
 from collections import Counter
 from dataclasses import dataclass
+from functools import cached_property
 from pathlib import Path
 from typing import Any, Callable, Dict, FrozenSet, Iterator, List, Mapping, Sequence, Set, Tuple
 
@@ -130,6 +136,7 @@ RUNTIME_SCRIPTS = (
     "reply-language-hook.py",
     "plain-words-hook.py",
     "own_lines.py",
+    "path_listing.py",
     "session_writes.py",
     "session_commits.py",
     "session-writes-hook.py",
@@ -159,6 +166,13 @@ MAINTENANCE_SCRIPTS = (
 HOOKS_PATH_KEY = "core.hooksPath"
 COMMIT_HOOKS_DIRECTORY = ".githooks"
 MERGE_BY_NAME_KEYS = ("enabledPlugins", "extraKnownMarketplaces", "env")
+HOOKS_KEY = "hooks"
+HOOK_HANDLERS_KEY = "hooks"
+HOOK_COMMAND_KEY = "command"
+HOOK_PREVIEW_CHARACTERS = 80
+CODEX_HOOKS_FILE = "hooks.json"
+# --check counts these apps' hooks on one line per app, since each adds many; matched by a text their handlers hold.
+APP_HOOK_MARKERS = {"Orca": "/.orca/agent-hooks/", "Paseo": "PASEO_HOOK_CLI"}
 ENABLED_PLUGINS_KEY = "enabledPlugins"
 MARKETPLACES_KEY = "extraKnownMarketplaces"
 ENVIRONMENT_KEY = "env"
@@ -214,6 +228,7 @@ CODEX_APP_KEYS = (
     "desktop",
     "projects",
     "mcp_servers",
+    "hooks.state",
     "tui.model_availability_nux",
     "tui.screen_reader_detection_done",
 )
@@ -288,6 +303,14 @@ class Options:
     from_upstream: bool = False
     checkout: Path | None = None
     revision: str = ""
+
+
+@dataclass(frozen=True)
+class HookHandler:
+    """One handler a hook group runs, known by its event and command, so an edited repository hook is still ours."""
+
+    event: str
+    identity: str
 
 
 @dataclass(frozen=True)
@@ -366,17 +389,124 @@ def resolve_tool_home(environment: Mapping[str, str], variable: str, default: Pa
         return default
 
 
-def merge_settings(installed: dict, repository: dict, machine_values: dict) -> dict:
-    """Merge settings.json: repository values win, lines only this computer has stay."""
+def merge_settings(
+    installed: dict[str, Any],
+    repository: dict[str, Any],
+    machine_values: dict[str, Any],
+    owned_hooks: set[HookHandler],
+) -> dict[str, Any]:
+    """Merge settings.json: repository values win, and lines only this computer has stay, other apps' hooks included."""
     merged = dict(installed)
     keys = list(repository) + [key for key in machine_values if key not in repository]
 
     for key in keys:
         if key in MERGE_BY_NAME_KEYS:
             merged[key] = {**installed.get(key, {}), **repository.get(key, {}), **machine_values.get(key, {})}
+        elif key == HOOKS_KEY:
+            merged[key] = merge_hooks(installed.get(key), repository[key], owned_hooks)
         else:
             merged[key] = repository[key]
     return merged
+
+
+def merge_hooks(installed: object, repository: Mapping[str, Any], owned: set[HookHandler]) -> dict[str, Any]:
+    """Put the repository's hook groups first in each event and keep every handler it does not own after them."""
+    kept = keep_unowned_hooks(installed, owned | list_hook_handlers(repository))
+    events = list(repository) + [event for event in kept if event not in repository]
+
+    return {event: [*repository.get(event, []), *kept.get(event, [])] for event in events}
+
+
+def keep_unowned_hooks(hooks: object, owned: set[HookHandler]) -> dict[str, list[Any]]:
+    """Cut each hook group down to the handlers not owned; an entry that is not a hook group stays as it is."""
+    kept: dict[str, list[Any]] = {}
+
+    for event, entry in iterate_hook_entries(hooks):
+        group = read_hook_group(entry)
+
+        if group is None:
+            kept.setdefault(event, []).append(entry)
+        else:
+            handlers = [
+                handler for handler in group[HOOK_HANDLERS_KEY] if make_hook_handler(event, handler) not in owned
+            ]
+
+            if handlers:
+                kept.setdefault(event, []).append({**group, HOOK_HANDLERS_KEY: handlers})
+    return kept
+
+
+def list_hook_handlers(hooks: object) -> set[HookHandler]:
+    handlers: set[HookHandler] = set()
+
+    for event, entry in iterate_hook_entries(hooks):
+        group = read_hook_group(entry)
+
+        if group is not None:
+            handlers.update(make_hook_handler(event, handler) for handler in group[HOOK_HANDLERS_KEY])
+    return handlers
+
+
+def list_kept_hooks(kept: Mapping[str, Sequence[Any]]) -> list[tuple[str, Any]]:
+    """Each kept handler with its event, and each kept entry that is not a hook group as it is."""
+    hooks: list[tuple[str, Any]] = []
+
+    for event, entries in kept.items():
+        for entry in entries:
+            group = read_hook_group(entry)
+
+            if group is None:
+                hooks.append((event, entry))
+            else:
+                hooks.extend((event, handler) for handler in group[HOOK_HANDLERS_KEY])
+    return hooks
+
+
+def iterate_hook_entries(hooks: object) -> Iterator[tuple[str, object]]:
+    """Each (event, entry) of a settings.json `hooks` value, skipping what is not a list of entries per event."""
+    if isinstance(hooks, dict):
+        for event, entries in hooks.items():
+            if isinstance(entries, list):
+                yield from ((event, entry) for entry in entries)
+
+
+def read_hook_group(entry: object) -> dict[str, Any] | None:
+    if isinstance(entry, dict) and isinstance(entry.get(HOOK_HANDLERS_KEY), list):
+        return entry
+    else:
+        return None
+
+
+def make_hook_handler(event: str, handler: object) -> HookHandler:
+    """Know a handler by its command, or by its whole value when it has none; the matcher may change too."""
+    return HookHandler(event, read_hook_command(handler) or json.dumps(handler, sort_keys=True))
+
+
+def read_hook_command(handler: object) -> str | None:
+    command = handler.get(HOOK_COMMAND_KEY) if isinstance(handler, dict) else None
+
+    return command if isinstance(command, str) else None
+
+
+def find_hook_app(handler: object) -> str:
+    """The app in APP_HOOK_MARKERS whose marker the handler holds, or "" when none does."""
+    text = json.dumps(handler)
+
+    return next((app for app, marker in APP_HOOK_MARKERS.items() if marker in text), "")
+
+
+def describe_hook(handler: object) -> str:
+    return (read_hook_command(handler) or json.dumps(handler))[:HOOK_PREVIEW_CHARACTERS]
+
+
+def parse_json_object(text: str) -> dict[str, Any]:
+    """Text that is not a JSON object reads as empty, so a damaged record or another app's file never stops the run."""
+    try:
+        value = json.loads(text)
+
+        return value if isinstance(value, dict) else {}
+    except json.JSONDecodeError:
+        return {}
 
 
 def make_machine_settings(claude_home: Path, mods: Sequence[Mod]) -> dict:
@@ -602,7 +732,7 @@ def list_setting_names(settings: Mapping[str, Any]) -> Set[str]:
 
 
 def find_base_copy(root: Path, destination: Path) -> Path:
-    """The copy of an instruction file installed last time, which the three-way merge compares against."""
+    """The copy of an instruction file or settings.json installed last time, which its merge compares against."""
     return root / STATE_DIRECTORY / BASE_DIRECTORY / destination.name
 
 
@@ -1019,13 +1149,24 @@ class Installer:
         self._install_codex_config()
 
     def _install_settings(self) -> None:
-        path = self._platform.claude_home / SETTINGS_FILE
+        claude_home = self._platform.claude_home
+        path = claude_home / SETTINGS_FILE
         repository = load_json(REPOSITORY_ROOT / SETTINGS_FILE)
         installed = load_json(path) if path.exists() else {}
-        merged = merge_settings(installed, repository, make_machine_settings(self._platform.claude_home, self._mods))
+        machine_values = make_machine_settings(claude_home, self._mods)
+        merged = merge_settings(installed, repository, machine_values, self._owned_hooks)
 
         if merged != installed:
-            self._write(path, format_json(merged), self._platform.claude_home)
+            self._write(path, format_json(merged), claude_home)
+        if self._options.apply:
+            self._record_settings(claude_home)
+
+    def _record_settings(self, claude_home: Path) -> None:
+        """Record the repository settings.json through a renamed copy, so a cut-off write keeps the old record."""
+        record = find_base_copy(claude_home, Path(SETTINGS_FILE))
+
+        record.parent.mkdir(parents=True, exist_ok=True)
+        copy_into_place(REPOSITORY_ROOT / SETTINGS_FILE, record)
 
     def _install_codex_config(self) -> None:
         try:
@@ -1158,6 +1299,7 @@ class Installer:
 
     def _find_local_only(self) -> None:
         self._find_local_settings()
+        self._find_local_hooks()
         self._find_local_codex_keys()
         self._find_local_instruction_lines()
         self._find_unowned_paths()
@@ -1170,6 +1312,29 @@ class Installer:
 
         for name in sorted(local_names):
             self._local_only.append(f"{path}: {name}")
+
+    def _find_local_hooks(self) -> None:
+        settings = self._platform.claude_home / SETTINGS_FILE
+        codex_hooks = self._platform.codex_home / CODEX_HOOKS_FILE
+        installed = load_json(settings) if settings.exists() else {}
+        codex_text = codex_hooks.read_text(encoding="utf-8") if codex_hooks.exists() else ""
+
+        self._report_kept_hooks(settings, installed.get(HOOKS_KEY), self._owned_hooks)
+        self._report_kept_hooks(codex_hooks, parse_json_object(codex_text).get(HOOKS_KEY), set())
+
+    def _report_kept_hooks(self, path: Path, hooks: object, owned: set[HookHandler]) -> None:
+        """List kept hooks as local-only: one line per app in APP_HOOK_MARKERS, and one per hook no such app wrote."""
+        apps: Counter[str] = Counter()
+
+        for event, handler in list_kept_hooks(keep_unowned_hooks(hooks, owned)):
+            app = find_hook_app(handler)
+
+            if app:
+                apps[app] += 1
+            else:
+                self._local_only.append(f"{path}: {HOOKS_KEY}.{event} {describe_hook(handler)}")
+        for app, count in sorted(apps.items()):
+            self._local_only.append(f"{path}: {HOOKS_KEY} {app} added ({count}), kept by the install")
 
     def _find_local_codex_keys(self) -> None:
         path = self._platform.codex_home / CODEX_CONFIG_FILE
@@ -1230,7 +1395,31 @@ class Installer:
     def _make_repository_settings(self) -> dict:
         repository = load_json(REPOSITORY_ROOT / SETTINGS_FILE)
 
-        return merge_settings({}, repository, make_machine_settings(self._platform.claude_home, self._mods))
+        return merge_settings({}, repository, make_machine_settings(self._platform.claude_home, self._mods), set())
+
+    @cached_property
+    def _owned_hooks(self) -> set[HookHandler]:
+        """Hooks the repository installs now or installed here before; a missing or damaged record reads the history."""
+        record = find_base_copy(self._platform.claude_home, Path(SETTINGS_FILE))
+        recorded = parse_json_object(record.read_text(encoding="utf-8")) if record.exists() else {}
+        current = list_hook_handlers(load_json(REPOSITORY_ROOT / SETTINGS_FILE).get(HOOKS_KEY))
+
+        if HOOKS_KEY in recorded:
+            return current | list_hook_handlers(recorded[HOOKS_KEY])
+        else:
+            return current | self._read_committed_hooks()
+
+    def _read_committed_hooks(self) -> set[HookHandler]:
+        """Every hook a committed settings.json held, since earlier installs replaced the list with one of those."""
+        repository = str(REPOSITORY_ROOT)
+        log = ["git", "-C", repository, "log", "--full-history", "--format=%H", "--", SETTINGS_FILE]
+        handlers: set[HookHandler] = set()
+
+        for commit in run_required(self._run, log).split():
+            text = run_required(self._run, ["git", "-C", repository, "show", f"{commit}:{SETTINGS_FILE}"])
+
+            handlers |= list_hook_handlers(parse_json_object(text).get(HOOKS_KEY))
+        return handlers
 
     def _read_json_command(self, arguments: Sequence[str]) -> list:
         return json.loads(run_required(self._run, arguments) or "[]")
