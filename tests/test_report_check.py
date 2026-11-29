@@ -80,8 +80,49 @@ BAD_REPORT = f"""# 옛 보고서
 """
 
 
+SHORTENING_HEADER = "| 지우거나 고친 의무 | 남는 문장 | 자리와 읽는 경로 | 사례 |\n| --- | --- | --- | --- |"
+SHORTENING_MARKER = "<!-- shortening-rows abc1234..worktree {count} -->"
+GOOD_SHORTENING_ROW = (
+    '| 1 · 폴더 밖 파일은 절대 경로 | "by its absolute path" | 협업 규칙 "Handing over work", 늘 읽힘 '
+    "| 노트 폴더의 노트 → 절대 링크; 임시 폴더 캡처 → 절대 링크 |"
+)
+BATCH_TWO_DRAFT_ROWS = """\
+| 링크는 답 안에 누를 수 있게 | "put every file … in the reply as a clickable link" | 협업 규칙 19줄, 늘 읽힘 | 보고서 넘길 때 같음 |
+| 결과는 가장 가벼운 꼴로 | 그림·웹 링크·파일 링크 셋 그대로 | 협업 규칙 21줄, 늘 읽힘 | 비교판은 웹 링크 같음 |
+| 자동 병합 금지 | "Never enable GitHub auto-merge" | 변경 요청 만든 뒤 절, 양쪽 사본 | 만든 뒤 단계에서 읽힘 |"""
+BATCH_ONE_FIRST_DRAFT = """\
+| 지운 글 | 남는 자리 |
+| --- | --- |
+| 날짜 괄호의 "user decision" | 같은 줄 날짜, 규칙 쓰기의 표기 뜻 |
+| 규칙 쓰기 "기록한 곳 한 줄 알림" | 협업 규칙 결정 기록 줄 |
+| 화면 목차 줄의 스킬별 시점 | 디자인 규칙 7·9·10·12줄 |
+| 코드 스타일 "표준 먼저" 첫 줄 | 작업 원칙 "사용 기간에 맞게" |
+| 코드 스타일 "같은 코드 빼기" 절 | 같은 파일 "No Duplicate Logic" |
+| 코드 스타일 "여러 축 비교" | 결정 스킬 다섯 축 비교 |
+| 타입스크립트 "승인 없이 빌드 금지" | 같은 절 4·5단계, 코드 스타일 |
+| 타입스크립트 "같은 커밋" 줄 | 바로 위 줄에 합침 |
+| 실행 시험 기동 실패 첫 문장 | 작업 원칙 10 |
+| 실행 시험 운영 모드 첫 문장 | 작업 원칙 11 |"""
+STRUCTURE_TRIAL_ROWS = """\
+| 분야 하나면 마스터 따로 안 둠 | 같은 문장, 까닭만 고침 | 세션 규칙 마스터 절 | 분야 하나 새 프로젝트 때 같음 |
+| 관리 세션은 시작 값 때문에 직접 안 함 | 같은 문장, 까닭만 고침 | 세션 규칙 경계 절 | 몇 줄짜리 어림 때 같음 |
+| 관리 세션은 어림을 새로 만들지 않음 | 표로 말하기만 예외 | 세션 규칙 경계 절 | 새 측정은 여전히 작업 세션 |
+| 깃 역할 11-30 뒤 옮김 | 시험 동안 미룸, 되돌리면 다시 기다림 | 저장소 규칙 역할 목록 | 11-30 지나도 안 옮김 |
+| 역할 세션이 분야 일을 맡김 | 시험 동안 마스터가 맡김 | 저장소 규칙 시험 절 | 깃 고침도 마스터가 엶 |
+| 역할끼리 서로 검토 | 독립 검토자가 다른 분야도 봄 | 저장소 규칙 시험 절 | 커밋 검사 고침 때 깃 규칙 봄 |
+| 관리 세션 직접 조사 금지·도우미 승인 | 마스터만, 시험 동안, 새 보고서 하나 | 저장소 규칙 시험 절 | 역할·다른 마스터는 그대로 |
+| 설정 일은 두 역할 세션으로 | 시험 중이면 저장소 규칙을 따름 | 세션 규칙 영역 절 | 또갈래 세션의 설정 요청 때 |"""
+BEFORE_AND_AFTER_HEADER = "| 지우거나 고친 의무 | 전 | 후 |\n| --- | --- | --- |"
+
+
 def list_checks(text: str) -> list[str]:
     return [finding.check for finding in report_check.check_report(text)]
+
+
+def make_shortening_report(rows: str, count: int = 1, header: str = SHORTENING_HEADER, heading: str = "대조표") -> str:
+    marker = SHORTENING_MARKER.format(count=count)
+
+    return f"# 제목\n\n> [!abstract] 요약\n> 짧음\n\n## {heading}\n\n{marker}\n{header}\n{rows}\n"
 
 
 class ReportCheckTest(unittest.TestCase):
@@ -202,6 +243,162 @@ class ReportCheckTest(unittest.TestCase):
         )
 
 
+class ShorteningTableCheckTest(unittest.TestCase):
+    def test_a_table_written_per_requirement_passes(self) -> None:
+        self.assertEqual(list_checks(make_shortening_report(GOOD_SHORTENING_ROW)), [])
+
+    def test_surviving_words_must_be_quoted_and_not_called_unchanged(self) -> None:
+        unquoted = GOOD_SHORTENING_ROW.replace('"by its absolute path"', "같은 문장")
+        unchanged = GOOD_SHORTENING_ROW.replace('"by its absolute path"', '"by its absolute path" 그대로')
+
+        self.assertEqual(list_checks(make_shortening_report(unquoted)), ["shortening-quote"])
+        self.assertEqual(list_checks(make_shortening_report(unchanged)), ["shortening-quote"])
+
+    def test_unchanged_words_inside_a_quote_belong_to_the_rule(self) -> None:
+        quoted = GOOD_SHORTENING_ROW.replace('"by its absolute path"', '"keep the same action"')
+
+        self.assertEqual(list_checks(make_shortening_report(quoted)), [])
+
+    def test_the_case_needs_an_arrow_and_an_action(self) -> None:
+        no_arrow = GOOD_SHORTENING_ROW.replace("노트 폴더의 노트 → 절대 링크; 임시 폴더 캡처 → 절대 링크", "노트 폴더의 노트")
+        unchanged = GOOD_SHORTENING_ROW.replace("임시 폴더 캡처 → 절대 링크", "임시 폴더 캡처 → 같음")
+
+        self.assertEqual(list_checks(make_shortening_report(no_arrow)), ["shortening-case"])
+        self.assertEqual(list_checks(make_shortening_report(unchanged)), ["shortening-case"])
+
+    def test_the_first_recorded_failure_is_named_by_its_header(self) -> None:
+        header = "| 지운 글 | 남는 자리 |\n| --- | --- |"
+        text = make_shortening_report("| 링크 규칙 | 협업 규칙 넘기기 절 |", header=header)
+
+        self.assertEqual(list_checks(text), ["shortening-header"])
+
+    def test_the_second_recorded_failure_is_found(self) -> None:
+        findings = report_check.check_report(make_shortening_report(BATCH_TWO_DRAFT_ROWS, count=3))
+
+        self.assertEqual(
+            [finding.check for finding in findings],
+            ["shortening-quote", "shortening-case", "shortening-numbers", "shortening-numbers"],
+        )
+        self.assertIn("rows that do not quote the surviving words, or call them unchanged: 1", findings[0].detail)
+        self.assertIn("case: 3 (first:", findings[1].detail)
+        self.assertTrue(all(finding.detail.endswith("see rule-writing") for finding in findings))
+
+    def test_a_requirement_table_of_another_kind_is_left_alone(self) -> None:
+        header = "| Requirement | Status |\n| --- | --- |"
+
+        self.assertEqual(list_checks(make_shortening_report("| Login | Done |", header=header)), [])
+
+    def test_the_english_header_is_checked_too(self) -> None:
+        header = "| Requirement | Surviving text | Place and reading path | Case |\n| --- | --- | --- | --- |"
+        row = "| 1 · Absolute path | kept | collaboration rules | note → link |"
+
+        self.assertEqual(list_checks(make_shortening_report(row, header=header)), ["shortening-quote"])
+
+    def test_tables_in_the_appendix_or_in_fenced_code_are_left_alone(self) -> None:
+        old_table = f"{SHORTENING_HEADER}\n| 옛 의무 | 그대로 | 같은 줄 | 같음 |"
+        folded_table = "\n".join(f"> {line}" for line in old_table.splitlines())
+        appendix = f"# 제목\n\n> [!abstract] 요약\n> 짧음\n\n## 부록\n\n> [!note]- 11-25 대조표\n{folded_table}\n"
+        fenced = f"# 제목\n\n> [!abstract] 요약\n> 짧음\n\n## 쓰는 법\n\n```\n{old_table}\n```\n"
+
+        self.assertEqual(list_checks(appendix), [])
+        self.assertEqual(list_checks(fenced), [])
+
+    def test_each_table_gets_its_own_findings(self) -> None:
+        first = make_shortening_report(GOOD_SHORTENING_ROW.replace('"by its absolute path"', "그대로"), heading="첫 표")
+        second = f"\n## 둘째 표\n\n{SHORTENING_HEADER}\n{GOOD_SHORTENING_ROW}\n"
+        findings = report_check.check_report(first + second)
+
+        self.assertEqual([finding.check for finding in findings], ["shortening-quote", "shortening-source"])
+        self.assertIn('"첫 표"', findings[0].detail)
+        self.assertIn('"둘째 표"', findings[1].detail)
+
+    def test_two_tables_without_a_blank_line_between_are_two_tables(self) -> None:
+        text = "| 가 | 나 |\n| --- | --- |\n| 1 | 2 |\n| 다 | 라 |\n| --- | --- |\n| 3 | 4 |\n"
+        expected = [[["가", "나"], ["1", "2"]], [["다", "라"], ["3", "4"]]]
+
+        self.assertEqual([list(table.rows) for table in report_check._list_tables(text)], expected)
+
+    def test_clause_numbers_are_matched_with_the_marker(self) -> None:
+        rows = "\n".join(
+            [
+                GOOD_SHORTENING_ROW,
+                GOOD_SHORTENING_ROW.replace("| 1 · ", "| 3-4, 6 · "),
+                GOOD_SHORTENING_ROW.replace("| 1 · ", "| "),
+            ],
+        )
+        findings = report_check.check_report(make_shortening_report(rows, count=6))
+
+        self.assertEqual([finding.check for finding in findings], ["shortening-numbers", "shortening-numbers"])
+        self.assertIn("rows that do not start with clause numbers: 1", findings[0].detail)
+        self.assertIn("no row under this heading covers clause numbers 2, 5 of 6", findings[1].detail)
+
+    def test_a_table_without_the_marker_is_named(self) -> None:
+        report = make_shortening_report(GOOD_SHORTENING_ROW).replace(SHORTENING_MARKER.format(count=1), "표는 아래와 같습니다.")
+
+        self.assertEqual(list_checks(report), ["shortening-source"])
+
+    def test_the_marker_format_is_the_one_the_check_reads(self) -> None:
+        marker = report_check.SHORTENING_MARKER.format(source="abc1234..worktree", count=1)
+        report = make_shortening_report(GOOD_SHORTENING_ROW)
+
+        self.assertEqual(list_checks(report.replace(SHORTENING_MARKER.format(count=1), marker)), [])
+
+    def test_the_recorded_first_draft_and_structure_trial_tables_are_found(self) -> None:
+        first_draft = f"# 제목\n\n> [!abstract] 요약\n> 짧음\n\n## 지운 의무와 남는 자리\n\n{BATCH_ONE_FIRST_DRAFT}\n"
+        findings = report_check.check_report(make_shortening_report(STRUCTURE_TRIAL_ROWS, count=0))
+
+        self.assertEqual(list_checks(first_draft), ["shortening-header"])
+        self.assertEqual(
+            [finding.check for finding in findings],
+            ["shortening-quote", "shortening-case", "shortening-numbers"],
+        )
+        self.assertIn("quote the surviving words, or call them unchanged: 8", findings[0].detail)
+        self.assertIn("case: 8 (first:", findings[1].detail)
+
+    def test_a_before_and_after_table_under_the_same_heading_covers_its_numbers(self) -> None:
+        before_and_after = f"{BEFORE_AND_AFTER_HEADER}\n| 2 · 링크 규칙 | 답 안에 링크 | 답과 파일 보내기 |"
+        same_heading = make_shortening_report(GOOD_SHORTENING_ROW, count=2) + f"\n{before_and_after}\n"
+        other_heading = make_shortening_report(GOOD_SHORTENING_ROW, count=2) + f"\n## 뜻이 바뀐 의무\n\n{before_and_after}\n"
+
+        self.assertEqual(list_checks(same_heading), [])
+        self.assertEqual(list_checks(other_heading), ["shortening-numbers"])
+
+    def test_a_marked_table_in_the_appendix_is_still_checked(self) -> None:
+        marked = f"{SHORTENING_MARKER.format(count=1)}\n{SHORTENING_HEADER}\n| 1 · 링크 | 같은 문장 | 협업 규칙 | 같음 |"
+        report = f"# 제목\n\n> [!abstract] 요약\n> 짧음\n\n## 부록\n\n{marked}\n"
+
+        self.assertEqual(list_checks(report), ["shortening-quote", "shortening-case"])
+
+    def test_an_english_like_header_is_named(self) -> None:
+        header = "| Requirement | Remaining text |\n| --- | --- |"
+        report = make_shortening_report("| Links | collaboration rules |", header=header)
+
+        self.assertEqual(list_checks(report), ["shortening-header"])
+
+    def test_a_glued_second_table_does_not_inherit_the_marker(self) -> None:
+        report = make_shortening_report(GOOD_SHORTENING_ROW) + f"{SHORTENING_HEADER}\n{GOOD_SHORTENING_ROW}\n"
+
+        self.assertEqual(list_checks(report), ["shortening-source"])
+
+    def test_a_row_of_single_hyphens_stays_a_row(self) -> None:
+        text = "| 가 | 나 |\n| --- | --- |\n| 1 | 2 |\n| - | - |\n| 3 | 4 |\n"
+        expected = [[["가", "나"], ["1", "2"], ["-", "-"], ["3", "4"]]]
+
+        self.assertEqual([list(table.rows) for table in report_check._list_tables(text)], expected)
+
+    def test_numbers_above_the_marker_count_and_en_dash_ranges(self) -> None:
+        rows = "\n".join(
+            [
+                GOOD_SHORTENING_ROW.replace("| 1 · ", "| 1–2 · "),
+                GOOD_SHORTENING_ROW.replace("| 1 · ", "| 3 · "),
+            ],
+        )
+        findings = report_check.check_report(make_shortening_report(rows, count=2))
+
+        self.assertEqual([finding.check for finding in findings], ["shortening-numbers"])
+        self.assertIn("clause numbers 3 are above the marker's 2", findings[0].detail)
+
+
 class ReportCheckHookTest(unittest.TestCase):
     def setUp(self) -> None:
         self.directory = tempfile.TemporaryDirectory()
@@ -219,6 +416,13 @@ class ReportCheckHookTest(unittest.TestCase):
         self.assertTrue(context.startswith("[REPORT CHECK] old.md: "), context)
         self.assertIn("[history]", context)
         self.assertEqual(output["hookSpecificOutput"]["hookEventName"] if output else None, "PostToolUse")
+
+    def test_a_shortening_table_notice_points_to_rule_writing(self) -> None:
+        report = self._write("merge.md", make_shortening_report(BATCH_TWO_DRAFT_ROWS, count=3))
+        output = report_check_hook.make_output({"tool_input": {"file_path": str(report)}})
+        context = output["hookSpecificOutput"]["additionalContext"] if output else ""
+
+        self.assertIn("see rule-writing [shortening-quote]", context)
 
     def test_good_reports_indexes_and_other_files_stay_silent(self) -> None:
         cases = (
