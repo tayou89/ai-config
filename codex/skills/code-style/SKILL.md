@@ -3,7 +3,7 @@ name: code-style
 description: Apply personal coding conventions when writing or editing code, including code examples; honor language syntax and project conventions.
 ---
 
-<!-- Adapted from skills/code-style/SKILL.md at bb7e236b36624e51b48d29f04c30ea23a66b5926, skills/code-style/references/examples-and-procedures.md at cd1632743deb04a0cd4b9bff3e7c604d5d133787 -->
+<!-- Adapted from skills/code-style/SKILL.md at 61193ee86d3d291b421af2258198f3024c1decbf, skills/code-style/references/examples-and-procedures.md at cd1632743deb04a0cd4b9bff3e7c604d5d133787 -->
 <!-- Left out or changed on purpose (audited 2026-11-24):
 - The opening authorization line, and the scope paragraph that limits syntax rules to languages that have them and leaves unrelated code alone: Codex permissions and codex/MIGRATION.md, "Clarified Technical Assumptions".
 - One file holds the rules JavaScript and TypeScript share and the reference file's examples and class member order. History: Claude split them out on 2026-11-12 to fit how much of a skill Claude Code restores after context compaction. Kept in this audit: whether Codex cuts long skills the same way is not checked, and the content is the same wherever it sits.- "File Top Structure" makes type aliases and interfaces one section, "Direct Method Reference for Callbacks" keeps receiver binding, and "Await Only Thenables" keeps intentional background work: codex/MIGRATION.md, "Clarified Technical Assumptions".

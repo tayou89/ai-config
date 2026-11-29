@@ -66,7 +66,7 @@ Place pure helpers (no `this`) in the narrowest consumer scope: single-class →
 
 After completing code changes, run the project's linter on changed files (TypeScript: `typescript` "Build Quality"; Python: `python` "Tooling"). Report new errors and warnings to user. Changes must not increase the lint error/warning count compared to before the change.
 
-Then show the changes to the user and get confirmation **before running an output-generating build** (e.g. `npm run build`, `tsc`). Never run such a build without user review. Commits follow `git-commit`, which needs no approval for routine work (user decision, 2026-11-09). When writing a pre-commit check, read the reference file "Pre-Commit Checks".
+Then show the changes to the user and get confirmation **before running an output-generating build** (e.g. `npm run build`, `tsc`). Never run such a build without user review. Commits follow `git-commit`. When writing a pre-commit check, read the reference file "Pre-Commit Checks".
 
 ## No Early Void Return / Guard Throw — Use if-else or Check Functions
 
