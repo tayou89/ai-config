@@ -1,17 +1,21 @@
 ---
 name: integration-testing
-description: Integration/runtime test workflow and safe application startup. Apply when running tests against a live or simulated environment — any setup with external dependencies (servers, simulators, databases, message brokers, hardware emulators) — and before starting or restarting an application, server, simulator, or daemon.
+description: Integration/runtime test workflow and safe application startup. Apply when running tests against a live or simulated environment — any setup with external dependencies (servers, simulators, databases, message brokers, hardware emulators) — and before starting or restarting an application, server, simulator, or daemon, or deliberately loading the computer.
 user-invocable: false
 ---
 
 # Integration Testing Rules
 
-Apply these rules when running integration/runtime tests against a live or simulated environment, and the startup rules below whenever you start or restart an application, server, simulator, or daemon.
+Apply these rules when running integration/runtime tests against a live or simulated environment, and the startup rules below whenever you start or restart an application, server, simulator, or daemon, and the load rule below whenever you load the computer on purpose.
 
 ## Starting Applications
 
 - **Startup failure** (`work-principles` 10): look for the failed component among env, config, port collision, dependency, and code, and never retry in a loop. This covers a startup that comes up partially (some endpoints listening, others not) and applies to test environments, dev servers, simulators, daemons, and any multi-process startup.
 - **Production, staging, or live mode** (`work-principles` 11): the mode may be selected by an environment variable, a command-line option, or a production-only script. Even after the user's approval, first (1) inspect the config and secrets the mode will load and report whether endpoints point at real production infrastructure, and (2) if so, evaluate which active connections it forms on boot (API writes, databases, message brokers, hardware controllers, subscriptions) and re-confirm, since even a few seconds of startup can affect production. Verify in simulation, sandbox, or test modes instead; production-mode startup belongs only on the production host.
+
+## Deliberate Load
+
+- Before loading the computer on purpose (load generators, stress or benchmark runs, one job repeated in parallel to raise the load), tell the user how long it will run and how high it will push a machine-wide reading such as the 1-minute load average, which includes other sessions' work, keeping within any limit the user set; then start without waiting for a reply, and stop or change it when the user says so, since the user would rather step in than have it stop at a cap (decision 2026-11-29; on 2026-11-24 a session that had said "about 30" ran it up to 148).
 
 ## 1. Verify Infrastructure First (Hard Prereq)
 
