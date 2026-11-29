@@ -54,6 +54,7 @@ const ABOVE = {
   requestId: 'above',
   props: {
     hasSurvey: false,
+    isCollapsed: false,
     isWorking: false,
     maxRows: 12,
     bodyColumns: 80,
@@ -122,6 +123,8 @@ const app = {
   countedCalls: [] as CountedCall[],
   workReads: [] as number[],
   sessionIds: [] as number[],
+  // Variables a test sets beyond HOME, such as how the session signs in.
+  env: {} as Record<string, string>,
 }
 const WORK_FOLDER = '/Users/t/Library/Application Support/usage-panel/work'
 
@@ -261,6 +264,7 @@ const engine = (
   app.countedCalls = []
   app.workReads = []
   app.sessionIds = []
+  app.env = {}
   on('state.get', { plugin: 'usage-panel', key: 'works' }, (_, e, next) => {
     app.workReads.push(clock.now())
     return next(e)
@@ -325,7 +329,7 @@ const engine = (
     if (isHostId) {
       app.countedCalls.push({ kind: 'sessions', at: clock.now() })
     }
-    return { value: isHostId ? app.hostId : '/Users/t' }
+    return { value: isHostId ? app.hostId : e.name === 'HOME' ? '/Users/t' : app.env[e.name] }
   })
   on('session.cwd', () => ({ value: cwd }))
   // The Codex tick looks for the config once, the Claude share for its file once.
@@ -460,7 +464,7 @@ test('the line above the prompt sums the limits and opens the details', async ($
     expect((await ui.find({ type: 'Text', text: /^5h / }))?.text).toBe('5h 12%')
     expect((await ui.find({ type: 'Text', text: /^↻20:50$/ }))?.text).toBe('↻20:50')
     expect((await ui.find({ type: 'Text', text: /^Week / }))?.text).toBe('Week 17%')
-    expect(await ui.find({ type: 'Text', text: /^↻Mon/ })).toBeUndefined()
+    expect((await ui.find({ type: 'Text', text: /^↻Mon/ }))?.text).toBe('↻Mon 05:00')
     expect((await ui.find({ type: 'Text', text: /^Context / }))?.text).toBe('Context 15%')
     expect(await ui.find({ type: 'Text', text: /151K\/1M/ })).toBeUndefined()
     expect(await ui.find({ type: 'Text', text: /^Last/ })).toBeUndefined()
@@ -469,6 +473,113 @@ test('the line above the prompt sums the limits and opens the details', async ($
     await ui.unmount()
   }
   expect(opened).toEqual(['usage', 'usage'])
+})
+
+// The login record on disk, as the account line reads it.
+const LOGIN_RECORD = '/Users/t/.claude.json'
+const signIn = () => {
+  sharedFiles[LOGIN_RECORD] = JSON.stringify({
+    oauthAccount: { emailAddress: 'me@example.com', billingType: 'stripe_subscription' },
+  })
+}
+
+test('the band names the account, and the Claude model and effort of the last reply', async ($, on) => {
+  engine(on)
+  signIn()
+  const usage = {
+    model: 'claude-opus-5-5',
+    input_tokens: 2,
+    cache_creation_input_tokens: 100,
+    cache_read_input_tokens: 1_000,
+    output_tokens: 10,
+  }
+
+  on('turn.step', async function* (_, e) {
+    return { ...step(e.turnId), usage }
+  })
+  await $.session.start({ cwd: '/', surface: 'desktop', isInteractive: true })
+  const firstStep = { turnId: 'm1', index: 0, model: 'claude-opus-5-5', effort: 'xhigh', messageCount: 1 } as const
+
+  await $.turn.start({ text: '네', turnId: 'm1' })
+  for await (const _ of $.turn.step(firstStep)) {
+    // The step's chunks are not looked at.
+  }
+  await $.turn.complete({ turnId: 'm1', answer: '네', durationMs: 1_000, isAborted: false, reason: 'answer', usage })
+
+  for (const surface of ['terminal', 'desktop'] as const) {
+    const ui = await $.ui.mount({ ...ABOVE, surface })
+    expect((await ui.find({ type: 'Text', text: /\(구독\)$/ }))?.text).toBe('me@example.com (구독)')
+    expect((await ui.find({ type: 'Text', text: /^Opus 5\.5 / }))?.text).toBe('Opus 5.5 xhigh')
+    await ui.unmount()
+  }
+})
+
+test('the variables that override the login name how the session signs in', async ($, on) => {
+  engine(on)
+  signIn()
+  app.env.ANTHROPIC_API_KEY = 'test-key'
+  await $.session.start({ cwd: '/', surface: 'desktop', isInteractive: true })
+  const ui = await $.ui.mount({ ...ABOVE, surface: 'terminal' })
+
+  expect((await ui.find({ type: 'Text', text: /\(API\)$/ }))?.text).toBe('me@example.com (API)')
+  await ui.unmount()
+})
+
+test('a login another variable overrides, or no login record, names what is known', async ($, on) => {
+  engine(on)
+  app.env.CLAUDE_CODE_USE_BEDROCK = '1'
+  await $.session.start({ cwd: '/', surface: 'desktop', isInteractive: true })
+  const ui = await $.ui.mount({ ...ABOVE, surface: 'terminal' })
+
+  expect((await ui.find({ type: 'Text', text: /\(Bedrock\)$/ }))?.text).toBe('(Bedrock)')
+  expect(await ui.find({ type: 'Text', text: /@/ })).toBeUndefined()
+  await ui.unmount()
+})
+
+test('only the login entry of the record names the account', async ($, on) => {
+  engine(on)
+  sharedFiles[LOGIN_RECORD] = JSON.stringify({
+    projects: { '/x': { emailAddress: 'other@example.com' } },
+    oauthAccount: { emailAddress: 'me@example.com', ccOnboardingFlags: { seen: true }, billingType: 'stripe_subscription' },
+  })
+  await $.session.start({ cwd: '/', surface: 'desktop', isInteractive: true })
+  const ui = await $.ui.mount({ ...ABOVE, surface: 'terminal' })
+
+  expect((await ui.find({ type: 'Text', text: /@/ }))?.text).toBe('me@example.com (구독)')
+  await ui.unmount()
+})
+
+test('the terminal names each tool in text, and a phone-wide one drops the week reset', async ($, on) => {
+  engine(on)
+  await $.session.start({ cwd: '/', surface: 'desktop', isInteractive: true })
+  const wide = await $.ui.mount({ ...ABOVE, surface: 'terminal' })
+
+  expect((await wide.find({ type: 'Text', text: /^Claude$/ }))?.text).toBe('Claude')
+  expect((await wide.find({ type: 'Text', text: /^↻Mon/ }))?.text).toBe('↻Mon 05:00')
+  await wide.unmount()
+
+  const narrow = await $.ui.mount({ ...ABOVE, surface: 'terminal', props: { ...ABOVE.props, bodyColumns: 45 } })
+  expect((await narrow.find({ type: 'Text', text: /^Week / }))?.text).toBe('Week 17%')
+  expect(await narrow.find({ type: 'Text', text: /^↻Mon/ })).toBeUndefined()
+  await narrow.unmount()
+
+  const desktop = await $.ui.mount({ ...ABOVE, surface: 'desktop', props: { ...ABOVE.props, bodyColumns: 45 } })
+  expect((await desktop.find({ type: 'Text', text: /^↻Mon/ }))?.text).toBe('↻Mon 05:00')
+  await desktop.unmount()
+})
+
+test('the status line stays hidden while the band carries what it showed', async ($, on) => {
+  engine(on)
+  await $.session.start({ cwd: '/', surface: 'desktop', isInteractive: true })
+  const line = await $.ui.mount({
+    plugin: 'usage-panel',
+    component: 'StatusLine',
+    surface: 'terminal',
+    props: { text: '👤 me@example.com | 📁 project', isManaged: false, isWorking: false, columns: 80, maxRows: 5 },
+  })
+
+  expect(await line.find({ type: 'Text', text: /me@example\.com/ })).toBeUndefined()
+  await line.unmount()
 })
 
 test('crossing 80% raises one toast per window and threshold', async ($, on) => {
