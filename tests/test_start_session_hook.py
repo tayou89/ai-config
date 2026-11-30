@@ -14,9 +14,7 @@ HOOK_SCRIPT = SCRIPTS_DIRECTORY / "start-session-hook.py"
 start_session_hook = load_script("start-session-hook")
 START_TOOL = "mcp__ccd_session__start_session"
 PRE_TOOL_USE = "PreToolUse"
-DENY = "deny"
 DECISION_KEY = "permissionDecision"
-REASON_KEY = "permissionDecisionReason"
 CONTEXT_KEY = "additionalContext"
 CODEX_MARKER = "Codex"
 BRIEF = "brief"
@@ -34,25 +32,17 @@ FULL_START = {
 
 
 class StartSessionHookTest(unittest.TestCase):
-    def test_denies_start_without_effort(self) -> None:
-        tool_input = {key: value for key, value in FULL_START.items() if key != "effort"}
-        decision = start_session_hook.decide(tool_input, CALM)
+    def test_passes_start_without_model_or_effort(self) -> None:
+        for missing in ("model", "effort"):
+            with self.subTest(missing=missing):
+                tool_input = {key: value for key, value in FULL_START.items() if key != missing}
 
-        self.assertEqual(decision[DECISION_KEY], DENY)
-        self.assertIn("`effort`", decision[REASON_KEY])
-        self.assertNotIn("`model`", decision[REASON_KEY])
+                self.assertIsNone(start_session_hook.decide(tool_input, CALM))
 
-    def test_denies_card_without_model_and_effort(self) -> None:
+    def test_passes_card_without_model_and_effort(self) -> None:
         tool_input = {"initiation": "own_initiative", "title": "조사", "prompt": BRIEF}
-        decision = start_session_hook.decide(tool_input, CALM)
 
-        self.assertEqual(decision[DECISION_KEY], DENY)
-        self.assertIn("`model` and `effort`", decision[REASON_KEY])
-
-    def test_denies_missing_levels_even_when_overloaded(self) -> None:
-        tool_input = {key: value for key, value in FULL_START.items() if key != "model"}
-
-        self.assertEqual(start_session_hook.decide(tool_input, OVERLOADED)[DECISION_KEY], DENY)
+        self.assertIsNone(start_session_hook.decide(tool_input, CALM))
 
     def test_passes_full_start_when_calm(self) -> None:
         self.assertIsNone(start_session_hook.decide(FULL_START, CALM))
@@ -63,16 +53,6 @@ class StartSessionHookTest(unittest.TestCase):
         for brief in briefs:
             with self.subTest(brief=brief):
                 self.assertIsNone(start_session_hook.decide(dict(FULL_START, prompt=brief), CALM))
-
-    def test_missing_levels_reason_does_not_ask_for_a_codex_line(self) -> None:
-        for missing in ("model", "effort"):
-            with self.subTest(missing=missing):
-                tool_input = {key: value for key, value in FULL_START.items() if key != missing}
-                decision = start_session_hook.decide(tool_input, CALM)
-
-                self.assertEqual(decision[DECISION_KEY], DENY)
-                self.assertIn(f"`{missing}`", decision[REASON_KEY])
-                self.assertNotIn(CODEX_MARKER, decision[REASON_KEY])
 
     def test_overloaded_brief_without_codex_line_gets_only_the_load_note(self) -> None:
         decision = start_session_hook.decide(FULL_START, OVERLOADED)
@@ -100,7 +80,7 @@ class StartSessionHookTest(unittest.TestCase):
 
         self.assertIn(CONTEXT_KEY, start_session_hook.decide(tool_input, OVERLOADED))
 
-    def test_proposal_start_without_prompt_needs_no_levels(self) -> None:
+    def test_proposal_start_without_prompt_passes(self) -> None:
         self.assertIsNone(start_session_hook.decide({"proposal_id": "task_1"}, CALM))
 
     def test_offer_without_prompt_passes(self) -> None:
@@ -115,7 +95,7 @@ class StartSessionHookTest(unittest.TestCase):
         self.assertNotIn(DECISION_KEY, decision)
         self.assertIn(CONTEXT_KEY, decision)
 
-    def test_unknown_load_only_checks_levels(self) -> None:
+    def test_unknown_load_adds_nothing(self) -> None:
         self.assertIsNone(start_session_hook.decide(FULL_START, None))
 
     def test_load_never_makes_a_full_start_wait_on_the_user(self) -> None:
@@ -128,17 +108,25 @@ class StartSessionHookTest(unittest.TestCase):
 
                     self.assertNotIn(DECISION_KEY, decision)
 
+    def test_missing_levels_keep_the_load_notice(self) -> None:
+        for missing in (("model",), ("effort",), ("model", "effort")):
+            with self.subTest(missing=missing):
+                tool_input = {key: value for key, value in FULL_START.items() if key not in missing}
+                decision = start_session_hook.decide(tool_input, OVERLOADED) or {}
+
+                self.assertNotIn(DECISION_KEY, decision)
+                self.assertIn("137", decision[CONTEXT_KEY])
+
     def test_ignores_other_tools(self) -> None:
         hook_input = {"hook_event_name": PRE_TOOL_USE, "tool_name": "Bash", "tool_input": {}}
 
         self.assertIsNone(start_session_hook.make_output(hook_input, OVERLOADED))
 
-    def test_main_prints_deny_decision(self) -> None:
+    def test_main_lets_a_start_without_levels_through(self) -> None:
         hook_input = {"hook_event_name": PRE_TOOL_USE, "tool_name": START_TOOL, "tool_input": {"title": "조사"}}
         output = self._run(hook_input)
 
-        self.assertEqual(output["hookSpecificOutput"]["hookEventName"], PRE_TOOL_USE)
-        self.assertEqual(output["hookSpecificOutput"][DECISION_KEY], DENY)
+        self.assertNotIn(DECISION_KEY, output.get("hookSpecificOutput", {}))
 
     def test_make_output_wraps_load_note(self) -> None:
         hook_input = {"hook_event_name": PRE_TOOL_USE, "tool_name": START_TOOL, "tool_input": FULL_START}
@@ -170,7 +158,7 @@ class StartSessionHookTest(unittest.TestCase):
             check=True,
         )
 
-        return json.loads(completed.stdout)
+        return json.loads(completed.stdout) if completed.stdout.strip() else {}
 
 
 if __name__ == "__main__":

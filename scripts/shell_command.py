@@ -361,8 +361,14 @@ GH_ALIAS_SET = "set"
 GH_ALIAS_SHELL_OPTIONS = frozenset({"-s", "--shell"})
 GH_STANDARD_INPUT = "-"
 GH_REPOSITORY_OPTIONS = frozenset({"-R", "--repo"})
-GH_SWITCH_OPTIONS = frozenset({"-h", "--help", "--version"})
 GH_OPTION_VALUE_SEPARATOR = "="
+GH_HELP_COMMAND = "help"
+GH_HELP_OPTION = "--help"
+GH_HELP_VALUE_PREFIX = GH_HELP_OPTION + GH_OPTION_VALUE_SEPARATOR
+GH_SWITCH_OPTIONS = frozenset({GH_HELP_OPTION})
+GH_TOP_SWITCH_OPTIONS = frozenset({GH_HELP_OPTION, "--version"})
+GH_HELP_TOPICS = frozenset({"environment", "exit-codes", "formatting", "mintty", "reference", "telemetry"})
+GH_FORWARDING_COMMANDS = frozenset({("copilot",), ("extension", "exec")})
 GH_COMMAND_PATH_LENGTH = 2
 GH_SHORT_OPTION_LENGTH = 2
 GH_OPTION_STEPS = (1, 2)
@@ -412,6 +418,177 @@ GH_BUILTIN_COMMANDS = frozenset({
     "version",
     "workflow",
 })
+GH_COMMAND_ALIASES = {
+    "agent": "agent-task",
+    "agent-tasks": "agent-task",
+    "agents": "agent-task",
+    "at": "attestation",
+    "cs": "codespace",
+    "ext": "extension",
+    "extensions": "extension",
+    "rs": "ruleset",
+    "skills": "skill",
+}
+GH_SUBCOMMANDS: dict[tuple[str, ...], frozenset[str]] = {
+    ("agent-task",): frozenset({"create", "list", "view"}),
+    ("alias",): frozenset({"delete", "import", "list", "ls", "set"}),
+    ("attestation",): frozenset({"download", "trusted-root", "verify"}),
+    ("auth",): frozenset({"login", "logout", "refresh", "setup-git", "status", "switch", "token"}),
+    ("cache",): frozenset({"delete", "list", "ls"}),
+    ("codespace",): frozenset(
+        {
+            "code",
+            "cp",
+            "create",
+            "delete",
+            "edit",
+            "jupyter",
+            "list",
+            "logs",
+            "ls",
+            "ports",
+            "rebuild",
+            "ssh",
+            "stop",
+            "view",
+        }
+    ),
+    ("codespace", "ports"): frozenset({"forward", "visibility"}),
+    ("config",): frozenset({"clear-cache", "get", "list", "ls", "set"}),
+    ("discussion",): frozenset({"comment", "create", "edit", "list", "ls", "view"}),
+    ("extension",): frozenset(
+        {"browse", "create", "exec", "install", "list", "ls", "remove", "search", "uninstall", "upgrade"}
+    ),
+    ("gist",): frozenset({"clone", "create", "delete", "edit", "list", "ls", "new", "rename", "view"}),
+    ("gpg-key",): frozenset({"add", "delete", "list", "ls"}),
+    ("issue",): frozenset(
+        {
+            "artifact",
+            "close",
+            "comment",
+            "create",
+            "delete",
+            "develop",
+            "edit",
+            "list",
+            "lock",
+            "ls",
+            "new",
+            "pin",
+            "reopen",
+            "status",
+            "transfer",
+            "unlock",
+            "unpin",
+            "view",
+        }
+    ),
+    ("issue", "artifact"): frozenset({"create", "delete", "download", "edit", "list", "ls", "new", "view"}),
+    ("label",): frozenset({"clone", "create", "delete", "edit", "list", "ls"}),
+    ("org",): frozenset({"list", "ls"}),
+    ("pr",): frozenset(
+        {
+            "checkout",
+            "checks",
+            "close",
+            "co",
+            "comment",
+            "create",
+            "diff",
+            "edit",
+            "list",
+            "lock",
+            "ls",
+            "merge",
+            "new",
+            "ready",
+            "reopen",
+            "revert",
+            "review",
+            "status",
+            "unlock",
+            "update-branch",
+            "view",
+        }
+    ),
+    ("preview",): frozenset({"prompter"}),
+    ("project",): frozenset(
+        {
+            "close",
+            "copy",
+            "create",
+            "delete",
+            "edit",
+            "field-create",
+            "field-delete",
+            "field-list",
+            "item-add",
+            "item-archive",
+            "item-create",
+            "item-delete",
+            "item-edit",
+            "item-list",
+            "link",
+            "list",
+            "ls",
+            "mark-template",
+            "unlink",
+            "view",
+        }
+    ),
+    ("release",): frozenset(
+        {
+            "create",
+            "delete",
+            "delete-asset",
+            "download",
+            "edit",
+            "list",
+            "ls",
+            "new",
+            "upload",
+            "verify",
+            "verify-asset",
+            "view",
+        }
+    ),
+    ("repo",): frozenset(
+        {
+            "archive",
+            "autolink",
+            "clone",
+            "create",
+            "delete",
+            "deploy-key",
+            "edit",
+            "fork",
+            "gitignore",
+            "license",
+            "list",
+            "ls",
+            "new",
+            "read-dir",
+            "read-file",
+            "rename",
+            "set-default",
+            "sync",
+            "unarchive",
+            "view",
+        }
+    ),
+    ("repo", "autolink"): frozenset({"create", "delete", "list", "ls", "new", "view"}),
+    ("repo", "deploy-key"): frozenset({"add", "delete", "list", "ls"}),
+    ("repo", "gitignore"): frozenset({"list", "ls", "view"}),
+    ("repo", "license"): frozenset({"list", "ls", "view"}),
+    ("ruleset",): frozenset({"check", "list", "ls", "view"}),
+    ("run",): frozenset({"cancel", "delete", "download", "list", "ls", "rerun", "view", "watch"}),
+    ("search",): frozenset({"code", "commits", "issues", "prs", "repos"}),
+    ("secret",): frozenset({"delete", "list", "ls", "remove", "set"}),
+    ("skill",): frozenset({"add", "install", "list", "ls", "preview", "publish", "search", "show", "update"}),
+    ("ssh-key",): frozenset({"add", "delete", "list", "ls"}),
+    ("variable",): frozenset({"delete", "get", "list", "ls", "remove", "set"}),
+    ("workflow",): frozenset({"disable", "enable", "list", "ls", "run", "view"}),
+}
 
 
 class ExpansionLimitError(Exception):
@@ -2728,8 +2905,10 @@ class CommandExpander:
             return [_Argument("", False, True, "")]
 
     def _read_piped_file(self, operand: _Argument, state: _ExpansionState) -> _Argument:
-        path = join_directory(state.cwd, operand.text) or operand.text
-        content = None if operand.dynamic else self._read_text_file(path)
+        """A relative file in a folder only the run decides stays unread rather than read from the checking process's
+        own folder (review of the code, 2026-11-30)."""
+        path = join_directory(state.cwd, operand.text)
+        content = None if operand.dynamic or path is None else self._read_text_file(path)
 
         return _Argument(content or "", False, not content, "")
 
@@ -2740,7 +2919,9 @@ class CommandExpander:
         state: _ExpansionState,
     ) -> _Argument | None:
         """An alias `-c` sets is known only when it runs if any word before the subcommand is, and so is any alias
-        when such a word may name the repository or a setting, as `git -C "$REPO" zz` or `git -c "$(...)" zz`."""
+        when such a word may name the repository or a setting, as `git -C "$REPO" zz` or `git -c "$(...)" zz`, or when
+        the line runs it in a folder only the run decides, whose repository may set its own, rather than read from the
+        checking process's own folder (review of the code, 2026-11-30)."""
         name = git_command.subcommand
         configured = git_command.config_values.get(f"{GIT_ALIAS_SECTION}{name.lower()}")
         is_candidate = name not in GIT_BUILTIN_COMMANDS and f"{GIT_ALIAS_PREFIX}{name}" not in state.active_names
@@ -2754,6 +2935,8 @@ class CommandExpander:
             return _make_hidden_argument()
         elif name.lower() in self._git_aliases:
             return self._git_aliases[name.lower()]
+        elif git_command.work_dir is None:
+            return _make_hidden_argument()
         else:
             return _make_configured_argument(self._read_git_alias(git_command.work_dir, name))
 
@@ -2886,6 +3069,7 @@ def parse_git_command(argv: list[str], cwd: str | None) -> GitCommand | None:
 
 
 def _parse_git_options(argv: list[str], cwd: str | None) -> GitCommand | None:
+    """An empty `-C` keeps the folder Git runs in, as git(1) documents (Git-side review, 2026-12-01)."""
     index = 1
     work_dir = cwd
     global_options: list[str] = []
@@ -2896,7 +3080,7 @@ def _parse_git_options(argv: list[str], cwd: str | None) -> GitCommand | None:
         value = _text_value_at(argv, index + 1)
 
         if option == "-C":
-            work_dir = join_directory(work_dir, value)
+            work_dir = join_directory(work_dir, value) if value else work_dir
             index += 2
         elif option == "-c":
             key, _, config_value = value.partition("=")
@@ -3145,35 +3329,159 @@ def _restore_marked_name(match: re.Match[str]) -> str:
 
 
 def list_gh_command_readings(argv: list[str]) -> list[list[int]]:
-    """The positions of the command words gh may run, read as cobra finds its command: an option written `--name` or
-    `-n` takes the next word as its value unless it is a known switch. The hook does not know every option of every
-    command, so one it does not know is read both ways, and a command reached either way counts."""
-    readings: set[tuple[int, ...]] = set()
+    """The positions of the first two command words gh may run, in each way gh may find them (see
+    `_list_gh_word_readings`)."""
+    readings = _list_gh_word_readings(argv, _is_short_gh_path)
+
+    return sorted(list(words) for words in {words for words, _ in readings})
+
+
+def is_gh_help_call(call: CommandCall) -> bool:
+    """A gh call that only prints help, read as gh 2.103.3 finds its command (cobra 1.10.2, read 2026-11-30): in
+    every way gh may read it, each word of the command path names one of gh's own commands, and the words left for
+    that command turn its help flag on, which gh checks before the command runs. A word known only when the line runs
+    may be `--help=false` or `--`, so a call holding one never counts."""
+    is_gh = bool(call.argv) and os.path.basename(call.argv[0]) in GH_EXECUTABLES
+    knows_every_word = not (call.dynamic_name or call.dynamic_words or call.unknown_arguments)
+    readings = _list_gh_word_readings(call.argv, _names_gh_command) if is_gh and knows_every_word else set()
+
+    return bool(readings) and all(_reads_gh_help(call.argv, words, stop) for words, stop in readings)
+
+
+def _list_gh_word_readings(
+    argv: list[str],
+    takes_word: Callable[[list[str]], bool],
+) -> set[tuple[tuple[int, ...], int]]:
+    """Each way gh may find its command words, as cobra does: at each level it removes the words taken so far, reads
+    the rest again from the start with that level's options, and takes the first other word while `takes_word`
+    accepts the words taken so far with it. An option gh may not define at a level may take the next word as its
+    value or not, so both readings count. Each reading holds the positions of the words taken and the position where
+    finding stopped."""
+    readings: set[tuple[tuple[int, ...], int]] = set()
     pending: list[tuple[int, tuple[int, ...]]] = [(1, ())]
     seen: set[tuple[int, tuple[int, ...]]] = set()
 
     while pending:
         current = pending.pop()
         index, words = current
-        is_done = len(words) == GH_COMMAND_PATH_LENGTH or index >= len(argv) or argv[index] == OPTION_END
+        is_done = index >= len(argv) or argv[index] == OPTION_END
 
         seen.add(current)
         if is_done:
-            readings.add(words)
-        elif not _is_option(argv[index]):
-            pending.append((index + 1, (*words, index)))
-        else:
-            following = [(index + step, words) for step in _list_gh_option_steps(argv[index])]
+            readings.add((words, index))
+        elif _is_option(argv[index]):
+            steps = _list_gh_option_steps(argv[index], not words)
+            following = [(_move_gh_position(index, step, words), words) for step in steps]
 
             pending.extend(state for state in following if state not in seen)
-    return sorted(list(words) for words in readings)
+        elif takes_word([*(argv[position] for position in words), argv[index]]):
+            taken = (*words, index)
+
+            pending.append((_move_gh_position(0, 1, taken), taken))
+        else:
+            readings.add((words, index))
+    return readings
 
 
-def _list_gh_option_steps(option: str) -> tuple[int, ...]:
+def _move_gh_position(index: int, step: int, words: tuple[int, ...]) -> int:
+    """The position `step` words after `index`, counting only words not taken as command words, since gh removes
+    each command word before it reads the rest again."""
+    position = index
+
+    for _ in range(step):
+        position += 1
+        while position in words:
+            position += 1
+    return position
+
+
+def _is_short_gh_path(words: list[str]) -> bool:
+    return len(words) <= GH_COMMAND_PATH_LENGTH
+
+
+def _names_gh_command(words: list[str]) -> bool:
+    """Whether the words name one of gh's own commands: a top-level name, or a subcommand of the group before it."""
+    *group, last = words
+
+    if group:
+        return last in GH_SUBCOMMANDS.get(_name_gh_command(group), frozenset())
+    else:
+        return last in GH_BUILTIN_COMMANDS or last in GH_COMMAND_ALIASES
+
+
+def _name_gh_command(words: list[str]) -> tuple[str, ...]:
+    """The command path with a top-level alias such as `cs` replaced by its command; only top-level groups have one."""
+    if words:
+        return (GH_COMMAND_ALIASES.get(words[0], words[0]), *words[1:])
+    else:
+        return ()
+
+
+def _reads_gh_help(argv: list[str], words: tuple[int, ...], stop: int) -> bool:
+    """`gh help` about what `_names_gh_help_subject` accepts, since gh runs an extension it is asked about with
+    `--help` added; or one of gh's own commands, other than those that read their words themselves, with `--help`
+    as a flag in the words left for it."""
+    command = _name_gh_command([argv[index] for index in words])
+    arguments = [argv[index] for index in range(1, len(argv)) if index not in words]
+
+    if command == (GH_HELP_COMMAND,):
+        return _names_gh_help_subject([*argv[:1], *arguments])
+    else:
+        return (
+            _finds_gh_command(argv, words, stop)
+            and command not in GH_FORWARDING_COMMANDS
+            and _has_gh_help_flag(arguments)
+        )
+
+
+def _names_gh_help_subject(line: list[str]) -> bool:
+    """What `gh help` is asked about, read as a command line of its own: gh itself, a help topic, or one of gh's own
+    commands. An option may change what it reads, so a line with one never counts."""
+    arguments = line[1:]
+    readings = _list_gh_word_readings(line, _names_gh_command)
+    is_topic = len(arguments) == 1 and arguments[0] in GH_HELP_TOPICS
+    has_option = any(_is_option(argument) for argument in arguments)
+
+    return not has_option and (is_topic or all(_finds_gh_command(line, words, stop) for words, stop in readings))
+
+
+def _finds_gh_command(argv: list[str], words: tuple[int, ...], stop: int) -> bool:
+    """Whether finding ended on one of gh's own commands: on the last word, or on a command that takes no
+    subcommand, so the next word is its argument. A word after gh itself or a command group may name an alias, an
+    extension, or a subcommand newer than the list."""
+    command = _name_gh_command([argv[index] for index in words])
+    stops_on_word = stop < len(argv) and argv[stop] != OPTION_END
+    is_group = not command or command in GH_SUBCOMMANDS
+
+    return not stops_on_word or not is_group
+
+
+def _has_gh_help_flag(arguments: list[str]) -> bool:
+    """Whether `--help` stands as a flag in a command's words, before `--`. The flag parser gives an option that
+    takes a value the next word whatever it looks like, and a short group such as `-ch` may end in one, so only the
+    first word, a word that is not an option, or a long option with its value attached before `--help` keeps it a
+    flag. `--help=<value>` anywhere may turn it off, since an option before `--` may take `--` as its value and
+    leave the words after it to the flag parser."""
+    end = arguments.index(OPTION_END) if OPTION_END in arguments else len(arguments)
+    flags = [index for index in range(end) if arguments[index] == GH_HELP_OPTION]
+    sets_help_value = any(argument.startswith(GH_HELP_VALUE_PREFIX) for argument in arguments)
+
+    return not sets_help_value and any(index == 0 or not _may_take_gh_value(arguments[index - 1]) for index in flags)
+
+
+def _may_take_gh_value(word: str) -> bool:
+    has_attached_value = word.startswith(LONG_OPTION_PREFIX) and GH_OPTION_VALUE_SEPARATOR in word
+
+    return _is_option(word) and word != GH_HELP_OPTION and not has_attached_value
+
+
+def _list_gh_option_steps(option: str, is_top_level: bool) -> tuple[int, ...]:
     """An option that may take the next word as its value may be read both ways, as cobra reads an option it does
-    not know; a repository option always takes it."""
+    not know; a repository option always takes it. Where gh finds commands it defines `--help` as a switch at every
+    level and `--version` at the top level only, and `-h` nowhere, so `-h` may take a word too."""
+    switches = GH_TOP_SWITCH_OPTIONS if is_top_level else GH_SWITCH_OPTIONS
     is_bare = option.startswith(LONG_OPTION_PREFIX) or len(option) == GH_SHORT_OPTION_LENGTH
-    may_take_value = is_bare and GH_OPTION_VALUE_SEPARATOR not in option and option not in GH_SWITCH_OPTIONS
+    may_take_value = is_bare and GH_OPTION_VALUE_SEPARATOR not in option and option not in switches
 
     if may_take_value:
         return GH_OPTION_STEPS[1:] if option in GH_REPOSITORY_OPTIONS else GH_OPTION_STEPS

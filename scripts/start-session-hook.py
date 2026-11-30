@@ -1,10 +1,9 @@
 #!/usr/bin/env python3
 """PreToolUse hook for starting another session.
 
-It denies a new session or proposal that names no model or effort, since a
-session started without them inherits the starting session's level instead
-of the work-type table's. When a session would start now while the computer
-is overloaded, it lets the start through without asking the user and adds the
+It does not check the model or effort a start names, since the user chose
+on 2026-11-30 not to block a start that leaves them out. When a session
+would start now while the computer is overloaded, it lets the start through without asking the user and adds the
 load to the session's context, using the load threshold the batch(1) command
 uses: a 1-minute load average above 1.5 times the CPU count. When the hook
 cannot finish its own judgment it refuses the start, and its settings entry
@@ -50,21 +49,12 @@ _EVENT_KEY = "hook_event_name"
 _TOOL_NAME_KEY = "tool_name"
 _TOOL_INPUT_KEY = "tool_input"
 _HOOK_OUTPUT_KEY = "hookSpecificOutput"
-_DECISION_KEY = "permissionDecision"
-_DECISION_REASON_KEY = "permissionDecisionReason"
 _CONTEXT_KEY = "additionalContext"
-_DECISION_DENY = "deny"
 _PROPOSAL_KEY = "proposal_id"
 _TITLE_KEY = "title"
 _INITIATION_KEY = "initiation"
-_LEVEL_KEYS = ("model", "effort")
 _CARD_ONLY_INITIATION = "own_initiative"
 _LOAD_FACTOR = 1.5
-_LEVEL_REASON = (
-    "Set {missing} from the work-type table in the decisions-and-collaboration skill "
-    "(\"Model and effort for runs you start\"), using the highest row any part of the work needs. "
-    "A session started without them inherits this session's level."
-)
 _USE_WORKTREE_KEY = "use_worktree"
 _CWD_KEY = "cwd"
 _SESSION_KEY = "session_id"
@@ -123,15 +113,7 @@ def decide(
     cwd: str | None = None,
     session_id: str | None = None,
 ) -> dict[str, str] | None:
-    missing = _list_missing_levels(tool_input)
-
-    if missing:
-        return {
-            _DECISION_KEY: _DECISION_DENY,
-            _DECISION_REASON_KEY: _LEVEL_REASON.format(missing=" and ".join(f"`{key}`" for key in missing)),
-        }
-    else:
-        return _decide_folder_and_load(tool_input, load, _judge_shared_folder(tool_input, cwd, session_id))
+    return _decide_folder_and_load(tool_input, load, _judge_shared_folder(tool_input, cwd, session_id))
 
 
 def _decide_folder_and_load(
@@ -191,13 +173,6 @@ def _read_shared_folder(tool_input: dict[str, Any], cwd: str | None) -> Path | N
         return Path(cwd).resolve()
     else:
         return None
-
-
-def _list_missing_levels(tool_input: dict[str, Any]) -> list[str]:
-    if _is_proposal_start(tool_input):
-        return []
-    else:
-        return [key for key in _LEVEL_KEYS if not tool_input.get(key)]
 
 
 def _is_proposal_start(tool_input: dict[str, Any]) -> bool:

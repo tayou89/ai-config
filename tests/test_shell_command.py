@@ -34,9 +34,11 @@ from shell_command import (  # noqa: E402
     DYNAMIC_PLACEHOLDER,
     CommandExpander,
     GhAliasReadError,
+    GitCommand,
     ShellDefinitions,
     expand_shell_command,
     list_gh_command_readings,
+    parse_git_command,
     read_gh_alias,
 )
 
@@ -300,10 +302,20 @@ EVERY_RUN_CASES: dict[str, tuple[str, list[list[str]]]] = {
     ),
 }
 GH_READING_CASES: dict[str, tuple[list[str], list[list[int]]]] = {
-    "an unknown option before the command is read both ways": (["gh", "-b", "x", "pr", "merge"], [[2, 3], [3, 4]]),
+    "an unknown option before the command is read both ways": (
+        ["gh", "-b", "x", "pr", "merge"],
+        [[2, 3], [2, 4], [3, 2], [3, 4]],
+    ),
     "the repository option inside the command path": (["gh", "pr", "-R", "o/r", "merge"], [[1, 4]]),
     "an attached value takes no word": (["gh", "pr", "--repo=o/r", "merge"], [[1, 3]]),
     "a switch takes no word": (["gh", "--help"], [[]]),
+    "gh defines no -h where it finds commands": (["gh", "-h", "repo", "view"], [[2], [2, 3], [3], [3, 2]]),
+    "--version is a switch only at the top level": (["gh", "--version", "pr", "view"], [[2], [2, 3]]),
+    "each level reads the earlier options again": (
+        ["gh", "--version", "repo", "create", "review-probe", "--help"],
+        [[2, 3], [2, 4]],
+    ),
+    "--version below the top level is read both ways": (["gh", "pr", "--version", "view", "merge"], [[1, 3], [1, 4]]),
     "the words after the path are not read": (["gh", "pr", "view", "--json", "x", "3"], [[1, 2]]),
 }
 
@@ -360,6 +372,16 @@ class DynamicWordTest(unittest.TestCase):
                 last = expand_shell_command(command, WORK_DIRECTORY, NO_CONFIG_DIRECTORY)[-1]
 
                 self.assertEqual(last.is_dynamic_word(1), expected)
+
+
+class GitOptionTest(unittest.TestCase):
+    def test_an_empty_folder_option_keeps_the_folder_git_runs_in(self) -> None:
+        """Git reads `-C ""` as the folder it already runs in, so an alias there stays readable (Git-side review,
+        2026-12-01)."""
+        self.assertEqual(
+            parse_git_command(["git", "-C", "", "zz"], WORK_DIRECTORY),
+            GitCommand("zz", [], [], {}, WORK_DIRECTORY, 3),
+        )
 
 
 class GhAliasReadingTest(unittest.TestCase):
