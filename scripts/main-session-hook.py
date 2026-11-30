@@ -75,9 +75,11 @@ import json
 import os
 import sys
 from dataclasses import dataclass
+from functools import lru_cache, partial
 from pathlib import Path
 from typing import Any
 
+from handed_decisions import describe_handed_failure, make_handed_notice
 from hook_failure import FailurePolicy, run_hook
 from project_rules import list_not_main_role_titles, list_role_titles
 from session_lineage import (
@@ -195,6 +197,7 @@ class _Lead:
 
     role_notice: str
     tool_notice: str
+    is_main: bool
 
 
 @dataclass(frozen=True)
@@ -251,11 +254,30 @@ def _make_turn_notice(hook_input: dict[str, Any]) -> str | None:
         if transcript is not None and reading is not None:
             lines.extend(_list_size_notices(hook_input, reading))
             lines.extend(_list_skill_notices(transcript))
+        if lead.is_main:
+            lines.extend(_list_handed_notices(hook_input))
         return " ".join(lines)
     elif reading is not None and _is_possibly_past_threshold(reading.size):
         return _make_context_notice(hook_input, reading)
     else:
         return None
+
+
+def _list_handed_notices(hook_input: dict[str, Any]) -> list[str]:
+    """Auxiliary to the role sentence, so any failure of its own gives the failure sentence and keeps the rest."""
+    try:
+        session_id = hook_input.get(_SESSION_ID_KEY)
+        folder = _get_session_folder(hook_input)
+        today = datetime.date.today()
+        notice = (
+            make_handed_notice(partial(_find_settings_root, folder), session_id, _get_config_directory(), today)
+            if isinstance(session_id, str) and session_id
+            else None
+        )
+
+        return [notice] if notice is not None else []
+    except Exception as error:
+        return [describe_handed_failure(error)]
 
 
 def _make_context_notice(hook_input: dict[str, Any], reading: _ContextReading) -> str | None:
@@ -304,11 +326,13 @@ def _read_lead(hook_input: dict[str, Any]) -> _Lead | None:
         return _Lead(
             role_notice=_ROLE_NOTICE.format(count=count, noun="session" if count == 1 else "sessions"),
             tool_notice=_TOOL_NOTICE,
+            is_main=True,
         )
     elif _is_role_session(record, title, folder, is_set_apart):
         return _Lead(
             role_notice=_ROLE_SESSION_NOTICE.format(title=title),
             tool_notice=_ROLE_TOOL_NOTICE,
+            is_main=False,
         )
     else:
         return None
@@ -492,8 +516,11 @@ def _read_settings_files(folder: Path) -> list[dict[str, Any]]:
     return [_read_json_object(path) for path in paths]
 
 
+@lru_cache(maxsize=None)
 def _find_settings_root(folder: Path) -> Path:
-    """The folder whose `.claude` settings apply: the original checkout's root for a worktree, as the app reads it."""
+    """The folder whose `.claude` settings apply: the original checkout's root for a worktree, as the app reads it.
+
+    Kept for the process, so the size sentence and the handed-decision check share one Git reading of a turn."""
     root = find_repository_root(folder)
     original = read_original_checkout(root) if root is not None else None
 

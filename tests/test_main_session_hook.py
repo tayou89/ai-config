@@ -9,6 +9,7 @@ nothing on this computer is read.
 
 from __future__ import annotations
 
+import datetime
 import json
 import os
 import subprocess
@@ -79,6 +80,8 @@ PAST_TEXT = "past the 85% context threshold"
 BELOW_TEXT = "below the 85% context threshold"
 WRITING_TOOLS = ("Edit", "Write", "NotebookEdit", "Monitor", "mcp__terminal__run_in_terminal")
 GIT_VARIABLE_PREFIX = "GIT_"
+HANDED_TEXT = "handed on (맡김) for more than a day"
+HANDED_FAILURE_TEXT = "could not finish"
 GIT_SETTINGS = ("-c", "user.name=Test", "-c", "user.email=test@example.com")
 
 
@@ -722,6 +725,66 @@ class MainSessionHookTest(unittest.TestCase):
 
         self.assertEqual((result.returncode, result.stdout), (1, ""))
         self.assertIn("main-session-hook:", result.stderr)
+
+    def test_main_session_is_told_of_decision_rows_handed_on_more_than_a_day_ago(self) -> None:
+        self._write_main_with_child()
+        self._write_transcript(make_usage_record(FIRST_REQUEST_TOKENS))
+        self._write_overdue_notes_index()
+        context = self._read_handed_turn_context(MAIN_SESSION, MAIN_SESSION)
+
+        self.assertTrue(context.startswith(NOTICE_TAG))
+        self.assertIn(HANDED_TEXT, context)
+
+    def test_terminal_main_session_is_told_of_handed_rows(self) -> None:
+        self._write_transcript(make_prompt_record("설정을 정리합니다."))
+        self._write_briefed_transcript("child", make_starter_brief(TERMINAL_MAIN_SESSION))
+        self._write_overdue_notes_index()
+
+        self.assertIn(HANDED_TEXT, self._read_handed_turn_context(None, TERMINAL_MAIN_SESSION))
+
+    def test_role_session_is_not_told_of_handed_rows(self) -> None:
+        self._write_record(MAIN_SESSION, title=MANAGEMENT_ROLE)
+        self._write_record(CHILD_SESSION, spawned_from=MAIN_SESSION, title=DEVELOPMENT_ROLE)
+        self._write_rules(AGENTS_FILE, ROLE_LIST)
+        self._write_transcript(make_usage_record(FIRST_REQUEST_TOKENS))
+        self._write_overdue_notes_index()
+        context = self._read_handed_turn_context(CHILD_SESSION, CHILD_SESSION)
+
+        self.assertTrue(context.startswith(ROLE_NOTICE_TAG))
+        self.assertNotIn(HANDED_TEXT, context)
+
+    def test_new_master_that_started_none_yet_gets_no_handed_rows(self) -> None:
+        self._write_record(MAIN_SESSION)
+        self._write_transcript(make_usage_record(FIRST_REQUEST_TOKENS))
+        self._write_overdue_notes_index()
+        output = self._run_hook(MAIN_SESSION, {EVENT_KEY: USER_PROMPT_SUBMIT, "session_id": MAIN_SESSION})
+
+        self.assertNotIn(HANDED_TEXT, output)
+
+    def test_handed_check_failure_keeps_the_role_and_size_sentences(self) -> None:
+        self._write_main_with_child()
+        self._write_transcript(make_usage_record(FIRST_REQUEST_TOKENS))
+        self._write_overdue_notes_index()
+        (self._claude_home / "handed-decisions-notice").write_text("not a folder", encoding=ENCODING)
+        context = self._read_handed_turn_context(MAIN_SESSION, MAIN_SESSION)
+
+        self.assertIn("started 1 other session and", context)
+        self.assertIn(SIZE_TEXT, context)
+        self.assertIn(HANDED_FAILURE_TEXT, context)
+
+    def _read_handed_turn_context(self, host_session: str | None, session_id: str) -> str:
+        output = self._run_hook(host_session, {EVENT_KEY: USER_PROMPT_SUBMIT, "session_id": session_id})
+
+        return str(json.loads(output)["hookSpecificOutput"]["additionalContext"])
+
+    def _write_overdue_notes_index(self) -> None:
+        handed_on = datetime.date.today() - datetime.timedelta(days=2)
+        index = self._home / "Documents" / "session-notes" / self._project.name / "INDEX.md"
+        header = "| 정한 날 | 사용자 말과 날짜 | 맡은 세션 | 상태 | 하는 곳 |\n| --- | --- | --- | --- | --- |"
+        row = f'| 11-29 | "네" | 깃 가지 정리 | 맡김 {handed_on:%m-%d} | 보고서 |'
+
+        index.parent.mkdir(parents=True)
+        index.write_text(f"## 결정\n\n{header}\n{row}\n", encoding=ENCODING)
 
     def _write_main_with_child(self) -> None:
         self._write_record(MAIN_SESSION)
