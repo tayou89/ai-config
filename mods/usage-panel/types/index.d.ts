@@ -336,6 +336,7 @@ declare module 'claude-code' {
       pendingCodexEstimate: Shaped<WorkEstimate | null>
       reservedCodexEstimates: Shaped<CodexReservations>
       workTick: Shaped<number>
+      signedIn: Shaped<string>
     }
   }
 }

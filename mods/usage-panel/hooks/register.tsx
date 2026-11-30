@@ -277,7 +277,13 @@ const reservedCodexEstimates = atom(
 )
 // Bumped twice a minute while work runs, so its minutes left redraw.
 const workTick = atom({ plugin: 'usage-panel', key: 'workTick' } as const, 0, { shape: 'work-tick-1' })
+// The account the session is signed in with and how, as the status line had it.
+const signedIn = atom({ plugin: 'usage-panel', key: 'signedIn' } as const, '', { shape: 'signed-in-1' })
 const WORK_TICK_MS = 30 * 1000
+// Narrower than this, a terminal band shows figures without bars, a line apiece.
+const COMPACT_COLUMNS = 60
+// Said after the clock time the week runs out at, at its pace so far.
+const RUNS_OUT_LABEL = '다 씀'
 const WEEK_LIMIT = 'seven_day'
 const PERCENT_SHOWN_MIN = 0.1
 const WORK_FOLDER = 'Library/Application Support/usage-panel/work'
@@ -1110,12 +1116,17 @@ const local = (ms: number, offset: number) => {
   }
 }
 
-const resetAt = (iso: string | undefined, now: number, offset: number) => {
-  const at = iso ? Date.parse(iso) : NaN
-  if (Number.isNaN(at)) return ''
+// A clock time that names its weekday once it falls on another day.
+const dayClock = (at: number, now: number, offset: number): string => {
   const when = local(at, offset)
 
   return when.dayKey === local(now, offset).dayKey ? when.hm : `${when.weekday} ${when.hm}`
+}
+
+const resetAt = (iso: string | undefined, now: number, offset: number): string => {
+  const at = iso ? Date.parse(iso) : NaN
+
+  return Number.isNaN(at) ? '' : dayClock(at, now, offset)
 }
 
 const timeLeft = (iso: string | undefined, now: number) => {
@@ -2867,6 +2878,45 @@ async function registerEstimateTool($: EngineInterface): Promise<void> {
   }
 }
 
+// How the session signs in: a variable that overrides the login wins, as it
+// does in Claude Code; else the login record's subscription.
+async function signInMethod($: EngineInterface, isSubscription: boolean): Promise<string> {
+  if (await $.env.get('CLAUDE_CODE_USE_BEDROCK')) {
+    return 'Bedrock'
+  } else if (await $.env.get('CLAUDE_CODE_USE_VERTEX')) {
+    return 'Vertex'
+  } else if (await $.env.get('CLAUDE_CODE_USE_FOUNDRY')) {
+    return 'Foundry'
+  } else if (await $.env.get('ANTHROPIC_API_KEY')) {
+    return 'API'
+  } else {
+    return isSubscription ? '구독' : ''
+  }
+}
+
+// The engine refuses a person's mod the account (identity() answers deny), so
+// the login record on disk names the email, as the status line read it. Only
+// its oauthAccount entry counts: the file holds other projects' records too.
+async function loadSignedIn($: EngineInterface): Promise<void> {
+  const configFolder = await $.env.get('CLAUDE_CONFIG_DIR')
+  const home = (await $.env.get('HOME')) ?? ''
+  const recordPath = configFolder ? `${configFolder.replace(/\/[^/]*\/?$/, '')}/.claude.json` : `${home}/.claude.json`
+  const record = (await $.fs.exists(recordPath)) ? await $.fs.read(recordPath).catch(() => '') : ''
+  // The entry holds one level of nested flags, so the match allows one level.
+  const login = /"oauthAccount"\s*:\s*\{(?:[^{}]|\{[^{}]*\})*\}/.exec(record)?.[0] ?? ''
+  const email = /"emailAddress"\s*:\s*"([^"]+)"/.exec(login)?.[1] ?? ''
+  const how = await signInMethod($, /"billingType"\s*:\s*"stripe_subscription"/.test(login))
+
+  await update($, signedIn, () => [email, how ? `(${how})` : ''].filter(Boolean).join(' '))
+}
+
+// A model id as people say it: claude-opus-5-5 reads Opus 5.5.
+function modelName(id: string): string {
+  const [, family, version] = /^claude-([a-z]+)-(\d+(?:-\d)?)(?:-\d{8})?(?:\[.*\])?$/.exec(id) ?? []
+
+  return family && version ? `${family.charAt(0).toUpperCase()}${family.slice(1)} ${version.replace('-', '.')}` : id
+}
+
 export const register: Register = on => {
   // Set by session.start, which runs again on every reload.
   let recounter: (() => Promise<void>) | undefined
@@ -2889,6 +2939,7 @@ export const register: Register = on => {
     const isReload = await read($, loaded)
 
     await $.command.register({ name: 'usage-panel', description: '사용량 패널을 엽니다' })
+    await loadSignedIn($)
 
     const zone = await $.process.run(['date', '+%z']).catch(() => undefined)
     const m = /^([+-])(\d{2})(\d{2})/.exec(zone?.stdout.trim() ?? '')
@@ -3330,6 +3381,14 @@ export const register: Register = on => {
     return { text: '사용량 패널을 열었어요.' }
   })
 
+  // While the band carries everything, the status line it repeats stays hidden;
+  // the setting stays, so the line comes back whenever this mod does not load.
+  on('ui.render', { component: 'StatusLine' }, ($, e) => {
+    const { Box } = $.ui.resolve(e)
+
+    return <Box />
+  })
+
   on('ui.render', { component: 'AbovePrompt' }, async ($, e, next) => {
     if (e.props.hasSurvey) return next(e)
     // Read so the cache's minutes redraw while it nears its end.
@@ -3337,7 +3396,9 @@ export const register: Register = on => {
 
     const table = $.ui.resolve(e)
     const { Box, Text, Button } = table
-    const Svg = 'Svg' in table ? table.Svg : undefined
+    // Every surface's table names every element, so the terminal's holds an
+    // Svg too that draws nothing: the surface, not the table, says what draws.
+    const Svg = e.surface !== 'terminal' && 'Svg' in table ? table.Svg : undefined
     const now = await $.clock.now()
     const offset = await read($, tzOffset)
     const state = await read($, live)
@@ -3354,9 +3415,17 @@ export const register: Register = on => {
       part => part.count > 0,
     )
     const cached = cacheView(await read($, cache), state.contextTokens, now, offset)
+    const account = await read($, signedIn)
+    const lastTurn = (await read($, turns)).at(-1)
+    // The last reply's model and effort; before any reply, the session's model alone.
+    const lastModel = lastTurn?.model ?? (await $.session.model().catch(() => ''))
+    const claudeSetting = { model: modelName(lastModel), effort: lastTurn?.effort }
 
+    // On a phone-wide terminal the numbers carry the reading alone, so each
+    // line keeps its name and figures together instead of breaking around a bar.
+    const isCompact = e.surface === 'terminal' && e.props.bodyColumns < COMPACT_COLUMNS
     const gauge = (percent: number, alt: string, level: Level, elapsed?: number, isDim = false) =>
-      Svg ? (
+      isCompact ? null : Svg ? (
         <Svg
           source={ringSvg(percent, 14, isDim ? DIM_HEX : LEVEL_HEX[level], elapsed)}
           alt={alt}
@@ -3436,7 +3505,14 @@ export const register: Register = on => {
       const isWorking = isCodexWorkActive(work) || (maker === 'claude' && work.finishedAt === undefined)
 
       return (
-        <Box key={`work-${maker}`} flexDirection="row" alignItems="center" alignSelf="center" gap="xs">
+        <Box
+          key={`work-${maker}`}
+          flexDirection="row"
+          flexWrap={isCompact ? 'wrap' : 'nowrap'}
+          alignItems="center"
+          alignSelf="center"
+          gap="xs"
+        >
           {isWorking ? (
             spinner()
           ) : isDone ? (
@@ -3498,7 +3574,7 @@ export const register: Register = on => {
           {warning && Svg ? <Svg source={HOURGLASS_SVG} alt="runs out at" width={11} height={11} /> : null}
           {warning ? (
             <Text size="caption" color={LEVEL_KEY.high}>
-              {Svg ? warning : `⧗${warning}`}
+              {Svg ? warning : ` ${warning} ${RUNS_OUT_LABEL} `}
             </Text>
           ) : null}
           {after ? (
@@ -3594,6 +3670,13 @@ export const register: Register = on => {
             </Text>
           </Box>
         )}
+        {account ? (
+          <Box key="account" flexDirection="row" alignItems="center" alignSelf="center" gap="xs">
+            <Text size="caption" dimColor>
+              {account}
+            </Text>
+          </Box>
+        ) : null}
         {heavy && (
           <Box flexDirection="row" alignItems="center" alignSelf="center" flexGrow={1} justifyContent="flex-end">
             <Text size="caption" wrap="truncate-end">
@@ -3611,11 +3694,12 @@ export const register: Register = on => {
     const limitItems = (prefix: string, limits: readonly Limit[], at: number | undefined) => {
       const isOld = isReadingOld(at, now)
       const asOf = at === undefined ? '' : local(at, offset).hm
-      const afterText = (l: Limit): string => (l.kind === WEEK_LIMIT ? '' : `↻${resetAt(l.resetsAt, now, offset)}`)
+      const afterText = (l: Limit): string =>
+        l.kind === WEEK_LIMIT && isCompact ? '' : `↻${resetAt(l.resetsAt, now, offset)}`
 
       return limits.map(l => {
         const p = isOld ? undefined : pace(l, now)
-        const full = p?.fullAt !== undefined ? local(p.fullAt, offset).hm : ''
+        const full = p?.fullAt !== undefined ? dayClock(p.fullAt, now, offset) : ''
         const after = isOld ? `·${asOf} 기준` : afterText(l)
 
         return item(
@@ -3683,20 +3767,31 @@ export const register: Register = on => {
     ) : null
     const claudeWorkItem = workItem('claude')
     const contextItem = item('context', state.contextPercent ?? 0, 'Context', '', contextLevel(state.contextPercent ?? 0))
+    const claudeSettingItem = claudeSetting.model ? (
+      <Box key="claude-setting" flexDirection="row" alignItems="center" alignSelf="center" gap="xs">
+        <Text size="caption">
+          <Text bold>{claudeSetting.model}</Text>
+          {claudeSetting.effort ? ` ${claudeSetting.effort}` : ''}
+        </Text>
+      </Box>
+    ) : null
     const usageLine = (
       <Box key="usage" flexDirection="row" flexWrap="wrap" alignItems="center" columnGap="md">
         {mark('claude-mark', CLAUDE_SVG, CLAUDE_NAME)}
         {limitItems('', state.limits, state.limitsAt)}
-        {claudeWorkItem ? contextItem : null}
-        {lineEnd('usage-end', claudeWorkItem ?? contextItem, 'details')}
+        {claudeWorkItem || claudeSettingItem ? contextItem : null}
+        {claudeSettingItem && claudeWorkItem ? claudeSettingItem : null}
+        {lineEnd('usage-end', claudeWorkItem ?? claudeSettingItem ?? contextItem, 'details')}
       </Box>
     )
 
     return (
       <Box flexDirection="column" rowGap="xs">
-        {placeLine}
+        {/* A short phone screen scrolls the band from its top: the limits go first there. */}
+        {isCompact ? null : placeLine}
         {usageLine}
         {codexLine}
+        {isCompact ? placeLine : null}
       </Box>
     )
   })
@@ -3943,7 +4038,7 @@ export const register: Register = on => {
   on('ui.render', { component: 'Pane', requestId: PANE }, async ($, e) => {
     const table = $.ui.resolve(e)
     const { Box, Text, Button } = table
-    const Svg = 'Svg' in table ? table.Svg : undefined
+    const Svg = e.surface !== 'terminal' && 'Svg' in table ? table.Svg : undefined
     const now = await $.clock.now()
     const offset = await read($, tzOffset)
     const state = await read($, live)
@@ -3951,6 +4046,7 @@ export const register: Register = on => {
     const past = await read($, history)
     const status = await read($, recount)
     const codexState = await read($, codex)
+    const sessionStart = (await $.session.usage().catch(() => undefined))?.startedAt
     const isClaudeLimitsOld = isReadingOld(state.limitsAt, now)
     const claudeAsOf = state.limitsAt === undefined ? '' : local(state.limitsAt, offset).hm
     const isCodexLimitsOld = isReadingOld(codexState.limitsAt, now)
@@ -4288,6 +4384,16 @@ export const register: Register = on => {
               </Text>
               <Text size="caption" dimColor>
                 요금제엔 청구 안 됨
+              </Text>
+            </Box>
+          )}
+          {sessionStart !== undefined && (
+            <Box flexDirection="column">
+              <Text size="footnote" bold>
+                {duration(now - sessionStart)}
+              </Text>
+              <Text size="caption" dimColor>
+                {`${dayClock(sessionStart, now, offset)} 시작`}
               </Text>
             </Box>
           )}
