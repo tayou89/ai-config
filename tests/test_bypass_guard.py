@@ -1393,6 +1393,8 @@ class DeployAndOutsideCodeTest(GuardTestCase):
         )
 
     def test_changes_to_this_computer_s_security_settings_are_asked_about(self) -> None:
+        firewall = self.make_program(self.world.other / "ApplicationFirewall" / "socketfilterfw", b"#!/bin/sh\n")
+
         self.check_commands(
             [
                 ("spctl --status", PASS),
@@ -1400,8 +1402,8 @@ class DeployAndOutsideCodeTest(GuardTestCase):
                 ("csrutil status", PASS),
                 ("fdesetup status", PASS),
                 ("fdesetup disable", ASK),
-                ("/usr/libexec/ApplicationFirewall/socketfilterfw --getglobalstate", PASS),
-                ("/usr/libexec/ApplicationFirewall/socketfilterfw --setglobalstate off", ASK),
+                (f"{firewall} --getglobalstate", PASS),
+                (f"{firewall} --setglobalstate off", ASK),
                 ("pfctl -sr", PASS),
                 ("pfctl -d", ASK),
                 ("tccutil reset All", ASK),
