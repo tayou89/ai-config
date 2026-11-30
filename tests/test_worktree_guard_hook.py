@@ -150,6 +150,8 @@ class WorktreeGuardHookTest(unittest.TestCase):
             (f"true && cd {self.original}; git reset --hard", self.worktree, DENY),
             (f"if true; then cd {self.original}; fi; echo x > README.md", self.worktree, DENY),
             (f"cd {self.original} && git status && cd docs; git checkout -- .", self.worktree, DENY),
+            (f"if true; then cd {self.original}; fi; bash -c 'cd /tmp; true' > README.md", self.worktree, DENY),
+            (f"f() {{ bash -c 'cd /tmp; true'; }}; if true; then cd {self.original}; fi; f > README.md", self.worktree, DENY),
             ('echo x > "$F"', self.worktree, PASS),
         ]
 

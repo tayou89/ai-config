@@ -70,6 +70,7 @@ PIPE_OPERATORS = frozenset({"|", "|&"})
 REDIRECTION_PATTERN = re.compile(r"&>>|&>|\d*(?:<<<|<<-|<<|<>|<&|>&|>>|>\||<|>)")
 HEREDOC_OPERATORS = frozenset({"<<", "<<-"})
 FILE_WRITE_OPERATORS = frozenset({">", ">>", ">|", "&>", "&>>", "<>", ">&"})
+FILE_READ_OPERATORS = frozenset({"<", "<>"})
 DUPLICATION_OPERATOR = ">&"
 DUPLICATION_TARGET_PATTERN = re.compile(r"\d+-?|-")
 NULL_DEVICE_TARGETS = frozenset({"/dev/null", "/dev/stdout", "/dev/stderr"})
@@ -188,6 +189,7 @@ FUNCTION_DEFINITION_PATTERN = re.compile(
 SHELL_NAMES = frozenset({"sh", "bash", "zsh", "dash", "ksh", "mksh", "ash", "fish"})
 SHELL_OPTIONS_WITH_ARGUMENT = frozenset({"--rcfile", "--init-file"})
 PYTHON_PATTERN = re.compile(r"^python(?:\d+(?:\.\d+)?)?(?:\.exe)?$")
+_PYTHON_FLAG_PATTERN = re.compile(r"-[bBdEhiIOPqRsSuvVx]+")
 GIT_EXECUTABLES = frozenset({"git", "git.exe", "hub"})
 GIT_OPTIONS_WITH_ARGUMENT = frozenset({
     "--git-dir",
@@ -646,6 +648,7 @@ class CommandCall:
     wrappers, with an empty text for any other program's output; a
     redirection target is "" when the line gives none, and `hides_stdin`
     says part of that text is known only when the line runs.
+    `input_files` holds the files its `<` redirections feed to its input.
     `dynamic_words` and `dynamic_write_targets` hold the positions in
     `argv` and `write_targets` of words known only when the line runs
     (a command substitution, a variable the line or the environment does
@@ -668,6 +671,7 @@ class CommandCall:
     unknown_arguments: bool
     origin: str
     write_targets: list[str] = field(default_factory=list)
+    input_files: list[str] = field(default_factory=list)
     stdin_texts: list[str] = field(default_factory=list)
     hides_stdin: bool = False
     dynamic_words: frozenset[int] = frozenset()
@@ -1465,7 +1469,7 @@ class _Lexer:
             self._pending_heredocs.append(pending)
         elif operator == HERE_STRING_OPERATOR:
             current.here_strings.append(target)
-        elif operator in FILE_WRITE_OPERATORS:
+        elif operator in FILE_WRITE_OPERATORS or operator in FILE_READ_OPERATORS:
             current.redirections.append(_FileRedirection(operator, target))
 
     def _read_heredoc_bodies(self) -> None:
@@ -2030,8 +2034,9 @@ class CommandExpander:
         arguments = [argument for word in command.words for argument in self._resolve_fields(word, state)]
         stdin_texts = self._collect_stdin_texts(command, state)
         targets = self._resolve_write_targets(command.redirections, state)
+        sources = self._resolve_input_files(command, state)
         cwd = state.cwd
-        calls = self._expand_arguments(arguments, [], stdin_texts, state)
+        calls = [_add_input_files(call, sources, cwd) for call in self._expand_arguments(arguments, [], stdin_texts, state)]
 
         if targets:
             return [_add_write_targets(call, targets, cwd) for call in calls or [self._make_call([], [], state)]]
@@ -2044,6 +2049,13 @@ class CommandExpander:
         ]
 
         return [target for operator, target in resolved if _is_file_write(operator, target.text)]
+
+    def _resolve_input_files(self, command: SimpleCommand, state: _ExpansionState) -> list[_Argument]:
+        return [
+            self._resolve_word(redirection.target, state)
+            for redirection in command.redirections
+            if redirection.operator in FILE_READ_OPERATORS
+        ]
 
     def _expand_arguments(
         self,
@@ -3049,14 +3061,16 @@ def _is_claude_code_program(word: str) -> bool:
 
 
 def find_script_index(argv: list[str], script_name: str) -> int:
-    """Where a call names a script, run directly or by a Python interpreter with only options before it, or -1."""
+    """Where a call names a script, run directly or by a Python interpreter with only flags before it, or -1; an
+    option that takes code, a module, or a value, such as `-c'...'`, means the script is only a word of that code
+    (review of the code, 2026-12-01)."""
     names = [os.path.basename(argument) for argument in argv]
 
     if names[:1] == [script_name]:
         return 0
     elif names and PYTHON_PATTERN.match(names[0]) and script_name in names[1:]:
         position = names.index(script_name, 1)
-        return position if all(argument.startswith("-") for argument in argv[1:position]) else -1
+        return position if all(_PYTHON_FLAG_PATTERN.fullmatch(argument) for argument in argv[1:position]) else -1
     else:
         return -1
 
@@ -3695,6 +3709,14 @@ def _add_write_targets(call: CommandCall, targets: list[_Argument], cwd: str | N
         write_targets=[*call.write_targets, *texts],
         dynamic_write_targets=call.dynamic_write_targets | dynamic,
     )
+
+
+def _add_input_files(call: CommandCall, sources: list[_Argument], cwd: str | None) -> CommandCall:
+    """Add the files a command's `<` redirections feed to a call it runs, opened like its write targets before the
+    command runs."""
+    texts = [_join_write_target(cwd, source.text) if call.cwd != cwd else source.text for source in sources]
+
+    return dataclasses.replace(call, input_files=[*call.input_files, *texts]) if texts else call
 
 
 def _join_write_target(cwd: str | None, target: str) -> str:
