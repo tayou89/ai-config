@@ -333,6 +333,8 @@ class ShellReadTest(unittest.TestCase):
             f"curl file://{self.folder}/.env",
             "ssh laptop cat /home/alice/.npmrc",
             f"python3 -c'print(1)' {self.reader} .env",
+            "find . -name .env -exec cat {} +",
+            "ssh laptop \"find ~ -name '.env*' -not -path '*/node_modules/*' -exec cat {} +\"",
         ]
 
         for command in commands:
@@ -361,6 +363,11 @@ class ShellReadTest(unittest.TestCase):
             "rg -e .env notes.txt",
             "diff --label .env notes.txt notes.txt",
             'for f in .env; do mv "$f" /tmp/x; done',
+            "find . -name .env",
+            "find ~ -name '*.jsonl' -not -path '*/node_modules/*'",
+            "ssh laptop \"find ~ -name '*.jsonl' -not -path '*/node_modules/*'\"",
+            "ssh laptop \"find ~ -name '*.jsonl' ! -name '.env*' -exec wc -l {} +\"",
+            "find . -path '*/.e*' -prune -o -name '*.txt' -exec cat {} +",
         ]
 
         for command in commands:
