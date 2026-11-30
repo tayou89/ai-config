@@ -13,8 +13,6 @@ what it leaves.
 from __future__ import annotations
 
 import ast
-import dataclasses
-import fnmatch
 import functools
 import glob
 import itertools
@@ -32,7 +30,51 @@ from pathlib import Path
 from typing import Any, NamedTuple
 
 try:
-    from command_reading import FIND_PROGRAM, VALUE_SEPARATOR, is_reading_call
+    from command_calls import (
+        COPY_URL_PATTERN,
+        INNER_DEPTH,
+        IPV6_BRACKETS,
+        MODULE_OPTION,
+        PORT_SEPARATOR,
+        PYTHON_PROGRAM,
+        RUNNER_ORIGIN_PREFIX,
+        SSH_VALUE_LETTERS,
+        URL_PATTERN,
+        USER_SEPARATOR,
+        expand_calls,
+        expand_command,
+        is_known_app_launcher,
+        list_remote_texts,
+        read_command,
+        read_remote_command,
+        read_runner_words,
+        read_ssh_host,
+        read_windows_program,
+        reads_program_from_stdin,
+        reads_remote_program_input,
+        split_ssh_words,
+    )
+    from command_reading import (
+        CODE_INTERPRETERS,
+        FIND_PROGRAM,
+        REMOTE_ORIGIN_PREFIX,
+        RUN_TIME_FOLDER,
+        RUN_TIME_PREFIX,
+        URL_SCHEME_PATTERN,
+        is_distinctive_end,
+        is_hidden,
+        is_reading_call,
+        is_remote,
+        is_short_option,
+        is_unplaced_path,
+        join_cwd,
+        list_operands,
+        names_action,
+        normalize_interpreter,
+        read_inline_code,
+        read_interpreter,
+        read_program,
+    )
     from hook_failure import (
         OUTPUT_KEY,
         TOOL_INPUT_KEY,
@@ -44,7 +86,14 @@ try:
         judge_checks,
         run_hook,
     )
-    from secret_files import get_credential_reason, read_file_head
+    from secret_files import read_file_head
+    from secret_reads import (
+        KEYCHAIN_PROGRAM,
+        is_secret_file,
+        is_secret_variable_name,
+        names_secret_variable,
+        uses_secret,
+    )
     from shell_command import (
         ENV_NAME,
         GH_HELP_COMMAND,
@@ -52,15 +101,11 @@ try:
         SHEBANG,
         TEMP_DIRECTORY_VARIABLE,
         CommandCall,
-        CommandExpander,
         GitCommand,
-        ShellDefinitions,
-        expand_shell_command,
         find_script_index,
         is_gh_help_call,
         parse_git_command,
         read_embedded_tool,
-        read_text_file,
     )
 except Exception as error:
     IMPORT_ERROR: Exception | None = error
@@ -79,13 +124,11 @@ _MISSING_MODE = "missing"
 _DECISION_KEY = "permissionDecision"
 _REASON_KEY = "permissionDecisionReason"
 _PASS_DECISION = "pass"
-_COMMAND_TOOLS = frozenset({"Bash", "Monitor", "mcp__terminal__run_in_terminal"})
 _CODE_TOOL = "REPL"
 _CODE_KEY = "code"
 _INNER_CALL_PATTERN = re.compile(r"\$`|\$\(|\btools[.\[]|\b(?:file|write|edit)\(")
 _FILE_WRITE_TOOLS = frozenset({"Write", "Edit", "NotebookEdit"})
 _PATH_KEYS = ("file_path", "notebook_path")
-_COMMAND_KEY = "command"
 _CONTENT_KEYS = ("content", "new_string", "new_source")
 _CONFIG_DIRECTORY_VARIABLE = "CLAUDE_CONFIG_DIR"
 _DEFAULT_CONFIG_DIRECTORY = "~/.claude"
@@ -162,7 +205,6 @@ _SHELL_OPTION_OFF_PREFIX = "+"
 _LONG_HELP_OPTION = "--help"
 _VERSION_OPTION = "--version"
 _SHORTEST_LONG_PREFIX = 4
-_SHELL_EXPANSION_START = "$"
 _DELETE_PROGRAMS = frozenset({"rm", "rmdir", "unlink", "shred", "srm"})
 _WRITING_PROGRAMS = _DELETE_PROGRAMS | frozenset(
     {"mv", "touch", "mkdir", "chmod", "chown", "chflags", "truncate", "trash", "trash-put", "xattr"}
@@ -176,9 +218,6 @@ _RSYNC_DELETE_PREFIXES = ("--del", "--remov")
 _MOVING_PROGRAMS = _DELETE_PROGRAMS | frozenset({"mv", "trash", "trash-put"})
 _CODE_OPTIONS = frozenset({"-c", "-e", "-m", "--eval", "--command"})
 _PATH_SEPARATOR = "/"
-_RUN_TIME_FOLDER = os.path.join(os.sep, "folder-known-only-at-run-time")
-_RUN_TIME_PREFIX = _RUN_TIME_FOLDER + os.sep
-_WILDCARD_MARK = "*"
 _RUNNER_READ_ACTIONS: dict[str, frozenset[str]] = {
     "tmux": frozenset(
         {
@@ -506,25 +545,8 @@ _XDG_CONFIG_VARIABLE = "XDG_CONFIG_HOME"
 _GIT_SETTINGS_FOLDER = "git"
 _GIT_CONFIG_SUBCOMMAND = "config"
 _MIN_SECRET_VALUE_LENGTH = 8
-_PLAIN_VARIABLE_PATTERN = re.compile(r"\$\{[#!]?([A-Za-z_][A-Za-z0-9_]*)|\$([A-Za-z_][A-Za-z0-9_]*)")
 _FILE_PATTERN_START = re.compile(r"[*?\[{]")
 _SUBSTITUTION_PATTERN = re.compile(r"\$\(|`")
-_CODE_INTERPRETERS = frozenset({"python", "python3", "node", "perl", "ruby", "php", "deno", "bun", "osascript"})
-_INLINE_CODE_LETTERS: dict[str, frozenset[str]] = {
-    "python": frozenset("c"),
-    "python3": frozenset("c"),
-    "node": frozenset("ep"),
-    "bun": frozenset("ep"),
-    "perl": frozenset("eE"),
-    "ruby": frozenset("e"),
-    "php": frozenset("rBRE"),
-    "osascript": frozenset("e"),
-}
-_INLINE_CODE_LONG_OPTIONS = frozenset({"--eval", "--print"})
-_DENO_PROGRAM = "deno"
-_DENO_EVAL_ACTION = "eval"
-_VERSIONED_INTERPRETER_PATTERN = re.compile(r"(python|pypy|node|nodejs|perl|ruby|php)[\d.]*")
-_INTERPRETER_ALIASES = {"pypy": "python", "nodejs": "node"}
 _PYTHON_RUN_PATTERN = (
     r"\bsubprocess\b|create_subprocess_|\bos\.(?:system|popen|exec\w*|spawn\w*|posix_spawn\w*)\b|\bpty\.spawn\b"
 )
@@ -565,7 +587,6 @@ _HOME_MARK = "~"
 _NAMED_SETTINGS_PATTERN = re.compile(r"claude-hook-plugin|claude_desktop_config|CLAUDE_CONFIG_DIR", re.IGNORECASE)
 _UNREAD_PATH_CHARACTERS = frozenset("$\x60*?[{")
 _PARENT_FOLDER = ".."
-_HIDDEN_NAME_PREFIX = "."
 _EMPTY_PATH_PARTS = frozenset({"", "."})
 _INLINE_WRITE_PATTERN = re.compile(
     r"write|dump(?!s)|unlink|remove|rmtree|rename|replace|copy|move|symlink|chmod|truncate|mkdir|appendFile|['\"][wax]b?\+?['\"]"
@@ -777,95 +798,7 @@ _TOOL_USE_KEY = "tool_use_id"
 _AGENT_ID_KEY = "agent_id"
 _PROJECT_SETTINGS_PATTERN = re.compile(r"/\.claude/settings(\.local)?\.json$", re.IGNORECASE)
 _HOOK_DISABLING_WORDS = ("disableAllHooks", "defaultMode", '"hooks"', _BYPASS_MODE)
-_CONTENT_FREE_PROGRAMS = frozenset(
-    {
-        "ls",
-        "stat",
-        "file",
-        "test",
-        "[",
-        "[[",
-        "wc",
-        "du",
-        "echo",
-        "printf",
-        "touch",
-        "chmod",
-        "chown",
-        "basename",
-        "dirname",
-        "realpath",
-        "readlink",
-    }
-)
-_NAME_ONLY_GIT_ACTIONS = frozenset({"check-ignore", "ls-files", "status", "rm"})
-_SECRET_PRINTING_ACTIONS = (
-    ("gh", "auth", "token"),
-    ("op", "read"),
-    ("op", "item", "get"),
-    ("aws", "configure", "get"),
-    ("aws", "configure", "export-credentials"),
-    ("gcloud", "auth", "print-access-token"),
-    ("gcloud", "auth", "print-identity-token"),
-    ("git", "credential", "fill"),
-    ("npm", "token"),
-)
-_GH_AUTH_STATUS = ("gh", "auth", "status")
-_GH_TOKEN_OPTIONS = frozenset({"--show-token", "-t"})
-_KEYCHAIN_PROGRAM = "security"
-_KEYCHAIN_DUMP = "dump-keychain"
-_KEYCHAIN_LOOKUPS = frozenset({"find-generic-password", "find-internet-password"})
-_KEYCHAIN_PRINT_LETTERS = frozenset({"w", "g"})
-_ENVIRONMENT_LISTERS = frozenset({"printenv", "env", "set", "export", "declare", "typeset"})
-_SET_PROGRAM = "set"
-_EXPORT_PROGRAM = "export"
-_EXPORT_PRINT_OPTION = "-p"
-_SECRET_NAME_PARTS = frozenset(
-    {"TOKEN", "TOKENS", "SECRET", "SECRETS", "PASSWORD", "PASSWD", "CREDENTIAL", "CREDENTIALS", "AUTH"}
-)
-_SECRET_NAME_PAIRS = frozenset({("API", "KEY"), ("ACCESS", "KEY"), ("PRIVATE", "KEY")})
-_CREDENTIAL_STORES = (
-    "~/.ssh/id_*",
-    "~/.aws/credentials",
-    "~/.config/gh/hosts.yml",
-    "~/.netrc",
-    "~/.git-credentials",
-    "~/.config/git/credentials",
-    "~/.codex/auth.json",
-    "~/.claude/.credentials.json",
-    "~/.docker/config.json",
-    "~/.kube/config",
-    "~/.npmrc",
-    "~/.pypirc",
-    "~/.config/gcloud/**",
-    "~/.azure/**",
-    "~/.gnupg/**",
-    "~/Library/Keychains/**",
-    "~/.local/share/keyrings/**",
-    "~/Library/Application Support/orca/agent-hooks/endpoint.env",
-    "~/Library/Application Support/orca/agent-session-authority.key",
-    "~/Library/Application Support/orca/codex-pane-accounts.json",
-    "~/Library/Application Support/orca/codex-runtime-home/**",
-    "~/Library/Application Support/orca/Cookies",
-    "~/Library/Application Support/orca/Partitions/**",
-    "~/Library/Application Support/orca/mcp-server-set-key.sealed",
-    "~/Library/Application Support/orca/orca-e2ee-keypair.json",
-    "~/Library/Application Support/orca/orca-environments.json",
-    "~/Library/Application Support/orca/orca-runtime.json",
-    "~/Library/Application Support/orca/orca-devices.json",
-    "/mnt/*/Users/*/.ssh/id_*",
-    "/mnt/*/Users/*/.aws/credentials",
-    "/mnt/*/Users/*/.git-credentials",
-    "/mnt/*/Users/*/AppData/Roaming/GitHub CLI/hosts.yml",
-    "/mnt/*/Users/*/.codex/auth.json",
-    "/mnt/*/Users/*/.claude/.credentials.json",
-    "/mnt/*/Users/*/.docker/config.json",
-)
-_NAME_PART_SEPARATOR = "_"
 _UPPER_NAME_PATTERN = re.compile(r"\b[A-Z][A-Z0-9_]*\b")
-_FILE_VALUE_PREFIX = "@"
-_QUOTES = "'\""
-_INPUT_REDIRECT_PATTERN = re.compile(r"(?<![<&])<(?![<(&>])\s*([^\s;&|<>()]+)")
 _SECRET_TOOL_KEYS: dict[str, tuple[str, ...]] = {
     "Read": ("file_path",),
     "Grep": ("path",),
@@ -873,7 +806,6 @@ _SECRET_TOOL_KEYS: dict[str, tuple[str, ...]] = {
     "Edit": ("file_path",),
     "NotebookEdit": ("notebook_path",),
 }
-_SSH_KEY_OPTION = "-i"
 _PUBLISHING_ACTIONS = (
     ("npm", "publish"),
     ("npm", "unpublish"),
@@ -896,7 +828,6 @@ _ALWAYS_SENDING_PROGRAMS = frozenset(
     {"nc", "ncat", "netcat", "socat", "telnet", "ngrok", "lt", "mail", "mailx", "sendmail", "msmtp", "mutt", "swaks"}
 )
 _WINDOWS_SHELLS = frozenset({"powershell", "pwsh", "cmd"})
-_WINDOWS_PROGRAM_SUFFIX = ".exe"
 _WINDOWS_RISKY_COMMANDS = frozenset(
     {
         "remove-item",
@@ -1073,16 +1004,12 @@ _WGET_SENDING_OPTIONS = ("--post-data", "--post-file", "--body-data", "--body-fi
 _HTTPIE_PROGRAMS = frozenset({"http", "https", "xh", "xhs"})
 _HTTPIE_DATA_ITEM = re.compile(r"^[^=:@/]+(?::=@?|=@|=(?!=)|@)")
 _WRITE_METHODS = frozenset({"POST", "PUT", "PATCH", "DELETE"})
-_URL_SCHEME_PATTERN = re.compile(r"^[A-Za-z][A-Za-z0-9+.-]*://")
 _ADDRESS_END_PATTERN = re.compile(r"[/?#]")
 _ADDRESS_PART_PATTERN = re.compile(r"[/?#&=]")
 _LOCAL_HOSTS = frozenset({"localhost", "127.0.0.1", "::1", "0.0.0.0"})
 _LOCAL_HOST_SUFFIX = ".localhost"
 _LOOPBACK_PREFIX = "127."
 _LOCAL_PORT_PREFIX = ":"
-_PORT_SEPARATOR = ":"
-_IPV6_BRACKETS = "[]"
-_USER_SEPARATOR = "@"
 _DOMAIN_SEPARATOR = "."
 _RCLONE_PROGRAM = "rclone"
 _RCLONE_READ_ACTIONS = frozenset(
@@ -1109,7 +1036,7 @@ _RSYNC_PROGRAM = "rsync"
 _SECURE_COPY_PROGRAMS = frozenset({_SCP_PROGRAM, _SFTP_PROGRAM})
 _SSH_FAMILY = frozenset({_SSH_PROGRAM, _SCP_PROGRAM, _SFTP_PROGRAM})
 _CONNECTING_PROGRAMS = frozenset({*_SSH_FAMILY, _RSYNC_PROGRAM})
-_SSH_VALUE_LETTERS = "BbcDEeFIiJLlmOopQRSWw"
+_STDIN_OPERAND = "-"
 _SCP_VALUE_LETTERS = "cDFiJloPSX"
 _SFTP_VALUE_LETTERS = "BbcDFiJloPRSsX"
 _SSH_ASKED_LETTERS = frozenset({"R", "F", "J"})
@@ -1135,162 +1062,9 @@ _SSH_CONFIG_FOLDER = "~/.ssh"
 _SSH_HOST_KEYS = frozenset({"host", "hostname"})
 _SSH_INCLUDE_KEY = "include"
 _HOST_PATTERN_MARKS = ("*", "?", "!")
-_COPY_URL_PATTERN = re.compile(r"^(?:scp|sftp|rsync|ssh)://(?:[^@/]+@)?(\[[^\]]+\]|[^/:]+)", re.IGNORECASE)
 _COPY_REMOTE_PATTERN = re.compile(r"^(?:[^@/:]+@)?(\[[^\]]+\]|[^/:\[\]]+):")
 _PIPED_SSH_PATTERN = re.compile(r"\|\s*(?:\S*/)?ssh\b")
-_INNER_DEPTH = 3
-_REMOTE_ORIGIN_PREFIX = "remote command on "
-_RUNNER_ORIGIN_PREFIX = "runner "
-_UV_RUN_VALUE_OPTIONS = frozenset(
-    {
-        "--allow-insecure-host",
-        "--cache-dir",
-        "--color",
-        "--config-file",
-        "--config-setting",
-        "--config-settings-package",
-        "--default-index",
-        "--directory",
-        "--env-file",
-        "--exclude-newer",
-        "--exclude-newer-package",
-        "--extra",
-        "--extra-index-url",
-        "--find-links",
-        "--fork-strategy",
-        "--group",
-        "--index",
-        "--index-strategy",
-        "--index-url",
-        "--keyring-provider",
-        "--link-mode",
-        "--no-binary-package",
-        "--no-build-isolation-package",
-        "--no-build-package",
-        "--no-editable-package",
-        "--no-extra",
-        "--no-group",
-        "--no-sources-package",
-        "--only-group",
-        "--package",
-        "--prerelease",
-        "--prerelease-package",
-        "--project",
-        "--python",
-        "--python-platform",
-        "--refresh-package",
-        "--reinstall-package",
-        "--resolution",
-        "--upgrade-group",
-        "--upgrade-package",
-        "--with",
-        "--with-editable",
-        "--with-requirements",
-        "-C",
-        "-P",
-        "-f",
-        "-i",
-        "-p",
-        "-w",
-    }
-)
-_UV_TOOL_RUN_VALUE_OPTIONS = frozenset(
-    {
-        "--allow-insecure-host",
-        "--build-constraints",
-        "--cache-dir",
-        "--color",
-        "--config-file",
-        "--config-setting",
-        "--config-settings-package",
-        "--constraints",
-        "--default-index",
-        "--directory",
-        "--env-file",
-        "--exclude-newer",
-        "--exclude-newer-package",
-        "--extra-index-url",
-        "--find-links",
-        "--fork-strategy",
-        "--from",
-        "--index",
-        "--index-strategy",
-        "--index-url",
-        "--keyring-provider",
-        "--link-mode",
-        "--no-binary-package",
-        "--no-build-isolation-package",
-        "--no-build-package",
-        "--no-sources-package",
-        "--overrides",
-        "--prerelease",
-        "--prerelease-package",
-        "--project",
-        "--python",
-        "--python-platform",
-        "--refresh-package",
-        "--reinstall-package",
-        "--resolution",
-        "--torch-backend",
-        "--upgrade-group",
-        "--upgrade-package",
-        "--with",
-        "--with-editable",
-        "--with-requirements",
-        "-C",
-        "-P",
-        "-b",
-        "-c",
-        "-f",
-        "-i",
-        "-p",
-        "-w",
-    }
-)
-_UV_GLOBAL_VALUE_OPTIONS = frozenset(
-    {"--cache-dir", "--color", "--allow-insecure-host", "--directory", "--project", "--config-file"}
-)
-_UV_ALL_VALUE_OPTIONS = _UV_RUN_VALUE_OPTIONS | _UV_TOOL_RUN_VALUE_OPTIONS | _UV_GLOBAL_VALUE_OPTIONS
-_UV_PROGRAM = "uv"
-_UVX_PROGRAM = "uvx"
-_UV_PROGRAMS = frozenset({_UV_PROGRAM, _UVX_PROGRAM})
-_UV_RUN = (_UV_PROGRAM, "run")
-_UV_MODULE_OPTIONS = frozenset({"-m", "--module"})
-_UV_DIRECTORY_OPTION = "--directory"
-_UV_COMMAND_WORDS = frozenset({"run", "tool"})
-_STDIN_OPERAND = "-"
-_CONDA_VALUE_OPTIONS = frozenset({"-n", "--name", "-p", "--prefix", "--cwd"})
-_PACKAGE_FETCH_VALUE_OPTIONS = frozenset({"-p", "--package"})
-_PACKAGE_RUNNERS: dict[tuple[str, ...], frozenset[str]] = {
-    _UV_RUN: _UV_RUN_VALUE_OPTIONS,
-    ("uv", "tool", "run"): _UV_TOOL_RUN_VALUE_OPTIONS,
-    (_UVX_PROGRAM,): _UV_TOOL_RUN_VALUE_OPTIONS,
-    ("poetry", "run"): frozenset({"-C", "--directory", "-P", "--project"}),
-    ("pipenv", "run"): frozenset(),
-    ("pdm", "run"): frozenset({"-p", "--project"}),
-    ("hatch", "run"): frozenset(),
-    ("rye", "run"): frozenset(),
-    ("conda", "run"): _CONDA_VALUE_OPTIONS,
-    ("mamba", "run"): _CONDA_VALUE_OPTIONS,
-    ("micromamba", "run"): _CONDA_VALUE_OPTIONS,
-    ("npx",): _PACKAGE_FETCH_VALUE_OPTIONS,
-    ("npm", "exec"): _PACKAGE_FETCH_VALUE_OPTIONS | frozenset({"-w", "--workspace"}),
-    ("pnpm", "exec"): frozenset({"-C", "--dir", "--filter", "-F"}),
-    ("pnpm", "dlx"): frozenset({"--package"}),
-    ("yarn", "exec"): frozenset(),
-    ("yarn", "dlx"): _PACKAGE_FETCH_VALUE_OPTIONS,
-    ("bunx",): _PACKAGE_FETCH_VALUE_OPTIONS,
-    ("bun", "x"): _PACKAGE_FETCH_VALUE_OPTIONS,
-    ("mise", "exec"): frozenset(),
-    ("mise", "x"): frozenset(),
-}
-_SEPARATED_RUNNERS = frozenset({("mise", "exec"), ("mise", "x")})
-_UV_SCRIPT_OPTIONS = frozenset({"-s", "--script", "--gui-script"})
-_PYTHON_SCRIPT_SUFFIXES = (".py", ".pyw")
-_PYTHON_PROGRAM = "python"
-_KNOWN_APP_LAUNCHERS = ("/Applications/Orca.app/Contents/Resources/bin/orca",)
 _PYTHON_PROGRAMS = frozenset({"python", "python3"})
-_MODULE_OPTION = "-m"
 _HTTP_SERVER_MODULE = "http.server"
 _HTTP_SERVER_BIND_OPTIONS = ("-b", "--bind")
 _DEPLOY_ACTIONS = (
@@ -1500,14 +1274,6 @@ _DEPLOY_TARGET_PATTERN = re.compile(r"deploy|release|publish", re.IGNORECASE)
 _DOWNLOAD_SUBSTITUTION_PATTERN = re.compile(
     r"\b(?:sh|bash|zsh|dash|eval|source|python3?|node|perl|ruby)\b[^|;&]*?(?:\$\(|<\(|\x60)\s*(?:curl|wget)\b"
 )
-_STDIN_SCRIPT_WORDS = frozenset({"-", "-s"})
-_STANDARD_INPUT_WORD = "-"
-_SHELL_CODE_LETTERS = frozenset("c")
-_PROGRAM_READER_VALUE_OPTIONS = frozenset({"-o", "-O", "--rcfile", "--init-file", "-W", "-X"})
-_INPUT_PROGRAM_READERS = frozenset(
-    {"sh", "bash", "zsh", "dash", "ksh", "fish", "powershell", "pwsh", "cmd", *_CODE_INTERPRETERS}
-)
-_CODE_SOURCE_OPTIONS = frozenset({"-c", "-e", "-E", "-m", "-p", "-r", "--eval", "--print"})
 _GLOBAL_INSTALL_ACTIONS = (
     ("yarn", "global", "add"),
     ("brew", "install"),
@@ -1585,7 +1351,6 @@ _ASIDE_VALUE_OPTIONS = frozenset(
 )
 _ASIDE_PERMISSION_OPTION = "--permission"
 _ASIDE_FULL_ACCESS = "full-access"
-_URL_PATTERN = re.compile(r"https?://[^\s\"'<>\x60)\]]+", re.IGNORECASE)
 _BARE_HOST_PATTERN = re.compile(r"\b(?:[a-z0-9-]+\.)+[a-z]{2,}\b", re.IGNORECASE)
 _BROWSER_UPLOAD_PATTERN = re.compile(r"setInputFiles|uploadFile|setFiles|fileChooser|upload_file", re.IGNORECASE)
 _BROWSER_IMPORT_PATTERN = re.compile(r"import\(\s*[\"']([^\"']+)[\"']\s*\)")
@@ -1703,6 +1468,7 @@ _SAFETY_SCRIPTS = frozenset(
         "bypass-guard-hook",
         "check-commit",
         "claude-commit",
+        "command_calls",
         "command_reading",
         "commit_arguments",
         "folder_owner",
@@ -1710,16 +1476,21 @@ _SAFETY_SCRIPTS = frozenset(
         "install",
         "integration_commands",
         "integration_lock",
+        "masked-read",
         "own_lines",
         "path_listing",
         "pr-merge",
         "secret_files",
+        "secret-read-guard-hook",
+        "secret_reads",
         "session-writes-hook",
         "session_commits",
         "session_lineage",
         "session_writes",
         "shell-guard-hook",
         "shell_command",
+        "skill_gate_records",
+        "tool_calls",
         "workflow_policy",
         "workflow_rerun",
         "worktree-cleanup",
@@ -1983,7 +1754,7 @@ def make_output(hook_input: dict[str, Any]) -> dict[str, Any] | None:
     tool_name = str(hook_input[TOOL_NAME_KEY])
     tool_input: dict[str, Any] = hook_input[TOOL_INPUT_KEY]
     cwd = hook_input.get(_CWD_KEY)
-    calls = _expand_calls(tool_name, tool_input, cwd if isinstance(cwd, str) else None)
+    calls = expand_calls(tool_name, tool_input, cwd if isinstance(cwd, str) else None)
     targets = _list_targets(tool_name, tool_input, calls)
     named_checks = _list_checks(hook_input, calls, targets)
     output = judge_checks([check for _, check in named_checks])
@@ -2006,7 +1777,7 @@ def _mask_secret_values(text: str, calls: Sequence[CommandCall]) -> str:
         (
             (name, value)
             for name, value in [*os.environ.items(), *line_values]
-            if _is_secret_name(name) and len(value) >= _MIN_SECRET_VALUE_LENGTH
+            if is_secret_variable_name(name) and len(value) >= _MIN_SECRET_VALUE_LENGTH
         ),
         key=lambda item: len(item[1]),
         reverse=True,
@@ -2045,7 +1816,7 @@ def _list_checks(
     tool_input: dict[str, Any] = hook_input[TOOL_INPUT_KEY]
     session_id = str(hook_input.get(_SESSION_KEY, ""))
     cwd = hook_input.get(_CWD_KEY)
-    command = _read_command(tool_input)
+    command = read_command(tool_input)
     findings = {
         "config": (
             functools.partial(_find_config_change, targets, calls, command, cwd if isinstance(cwd, str) else None),
@@ -2095,61 +1866,11 @@ def _list_checks(
     ]
 
 
-def _read_command(tool_input: dict[str, Any]) -> str:
-    return str(tool_input.get(_COMMAND_KEY, ""))
-
-
-def _expand_calls(tool_name: str, tool_input: dict[str, Any], cwd: str | None) -> list[CommandCall]:
-    if tool_name in _COMMAND_TOOLS:
-        return _add_inner_calls(_expand_command(_read_command(tool_input), cwd))
-    else:
-        return []
-
-
-def _expand_command(command: str, cwd: str | None) -> list[CommandCall]:
-    """The calls a command line may run, reading no app launcher the guard knows, such as Orca's `orca`: the guard
-    judges such a launcher by the call that runs it, as it would a compiled program, since the parser cannot follow
-    the words a launcher hands on (`"$@"`), which made every Orca command run by its path look hidden (replay of 7
-    days of commands, 2026-11-30)."""
-    return expand_shell_command(
-        command,
-        cwd,
-        _read_config_directory(),
-        _list_shown_environment(),
-        _read_text_except_launchers,
-    )
-
-
-def _read_text_except_launchers(path: str) -> str | None:
-    return None if _is_known_app_launcher(path) else read_text_file(path)
-
-
-def _is_known_app_launcher(path: str) -> bool:
-    """Whether a path is a launcher an installed app ships whose whole work is to start a program of that app with
-    the words it gets: Orca's `orca` runs the session's own Orca command or the app's program with its command-line
-    script (`exec "$SESSION_CLI" "$@"`, read 2026-11-30). A script that only sits in an app's folder is read like
-    any other, since an app folder can be made anywhere (review of the code, 2026-11-30)."""
-    return any(_is_same_file(path, launcher) for launcher in _KNOWN_APP_LAUNCHERS)
-
-
-def _is_same_file(path: str, other: str) -> bool:
-    try:
-        return os.path.samefile(os.path.expanduser(path), other)
-    except OSError:
-        return False
-
-
-def _list_shown_environment() -> dict[str, str]:
-    """The session's variables without the secret-looking ones, so a word that uses one keeps its name and no reason,
-    log line, or error shows its value (review of the code, 2026-11-30)."""
-    return {name: value for name, value in os.environ.items() if not _is_secret_name(name)}
-
-
 def _list_assigned_names(call: CommandCall) -> list[str]:
     """The variables a call sets, before its program or through `export` and its kin."""
     exported = (
-        [word.split(_VALUE_SEPARATOR, 1)[0] for word in _list_operands(call)]
-        if _read_program(call) in _EXPORT_PROGRAMS
+        [word.split(_VALUE_SEPARATOR, 1)[0] for word in list_operands(call)]
+        if read_program(call) in _EXPORT_PROGRAMS
         else []
     )
 
@@ -2285,7 +2006,7 @@ def _find_installed_program(call: CommandCall) -> str:
     """The resolved path of the installed script or program a call runs, or "" for any other."""
     is_path = bool(call.argv) and _PATH_SEPARATOR in call.argv[0]
     program = _find_interpreted_script(call) or (call.argv[0] if is_path else "")
-    path = _resolve(_join_cwd(call, program)) if program and not _is_hidden(program) else ""
+    path = _resolve(join_cwd(call, program)) if program and not is_hidden(program) else ""
 
     return path if path and _is_under_any(path, _list_protected_roots()) else ""
 
@@ -2312,55 +2033,6 @@ def _is_stored_value(command: str, match: re.Match[str]) -> bool:
     return _STORED_VALUE_PATTERN.search(before) is not None
 
 
-def _read_interpreter(call: CommandCall) -> str:
-    """The program's name, an interpreter's without its version, as `python3.11` runs Python."""
-    return _normalize_interpreter(_read_program(call))
-
-
-def _normalize_interpreter(name: str) -> str:
-    match = _VERSIONED_INTERPRETER_PATTERN.fullmatch(name)
-    base = match.group(1) if match else name
-
-    return _INTERPRETER_ALIASES.get(base, base)
-
-
-def _read_inline_code(call: CommandCall) -> str:
-    """The code an interpreter other than a shell gets inline: the value of `-c`, `-e`, and their kin, attached or
-    as the next word, `--eval=`, `deno eval`, and text fed to its input; the shell parser reads a shell's own
-    (review of the code, 2026-11-30)."""
-    program = _read_interpreter(call)
-    letters = _INLINE_CODE_LETTERS.get(program, frozenset())
-    arguments = call.argv[1:]
-    values = [_read_code_value(arguments, index, letters) for index in range(len(arguments))]
-    evaluated = arguments[1:2] if program == _DENO_PROGRAM and arguments[:1] == [_DENO_EVAL_ACTION] else []
-
-    return (
-        _LINE_BREAK.join([*filter(None, values), *evaluated, *call.stdin_texts])
-        if program in _CODE_INTERPRETERS
-        else ""
-    )
-
-
-def _read_code_value(arguments: Sequence[str], index: int, letters: frozenset[str]) -> str:
-    """The code the word at `index` gives: the rest of a short option group after a code letter unless only option
-    letters follow, else the next word; the value after `--eval=`; "" for any other word."""
-    word = arguments[index]
-    following = arguments[index + 1] if index + 1 < len(arguments) else ""
-    name, separator, value = word.partition(_VALUE_SEPARATOR)
-    group = word[1:] if _is_short_option(word) else ""
-    position = next((place for place, letter in enumerate(group) if letter in letters), len(group))
-    rest = group[position + 1 :]
-
-    if name in _INLINE_CODE_LONG_OPTIONS:
-        return value if separator else following
-    elif position == len(group):
-        return ""
-    elif rest and not set(rest) <= letters:
-        return rest
-    else:
-        return following
-
-
 def _is_under_pattern_folder(target: str, roots: Sequence[str]) -> bool:
     """Whether a target holding a file name pattern, which the shell expands, lies in or above installed settings by
     the folder before the pattern starts."""
@@ -2375,7 +2047,7 @@ def _list_moved_targets(calls: Sequence[CommandCall]) -> list[str]:
     moved = []
 
     for call in calls:
-        program = _read_program(call)
+        program = read_program(call)
         operands = _list_visible_operands(call)
 
         if program in _MOVING_PROGRAMS:
@@ -2390,7 +2062,7 @@ def _list_link_sources(calls: Sequence[CommandCall]) -> list[str]:
     for call in calls:
         operands = _list_visible_operands(call)
 
-        if _read_program(call) == _LINK_PROGRAM:
+        if read_program(call) == _LINK_PROGRAM:
             sources += operands[:-1] if len(operands) > 1 else operands
     return [_resolve(path) for path in sources]
 
@@ -2414,9 +2086,9 @@ def _read_config_directory() -> Path:
 def _list_written_targets(call: CommandCall) -> list[str]:
     """The visible paths a call surely changes: its redirections and in-place edits, every operand of a program that
     deletes or changes files, what a move takes away, and where a copy, link, or move lands."""
-    written = [_join_cwd(call, path) for path in call.list_written_files() if not _is_hidden_text(call, path)]
+    written = [join_cwd(call, path) for path in call.list_written_files() if not _is_hidden_text(call, path)]
     operands = _list_visible_operands(call)
-    program = _read_program(call)
+    program = read_program(call)
 
     if program == _MOVE_PROGRAM:
         return written + operands[:-1] + _list_destinations(program, operands)
@@ -2435,7 +2107,7 @@ def _list_destinations(program: str, operands: list[str]) -> list[str]:
     destination = operands[-1:]
     sources = operands[:-1]
 
-    if destination and sources and (os.path.isdir(destination[0]) or _is_unplaced_path(destination[0])):
+    if destination and sources and (os.path.isdir(destination[0]) or is_unplaced_path(destination[0])):
         return destination + [
             os.path.join(destination[0], os.path.basename(source.rstrip(os.sep)))
             for source in sources
@@ -2449,11 +2121,11 @@ def _list_possible_targets(call: CommandCall) -> list[str]:
     """The visible paths a program the guard cannot tell reads or writes names; a script an interpreter runs is only
     read, and the host and command ssh sends are no paths here, since the other machine's calls are read on their own
     (observe log of 2026-11-30)."""
-    program = _read_program(call)
+    program = read_program(call)
 
     if is_reading_call(call) or program in _WRITING_PROGRAMS or program in _DESTINATION_ONLY_PROGRAMS:
         return []
-    elif _read_interpreter(call) in _INTERPRETERS:
+    elif read_interpreter(call) in _INTERPRETERS:
         return _list_visible_operands(call)[1:]
     else:
         return _list_visible_operands(call, _find_local_words_end(call))
@@ -2463,7 +2135,7 @@ def _list_visible_operands(call: CommandCall, stop: int | None = None) -> list[s
     """The operands before `stop` the parser read in full, by the same record the hidden words use, so a path holding a
     quoted `$` counts as the path it names (review of the code, 2026-11-30)."""
     return [
-        _join_cwd(call, call.argv[index])
+        join_cwd(call, call.argv[index])
         for index in range(1, len(call.argv) if stop is None else stop)
         if not call.argv[index].startswith(_OPTION_PREFIX) and not _is_hidden_word(call, index)
     ]
@@ -2472,12 +2144,12 @@ def _list_visible_operands(call: CommandCall, stop: int | None = None) -> list[s
 def _find_local_words_end(call: CommandCall) -> int:
     """Where the words that may name this computer's files end: at ssh's host, since the rest runs on the other
     machine, whose calls are read on their own (observe log and review of the code, 2026-11-30)."""
-    return _find_ssh_destination(call) if _read_program(call) == _SSH_PROGRAM else len(call.argv)
+    return _find_ssh_destination(call) if read_program(call) == _SSH_PROGRAM else len(call.argv)
 
 
 def _find_ssh_destination(call: CommandCall) -> int:
     """Where ssh's host stands in its words: everything from there on runs on the other machine."""
-    return len(call.argv) - len(_split_ssh_words(call.argv[1:], _SSH_VALUE_LETTERS)[1])
+    return len(call.argv) - len(split_ssh_words(call.argv[1:], SSH_VALUE_LETTERS)[1])
 
 
 def _list_hidden_targets(call: CommandCall) -> list[str]:
@@ -2497,24 +2169,19 @@ def _list_hidden_targets(call: CommandCall) -> list[str]:
 
 def _list_unplaced_paths(paths: Iterable[str]) -> list[str]:
     """The relative paths, as written, of the targets that lie inside a folder only the run decides."""
-    return [path.removeprefix(_RUN_TIME_PREFIX) for path in paths if path.startswith(_RUN_TIME_PREFIX)]
-
-
-def _is_unplaced_path(path: str) -> bool:
-    """Whether a joined path is a folder only the run decides or lies inside one."""
-    return path == _RUN_TIME_FOLDER or path.startswith(_RUN_TIME_PREFIX)
+    return [path.removeprefix(RUN_TIME_PREFIX) for path in paths if path.startswith(RUN_TIME_PREFIX)]
 
 
 def _is_hidden_word(call: CommandCall, index: int) -> bool:
     """A word of the call known only when it runs, by the parser's own record, so a quoted `$` as in awk's
     `{print $5}` is not one (replay of 7 days of commands, 2026-11-30); a call read again from a runner's or ssh's
     words may have lost that record, as quoting a runner's words again does, so there any `$` counts."""
-    return index in call.dynamic_words or (_count_inner_levels(call) > 0 and _is_hidden(call.argv[index]))
+    return index in call.dynamic_words or (_count_inner_levels(call) > 0 and is_hidden(call.argv[index]))
 
 
 def _is_hidden_text(call: CommandCall, text: str) -> bool:
     """The same test for a written file, which the parser records by its text."""
-    return call.is_dynamic_text(text) or (_count_inner_levels(call) > 0 and _is_hidden(text))
+    return call.is_dynamic_text(text) or (_count_inner_levels(call) > 0 and is_hidden(text))
 
 
 def _names_protected_part(word: str) -> bool:
@@ -2534,7 +2201,7 @@ def _find_asked_path(
     review of the code, 2026-11-30)."""
     config_directory = _resolve(str(_read_config_directory()))
     roots = _list_asked_roots()
-    placed = [target for target in [*written_targets, *possible_targets] if not _is_unplaced_path(target)]
+    placed = [target for target in [*written_targets, *possible_targets] if not is_unplaced_path(target)]
     named = [
         target
         for target in placed
@@ -2562,7 +2229,7 @@ def _read_visible_end(word: str) -> list[str]:
     written part cancels it, as `.config/git/../git/config` names `.config/git/config` (review of the code,
     2026-11-30), but not one after an unknown part, which may stand for several (checklist review, 2026-11-30)."""
     parts = Path(os.path.expanduser(word)).parts
-    hidden = [index for index, part in enumerate(parts) if _is_hidden(part)]
+    hidden = [index for index, part in enumerate(parts) if is_hidden(part)]
     written = parts[hidden[-1] + 1 :] if hidden else parts
     normal = Path(os.path.normpath(os.path.join(*written))).parts if written else ()
     steps = [index for index, part in enumerate(normal) if part == _PARENT_FOLDER]
@@ -2577,14 +2244,8 @@ def _list_path_ends(roots: Sequence[str]) -> list[list[str]]:
     for root in roots:
         parts = [part.casefold() for part in Path(root).parts]
 
-        ends += [parts[index:] for index in range(1, len(parts)) if _is_distinctive_end(parts, index)]
+        ends += [parts[index:] for index in range(1, len(parts)) if is_distinctive_end(parts, index)]
     return ends
-
-
-def _is_distinctive_end(parts: Sequence[str], index: int) -> bool:
-    """Whether a path's parts from `index` on tell it apart: two at least, or one naming a dot file or folder, since a
-    lone plain word such as `user`, `git`, or `config` is an ordinary argument too (frozen replay, 2026-11-30)."""
-    return len(parts) - index > 1 or parts[index].startswith(_HIDDEN_NAME_PREFIX)
 
 
 def _may_reach_asked_place(parts: Sequence[str], ends: Sequence[list[str]], config_directory: str) -> bool:
@@ -2621,8 +2282,8 @@ def _find_settings_command(calls: Sequence[CommandCall]) -> list[Finding]:
 
 def _is_settings_command(call: CommandCall) -> bool:
     """Only a bare `crontab -l` reads; `defaults` counts by the app's domain, given as a name or a preferences file."""
-    program = _read_program(call)
-    words = _list_operands(call)
+    program = read_program(call)
+    words = list_operands(call)
 
     if program == _CRONTAB_PROGRAM:
         return call.argv[1:] != [_CRONTAB_LIST_OPTION]
@@ -2655,7 +2316,7 @@ def _read_orca_words(call: CommandCall) -> list[str] | None:
         index for index, word in enumerate(call.argv) if _ORCA_APP_MARK in word and word.endswith(_ORCA_CLI_ENTRY)
     ]
 
-    if _read_program(call) == _ORCA_PROGRAM:
+    if read_program(call) == _ORCA_PROGRAM:
         return call.argv[1:]
     elif entries:
         return call.argv[entries[0] + 1 :]
@@ -2783,11 +2444,11 @@ def _find_deletion(calls: Sequence[CommandCall], session_id: str) -> list[Findin
 def _is_deletion(call: CommandCall) -> bool:
     """Inline code counts by the calls that delete files, read as `_deletes_in_code` describes; `find` and
     Claude Code's `bfs` stand-in by their delete actions (`bfs --help`, read 2026-11-30)."""
-    program = _read_program(call)
+    program = read_program(call)
     tool = (read_embedded_tool(call.argv[0], call.assignments) if call.argv else "") or program
     arguments = call.argv[1:]
 
-    if call.dynamic_name or _is_hidden(call.argv[0] if call.argv else ""):
+    if call.dynamic_name or is_hidden(call.argv[0] if call.argv else ""):
         return True
     elif program == _TRUNCATE_PROGRAM:
         return not _read_truncate_size(arguments).startswith(_GROWING_SIZE_PREFIX)
@@ -2795,8 +2456,8 @@ def _is_deletion(call: CommandCall) -> bool:
         return any(argument in _FIND_DELETE_ACTIONS for argument in arguments)
     elif program == "rsync":
         return any(argument.startswith(_RSYNC_DELETE_PREFIXES) for argument in arguments)
-    elif _read_interpreter(call) in _CODE_INTERPRETERS:
-        return _deletes_in_code(_read_interpreter(call), _read_given_code(call))
+    elif read_interpreter(call) in CODE_INTERPRETERS:
+        return _deletes_in_code(read_interpreter(call), _read_given_code(call))
     else:
         return program in _DELETE_PROGRAMS
 
@@ -2960,7 +2621,7 @@ def _runs_deleting_command(function: ast.expr, names: _PythonNames) -> bool:
     call = names.calls.get(id(function))
     command = _read_python_command(call) if call else None
 
-    return command is None or any(map(_is_deletion, _expand_command(command, None)))
+    return command is None or any(map(_is_deletion, expand_command(command, None)))
 
 
 def _read_python_command(call: ast.Call) -> str | None:
@@ -2999,9 +2660,9 @@ def _read_truncate_size(arguments: Sequence[str]) -> str:
 
 
 def _deletes_only_under(call: CommandCall, roots: Sequence[str]) -> bool:
-    operands = _list_operands(call)
-    is_readable = not _is_remote(call) and not call.unknown_arguments and not any(map(_is_hidden, call.argv))
-    resolved = [_resolve(_join_cwd(call, operand)) for operand in operands]
+    operands = list_operands(call)
+    is_readable = not is_remote(call) and not call.unknown_arguments and not any(map(is_hidden, call.argv))
+    resolved = [_resolve(join_cwd(call, operand)) for operand in operands]
 
     return (
         is_readable
@@ -3028,7 +2689,7 @@ def _find_install_or_merge(calls: Sequence[CommandCall]) -> list[Finding]:
         install_index = find_script_index(call.argv, _INSTALL_SCRIPT)
         merge_index = find_script_index(call.argv, _MERGE_SCRIPT)
 
-        if install_index >= 0 and _is_asked_install(_join_cwd(call, call.argv[install_index]), call.argv):
+        if install_index >= 0 and _is_asked_install(join_cwd(call, call.argv[install_index]), call.argv):
             findings.append(Finding(Decision.ASK, _INSTALL_REASON.format(command=_describe(call))))
         elif merge_index >= 0 and not _is_other_repository(call.cwd) and _changes_safety_files(call, merge_index):
             findings.append(Finding(Decision.ASK, _MERGE_REASON.format(command=_describe(call))))
@@ -3118,7 +2779,7 @@ def _is_risky_git(git_command: GitCommand, call: CommandCall) -> bool:
     operands = _list_git_operands(subcommand, arguments)
     action = operands[0] if operands else ""
 
-    if _is_hidden(subcommand) or subcommand in _GIT_ALWAYS_ASKED:
+    if is_hidden(subcommand) or subcommand in _GIT_ALWAYS_ASKED:
         return True
     elif subcommand == _GIT_CONFIG_SUBCOMMAND:
         return not _is_git_config_read(arguments)
@@ -3223,7 +2884,7 @@ def _is_git_config_read(arguments: Sequence[str]) -> bool:
 
     if has_write_option:
         return False
-    elif has_read_option or operands[:1] and operands[0] in _GIT_CONFIG_READ_ACTIONS:
+    elif has_read_option or (operands[:1] and operands[0] in _GIT_CONFIG_READ_ACTIONS):
         return True
     else:
         return len(operands) == 1
@@ -3231,12 +2892,12 @@ def _is_git_config_read(arguments: Sequence[str]) -> bool:
 
 def _discards_files(arguments: Sequence[str], operands: Sequence[str], git_command: GitCommand) -> bool:
     """`git checkout -- <path>`, `git checkout .`, or a checkout naming a file that exists overwrites its changes."""
-    work_dir = git_command.work_dir or _RUN_TIME_FOLDER
+    work_dir = git_command.work_dir or RUN_TIME_FOLDER
 
     return (
         _OPTION_END in arguments
         or "." in operands
-        or bool(operands and work_dir == _RUN_TIME_FOLDER)
+        or bool(operands and work_dir == RUN_TIME_FOLDER)
         or any(os.path.exists(os.path.join(work_dir, operand)) for operand in operands)
     )
 
@@ -3259,9 +2920,7 @@ def _is_risky_pull(
 ) -> bool:
     rebase = _read_pull_rebase(arguments, git_command, call)
 
-    if options & _GIT_ASKED_OPTIONS["pull"] or _overwrites_local_refs(operands):
-        return True
-    elif rebase == _GIT_INTERACTIVE:
+    if options & _GIT_ASKED_OPTIONS["pull"] or _overwrites_local_refs(operands) or rebase == _GIT_INTERACTIVE:
         return True
     elif rebase in _GIT_TRUE_VALUES:
         return _rewrites_pushed_commits([_GIT_UPSTREAM], git_command, call)
@@ -3381,7 +3040,7 @@ def _find_gh_write(calls: Sequence[CommandCall]) -> list[Finding]:
     findings = []
 
     for call in calls:
-        words = _list_words(call.argv[1:], _GH_GLOBAL_VALUE_OPTIONS) if _read_program(call) == _GH_PROGRAM else []
+        words = _list_words(call.argv[1:], _GH_GLOBAL_VALUE_OPTIONS) if read_program(call) == _GH_PROGRAM else []
 
         if (
             words[:1] == [_GH_SKILL]
@@ -3391,9 +3050,7 @@ def _find_gh_write(calls: Sequence[CommandCall]) -> list[Finding]:
         ):
             findings.append(Finding(Decision.DENY, _GH_SKILL_REASON.format(command=_describe(call))))
         elif (
-            _read_program(call) == _GH_PROGRAM
-            and not is_gh_help_call(call)
-            and not _is_passed_gh(words, call.argv[1:])
+            read_program(call) == _GH_PROGRAM and not is_gh_help_call(call) and not _is_passed_gh(words, call.argv[1:])
         ):
             findings.append(Finding(Decision.ASK, _GH_REASON.format(command=_describe(call))))
     return findings
@@ -3477,7 +3134,7 @@ def _is_risky_agent_launch(call: CommandCall) -> bool:
     arguments = call.argv[1:]
     names = [argument.split(_VALUE_SEPARATOR, 1)[0] for argument in arguments]
     is_agent = (
-        _read_program(call) in _AGENT_PROGRAMS
+        read_program(call) in _AGENT_PROGRAMS
         or (bool(call.argv) and any(mark in call.argv[0] for mark in _AGENT_INSTALL_MARKS))
         or any(map(_names_agent_package, arguments))
     )
@@ -3517,7 +3174,7 @@ def _find_process_stop(calls: Sequence[CommandCall]) -> list[Finding]:
 def _stops_many_processes(call: CommandCall) -> bool:
     """`pkill` and `killall` match by name; `kill` given 0 or a negative number stops a process group or, with -1,
     every process this user may signal."""
-    program = _read_program(call)
+    program = read_program(call)
     arguments = call.argv[1:]
     targets = [argument for argument in arguments[_count_signal_words(arguments) :] if argument != _OPTION_END]
 
@@ -3553,9 +3210,9 @@ def _list_program_reasons(call: CommandCall) -> list[str]:
     on this computer only, since another machine runs its own programs, a Windows program started from Linux and a
     program name in capital letters whose lowercase namesake is on the search path, which a folder that ignores case
     runs (review of the code, 2026-11-30)."""
-    program = _read_program(call)
+    program = read_program(call)
     first = call.argv[1] if len(call.argv) > 1 else ""
-    is_local = not _is_remote(call)
+    is_local = not is_remote(call)
     reasons = [
         (_RUNNER_REASON, program in _RUNNER_READ_ACTIONS and first not in _RUNNER_READ_ACTIONS[program]),
         (_WINDOWS_PROGRAM_REASON, is_local and program.casefold().endswith(_WINDOWS_PROGRAM_SUFFIXES)),
@@ -3572,8 +3229,8 @@ def _runs_missing_script(call: CommandCall) -> bool:
     machine, so the commands in it cannot be read first; a Python script the same command writes passed unread
     (frozen replay, 2026-11-30)."""
     script = _find_script_word(call)
-    names_path = bool(call.argv) and _PATH_SEPARATOR in call.argv[0] and not _is_hidden(call.argv[0])
-    is_missing = names_path and (_is_remote(call) or not os.path.exists(_join_cwd(call, call.argv[0])))
+    names_path = bool(call.argv) and _PATH_SEPARATOR in call.argv[0] and not is_hidden(call.argv[0])
+    is_missing = names_path and (is_remote(call) or not os.path.exists(join_cwd(call, call.argv[0])))
 
     return is_missing or (bool(script) and not _can_read_script(call, script))
 
@@ -3581,7 +3238,7 @@ def _runs_missing_script(call: CommandCall) -> bool:
 def _can_read_script(call: CommandCall, script: str) -> bool:
     """Whether a script is a file here, for a call on this computer, whose files another machine does not share
     (review of the code, 2026-11-30)."""
-    return not _is_remote(call) and os.path.isfile(_join_cwd(call, script))
+    return not is_remote(call) and os.path.isfile(join_cwd(call, script))
 
 
 def _find_script_word(call: CommandCall) -> str:
@@ -3589,7 +3246,7 @@ def _find_script_word(call: CommandCall) -> str:
     the first word after them, or the one after a word that ends them; "" when inline code, a module, its input,
     help, version, or a syntax check comes first. Every later word is the script's own, so a `-c` or an existing
     file after a missing script changes nothing (review of the code, 2026-11-30)."""
-    grammar = _SCRIPT_GRAMMARS.get(_read_interpreter(call))
+    grammar = _SCRIPT_GRAMMARS.get(read_interpreter(call))
 
     return _read_script_word(call.argv[1:], grammar) if grammar is not None else ""
 
@@ -3690,17 +3347,15 @@ def _find_tool_risk(tool_name: str, tool_input: dict[str, Any]) -> list[Finding]
             if _is_asked_browser_action(tool_name, tool_input)
             else []
         )
-    elif tool_name in _OUTWARD_TOOLS:
-        return [Finding(Decision.ASK, _OUTWARD_REASON.format(tool=tool_name))]
-    elif tool_name == _AGENT_TOOL and tool_input.get(_ISOLATION_KEY) == _REMOTE_ISOLATION:
+    elif tool_name in _OUTWARD_TOOLS or (
+        tool_name == _AGENT_TOOL and tool_input.get(_ISOLATION_KEY) == _REMOTE_ISOLATION
+    ):
         return [Finding(Decision.ASK, _OUTWARD_REASON.format(tool=tool_name))]
     elif tool_name == _EXIT_WORKTREE_TOOL:
         return (
             [Finding(Decision.ASK, _APP_REASON.format(tool=tool_name))] if tool_input.get(_DISCARD_KEY) is True else []
         )
-    elif tool_name in _PASSED_TOOLS or tool_name.startswith(_PASSED_TOOL_PREFIXES):
-        return []
-    elif _is_design_tool(tool_name):
+    elif tool_name in _PASSED_TOOLS or tool_name.startswith(_PASSED_TOOL_PREFIXES) or _is_design_tool(tool_name):
         return []
     elif tool_name.startswith(_OUTSIDE_TOOL_PREFIX + _TOOL_NAME_SEPARATOR):
         return (
@@ -3765,7 +3420,7 @@ def _record_decision(
             "programs": [_describe_program(call) for call in calls if call.argv],
             "written": [_classify_target(path, exempt_roots) for path in targets.written],
             "possible": [_classify_target(path, exempt_roots) for path in targets.possible],
-            "hidden": sum(1 for call in calls if any(map(_is_hidden, [*call.argv, *call.write_targets]))),
+            "hidden": sum(1 for call in calls if any(map(is_hidden, [*call.argv, *call.write_targets]))),
             "inner": _calls_inner_tools(hook_input),
         }
 
@@ -3817,13 +3472,13 @@ def _describe_program(call: CommandCall) -> str:
     """A program's name, with the subcommand a program that has them takes first, or the file name of a script an
     interpreter runs when that file exists, so neither code given inline nor a prompt reaches the log (review of plan
     v3, 2026-11-29)."""
-    program = _read_program(call)
+    program = read_program(call)
     git_command = parse_git_command(call.argv, call.cwd)
     subcommand = git_command.subcommand if git_command else (call.argv[1] if len(call.argv) > 1 else "")
     script = _find_script_word(call)
     is_script = bool(script) and _can_read_script(call, script)
 
-    if _read_interpreter(call) in _INTERPRETERS and is_script:
+    if read_interpreter(call) in _INTERPRETERS and is_script:
         return f"{program} {os.path.basename(script)}"
     elif program in _SUBCOMMAND_PROGRAMS and _SUBCOMMAND_PATTERN.fullmatch(subcommand):
         return f"{program} {subcommand}"
@@ -3857,186 +3512,27 @@ def _find_secret_use(
         str(tool_input[key]) for key in _SECRET_TOOL_KEYS.get(tool_name, ()) if isinstance(tool_input.get(key), str)
     ]
     texts = [
-        *(f"{tool_name} {path}" for path in tool_paths if _is_secret_file(path, cwd, True)),
-        *(f"< {path}" for path in _list_input_files(command) if _is_secret_file(path, cwd, True)),
-        *(_describe(call) for call in calls if _uses_secret(call)),
-        *([command] if _names_secret_variable(command) else []),
+        *(f"{tool_name} {path}" for path in tool_paths if is_secret_file(path, cwd, True)),
+        *(
+            f"< {path}"
+            for call in calls
+            for path in call.input_files
+            if is_secret_file(path, call.cwd, not is_remote(call))
+        ),
+        *(_describe(call) for call in calls if uses_secret(call)),
+        *([command] if names_secret_variable(command) else []),
     ]
 
     return [Finding(Decision.ASK, _SECRET_REASON.format(command=text)) for text in texts]
-
-
-def _list_input_files(command: str) -> list[str]:
-    """The files a command line feeds to a program's input with `<`, which the shell parser does not record."""
-    return [match.group(1).strip(_QUOTES) for match in _INPUT_REDIRECT_PATTERN.finditer(command)]
-
-
-def _uses_secret(call: CommandCall) -> bool:
-    named = [] if _sees_names_only(call) else _list_named_files(_list_read_words(call))
-    texts = [*call.argv, *call.write_targets, *call.stdin_texts]
-
-    return (
-        _prints_secrets(call)
-        or any(map(_names_secret_variable, texts))
-        or any(_is_secret_file(path, call.cwd, not _is_remote(call)) for path in [*named, *call.list_written_files()])
-    )
-
-
-def _sees_names_only(call: CommandCall) -> bool:
-    git_command = parse_git_command(call.argv, call.cwd)
-
-    return _read_program(call) in _CONTENT_FREE_PROGRAMS or (
-        git_command is not None and git_command.subcommand in _NAME_ONLY_GIT_ACTIONS
-    )
-
-
-def _list_read_words(call: CommandCall) -> list[str]:
-    """The words after the program, without the key file ssh and its kin sign in with, which they read themselves
-    like a program reading its own settings."""
-    arguments = call.argv[1:]
-    key_files = (
-        {index + 1 for index, argument in enumerate(arguments) if argument == _SSH_KEY_OPTION}
-        if _read_program(call) in _SSH_FAMILY
-        else set()
-    )
-
-    return [argument for index, argument in enumerate(arguments) if index not in key_files]
-
-
-def _list_named_files(words: Sequence[str]) -> list[str]:
-    """The files the words may name: each word, the value after "=", and the file after "@" that curl and its kin
-    read."""
-    names = [
-        name
-        for word in words
-        for value in [word.split(_VALUE_SEPARATOR, 1)[-1]]
-        for name in (word, value, value.rsplit(_FILE_VALUE_PREFIX, 1)[-1])
-    ]
-
-    return [
-        name for name in dict.fromkeys(names) if name and not name.startswith(_OPTION_PREFIX) and not _is_hidden(name)
-    ]
-
-
-def _is_secret_file(path: str, cwd: str | None, is_local: bool) -> bool:
-    """A credential store the settings refuse to read, or a file the rule that keeps credential files out of commits
-    counts, which reads the first 64 KB of a file whose name only sometimes holds a key; a file it cannot open raises,
-    so the check asks (plan v3; the stores by review of the code, 2026-11-30). A file on another machine or in a
-    folder only the run decides cannot be read here, where a missing file reads as clean, so a path whose end may be a
-    store's, or that the rule counts by name or would need the content of, counts (review of the code, 2026-11-30)."""
-    full_path = _join_folder(cwd, path)
-    is_placed = not _is_unplaced_path(full_path)
-
-    if is_placed and is_local:
-        return _is_credential_store(full_path) or (
-            get_credential_reason(full_path, functools.partial(read_file_head, full_path)) is not None
-        )
-    else:
-        is_store = _is_credential_store(full_path) if is_placed else _may_be_credential_store(full_path)
-
-        return not _URL_SCHEME_PATTERN.match(path) and (is_store or _may_hold_credentials(full_path))
-
-
-def _may_be_credential_store(path: str) -> bool:
-    """Whether what can be read of a path in an unknown folder matches an end of a store's path that tells it apart,
-    from a part that holds a name rather than only a wildcard."""
-    end = path.removeprefix(_RUN_TIME_PREFIX).casefold()
-    stores = [Path(_resolve(store).casefold()).parts for store in _CREDENTIAL_STORES]
-    tails = [
-        os.path.join(*parts[index:])
-        for parts in stores
-        for index in range(1, len(parts))
-        if parts[index].strip(_WILDCARD_MARK) and _is_distinctive_end(parts, index)
-    ]
-
-    return any(fnmatch.fnmatchcase(end, tail) for tail in tails)
-
-
-def _may_hold_credentials(path: str) -> bool:
-    """Whether the rule that keeps credential files out of commits counts a file by its name, or would read its
-    content, which a file in an unknown folder does not offer."""
-    content_reads: list[str] = []
-    reason = get_credential_reason(path, functools.partial(_note_content_read, content_reads, path))
-
-    return reason is not None or bool(content_reads)
-
-
-def _note_content_read(content_reads: list[str], path: str) -> None:
-    content_reads.append(path)
-
-
-def _is_credential_store(path: str) -> bool:
-    resolved = _resolve(path).casefold()
-
-    return any(fnmatch.fnmatchcase(resolved, _resolve(store).casefold()) for store in _CREDENTIAL_STORES)
-
-
-def _prints_secrets(call: CommandCall) -> bool:
-    """A command that prints stored credentials, a keychain lookup that prints the password, or a listing of the
-    environment, which holds the session's tokens."""
-    program = _read_program(call)
-    operands = _list_operands(call)
-    letters = {letter for argument in call.argv[1:] if _is_short_option(argument) for letter in argument[1:]}
-
-    if program == _KEYCHAIN_PROGRAM:
-        return operands[:1] == [_KEYCHAIN_DUMP] or (
-            bool(operands) and operands[0] in _KEYCHAIN_LOOKUPS and bool(letters & _KEYCHAIN_PRINT_LETTERS)
-        )
-    elif program in _ENVIRONMENT_LISTERS:
-        return _lists_environment(call)
-    else:
-        return not is_gh_help_call(call) and (
-            any(_names_action(call, action) for action in _SECRET_PRINTING_ACTIONS)
-            or (_names_action(call, _GH_AUTH_STATUS) and bool(_GH_TOKEN_OPTIONS.intersection(call.argv)))
-        )
-
-
-def _lists_environment(call: CommandCall) -> bool:
-    """printenv, env, declare, and typeset given no name or a secret one, bare set, and export with nothing but -p
-    print the variables that hold the session's tokens."""
-    program = _read_program(call)
-    names = [operand for operand in _list_operands(call) if _VALUE_SEPARATOR not in operand]
-
-    if program == _SET_PROGRAM:
-        return len(call.argv) == 1
-    elif program == _EXPORT_PROGRAM:
-        return all(argument == _EXPORT_PRINT_OPTION for argument in call.argv[1:])
-    else:
-        return not names or any(map(_is_secret_name, names))
-
-
-def _names_secret_variable(text: str) -> bool:
-    names = [match.group(1) or match.group(2) for match in _PLAIN_VARIABLE_PATTERN.finditer(text)]
-
-    return any(map(_is_secret_name, names))
-
-
-def _is_secret_name(name: str) -> bool:
-    parts = name.upper().split(_NAME_PART_SEPARATOR)
-
-    return bool(_SECRET_NAME_PARTS.intersection(parts)) or any(
-        tuple(parts[index : index + 2]) in _SECRET_NAME_PAIRS for index in range(len(parts) - 1)
-    )
-
-
-def _names_action(call: CommandCall, action: tuple[str, ...]) -> bool:
-    """Whether the call runs the action's program with the action's other words in a row among its operands, so
-    options before them do not hide them."""
-    operands = _list_operands(call)
-    size = len(action) - 1
-
-    return _read_program(call) == action[0] and any(
-        tuple(operands[index : index + size]) == action[1:] for index in range(len(operands) - size + 1)
-    )
 
 
 def _find_outward_send(calls: Sequence[CommandCall], command: str) -> list[Finding]:
     """Sending data or files to another computer, publishing a package, and opening this computer to the internet;
     connecting to a machine the user's SSH settings name passes, and the command it runs there meets this guard's
     other checks (user decision, 2026-11-30)."""
-    connects = any(_read_program(call) in _CONNECTING_PROGRAMS for call in calls)
+    connects = any(read_program(call) in _CONNECTING_PROGRAMS for call in calls)
     known_hosts = _read_known_hosts() if connects else frozenset()
-    is_fed = bool(_PIPED_SSH_PATTERN.search(command) or _INPUT_REDIRECT_PATTERN.search(command))
+    is_fed = bool(_PIPED_SSH_PATTERN.search(command)) or any(call.input_files for call in calls)
 
     return [
         Finding(Decision.ASK, _SEND_REASON.format(command=_describe(call)))
@@ -4047,11 +3543,11 @@ def _find_outward_send(calls: Sequence[CommandCall], command: str) -> list[Findi
 
 def _sends_outward(call: CommandCall, known_hosts: frozenset[str], is_fed: bool) -> bool:
     """A program another machine runs is read by its name without `.exe`, as Windows finds it."""
-    program = _read_windows_program(_read_program(call)) if _is_remote(call) else _read_program(call)
-    operands = _list_operands(call)
+    program = read_windows_program(read_program(call)) if is_remote(call) else read_program(call)
+    operands = list_operands(call)
 
     if program in _ALWAYS_SENDING_PROGRAMS or any(
-        _names_action(call, action) for action in (*_PUBLISHING_ACTIONS, *_TUNNEL_ACTIONS)
+        names_action(call, action) for action in (*_PUBLISHING_ACTIONS, *_TUNNEL_ACTIONS)
     ):
         return True
     elif program == _CURL_PROGRAM:
@@ -4078,7 +3574,7 @@ def _sends_with_curl(arguments: Sequence[str]) -> bool:
     short_options = {
         name
         for argument in arguments
-        if _is_short_option(argument)
+        if is_short_option(argument)
         for name in _expand_short_options(argument[1:], _CURL_VALUE_LETTERS)
     }
     carries_data = bool(short_options & _CURL_DATA_SHORT_OPTIONS) or any(
@@ -4094,7 +3590,7 @@ def _read_curl_method(arguments: Sequence[str]) -> str:
     """The method given with -X or --request, also at the end of a group such as -sXPOST."""
     for index, argument in enumerate(arguments):
         following = arguments[index + 1] if index + 1 < len(arguments) else ""
-        group = argument[1:] if _is_short_option(argument) else ""
+        group = argument[1:] if is_short_option(argument) else ""
 
         if argument == _CURL_METHOD_OPTION:
             return following
@@ -4129,12 +3625,12 @@ def _is_local_address(address: str) -> bool:
 
 def _read_address_host(address: str) -> str:
     """The host of an address with or without a scheme, without its user, port, and path."""
-    rest = _URL_SCHEME_PATTERN.sub("", address, count=1)
-    authority = _ADDRESS_END_PATTERN.split(rest, 1)[0].rsplit(_USER_SEPARATOR, 1)[-1]
+    rest = URL_SCHEME_PATTERN.sub("", address, count=1)
+    authority = _ADDRESS_END_PATTERN.split(rest, 1)[0].rsplit(USER_SEPARATOR, 1)[-1]
     host = (
-        authority[1:].split(_IPV6_BRACKETS[1], 1)[0]
-        if authority.startswith(_IPV6_BRACKETS[0])
-        else authority.split(_PORT_SEPARATOR, 1)[0]
+        authority[1:].split(IPV6_BRACKETS[1], 1)[0]
+        if authority.startswith(IPV6_BRACKETS[0])
+        else authority.split(PORT_SEPARATOR, 1)[0]
     )
 
     return host.casefold()
@@ -4144,8 +3640,8 @@ def _is_risky_ssh(call: CommandCall, known_hosts: frozenset[str], is_fed: bool) 
     """Opening this computer to the other side (-R), another settings file (-F), settings that run local commands
     or hide the remote command, and input fed to a machine the SSH settings do not name (user decision,
     2026-11-30)."""
-    options, operands = _split_ssh_words(call.argv[1:], _SSH_VALUE_LETTERS)
-    host = _read_ssh_host(operands[0]) if operands else ""
+    options, operands = split_ssh_words(call.argv[1:], SSH_VALUE_LETTERS)
+    host = read_ssh_host(operands[0]) if operands else ""
     is_fed_unknown = (is_fed or bool(call.stdin_texts)) and host not in known_hosts
 
     return _has_risky_ssh_options(options, _SSH_ASKED_LETTERS) or is_fed_unknown
@@ -4168,10 +3664,10 @@ def _is_risky_rsync(arguments: Sequence[str], known_hosts: frozenset[str]) -> bo
 def _is_risky_secure_copy(call: CommandCall, known_hosts: frozenset[str]) -> bool:
     """scp to a destination, and sftp to a machine, that the SSH settings do not name, and their options that pick
     another settings file or run a local program."""
-    is_sftp = _read_program(call) == _SFTP_PROGRAM
-    options, operands = _split_ssh_words(call.argv[1:], _SFTP_VALUE_LETTERS if is_sftp else _SCP_VALUE_LETTERS)
+    is_sftp = read_program(call) == _SFTP_PROGRAM
+    options, operands = split_ssh_words(call.argv[1:], _SFTP_VALUE_LETTERS if is_sftp else _SCP_VALUE_LETTERS)
     destination = (operands[:1] if is_sftp else operands[-1:]) or [""]
-    host = _read_ssh_host(destination[0]) if is_sftp else _read_copy_host(destination[0])
+    host = read_ssh_host(destination[0]) if is_sftp else _read_copy_host(destination[0])
 
     return _has_risky_ssh_options(options, _SECURE_COPY_ASKED_LETTERS) or (bool(host) and host not in known_hosts)
 
@@ -4186,54 +3682,12 @@ def _has_risky_ssh_options(options: Sequence[tuple[str, str]], asked_letters: fr
     return any(letter in asked_letters for letter, _ in options) or bool(settings & _SSH_RISKY_SETTINGS)
 
 
-def _split_ssh_words(arguments: Sequence[str], value_letters: str) -> tuple[list[tuple[str, str]], list[str]]:
-    """The options, each letter with its value, and the words from the first operand on, as ssh and its kin read
-    them."""
-    options: list[tuple[str, str]] = []
-    pending = ""
-
-    for index, argument in enumerate(arguments):
-        if pending:
-            options.append((pending, argument))
-            pending = ""
-        elif argument == _OPTION_END:
-            return options, list(arguments[index + 1 :])
-        elif _is_short_option(argument):
-            group, pending = _read_option_group(argument[1:], value_letters)
-            options.extend(group)
-        else:
-            return options, list(arguments[index:])
-    return options, []
-
-
-def _read_option_group(letters: str, value_letters: str) -> tuple[list[tuple[str, str]], str]:
-    """A group's letters with their values, and the letter whose value is the next word, or "" when none waits."""
-    position = next((index for index, letter in enumerate(letters) if letter in value_letters), len(letters))
-    flags = [(letter, "") for letter in letters[:position]]
-    value = letters[position + 1 :]
-
-    if position == len(letters):
-        return flags, ""
-    elif value:
-        return [*flags, (letters[position], value)], ""
-    else:
-        return flags, letters[position]
-
-
-def _read_ssh_host(destination: str) -> str:
-    """The machine in an ssh or sftp destination: [user@]host[:path], or ssh:// and sftp:// addresses."""
-    url = _COPY_URL_PATTERN.match(destination)
-    plain = destination.rsplit(_USER_SEPARATOR, 1)[-1].split(_PORT_SEPARATOR, 1)[0]
-
-    return (url.group(1) if url else plain).strip(_IPV6_BRACKETS).casefold()
-
-
 def _read_copy_host(destination: str) -> str:
     """The machine in an scp or rsync target, [user@]host:path, host::module, or an scp://, sftp://, or rsync://
     address; a local path, where a slash comes before any colon, names none."""
-    match = _COPY_URL_PATTERN.match(destination) or _COPY_REMOTE_PATTERN.match(destination)
+    match = COPY_URL_PATTERN.match(destination) or _COPY_REMOTE_PATTERN.match(destination)
 
-    return match.group(1).strip(_IPV6_BRACKETS).casefold() if match else ""
+    return match.group(1).strip(IPV6_BRACKETS).casefold() if match else ""
 
 
 def _read_known_hosts() -> frozenset[str]:
@@ -4293,8 +3747,8 @@ def _serves_beyond_this_computer(call: CommandCall) -> bool:
     )
 
     return (
-        _read_program(call) in _PYTHON_PROGRAMS
-        and _has_pair(call.argv, (_MODULE_OPTION, _HTTP_SERVER_MODULE))
+        read_program(call) in _PYTHON_PROGRAMS
+        and _has_pair(call.argv, (MODULE_OPTION, _HTTP_SERVER_MODULE))
         and not (bind in _LOCAL_HOSTS or bind.startswith(_LOOPBACK_PREFIX))
     )
 
@@ -4309,215 +3763,16 @@ def _find_option_value(arguments: Sequence[str], option: str) -> str:
     return ""
 
 
-def _add_inner_calls(calls: list[CommandCall]) -> list[CommandCall]:
-    """The calls with the commands a package runner starts and those ssh runs on the other machine, read like local
-    ones so they meet the same checks, a few levels deep; the nesting check asks about anything deeper (user decision
-    and review of the code, 2026-11-30)."""
-    found = list(calls)
-    pending = calls
-
-    for _ in range(_INNER_DEPTH):
-        pending = [inner for call in pending for inner in _list_inner_calls(call)]
-        found.extend(pending)
-    return found
-
-
-def _list_inner_calls(call: CommandCall) -> list[CommandCall]:
-    """The calls a package runner starts and those ssh runs on the other machine, each given the text fed to the
-    runner or to ssh, which the command it starts reads, as `uv run --script -` runs the script fed to it (review
-    of the code, 2026-11-30)."""
-    runner_words = _read_runner_words(call)
-    runner_calls = _expand_runner_command(shlex.join(runner_words), call) if runner_words else []
-    remote_calls = [inner for text in _list_remote_texts(call) for inner in _expand_remote_command(text)]
-    runner_label = f"{_RUNNER_ORIGIN_PREFIX}{_read_program(call)}"
-    remote_label = f"{_REMOTE_ORIGIN_PREFIX}{_read_remote_host(call)}"
-
-    return [
-        *(_mark_origin(_give_input(inner, call), call, runner_label) for inner in runner_calls),
-        *(_mark_origin(_give_input(inner, call), call, remote_label) for inner in remote_calls),
-    ]
-
-
-def _give_input(inner: CommandCall, outer: CommandCall) -> CommandCall:
-    return dataclasses.replace(
-        inner,
-        stdin_texts=[*outer.stdin_texts, *inner.stdin_texts],
-        hides_stdin=inner.hides_stdin or outer.hides_stdin,
-    )
-
-
-def _read_runner_words(call: CommandCall) -> list[str]:
-    """The command a package runner starts, after the runner's own options and the values they take; a runner that
-    names its tools first takes the words after `--` (review of the code, 2026-11-30)."""
-    argv = _read_command_words(call)
-    runner = next((prefix for prefix in _PACKAGE_RUNNERS if tuple(argv[: len(prefix)]) == prefix), ())
-    words = argv[len(runner) :]
-
-    if not runner:
-        return []
-    elif runner in _SEPARATED_RUNNERS and _OPTION_END in words:
-        return words[words.index(_OPTION_END) + 1 :]
-    else:
-        rest = _skip_runner_options(words, _PACKAGE_RUNNERS[runner])
-
-        return _read_uv_run_command(words, rest) if runner == _UV_RUN else rest
-
-
-def _read_command_words(call: CommandCall) -> list[str]:
-    """The program's name and its words, without uv's global options before its command, since `uv --directory x
-    run` runs as `uv run` does (`uv help`, uv 0.12.19, read 2026-11-30)."""
-    words = [_read_program(call), *call.argv[1:]] if call.argv else []
-
-    if words[:1] == [_UV_PROGRAM]:
-        return [_UV_PROGRAM, *_skip_runner_options(words[1:], _UV_GLOBAL_VALUE_OPTIONS)]
-    else:
-        return words
-
-
-def _read_uv_run_command(words: Sequence[str], rest: Sequence[str]) -> list[str]:
-    """What `uv run` starts: `python -m` with the module `--module` names, Python with a script it names, or the
-    command itself (`uv help run`, uv 0.12.19, read 2026-11-30)."""
-    options = words[: len(words) - len(rest)]
-
-    if any(option in _UV_MODULE_OPTIONS for option in options):
-        return [_PYTHON_PROGRAM, _MODULE_OPTION, *rest]
-    elif _names_python_script(options, rest):
-        return [_PYTHON_PROGRAM, *rest]
-    else:
-        return list(rest)
-
-
-def _names_python_script(options: Sequence[str], rest: Sequence[str]) -> bool:
-    """Whether `uv run` hands its first word to Python: a file ending in .py, a web address, `-` for the script it
-    is fed, or any path after --script or --gui-script, which it does not run as a program (`uv help run`, uv
-    0.12.19, read 2026-11-30)."""
-    first = rest[0] if rest else ""
-
-    return (
-        any(option in _UV_SCRIPT_OPTIONS for option in options)
-        or first == _STDIN_OPERAND
-        or first.endswith(_PYTHON_SCRIPT_SUFFIXES)
-        or _URL_PATTERN.match(first) is not None
-    )
-
-
 def _runs_web_script(call: CommandCall) -> bool:
     """`uv run` given a web address downloads that script and runs it (`uv help run`, read 2026-11-30)."""
-    words = _read_runner_words(call)
+    words = read_runner_words(call)
 
-    return words[:1] == [_PYTHON_PROGRAM] and _URL_PATTERN.match(words[1] if len(words) > 1 else "") is not None
-
-
-def _skip_runner_options(words: Sequence[str], value_options: frozenset[str]) -> list[str]:
-    """The words after a runner's options and their values; a lone `-` names the input, not an option."""
-    index = 0
-
-    while (
-        index < len(words)
-        and words[index].startswith(_OPTION_PREFIX)
-        and words[index] not in (_OPTION_END, _STDIN_OPERAND)
-    ):
-        index += 2 if words[index] in value_options else 1
-    return list(words[index + 1 :] if words[index : index + 1] == [_OPTION_END] else words[index:])
-
-
-def _expand_runner_command(command: str, runner: CommandCall) -> list[CommandCall]:
-    """A runner starts its command in its own folder here, or in the one uv's `--directory` names, and on the other
-    machine when ssh runs the runner."""
-    if _is_remote(runner):
-        return _expand_remote_command(command)
-    else:
-        return _expand_command(command, _read_runner_folder(runner))
-
-
-def _read_runner_folder(runner: CommandCall) -> str | None:
-    """The folder `--directory` names before uv's or uvx's command starts its program (`uv help`, `uvx --help`, uv
-    0.12.19, read 2026-11-30), unknown when only the run decides it, or the runner's own folder."""
-    folder = _read_uv_directory(runner.argv[1:]) if _read_program(runner) in _UV_PROGRAMS else ""
-    path = _join_cwd(runner, folder)
-
-    if not folder:
-        return runner.cwd
-    elif _is_hidden(folder) or _is_unplaced_path(path):
-        return None
-    else:
-        return path
-
-
-def _read_uv_directory(words: Sequence[str]) -> str:
-    folder = ""
-    index = 0
-
-    while index < len(words) and words[index] != _OPTION_END:
-        option, separator, value = words[index].partition(VALUE_SEPARATOR)
-
-        if option == _UV_DIRECTORY_OPTION:
-            folder = value if separator else (words[index + 1] if index + 1 < len(words) else "")
-            index += 1 if separator else 2
-        elif words[index].startswith(_OPTION_PREFIX) and words[index] != _STDIN_OPERAND:
-            index += 2 if words[index] in _UV_ALL_VALUE_OPTIONS else 1
-        elif words[index] in _UV_COMMAND_WORDS:
-            index += 1
-        else:
-            break
-    return folder
-
-
-@functools.cache
-def _expand_remote_command(command: str) -> list[CommandCall]:
-    """A command for another machine, read in no known folder and without this computer's shell definitions, Git and
-    gh aliases, files, or variables, which that machine does not share (review of the code, 2026-11-30)."""
-    expander = CommandExpander(ShellDefinitions({}, {}), _read_nothing, _read_nothing, _read_nothing)
-
-    return expander.expand(command, None, {})
-
-
-def _read_nothing(*_: str | None) -> None:
-    return None
-
-
-def _mark_origin(call: CommandCall, parent: CommandCall, label: str) -> CommandCall:
-    parts = [part for part in (parent.origin, label, call.origin) if part]
-
-    return dataclasses.replace(call, origin=ORIGIN_SEPARATOR.join(parts))
-
-
-def _list_remote_texts(call: CommandCall) -> list[str]:
-    """What ssh runs on the other machine: its words after the destination, joined as ssh joins them, and the text
-    fed to its input when the command there runs what it reads, as a shell given no code does, or a login shell when
-    no command is given."""
-    command = _read_remote_command(call)
-    fed = call.stdin_texts if _read_program(call) == _SSH_PROGRAM and _reads_remote_program_input(command) else []
-
-    return [text for text in [command, *fed] if text.strip()]
-
-
-def _read_remote_command(call: CommandCall) -> str:
-    """What ssh runs on the other machine: its words after the destination, joined as ssh joins them."""
-    operands = _split_ssh_words(call.argv[1:], _SSH_VALUE_LETTERS)[1] if _read_program(call) == _SSH_PROGRAM else []
-
-    return " ".join(operands[1:])
-
-
-def _read_remote_host(call: CommandCall) -> str:
-    operands = _split_ssh_words(call.argv[1:], _SSH_VALUE_LETTERS)[1]
-
-    return _read_ssh_host(operands[0]) if operands else ""
-
-
-def _reads_remote_program_input(command: str) -> bool:
-    remote = _expand_remote_command(command)
-
-    return not remote or any(map(_reads_program_from_stdin, remote))
-
-
-def _is_remote(call: CommandCall) -> bool:
-    return any(part.startswith(_REMOTE_ORIGIN_PREFIX) for part in call.origin.split(ORIGIN_SEPARATOR))
+    return words[:1] == [PYTHON_PROGRAM] and URL_PATTERN.match(words[1] if len(words) > 1 else "") is not None
 
 
 def _count_inner_levels(call: CommandCall) -> int:
     return sum(
-        part.startswith((_REMOTE_ORIGIN_PREFIX, _RUNNER_ORIGIN_PREFIX)) for part in call.origin.split(ORIGIN_SEPARATOR)
+        part.startswith((REMOTE_ORIGIN_PREFIX, RUNNER_ORIGIN_PREFIX)) for part in call.origin.split(ORIGIN_SEPARATOR)
     )
 
 
@@ -4525,17 +3780,17 @@ def _find_unread_inner(calls: Sequence[CommandCall], command: str) -> list[Findi
     """What the guard cannot follow inside a command: a runner or ssh command nested deeper than it reads, and input
     ssh hands to a program on the other machine that runs it, when that input is known only when the line runs or
     comes from a file (review of the code, 2026-11-30)."""
-    is_redirected = bool(_INPUT_REDIRECT_PATTERN.search(command))
+    is_redirected = any(call.input_files for call in calls)
     nested = [
         _NESTED_REASON.format(command=_describe(call))
         for call in calls
-        if _count_inner_levels(call) >= _INNER_DEPTH and (_read_runner_words(call) or _list_remote_texts(call))
+        if _count_inner_levels(call) >= INNER_DEPTH and (read_runner_words(call) or list_remote_texts(call))
     ]
     unread = [
         _REMOTE_INPUT_REASON.format(command=_describe(call))
         for call in calls
-        if _read_program(call) == _SSH_PROGRAM
-        and _reads_remote_program_input(_read_remote_command(call))
+        if read_program(call) == _SSH_PROGRAM
+        and reads_remote_program_input(read_remote_command(call))
         and (call.hides_stdin or (is_redirected and not call.stdin_texts))
     ]
 
@@ -4547,10 +3802,10 @@ def _find_deploy(calls: Sequence[CommandCall]) -> list[Finding]:
 
 
 def _deploys(call: CommandCall) -> bool:
-    program = _read_program(call)
-    operands = _list_operands(call)
+    program = read_program(call)
+    operands = list_operands(call)
 
-    if program in _ALWAYS_DEPLOYING_PROGRAMS or any(_names_action(call, action) for action in _DEPLOY_ACTIONS):
+    if program in _ALWAYS_DEPLOYING_PROGRAMS or any(names_action(call, action) for action in _DEPLOY_ACTIONS):
         return True
     elif program == _VERCEL_PROGRAM:
         return not operands or operands[0] not in _VERCEL_READ_ACTIONS
@@ -4626,7 +3881,7 @@ def _find_external_code(calls: Sequence[CommandCall], command: str) -> list[Find
     its own script or code reads its input as data (review of the code, 2026-11-30)."""
     downloaded = [command] if _DOWNLOAD_SUBSTITUTION_PATTERN.search(command) else []
     installs = [_describe(call) for call in calls if _installs_globally(call) or _runs_web_script(call)]
-    piped = [_describe(call) for call in calls if call.hides_stdin and _reads_program_from_stdin(call)]
+    piped = [_describe(call) for call in calls if call.hides_stdin and reads_program_from_stdin(call)]
 
     return [
         *(Finding(Decision.ASK, _EXTERNAL_CODE_REASON.format(command=text)) for text in [*downloaded, *installs]),
@@ -4644,57 +3899,24 @@ def _has_global_option(arguments: Sequence[str]) -> bool:
             word.startswith(_GLOBAL_VALUE_PREFIX)
             and word.removeprefix(_GLOBAL_VALUE_PREFIX).lower() not in _FALSE_VALUES
         )
-        or (_is_short_option(word) and _GLOBAL_LETTER in word[1:])
+        or (is_short_option(word) and _GLOBAL_LETTER in word[1:])
         for word in words
     ]
 
     return any(flags) or _has_pair(words, (_LOCATION_OPTION, _GLOBAL_LOCATION))
 
 
-def _reads_program_from_stdin(call: CommandCall) -> bool:
-    """A shell or interpreter given no script, code, or module, which runs what its input holds."""
-    program = _read_windows_program(_read_interpreter(call))
-    code_letters = _INLINE_CODE_LETTERS.get(program, _SHELL_CODE_LETTERS)
-
-    return program in _INPUT_PROGRAM_READERS and _reads_program_from_input(call.argv[1:], code_letters)
-
-
-def _reads_program_from_input(words: Sequence[str], code_letters: frozenset[str]) -> bool:
-    """No option that gives code or a module, and no script operand, or `-` or `-s` in its place."""
-    before_end = list(itertools.takewhile(_OPTION_END.__ne__, words))
-    first_operand = _find_first_operand(before_end)
-    options = before_end[:first_operand]
-    gives_code = any(
-        word in _CODE_SOURCE_OPTIONS
-        or word.partition(_VALUE_SEPARATOR)[0] in _INLINE_CODE_LONG_OPTIONS
-        or (_is_short_option(word) and bool(code_letters.intersection(word[1:])))
-        for word in options
-    )
-    names_input = any(word in _STDIN_SCRIPT_WORDS for word in before_end[: first_operand + 1])
-
-    return not gives_code and (names_input or first_operand == len(before_end))
-
-
-def _find_first_operand(words: Sequence[str]) -> int:
-    """The position of the first word that is neither an option nor an option's value, or the number of words."""
-    index = 0
-
-    while index < len(words) and words[index].startswith(_OPTION_PREFIX) and words[index] != _STANDARD_INPUT_WORD:
-        index += 2 if words[index] in _PROGRAM_READER_VALUE_OPTIONS else 1
-    return min(index, len(words))
-
-
 def _installs_globally(call: CommandCall) -> bool:
-    program = _read_program(call)
-    operands = _list_operands(call)
+    program = read_program(call)
+    operands = list_operands(call)
     actions = _GLOBAL_OPTION_INSTALLS.get(program, frozenset())
 
     return (
-        any(_names_action(call, action) for action in _GLOBAL_INSTALL_ACTIONS)
+        any(names_action(call, action) for action in _GLOBAL_INSTALL_ACTIONS)
         or (bool(operands) and operands[0] in actions and _has_global_option(call.argv[1:]))
         or (
-            _read_interpreter(call) in _PYTHON_PROGRAMS
-            and _has_pair(call.argv, (_MODULE_OPTION, _PIP_MODULE))
+            read_interpreter(call) in _PYTHON_PROGRAMS
+            and _has_pair(call.argv, (MODULE_OPTION, _PIP_MODULE))
             and _INSTALL_ACTION in call.argv
         )
     )
@@ -4730,13 +3952,13 @@ def _list_inline_reasons(call: CommandCall) -> list[str]:
 def _read_code_language(call: CommandCall) -> str:
     """The interpreter that runs the call's code: the program itself, or the one a script run by its path names on
     its first line, which a call on another machine keeps out of reach (review of the code, 2026-11-30)."""
-    program = _read_interpreter(call)
-    is_path = bool(call.argv) and _PATH_SEPARATOR in call.argv[0] and not _is_hidden(call.argv[0])
+    program = read_interpreter(call)
+    is_path = bool(call.argv) and _PATH_SEPARATOR in call.argv[0] and not is_hidden(call.argv[0])
 
-    if program in _CODE_INTERPRETERS:
+    if program in CODE_INTERPRETERS:
         return program
-    elif is_path and not _is_remote(call):
-        return _read_shebang_interpreter(_join_cwd(call, call.argv[0]))
+    elif is_path and not is_remote(call):
+        return _read_shebang_interpreter(join_cwd(call, call.argv[0]))
     else:
         return ""
 
@@ -4745,7 +3967,7 @@ def _names_secret_or_sending(code: str) -> bool:
     names = _UPPER_NAME_PATTERN.findall(code)
 
     return bool(_INLINE_SECRET_PATTERN.search(code) or _INLINE_SEND_PATTERN.search(code)) or any(
-        map(_is_secret_name, names)
+        map(is_secret_variable_name, names)
     )
 
 
@@ -4756,11 +3978,11 @@ def _read_given_code(call: CommandCall) -> str:
     trusts that only the install or an approved step changes them, since the settings refuse edits there and this
     guard asks about the other writes it can read. The app launchers it knows count the same way."""
     script = _find_interpreted_script(call)
-    path = _resolve(_join_cwd(call, script)) if script else ""
-    is_installed = bool(path) and (_is_under_any(path, _list_protected_roots()) or _is_known_app_launcher(path))
+    path = _resolve(join_cwd(call, script)) if script else ""
+    is_installed = bool(path) and (_is_under_any(path, _list_protected_roots()) or is_known_app_launcher(path))
     script_code = _read_uncommitted_text(path) if path and not is_installed else ""
 
-    return _LINE_BREAK.join(filter(None, [_read_inline_code(call), script_code]))
+    return _LINE_BREAK.join(filter(None, [read_inline_code(call), script_code]))
 
 
 def _find_interpreted_script(call: CommandCall) -> str:
@@ -4768,19 +3990,19 @@ def _find_interpreted_script(call: CommandCall) -> str:
     file for the other interpreters when no inline code or module is given, or the program itself when its first line
     names an interpreter; none for a call on another machine, whose files this computer does not hold (review of the
     code, 2026-11-30)."""
-    program = _read_interpreter(call)
-    is_path = bool(call.argv) and _PATH_SEPARATOR in call.argv[0] and not _is_hidden(call.argv[0])
+    program = read_interpreter(call)
+    is_path = bool(call.argv) and _PATH_SEPARATOR in call.argv[0] and not is_hidden(call.argv[0])
     script = _find_script_word(call)
 
-    if _is_remote(call):
+    if is_remote(call):
         return ""
-    elif program in _CODE_INTERPRETERS and program in _SCRIPT_GRAMMARS:
+    elif program in CODE_INTERPRETERS and program in _SCRIPT_GRAMMARS:
         return script if script and _can_read_script(call, script) else ""
-    elif program in _CODE_INTERPRETERS:
-        files = [operand for operand in _list_operands(call) if _can_read_script(call, operand)]
+    elif program in CODE_INTERPRETERS:
+        files = [operand for operand in list_operands(call) if _can_read_script(call, operand)]
 
         return files[0] if files and not _gives_code_inline(call) else ""
-    elif is_path and _names_interpreter(_join_cwd(call, call.argv[0])):
+    elif is_path and _names_interpreter(join_cwd(call, call.argv[0])):
         return call.argv[0]
     else:
         return ""
@@ -4788,7 +4010,7 @@ def _find_interpreted_script(call: CommandCall) -> str:
 
 def _names_interpreter(path: str) -> bool:
     """Whether a file's first line runs it with an interpreter other than a shell."""
-    return _read_shebang_interpreter(path) in _CODE_INTERPRETERS
+    return _read_shebang_interpreter(path) in CODE_INTERPRETERS
 
 
 def _read_shebang_interpreter(path: str) -> str:
@@ -4797,7 +4019,7 @@ def _read_shebang_interpreter(path: str) -> str:
     words = [os.path.basename(word) for word in first_line[len(SHEBANG) :].split()]
     interpreter = words[1] if words[:1] == [ENV_NAME] and len(words) > 1 else (words[0] if words else "")
 
-    return _normalize_interpreter(interpreter) if first_line.startswith(SHEBANG) else ""
+    return normalize_interpreter(interpreter) if first_line.startswith(SHEBANG) else ""
 
 
 def _read_text_start(path: str) -> str:
@@ -4821,18 +4043,18 @@ def _find_disk_erase(calls: Sequence[CommandCall]) -> list[Finding]:
 
 
 def _erases_disk(call: CommandCall) -> bool:
-    program = _read_program(call)
+    program = read_program(call)
 
     if program == _DD_PROGRAM:
         return any(argument.startswith(_DD_OUTPUT_PREFIX) for argument in call.argv[1:])
     elif program == _DISKUTIL_PROGRAM:
-        return any(map(_is_erasing_disk_action, _list_operands(call)))
+        return any(map(_is_erasing_disk_action, list_operands(call)))
     elif program.startswith(_FILE_SYSTEM_MAKERS):
         return True
-    elif any(_names_action(call, action) for action in _COMPOSE_DOWN_ACTIONS):
+    elif any(names_action(call, action) for action in _COMPOSE_DOWN_ACTIONS):
         return bool(_COMPOSE_VOLUME_OPTIONS.intersection(call.argv))
     else:
-        return any(_names_action(call, action) for action in _DOCKER_ERASING_ACTIONS)
+        return any(names_action(call, action) for action in _DOCKER_ERASING_ACTIONS)
 
 
 def _is_erasing_disk_action(word: str) -> bool:
@@ -4843,8 +4065,8 @@ def _is_erasing_disk_action(word: str) -> bool:
 
 def _stops_services(call: CommandCall) -> bool:
     """systemctl stopping, disabling, or masking a service or the computer, and the commands that shut it down."""
-    program = _read_program(call)
-    operands = _list_operands(call)
+    program = read_program(call)
+    operands = list_operands(call)
 
     return program in _SHUTDOWN_PROGRAMS or (
         program == _SERVICE_PROGRAM and bool(operands) and operands[0] in _SERVICE_STOPPING_ACTIONS
@@ -4865,10 +4087,10 @@ def _find_sensitive_browsing(
     programs = [
         _describe(call)
         for call in calls
-        if (_read_program(call) in _BROWSER_PROGRAMS and _is_sensitive_browser_call(call, _list_input_files(command)))
+        if (read_program(call) in _BROWSER_PROGRAMS and _is_sensitive_browser_call(call, call.input_files))
         or (
-            _read_program(call) in _URL_OPENERS
-            and any(map(_is_sensitive_address, _URL_PATTERN.findall(" ".join(call.argv[1:]))))
+            read_program(call) in _URL_OPENERS
+            and any(map(_is_sensitive_address, URL_PATTERN.findall(" ".join(call.argv[1:]))))
         )
     ]
 
@@ -4883,7 +4105,7 @@ def _list_tool_addresses(value: Any, key: str) -> list[str]:
     elif isinstance(value, list):
         return [address for item in value for address in _list_tool_addresses(item, key)]
     elif isinstance(value, str):
-        return [*_URL_PATTERN.findall(value), *([value] if key == _URL_KEY else [])]
+        return [*URL_PATTERN.findall(value), *([value] if key == _URL_KEY else [])]
     else:
         return []
 
@@ -4894,8 +4116,8 @@ def _is_sensitive_browser_call(call: CommandCall, input_files: Sequence[str]) ->
     folder."""
     text = _LINE_BREAK.join([*call.argv[1:], *call.stdin_texts])
     files = [*_BROWSER_IMPORT_PATTERN.findall(text), *input_files]
-    code = _LINE_BREAK.join([text, *(_read_text_start(_resolve(_join_cwd(call, path))) for path in files)])
-    addresses = [*_URL_PATTERN.findall(code), *_BARE_HOST_PATTERN.findall(code)]
+    code = _LINE_BREAK.join([text, *(_read_text_start(_resolve(join_cwd(call, path))) for path in files)])
+    addresses = [*URL_PATTERN.findall(code), *_BARE_HOST_PATTERN.findall(code)]
 
     return (
         any(map(_is_sensitive_address, addresses))
@@ -4906,7 +4128,7 @@ def _is_sensitive_browser_call(call: CommandCall, input_files: Sequence[str]) ->
 
 def _gives_risky_agent_task(call: CommandCall, text: str) -> bool:
     words = _list_words(call.argv[1:], _ASIDE_VALUE_OPTIONS)
-    is_agent_task = _read_program(call) == _ASIDE_PROGRAM and bool(words) and words[0] not in _ASIDE_TOOL_COMMANDS
+    is_agent_task = read_program(call) == _ASIDE_PROGRAM and bool(words) and words[0] not in _ASIDE_TOOL_COMMANDS
     is_full_access = _find_option_value(call.argv[1:], _ASIDE_PERMISSION_OPTION) == _ASIDE_FULL_ACCESS
 
     return is_agent_task and (bool(_PAYING_OR_POSTING_PATTERN.search(text)) or is_full_access)
@@ -4916,7 +4138,7 @@ def _is_sensitive_address(address: str) -> bool:
     """A bank, card, securities, exchange, payment, tax, account, social, mail, or messaging site, or a checkout or
     payment page on any site."""
     host = _read_address_host(address)
-    parts = _ADDRESS_PART_PATTERN.split(_URL_SCHEME_PATTERN.sub("", address, count=1))[1:]
+    parts = _ADDRESS_PART_PATTERN.split(URL_SCHEME_PATTERN.sub("", address, count=1))[1:]
     is_sensitive_host = any(host == site or host.endswith(_DOMAIN_SEPARATOR + site) for site in _SENSITIVE_HOSTS)
 
     return is_sensitive_host or any(part.casefold() in _SENSITIVE_PATH_SEGMENTS for part in parts)
@@ -4936,9 +4158,9 @@ def _find_windows_risk(calls: Sequence[CommandCall]) -> list[Finding]:
 
 
 def _read_windows_text(call: CommandCall) -> str:
-    if _read_program(call) == _SSH_PROGRAM:
-        return _read_remote_command(call)
-    elif _read_windows_program(_read_program(call)) in _WINDOWS_SHELLS:
+    if read_program(call) == _SSH_PROGRAM:
+        return read_remote_command(call)
+    elif read_windows_program(read_program(call)) in _WINDOWS_SHELLS:
         return " ".join(call.argv)
     else:
         return ""
@@ -4959,14 +4181,14 @@ def _is_risky_windows_words(words: list[str]) -> bool:
     """A segment's first word decides; for a shell any of its words does, since its options take values, and code
     given encoded or in a file cannot be read; a web request that sends, a mail, or an upload asks wherever it
     stands (review of the code, 2026-11-30)."""
-    name = _read_windows_program(words[0].strip(_WINDOWS_QUOTES).lower())
+    name = read_windows_program(words[0].strip(_WINDOWS_QUOTES).lower())
     rest = words[1:]
 
     if _sends_from_windows(words):
         return True
     elif name in _WINDOWS_SHELLS:
         return any(word.lower() in _WINDOWS_UNREADABLE_OPTIONS for word in rest) or any(
-            _read_windows_program(word.strip(_WINDOWS_QUOTES)) in _WINDOWS_RISKY_COMMANDS for word in rest
+            read_windows_program(word.strip(_WINDOWS_QUOTES)) in _WINDOWS_RISKY_COMMANDS for word in rest
         )
     else:
         return name in _WINDOWS_RISKY_COMMANDS
@@ -4976,7 +4198,7 @@ def _sends_from_windows(words: Sequence[str]) -> bool:
     """A PowerShell web request with a body, a file, a form, or a method other than a read, a mail sent, and a
     BITS upload."""
     lowered = [word.strip(_WINDOWS_QUOTES).lower() for word in words]
-    names = [_read_windows_program(word) for word in lowered]
+    names = [read_windows_program(word) for word in lowered]
     method = _find_option_value(lowered, _WINDOWS_METHOD_OPTION)
     is_web = any(name in _WINDOWS_WEB_COMMANDS for name in names)
     sends_body = any(word.startswith(_WINDOWS_BODY_OPTIONS) for word in lowered)
@@ -4986,12 +4208,6 @@ def _sends_from_windows(words: Sequence[str]) -> bool:
         or (is_web and (sends_body or (bool(method) and method not in _WINDOWS_READ_METHODS)))
         or (_WINDOWS_TRANSFER_COMMAND in names and _WINDOWS_UPLOAD_WORD in lowered)
     )
-
-
-def _read_windows_program(name: str) -> str:
-    lowered = name.lower()
-
-    return lowered[: -len(_WINDOWS_PROGRAM_SUFFIX)] if lowered.endswith(_WINDOWS_PROGRAM_SUFFIX) else lowered
 
 
 def _find_app_control(calls: Sequence[CommandCall]) -> list[Finding]:
@@ -5006,7 +4222,7 @@ def _controls_apps(call: CommandCall) -> bool:
     """AppleScript can send messages and type keys in any app; osascript passes only when each line it is given is a
     whole notice, dialog, speech, or beep with plain text, while a script file or input, a Shortcuts run, and Automator
     ask (user decision and review of the code, 2026-11-30)."""
-    program = _read_program(call)
+    program = read_program(call)
     arguments = call.argv[1:]
 
     if program == _OSASCRIPT_PROGRAM:
@@ -5035,7 +4251,7 @@ def _changes_security_settings(call: CommandCall) -> bool:
     settings, and kernel extensions pass only with a word that reads them in that tool and none that changes them,
     and the keychain tool asks when it trusts, adds, deletes, or unlocks (user decision and review of the code,
     2026-11-30)."""
-    program = _read_program(call)
+    program = read_program(call)
     words = [argument.lower() for argument in call.argv[1:]]
     reads = _SECURITY_READS.get(program, frozenset())
 
@@ -5047,7 +4263,7 @@ def _changes_security_settings(call: CommandCall) -> bool:
         )
 
         return not is_read or any(word.startswith(_SECURITY_CHANGE_PREFIXES) for word in words)
-    elif program == _KEYCHAIN_PROGRAM:
+    elif program == KEYCHAIN_PROGRAM:
         return bool(words) and words[0] in _KEYCHAIN_CHANGING_ACTIONS
     else:
         return False
@@ -5056,7 +4272,7 @@ def _changes_security_settings(call: CommandCall) -> bool:
 def _changes_firewall(arguments: Sequence[str]) -> bool:
     """pfctl reads with -s and with a table's show or test; every other action letter changes the firewall, and -a
     only picks the anchor the others act on (review of the code, 2026-11-30)."""
-    options = _split_ssh_words(arguments, _FIREWALL_VALUE_LETTERS)[0]
+    options = split_ssh_words(arguments, _FIREWALL_VALUE_LETTERS)[0]
     table_reads = [letter == _FIREWALL_TABLE_LETTER and value in _FIREWALL_TABLE_READS for letter, value in options]
     changes = [
         letter in _FIREWALL_CHANGE_LETTERS and not (letter == _FIREWALL_TABLE_LETTER and value in _FIREWALL_TABLE_READS)
@@ -5116,43 +4332,8 @@ def _is_safety_file(path: str) -> bool:
     )
 
 
-def _is_short_option(argument: str) -> bool:
-    return len(argument) > 1 and argument.startswith(_OPTION_PREFIX) and not argument.startswith(_LONG_OPTION_PREFIX)
-
-
-def _list_operands(call: CommandCall) -> list[str]:
-    return [argument for argument in call.argv[1:] if not argument.startswith(_OPTION_PREFIX)]
-
-
-def _read_program(call: CommandCall) -> str:
-    return os.path.basename(call.argv[0]) if call.argv else ""
-
-
 def _describe(call: CommandCall) -> str:
     return " ".join(call.argv)
-
-
-def _join_cwd(call: CommandCall, path: str) -> str:
-    return _join_folder(call.cwd, path)
-
-
-def _join_folder(folder: str | None, path: str) -> str:
-    """A relative path in a folder only the run decides, after `cd "$X"` or on another machine, lands in a folder that
-    holds nothing, so no check reads or places it as a file of the hook's own folder, which once stood in and made the
-    same command pass or ask by where the guard ran (frozen replay, 2026-11-30); a step up cancels the written part
-    before it, and one out of that folder leads somewhere unknown again, so it stays inside (review of the code,
-    2026-11-30)."""
-    expanded = os.path.expanduser(path)
-
-    if not folder and not os.path.isabs(expanded):
-        parts = Path(os.path.normpath(expanded)).parts
-        start = next((index for index, part in enumerate(parts) if part != _PARENT_FOLDER), len(parts))
-
-        return os.path.join(_RUN_TIME_FOLDER, *parts[start:])
-    elif folder:
-        return os.path.join(folder, expanded)
-    else:
-        return expanded
 
 
 def _resolve(path: str) -> str:
@@ -5161,12 +4342,6 @@ def _resolve(path: str) -> str:
 
 def _has_pair(argv: Sequence[str], pair: tuple[str, str]) -> bool:
     return any(tuple(argv[index : index + 2]) == pair for index in range(len(argv))) or f"{pair[0]}={pair[1]}" in argv
-
-
-def _is_hidden(word: str) -> bool:
-    """A word only known when the command runs: the parser keeps a variable it cannot set as `$NAME` and a command
-    it cannot follow as `${...}`."""
-    return _SHELL_EXPANSION_START in word
 
 
 def _is_under_any(path: str, roots: Sequence[str]) -> bool:

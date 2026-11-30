@@ -29,6 +29,7 @@ REPOSITORY_ROOT = Path(__file__).resolve().parent.parent
 SCRIPTS_DIRECTORY = REPOSITORY_ROOT / "scripts"
 SETTINGS_FILE = REPOSITORY_ROOT / "settings.json"
 PRE_TOOL_USE = "PreToolUse"
+BLOCKING_EVENTS = frozenset({PRE_TOOL_USE, "PreSkillShellCommand"})
 SCRIPT_COMMAND = re.compile(r'^python3 "\$HOME/\.claude/scripts/([a-z_-]+\.py)"$')
 BLOCK = "block"
 CONTINUE = "continue"
@@ -54,6 +55,7 @@ JUDGMENT_PARTS = {
     "question-log-hook.py": "_make_output",
     "recommendation-change-hook.py": "_make_output",
     "reply-language-hook.py": "_make_output",
+    "secret-read-guard-hook.py": "make_output",
     "session-notes-hook.py": "_copy_app_notes",
     "session-writes-hook.py": "_record_tool_call",
     "shell-guard-hook.py": "make_output",
@@ -238,7 +240,7 @@ class RegistrationTest(unittest.TestCase):
         for event, entries in load_settings()["hooks"].items():
             for hook in (hook for entry in entries for hook in entry["hooks"]):
                 with self.subTest(event=event, command=hook["command"]):
-                    self.assertTrue(event == PRE_TOOL_USE or hook.get("onFailure") != BLOCK)
+                    self.assertTrue(event in BLOCKING_EVENTS or hook.get("onFailure") != BLOCK)
 
 
 class HookFaultTest(unittest.TestCase):
