@@ -1,0 +1,459 @@
+"""Keep the questions asked of the user and the answers that followed, so a later task finds them.
+
+Questions were asked again because an answer given in one task had nowhere a
+later task could look it up (repeated-questions report, 2026-11-30). This
+module keeps two kinds of entries under the user's Claude folder, never in the
+shared repository: observations, which a hook writes for every question shown
+and the next human input after it, and decisions, which a session writes once
+it has read the user's answer and knows its target and conditions. An
+observation pairs a question with whatever came next, so it is only a lead:
+a search marks it as unconfirmed, and only a decision may be acted on as given.
+"""
+
+from __future__ import annotations
+
+import datetime
+import fcntl
+import hashlib
+import json
+import os
+import re
+import tempfile
+import time
+from collections.abc import Iterator
+from dataclasses import dataclass, field
+from pathlib import Path
+from typing import Any
+
+LOG_DIRECTORY = Path.home() / ".claude" / "question-log"
+NOTES_DIRECTORY = Path.home() / "Documents" / "session-notes"
+MEMORY_PATTERN = ".claude/projects/*/memory/*.md"
+DECISIONS_FILE_NAME = "decisions.jsonl"
+OPEN_DIRECTORY_NAME = "open"
+QUESTION_LIMIT = 600
+INPUT_LIMIT = 400
+OBSERVATION_DAYS_KEPT = 90
+KIND_QUESTION = "question"
+KIND_INPUT = "input"
+SOURCE_DECISION = "decision"
+SOURCE_OBSERVATION = "observation"
+SOURCE_INDEX = "notes index"
+SOURCE_MEMORY = "memory"
+RELATION_WITHDRAW = "withdraw"
+RELATIONS = ("approve", "decline", "hold", "ask-back", "partial", RELATION_WITHDRAW)
+SCOPES = ("once", "way-of-working")
+MASKED_ANSWER = "[masked: answer to a question about a secret]"
+_ENCODING = "utf-8"
+_KIND = "kind"
+_KEY = "key"
+_SESSION = "session"
+_CHANNEL = "channel"
+_TEXT = "text"
+_TRANSCRIPT = "transcript"
+_ASKS_SECRET = "asks_secret"
+_QUESTIONS = "questions"
+_CHECKED = "checked"
+_COPIED_FIELDS = ("id", _CHANNEL, _TEXT, _TRANSCRIPT)
+_CHECKED_KEPT = 50
+_SHORTEST_WORD = 2
+_LOCK_FILE_NAME = "log.lock"
+_CLEANED_FILE_NAME = "cleaned-on"
+_DATE_START = len('{"time": "')
+_DATE_END = _DATE_START + len("2026-11-30")
+_LOCK_WAIT_SECONDS = 3.0
+_LOCK_RETRY_SECONDS = 0.05
+_FILE_MODE = 0o600
+_DIRECTORY_MODE = 0o700
+_MASK = "[masked]"
+_SECRET_WORDS = (
+    r"password|passwd|passphrase|pwd|secret|token|api[_ -]?key|access[_ -]?key|client[_ -]?secret|"
+    r"private[_ -]?key|authorization|otp|비밀번호|비번|암호|토큰|비밀값|비밀\s?키|접속\s?키|인증\s?번호|인증\s?코드"
+)
+_SECRET_QUESTION = re.compile(rf"(?i)(?:{_SECRET_WORDS})")
+_SECRET_PATTERNS = (
+    re.compile(r"-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----[\s\S]*?(?:-----END [A-Z0-9 ]*PRIVATE KEY-----|$)"),
+    re.compile(r"(?i)\bbearer\s+\S+"),
+    re.compile(r"(?i)\bbasic\s+[A-Za-z0-9+/=]{8,}"),
+    re.compile(r"://[^/\s:@]+:[^/\s@]+@"),
+    re.compile(r"\b(?:sk|pk|rk)-[A-Za-z0-9_-]{16,}"),
+    re.compile(r"\b(?:ghp|gho|ghu|ghs|ghr|github_pat|glpat|xox[abpors])[-_][A-Za-z0-9_-]{16,}"),
+    re.compile(r"\bAKIA[0-9A-Z]{16}\b"),
+    re.compile(rf"(?i)(?:{_SECRET_WORDS})[\"']?\s*(?:[:=]|은|는|이|가|으로|로)?\s*[\"']?\s*[^\s\"',]+"),
+    re.compile(r"\b[A-Za-z0-9+/_-]{40,}={0,2}"),
+    re.compile(r"\b[0-9a-fA-F]{32,}\b"),
+)
+_WORD = re.compile(r"[가-힣A-Za-z0-9][가-힣A-Za-z0-9_.-]+")
+_PARTICLE_ENDING = re.compile(r"(?:으로|에서|까지|부터|처럼|이나|하고|을|를|이|가|은|는|에|의|로|과|와|도|만|요)$")
+_DECISION_HEADING = re.compile(r"(?i)^#+ .*(?:결정|decision)")
+_HEADING = re.compile(r"^#+ ")
+_USER_MEMORY_TYPE = re.compile(r"(?m)^\s*type:\s*(?:feedback|user)\s*$")
+_SPACES = re.compile(r"\s+")
+_STOP_WORDS = frozenset(
+    {
+        "할까요",
+        "진행",
+        "진행할까요",
+        "이대로",
+        "승인",
+        "주세요",
+        "있나요",
+        "될까요",
+        "하실",
+        "하시면",
+        "그리고",
+        "the",
+        "and",
+        "for",
+    }
+)
+
+
+@dataclass(frozen=True)
+class Match:
+    source: str
+    score: int
+    date: str
+    text: str
+    place: str
+    terms: str = ""
+
+
+@dataclass
+class Search:
+    matches: list[Match] = field(default_factory=list)
+    failures: list[str] = field(default_factory=list)
+
+
+def mask_secrets(text: str) -> str:
+    masked = text
+
+    for pattern in _SECRET_PATTERNS:
+        masked = pattern.sub(_MASK, masked)
+    return masked
+
+
+def make_question_key(text: str) -> str:
+    return hashlib.sha256(_SPACES.sub(" ", text).strip().encode(_ENCODING)).hexdigest()[:16]
+
+
+def add_question(session: str, channel: str, question: str, transcript: str) -> bool:
+    entry = _make_question_entry(session, channel, question, transcript)
+
+    with _lock():
+        state = _read_open_state(session)
+        waiting = state[_QUESTIONS]
+
+        if entry[_KEY] in [asked.get(_KEY) for asked in waiting]:
+            return False
+        else:
+            _append(_get_month_file(), entry)
+            _write_open_state(session, {**state, _QUESTIONS: [*waiting, entry]})
+            return True
+
+
+def add_answer(session: str, channel: str, question: str, answer: str, transcript: str) -> None:
+    entry = _make_question_entry(session, channel, question, transcript)
+
+    with _lock():
+        _append(_get_month_file(), entry)
+        _append(_get_month_file(), _make_input_entry(session, [entry], answer))
+
+
+def add_input(session: str, text: str) -> bool:
+    with _lock():
+        state = _read_open_state(session)
+
+        if state[_QUESTIONS]:
+            _append(_get_month_file(), _make_input_entry(session, state[_QUESTIONS], text))
+            _write_open_state(session, {**state, _QUESTIONS: []})
+            return True
+        else:
+            return False
+
+
+def mark_checked(session: str, key: str) -> bool:
+    with _lock():
+        state = _read_open_state(session)
+        checked = state[_CHECKED]
+
+        if key in checked:
+            return False
+        else:
+            _write_open_state(session, {**state, _CHECKED: [*checked, key][-_CHECKED_KEPT:]})
+            return True
+
+
+def add_decision(target: str, answer: str, relation: str, scope: str, source: str, conditions: str) -> None:
+    entry = {
+        "target": mask_secrets(target),
+        "answer": mask_secrets(answer),
+        "relation": relation,
+        "scope": scope,
+        "conditions": mask_secrets(conditions),
+        "source": mask_secrets(source),
+    }
+
+    with _lock():
+        _append(LOG_DIRECTORY / DECISIONS_FILE_NAME, entry)
+
+
+def find_matches(text: str, minimum_score: int, limit: int) -> Search:
+    words = list_words(text)
+    search = Search()
+    candidates = [
+        *_list_decisions(search),
+        *_list_observed_answers(search),
+        *_list_index_rows(search),
+        *_list_memories(search),
+    ]
+    scored = [_score(candidate, words) for candidate in candidates]
+    kept = [match for match in scored if match.score >= minimum_score]
+    by_date = sorted(kept, key=lambda match: match.date, reverse=True)
+
+    search.matches = sorted(by_date, key=lambda match: (match.source != SOURCE_DECISION, -match.score))[:limit]
+    return search
+
+
+def list_words(text: str) -> set[str]:
+    words = {_PARTICLE_ENDING.sub("", word.lower()) for word in _WORD.findall(text)}
+
+    return {word for word in words if len(word) >= _SHORTEST_WORD and word not in _STOP_WORDS}
+
+
+def remove_old_observations(today: datetime.date) -> None:
+    cutoff = today - datetime.timedelta(days=OBSERVATION_DAYS_KEPT)
+    marker = LOG_DIRECTORY / _CLEANED_FILE_NAME
+
+    if _read_text(marker) != today.isoformat():
+        with _lock():
+            for path in LOG_DIRECTORY.glob("observations-*.jsonl"):
+                _remove_entries_before(path, cutoff)
+            _write_private(marker, today.isoformat())
+
+
+def _remove_entries_before(path: Path, cutoff: datetime.date) -> None:
+    month = _read_file_month(path)
+
+    if month is not None:
+        if _shift_month(month, 1) <= cutoff:
+            path.unlink(missing_ok=True)
+        elif month < cutoff:
+            kept = [line for line in _read_lines(path) if line[_DATE_START:_DATE_END] >= cutoff.isoformat()]
+
+            _write_private(path, "".join(line + "\n" for line in kept))
+
+
+def _make_question_entry(session: str, channel: str, question: str, transcript: str) -> dict[str, Any]:
+    return {
+        _KIND: KIND_QUESTION,
+        "id": f"{session}:{time.time():.6f}",
+        _KEY: make_question_key(question),
+        _SESSION: session,
+        _CHANNEL: channel,
+        _TEXT: mask_secrets(question)[:QUESTION_LIMIT],
+        _ASKS_SECRET: bool(_SECRET_QUESTION.search(question)),
+        _TRANSCRIPT: transcript,
+    }
+
+
+def _make_input_entry(session: str, questions: list[dict[str, Any]], text: str) -> dict[str, Any]:
+    asked_secret = any(question.get(_ASKS_SECRET) for question in questions)
+
+    return {
+        _KIND: KIND_INPUT,
+        _SESSION: session,
+        _QUESTIONS: [{name: question.get(name, "") for name in _COPIED_FIELDS} for question in questions],
+        _TEXT: MASKED_ANSWER if asked_secret else mask_secrets(text)[:INPUT_LIMIT],
+    }
+
+
+def _score(candidate: Match, words: set[str]) -> Match:
+    found = list_words(candidate.text) & words
+
+    return Match(candidate.source, len(found), candidate.date, candidate.text, candidate.place, candidate.terms)
+
+
+def _list_decisions(search: Search) -> Iterator[Match]:
+    latest: dict[str, dict[str, Any]] = {}
+
+    for entry in _read_entries(LOG_DIRECTORY / DECISIONS_FILE_NAME, search):
+        latest[_SPACES.sub(" ", str(entry.get("target", ""))).strip().casefold()] = entry
+    for entry in latest.values():
+        conditions = str(entry.get("conditions", ""))
+
+        yield Match(
+            SOURCE_DECISION,
+            0,
+            str(entry.get("time", "")),
+            f"{entry.get('target', '')} → {entry.get('answer', '')}",
+            str(entry.get("source", "")),
+            f"[{entry.get('relation', '')}, {entry.get('scope', '')}{'; only ' + conditions if conditions else ''}]",
+        )
+
+
+def _list_observed_answers(search: Search) -> Iterator[Match]:
+    for path in sorted(LOG_DIRECTORY.glob("observations-*.jsonl")):
+        for entry in _read_entries(path, search):
+            questions = entry.get(_QUESTIONS) or []
+
+            if entry.get(_KIND) == KIND_INPUT and questions and all(isinstance(item, dict) for item in questions):
+                asked = " / ".join(str(question.get(_TEXT, "")) for question in questions)
+
+                yield Match(
+                    SOURCE_OBSERVATION,
+                    0,
+                    str(entry.get("time", "")),
+                    f"{asked} → {entry.get(_TEXT, '')}",
+                    str(questions[0].get(_TRANSCRIPT, "")),
+                    "[unconfirmed: read the source]",
+                )
+
+
+def _list_index_rows(search: Search) -> Iterator[Match]:
+    for index in sorted(NOTES_DIRECTORY.glob("*/INDEX.md")):
+        in_decisions = False
+
+        for number, line in enumerate(_read_lines(index, search), start=1):
+            if _HEADING.match(line):
+                in_decisions = bool(_DECISION_HEADING.match(line))
+            elif in_decisions and line.startswith("| ") and not line.startswith("| ---"):
+                yield Match(SOURCE_INDEX, 0, line.split("|")[1].strip(), line, f"{index}:{number}")
+
+
+def _list_memories(search: Search) -> Iterator[Match]:
+    for path in sorted(Path.home().glob(MEMORY_PATTERN)):
+        lines = _read_lines(path, search) if path.name != "MEMORY.md" else []
+
+        if _USER_MEMORY_TYPE.search("\n".join(lines[:12])):
+            yield Match(SOURCE_MEMORY, 0, "", " ".join(lines), str(path))
+
+
+def _read_lines(path: Path, search: Search | None = None) -> list[str]:
+    try:
+        return path.read_text(encoding=_ENCODING).splitlines()
+    except FileNotFoundError:
+        return []
+    except (OSError, UnicodeDecodeError) as error:
+        if search is not None:
+            search.failures.append(f"{path}: {error.__class__.__name__}")
+        return []
+
+
+def _read_entries(path: Path, search: Search) -> Iterator[dict[str, Any]]:
+    broken = 0
+
+    for line in _read_lines(path, search):
+        try:
+            entry = json.loads(line)
+        except json.JSONDecodeError:
+            broken += 1
+            continue
+        if isinstance(entry, dict):
+            yield entry
+    if broken:
+        search.failures.append(f"{path}: {broken} unreadable lines")
+
+
+def _read_text(path: Path) -> str:
+    try:
+        return path.read_text(encoding=_ENCODING)
+    except OSError:
+        return ""
+
+
+def _append(path: Path, entry: dict[str, Any]) -> None:
+    line = json.dumps(
+        {"time": datetime.datetime.now().astimezone().isoformat(timespec="seconds"), **entry},
+        ensure_ascii=False,
+    )
+    descriptor = os.open(path, os.O_WRONLY | os.O_APPEND | os.O_CREAT, _FILE_MODE)
+
+    with os.fdopen(descriptor, "a", encoding=_ENCODING) as log:
+        log.write(line + "\n")
+
+
+def _write_private(path: Path, text: str) -> None:
+    _make_directory(path.parent)
+    descriptor, temporary = tempfile.mkstemp(dir=path.parent, prefix=".tmp-")
+
+    try:
+        with os.fdopen(descriptor, "w", encoding=_ENCODING) as output:
+            output.write(text)
+        os.chmod(temporary, _FILE_MODE)
+        os.replace(temporary, path)
+    except OSError:
+        Path(temporary).unlink(missing_ok=True)
+        raise
+
+
+def _lock() -> _FileLock:
+    _make_directory(LOG_DIRECTORY)
+    return _FileLock(os.open(LOG_DIRECTORY / _LOCK_FILE_NAME, os.O_WRONLY | os.O_CREAT, _FILE_MODE))
+
+
+class _FileLock:
+    def __init__(self, descriptor: int) -> None:
+        self._descriptor = descriptor
+
+    def __enter__(self) -> None:
+        deadline = time.monotonic() + _LOCK_WAIT_SECONDS
+
+        while not self._try_lock():
+            if time.monotonic() > deadline:
+                os.close(self._descriptor)
+                raise TimeoutError("question log lock busy")
+            else:
+                time.sleep(_LOCK_RETRY_SECONDS)
+
+    def __exit__(self, *_exception: object) -> None:
+        fcntl.flock(self._descriptor, fcntl.LOCK_UN)
+        os.close(self._descriptor)
+
+    def _try_lock(self) -> bool:
+        try:
+            fcntl.flock(self._descriptor, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            return False
+        return True
+
+
+def _make_directory(path: Path) -> None:
+    path.mkdir(mode=_DIRECTORY_MODE, parents=True, exist_ok=True)
+
+
+def _get_month_file() -> Path:
+    return LOG_DIRECTORY / f"observations-{datetime.date.today():%Y-%m}.jsonl"
+
+
+def _get_open_file(session: str) -> Path:
+    return LOG_DIRECTORY / OPEN_DIRECTORY_NAME / f"{re.sub(r'[^A-Za-z0-9_-]', '_', session)}.json"
+
+
+def _read_open_state(session: str) -> dict[str, list[Any]]:
+    try:
+        value = json.loads(_get_open_file(session).read_text(encoding=_ENCODING))
+    except (OSError, json.JSONDecodeError):
+        value = {}
+    state = value if isinstance(value, dict) else {}
+
+    return {
+        _QUESTIONS: [item for item in state.get(_QUESTIONS, []) if isinstance(item, dict)],
+        _CHECKED: [str(item) for item in state.get(_CHECKED, [])],
+    }
+
+
+def _write_open_state(session: str, state: dict[str, list[Any]]) -> None:
+    _write_private(_get_open_file(session), json.dumps(state, ensure_ascii=False))
+
+
+def _read_file_month(path: Path) -> datetime.date | None:
+    try:
+        return datetime.datetime.strptime(path.stem.removeprefix("observations-"), "%Y-%m").date()
+    except ValueError:
+        return None
+
+
+def _shift_month(month: datetime.date, months: int) -> datetime.date:
+    index = month.year * 12 + month.month - 1 + months
+
+    return datetime.date(index // 12, index % 12 + 1, 1)
