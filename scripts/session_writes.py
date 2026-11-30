@@ -69,7 +69,7 @@ from own_lines import (
 )
 from path_listing import list_matching_paths
 from session_lineage import CLI_SESSION_VARIABLE, find_session_record, read_cli_session_id
-from shell_command import CommandCall, GitCommand, expand_shell_command, parse_git_command
+from shell_command import GH_CONFIG_VARIABLES, CommandCall, GitCommand, expand_shell_command, parse_git_command
 from workflow_policy import GitReadError, has_git_location_variable
 from workflow_policy import find_repository_root as find_marked_repository
 
@@ -250,7 +250,7 @@ _TREE_KEEPING_GH_COMMANDS = {
     "pr": frozenset({"view", "list", "checks", "status", "diff"}),
     "run": frozenset({"view", "list", "watch"}),
 }
-_CONFIGURATION_LOCATION_VARIABLES = frozenset({"HOME", "XDG_CONFIG_HOME", "GH_CONFIG_DIR"})
+_CONFIGURATION_LOCATION_VARIABLES = frozenset(GH_CONFIG_VARIABLES)
 _ABSOLUTE_PATH_PATTERN = re.compile(r"""(?:^|(?<=[\s'"=(:]))((?:/|~/)[^\s'"<>|;&()`$]+)""")
 
 

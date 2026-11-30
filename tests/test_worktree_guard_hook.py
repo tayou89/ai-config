@@ -114,6 +114,38 @@ class WorktreeGuardHookTest(unittest.TestCase):
             with self.subTest(command=command):
                 self.assertEqual(self.bash(command, self.original), expected)
 
+    def test_a_hidden_write_is_judged_by_where_that_call_may_write(self) -> None:
+        """Only the call that hides its file counts: the literal folder before the hidden part, or the folder the call
+        runs in, after a `cd` the guard cannot follow the folder that `cd` may go to."""
+        cases = [
+            ('echo x > "$F"', self.original, DENY),
+            ('for f in *.md; do sed s/a/b/ "$f" > "$f.new"; done', self.original, DENY),
+            ('cd "$(git rev-parse --show-toplevel)" && echo x > "$F"', self.original, DENY),
+            (f'echo x > "{self.original}/$F"', self.worktree, DENY),
+            ('git log -1 > "$(mktemp)"', self.original, PASS),
+            ('cd /tmp && echo x > "$(mktemp)"', self.original, PASS),
+            ('t=$(mktemp -d) && git log -1 > "$t/x"', self.original, PASS),
+            ('cd "$(mktemp -d)" && echo x > "$F"', self.original, PASS),
+            (f'cat {self.original}/README.md > "$(mktemp)"', self.worktree, PASS),
+            ('TMPDIR=/tmp; echo x > "$TMPDIR/x.log"', self.original, PASS),
+            ('for s in a b; do echo $s > "/tmp/notes/$s.md"; done', self.original, PASS),
+            (f"bash -c 'cd {self.original} && ls' > out.log", self.worktree, PASS),
+            ('cd /tmp && echo x > "$F"', self.original, PASS),
+            ('echo x > "claude-plans/$F"', self.original, PASS),
+            ('echo x > "$(echo README).md"', self.original, DENY),
+            ('F=/tmp/a; for F in README.md; do echo x > "$F"; done', self.original, DENY),
+            ('F=/tmp/a; read F; echo x > "$F"', self.original, DENY),
+            ('cd "$(pwd)"; echo x > README.md', self.original, DENY),
+            ('cd "$(git rev-parse --show-toplevel)" && echo x > README.md', self.original, DENY),
+            ("bash -c 'echo | cd /tmp; echo x > README.md'", self.original, DENY),
+            (f'cd "$(mktemp -d)" && git clone {self.original} repo', self.original, PASS),
+            ('echo x > "$F"', self.worktree, PASS),
+        ]
+
+        for command, cwd, expected in cases:
+            with self.subTest(command=command, cwd=cwd.name):
+                self.assertEqual(self.bash(command, cwd), expected)
+
     def test_the_same_commands_pass_in_a_task_worktree(self) -> None:
         for command in ("echo x > a.txt", "git commit -m x", "git pull", WRAPPER):
             with self.subTest(command=command):

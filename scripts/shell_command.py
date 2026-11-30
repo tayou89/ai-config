@@ -12,8 +12,10 @@ silently when the expansion grows too deep.
 from __future__ import annotations
 
 import dataclasses
+import functools
 import hashlib
 import itertools
+import json
 import os
 import re
 import shlex
@@ -25,11 +27,29 @@ from typing import Callable, Optional
 
 
 GitAliasReader = Callable[[Optional[str], str], Optional[str]]
+GhAliasReader = Callable[[str], Optional[str]]
 TextFileReader = Callable[[str], Optional[str]]
 
 VARIABLE_MARK = "\x00"
 UNKNOWN_MARK = "\x01"
+TEMP_FILE_MARK = "\x02"
+SPLIT_VARIABLE_MARK = "\x03"
+FIELD_BREAK = "\x04"
+DYNAMIC_PART_MARK = "\x05"
 DYNAMIC_PLACEHOLDER = "${...}"
+UNKNOWN_TEXT_START = "$"
+HEREDOC_SUBSTITUTION_STARTS = ("$(", "`")
+VARIABLE_NAME_PATTERN = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
+LOOP_KEYWORDS = frozenset({"for", "select"})
+CURRENT_SHELL_PIPE_SHELLS = frozenset({"zsh", "ksh"})
+GETOPTS_NAME = "getopts"
+PRINTF_NAME = "printf"
+VARIABLE_NAME_OPTIONS = frozenset({"-v", "-a"})
+READER_OPTIONS_WITH_VALUE = {
+    "read": frozenset({"-a", "-d", "-i", "-n", "-N", "-p", "-t", "-u"}),
+    "mapfile": frozenset({"-C", "-c", "-d", "-n", "-O", "-s", "-u"}),
+    "readarray": frozenset({"-C", "-c", "-d", "-n", "-O", "-s", "-u"}),
+}
 MAX_EXPANSION_DEPTH = 12
 MAX_EXPANDED_COMMANDS = 4000
 MAX_SCRIPT_BYTES = 256 * 1024
@@ -51,7 +71,8 @@ HERE_STRING_OPERATOR = "<<<"
 NAME_PATTERN = re.compile(r"[A-Za-z_][A-Za-z0-9_]*")
 SPECIAL_PARAMETER_CHARACTERS = frozenset("0123456789@*#?$!-")
 ASSIGNMENT_PATTERN = re.compile(r"^([A-Za-z_][A-Za-z0-9_]*)\+?=")
-MARKED_VARIABLE_PATTERN = re.compile(f"{VARIABLE_MARK}([A-Za-z_][A-Za-z0-9_]*){VARIABLE_MARK}")
+MARKED_VARIABLE_PATTERN = re.compile(f"([{VARIABLE_MARK}{SPLIT_VARIABLE_MARK}])([A-Za-z_][A-Za-z0-9_]*)\\1")
+FIELD_SEPARATOR_PATTERN = re.compile(r"[ \t\n]+")
 ANSI_C_ESCAPES = {
     "n": "\n",
     "t": "\t",
@@ -160,6 +181,9 @@ WATCH_EXEC_OPTIONS = frozenset({"-x", "--exec"})
 FIND_EXEC_ACTIONS = frozenset({"-exec", "-execdir", "-ok", "-okdir"})
 FIND_EXEC_TERMINATORS = frozenset({";", "+"})
 CD_NAMES = frozenset({"cd", "pushd"})
+MKTEMP_PATTERN = re.compile(r"\s*mktemp(?:\s+(?:-[dqu]+|-[dqu]*t\s+[\w.-]+))*\s*")
+TEMP_DIRECTORY_VARIABLE = "TMPDIR"
+DEFAULT_TEMP_DIRECTORY = "/tmp"
 CD_PREVIOUS_DIRECTORY = "-"
 EVAL_NAME = "eval"
 SOURCE_NAMES = frozenset({"source", "."})
@@ -204,10 +228,97 @@ _PERL_PROGRAM_OPTIONS = frozenset({"e", "E"})
 _PERL_OPTIONS_WITH_ARGUMENT = _PERL_PROGRAM_OPTIONS | frozenset({"I", "M", "m"})
 _OPTION_VALUE_SEPARATOR = "="
 OPTION_PREFIX = "-"
+PWD_VARIABLE = "PWD"
+OLDPWD_VARIABLE = "OLDPWD"
+SHELL_ALIAS_MARK = "!"
+GIT_CONFIG_SUBCOMMAND = "config"
+GIT_ALIAS_SECTION = "alias."
+_GIT_CONFIG_OPTIONS_WITH_VALUE = frozenset({"-f", "--file", "--blob", "--type", "--default", "--comment", "--value"})
+_GIT_CONFIG_SUBCOMMANDS = frozenset({"get", "list", "set", "unset", "edit", "rename-section", "remove-section"})
+_GIT_CONFIG_READING_ACTIONS = frozenset({
+    "get",
+    "list",
+    "--get",
+    "--get-all",
+    "--get-regexp",
+    "--get-urlmatch",
+    "--get-color",
+    "--get-colorbool",
+    "--list",
+    "-l",
+})
+_GIT_CONFIG_EDIT_ACTIONS = frozenset({"edit", "--edit", "-e"})
+_GIT_CONFIG_SECTION_ACTIONS = frozenset({"rename-section", "remove-section", "--rename-section", "--remove-section"})
+_GIT_CONFIG_UNSET_ACTIONS = frozenset({"unset", "--unset", "--unset-all"})
+_GIT_CONFIG_ACTIONS = (
+    _GIT_CONFIG_READING_ACTIONS | _GIT_CONFIG_EDIT_ACTIONS | _GIT_CONFIG_SECTION_ACTIONS | _GIT_CONFIG_UNSET_ACTIONS
+)
+GH_EXECUTABLES = frozenset({"gh", "gh.exe"})
+GH_ALIAS_PREFIX = "gh-alias:"
+GH_ALIAS_COMMAND = "alias"
+GH_ALIAS_SET = "set"
+GH_ALIAS_SHELL_OPTIONS = frozenset({"-s", "--shell"})
+GH_STANDARD_INPUT = "-"
+GH_REPOSITORY_OPTIONS = frozenset({"-R", "--repo"})
+GH_SWITCH_OPTIONS = frozenset({"-h", "--help", "--version"})
+GH_OPTION_VALUE_SEPARATOR = "="
+GH_COMMAND_PATH_LENGTH = 2
+GH_SHORT_OPTION_LENGTH = 2
+GH_OPTION_STEPS = (1, 2)
+GH_LITERAL_BLOCK = "|"
+GH_ALIAS_READ_FAILURE = "gh의 별칭 목록을 읽지 못해 이 gh 명령이 무엇을 하는지 알 수 없습니다."
+GH_ALIAS_LIST_COMMAND = ["gh", "alias", "list"]
+GH_CONFIG_VARIABLES = ("GH_CONFIG_DIR", "XDG_CONFIG_HOME", "HOME")
+GH_TIMEOUT_SECONDS = 5
+GH_ALIAS_LINE_PATTERN = re.compile(r"^([^\s:#][^:]*):(?:\s+(.*))?$")
+GH_BLOCK_INDICATORS = ("|", ">")
+GH_SINGLE_QUOTE = "'"
+GH_DOUBLE_QUOTE = '"'
+GH_BUILTIN_COMMANDS = frozenset({
+    "agent-task",
+    "alias",
+    "api",
+    "attestation",
+    "auth",
+    "browse",
+    "cache",
+    "codespace",
+    "completion",
+    "config",
+    "copilot",
+    "discussion",
+    "extension",
+    "gist",
+    "gpg-key",
+    "help",
+    "issue",
+    "label",
+    "licenses",
+    "org",
+    "pr",
+    "preview",
+    "project",
+    "release",
+    "repo",
+    "ruleset",
+    "run",
+    "search",
+    "secret",
+    "skill",
+    "ssh-key",
+    "status",
+    "variable",
+    "version",
+    "workflow",
+})
 
 
 class ExpansionLimitError(Exception):
     """Raised when a command expands deeper or wider than the hook can follow."""
+
+
+class GhAliasReadError(Exception):
+    """Raised when gh's alias list cannot be read, so a gh call is not taken as running no alias."""
 
 
 @dataclass
@@ -223,9 +334,10 @@ class SimpleCommand:
     a `cd` made inside one when the line leaves it, as the shell does."""
 
     words: list[Word] = field(default_factory=list)
-    stdin_texts: list[str] = field(default_factory=list)
+    heredocs: list[Word] = field(default_factory=list)
+    here_strings: list[Word] = field(default_factory=list)
     piped_from: SimpleCommand | None = None
-    write_targets: list[str] = field(default_factory=list)
+    redirections: list[_FileRedirection] = field(default_factory=list)
     subshells: tuple[int, ...] = ()
 
 
@@ -235,10 +347,12 @@ class CommandCall:
 
     `stdin_texts` holds the here-documents, here-strings, and text piped
     from echo, printf, or cat that reach the program itself through any
-    wrappers; a redirection target is "" when the line gives none.
-    `dynamic_words` holds the positions in `argv` whose value depends on
-    something the line does not show, such as a variable or a command
-    substitution, so a literal `$` in quoted text is not mistaken for one.
+    wrappers; a redirection target is "" when the line gives none, and
+    `hides_stdin` says part of that text is known only when the line runs.
+    `dynamic_words` and `dynamic_write_targets` hold the positions in
+    `argv` and `write_targets` of words known only when the line runs
+    (a command substitution, a variable the line or the environment does
+    not set), whose text holds `${...}` or the variable's name.
     """
 
     argv: list[str]
@@ -249,11 +363,18 @@ class CommandCall:
     origin: str
     write_targets: list[str] = field(default_factory=list)
     stdin_texts: list[str] = field(default_factory=list)
+    hides_stdin: bool = False
     dynamic_words: frozenset[int] = frozenset()
+    dynamic_write_targets: frozenset[int] = frozenset()
 
     @property
     def writes_file(self) -> bool:
         return bool(self.write_targets)
+
+    @property
+    def hides_words(self) -> bool:
+        """Whether the program, one of its words, or a file it redirects to is known only when it runs."""
+        return self.dynamic_name or bool(self.dynamic_words) or bool(self.dynamic_write_targets)
 
     @property
     def is_from_script_file(self) -> bool:
@@ -262,19 +383,32 @@ class CommandCall:
 
     def list_written_files(self) -> list[str]:
         """The files the call writes: its redirections, the operands of `tee`, and the files in-place editors edit."""
+        return [*self.write_targets, *(self.argv[index] for index in self._list_written_word_indices())]
+
+    def is_dynamic_word(self, index: int) -> bool:
+        return index in self.dynamic_words
+
+    def is_dynamic_text(self, text: str) -> bool:
+        """Whether a word or redirection target with this text is known only when the call runs, for checks that hold
+        the text a reader returned rather than its position."""
+        dynamic_words = (self.argv[index] for index in self.dynamic_words)
+        dynamic_targets = (self.write_targets[index] for index in self.dynamic_write_targets)
+
+        return text in {*dynamic_words, *dynamic_targets}
+
+    def _list_written_word_indices(self) -> list[int]:
+        """The positions in `argv` of the files the program writes: `tee` operands and the files edited in place."""
         program = os.path.basename(self.argv[0]) if self.argv else ""
         arguments = self.argv[1:]
 
         if program == TEE_PROGRAM:
-            operands = [argument for argument in arguments if not argument.startswith(OPTION_PREFIX)]
-
-            return [*self.write_targets, *operands]
+            return [index + 1 for index, argument in enumerate(arguments) if not argument.startswith(OPTION_PREFIX)]
+        elif program == _PERL_PROGRAM:
+            return [index + 1 for index in _list_perl_file_indices(arguments)]
         elif program in IN_PLACE_EDITORS:
-            operands = _list_perl_files(arguments) if program == _PERL_PROGRAM else _list_sed_files(arguments)
-
-            return [*self.write_targets, *operands]
+            return [index + 1 for index in _list_either_sed_file_indices(arguments)]
         else:
-            return list(self.write_targets)
+            return []
 
 
 @dataclass
@@ -291,6 +425,29 @@ class GitCommand:
 class ShellDefinitions:
     aliases: dict[str, str]
     functions: dict[str, str]
+
+
+@dataclass
+class GitConfigChange:
+    """A setting a `git config` call writes or removes: `name` is its key, or a section for a section rename or
+    removal, and None when the call opens an editor and may change any setting; `value` is set only for a write."""
+
+    name: str | None
+    value: str | None
+
+
+@dataclass
+class _FileRedirection:
+    operator: str
+    target: Word
+
+
+@dataclass
+class _SubshellEntry:
+    """The folder and variables a subshell started with, which the line gets back when the subshell ends."""
+
+    cwd: str | None
+    variables: dict[str, _Argument]
 
 
 @dataclass
@@ -312,12 +469,13 @@ class _Argument:
 @dataclass
 class _ExpansionState:
     cwd: str | None
-    variables: dict[str, str]
+    variables: dict[str, _Argument]
     aliases: dict[str, str]
     active_names: frozenset[str]
     depth: int
     origin: str
     unknown_arguments: bool
+    command_variables: dict[str, _Argument] = field(default_factory=dict)
 
     def enter(self, origin: str, name: str) -> _ExpansionState:
         if self.depth >= MAX_EXPANSION_DEPTH:
@@ -331,10 +489,20 @@ class _ExpansionState:
                 origin=combined_origin,
             )
 
+    def enter_process(self, origin: str, name: str) -> _ExpansionState:
+        """Enter a program another process runs, such as `sh -c`, whose variables and aliases do not come back."""
+        child = self.enter(origin, name)
+        variables = {**self.variables, **self.command_variables}
+
+        return dataclasses.replace(child, variables=variables, aliases=dict(self.aliases), command_variables={})
+
 
 class _Lexer:
-    def __init__(self, text: str) -> None:
+    def __init__(self, text: str, last_part_in_subshell: bool = False) -> None:
+        """`last_part_in_subshell`: the shell runs a pipe's last part in a subshell too, as bash and sh do; zsh, the
+        tool shell, runs it in the current shell."""
         self._text = text
+        self._last_part_in_subshell = last_part_in_subshell
         self._index = 0
         self._commands: list[SimpleCommand] = []
         self._pending_heredocs: list[_PendingHeredoc] = []
@@ -404,8 +572,11 @@ class _Lexer:
             return current
 
     def _finish(self, command: SimpleCommand) -> None:
-        if command.words or command.stdin_texts or command.write_targets:
-            command.subshells = tuple(self._subshells)
+        if command.words or command.heredocs or command.here_strings or command.redirections:
+            ends_pipe = self._last_part_in_subshell and command.piped_from is not None
+            pipe_subshell = (self._take_subshell_number(),) if ends_pipe else ()
+
+            command.subshells = (*self._subshells, *pipe_subshell)
             self._commands.append(command)
 
     def _parse_subshell(self) -> None:
@@ -433,6 +604,7 @@ class _Lexer:
         self._finish(current)
         if operator in PIPE_OPERATORS and current.words:
             following.piped_from = current
+            current.subshells = (*current.subshells, self._take_subshell_number())
         return following
 
     def _read_redirection(self, current: SimpleCommand) -> None:
@@ -448,15 +620,15 @@ class _Lexer:
             pending = _PendingHeredoc(restore_marks(target.text), operator == "<<-", not target.quoted, current)
             self._pending_heredocs.append(pending)
         elif operator == HERE_STRING_OPERATOR:
-            current.stdin_texts.append(restore_marks(target.text))
-        elif _is_file_write(operator, restore_marks(target.text)):
-            current.write_targets.append(restore_marks(target.text))
+            current.here_strings.append(target)
+        elif operator in FILE_WRITE_OPERATORS:
+            current.redirections.append(_FileRedirection(operator, target))
 
     def _read_heredoc_bodies(self) -> None:
         for pending in self._pending_heredocs:
             body = self._read_heredoc_body(pending)
 
-            pending.owner.stdin_texts.append(body)
+            pending.owner.heredocs.append(Word(body, not pending.expands, ""))
             if pending.expands:
                 self._add_subshell_commands(_Lexer(body).scan_substitutions())
         self._pending_heredocs = []
@@ -568,16 +740,18 @@ class _Lexer:
             self._skip_balanced_parentheses()
             return UNKNOWN_MARK, False
         elif following == "(":
-            self._index += 2
+            body_start = self._index + 2
+
+            self._index = body_start
             self._parse_subshell()
-            return UNKNOWN_MARK, False
+            return _mark_command_substitution(self._text[body_start : self._index - 1]), False
         elif following == "{":
-            return self._read_braced_parameter(), False
+            return self._read_braced_parameter(inside_double_quotes), False
         elif NAME_PATTERN.match(self._text, self._index + 1):
             match = NAME_PATTERN.match(self._text, self._index + 1)
 
             self._index = match.end()
-            return f"{VARIABLE_MARK}{match.group()}{VARIABLE_MARK}", False
+            return _mark_variable(match.group(), inside_double_quotes), False
         elif following and following in SPECIAL_PARAMETER_CHARACTERS:
             self._index += 2
             return UNKNOWN_MARK, False
@@ -617,7 +791,7 @@ class _Lexer:
             self._index += 2
             return following
 
-    def _read_braced_parameter(self) -> str:
+    def _read_braced_parameter(self, inside_double_quotes: bool) -> str:
         depth = 0
         end = self._index + 1
 
@@ -634,7 +808,7 @@ class _Lexer:
         inner = self._text[self._index + 2:end]
         self._index = end + 1
         if NAME_PATTERN.fullmatch(inner):
-            return f"{VARIABLE_MARK}{inner}{VARIABLE_MARK}"
+            return _mark_variable(inner, inside_double_quotes)
         else:
             self._add_subshell_commands(_Lexer(inner).scan_substitutions())
             return UNKNOWN_MARK
@@ -697,13 +871,24 @@ class CommandExpander:
         self,
         definitions: ShellDefinitions,
         read_git_alias: GitAliasReader,
+        read_gh_alias: GhAliasReader,
         read_text_file: TextFileReader,
     ) -> None:
         self._definitions = definitions
         self._read_git_alias = read_git_alias
+        self._read_gh_alias = read_gh_alias
         self._read_text_file = read_text_file
+        self._git_aliases: dict[str, _Argument] = {}
+        self._gh_aliases: dict[str, _Argument] = {}
         self._expanded_count = 0
         self._handlers = {
+            "for": self._expand_variable_reader,
+            "select": self._expand_variable_reader,
+            "read": self._expand_variable_reader,
+            "mapfile": self._expand_variable_reader,
+            "readarray": self._expand_variable_reader,
+            "getopts": self._expand_variable_reader,
+            "printf": self._expand_variable_reader,
             ENV_NAME: self._expand_env,
             "xargs": self._expand_xargs,
             "find": self._expand_find,
@@ -717,6 +902,7 @@ class CommandExpander:
         self._handlers.update({name: self._expand_source for name in SOURCE_NAMES})
         self._handlers.update({name: self._expand_cd for name in CD_NAMES})
         self._handlers.update({name: self._expand_git for name in GIT_EXECUTABLES})
+        self._handlers.update({name: self._expand_gh for name in GH_EXECUTABLES})
 
     def expand(self, text: str, cwd: str | None) -> list[CommandCall]:
         state = _ExpansionState(
@@ -731,15 +917,22 @@ class CommandExpander:
 
         return self._expand_text(text, state)
 
-    def _expand_text(self, text: str, state: _ExpansionState) -> list[CommandCall]:
-        """Expand each command in order; leaving a subshell restores the folder its commands started in."""
+    def _expand_text(self, text: str, state: _ExpansionState, last_part_in_subshell: bool = False) -> list[CommandCall]:
+        """Expand each command in order; leaving a subshell restores the folder and variables its commands started
+        with."""
         calls: list[CommandCall] = []
-        entered: dict[int, str | None] = {}
+        entered: dict[int, _SubshellEntry] = {}
         current: tuple[int, ...] = ()
 
-        for command in _Lexer(text).parse():
+        for command in _Lexer(text, last_part_in_subshell).parse():
             self._leave_subshells(current, command.subshells, entered, state)
-            entered.update({number: state.cwd for number in command.subshells if number not in entered})
+            entered.update(
+                {
+                    number: _SubshellEntry(state.cwd, dict(state.variables))
+                    for number in command.subshells
+                    if number not in entered
+                },
+            )
             current = command.subshells
 
             calls.extend(self._expand_command(command, state))
@@ -750,51 +943,84 @@ class CommandExpander:
         self,
         current: tuple[int, ...],
         following: tuple[int, ...],
-        entered: dict[int, str | None],
+        entered: dict[int, _SubshellEntry],
         state: _ExpansionState,
     ) -> None:
+        """Restore the variables in place, since the states of the same shell share them."""
         for number in reversed([number for number in current if number not in following]):
-            state.cwd = entered.pop(number)
+            entry = entered.pop(number)
+
+            state.cwd = entry.cwd
+            state.variables.clear()
+            state.variables.update(entry.variables)
 
     def _expand_command(self, command: SimpleCommand, state: _ExpansionState) -> list[CommandCall]:
-        arguments = [self._resolve_word(word, state) for word in command.words]
+        """Resolve the redirection targets before the command runs, as the shell does, so a `cd` or an assignment in
+        the command does not reach them."""
+        arguments = [argument for word in command.words for argument in self._resolve_fields(word, state)]
         stdin_texts = self._collect_stdin_texts(command, state)
+        targets = self._resolve_write_targets(command, state)
+        cwd = state.cwd
         calls = self._expand_arguments(arguments, [], stdin_texts, state)
 
-        if command.write_targets:
-            return [
-                dataclasses.replace(call, write_targets=[*call.write_targets, *command.write_targets])
-                for call in calls or [self._make_call([], [], state)]
-            ]
+        if targets:
+            return [_add_write_targets(call, targets, cwd) for call in calls or [self._make_call([], [], state)]]
         else:
             return calls
+
+    def _resolve_write_targets(self, command: SimpleCommand, state: _ExpansionState) -> list[_Argument]:
+        resolved = [
+            (redirection.operator, self._resolve_word(redirection.target, state))
+            for redirection in command.redirections
+        ]
+
+        return [target for operator, target in resolved if _is_file_write(operator, target.text)]
 
     def _expand_arguments(
         self,
         arguments: list[_Argument],
         assignments: list[tuple[str, str]],
-        stdin_texts: list[str],
+        stdin_texts: list[_Argument],
         state: _ExpansionState,
     ) -> list[CommandCall]:
-        count = _count_leading_assignments(arguments)
+        count = _count_leading_assignments([argument.unquoted_prefix for argument in arguments])
         all_assignments = assignments + [_split_assignment(argument.text) for argument in arguments[:count]]
+        assigned = [_split_assigned_argument(argument) for argument in arguments[:count]]
         remaining = arguments[count:]
 
         self._expanded_count += 1
         self._check_expansion_budget()
         if remaining:
-            return self._expand_named(remaining, all_assignments, stdin_texts, state)
+            return self._expand_with_command_variables(remaining, all_assignments, stdin_texts, state, dict(assigned))
         elif all_assignments:
-            state.variables.update(all_assignments)
+            state.variables.update({name: _make_literal_argument(value) for name, value in assignments})
+            state.variables.update(assigned)
             return [self._make_call([], all_assignments, state)]
         else:
             return []
+
+    def _expand_with_command_variables(
+        self,
+        arguments: list[_Argument],
+        assignments: list[tuple[str, str]],
+        stdin_texts: list[_Argument],
+        state: _ExpansionState,
+        variables: dict[str, _Argument],
+    ) -> list[CommandCall]:
+        """Assignments before a command reach only the process it starts, such as `C=commit sh -c 'git $C'`."""
+        previous = state.command_variables
+
+        state.command_variables = {**previous, **variables}
+        try:
+            return self._expand_named(arguments, assignments, stdin_texts, state)
+        finally:
+            state.command_variables = previous
 
     def _expand_named(
         self,
         arguments: list[_Argument],
         assignments: list[tuple[str, str]],
-        stdin_texts: list[str],
+        stdin_texts: list[_Argument],
         state: _ExpansionState,
     ) -> list[CommandCall]:
         name = arguments[0]
@@ -812,7 +1038,7 @@ class CommandExpander:
         elif handler and not name.dynamic:
             return handler(arguments, assignments, stdin_texts, state)
         elif "/" in name.text and not name.dynamic:
-            script_calls = self._expand_script_file(name.text, state, True)
+            script_calls = self._expand_script_file(name.text, state.enter_process(name.text, f"run:{name.text}"), True)
 
             return [*script_calls, self._make_call(arguments, assignments, state, stdin_texts)]
         else:
@@ -822,7 +1048,7 @@ class CommandExpander:
         self,
         arguments: list[_Argument],
         assignments: list[tuple[str, str]],
-        stdin_texts: list[str],
+        stdin_texts: list[_Argument],
         state: _ExpansionState,
     ) -> list[CommandCall]:
         name = arguments[0].text
@@ -833,16 +1059,17 @@ class CommandExpander:
 
         for command in commands[:-1]:
             calls.extend(self._expand_command(command, child))
-        last_arguments = [self._resolve_word(word, child) for word in last.words] + arguments[1:]
+        last_words = [argument for word in last.words for argument in self._resolve_fields(word, child)]
         last_stdin = self._collect_stdin_texts(last, child) + stdin_texts
-        calls.extend(self._expand_arguments(last_arguments, assignments, last_stdin, child))
+
+        calls.extend(self._expand_arguments([*last_words, *arguments[1:]], assignments, last_stdin, child))
         return calls
 
     def _expand_function(
         self,
         arguments: list[_Argument],
         assignments: list[tuple[str, str]],
-        stdin_texts: list[str],
+        stdin_texts: list[_Argument],
         state: _ExpansionState,
     ) -> list[CommandCall]:
         name = arguments[0].text
@@ -856,7 +1083,7 @@ class CommandExpander:
         self,
         arguments: list[_Argument],
         assignments: list[tuple[str, str]],
-        stdin_texts: list[str],
+        stdin_texts: list[_Argument],
         state: _ExpansionState,
     ) -> list[CommandCall]:
         name = os.path.basename(arguments[0].text)
@@ -881,7 +1108,7 @@ class CommandExpander:
         self,
         arguments: list[_Argument],
         assignments: list[tuple[str, str]],
-        stdin_texts: list[str],
+        stdin_texts: list[_Argument],
         state: _ExpansionState,
     ) -> list[CommandCall]:
         end = _find_options_end(arguments, TIMEOUT_OPTIONS_WITH_ARGUMENT)
@@ -893,7 +1120,7 @@ class CommandExpander:
         self,
         arguments: list[_Argument],
         assignments: list[tuple[str, str]],
-        stdin_texts: list[str],
+        stdin_texts: list[_Argument],
         state: _ExpansionState,
     ) -> list[CommandCall]:
         end = _find_options_end(arguments, ENV_ALL_OPTIONS_WITH_ARGUMENT, ENV_IGNORE_ENVIRONMENT)
@@ -907,19 +1134,35 @@ class CommandExpander:
                 work_dir = _option_directory(arguments, index, inline_value, work_dir)
             elif option in ENV_SPLIT_OPTIONS:
                 split_text = inline_value or _text_at(arguments, index + 1)
-        child = dataclasses.replace(state, cwd=work_dir)
         rest = arguments[_skip_option_end(arguments, end):]
-        if split_text:
-            split_arguments = [_Argument(word, False, False, word) for word in _split_words(split_text)]
-            return self._expand_arguments(split_arguments + rest, assignments, stdin_texts, child)
-        else:
-            return self._expand_arguments(rest, assignments, stdin_texts, child)
+        words = [*_make_split_arguments(split_text, False), *rest]
+        count = _count_leading_assignments([word.text for word in words])
+        given = [*assignments, *(_split_assignment(word.text) for word in words[:count])]
+        variables = {**state.variables, **state.command_variables, **dict(map(_split_assigned_argument, words[:count]))}
+        child = dataclasses.replace(state, cwd=work_dir, variables=variables, command_variables={})
+
+        return self._expand_arguments(words[count:], given, stdin_texts, child)
+
+    def _expand_variable_reader(
+        self,
+        arguments: list[_Argument],
+        assignments: list[tuple[str, str]],
+        stdin_texts: list[_Argument],
+        state: _ExpansionState,
+    ) -> list[CommandCall]:
+        """A loop or a reading builtin sets variables to values known only when the line runs, so a value an earlier
+        assignment gave them no longer holds: `C=status; for C in commit; do git $C; done` commits."""
+        call = self._make_call(arguments, assignments, state, stdin_texts)
+
+        for name in _list_read_variables([argument.text for argument in arguments]):
+            state.variables[name] = _make_hidden_argument()
+        return [call]
 
     def _expand_xargs(
         self,
         arguments: list[_Argument],
         assignments: list[tuple[str, str]],
-        stdin_texts: list[str],
+        stdin_texts: list[_Argument],
         state: _ExpansionState,
     ) -> list[CommandCall]:
         end = _find_options_end(arguments, XARGS_OPTIONS_WITH_ARGUMENT)
@@ -933,7 +1176,7 @@ class CommandExpander:
         self,
         arguments: list[_Argument],
         assignments: list[tuple[str, str]],
-        stdin_texts: list[str],
+        stdin_texts: list[_Argument],
         state: _ExpansionState,
     ) -> list[CommandCall]:
         calls = [self._make_call(arguments, assignments, state)]
@@ -958,7 +1201,7 @@ class CommandExpander:
         self,
         arguments: list[_Argument],
         assignments: list[tuple[str, str]],
-        stdin_texts: list[str],
+        stdin_texts: list[_Argument],
         state: _ExpansionState,
     ) -> list[CommandCall]:
         end = _find_options_end(arguments, WATCH_OPTIONS_WITH_ARGUMENT)
@@ -968,17 +1211,19 @@ class CommandExpander:
         if exec_mode:
             return self._expand_arguments(rest, assignments, [], state)
         else:
-            return self._expand_text(" ".join(argument.text for argument in rest), state.enter("watch", "watch"))
+            text = " ".join(argument.text for argument in rest)
+
+            return self._expand_text(text, state.enter_process("watch", "watch"))
 
     def _expand_shell(
         self,
         arguments: list[_Argument],
         assignments: list[tuple[str, str]],
-        stdin_texts: list[str],
+        stdin_texts: list[_Argument],
         state: _ExpansionState,
     ) -> list[CommandCall]:
         name = os.path.basename(arguments[0].text)
-        child = state.enter(f"{name} -c", f"shell:{state.depth}")
+        child = state.enter_process(f"{name} -c", f"shell:{state.depth}")
         index = 1
         command_mode = False
         stdin_mode = False
@@ -994,20 +1239,22 @@ class CommandExpander:
             if option == OPTION_END:
                 break
         positional = arguments[index:]
+        last_part_in_subshell = name not in CURRENT_SHELL_PIPE_SHELLS
+
         if command_mode and positional:
-            calls.extend(self._expand_text(positional[0].text, child))
+            calls.extend(self._expand_text(positional[0].text, child, last_part_in_subshell))
         elif positional and not stdin_mode:
-            calls.extend(self._expand_script_file(positional[0].text, child, False))
+            calls.extend(self._expand_script_file(positional[0].text, child, False, last_part_in_subshell))
         else:
             for text in stdin_texts:
-                calls.extend(self._expand_text(text, child))
+                calls.extend(self._expand_text(text.text, child, last_part_in_subshell))
         return calls
 
     def _expand_eval(
         self,
         arguments: list[_Argument],
         assignments: list[tuple[str, str]],
-        stdin_texts: list[str],
+        stdin_texts: list[_Argument],
         state: _ExpansionState,
     ) -> list[CommandCall]:
         text = " ".join(argument.text for argument in arguments[1:])
@@ -1018,7 +1265,7 @@ class CommandExpander:
         self,
         arguments: list[_Argument],
         assignments: list[tuple[str, str]],
-        stdin_texts: list[str],
+        stdin_texts: list[_Argument],
         state: _ExpansionState,
     ) -> list[CommandCall]:
         calls = [self._make_call(arguments, assignments, state)]
@@ -1031,7 +1278,7 @@ class CommandExpander:
         self,
         arguments: list[_Argument],
         assignments: list[tuple[str, str]],
-        stdin_texts: list[str],
+        stdin_texts: list[_Argument],
         state: _ExpansionState,
     ) -> list[CommandCall]:
         calls = [self._make_call(arguments, assignments, state)]
@@ -1048,7 +1295,7 @@ class CommandExpander:
         self,
         arguments: list[_Argument],
         assignments: list[tuple[str, str]],
-        stdin_texts: list[str],
+        stdin_texts: list[_Argument],
         state: _ExpansionState,
     ) -> list[CommandCall]:
         targets = [
@@ -1070,40 +1317,135 @@ class CommandExpander:
         self,
         arguments: list[_Argument],
         assignments: list[tuple[str, str]],
-        stdin_texts: list[str],
+        stdin_texts: list[_Argument],
         state: _ExpansionState,
     ) -> list[CommandCall]:
         call = self._make_call(arguments, assignments, state)
         git_command = parse_git_command(call.argv, state.cwd)
-        alias_value = self._find_git_alias(git_command, state) if git_command else ""
+        alias_value = self._find_git_alias(arguments, git_command, state) if git_command else None
 
         if not git_command:
             return [call]
-        elif alias_value:
+        elif alias_value is not None:
             return self._expand_git_alias(arguments, git_command, alias_value, assignments, stdin_texts, state) + [call]
         else:
+            self._record_git_aliases(arguments, git_command)
             return [call] + self._expand_git_nested(git_command, state)
+
+    def _record_git_aliases(self, arguments: list[_Argument], git_command: GitCommand) -> None:
+        """Keep the Git aliases a `git config` call in the line defines, which the configuration does not hold yet."""
+        is_config = git_command.subcommand == GIT_CONFIG_SUBCOMMAND
+        changes = list_git_config_changes(git_command.arguments) if is_config else []
+        hides_value = any(argument.dynamic for argument in arguments[git_command.subcommand_index + 1 :])
+
+        for change in changes:
+            if change.name and change.value is not None and change.name.lower().startswith(GIT_ALIAS_SECTION):
+                self._git_aliases[change.name[len(GIT_ALIAS_SECTION) :].lower()] = _Argument(
+                    change.value,
+                    False,
+                    hides_value,
+                    change.value,
+                )
+
+    def _expand_gh(
+        self,
+        arguments: list[_Argument],
+        assignments: list[tuple[str, str]],
+        stdin_texts: list[_Argument],
+        state: _ExpansionState,
+    ) -> list[CommandCall]:
+        """gh expands an alias in its command word, as Git does in its subcommand."""
+        call = self._make_call(arguments, assignments, state, stdin_texts)
+        texts = [argument.text for argument in arguments]
+        position = _find_gh_command_position(texts)
+        candidates = sorted({reading[0] for reading in list_gh_command_readings(texts) if reading})
+        found = [(index, self._find_gh_alias(arguments[index], state)) for index in candidates]
+        aliases = [(index, value) for index, value in found if value is not None]
+
+        if aliases:
+            expanded = [
+                expanded_call
+                for index, value in aliases
+                for expanded_call in self._expand_gh_alias(arguments, index, value, assignments, stdin_texts, state)
+            ]
+
+            return [*expanded, call]
+        else:
+            self._record_gh_alias(arguments[position:], stdin_texts)
+            return [call]
+
+    def _expand_gh_alias(
+        self,
+        arguments: list[_Argument],
+        position: int,
+        value: _Argument,
+        assignments: list[tuple[str, str]],
+        stdin_texts: list[_Argument],
+        state: _ExpansionState,
+    ) -> list[CommandCall]:
+        """A shell alias runs its text with `sh -c`, which gets the call's words as `$1`, `$2`, unknown here; any
+        other alias fills them into its text the way gh does."""
+        name = arguments[position].text
+        origin = f"gh alias {name}"
+        active_name = f"{GH_ALIAS_PREFIX}{name}"
+
+        if value.text.startswith(SHELL_ALIAS_MARK):
+            return self._expand_text(value.text[1:], state.enter_process(origin, active_name))
+        else:
+            replaced = [*arguments[:position], *_fill_gh_alias(value, arguments[position + 1 :])]
+
+            return self._expand_arguments(replaced, assignments, stdin_texts, state.enter(origin, active_name))
+
+    def _find_gh_alias(self, name: _Argument, state: _ExpansionState) -> _Argument | None:
+        """gh refuses an alias named like one of its commands, so a command's name needs no lookup."""
+        is_candidate = (
+            not name.dynamic
+            and not _is_option(name.text)
+            and name.text not in GH_BUILTIN_COMMANDS
+            and f"{GH_ALIAS_PREFIX}{name.text}" not in state.active_names
+        )
+
+        if not is_candidate:
+            return None
+        elif name.text in self._gh_aliases:
+            return self._gh_aliases[name.text]
+        else:
+            return _make_configured_argument(self._read_gh_alias(name.text))
+
+    def _record_gh_alias(self, command_words: list[_Argument], stdin_texts: list[_Argument]) -> None:
+        """Keep an alias `gh alias set` defines in the line; one whose text is known only when it runs expands to
+        words known only then."""
+        words = command_words[2:]
+        positionals = [word for word in words if not _is_option(word.text)]
+        is_definition = [word.text for word in command_words[:2]] == [GH_ALIAS_COMMAND, GH_ALIAS_SET]
+
+        if is_definition and len(positionals) >= 2 and not positionals[0].dynamic:
+            is_shell = any(word.text in GH_ALIAS_SHELL_OPTIONS for word in words)
+
+            self._gh_aliases[positionals[0].text] = _read_gh_alias_definition(positionals[1], stdin_texts, is_shell)
 
     def _expand_git_alias(
         self,
         arguments: list[_Argument],
         git_command: GitCommand,
-        value: str,
+        value: _Argument,
         assignments: list[tuple[str, str]],
-        stdin_texts: list[str],
+        stdin_texts: list[_Argument],
         state: _ExpansionState,
     ) -> list[CommandCall]:
         name = git_command.subcommand
-        child = state.enter(f"git alias {name}", f"{GIT_ALIAS_PREFIX}{name}")
+        origin = f"git alias {name}"
+        active_name = f"{GIT_ALIAS_PREFIX}{name}"
 
-        if value.startswith("!"):
-            text = " ".join([value[1:], *[shlex.quote(argument) for argument in git_command.arguments]])
-            return self._expand_text(text, child)
+        if value.text.startswith(SHELL_ALIAS_MARK):
+            text = " ".join([value.text[1:], *[shlex.quote(argument) for argument in git_command.arguments]])
+
+            return self._expand_text(text, state.enter_process(origin, active_name))
         else:
-            alias_words = [_Argument(word, False, False, word) for word in _split_words(value)]
             index = git_command.subcommand_index
-            replaced = arguments[:index] + alias_words + arguments[index + 1:]
-            return self._expand_arguments(replaced, assignments, stdin_texts, child)
+            replaced = [*arguments[:index], *_make_split_arguments(value.text, value.dynamic), *arguments[index + 1 :]]
+
+            return self._expand_arguments(replaced, assignments, stdin_texts, state.enter(origin, active_name))
 
     def _expand_git_nested(self, git_command: GitCommand, state: _ExpansionState) -> list[CommandCall]:
         arguments = git_command.arguments
@@ -1124,74 +1466,142 @@ class CommandExpander:
         else:
             return []
 
-    def _expand_script_file(self, path: str, state: _ExpansionState, executed_directly: bool) -> list[CommandCall]:
+    def _expand_script_file(
+        self,
+        path: str,
+        state: _ExpansionState,
+        executed_directly: bool,
+        last_part_in_subshell: bool = False,
+    ) -> list[CommandCall]:
         full_path = join_directory(state.cwd, path)
         content = self._read_text_file(full_path) if full_path else None
         is_text = bool(content) and "\x00" not in content
 
         if is_text and (not executed_directly or not content.startswith(SHEBANG) or _has_shell_shebang(content)):
-            return self._expand_text(content, state.enter(f"{SCRIPT_ORIGIN_PREFIX}{path}", f"script:{full_path}"))
+            script_state = state.enter(f"{SCRIPT_ORIGIN_PREFIX}{path}", f"script:{full_path}")
+
+            return self._expand_text(content, script_state, last_part_in_subshell)
         else:
             return []
 
-    def _collect_stdin_texts(self, command: SimpleCommand, state: _ExpansionState) -> list[str]:
-        texts = list(command.stdin_texts)
+    def _collect_stdin_texts(self, command: SimpleCommand, state: _ExpansionState) -> list[_Argument]:
+        texts = self._list_input_texts(command, state)
         source = command.piped_from
 
         if source:
-            texts.extend(source.stdin_texts)
+            texts.extend(self._list_input_texts(source, state))
             texts.extend(self._read_piped_output(source, state))
         return texts
 
-    def _read_piped_output(self, source: SimpleCommand, state: _ExpansionState) -> list[str]:
-        arguments = [self._resolve_word(word, state).text for word in source.words]
-        name = os.path.basename(arguments[0]) if arguments else ""
-        operands = [argument for argument in arguments[1:] if not _is_option(argument)]
+    def _list_input_texts(self, command: SimpleCommand, state: _ExpansionState) -> list[_Argument]:
+        """Here-documents and here-strings as the shell expands them, keeping whether a part is known only when the
+        line runs."""
+        heredocs = [self._resolve_heredoc(word, state) for word in command.heredocs]
+
+        return [*heredocs, *(self._resolve_word(word, state) for word in command.here_strings)]
+
+    def _resolve_heredoc(self, word: Word, state: _ExpansionState) -> _Argument:
+        """A here-document whose delimiter is quoted stays as written; any other expands variables and commands."""
+        if word.quoted:
+            return _Argument(word.text, True, False, "")
+        else:
+            resolved = _make_resolved_argument(self._substitute_variables(word.text, state, False), True, "")
+            substitutes = any(start in word.text for start in HEREDOC_SUBSTITUTION_STARTS)
+
+            return dataclasses.replace(resolved, dynamic=resolved.dynamic or substitutes)
+
+    def _read_piped_output(self, source: SimpleCommand, state: _ExpansionState) -> list[_Argument]:
+        """What echo, printf, or cat sends down the pipe; a file that cannot be read counts as text known only when
+        the line runs."""
+        arguments = [self._resolve_word(word, state) for word in source.words]
+        name = os.path.basename(arguments[0].text) if arguments else ""
+        operands = [argument for argument in arguments[1:] if not _is_option(argument.text)]
 
         if name in PIPE_TEXT_COMMANDS:
-            return [" ".join(operands)]
+            text = " ".join(operand.text for operand in operands)
+
+            return [_Argument(text, False, any(operand.dynamic for operand in operands), "")]
         elif name in PIPE_FILE_COMMANDS:
-            contents = [self._read_text_file(join_directory(state.cwd, operand) or operand) for operand in operands]
-            return [content for content in contents if content]
+            return [self._read_piped_file(operand, state) for operand in operands]
         else:
             return []
 
-    def _find_git_alias(self, git_command: GitCommand, state: _ExpansionState) -> str:
+    def _read_piped_file(self, operand: _Argument, state: _ExpansionState) -> _Argument:
+        path = join_directory(state.cwd, operand.text) or operand.text
+        content = None if operand.dynamic else self._read_text_file(path)
+
+        return _Argument(content or "", False, not content, "")
+
+    def _find_git_alias(
+        self,
+        arguments: list[_Argument],
+        git_command: GitCommand,
+        state: _ExpansionState,
+    ) -> _Argument | None:
+        """An alias `-c` sets is known only when it runs if any word before the subcommand is, and so is any alias
+        when such a word may name the repository or a setting, as `git -C "$REPO" zz` or `git -c "$(...)" zz`."""
         name = git_command.subcommand
-        configured = git_command.config_values.get(f"alias.{name.lower()}")
+        configured = git_command.config_values.get(f"{GIT_ALIAS_SECTION}{name.lower()}")
         is_candidate = name not in GIT_BUILTIN_COMMANDS and f"{GIT_ALIAS_PREFIX}{name}" not in state.active_names
+        hides_options = any(argument.dynamic for argument in arguments[: git_command.subcommand_index])
 
         if not is_candidate:
-            return ""
+            return None
         elif configured is not None:
-            return configured
+            return _Argument(configured, False, hides_options, configured)
+        elif hides_options:
+            return _make_hidden_argument()
+        elif name.lower() in self._git_aliases:
+            return self._git_aliases[name.lower()]
         else:
-            return self._read_git_alias(git_command.work_dir, name) or ""
+            return _make_configured_argument(self._read_git_alias(git_command.work_dir, name))
 
     def _resolve_word(self, word: Word, state: _ExpansionState) -> _Argument:
-        unresolved = False
+        text = self._substitute_variables(word.text, state, False)
+
+        return _make_resolved_argument(text, word.quoted, word.unquoted_prefix)
+
+    def _resolve_fields(self, word: Word, state: _ExpansionState) -> list[_Argument]:
+        """The words a command word becomes: bash and sh split an unquoted variable's value at blanks and drop an
+        unquoted word that comes out empty, but leave an assignment whole. zsh splits neither, so the hook reads the
+        split, which only adds words a zsh line would fail on."""
+        if ASSIGNMENT_PATTERN.match(word.unquoted_prefix):
+            return [self._resolve_word(word, state)]
+        else:
+            parts = self._substitute_variables(word.text, state, True).split(FIELD_BREAK)
+            fields = [part for part in parts if part.replace(DYNAMIC_PART_MARK, "")]
+            arguments = [
+                _make_resolved_argument(part, word.quoted, word.unquoted_prefix if index == 0 else "")
+                for index, part in enumerate(fields)
+            ]
+
+            return arguments or ([_make_resolved_argument("", True, "")] if word.quoted else [])
+
+    def _substitute_variables(self, text: str, state: _ExpansionState, splits: bool) -> str:
+        """The text with each variable's value in place and its parts known only when the line runs marked; with
+        `splits`, the blanks in an unquoted variable's value become field breaks."""
 
         def substitute(match: re.Match[str]) -> str:
-            nonlocal unresolved
-            name = match.group(1)
-            value = state.variables.get(name, os.environ.get(name))
+            value = _read_variable(match.group(2), state)
+            mark = DYNAMIC_PART_MARK if value is None or value.dynamic else ""
 
             if value is None:
-                unresolved = True
-                return f"${name}"
-            else:
-                return value
+                return f"{mark}${match.group(2)}"
+            elif splits and match.group(1) == SPLIT_VARIABLE_MARK:
+                fields = FIELD_SEPARATOR_PATTERN.split(value.text)
 
-        text = MARKED_VARIABLE_PATTERN.sub(substitute, word.text)
-        dynamic = unresolved or UNKNOWN_MARK in text
-        return _Argument(text.replace(UNKNOWN_MARK, DYNAMIC_PLACEHOLDER), word.quoted, dynamic, word.unquoted_prefix)
+                return FIELD_BREAK.join(_mark_hidden_field(field) if mark else field for field in fields)
+            else:
+                return mark + value.text
+
+        return MARKED_VARIABLE_PATTERN.sub(substitute, text).replace(TEMP_FILE_MARK, _describe_temp_file(state))
 
     def _make_call(
         self,
         arguments: list[_Argument],
         assignments: list[tuple[str, str]],
         state: _ExpansionState,
-        stdin_texts: Sequence[str] = (),
+        stdin_texts: Sequence[_Argument] = (),
     ) -> CommandCall:
         return CommandCall(
             argv=[argument.text for argument in arguments],
@@ -1200,7 +1610,8 @@ class CommandExpander:
             dynamic_name=bool(arguments) and arguments[0].dynamic,
             unknown_arguments=state.unknown_arguments,
             origin=state.origin,
-            stdin_texts=list(stdin_texts),
+            stdin_texts=[text.text for text in stdin_texts],
+            hides_stdin=any(text.dynamic for text in stdin_texts),
             dynamic_words=frozenset(index for index, argument in enumerate(arguments) if argument.dynamic),
         )
 
@@ -1268,18 +1679,22 @@ def _parse_git_options(argv: list[str], cwd: str | None) -> GitCommand | None:
 
 def expand_shell_command(command: str, cwd: str | None, config_directory: Path) -> list[CommandCall]:
     """The calls a command line may run, with the user's shell aliases and functions and git aliases followed."""
-    expander = CommandExpander(load_shell_definitions(config_directory), read_git_alias, read_text_file)
+    expander = CommandExpander(load_shell_definitions(config_directory), read_git_alias, read_gh_alias, read_text_file)
 
     return expander.expand(command, cwd)
 
 
-def _list_sed_files(arguments: list[str]) -> list[str]:
-    """Union both sed readings in argument order because the executable's flavor is unknown."""
+def _list_either_sed_file_indices(arguments: list[str]) -> list[int]:
+    """Union both sed readings in argument order because the executable's flavor is unknown, a file named twice
+    counting once."""
     file_indices: set[int] = set()
+    first_indices: dict[str, int] = {}
 
     for macos_options in (True, False):
         file_indices.update(_list_sed_file_indices(arguments, macos_options))
-    return list(dict.fromkeys(argument for index, argument in enumerate(arguments) if index in file_indices))
+    for index in sorted(file_indices):
+        first_indices.setdefault(arguments[index], index)
+    return list(first_indices.values())
 
 
 def _list_sed_file_indices(arguments: list[str], macos_options: bool) -> list[int]:
@@ -1363,8 +1778,8 @@ def _resolve_sed_long_option(name: str) -> str:
         return name
 
 
-def _list_perl_files(arguments: list[str]) -> list[str]:
-    """The files perl edits in place, none without an in-place option.
+def _list_perl_file_indices(arguments: list[str]) -> list[int]:
+    """The positions of the files perl edits in place, none without an in-place option.
 
     perl stops reading options at its first operand, which is the program file when no
     `-e` or `-E` gave the program.
@@ -1399,9 +1814,9 @@ def _list_perl_files(arguments: list[str]) -> list[str]:
             break
         index += 1
     if has_in_place_option:
-        operands = arguments[index:] if has_program else arguments[index + 1 :]
+        start = index if has_program else index + 1
 
-        return [argument for argument in operands if argument]
+        return [position for position in range(start, len(arguments)) if arguments[position]]
     else:
         return []
 
@@ -1470,7 +1885,274 @@ def decode_shell_word(raw: str) -> str:
 
 
 def restore_marks(text: str) -> str:
-    return MARKED_VARIABLE_PATTERN.sub(r"$\1", text).replace(UNKNOWN_MARK, "")
+    restored = MARKED_VARIABLE_PATTERN.sub(r"$\2", text)
+
+    return restored.replace(UNKNOWN_MARK, DYNAMIC_PLACEHOLDER).replace(TEMP_FILE_MARK, DYNAMIC_PLACEHOLDER)
+
+
+def list_gh_command_readings(argv: list[str]) -> list[list[int]]:
+    """The positions of the command words gh may run, read as cobra finds its command: an option written `--name` or
+    `-n` takes the next word as its value unless it is a known switch. The hook does not know every option of every
+    command, so one it does not know is read both ways, and a command reached either way counts."""
+    readings: set[tuple[int, ...]] = set()
+    pending: list[tuple[int, tuple[int, ...]]] = [(1, ())]
+    seen: set[tuple[int, tuple[int, ...]]] = set()
+
+    while pending:
+        current = pending.pop()
+        index, words = current
+        is_done = len(words) == GH_COMMAND_PATH_LENGTH or index >= len(argv) or argv[index] == OPTION_END
+
+        seen.add(current)
+        if is_done:
+            readings.add(words)
+        elif not _is_option(argv[index]):
+            pending.append((index + 1, (*words, index)))
+        else:
+            following = [(index + step, words) for step in _list_gh_option_steps(argv[index])]
+
+            pending.extend(state for state in following if state not in seen)
+    return sorted(list(words) for words in readings)
+
+
+def _list_gh_option_steps(option: str) -> tuple[int, ...]:
+    """An option that may take the next word as its value may be read both ways, as cobra reads an option it does
+    not know; a repository option always takes it."""
+    is_bare = option.startswith(LONG_OPTION_PREFIX) or len(option) == GH_SHORT_OPTION_LENGTH
+    may_take_value = is_bare and GH_OPTION_VALUE_SEPARATOR not in option and option not in GH_SWITCH_OPTIONS
+
+    if may_take_value:
+        return GH_OPTION_STEPS[1:] if option in GH_REPOSITORY_OPTIONS else GH_OPTION_STEPS
+    else:
+        return GH_OPTION_STEPS[:1]
+
+
+def _find_gh_command_position(argv: list[str]) -> int:
+    """The position of gh's command word, after the repository options gh accepts before it."""
+    index = 1
+
+    while index < len(argv) and _is_option(argv[index]):
+        index += 2 if argv[index] in GH_REPOSITORY_OPTIONS else 1
+    return index
+
+
+def list_git_config_changes(arguments: list[str]) -> list[GitConfigChange]:
+    """The settings a `git config` call writes or removes, from the words after `config`; none when it only reads.
+
+    Both the action options (`--unset`) and the subcommands of Git 2.46 (`unset`) are read, and a call
+    with no action sets its second word as the value of its first.
+    """
+    actions: list[str] = []
+    positionals: list[str] = []
+    index = 0
+
+    while index < len(arguments):
+        argument = arguments[index]
+        is_subcommand = not (actions or positionals) and argument in _GIT_CONFIG_SUBCOMMANDS
+
+        if argument == OPTION_END:
+            positionals.extend(arguments[index + 1 :])
+            break
+        elif argument in _GIT_CONFIG_ACTIONS or is_subcommand:
+            actions.append(argument)
+        elif argument in _GIT_CONFIG_OPTIONS_WITH_VALUE:
+            index += 1
+        elif not _is_option(argument):
+            positionals.append(argument)
+        index += 1
+    return _read_git_config_changes(actions[0] if actions else "", positionals)
+
+
+def _read_git_config_changes(action: str, positionals: list[str]) -> list[GitConfigChange]:
+    if action in _GIT_CONFIG_READING_ACTIONS or (not action and len(positionals) < 2):
+        return []
+    elif action in _GIT_CONFIG_EDIT_ACTIONS:
+        return [GitConfigChange(None, None)]
+    elif action in _GIT_CONFIG_SECTION_ACTIONS:
+        return [GitConfigChange(name, None) for name in positionals[:2]]
+    elif action in _GIT_CONFIG_UNSET_ACTIONS:
+        return [GitConfigChange(name, None) for name in positionals[:1]]
+    elif len(positionals) >= 2:
+        return [GitConfigChange(positionals[0], positionals[1])]
+    else:
+        return []
+
+
+def read_gh_alias(name: str) -> str | None:
+    """The alias gh defines under a name, read once for each gh configuration with `gh alias list`."""
+    configuration = tuple(os.environ.get(variable) for variable in GH_CONFIG_VARIABLES)
+
+    return _read_gh_aliases(configuration).get(name)
+
+
+@functools.cache
+def _read_gh_aliases(configuration: tuple[str | None, ...]) -> dict[str, str]:
+    """`configuration` keys the cache only. A missing gh means no aliases; any other failure raises, since an alias
+    the list hides could run a merge."""
+    try:
+        result = subprocess.run(
+            GH_ALIAS_LIST_COMMAND,
+            capture_output=True,
+            text=True,
+            timeout=GH_TIMEOUT_SECONDS,
+            check=False,
+        )
+    except FileNotFoundError:
+        return {}
+    except (OSError, subprocess.SubprocessError) as error:
+        raise GhAliasReadError(GH_ALIAS_READ_FAILURE) from error
+    if result.returncode == 0:
+        return _parse_gh_alias_list(result.stdout)
+    else:
+        raise GhAliasReadError(GH_ALIAS_READ_FAILURE)
+
+
+def _parse_gh_alias_list(text: str) -> dict[str, str]:
+    """Read the YAML map `gh alias list` prints: plain, quoted, and block values."""
+    aliases: dict[str, str] = {}
+    lines = text.splitlines()
+    index = 0
+
+    while index < len(lines):
+        match = GH_ALIAS_LINE_PATTERN.match(lines[index])
+        block: list[str] = []
+
+        index += 1
+        if match is None:
+            raise GhAliasReadError(GH_ALIAS_READ_FAILURE)
+        else:
+            while index < len(lines) and lines[index][:1].isspace():
+                block.append(lines[index].strip())
+                index += 1
+            aliases[match.group(1)] = _read_gh_alias_value(match.group(2) or "", block)
+    return aliases
+
+
+def _read_gh_alias_value(value: str, block: list[str]) -> str:
+    if value.startswith(GH_BLOCK_INDICATORS):
+        return ("\n" if value.startswith(GH_LITERAL_BLOCK) else " ").join(block)
+    elif value.startswith(GH_SINGLE_QUOTE) and value.endswith(GH_SINGLE_QUOTE) and len(value) > 1:
+        return value[1:-1].replace(GH_SINGLE_QUOTE * 2, GH_SINGLE_QUOTE)
+    elif value.startswith(GH_DOUBLE_QUOTE):
+        return _read_gh_double_quoted(value)
+    else:
+        return value
+
+
+def _read_gh_double_quoted(value: str) -> str:
+    try:
+        decoded = json.loads(value)
+    except ValueError as error:
+        raise GhAliasReadError(GH_ALIAS_READ_FAILURE) from error
+    if isinstance(decoded, str):
+        return decoded
+    else:
+        raise GhAliasReadError(GH_ALIAS_READ_FAILURE)
+
+
+def _fill_gh_alias(value: _Argument, rest: list[_Argument]) -> list[_Argument]:
+    """The words gh runs for an alias: with a `$` in its text the call's words fill `$1`, `$2` and are used up,
+    otherwise they follow the text. A word known only when it runs makes every word so, as it may split."""
+    has_placeholders = "$" in value.text
+    text = value.text
+    dynamic = value.dynamic or any(argument.dynamic for argument in rest)
+
+    for number, argument in enumerate(rest, start=1):
+        text = text.replace(f"${number}", argument.text) if has_placeholders else text
+    words = _make_split_arguments(text, dynamic)
+
+    return words if has_placeholders else [*words, *rest]
+
+
+def _read_gh_alias_definition(expansion: _Argument, stdin_texts: list[_Argument], is_shell: bool) -> _Argument:
+    """The text `gh alias set` stores: `-` reads it from standard input, and `--shell` marks a shell alias."""
+    reads_input = expansion.text == GH_STANDARD_INPUT
+    hides_input = not stdin_texts or any(text.dynamic for text in stdin_texts)
+    is_unknown = expansion.dynamic or (reads_input and hides_input)
+    text = "".join(text.text for text in stdin_texts).strip() if reads_input else expansion.text
+    marked = f"{SHELL_ALIAS_MARK}{text}" if is_shell and not text.startswith(SHELL_ALIAS_MARK) else text
+
+    return _Argument(marked, False, is_unknown, marked)
+
+
+def _make_configured_argument(text: str | None) -> _Argument | None:
+    """A value read from the configuration or the environment, which the line itself does not hide."""
+    return _make_literal_argument(text) if text is not None else None
+
+
+def _make_literal_argument(text: str) -> _Argument:
+    return _Argument(text, False, False, text)
+
+
+def _make_hidden_argument() -> _Argument:
+    return _Argument(DYNAMIC_PLACEHOLDER, False, True, DYNAMIC_PLACEHOLDER)
+
+
+def _make_split_arguments(text: str, dynamic: bool) -> list[_Argument]:
+    """The words an unquoted text splits into, each known only when it runs when the text is."""
+    return [_Argument(word, False, dynamic, word) for word in _split_words(text)]
+
+
+def _split_assigned_argument(argument: _Argument) -> tuple[str, _Argument]:
+    name, value = _split_assignment(argument.text)
+
+    return name, dataclasses.replace(argument, text=value, unquoted_prefix=value)
+
+
+def _add_write_targets(call: CommandCall, targets: list[_Argument], cwd: str | None) -> CommandCall:
+    """Add a command's redirection targets to a call it runs, keeping which of them are known only when it runs. The
+    shell opens them before the command runs, so a call in another folder, as after a `cd` inside `bash -c`, gets
+    the relative ones joined to the folder the command started in."""
+    start = len(call.write_targets)
+    dynamic = {start + offset for offset, target in enumerate(targets) if target.dynamic}
+    texts = [_join_write_target(cwd, target.text) if call.cwd != cwd else target.text for target in targets]
+
+    return dataclasses.replace(
+        call,
+        write_targets=[*call.write_targets, *texts],
+        dynamic_write_targets=call.dynamic_write_targets | dynamic,
+    )
+
+
+def _join_write_target(cwd: str | None, target: str) -> str:
+    return os.path.join(cwd, target) if cwd is not None and is_relative_path(target) else target
+
+
+def is_relative_path(path: str) -> bool:
+    """Whether a path is taken from the folder a command runs in, `~` counting as absolute."""
+    return not os.path.isabs(os.path.expanduser(path))
+
+
+def _mark_command_substitution(body: str) -> str:
+    """`mktemp` without a template of its own makes its file in the temporary folder, so that part of a word is known;
+    any other substitution's output is known only when it runs."""
+    return TEMP_FILE_MARK if MKTEMP_PATTERN.fullmatch(body) else UNKNOWN_MARK
+
+
+def _describe_temp_file(state: _ExpansionState) -> str:
+    """The text a `$(mktemp)` stands for: the temporary folder the line or the environment sets, or `/tmp` without
+    one, with a name known only when it runs."""
+    folder = _read_variable(TEMP_DIRECTORY_VARIABLE, state)
+
+    if folder is None:
+        return f"{DEFAULT_TEMP_DIRECTORY}/{UNKNOWN_MARK}"
+    elif folder.dynamic or not os.path.isabs(folder.text):
+        return UNKNOWN_MARK
+    else:
+        return f"{folder.text.rstrip('/')}/{UNKNOWN_MARK}"
+
+
+def _read_variable(name: str, state: _ExpansionState) -> _Argument | None:
+    """A variable as the line sets it, keeping whether its value is known only when the line runs, else as the
+    environment does; the shell keeps `PWD` at the folder it is in, and `OLDPWD` is known only when it runs."""
+    if name in state.variables:
+        return state.variables[name]
+    elif name == PWD_VARIABLE:
+        return _make_configured_argument(state.cwd)
+    elif name == OLDPWD_VARIABLE:
+        return None
+    else:
+        return _make_configured_argument(os.environ.get(name))
 
 
 def join_directory(base: str | None, path: str) -> str | None:
@@ -1506,12 +2188,65 @@ def read_text_file(path: str) -> str | None:
     return data.decode("utf-8", errors="replace")
 
 
-def _count_leading_assignments(arguments: list[_Argument]) -> int:
+def _count_leading_assignments(texts: list[str]) -> int:
     count = 0
 
-    while count < len(arguments) and ASSIGNMENT_PATTERN.match(arguments[count].unquoted_prefix):
+    while count < len(texts) and ASSIGNMENT_PATTERN.match(texts[count]):
         count += 1
     return count
+
+
+def _mark_variable(name: str, inside_double_quotes: bool) -> str:
+    """Mark a variable reference, telling an unquoted one, whose value the shell splits at blanks, from a quoted one."""
+    mark = VARIABLE_MARK if inside_double_quotes else SPLIT_VARIABLE_MARK
+
+    return f"{mark}{name}{mark}"
+
+
+def _mark_hidden_field(field: str) -> str:
+    """Mark a word split from a value known only in part, when the word holds an unknown part, written `${...}` or
+    as the variable's name."""
+    return f"{DYNAMIC_PART_MARK}{field}" if UNKNOWN_TEXT_START in field else field
+
+
+def _make_resolved_argument(text: str, quoted: bool, unquoted_prefix: str) -> _Argument:
+    dynamic = DYNAMIC_PART_MARK in text or UNKNOWN_MARK in text
+    shown = text.replace(DYNAMIC_PART_MARK, "").replace(UNKNOWN_MARK, DYNAMIC_PLACEHOLDER)
+
+    return _Argument(shown, quoted, dynamic, unquoted_prefix)
+
+
+def _list_read_variables(words: list[str]) -> list[str]:
+    """The variables a loop sets (its first word), `getopts` sets (its second operand), `read` and `mapfile` set
+    (their operands), and `-v` or `-a` names."""
+    name = os.path.basename(words[0]) if words else ""
+    named = _find_option_values(words[1:], VARIABLE_NAME_OPTIONS)
+    operands = _list_reader_operands(words[1:], READER_OPTIONS_WITH_VALUE.get(name, VARIABLE_NAME_OPTIONS))
+
+    if name in LOOP_KEYWORDS:
+        candidates = words[1:2]
+    elif name == GETOPTS_NAME:
+        candidates = operands[1:2]
+    elif name == PRINTF_NAME:
+        candidates = named
+    else:
+        candidates = [*named, *operands]
+    return [candidate for candidate in candidates if VARIABLE_NAME_PATTERN.match(candidate)]
+
+
+def _list_reader_operands(words: list[str], options_with_value: frozenset[str]) -> list[str]:
+    operands: list[str] = []
+    index = 0
+
+    while index < len(words):
+        if words[index] in options_with_value:
+            index += 2
+        elif _is_option(words[index]):
+            index += 1
+        else:
+            operands.append(words[index])
+            index += 1
+    return operands
 
 
 def _split_assignment(text: str) -> tuple[str, str]:

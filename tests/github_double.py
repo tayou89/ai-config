@@ -60,6 +60,7 @@ AFTER_UPDATE_CHECKS = "afterUpdateChecks"
 URL_PREFIX = "https://github.com/owner/repo/pull/"
 ENCODING = "utf-8"
 EXIT_FAILED = 1
+EXIT_SUCCESS = 0
 
 
 def main(arguments: Sequence[str]) -> int:
@@ -85,6 +86,8 @@ def dispatch(state: dict[str, Any], arguments: list[str]) -> int:
         return merge_pull_request(state, arguments[2:])
     elif arguments[:1] == ["api"]:
         return answer_api(state, arguments[1], arguments[2:])
+    elif arguments[:2] == ["alias", "list"]:
+        return EXIT_SUCCESS
     else:
         print(f"github_double: unsupported command {arguments}", file=sys.stderr)
         return EXIT_FAILED
