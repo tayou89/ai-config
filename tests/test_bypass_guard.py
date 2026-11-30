@@ -35,6 +35,8 @@ OBSERVING_LINE = "_ENFORCING = False"
 ENFORCING_LINE = "_ENFORCING = True"
 SECRET_WORD = "secret-looking-word"
 READ_RULE_PREFIX = "Read("
+INSTALLED_PROGRAMS = ("orca",)
+PROGRAM_MODE = 0o755
 CONFIG_CHECK = "config"
 SECRET_CHECK = "secret"
 DELETION_CHECK = "deletion"
@@ -88,7 +90,9 @@ def list_loaded_modules(source: str) -> list[str]:
 class GuardWorld:
     """A disposable home with installed settings, a temporary folder, a session scratch folder, and two Git
     repositories with remotes: one shaped like the shared configuration, one not; Git's background upkeep is off,
-    since a run it starts on its own can still be writing in a repository while the folder is removed."""
+    since a run it starts on its own can still be writing in a repository while the folder is removed, and the
+    search path starts with stand-ins for the programs the guard looks for there, so the answers do not depend on
+    what this machine has installed."""
 
     def __init__(self) -> None:
         self._directory = tempfile.TemporaryDirectory()
@@ -100,17 +104,21 @@ class GuardWorld:
         self.scratch = self.root / "scratch"
         self.session_scratch = self.scratch / "project" / SESSION_ID
         self.log = self.config / "bypass-guard" / "decisions.jsonl"
+        self.programs = self.root / "bin"
         self.environment = {
             "HOME": str(self.home),
             "CLAUDE_CONFIG_DIR": str(self.config),
             "TMPDIR": str(self.temporary),
             "GIT_CONFIG_GLOBAL": str(self.root / "gitconfig"),
             "GIT_CONFIG_NOSYSTEM": "1",
-            "PATH": os.environ.get("PATH", ""),
+            "PATH": f"{self.programs}{os.pathsep}{os.environ.get('PATH', '')}",
         }
 
-        for folder in (self.config / "skills", self.codex, self.temporary, self.session_scratch):
+        for folder in (self.config / "skills", self.codex, self.temporary, self.session_scratch, self.programs):
             folder.mkdir(parents=True)
+        for name in INSTALLED_PROGRAMS:
+            (self.programs / name).write_text("#!/bin/sh\nexit 0\n", encoding=ENCODING)
+            (self.programs / name).chmod(PROGRAM_MODE)
         (self.root / "gitconfig").write_text(
             "[user]\n\tname = Test\n\temail = test@example.invalid\n[init]\n\tdefaultBranch = main\n[maintenance]\n\tauto = false\n",
             encoding=ENCODING,
@@ -540,9 +548,10 @@ class InstallAndMergeTest(GuardTestCase):
     def test_merging_is_asked_about_only_in_the_shared_configuration(self) -> None:
         merge = "python3 scripts/pr-merge.py 12"
 
-        self.assertEqual(self.bash(merge, self.world.shared), ASK)
-        self.assertEqual(self.bash(merge, self.world.other), PASS)
-        self.assertEqual(self.bash(merge, self.world.temporary), ASK)
+        with mock.patch.object(guard, "_list_pull_request_files", return_value=None):
+            self.assertEqual(self.bash(merge, self.world.shared), ASK)
+            self.assertEqual(self.bash(merge, self.world.other), PASS)
+            self.assertEqual(self.bash(merge, self.world.temporary), ASK)
 
     def test_a_merge_in_the_shared_configuration_asks_only_when_it_changes_the_checks(self) -> None:
         """GitHub's file list decides, and a list gh cannot give counts as a change to the checks (user decision,
