@@ -146,6 +146,7 @@ RUNTIME_SCRIPTS = (
     "skill-gate-hook.py",
     "start-session-hook.py",
     "workflow_policy.py",
+    "workflow_rerun.py",
     "integration_lock.py",
     "integration_commands.py",
     "pr-merge.py",

@@ -51,6 +51,18 @@ request unmerged with the reasons printed; when the checks fail on the head
 update-branch made, that head stays on GitHub and the task branch is behind
 it until the session pulls it.
 
+While --wait waits, a required check GitHub cancelled because no hosted runner
+took it is re-run once (user decision, 2026-12-01): only when it is the one run
+of that name on the head, its job never got a runner or ran a step, GitHub's
+annotation says no hosted runner acquired it, and its run is on its first
+attempt. Inside the integration lock it reads those again, has
+workflow_rerun.py judge the workflows as they are then, and records the request
+in the shared Git folder (pr-merge-reruns.json) before sending it, so the
+sessions sharing this clone ask once per head and check, and a request whose
+answer is lost is not sent again; another clone or computer is held back only
+by GitHub's own records of the new attempt. Any other cancelled or failed check is left
+for the merge step to report, as before.
+
 Exit codes:
     0  merged, or already merged and now finished
     2  not ready to merge; the reasons are printed
@@ -62,12 +74,18 @@ Exit codes:
 from __future__ import annotations
 
 import argparse
+import json
+import os
+import re
 import sys
 import time
 from collections.abc import Sequence
+from contextlib import AbstractContextManager, nullcontext
 from dataclasses import dataclass
+from enum import Enum
 from pathlib import Path
 from typing import Any
+from urllib.parse import quote
 
 from integration_commands import (
     BRANCH_REF_PREFIX,
@@ -103,6 +121,7 @@ from workflow_policy import (
     read_common_git_directory,
     read_original_checkout,
 )
+from workflow_rerun import judge_rerun
 
 PULL_REQUEST_FIELDS = (
     "number,url,state,isDraft,mergeable,baseRefName,headRefName,headRefOid,statusCheckRollup,mergeCommit"
@@ -128,6 +147,27 @@ SWEEP_LOCK_WAIT_SECONDS = 60.0
 DEFAULT_WAIT_MINUTES = 60.0
 DEFAULT_POLL_SECONDS = 30.0
 SECONDS_PER_MINUTE = 60.0
+CANCELLED_CONCLUSION = "CANCELLED"
+CHECK_RUNS_PATH = "repos/{{owner}}/{{repo}}/commits/{head}/check-runs?check_name={name}&filter=all&per_page=100"
+JOB_PATH = "repos/{{owner}}/{{repo}}/actions/jobs/{job}"
+RUN_PATH = "repos/{{owner}}/{{repo}}/actions/runs/{run}"
+ANNOTATIONS_PATH = "repos/{{owner}}/{{repo}}/check-runs/{job}/annotations?per_page=100"
+RERUN_PATH = "repos/{{owner}}/{{repo}}/actions/jobs/{job}/rerun"
+ACTIONS_APP = "github-actions"
+CANCELLED_RUN_CONCLUSION = "cancelled"
+FAILURE_LEVEL = "failure"
+UNACQUIRED_MESSAGE = "was not acquired by Runner of type hosted"
+NO_RUNNER = 0
+FIRST_ATTEMPT = 1
+JOB_URL = re.compile(r"/actions/runs/(\d+)/job/(\d+)$")
+RERUN_JUDGMENT_SECONDS = 60.0
+RERUN_LOCK_WAIT_SECONDS = 300.0
+RERUN_RECORD_FILE = "pr-merge-reruns.json"
+RUN_ID_FIELD = "run_id"
+NOT_RERUN_HEADING = "Not re-running the cancelled checks"
+WAIT_OVER = "the wait is over"
+MAX_RERUN_RECORDS = 500
+ENCODING = "utf-8"
 
 
 @dataclass(frozen=True)
@@ -170,6 +210,31 @@ class PullRequest:
 class MergeResult:
     pull_request: PullRequest
     merge_commit: str
+
+
+@dataclass(frozen=True)
+class CancelledCheck:
+    """A required check GitHub cancelled for want of a runner, as the job that gets re-run."""
+
+    name: str
+    job_id: int
+    run_id: int
+
+
+class RerunRefusedError(Exception):
+    """A cancelled check this script does not re-run, with the reasons."""
+
+    def __init__(self, problems: Sequence[str]):
+        super().__init__("; ".join(problems))
+        self.problems = list(problems)
+
+
+class AttemptWait(str, Enum):
+    NEW_ATTEMPT = "the new attempt started"
+    DEADLINE = "the wait ended first"
+    CLOSED = "the pull request is no longer open"
+    HEAD_MOVED = "the pull request's head moved"
+    READ_FAILED = "GitHub could not be read"
 
 
 def main(arguments: Sequence[str]) -> int:
@@ -376,14 +441,353 @@ def count_missing_base_commits(pull_request: PullRequest, base_tip: str) -> int:
 
 
 def wait_for_checks(root: Path, number: int, limit: WaitLimit) -> PullRequest:
-    """Wait until every required check on the head has finished, passed or not; the merge step then judges them."""
+    """Wait outside the integration lock, taking it only around a re-run request."""
+    return wait_for_checks_with_rerun(root, number, limit, False)
+
+
+def wait_for_checks_in_lock(root: Path, number: int, limit: WaitLimit) -> PullRequest:
+    """Wait inside the integration lock the caller holds, so a re-run request takes no second hold of it."""
+    return wait_for_checks_with_rerun(root, number, limit, True)
+
+
+def wait_for_checks_with_rerun(root: Path, number: int, limit: WaitLimit, holds_lock: bool) -> PullRequest:
+    """Wait until every required check on the head has finished, passed or not, re-running once each one GitHub
+    cancelled for want of a runner; the merge step then judges them."""
     pull_request = view_pull_request(str(number))
     required = read_base_policy(root, pull_request.base).required_checks
+    finished = wait_for_finished_checks(pull_request, required, limit)
+    rerun = rerun_unacquired_checks(root, finished, required, limit, holds_lock)
 
-    while is_waiting_for_checks(pull_request, required) and limit.has_time_left():
+    if rerun:
+        return wait_after_rerun(finished, rerun, required, limit)
+    else:
+        return finished
+
+
+def wait_for_finished_checks(pull_request: PullRequest, required: Sequence[str], limit: WaitLimit) -> PullRequest:
+    current = pull_request
+
+    while is_waiting_for_checks(current, required) and limit.has_time_left():
         time.sleep(limit.poll_seconds)
-        pull_request = view_pull_request(str(number))
-    return pull_request
+        current = view_pull_request(str(current.number))
+    return current
+
+
+def rerun_unacquired_checks(
+    root: Path,
+    pull_request: PullRequest,
+    required: Sequence[str],
+    limit: WaitLimit,
+    holds_lock: bool,
+) -> list[CancelledCheck]:
+    """Re-run once each required check GitHub cancelled for want of a runner (user decision, 2026-12-01).
+
+    Reads nothing more when no required check was cancelled, and leaves every check it cannot
+    vouch for to the merge step, which reports it as before.
+    """
+    names = list_cancelled_names(pull_request, required)
+
+    if names and not limit.has_time_left():
+        print_problems(NOT_RERUN_HEADING, [WAIT_OVER])
+        return []
+    else:
+        found = [find_unacquired_check(pull_request, name) for name in names]
+        eligible = [check for check in found if check is not None]
+
+        return request_reruns(root, pull_request, eligible, limit, holds_lock) if eligible else []
+
+
+def list_cancelled_names(pull_request: PullRequest, required: Sequence[str]) -> list[str]:
+    names = [
+        read_check_name(entry)
+        for entry in pull_request.checks
+        if entry.get("__typename") == CHECK_RUN_TYPE and entry.get("conclusion") == CANCELLED_CONCLUSION
+    ]
+
+    return [name for name in required if name in names]
+
+
+def find_unacquired_check(pull_request: PullRequest, name: str) -> CancelledCheck | None:
+    """The check as a job to re-run when GitHub cancelled it because no hosted runner took it; None otherwise."""
+    heading = f"Not re-running the cancelled check {name!r}"
+
+    try:
+        return read_unacquired_check(pull_request.head_commit, name)
+    except RerunRefusedError as error:
+        print_problems(heading, error.problems)
+        return None
+    except (CommandError, AttributeError, KeyError, TypeError, ValueError) as error:
+        print_problems(heading, [f"could not read why GitHub cancelled it ({error})"])
+        return None
+
+
+def read_unacquired_check(head: str, name: str) -> CancelledCheck:
+    check_runs = read_check_runs(head, name)
+
+    check_refusal(list_unacquired_problems(check_runs))
+    job_id = int(check_runs[0]["id"])
+    job = read_json(["gh", "api", JOB_PATH.format(job=job_id)])
+
+    check_refusal(list_job_problems(job, job_id))
+    check_refusal(list_annotation_problems(job_id))
+    run_id = int(job[RUN_ID_FIELD])
+
+    check_refusal(list_attempt_problems(run_id))
+    return CancelledCheck(name=name, job_id=job_id, run_id=run_id)
+
+
+def read_check_runs(head: str, name: str) -> list[dict[str, Any]]:
+    """Every run of this check on the head, across attempts and workflow runs; a partial or odd list is an error."""
+    data = read_json(["gh", "api", CHECK_RUNS_PATH.format(head=head, name=quote(name, safe=""))])
+    check_runs = data.get("check_runs") if isinstance(data, dict) else None
+
+    if isinstance(check_runs, list) and is_list_of_objects(check_runs) and data.get("total_count") == len(check_runs):
+        return check_runs
+    else:
+        raise CommandError(f"GitHub did not list every run of {name!r} on {head[:12]}")
+
+
+def list_unacquired_problems(check_runs: Sequence[dict[str, Any]]) -> list[str]:
+    if len(check_runs) != 1:
+        return [f"it has {len(check_runs)} runs on this commit, so a run or re-run already exists"]
+    elif (check_runs[0].get("app") or {}).get("slug") != ACTIONS_APP:
+        return ["it is not a GitHub Actions check"]
+    elif check_runs[0].get("conclusion") != CANCELLED_RUN_CONCLUSION:
+        return [f"its run ended {check_runs[0].get('conclusion')}, not cancelled"]
+    else:
+        return []
+
+
+def list_job_problems(job: dict[str, Any], job_id: int) -> list[str]:
+    url = str(job.get("check_run_url") or "")
+    runner = job.get("runner_id")
+    steps = job.get("steps")
+
+    if not url.endswith(f"/check-runs/{job_id}") or not isinstance(job.get(RUN_ID_FIELD), int):
+        return ["GitHub's job record does not match the check"]
+    elif runner not in (None, NO_RUNNER) or not isinstance(steps, list) or steps:
+        return ["a runner took it, so it was cancelled for another reason"]
+    else:
+        return []
+
+
+def list_annotation_problems(job_id: int) -> list[str]:
+    annotations = read_json(["gh", "api", ANNOTATIONS_PATH.format(job=job_id)])
+
+    if not is_list_of_objects(annotations):
+        raise CommandError("GitHub's annotations are not a list of notes")
+    elif any(is_unacquired_annotation(entry) for entry in annotations):
+        return []
+    else:
+        return ["GitHub did not note that no hosted runner took it"]
+
+
+def is_unacquired_annotation(entry: dict[str, Any]) -> bool:
+    return entry.get("annotation_level") == FAILURE_LEVEL and UNACQUIRED_MESSAGE in str(entry.get("message") or "")
+
+
+def is_list_of_objects(data: Any) -> bool:
+    return isinstance(data, list) and all(isinstance(entry, dict) for entry in data)
+
+
+def list_attempt_problems(run_id: int) -> list[str]:
+    """A run past its first attempt was re-run already, by a person or by a request whose answer was lost."""
+    attempt = read_json(["gh", "api", RUN_PATH.format(run=run_id)]).get("run_attempt")
+
+    return [] if attempt == FIRST_ATTEMPT else [f"its workflow run is on attempt {attempt}, so it was re-run already"]
+
+
+def request_reruns(
+    root: Path,
+    pull_request: PullRequest,
+    checks: Sequence[CancelledCheck],
+    limit: WaitLimit,
+    holds_lock: bool,
+) -> list[CancelledCheck]:
+    """Check again and judge the workflows inside the lock, record each request in this clone before sending it, so
+    the sessions sharing the clone ask GitHub once per head and check even when an answer is lost."""
+    try:
+        with hold_rerun_lock(root, limit, holds_lock):
+            problems = list_request_problems(root, pull_request, checks, limit)
+
+            if problems:
+                print_problems(NOT_RERUN_HEADING, problems)
+                return []
+            else:
+                return [check for check in checks if send_rerun(root, pull_request.head_commit, check, limit)]
+    except (LockTimeoutError, CommandError) as error:
+        print(f"{NOT_RERUN_HEADING}: {error}.")
+        return []
+
+
+def hold_rerun_lock(root: Path, limit: WaitLimit, holds_lock: bool) -> AbstractContextManager[None]:
+    if holds_lock:
+        return nullcontext()
+    else:
+        wait_seconds = min(RERUN_LOCK_WAIT_SECONDS, limit.read_seconds_left())
+
+        return hold_integration_lock(read_common_git_directory(root), wait_seconds, announce_wait)
+
+
+def list_request_problems(
+    root: Path,
+    pull_request: PullRequest,
+    checks: Sequence[CancelledCheck],
+    limit: WaitLimit,
+) -> list[str]:
+    try:
+        current = view_pull_request(str(pull_request.number))
+        asked = read_rerun_record(root)
+
+        if not limit.has_time_left():
+            return [WAIT_OVER]
+        elif current.state != OPEN_STATE:
+            return [f"the pull request is {current.state.lower()}"]
+        elif current.head_commit != pull_request.head_commit:
+            return [AttemptWait.HEAD_MOVED.value]
+        else:
+            return list_rerun_problems(root, pull_request.head_commit, checks, asked, limit)
+    except (CommandError, AttributeError) as error:
+        return [f"could not check GitHub again ({error})"]
+
+
+def list_rerun_problems(
+    root: Path,
+    head: str,
+    checks: Sequence[CancelledCheck],
+    asked: Sequence[str],
+    limit: WaitLimit,
+) -> list[str]:
+    """The checks again, then the workflows judged now, since another merge may have changed them while this waited."""
+    deadline = min(limit.deadline, time.monotonic() + RERUN_JUDGMENT_SECONDS)
+    problems = [
+        f"{check.name!r}: {problem}" for check in checks for problem in list_check_problems_again(head, check, asked)
+    ]
+    run_ids = sorted({check.run_id for check in checks})
+
+    return problems or [reason for run_id in run_ids for reason in judge_rerun(str(run_id), root, deadline).reasons]
+
+
+def list_check_problems_again(head: str, check: CancelledCheck, asked: Sequence[str]) -> list[str]:
+    if make_rerun_key(head, check.name) in asked:
+        return ["this clone already asked GitHub to re-run it on this commit"]
+    else:
+        return [*list_unacquired_problems(read_check_runs(head, check.name)), *list_attempt_problems(check.run_id)]
+
+
+def send_rerun(root: Path, head: str, check: CancelledCheck, limit: WaitLimit) -> bool:
+    if not limit.has_time_left():
+        print(f"Not re-running {check.name!r}: {WAIT_OVER}.")
+        return False
+    elif save_rerun_record(root, make_rerun_key(head, check.name)):
+        return post_rerun(check)
+    else:
+        return False
+
+
+def post_rerun(check: CancelledCheck) -> bool:
+    try:
+        run_required(["gh", "api", RERUN_PATH.format(job=check.job_id), "--method", "POST"])
+        print(f"GitHub cancelled {check.name!r} because no hosted runner took it; re-running it once (job {check.job_id}).")
+        return True
+    except CommandError as error:
+        print(f"Asking GitHub to re-run {check.name!r} failed ({error}); it may or may not have started, so it is not asked again.")
+        return False
+
+
+def make_rerun_key(head: str, name: str) -> str:
+    return f"{head} {name}"
+
+
+def read_rerun_record(root: Path) -> list[str]:
+    """The re-runs this clone asked for, one per head and check, kept before each request is sent."""
+    path = read_common_git_directory(root) / RERUN_RECORD_FILE
+
+    try:
+        keys = json.loads(path.read_text(encoding=ENCODING)) if path.exists() else []
+    except (OSError, ValueError) as error:
+        raise CommandError(f"could not read {path} ({error})") from error
+    if isinstance(keys, list) and all(isinstance(key, str) for key in keys):
+        return keys
+    else:
+        raise CommandError(f"{path} is not a list of re-runs")
+
+
+def save_rerun_record(root: Path, key: str) -> bool:
+    """Add the request before it is sent, so a lost answer still counts; False, with the reason, when it cannot."""
+    try:
+        path = read_common_git_directory(root) / RERUN_RECORD_FILE
+        keys = [*read_rerun_record(root), key][-MAX_RERUN_RECORDS:]
+        temporary = path.with_name(f"{path.name}.{os.getpid()}")
+
+        temporary.write_text(json.dumps(keys, indent=1), encoding=ENCODING)
+        os.replace(temporary, path)
+        return True
+    except (OSError, CommandError) as error:
+        print(f"Not re-running the cancelled check: could not record the request ({error}).")
+        return False
+
+
+def wait_after_rerun(
+    pull_request: PullRequest,
+    rerun: Sequence[CancelledCheck],
+    required: Sequence[str],
+    limit: WaitLimit,
+) -> PullRequest:
+    outcome, current = wait_for_new_attempts(pull_request, rerun, limit)
+
+    if outcome == AttemptWait.NEW_ATTEMPT:
+        return wait_for_finished_checks(current, required, limit)
+    else:
+        print(f"Re-run requested, but its new attempt was not confirmed: {outcome.value}.")
+        return current
+
+
+def wait_for_new_attempts(
+    pull_request: PullRequest,
+    rerun: Sequence[CancelledCheck],
+    limit: WaitLimit,
+) -> tuple[AttemptWait, PullRequest]:
+    """GitHub answers the re-run before the summary the merge step reads shows it; wait until it shows every one."""
+    current = pull_request
+    outcome: AttemptWait | None = None
+
+    while outcome is None and limit.has_time_left():
+        time.sleep(limit.poll_seconds)
+        current, outcome = read_attempt_state(pull_request, rerun)
+    return outcome or AttemptWait.DEADLINE, current
+
+
+def read_attempt_state(
+    pull_request: PullRequest,
+    rerun: Sequence[CancelledCheck],
+) -> tuple[PullRequest, AttemptWait | None]:
+    try:
+        current = view_pull_request(str(pull_request.number))
+
+        if current.state != OPEN_STATE:
+            return current, AttemptWait.CLOSED
+        elif current.head_commit != pull_request.head_commit:
+            return current, AttemptWait.HEAD_MOVED
+        elif all(has_new_attempt(current, check) for check in rerun):
+            return current, AttemptWait.NEW_ATTEMPT
+        else:
+            return current, None
+    except CommandError:
+        return pull_request, AttemptWait.READ_FAILED
+
+
+def has_new_attempt(pull_request: PullRequest, check: CancelledCheck) -> bool:
+    """The summary shows this check once, as another job of the same workflow run."""
+    urls = [str(entry.get("detailsUrl") or "") for entry in pull_request.checks if read_check_name(entry) == check.name]
+    matches = [JOB_URL.search(url) for url in urls]
+
+    return (
+        len(matches) == 1
+        and matches[0] is not None
+        and int(matches[0].group(1)) == check.run_id
+        and int(matches[0].group(2)) != check.job_id
+    )
 
 
 def bring_in_base(root: Path, pull_request: PullRequest, limit: WaitLimit) -> PullRequest:
@@ -399,7 +803,7 @@ def bring_in_base(root: Path, pull_request: PullRequest, limit: WaitLimit) -> Pu
     if is_ready_to_bring_in_base(settled, required, limit):
         update_head_on_github(settled)
         moved = wait_for_new_head(root, settled, limit)
-        return wait_for_checks(root, moved.number, limit)
+        return wait_for_checks_in_lock(root, moved.number, limit)
     else:
         return settled
 
@@ -602,6 +1006,11 @@ def update_task_branch(root: Path, pull_request: PullRequest) -> None:
             print(f"Left {root} as it is: it is not a clean checkout of {pull_request.head_branch}.")
     except CommandError as error:
         print(f"Could not fast-forward {pull_request.head_branch} to the merged head ({error}); the merge is done.")
+
+
+def check_refusal(problems: Sequence[str]) -> None:
+    if problems:
+        raise RerunRefusedError(problems)
 
 
 def is_passed(entry: dict[str, Any]) -> bool:
