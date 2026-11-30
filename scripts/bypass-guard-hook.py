@@ -47,6 +47,7 @@ try:
     from secret_files import get_credential_reason, read_file_head
     from shell_command import (
         ENV_NAME,
+        GH_HELP_COMMAND,
         ORIGIN_SEPARATOR,
         SHEBANG,
         TEMP_DIRECTORY_VARIABLE,
@@ -56,6 +57,7 @@ try:
         ShellDefinitions,
         expand_shell_command,
         find_script_index,
+        is_gh_help_call,
         parse_git_command,
         read_embedded_tool,
         read_text_file,
@@ -326,48 +328,7 @@ _GH_READ_ACTIONS = frozenset({"view", "list", "status", "diff", "checks", "searc
 _GH_PASSED_COMMANDS = frozenset(
     {("pr", "create"), ("pr", "edit"), ("auth", "status"), ("alias", "list"), ("config", "get"), ("config", "list")}
 )
-_GH_PASSED_GROUPS = frozenset({"ruleset", "search", "status", "help"})
-_GH_LONG_HELP_OPTION = "--help"
-_GH_EXTENSION_GROUPS = frozenset({"extension", "extensions", "ext"})
-_GH_EXTENSION_RUN_ACTION = "exec"
-_GH_COMMANDS = frozenset(
-    {
-        "agent-task",
-        "alias",
-        "api",
-        "attestation",
-        "auth",
-        "browse",
-        "cache",
-        "co",
-        "codespace",
-        "completion",
-        "config",
-        "copilot",
-        "discussion",
-        "extension",
-        "gist",
-        "gpg-key",
-        "issue",
-        "label",
-        "licenses",
-        "org",
-        "pr",
-        "preview",
-        "project",
-        "release",
-        "repo",
-        "ruleset",
-        "run",
-        "search",
-        "secret",
-        "skill",
-        "ssh-key",
-        "status",
-        "variable",
-        "workflow",
-    }
-)
+_GH_PASSED_GROUPS = frozenset({"ruleset", "search", "status"})
 _GH_API = "api"
 _GH_GRAPHQL = "graphql"
 _GH_MUTATION = "mutation"
@@ -3425,7 +3386,11 @@ def _find_gh_write(calls: Sequence[CommandCall]) -> list[Finding]:
             and _has_pair(call.argv, _GH_USER_SCOPE)
         ):
             findings.append(Finding(Decision.DENY, _GH_SKILL_REASON.format(command=_describe(call))))
-        elif _read_program(call) == _GH_PROGRAM and not _is_passed_gh(words, call.argv[1:]):
+        elif (
+            _read_program(call) == _GH_PROGRAM
+            and not is_gh_help_call(call)
+            and not _is_passed_gh(words, call.argv[1:])
+        ):
             findings.append(Finding(Decision.ASK, _GH_REASON.format(command=_describe(call))))
     return findings
 
@@ -3446,8 +3411,8 @@ def _list_words(arguments: Sequence[str], value_options: frozenset[str]) -> list
 
 
 def _is_passed_gh(words: Sequence[str], arguments: Sequence[str]) -> bool:
-    if _shows_gh_help(words, arguments):
-        return True
+    if words[:1] == [GH_HELP_COMMAND]:
+        return False
     elif words[:1] == [_GH_API]:
         return _is_reading_gh_api(words, arguments)
     elif words[:1] and words[0] in _GH_PASSED_GROUPS:
@@ -3456,27 +3421,6 @@ def _is_passed_gh(words: Sequence[str], arguments: Sequence[str]) -> bool:
         return words[1] in _GH_READ_ACTIONS or (words[0], words[1]) in _GH_PASSED_COMMANDS
     else:
         return False
-
-
-def _shows_gh_help(words: Sequence[str], arguments: Sequence[str]) -> bool:
-    """`--help` after only a built-in command's words, the repository option, and options with their value attached
-    shows help and runs nothing. `-h` does not count, since several commands take it for a host or a home page and a
-    new gh release can give it that meaning in more, while no gh command in 7 days of commands used it for help (review
-    of the code and the frozen command set, 2026-11-30); an extension gets the word itself, as `extension exec` hands
-    it on, and another option before it might take it as its value (`gh help reference`, gh 2.103.3, read
-    2026-11-30)."""
-    index = next((position for position, argument in enumerate(arguments) if argument == _GH_LONG_HELP_OPTION), -1)
-    before = arguments[: max(index, 0)]
-    options = [argument for argument in before if argument.startswith(_OPTION_PREFIX)]
-    runs_extension = bool(words) and words[0] in _GH_EXTENSION_GROUPS and words[1:2] == [_GH_EXTENSION_RUN_ACTION]
-
-    return (
-        index >= 0
-        and (not words or words[0] in _GH_COMMANDS)
-        and not runs_extension
-        and all(option in _GH_GLOBAL_VALUE_OPTIONS or VALUE_SEPARATOR in option for option in options)
-        and not any(map(_is_hidden, before))
-    )
 
 
 def _is_reading_gh_api(words: Sequence[str], arguments: Sequence[str]) -> bool:
@@ -4037,8 +3981,9 @@ def _prints_secrets(call: CommandCall) -> bool:
     elif program in _ENVIRONMENT_LISTERS:
         return _lists_environment(call)
     else:
-        return any(_names_action(call, action) for action in _SECRET_PRINTING_ACTIONS) or (
-            _names_action(call, _GH_AUTH_STATUS) and bool(_GH_TOKEN_OPTIONS.intersection(call.argv))
+        return not is_gh_help_call(call) and (
+            any(_names_action(call, action) for action in _SECRET_PRINTING_ACTIONS)
+            or (_names_action(call, _GH_AUTH_STATUS) and bool(_GH_TOKEN_OPTIONS.intersection(call.argv)))
         )
 
 
