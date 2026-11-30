@@ -25,6 +25,9 @@ PASSING_STAND_IN = "import sys\nsys.exit(0)\n"
 FAILING_STAND_IN = "import sys\nsys.exit(1)\n"
 STAND_IN_SCRIPTS = ("sync-shared-rules.py", "check-references.py", "check-rule-size.py", "check-codex-skills.py")
 RUNNER = "scripts/check-commit.py"
+SYNC_STAND_IN = "scripts/sync-shared-rules.py"
+SAMPLE_TEST_NAME = "test_value_in_the_copied_index"
+SKIPPED_TESTS = "tests: not run"
 TESTS_CHECK_LINE = '    ("tests",'
 ADDED_CHECK_NAME = "a check only the edited runner lists"
 ADDED_CHECK_LINE = f'    ("{ADDED_CHECK_NAME}", ["scripts/added-check.py"]),\n'
@@ -204,6 +207,28 @@ class CheckCommitTest(unittest.TestCase):
         self.assertNotEqual(result.returncode, 0)
         self.assertIn("generated rule copies", result.stderr)
 
+    def test_failing_quick_check_skips_the_tests(self) -> None:
+        self.fixture.write("value.txt", BAD_VALUE)
+        self.fixture.write(SYNC_STAND_IN, FAILING_STAND_IN)
+        self.fixture.run_git("add", "value.txt", SYNC_STAND_IN)
+        result = self.fixture.run_git("commit", "-q", "-m", "Fix: change the value", check=False)
+
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("generated rule copies", result.stderr)
+        self.assertIn(SKIPPED_TESTS, result.stderr)
+        self.assertNotIn(SAMPLE_TEST_NAME, result.stderr)
+
+    def test_added_token_skips_the_tests(self) -> None:
+        self.fixture.write("value.txt", BAD_VALUE)
+        self.fixture.write("notes.txt", f"token {FAKE_GITHUB_TOKEN}\n")
+        self.fixture.run_git("add", "value.txt", "notes.txt")
+        result = self.fixture.run_git("commit", "-q", "-m", "Fix: change the value", check=False)
+
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("notes.txt: GitHub token", result.stderr)
+        self.assertIn(SKIPPED_TESTS, result.stderr)
+        self.assertNotIn(SAMPLE_TEST_NAME, result.stderr)
+
     def test_failing_size_check_stops_the_commit(self) -> None:
         result = self.fixture.commit_private_index("scripts/check-rule-size.py", FAILING_STAND_IN)
 
@@ -274,6 +299,16 @@ class CheckAgainstTest(unittest.TestCase):
 
         self.assertNotEqual(result.returncode, 0)
         self.assertIn("tests", result.stderr)
+
+    def test_failing_quick_check_skips_the_tests(self) -> None:
+        self.commit("value.txt", BAD_VALUE)
+        self.commit(SYNC_STAND_IN, FAILING_STAND_IN)
+        result = self.run_check()
+
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("generated rule copies", result.stderr)
+        self.assertIn(SKIPPED_TESTS, result.stderr)
+        self.assertNotIn(SAMPLE_TEST_NAME, result.stderr)
 
     def test_token_added_since_the_base_fails(self) -> None:
         self.commit("notes.txt", f"token {FAKE_GITHUB_TOKEN}\n")
