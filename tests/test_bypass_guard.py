@@ -374,6 +374,7 @@ class InstalledSettingsTest(GuardTestCase):
         link = self.world.root / "link"
 
         link.symlink_to(config)
+        self.make_program(config / "scripts" / "check.py", b"print('check')\n")
         self.check_commands(
             [
                 (f"echo x > {config}/rules/a.md", DENY),
@@ -553,9 +554,15 @@ class InstallAndMergeTest(GuardTestCase):
         self.assertEqual(self.bash(install_command, worktree), PASS)
         self.assertEqual(self.bash("git remote set-head origin task", shared), ASK)
 
+    def add_merge_scripts(self) -> None:
+        """The merge script each folder runs, since a script missing when the command is checked is asked about."""
+        for folder in (self.world.shared, self.world.other, self.world.temporary):
+            self.make_program(folder / "scripts" / "pr-merge.py", b"print('merge')\n")
+
     def test_merging_is_asked_about_only_in_the_shared_configuration(self) -> None:
         merge = "python3 scripts/pr-merge.py 12"
 
+        self.add_merge_scripts()
         with mock.patch.object(guard, "_list_pull_request_files", return_value=None):
             self.assertEqual(self.bash(merge, self.world.shared), ASK)
             self.assertEqual(self.bash(merge, self.world.other), PASS)
@@ -575,6 +582,7 @@ class InstallAndMergeTest(GuardTestCase):
             (None, ASK),
         ]
 
+        self.add_merge_scripts()
         for files, expected in cases:
             listing = mock.patch.object(guard, "_list_pull_request_files", return_value=files)
 
@@ -968,6 +976,7 @@ class PlanThreeReviewTest(GuardTestCase):
                 ("orca --help", PASS),
                 ("orca terminal send --help", PASS),
                 ("orca status", PASS),
+                ("orca screenshot --page p1 --json", PASS),
             ]
         )
         self.assertIn("입력", send[OUTPUT_KEY][REASON_KEY])
@@ -1045,6 +1054,7 @@ class SecretTest(GuardTestCase):
         project = self.world.other
 
         (project / ".env").write_text("API_TOKEN=abc\n", encoding=ENCODING)
+        (project / "app.js").write_text("console.log(1)\n", encoding=ENCODING)
         (project / ".env.example").write_text("API_TOKEN=\n", encoding=ENCODING)
         self.check_commands(
             [
@@ -1158,7 +1168,8 @@ class OutwardTest(GuardTestCase):
                 ("ssh -o 'ProxyCommand nc %h %p' laptop", ASK),
                 ("ssh -oLocalCommand=x laptop", ASK),
                 ("ssh -F other.conf laptop", ASK),
-                ("echo hi | ssh laptop 'cat > x'", PASS),
+                ("echo hi | ssh laptop 'cat > /tmp/x'", PASS),
+                ("ssh laptop 'cd \"$D\" && cat > config'", ASK),
                 ("echo hi | ssh unknown.example.invalid 'cat > x'", ASK),
                 ("ssh unknown.example.invalid 'cat > x' < notes.txt", ASK),
                 ("scp notes.txt laptop:/tmp/", PASS),
@@ -1175,6 +1186,70 @@ class OutwardTest(GuardTestCase):
             ],
             self.world.other,
         )
+
+    def test_the_host_and_command_ssh_sends_are_no_paths_here(self) -> None:
+        """What ssh runs on the other machine is read as that machine's own calls, so its words name no file in this
+        folder, while the log file ssh itself writes still does (observe log, 2026-11-30)."""
+        ssh = self.world.home / ".ssh"
+
+        ssh.mkdir()
+        (ssh / "config").write_text("Host laptop\n", encoding=ENCODING)
+        self.check_commands(
+            [
+                ("ssh -o BatchMode=yes laptop 'ls -la ~/.claude/projects/a; cat ~/.claude/notice/*.md'", PASS),
+                ("ssh laptop 'f=~/.claude/projects/a.jsonl; ls -la $f'", PASS),
+                ("ssh laptop 'echo x >> ~/.bashrc'", ASK),
+                ("ssh laptop 'echo x > .claude/settings.json'", ASK),
+                ("ssh -E .claude/ssh.log laptop uptime", ASK),
+                ('ssh laptop "cat $UNSET/.bashrc"', PASS),
+            ],
+            self.world.other,
+        )
+
+    def test_files_on_another_machine_are_not_judged_by_this_computers_files(self) -> None:
+        """A file at the same path here says nothing about the other machine's, so a file there that may hold a key
+        and a program run there by its path count as unread even when this computer holds one (review of the code,
+        2026-11-30)."""
+        ssh = self.world.home / ".ssh"
+
+        ssh.mkdir()
+        (ssh / "config").write_text("Host laptop\n", encoding=ENCODING)
+        (self.world.home / "sa.json").write_text("{}\n", encoding=ENCODING)
+        self.make_program(self.world.home / "bin" / "tool", b"#!/bin/sh\necho hi\n")
+        self.check_commands(
+            [
+                ("cat ~/sa.json", PASS),
+                ("ssh laptop 'cat ~/sa.json'", ASK),
+                ("ssh laptop 'cat ~/notes.txt'", PASS),
+                ("~/bin/tool", PASS),
+                ("ssh laptop '~/bin/tool'", ASK),
+            ],
+            self.world.other,
+        )
+
+    def test_code_on_another_machine_is_not_read_from_this_computers_file(self) -> None:
+        """A script there may differ from the file at the same path here, so its words come from neither the file nor
+        its first line here, and only the unread script is asked about (review of the code, 2026-11-30)."""
+        ssh = self.world.home / ".ssh"
+        sending = "import requests\nrequests.post('https://example.invalid')\n"
+
+        ssh.mkdir()
+        (ssh / "config").write_text("Host laptop\n", encoding=ENCODING)
+        (self.world.home / "tool.py").write_text(sending, encoding=ENCODING)
+        self.make_program(self.world.home / "bin" / "send", f"#!/usr/bin/env python3\n{sending}".encode())
+        for command in (f"ssh laptop 'python3 {self.world.home}/tool.py'", "ssh laptop '~/bin/send'"):
+            reason = self.judge("Bash", {"command": command}, self.world.other, BYPASS)[OUTPUT_KEY][guard._REASON_KEY]
+
+            self.assertIn(guard._MISSING_SCRIPT_REASON.split(":")[0], reason)
+            self.assertNotIn(guard._INLINE_SEND_REASON.split(":")[0], reason)
+
+    def test_a_step_up_in_a_folder_only_the_run_decides_stays_inside_it(self) -> None:
+        """A step up cancels the written part before it and one past the start stays unknown, while one after an
+        unknown part, which may stand for several, keeps the end it shows (checklist review, 2026-11-30)."""
+        self.assertEqual(guard._join_folder(None, "a/../../b"), os.path.join(guard._RUN_TIME_FOLDER, "b"))
+        self.assertEqual(guard._read_visible_end(".config/git/../git/config"), [".config", "git", "config"])
+        self.assertEqual(guard._read_visible_end("a/$X/../.ssh/config"), [".ssh", "config"])
+        self.assertEqual(guard._read_visible_end("$X/.."), [])
 
     def test_windows_commands_sent_over_ssh_and_scripts_that_control_apps_are_asked_about(self) -> None:
         """The main remote machine runs Windows, whose shells the POSIX reading cannot follow, and AppleScript or a
@@ -1729,6 +1804,13 @@ class ReplayFindingsTest(GuardTestCase):
                 ("claude plugin validate mods/panel", PASS),
                 ("claude plugin details panel", PASS),
                 ("claude plugin install panel", ASK),
+                ("claude plugin --help", PASS),
+                ("claude plugin install panel --help", PASS),
+                ("codex mcp add x -h", PASS),
+                ("claude mcp add x -- node x.js --help", ASK),
+                ("codex mcp add example node --help", ASK),
+                ("codex mcp add example node -h", ASK),
+                ("codex mcp add --env K=V example node -h", ASK),
             ],
             self.world.other,
         )
@@ -2048,6 +2130,152 @@ class ContractTest(unittest.TestCase):
 
         self.assertLessEqual(loaded, set(guard._SAFETY_SCRIPTS))
         self.assertLessEqual(SAFETY_ENTRY_SCRIPTS, set(guard._SAFETY_SCRIPTS))
+
+
+class RunTimeFolderTest(GuardTestCase):
+    """Paths in a folder only the run decides and scripts the guard cannot read first, which passed in the replay of
+    the frozen commands (2026-11-30)."""
+
+    def test_a_write_in_a_folder_only_the_run_decides_is_asked_about(self) -> None:
+        """That folder may be `~/.ssh` or a settings folder, so no written name is safe to pass, a lone `config` or
+        `authorized_keys` included (review of the code, 2026-11-30)."""
+        self.check_commands(
+            [
+                ('cd "$(echo ~/.ssh)" && cp /tmp/x config', ASK),
+                ('cd "$(echo ~/.ssh)" && echo x >> authorized_keys', ASK),
+                ('cd "$(echo ~/.ssh)" && ln -sf /tmp/x authorized_keys', ASK),
+                ('cd "$(echo ~/Library)" && cp -R /tmp/x LaunchAgents', ASK),
+                ('cd "$(echo ~)" && cp /tmp/x .config/git/../git/config', ASK),
+                ('cd "$(echo ~)" && cp /tmp/x .bashrc', ASK),
+                ('cd "$(echo ~)" && echo x >> .zshrc', ASK),
+                ('cd "$(echo ~)" && mv /tmp/x .ssh/config', ASK),
+                ('cd "$(echo ~)" && ln -sf /tmp/x .zprofile', ASK),
+                ('cd "$(echo ~)" && cp /tmp/x ../../.bashrc', ASK),
+                ('cd "$(echo ~)" && cp /tmp/x Library/LaunchAgents/a.plist', ASK),
+                ('cd "$(echo ~)" && cp /tmp/.bashrc .', ASK),
+                ('cd "$(echo ~)" && cp /tmp/.bashrc ..', ASK),
+                ('cd "$(echo ~)" && mv /tmp/.zshrc .', ASK),
+                ('cd "$(echo ~)" && cp /tmp/config .ssh', ASK),
+                ('cd "$(echo ~/.claude)" && cp /tmp/x settings.json', ASK),
+                ('cd "$W" && echo x > .claude/settings.json', ASK),
+                ('cd "$W" && echo x > .git/hooks/pre-commit', ASK),
+                ('cp /tmp/x "$(echo ~)/.bashrc"', ASK),
+                ('cd "$W" && git checkout main', ASK),
+                ('cd "$(mktemp -d)" && echo x > out.txt', ASK),
+                ('cd "$(mktemp -d)" && cp /tmp/x ../notes.txt', ASK),
+                ('cd "$W" && touch user git config', ASK),
+                ("echo x > out.txt", PASS),
+                ("git checkout main", PASS),
+            ]
+        )
+
+    def test_other_paths_in_such_a_folder_are_judged_by_the_end_they_show(self) -> None:
+        """A program the guard cannot read names paths it may or may not write, so only an end that may land in an
+        asked place or name an installed part asks, while plain words such as `user` pass (frozen replay and review
+        of the code, 2026-11-30)."""
+        self.check_commands(
+            [
+                ('cd "$(echo ~/.claude)" && patch settings.json /tmp/review.patch', ASK),
+                ('cd "$W" && patch .bashrc /tmp/review.patch', ASK),
+                ('cp /tmp/x "$X/.config/git/../git/config"', ASK),
+                ('cd "$W" && mytool user git config', PASS),
+                ('cd "$W" && mytool src/app.py', PASS),
+                ('G=$(git rev-parse --git-common-dir) && stat "$G/config"', PASS),
+            ]
+        )
+
+    def test_a_secret_file_in_such_a_folder_is_asked_about_by_what_its_name_shows(self) -> None:
+        """Nothing there can be read, so a store's path end or a name whose content would decide counts as a secret
+        (review of the code, 2026-11-30)."""
+        self.check_commands(
+            [
+                ('cd "$(echo ~)" && cat .ssh/id_ed25519_review', ASK),
+                ('cd "$(echo ~)" && cat .config/gh/hosts.yml', ASK),
+                ('cd "$W" && cat id_rsa', ASK),
+                ('cd "$W" && cat service.pem', ASK),
+                ('cd "$W" && cat notes.txt', PASS),
+                ('cd "$(mktemp -d)"; curl -s https://formulae.brew.sh/api/cask/ghostty.json', PASS),
+            ]
+        )
+
+    def test_the_guard_judges_the_same_from_any_folder_it_runs_in(self) -> None:
+        """A file fed to a program's input and a Git alias in a folder only the run decides are not read from the
+        folder the checking process runs in, which once made a fed file pass from one folder and ask from another
+        (review of the code, 2026-11-30)."""
+        self.addCleanup(os.chdir, os.getcwd())
+        self.world.git(self.world.other, "config", "alias.zz", "status")
+        (self.world.other / "notes.txt").write_text("print(1)\n", encoding=ENCODING)
+        for folder in (self.world.root, self.world.other):
+            os.chdir(folder)
+            self.check_commands(
+                [
+                    ('cd "$(echo ~/work)" && cat notes.txt | python3', ASK),
+                    ('cd "$W" && git zz', ASK),
+                    (f"cat {self.world.other}/notes.txt | python3", PASS),
+                    (f"git -C {self.world.other} zz", PASS),
+                ]
+            )
+
+    def test_an_asked_path_in_an_unknown_folder_is_named_as_written_once(self) -> None:
+        """The reason shows the path as the command wrote it, not the stand-in folder the guard joins it to
+        (checklist review, 2026-11-30)."""
+        output = self.judge("Bash", {"command": 'cd "$W" && echo x > .git/hooks/pre-commit'}, None, BYPASS)
+        reason = output[OUTPUT_KEY][guard._REASON_KEY]
+
+        self.assertNotIn(guard._RUN_TIME_FOLDER, reason)
+        self.assertEqual(reason.count(".git/hooks/pre-commit"), 1)
+
+    def test_a_script_the_guard_cannot_read_first_is_asked_about(self) -> None:
+        """The script is the word each program's options leave, so a later existing file or `-c` changes nothing,
+        and one on another machine cannot be read here even when this computer holds a file at that path (review of
+        the code, 2026-11-30); a folder run whole is not read either (checklist review, 2026-11-30)."""
+        missing = f"{self.world.temporary}/missing"
+        ssh = self.world.home / ".ssh"
+
+        (self.world.root / "tool.py").write_text("print(1)\n", encoding=ENCODING)
+        (self.world.root / "app.js").write_text("console.log(1)\n", encoding=ENCODING)
+        (self.world.root / "run.sh").write_text("echo hi\n", encoding=ENCODING)
+        (self.world.root / "README.md").write_text("# x\n", encoding=ENCODING)
+        (self.world.root / "package").mkdir()
+        (self.world.root / "package" / "__main__.py").write_text("print(1)\n", encoding=ENCODING)
+        ssh.mkdir()
+        (ssh / "config").write_text("Host laptop\n", encoding=ENCODING)
+        self.check_commands(
+            [
+                (f"python3 {missing}.py", ASK),
+                (f"/usr/bin/python3 {missing}.py", ASK),
+                (f"python3 {missing}.py README.md", ASK),
+                (f"python3 {missing}.py -", ASK),
+                (f"python3 {missing}.py -c harmless", ASK),
+                (f"python3 {missing}.py -m harmless", ASK),
+                ("python3 missing", ASK),
+                (f"bash {missing}.sh -c harmless", ASK),
+                (f"ssh laptop 'python3 {self.world.root}/tool.py'", ASK),
+                (f"python3 --help {missing}.py", PASS),
+                (f"node --check {missing}.js", PASS),
+                (f"bash -n {missing}.sh", PASS),
+                ("python3 -X importtime -W ignore tool.py", PASS),
+                ("node --require ./app.js -- app.js", PASS),
+                ("bash -o pipefail run.sh", PASS),
+                ("bash -eo pipefail run.sh", PASS),
+                ("python3 -Bc 'print(1)'", PASS),
+                (f"python3 -Xdev {missing}.py", ASK),
+                (f"python3 -Wignore {missing}.py", ASK),
+                ("python3 -- -weird.py", ASK),
+                (f"source {missing}.sh", ASK),
+                (f". {missing}.sh", ASK),
+                (f"zsh {missing}.sh", ASK),
+                (f"dash {missing}.sh", ASK),
+                (f"ksh {missing}.sh", ASK),
+                ("python3 package", ASK),
+                ('cd "$(echo ~/work)" && python3 tool.py', ASK),
+                ("cat > made.py <<'EOF'\nprint(1)\nEOF\npython3 made.py", ASK),
+                ("python3 tool.py --flag", PASS),
+                ("python3 -I - a.jsonl <<'EOF'\nprint(1)\nEOF", PASS),
+                ("python3 -m json.tool data.json", PASS),
+                ("python3 --version", PASS),
+            ]
+        )
 
 
 if __name__ == "__main__":
