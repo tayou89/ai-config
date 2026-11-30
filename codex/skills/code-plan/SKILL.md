@@ -3,7 +3,7 @@ name: code-plan
 description: Prepare evidence-based plans for substantial features, structural changes, or complex fixes; skip trivial edits and already settled planning.
 ---
 
-<!-- Adapted from skills/code-plan/SKILL.md at 39f8aff2f8d5c731fb2dfd0858ad9d361930b725 -->
+<!-- Adapted from skills/code-plan/SKILL.md at c6ed1e415df3694b9f238ffb7b2ec9411429d72d -->
 <!-- Left out or changed on purpose (audited 2026-11-24):
 - The opening authorization line, and sections 7 and 9 reuse existing approval instead of asking again: Codex permissions (codex/MIGRATION.md, "Repeated plan/build/commit approvals"). Section 10 also asks to confirm the commit is your own and unpushed before amending, which Claude's commit wrapper checks.
 - Section 1 uses the project's plan folder or plans/ and leaves global Git ignore settings alone: codex/MIGRATION.md, "claude-plans/ plus global Git ignore changes".
@@ -46,7 +46,7 @@ Skipping this step produces avoidable plan revisions when implementation surface
 
 ## 3a. Design Prerequisites Gate (mandatory)
 
-Before planning an implementation step, list the designs it depends on (module structure, data model, request/response and error contracts, authentication flow, non-functional targets such as response time, and, for a step that ships to users, the operations plan's logging, alerts, and rollback from product-planning "Operations readiness"), each with its status (approved, draft, missing) and the steps it gates, and show the list to the user whenever it changes. Plan the step only after those designs are approved, and propose a missing design as its own task first. Design the data model for the whole release scope before writing the first table, then build it incrementally: tables reference each other, and schema changes become the costliest to undo once real data exists. Work that depends on no pending design (tooling, scaffolding) may proceed in parallel when stated as such.
+Before planning an implementation step, list the designs it depends on (module structure, data model, request/response and error contracts, authentication flow, non-functional targets such as response time, and, for a step that ships to users, the operations plan's logging, alerts, and rollback from product-planning "Operations readiness"), each with its status (approved, draft, missing) and the steps it gates, and show the list to the user whenever it changes. Plan the step only after those designs are approved, separately or as part of an approved plan, and propose a missing design as its own task first. Design the data model for the whole release scope before writing the first table, then build it incrementally: tables reference each other, and schema changes become the costliest to undo once real data exists. Work that depends on no pending design (tooling, scaffolding) may proceed in parallel when stated as such.
 
 ## 3b. Agent Tooling Check
 
@@ -145,7 +145,7 @@ Before requesting plan approval, audit every diff block line-by-line against eve
 
 ## 7. Request Approval
 
-Show a concrete plan and obtain explicit approval when scope or design still requires a user decision. Approval already given for the same plan or concrete implementation remains valid, whether given in this session or relayed as `session-management` "Working alongside other sessions" describes; record it and continue. Do not turn routine implementation choices or fixes within an approved task into repeated approval gates. In a project whose rules adopt `milestone-delivery`, an approved milestone plan is the approval for the implementation steps inside it, under that skill's conditions.
+Show a concrete plan and obtain explicit approval when scope or design still requires a user decision. Approval already given for the same plan or concrete implementation remains valid, whether given in this session or relayed as `session-management` "Working alongside other sessions" describes; record it and continue. The plan lists the decisions left to the user, each rule change as one plain line, the prerequisite designs, and the `collaboration-core` "Tools and permissions" asks it needs; its approval covers the rest and those designs (decision 2026-11-30). Do not turn routine implementation choices or fixes within an approved task into repeated approval gates. In a project whose rules adopt `milestone-delivery`, an approved milestone plan is the approval for the implementation steps inside it, under that skill's conditions.
 
 ## 8. After Approval
 

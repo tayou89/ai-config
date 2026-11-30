@@ -283,6 +283,12 @@
             "command": "python3 \"$HOME/.claude/scripts/back-reference-hook.py\"",
             "timeout": 10,
             "onFailure": "continue"
+          },
+          {
+            "type": "command",
+            "command": "python3 \"$HOME/.claude/scripts/question-log-hook.py\"",
+            "timeout": 10,
+            "onFailure": "continue"
           }
         ]
       },
@@ -337,6 +343,11 @@
         "hooks": [
           {
             "type": "command",
+            "command": "python3 \"$HOME/.claude/scripts/question-log-hook.py\"",
+            "timeout": 10
+          },
+          {
+            "type": "command",
             "command": "python3 \"$HOME/.claude/scripts/back-reference-hook.py\"",
             "timeout": 10
           },
@@ -364,6 +375,16 @@
       }
     ],
     "PostToolUse": [
+      {
+        "matcher": "mcp__ccd_turn__wrap_up|AskUserQuestion",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "python3 \"$HOME/.claude/scripts/question-log-hook.py\"",
+            "timeout": 10
+          }
+        ]
+      },
       {
         "matcher": "Edit|Write|NotebookEdit|Bash|Monitor|mcp__terminal__run_in_terminal",
         "hooks": [
@@ -419,6 +440,11 @@
       {
         "matcher": "",
         "hooks": [
+          {
+            "type": "command",
+            "command": "python3 \"$HOME/.claude/scripts/question-log-hook.py\"",
+            "timeout": 10
+          },
           {
             "type": "command",
             "command": "python3 \"$HOME/.claude/scripts/bulletin-hook.py\"",
