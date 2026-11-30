@@ -27,7 +27,10 @@ PULL_REQUEST_POLICY = {
 LOCAL_POLICY = {"mode": "local-integration", "base": BASE, "checkCommands": [[sys.executable, "-c", "pass"]]}
 EXIT_DONE = 0
 EXIT_NOT_READY = 2
-DEFAULT_EXCLUDES = "node_modules/\nsecret.local\n"
+CACHE_FOLDER = ".tool_cache"
+CACHE_TAG = f"{CACHE_FOLDER}/CACHEDIR.TAG"
+CACHE_TAG_SIGNATURE = "Signature: 8a477f597d28d172789f06886806bc55"
+DEFAULT_EXCLUDES = f"node_modules/\nsecret.local\n{CACHE_FOLDER}/\n"
 MATCHING_PATTERNS = (
     "build",
     "**/node_modules",
@@ -220,6 +223,39 @@ class PullRequestCleanupTest(unittest.TestCase):
 
         self.assertEqual(result.returncode, EXIT_DONE, result.stderr)
         self.assertFalse(worktree.exists())
+
+    def test_a_tagged_cache_folder_does_not_block(self) -> None:
+        worktree, _ = self.cleanup_world.make_task(1, "task-a")
+        self.merge(worktree)
+        self.world.write(worktree, CACHE_TAG, f"{CACHE_TAG_SIGNATURE}\n# written by a tool\n")
+        self.world.write(worktree, f"{CACHE_FOLDER}/3.9/data.json", "{}\n")
+        result = self.cleanup_world.cleanup(worktree)
+
+        self.assertEqual(result.returncode, EXIT_DONE, result.stderr)
+        self.assertFalse(worktree.exists())
+
+    def test_a_cache_tag_without_its_exact_signature_keeps_the_worktree(self) -> None:
+        worktree, _ = self.cleanup_world.make_task(1, "task-a")
+        self.merge(worktree)
+        self.world.write(worktree, CACHE_TAG, f"{CACHE_TAG_SIGNATURE.lower()}\n")
+        self.world.write(worktree, f"{CACHE_FOLDER}/data.json", "{}\n")
+        result = self.cleanup_world.cleanup(worktree)
+
+        self.assertEqual(result.returncode, EXIT_NOT_READY)
+        self.assertIn("data.json", result.stderr)
+        self.assertTrue(worktree.exists())
+
+    def test_a_linked_cache_tag_keeps_the_worktree(self) -> None:
+        worktree, _ = self.cleanup_world.make_task(1, "task-a")
+        self.merge(worktree)
+        self.world.write(self.world.root, "real.tag", f"{CACHE_TAG_SIGNATURE}\n")
+        self.world.write(worktree, f"{CACHE_FOLDER}/data.json", "{}\n")
+        (worktree / CACHE_TAG).symlink_to(self.world.root / "real.tag")
+        result = self.cleanup_world.cleanup(worktree)
+
+        self.assertEqual(result.returncode, EXIT_NOT_READY)
+        self.assertIn("data.json", result.stderr)
+        self.assertTrue(worktree.exists())
 
     def test_an_orca_terminal_leaves_its_own_folder_to_the_session_that_started_it(self) -> None:
         worktree, _ = self.cleanup_world.make_task(1, "task-a")
