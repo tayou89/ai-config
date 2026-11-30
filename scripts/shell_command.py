@@ -112,6 +112,9 @@ CASE_HEADER_LENGTH = 3
 ESAC_WORD = "esac"
 GROUP_OPEN = "{"
 GROUP_CLOSE = "}"
+CONDITIONAL_OPEN = "[["
+CONDITIONAL_CLOSE = "]]"
+CONDITIONAL_OPERATORS = ("&&", "||", "(", ")", "|", "&", "<", ">")
 ARM_END = ";;"
 CONDITION_LOOP_WORDS = frozenset({"while", "until"})
 LIST_LOOP_WORDS = frozenset({"for", "select"})
@@ -1249,6 +1252,9 @@ class _Lexer:
         elif self._text.startswith("((", self._index) and not current.words:
             self._skip_balanced_parentheses()
             return current
+        elif (conditional_end := self._find_conditional_end(current)) is not None:
+            self._read_conditional(current, conditional_end)
+            return current
         elif character == "(" and self._is_at_function_header(current):
             self._index = self._text.index(")", self._index) + 1
             current.forgets_positional = True
@@ -1292,11 +1298,10 @@ class _Lexer:
             self._pattern_due = False
 
     def _is_at_case_end(self) -> bool:
-        end = self._index + len(ESAC_WORD)
+        return self._text.startswith(ESAC_WORD, self._index) and self._ends_word_at(self._index + len(ESAC_WORD))
 
-        return self._text.startswith(ESAC_WORD, self._index) and (
-            end == len(self._text) or self._text[end] in WORD_BREAK_CHARACTERS
-        )
+    def _ends_word_at(self, position: int) -> bool:
+        return position == len(self._text) or self._text[position] in WORD_BREAK_CHARACTERS
 
     def _read_case_pattern(self, current: SimpleCommand) -> SimpleCommand:
         """The words of a `case` pattern, up to its `)`, are matched rather than run, so they make no command, while
@@ -1312,6 +1317,63 @@ class _Lexer:
                 self._read_word()
         self._index += 1
         return SimpleCommand()
+
+    def _find_conditional_end(self, current: SimpleCommand) -> int | None:
+        """Where the `]]` closing a `[[` that starts a command begins. None elsewhere, and for a `[[` that a `;` or the
+        line's end reaches first, which the shell refuses as a syntax error: its words are then read as before, so no
+        command after it is hidden."""
+        start = self._index + len(CONDITIONAL_OPEN)
+        is_open = self._text.startswith(CONDITIONAL_OPEN, self._index) and self._ends_word_at(start)
+        starts_command = _count_reserved_words(current.words) == len(current.words)
+
+        if is_open and starts_command:
+            lexer = _Lexer(self._text)
+
+            lexer._index = start
+            while lexer._index < len(lexer._text) and not lexer._is_at_conditional_close():
+                if lexer._text[lexer._index] == ";":
+                    return None
+                else:
+                    lexer._read_conditional_word()
+            return lexer._index if lexer._index < len(lexer._text) else None
+        else:
+            return None
+
+    def _read_conditional(self, current: SimpleCommand, end: int) -> None:
+        """Inside `[[ ]]` the shell reads `&&`, `||`, parentheses, `<`, and `>` as parts of the test rather than as
+        joined commands, a subshell, or redirections, so they stay words of the `[[` command, while the commands a
+        substitution in it runs stay among the line's commands."""
+        current.words.append(Word(CONDITIONAL_OPEN, False, CONDITIONAL_OPEN))
+        self._index += len(CONDITIONAL_OPEN)
+        while self._index < end:
+            word = self._read_conditional_word()
+
+            if word is not None:
+                current.words.append(word)
+        current.words.append(Word(CONDITIONAL_CLOSE, False, CONDITIONAL_CLOSE))
+        self._index = end + len(CONDITIONAL_CLOSE)
+
+    def _read_conditional_word(self) -> Word | None:
+        """One word of a conditional expression, an operator that joins, groups, or compares its tests included; None
+        for the blanks and line breaks between them."""
+        operator = next((item for item in CONDITIONAL_OPERATORS if self._text.startswith(item, self._index)), None)
+
+        if self._text[self._index] in " \t\n":
+            self._index += 1
+            return None
+        elif self._text.startswith("\\\n", self._index):
+            self._index += 2
+            return None
+        elif operator is not None and not self._is_process_substitution():
+            self._index += len(operator)
+            return Word(operator, False, operator)
+        else:
+            return self._read_word()
+
+    def _is_at_conditional_close(self) -> bool:
+        return self._text.startswith(CONDITIONAL_CLOSE, self._index) and self._ends_word_at(
+            self._index + len(CONDITIONAL_CLOSE)
+        )
 
     def _finish(self, command: SimpleCommand) -> None:
         has_content = command.words or command.heredocs or command.here_strings or command.redirections

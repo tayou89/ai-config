@@ -301,6 +301,19 @@ EVERY_RUN_CASES: dict[str, tuple[str, list[list[str]]]] = {
         [["git", "commit"]],
     ),
 }
+CONDITIONAL_CASES: dict[str, tuple[str, list[str]]] = {
+    "grouped tests run no command": ('[[ -n "$x" && ( . -ef / || -n "$x" ) ]] && git status', ["[[", "git"]),
+    "a regular expression keeps its group and bar": ("if [[ $a =~ ^(d|e)$ ]]; then rm f; fi", ["[[", "rm"]),
+    "a substitution inside still runs": ("[[ -n $(git rev-parse HEAD) ]]", ["git", "[["]),
+    "a test may go over lines": ("[[ -n a &&\n -n b ]] && git status", ["[[", "git"]),
+    "a test in a function body": (
+        "f() {\n  if [[ -n $a && ( . -ef / ) ]]; then git status; fi\n}\nf",
+        ["f", "[[", "git"],
+    ),
+    "a test no ]] closes is read word by word": ("[[ -n x && rm y", ["[[", "rm"]),
+    "a ; inside a test is read word by word": ("[[ -n x ; rm y ]]", ["[[", "rm"]),
+    "[[ after another word is a word": ("echo [[ x && rm y ]]", ["echo", "rm"]),
+}
 GH_READING_CASES: dict[str, tuple[list[str], list[list[int]]]] = {
     "an unknown option before the command is read both ways": (
         ["gh", "-b", "x", "pr", "merge"],
@@ -327,6 +340,22 @@ class CommandCallTest(unittest.TestCase):
         call = next(call for call in calls if call.argv[:1] == ["orca"])
 
         self.assertEqual(call.dynamic_words, frozenset(range(6, len(call.argv))))
+
+
+class ConditionalExpressionTest(unittest.TestCase):
+    def test_a_conditional_expression_runs_only_its_substitutions(self) -> None:
+        """Inside `[[ ]]` bash and zsh read `&&`, `||`, and parentheses as parts of the test (checked 2026-12-01), so
+        the `find` wrapper in Claude Code's shell snapshot, which tests `. -ef ~/Library`, runs no `.` command."""
+        for name, (command, expected) in CONDITIONAL_CASES.items():
+            with self.subTest(name, command=command):
+                calls = expand_shell_command(command, WORK_DIRECTORY, NO_CONFIG_DIRECTORY)
+
+                self.assertEqual([call.argv[0] for call in calls], expected)
+
+    def test_a_comparison_in_a_conditional_expression_reads_no_file(self) -> None:
+        calls = expand_shell_command("[[ b < c ]]", WORK_DIRECTORY, NO_CONFIG_DIRECTORY)
+
+        self.assertEqual([(call.argv, sorted(call.input_files)) for call in calls], [(["[[", "b", "<", "c", "]]"], [])])
 
 
 class WrittenFilesTest(unittest.TestCase):

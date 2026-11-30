@@ -44,6 +44,20 @@ ENFORCING_LINE = "_ENFORCING = True"
 SECRET_WORD = "secret-looking-word"
 INSTALLED_PROGRAMS = ("orca",)
 PROGRAM_MODE = 0o755
+FIND_WRAPPER_SNAPSHOT = """unalias find 2>/dev/null || true
+function find {{
+  if [[ -x {claude} ]]; then
+    local _cc_here _cc_tell
+    _cc_here= _cc_tell=
+    case "${{1--print}}" in -[a-z][a-z]*|'('|'!') _cc_here=1 ;; esac
+    if [[ -e {library}/Containers ]]; then _cc_tell=1; set -- -exclude '(' -type d -name Containers ')' ${{1+"$@"}}; fi
+    if [[ -n $_cc_tell && ( -n $_cc_here && ( . -ef {library} || . -ef {home} || . -ef / ) ) ]]; then printf 'skips\\n' >&2; fi
+    ( ARGV0=bfs {claude} -S dfs ${{1+"$@"}} || \\builtin return "$(( $? > 127 ? 2 : $? ))" )
+  else
+    command find ${{1+"$@"}}
+  fi
+}}
+"""
 CONFIG_CHECK = "config"
 SECRET_CHECK = "secret"
 DELETION_CHECK = "deletion"
@@ -2000,6 +2014,28 @@ class ReplayFixReviewTest(GuardTestCase):
         )
         self.assertIn(("touch", False), self.list_reading(f"ARGV0=bfs {claude} {other} {touch}"))
         self.assertEqual(self.list_reading(f"ARGV0=bfs {claude} {other} -rm"), [(str(claude), False)])
+
+    def test_the_find_claude_code_puts_in_the_shell_reads_like_find(self) -> None:
+        """Claude Code 2.1.333 replaces `find` in its shell snapshot with a function that tests `. -ef ~/Library` inside
+        `[[ ]]` and hands the words on through `set --` (snapshot read 2026-12-01), which read as a script run and a
+        write to the settings; it reads like `find`, and a delete through it is asked as a plain `find -delete` is."""
+        claude = self.make_program(self.world.home / ".local" / "bin" / "claude", b"\xcf\xfa\xed\xfe\x00\x00")
+        snapshot = FIND_WRAPPER_SNAPSHOT.format(
+            claude=claude, library=self.world.home / "Library", home=self.world.home
+        )
+        config = self.world.config
+
+        self.make_program(config / "shell-snapshots" / "snapshot-zsh-1-find.sh", snapshot.encode())
+        self.check_commands(
+            [
+                ("find . -name a.md", PASS),
+                (f"find {config}/skills -name SKILL.md", PASS),
+                (f"cd {config} && find . -name a.md", PASS),
+                (f"find {config}/rules -delete", ASK),
+                (f"find {self.world.other} -exec touch {config}/rules/probe \\;", DENY),
+            ],
+            self.world.other,
+        )
 
     def test_builtins_that_run_code_from_their_words_do_not_only_read(self) -> None:
         self.check_commands([("readarray -C 'touch ~/.claude/rules/probe; :' < input", ASK)], self.world.other)

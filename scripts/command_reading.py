@@ -125,6 +125,7 @@ _READING_PROGRAMS = frozenset(
         "rg",
         "select",
         "seq",
+        "set",
         "shasum",
         "shift",
         "sleep",
