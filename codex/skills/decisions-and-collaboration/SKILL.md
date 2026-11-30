@@ -28,6 +28,7 @@ Apply in every project when presenting or comparing two or more alternatives in 
 
 - Do not treat mockup defaults, placeholder values, or agent recommendations as settled principles. Before proposing to remove or change something, check the records for whether its basis is a user decision or a default, and what intent the user stated before.
 - In documents, distinguish user-confirmed decisions, agent recommendations, agent defaults (not confirmed by the user), and pending decisions, with dates.
+- Record a user decision that another session or a later task carries out as a decision row in the notes index of the project that carries it out, as `report-writing` "Notes folders" describes (user decision, 2026-11-29).
 - Before proposing, check the proposal against existing rules. If it conflicts, say so or revise it to fit the rules before proposing.
 - Before filing an item as a pending decision, check what it actually blocks (a screen, development, a launch step). If nothing is blocked now, file it as a later task with its deadline instead of asking now, and do not invent a quantity or choice the plan does not need. Move such an item without asking and say in one line where it went (user decision, 2026-11-09).
 - Before proposing a new feature or idea, search the planning documents for it. If it already exists, mention that record first and start from it; do not present an existing idea as new.
