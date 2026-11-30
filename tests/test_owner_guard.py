@@ -37,6 +37,8 @@ from workflow_world import BASE, ENCODING
 
 NESTED_SHELLS = 14
 PENDING_TAKE_NOTE = "was asked to take the folder"
+PENDING_GUESSED_NOTE = "was asked to run where it may write in this folder"
+GUESSED_WRITE_NOTE = "named this folder and may have written in it"
 LEFT_FILE = "left.txt"
 ACCEPT_GAPS_COMMAND = f"python3 ~/.claude/scripts/claude-commit.py --accept-gaps 'Fix: x' {LEFT_FILE}"
 LONG_NAME_PROGRAM = "import json\nprint(" + "1" * 300 + " / 60)\n"
@@ -389,6 +391,30 @@ class OwnerClaimTest(unittest.TestCase):
         self.world.write(self.worktree, "left.txt", "left behind\n")
         self.assertEqual(self.world.decide(OTHER, "Write", self.write_input, self.world.root), ASK)
         self.assertEqual(self.world.read_owner_cli(self.worktree), OTHER.cli)
+
+    def test_a_program_naming_a_folder_whose_owner_left_changes_asks_without_taking_it(self) -> None:
+        command = f"python3 -c \"open('{self.worktree}/x.txt', 'w').write('x')\""
+        gaps = self.world.git_directory(self.worktree) / GAPS_FILE_NAME
+
+        self.world.write_owner(self.worktree, OWNER)
+        self.world.archive(OWNER)
+        self.world.write(self.worktree, LEFT_FILE, "left behind\n")
+        self.assertEqual(self.world.bash(OTHER, command, self.world.root), ASK)
+        self.assertEqual(self.world.read_owner_cli(self.worktree), OWNER.cli)
+        self.assertIn(GUESSED_WRITE_NOTE, gaps.read_text(encoding=ENCODING))
+        self.assertNotIn(PENDING_GUESSED_NOTE, gaps.read_text(encoding=ENCODING))
+
+    def test_a_program_naming_a_clean_folder_whose_owner_left_neither_asks_nor_takes_it(self) -> None:
+        command = f"python3 -c \"print(open('{self.worktree}/README.md').read())\""
+
+        self.world.write_owner(self.worktree, OWNER)
+        self.world.archive(OWNER)
+        self.assertEqual(self.world.bash(OTHER, command, self.world.root), PASS)
+        self.assertEqual(self.world.read_owner_cli(self.worktree), OWNER.cli)
+
+    def test_a_program_naming_an_unowned_folder_does_not_claim_it(self) -> None:
+        self.assertEqual(self.world.bash(OTHER, f"python3 tools/gen.py --out {self.worktree}/x", self.world.root), PASS)
+        self.assertIsNone(self.world.read_owner(self.worktree))
 
     def test_an_owner_whose_state_is_unknown_keeps_the_folder(self) -> None:
         self.world.write_owner(self.worktree, TERMINAL)

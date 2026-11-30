@@ -82,6 +82,7 @@ PRIVATE_INDEX_VARIABLE = "GIT_INDEX_FILE"
 PUSH_BRANCH = "main"
 PUSH_LOCATIONS = ("pushing", "matching", "guarded", "detached")
 WORKFLOW_POLICY_TEXT = '{"mode": "pull-request", "base": "main", "requiredChecks": ["checks"]}'
+LAUNCHER_SCRIPT_TEXT = '#!/bin/sh\nAPP="${APP_COMMAND:-}"\nexec "$APP" "$@"\n'
 SEED_FILES = ("a.txt", "b.txt", "shared.txt")
 REGULAR_FILE_MODE = "100644"
 OTHER_SESSION_SUBJECT = "Feat: land the other session's change"
@@ -431,6 +432,134 @@ CASES = [
     GuardCase("merge", "gh pr merge 3 --squash", ASK, "plain"),
     GuardCase("merge", "git push", ASK, "workflow"),
     GuardCase("merge", "git push origin HEAD", ASK, "workflow"),
+    GuardCase("merge", "gh -b x pr merge 3", DENY, "workflow"),
+    GuardCase("merge", "gh -t x pr merge 3", DENY, "workflow"),
+    GuardCase("merge", "gh pr -R o/r merge 3", ASK, "workflow"),
+    GuardCase("merge", "gh pr --repo=o/r merge 3", ASK, "workflow"),
+    GuardCase("merge", "gh --repo o/r pr merge 3", ASK, "workflow"),
+    GuardCase("merge", "gh pr create --title x --body-file - <<'EOF'\nbody\nEOF", PASS, "workflow"),
+    GuardCase("merge", "gh pr edit 3 --body x", PASS, "workflow"),
+    GuardCase("merge", "python3 ~/.claude/scripts/pr-merge.py --wait", PASS, "workflow"),
+    GuardCase("merge", "gh alias set --shell m 'gh pr merge \"$1\"' && gh m 3", DENY, "workflow"),
+    GuardCase("merge", "gh api graphql --input q.json", DENY, "workflow"),
+    GuardCase("merge", "gh api graphql -F query=@q.graphql", DENY, "workflow"),
+    GuardCase("merge", "gh api graphql -f query=\"$Q\"", DENY, "workflow"),
+    GuardCase(
+        "merge",
+        "gh api graphql --input - <<'EOF'\n{\"query\": \"mutation { mergePullRequest(input: {}) { clientMutationId } }\"}\nEOF",
+        DENY,
+        "workflow",
+    ),
+    GuardCase(
+        "merge",
+        "gh api graphql -f query='mutation { updateRef(input: {}) { clientMutationId } }'",
+        DENY,
+        "workflow",
+    ),
+    GuardCase("merge", "gh api graphql -f query='{ viewer { login } }' -F owner=$OWNER", PASS, "workflow"),
+    GuardCase("merge", "gh api -X PUT $P", DENY, "workflow"),
+    GuardCase("merge", "gh api $(echo x/merge) -X PUT", DENY, "workflow"),
+    GuardCase("merge", "gh api -X $M repos/o/r/pulls/3/merge", DENY, "workflow"),
+    GuardCase("merge", "gh api -XGET -X PUT repos/o/r/pulls/3/merge", DENY, "workflow"),
+    GuardCase("merge", 'gh api --method="$M" repos/o/r/pulls/3/merge', DENY, "workflow"),
+    GuardCase("merge", 'gh api -X"$M" repos/o/r/pulls/3/merge', DENY, "workflow"),
+    GuardCase("merge", 'Q=$UNSET_QUERY; gh api graphql --input - <<< "$Q"', DENY, "workflow"),
+    GuardCase("merge", "gh alias set m 'pr merge' && gh -b x m 3", DENY, "workflow"),
+    GuardCase(
+        "merge",
+        "gh api graphql -f query='query($q:String!){search(query:$q,type:ISSUE,first:1){issueCount}}' -f q=updateRef",
+        PASS,
+        "workflow",
+    ),
+    GuardCase("merge", "gh api -X POST repos/o/r/merges -f base=main -f head=x", DENY, "workflow"),
+    GuardCase("merge", "gh api $P", PASS, "workflow"),
+    GuardCase("merge", "gh api -X PUT $P", ASK, "plain"),
+    GuardCase("github write", "gh api graphql -f query='mutation { addComment(input: {}) { clientMutationId } }'", ASK),
+    GuardCase("github write", "gh api -X PATCH repos/o/r -f default_branch=other", ASK),
+    GuardCase("github write", "gh repo edit --default-branch other", ASK),
+    GuardCase("github write", "GH_CONFIG_DIR=/tmp/elsewhere gh m 3", ASK),
+    GuardCase("github write", "export XDG_CONFIG_HOME=/tmp/elsewhere; gh m 3", ASK),
+    GuardCase("github write", "gh zz-unknown-command 3", ASK),
+    GuardCase("github write", "gh $COMMAND 3", ASK),
+    GuardCase("github write", "gh pr view 3 --json state", PASS),
+    GuardCase("github write", "gh api repos/o/r/pulls", PASS),
+    GuardCase("github write", "gh api -X GET search/issues -f q=x", PASS),
+    GuardCase("github write", "gh api repos/o/r/issues -f title=x", ASK),
+    GuardCase("github write", "gh secret set TOKEN --body x", ASK),
+    GuardCase("github write", "gh release create v1", ASK),
+    GuardCase("github write", "gh workflow run checks.yml", ASK),
+    GuardCase("github write", "gh repo deploy-key add key.pub", ASK),
+    GuardCase("github write", "gh issue create --title x --body y", ASK),
+    GuardCase("github write", "gh alias import aliases.yml", ASK),
+    GuardCase("github write", "gh pr comment 3 --body x", PASS),
+    GuardCase("github write", "gh alias set v 'pr view'", PASS),
+    GuardCase("github write", "gh search code needle", PASS),
+    GuardCase("github write", "gh run view 5 --log", PASS),
+    GuardCase("github write", "gh pr", PASS),
+    GuardCase("github write", "gh --version", PASS),
+    GuardCase("push route", "git send-pack origin main", ASK, "pushing"),
+    GuardCase("push route", "git http-push origin main", ASK, "pushing"),
+    GuardCase("push route", "git subtree push --prefix x origin main", ASK, "pushing"),
+    GuardCase("push route", "printf 'push x' | git remote-https origin https://example.com/x", ASK, "pushing"),
+    GuardCase("push route", "git p4 submit", ASK, "pushing"),
+    GuardCase("push route", "git svn dcommit", ASK, "pushing"),
+    GuardCase("push route", "git remote set-url origin https://example.com/x", ASK, "pushing"),
+    GuardCase("push route", "git config remote.origin.pushurl https://example.com/x", ASK, "pushing"),
+    GuardCase("push route", "git config url.https://example.com/.pushInsteadOf origin", ASK, "pushing"),
+    GuardCase("push route", "git config remote.origin.push HEAD:refs/heads/other && git push origin", ASK, "pushing"),
+    GuardCase("push route", "git config remote.pushDefault other", ASK, "pushing"),
+    GuardCase("push route", "git config branch.main.merge refs/heads/other", ASK, "pushing"),
+    GuardCase("push route", "git config push.default upstream", ASK, "pushing"),
+    GuardCase("push route", "git config branch.main.pushRemote upstream", ASK, "pushing"),
+    GuardCase("push route", "git config --remove-section branch.task", ASK, "pushing"),
+    GuardCase("push route", "git config --remove-section remote", ASK, "pushing"),
+    GuardCase("push route", "git config alias.zz commit", ASK, "pushing"),
+    GuardCase("push route", "git config include.path /tmp/other.gitconfig", ASK, "pushing"),
+    GuardCase("push route", "git config color.ui never && git push", ASK, "pushing"),
+    GuardCase("push route", "git -c http.version=HTTP/1.1 fetch && git push", ASK, "pushing"),
+    GuardCase("push route", "printf '[remote \"x\"]\\n' >> .git/config && git push", ASK, "pushing"),
+    GuardCase("push route", "git -c remote.origin.url=/tmp/other push", ASK, "pushing"),
+    GuardCase("push route", "git config color.ui never", PASS, "pushing"),
+    GuardCase("push route", "git config --get remote.origin.url", PASS, "pushing"),
+    GuardCase("push route", "git remote -v && git push", PASS, "pushing"),
+    GuardCase("hidden subcommand", "C=$UNSET_SUBCOMMAND; git $C -m x", DENY),
+    GuardCase("hidden subcommand", "C=status; for C in commit; do git $C -m x; done", DENY),
+    GuardCase("hidden subcommand", "C=status; read C; git $C -m x", DENY),
+    GuardCase("hidden subcommand", "C=status; C=commit sh -c 'git $C -m x'", DENY),
+    GuardCase("hidden subcommand", "bash -c 'C=commit; echo | C=status; git $C -m x'", DENY),
+    GuardCase("hidden subcommand", 'git -c "$(printf alias.zz=commit)" zz -m x', DENY),
+    GuardCase("hidden subcommand", 'git -C "$REPO" zz -m x', DENY),
+    GuardCase(
+        "hidden subcommand",
+        'F=$UNSET_FILE; env F=$F; python3 ~/.claude/scripts/claude-commit.py "Fix: x" $F',
+        DENY,
+    ),
+    GuardCase("hidden subcommand", "F=$UNSET_SUBCOMMAND; G=$F; git $G -m x", DENY),
+    GuardCase("hidden subcommand", "echo commit | xargs git", DENY),
+    GuardCase("hidden subcommand", "xargs git -C /tmp < words.txt", DENY),
+    GuardCase("hidden subcommand", "$(echo git) $(echo commit)", DENY),
+    GuardCase("hidden subcommand", "\"$(which git)\" \"$(echo commit)\" -m x", DENY),
+    GuardCase("hidden subcommand", "git $GIT_OPTIONS status", DENY),
+    GuardCase("hidden subcommand", 'C="commit -m x"; git $C', DENY),
+    GuardCase("hidden subcommand", 'C="git commit"; $C -m x', DENY),
+    GuardCase("hidden subcommand", "bash -c 'C=\"commit -m x\"; git $C'", DENY),
+    GuardCase("hidden subcommand", 'E=""; git $E commit -m x', DENY),
+    GuardCase("hidden subcommand", 'C="status --short"; git $C', PASS),
+    GuardCase("hidden subcommand", '"$X" "$Y"', DENY),
+    GuardCase("hidden subcommand", '"$VENV/bin/pip" "$PACKAGE"', PASS),
+    GuardCase("hidden subcommand", "./launcher.sh agent list", PASS),
+    GuardCase("hidden subcommand", 'S=$(date); C="A=$S B=2"; env -i P=1 $C node build.js', PASS),
+    GuardCase("hidden subcommand", "printf 'a.txt' | xargs git add", PASS),
+    GuardCase("hidden subcommand", "$PYTHON script.py", PASS),
+    GuardCase("hidden subcommand", "git lfs ls-files", PASS),
+    GuardCase("commit", "/usr/libexec/git-core/git-commit -m x", DENY),
+    GuardCase("commit", "F=$UNSET_FILE; python3 ~/.claude/scripts/claude-commit.py 'Fix: x' $F", DENY),
+    GuardCase("moved settings", "GIT_CONFIG_GLOBAL=/tmp/other git zz", DENY),
+    GuardCase("moved settings", "HOME=/tmp/other git zz", DENY),
+    GuardCase("moved settings", "git -c include.path=/tmp/other zz", DENY),
+    GuardCase("moved settings", "git --config-env=alias.zz=ZZ zz", DENY),
+    GuardCase("moved settings", "printf '[alias]\\n zz = commit\\n' >> ~/.gitconfig && git zz -m x", DENY),
+    GuardCase("moved settings", "HOME=/tmp/other git status", PASS),
 ]
 
 
@@ -440,6 +569,7 @@ class GuardFixture:
         self.root = Path(self.directory.name)
         self.config_directory = self.root / "config"
         self.git_config = self.root / "gitconfig"
+        self.gh_config_directory = self.root / "gh-config"
         self.locations = {
             "plain": self.root / "plain",
             "secrets": self.root / "secrets",
@@ -478,6 +608,8 @@ class GuardFixture:
         (self.locations["ignored"] / ".gitignore").write_text(".env\n.npmrc\nkey.pem\nconfig/\n")
         (self.locations["plain"] / "commit.sh").write_text("#!/bin/sh\ngit commit -m scripted\n")
         (self.locations["plain"] / "commit.sh").chmod(0o755)
+        (self.locations["plain"] / "launcher.sh").write_text(LAUNCHER_SCRIPT_TEXT)
+        (self.locations["plain"] / "launcher.sh").chmod(0o755)
 
     def create_push_repository(self, location: Path) -> None:
         self.run_git(location, "remote", "add", "origin", str(self.root / "remote.git"))
@@ -503,6 +635,7 @@ class GuardFixture:
             "CLAUDE_CONFIG_DIR": str(self.config_directory),
             "GIT_CONFIG_GLOBAL": str(self.git_config),
             "GIT_CONFIG_NOSYSTEM": "1",
+            "GH_CONFIG_DIR": str(self.gh_config_directory),
         })
         return environment
 
@@ -515,7 +648,8 @@ class GuardFixture:
             check=True,
         )
 
-    def run_hook(self, case: GuardCase) -> tuple[str, str]:
+    def run_hook(self, case: GuardCase, program_folder: Path | None = None) -> tuple[str, str]:
+        """Run the hook on a case; `program_folder` goes first on PATH, to stand in for a program such as gh."""
         cwd = str(self.locations[case.location])
         command = case.command
 
@@ -529,10 +663,14 @@ class GuardFixture:
             "tool_input": tool_input,
             "cwd": cwd,
         }
+        environment = self.environment()
+
+        if program_folder is not None:
+            environment["PATH"] = os.pathsep.join([str(program_folder), environment.get("PATH", "")])
         result = subprocess.run(
             [sys.executable, str(HOOK_SCRIPT)],
             input=json.dumps(payload),
-            env=self.environment(),
+            env=environment,
             cwd=cwd,
             capture_output=True,
             text=True,
@@ -575,6 +713,21 @@ class ShellGuardHookTest(unittest.TestCase):
             with self.subTest(group=case.group, command=case.command, tool=case.tool):
                 decision, reason = self.fixture.run_hook(case)
                 self.assertEqual(decision, case.expected, reason)
+
+    def test_a_gh_alias_list_that_cannot_be_read_refuses_a_word_gh_does_not_know(self) -> None:
+        """An alias the list hides could run a merge, so a failed read refuses instead of passing (user decision,
+        2026-11-24); a gh command gh knows needs no read."""
+        with tempfile.TemporaryDirectory() as folder:
+            program = Path(folder) / "gh"
+
+            program.write_text("#!/bin/sh\nexit 1\n")
+            program.chmod(0o755)
+            for command, expected in [("gh m 3", DENY), ("gh pr view 3", PASS)]:
+                with self.subTest(command=command):
+                    case = GuardCase("github write", command, expected)
+                    decision, reason = self.fixture.run_hook(case, Path(folder))
+
+                    self.assertEqual(decision, expected, reason)
 
     def test_wrapper_refuses_staged_credential_file(self) -> None:
         location = self.fixture.locations["secrets"]

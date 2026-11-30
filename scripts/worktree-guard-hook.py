@@ -103,14 +103,15 @@ from hook_failure import Decision, FailurePolicy, run_hook
 from path_listing import list_matching_paths
 from session_lineage import CLI_SESSION_VARIABLE, HOST_SESSION_VARIABLE
 from shell_command import (
+    CD_NAMES,
     IN_PLACE_EDITORS,
     TEE_PROGRAM,
-    UNKNOWN_MARK,
-    VARIABLE_MARK,
+    UNKNOWN_TEXT_START,
     CommandCall,
     ExpansionLimitError,
     expand_shell_command,
     find_script_index,
+    is_relative_path,
     join_directory,
     parse_git_command,
 )
@@ -230,7 +231,6 @@ _LISTING_BRANCH_OPTIONS = frozenset({"--show-current", "--list", "-l", "-a", "--
 _WORKTREE_RECORD_PATTERN = "worktrees/*/gitdir"
 _OWNER_RECORD_PATTERNS = ("claude-owner*", "*/claude-owner*", "*/*/claude-owner*")
 _WILDCARD_CHARACTERS = "*?["
-_SHELL_EXPANSION_START = "$"
 _REMOVING_PROGRAMS = frozenset({"rm", "rmdir", "unlink", "mv"})
 _RSYNC_PROGRAM = "rsync"
 _RSYNC_REMOVE_OPTION = "--remove-source-files"
@@ -359,6 +359,14 @@ _SESSION_IDENTITY_REASON = (
 )
 _LOST_CLAIM_REASON = "{root} was just claimed by {owner}, so this session may only read there ({what})."
 _LOST_AFTER_CALL_GAP = "{what} ran after the user approved taking the folder, but {owner} took it first"
+_GUESSED_WRITE_GAP = "{what} named this folder and may have written in it; the user approved it without taking the folder"
+_GUESSED_WRITE_QUESTION = (
+    "무엇을 하는지 알 수 없는 프로그램이 이 작업 폴더를 적고 있어, 그 안에 쓸 수도 있습니다: {root}\n"
+    "이 폴더에는 아직 커밋하지 않은 바뀜이 있습니다(주인: {owner}). 승인하셔도 이 세션({me})은 폴더를 맡지 않고, "
+    "이 폴더의 다음 커밋이 이 명령이 남겼을 수 있는 줄을 여쭙니다. 거절하시면 이 명령은 실행되지 않습니다.\n하려던 일: {what}"
+)
+_NO_OWNER = "기록 없음"
+_PENDING_GUESSED_GAP = "{what} was asked to run where it may write in this folder; if the user approved, nothing after it recorded that"
 _PENDING_TAKE_GAP = "{what} was asked to take the folder; if the user approved, it ran before its owner was recorded"
 _UNCERTAIN_COMMAND_WHAT = "a command that hides where it writes"
 _UNKNOWN_SESSION_ERROR = "this session's id is unknown, so the hook cannot tell whose folder this is"
@@ -391,6 +399,7 @@ class _FolderUse:
 
     worktree: LinkedWorktree
     what: str
+    is_guessed: bool = False
 
 
 @dataclass(frozen=True)
@@ -478,7 +487,9 @@ def _settle_verdict(verdict: _Verdict, identity: _IdentityReader, call_id: str |
 
 def _add_pending_gaps(uses: list[_FolderUse], identity: _IdentityReader, call_id: str | None) -> None:
     for use in uses:
-        add_gap(use.worktree, identity(), _PENDING_TAKE_GAP.format(what=use.what), call_id)
+        text = _PENDING_GUESSED_GAP if use.is_guessed else _PENDING_TAKE_GAP
+
+        add_gap(use.worktree, identity(), text.format(what=use.what), call_id)
 
 
 def _judge_file_tool(path: Path, what: str, identity: _IdentityReader) -> _Verdict:
@@ -492,13 +503,14 @@ def _judge_file_tool(path: Path, what: str, identity: _IdentityReader) -> _Verdi
 
 def _judge_command(command: str, cwd: str | None, identity: _IdentityReader) -> _Verdict:
     """Judge each call; when a call that may write hides where it writes (a variable, an unknown folder), also refuse
-    the whole command if it names a folder another open session owns, since not knowing must not read as safe. A
-    command too deep to follow raises ExpansionLimitError, which the failure policy refuses."""
+    the whole command if it names a folder another open session owns, and when a file it writes is named by a word
+    known only when it runs, if it names or runs in a read-only original checkout, since not knowing must not read
+    as safe. A command too deep to follow raises ExpansionLimitError, which the failure policy refuses."""
     calls = expand_shell_command(command, cwd, _get_config_directory())
     is_uncertain = any(_is_uncertain_call(call) for call in calls)
     fallback = _judge_uncertain_command(command, cwd, identity) if is_uncertain else _NO_VERDICT
 
-    return _merge_verdicts([*(_judge_call(call, identity) for call in calls), fallback])
+    return _merge_verdicts([*(_judge_call(call, identity) for call in calls), fallback, _judge_hidden_writes(calls)])
 
 
 def _judge_uncertain_command(command: str, cwd: str | None, identity: _IdentityReader) -> _Verdict:
@@ -507,6 +519,62 @@ def _judge_uncertain_command(command: str, cwd: str | None, identity: _IdentityR
     verdict = _judge_uses(_list_folder_uses([*_optional_path(cwd), *named], _UNCERTAIN_COMMAND_WHAT), identity)
 
     return _Verdict(verdict.deny, [], [])
+
+
+def _judge_hidden_writes(calls: list[CommandCall]) -> _Verdict:
+    """A call that writes a file named by a word known only when it runs is refused where that file may land in an
+    original checkout that stays read-only, judged by that call alone, so another call that only reads there is not.
+    A call after a `cd` the hook cannot follow counts from where that `cd` may go. A folder Git ignores stays
+    writable, since Git cannot take back any file inside an ignored folder."""
+    folders: list[str] = []
+    cd_folder: str | None = None
+
+    for call in calls:
+        folder = call.cwd or cd_folder
+
+        folders.extend(_list_hidden_write_folders(call, folder))
+        cd_folder = _find_hidden_cd_folder(call, folder) or (cd_folder if call.cwd is None else None)
+    reasons = [reason for folder in folders for reason in _list_hidden_file_reasons(Path(folder))]
+
+    return _Verdict(list(dict.fromkeys(reasons)), [], [])
+
+
+def _list_hidden_write_folders(call: CommandCall, folder: str | None) -> list[str]:
+    """A written name known only when it runs, or a relative name after a `cd` the hook cannot follow, such as
+    `cd "$(pwd)"; echo x > README.md`."""
+    paths = [path for path in _list_written_paths(call) if call.is_dynamic_text(path) or _is_unplaced(call, path)]
+    folders = [_find_literal_folder(path, folder) for path in paths]
+
+    return [found for found in folders if found is not None]
+
+
+def _is_unplaced(call: CommandCall, path: str) -> bool:
+    return call.cwd is None and is_relative_path(path)
+
+
+def _find_hidden_cd_folder(call: CommandCall, folder: str | None) -> str | None:
+    """Where a `cd` to a folder known only when it runs may go: under the literal part of its target, or for a
+    target that starts unknown, the folder it ran in, as `cd "$(git rev-parse --show-toplevel)"` stays in it."""
+    is_cd = bool(call.argv) and os.path.basename(call.argv[0]) in CD_NAMES
+    targets = [index for index in range(1, len(call.argv)) if not call.argv[index].startswith(_OPTION_PREFIX)]
+
+    if is_cd and targets and call.is_dynamic_word(targets[0]):
+        return _find_literal_folder(call.argv[targets[0]], folder)
+    else:
+        return None
+
+
+def _find_literal_folder(path: str, folder: str | None) -> str | None:
+    """The folder that the literal part of a path, before its first part known only when the line runs, names."""
+    literal = os.path.expanduser(path.split(UNKNOWN_TEXT_START, 1)[0])
+    parent = literal.rpartition(os.sep)[0]
+
+    if os.path.isabs(literal):
+        return parent or os.sep
+    elif folder is not None:
+        return os.path.join(folder, parent) if parent else folder
+    else:
+        return None
 
 
 def _judge_call(call: CommandCall, identity: _IdentityReader) -> _Verdict:
@@ -536,22 +604,45 @@ def _judge_call(call: CommandCall, identity: _IdentityReader) -> _Verdict:
 
 
 def _list_call_uses(call: CommandCall, written_paths: list[Path]) -> list[_FolderUse]:
-    """The task worktrees a call writes: the files it writes, and for a program not known to only read, its
-    folder and every path it names."""
-    named = [] if _is_reading_call(call) or _is_file_command(call) else _list_named_paths(call)
+    """The task worktrees a call writes: the files it writes and, for a program not known to only read, its folder.
+    The other paths a program other than Git names are guessed uses: they refuse another open session's folder but
+    never claim or take one, since the program may only read them. Git's stay known, since its writing commands,
+    such as `git worktree add`, write where they name."""
+    what = _describe_call(call)
 
-    return _list_folder_uses([*written_paths, *named], _describe_call(call))
+    if _is_reading_call(call) or _is_file_command(call):
+        return _list_folder_uses(written_paths, what)
+    elif parse_git_command(call.argv, call.cwd) is not None:
+        return _list_folder_uses([*written_paths, *_list_work_dirs(call), *_list_named_paths(call)], what)
+    else:
+        return _list_program_uses(call, [*written_paths, *_list_work_dirs(call)], what)
+
+
+def _list_program_uses(call: CommandCall, known_paths: list[Path], what: str) -> list[_FolderUse]:
+    known = _list_folder_uses(known_paths, what)
+    known_worktrees = [use.worktree for use in known]
+    named = _list_folder_uses(_list_named_paths(call), what)
+    guessed = [_FolderUse(use.worktree, use.what, True) for use in named if use.worktree not in known_worktrees]
+
+    return [*known, *guessed]
+
+
+def _list_work_dirs(call: CommandCall) -> list[Path]:
+    return _optional_path(_find_call_work_dir(call))
+
+
+def _find_call_work_dir(call: CommandCall) -> str | None:
+    git_command = parse_git_command(call.argv, call.cwd)
+
+    return git_command.work_dir if git_command else call.cwd
 
 
 def _list_named_paths(call: CommandCall) -> list[Path]:
-    """The call's folder and every path its words or variables name, such as Git's GIT_WORK_TREE."""
-    git_command = parse_git_command(call.argv, call.cwd)
-    work_dir = git_command.work_dir if git_command else call.cwd
+    """Every path the call's words or variables name, such as Git's GIT_WORK_TREE."""
     words = [*call.argv[1:], *(value for _, value in call.assignments)]
     candidates = [candidate for word in words for candidate in _list_path_candidates(word)]
-    named = [_join(call.cwd, candidate) for candidate in candidates if call.cwd or os.path.isabs(candidate)]
 
-    return [*_optional_path(work_dir), *named]
+    return [_join(call.cwd, candidate) for candidate in candidates if call.cwd or os.path.isabs(candidate)]
 
 
 def _list_path_candidates(word: str) -> list[str]:
@@ -573,14 +664,20 @@ def _judge_uses(uses: list[_FolderUse], identity: _IdentityReader) -> _Verdict:
     if uses:
         current = _require_identity(identity)
         accesses = [(use, judge_access(use.worktree, current)) for use in uses]
+        takeable = [(use, access) for use, access in accesses if not use.is_guessed]
+        guessed_asking = [(use, access) for use, access in accesses if use.is_guessed and access.kind.is_asking]
+        questions = [
+            *(_make_take_question(use, access, current) for use, access in takeable if access.kind.is_asking),
+            *(_make_guessed_write_question(use, access, current) for use, access in guessed_asking),
+        ]
 
         for use, access in accesses:
             if access.kind == AccessKind.OWN and access.owner is not None:
                 refresh_owner_process(use.worktree, access.owner, current)
         return _Verdict(
             [_make_others_reason(use, access, current) for use, access in accesses if access.kind == AccessKind.OTHERS],
-            [_make_take_question(use, access, current) for use, access in accesses if access.kind.is_asking],
-            [use for use, access in accesses if access.kind in (AccessKind.CLAIM, AccessKind.TAKE)],
+            questions,
+            [use for use, access in takeable if access.kind in (AccessKind.CLAIM, AccessKind.TAKE)],
             [use for use, access in accesses if access.kind.is_asking],
         )
     else:
@@ -694,14 +791,26 @@ def _take_after_call(uses: list[_FolderUse], identity: SessionIdentity, call_id:
     gap the step before the call noted is settled only after that, so a failure here leaves it to be asked about."""
     for use in uses:
         access = judge_access(use.worktree, identity)
-        owner = take_folder(access, identity) if access.kind.is_taking else access.owner
 
-        if owner is not None and not owner.owner.is_same(identity):
-            lost = _LOST_AFTER_CALL_GAP.format(owner=owner.describe(), what=use.what)
-
-            add_gap(use.worktree, identity, lost, None)
+        if use.is_guessed:
+            _note_guessed_use(use, access, identity)
+        else:
+            _take_known_use(use, access, identity)
         if call_id is not None:
             settle_call_gaps(use.worktree, call_id)
+
+
+def _take_known_use(use: _FolderUse, access: FolderAccess, identity: SessionIdentity) -> None:
+    owner = take_folder(access, identity) if access.kind.is_taking else access.owner
+
+    if owner is not None and not owner.owner.is_same(identity):
+        add_gap(use.worktree, identity, _LOST_AFTER_CALL_GAP.format(owner=owner.describe(), what=use.what), None)
+
+
+def _note_guessed_use(use: _FolderUse, access: FolderAccess, identity: SessionIdentity) -> None:
+    """A guessed use never takes a folder; one the user was asked about records the write as a gap."""
+    if access.kind.is_asking:
+        add_gap(use.worktree, identity, _GUESSED_WRITE_GAP.format(what=use.what), None)
 
 
 def _claim_app_worktree(payload: dict[str, Any]) -> None:
@@ -739,9 +848,19 @@ def _list_original_reasons(call: CommandCall) -> list[str]:
 
 
 def _list_file_reasons(path: Path, what: str) -> list[str]:
+    return _list_place_reasons(path, str(path), what)
+
+
+def _list_hidden_file_reasons(folder: Path) -> list[str]:
+    """A file named by a word known only when it runs may land anywhere in `folder`, so the folder is checked with a
+    closing separator: a pattern for folders only, such as `claude-plans/`, then matches it before it exists."""
+    return _list_place_reasons(folder, f"{folder}{os.sep}", _UNCERTAIN_COMMAND_WHAT)
+
+
+def _list_place_reasons(path: Path, ignore_path: str, what: str) -> list[str]:
     root = _find_guarded_original(path)
 
-    if root and not _is_inside(path, root / GIT_DIRECTORY_NAME) and not _is_ignored(root, path):
+    if root and not _is_inside(path, root / GIT_DIRECTORY_NAME) and not _is_ignored(root, ignore_path):
         return [_READ_ONLY_REASON.format(root=root, what=what)]
     else:
         return []
@@ -880,6 +999,12 @@ def _make_others_reason(use: _FolderUse, access: FolderAccess, identity: Session
         me=identity.name,
         owner_id=owner.owner.name if owner is not None else UNKNOWN_NAME,
     )
+
+
+def _make_guessed_write_question(use: _FolderUse, access: FolderAccess, identity: SessionIdentity) -> str:
+    owner = access.owner.describe() if access.owner is not None else _NO_OWNER
+
+    return _GUESSED_WRITE_QUESTION.format(root=use.worktree.root, owner=owner, me=identity.name, what=use.what)
 
 
 def _make_take_question(use: _FolderUse, access: FolderAccess, identity: SessionIdentity) -> str:
@@ -1299,11 +1424,9 @@ def _is_removing_rsync(call: CommandCall) -> bool:
 def _is_uncertain_call(call: CommandCall) -> bool:
     """Whether a call that may write hides where: a word only known when it runs, or a folder the hook cannot see."""
     may_write = bool(call.write_targets) or not _is_reading_call(call)
-    hides_target = any(_has_marks(target) or _SHELL_EXPANSION_START in target for target in call.write_targets)
-    hides_word = call.dynamic_name or call.unknown_arguments or hides_target or any(map(_has_marks, call.argv))
     moves_git = any(name in _GIT_LOCATION_VARIABLES for name, _ in call.assignments)
 
-    return may_write and (hides_word or call.cwd is None or moves_git)
+    return may_write and (call.hides_words or call.unknown_arguments or call.cwd is None or moves_git)
 
 
 def _sets_session_identity(call: CommandCall) -> bool:
@@ -1315,16 +1438,12 @@ def _sets_session_identity(call: CommandCall) -> bool:
     return is_owner_tool and bool(names & _SESSION_VARIABLES)
 
 
-def _has_marks(text: str) -> bool:
-    return VARIABLE_MARK in text or UNKNOWN_MARK in text
-
-
 def _is_program_running_variable(name: str) -> bool:
     return name in _PROGRAM_RUNNING_VARIABLES or name.startswith(_GIT_CONFIG_VARIABLE_PREFIX)
 
 
-def _is_ignored(root: Path, path: Path) -> bool:
-    return _run_git(root, ["check-ignore", "--quiet", str(path)]).returncode == 0
+def _is_ignored(root: Path, path: str) -> bool:
+    return _run_git(root, ["check-ignore", "--quiet", path]).returncode == 0
 
 
 def _is_inside(path: Path, folder: Path) -> bool:
