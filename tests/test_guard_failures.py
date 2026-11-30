@@ -337,7 +337,7 @@ class ShellGuardFailureTest(unittest.TestCase):
         output = self.decide_with("find_production_reasons", "ls")
 
         self.assertEqual(output["permissionDecision"], ASK)
-        self.assertIn("production-mode check", output["permissionDecisionReason"])
+        self.assertIn("운영 모드 검사", output["permissionDecisionReason"])
 
     def test_a_failing_git_check_refuses_even_where_it_would_ask(self) -> None:
         output = self.decide_with("find_push_reasons", "git push")
