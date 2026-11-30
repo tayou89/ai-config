@@ -139,6 +139,19 @@ class WorktreeGuardHookTest(unittest.TestCase):
             ('cd "$(git rev-parse --show-toplevel)" && echo x > README.md', self.original, DENY),
             ("bash -c 'echo | cd /tmp; echo x > README.md'", self.original, DENY),
             (f'cd "$(mktemp -d)" && git clone {self.original} repo', self.original, PASS),
+            (f"f() {{ cd /tmp; }}; cd {self.original}; command f; touch a", self.worktree, DENY),
+            (f"f() {{ cd /tmp; }}; cd {self.original}; builtin f; touch a", self.worktree, DENY),
+            (f'f() {{ cd "{self.original}/$D"; }}; f; touch a', self.worktree, DENY),
+            (
+                f'v=x; for i in 1 2; do cd /tmp; echo "$v"; cd "{self.original}/$D"; v=y; done; touch a',
+                self.worktree,
+                DENY,
+            ),
+            (f"true && cd {self.original}; git reset --hard", self.worktree, DENY),
+            (f"if true; then cd {self.original}; fi; echo x > README.md", self.worktree, DENY),
+            (f"cd {self.original} && git status && cd docs; git checkout -- .", self.worktree, DENY),
+            (f"if true; then cd {self.original}; fi; bash -c 'cd /tmp; true' > README.md", self.worktree, DENY),
+            (f"f() {{ bash -c 'cd /tmp; true'; }}; if true; then cd {self.original}; fi; f > README.md", self.worktree, DENY),
             ('echo x > "$F"', self.worktree, PASS),
         ]
 

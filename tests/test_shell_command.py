@@ -32,8 +32,10 @@ if str(SCRIPTS_DIRECTORY) not in sys.path:
 
 from shell_command import (  # noqa: E402
     DYNAMIC_PLACEHOLDER,
+    CommandExpander,
     GhAliasReadError,
     GitCommand,
+    ShellDefinitions,
     expand_shell_command,
     list_gh_command_readings,
     parse_git_command,
@@ -141,6 +143,162 @@ WRITE_PLACE_CASES: dict[str, tuple[str, list[str], str | None]] = {
         "bash -c 'cd /etc && ls' > out.log",
         [f"{OTHER_WORK_DIRECTORY}/out.log"],
         "/etc",
+    ),
+}
+POSITIONAL_CASES: dict[str, tuple[str, list[list[str]]]] = {
+    'a function\'s words fill $1 and "$@"': (
+        'f() { git "$1" "$@"; }; f push origin',
+        [["git", "push", "push", "origin"]],
+    ),
+    '"$@" without words gives no word': ('f() { git "$@"; }; f', [["git"]]),
+    'an empty word in "$@" stays a word': ("f() { git \"$@\" end; }; f ''", [["git", "", "end"]]),
+    '${1+"$@"} passes the words on': ("f() { git ${1+\"$@\"}; }; f a 'b c'", [["git", "a", "b c"]]),
+    "$# counts the words": ('f() { git "$#"; }; f a b', [["git", "2"]]),
+    '"$*" joins the words': ('f() { git "$*"; }; f a b', [["git", "a b"]]),
+    "unquoted $@ splits each word": ("f() { git $@; }; f 'a b' c", [["git", "a", "b", "c"]]),
+    "a number past the words is empty": ('f() { git x"$3"; }; f a', [["git", "x"]]),
+    "a quoted command name still finds the function": ('run() { "$@"; }; run git push', [["git", "push"]]),
+    "the function keyword": ('function g { git "$1"; }; g status', [["git", "status"]]),
+    "braces inside the body": ('f() { if true; then { git "$1"; }; fi }; f push', [["git", "push"]]),
+    "sh -c takes $0 before $1": ("sh -c 'git \"$1\"' name push", [["git", "push"]]),
+    "sh -c without words": ("bash -c 'git \"$@\" x'", [["git", "x"]]),
+    "set -e keeps the words": ('f() { set -euo pipefail; git "$1"; }; f push', [["git", "push"]]),
+    "a gh shell alias gets the words after its name": (
+        "gh alias set --shell co 'git checkout \"$1\"'; gh co main",
+        [["git", "checkout", "main"]],
+    ),
+    "a git shell alias gets its words as $1 and after its text": (
+        "git -c 'alias.p=!git push \"$1\"' p origin",
+        [["git", "push", "origin", "origin"], ["git", "-c", 'alias.p=!git push "$1"', "p", "origin"]],
+    ),
+}
+UNKNOWN_POSITIONAL_CASES: dict[str, str] = {
+    "the top of the line": 'git "$1"',
+    "after shift": 'f() { shift; git "$1"; }; f a push',
+    "after set --": 'f() { set -- x; git "$1"; }; f push',
+    "words find -exec adds": "find . -exec sh -c 'git \"$1\"' _ {} \\;",
+    "words xargs adds": "echo a | xargs sh -c 'git \"$1\"' _",
+    "a function nothing calls": 'f() { git "$1"; }',
+    "a split word moves the words after it": 'bash -c \'f() { git "$2"; }; v=$(printf "x commit"); f $v status\'',
+    "a blank in a value splits it": 'v="x y"; f() { git "$2"; }; f $v commit',
+    '"$@" joined to text gives a word even without words': 'g() { git "$2"; }; f() { g "$@""" commit; }; f',
+    "a changed IFS splits where only the run knows": "bash -c 'f() { IFS=,; git $1; }; f commit,-m,x'",
+    "a zsh argv element": 'f() { argv[1]=commit; git "$1"; }; f status',
+    "a zsh argv list": 'f() { argv=(commit); git "$1"; }; f status',
+    "a body that is not a brace group": 'f() { g() ( git "$1" ); g commit; }; f status',
+}
+EVERY_RUN_CASES: dict[str, tuple[str, list[list[str]]]] = {
+    "a loop runs its body again with the words shift left": (
+        'f() { for x in a b; do git "$1"; shift; done; }; f status commit',
+        [["git", "status"], ["git", DYNAMIC_PLACEHOLDER]],
+    ),
+    "a loop runs its body again with the values it set": (
+        'x=status; for i in 1 2; do git "$x"; x=commit; done',
+        [["git", "status"], ["git", DYNAMIC_PLACEHOLDER]],
+    ),
+    "a while loop too": (
+        'x=status; while true; do git "$x"; x=commit; done',
+        [["git", "status"], ["git", DYNAMIC_PLACEHOLDER]],
+    ),
+    "either branch of an if may have run": (
+        'if true; then x=commit; else x=status; fi; git "$x"',
+        [["git", DYNAMIC_PLACEHOLDER]],
+    ),
+    "any arm of a case may have run": (
+        'case "$1" in s) x=commit;; c) x=status;; esac; git "$x"',
+        [["git", DYNAMIC_PLACEHOLDER]],
+    ),
+    "a function calling itself": (
+        'f() { git "$1"; if [ "$1" = status ]; then f commit; fi; }; f status',
+        [["git", "status"], ["git", DYNAMIC_PLACEHOLDER]],
+    ),
+    "a trap runs its text when set and again at the end": (
+        "f() { git \"$1\"; }; f status; trap 'f commit' EXIT",
+        [["git", "status"], ["git", "commit"], ["git", "commit"]],
+    ),
+    "a trap reads any value the line holds after setting it": (
+        "x=status; trap 'git \"$x\"' EXIT; x=commit",
+        [["git", "status"], ["git", DYNAMIC_PLACEHOLDER]],
+    ),
+    "a definition in a subshell ends with it": (
+        'f() { git "$1"; }; f status; (f() { :; }); f commit',
+        [["git", "status"], ["git", "commit"]],
+    ),
+    "a definition after || may not run": (
+        'f() { git "$1"; }; f status; true || f() { :; }; f commit',
+        [["git", "status"], ["git", "commit"]],
+    ),
+    "a case pattern is matched, not run": (
+        'case "$1" in git|commit) git status;; *) git "$(git rev-parse HEAD)";; esac',
+        [["git", "status"], ["git", "rev-parse", "HEAD"], ["git", DYNAMIC_PLACEHOLDER]],
+    ),
+    "a part after && runs only after the one before it": (
+        'x=status && x=commit && git "$x"',
+        [["git", "commit"]],
+    ),
+    "a part after || runs from the states where the list may have failed": (
+        'x=status; true && x=commit || git "$x"',
+        [["git", DYNAMIC_PLACEHOLDER]],
+    ),
+    "break leaves the rest of the round unread": (
+        'f() { git "$1"; }; x=status; for i in a; do x=commit; break; x=status; done; f "$x"',
+        [["git", DYNAMIC_PLACEHOLDER]],
+    ),
+    "continue leaves the rest of the round unread": (
+        'f() { git "$1"; }; x=status; for i in a; do x=commit; continue; x=status; done; f "$x"',
+        [["git", DYNAMIC_PLACEHOLDER]],
+    ),
+    "return leaves the rest of the body unread": (
+        'f() { git "$1"; }; f status; g() { return; f() { :; }; }; g; f commit',
+        [["git", "status"], ["git", "commit"]],
+    ),
+    "sh runs the last part of a pipe apart": (
+        "sh -c 'f() { x=commit; : | x=status; git \"$x\"; }; f'",
+        [["git", "commit"]],
+    ),
+    "zsh runs the last part of a pipe in its own shell": (
+        "zsh -c 'f() { x=commit; : | x=status; git \"$x\"; }; f'",
+        [["git", "status"]],
+    ),
+    "a definition in a pipe ends with it": (
+        "sh -c 'f() { git \"$1\"; }; f status; : | f() { :; }; f commit'",
+        [["git", "status"], ["git", "commit"]],
+    ),
+    "a braced group in a pipe ends with it": (
+        'f() { git "$1"; }; f status; { f() { :; }; } | cat; f commit',
+        [["git", "status"], ["git", "commit"]],
+    ),
+    "a trap may run after any later command": (
+        'f() { git "$1"; }; x=status; trap \'f "$x"\' USR1; x=commit; kill -USR1 $$; x=status',
+        [["git", "status"], ["git", DYNAMIC_PLACEHOLDER]],
+    ),
+    "an assignment before a call lasts while it runs": (
+        'f() { git "$x"; }; g() { x=commit; f; }; x=status g',
+        [["git", "commit"]],
+    ),
+    "a lowercase declaration changes how a value reads": (
+        'f() { local -l x; x="$1"; git "$x"; }; f COMMIT',
+        [["git", DYNAMIC_PLACEHOLDER]],
+    ),
+    "a local value lasts while its function runs": (
+        'f() { local x=commit; git "$x"; }; x=status; f; git "$x"',
+        [["git", "commit"], ["git", "status"]],
+    ),
+    "local outside a function": ('x=status; local x=commit; git "$x"', [["git", DYNAMIC_PLACEHOLDER]]),
+    "a value written in a declaration": ('declare x=commit; git "$x"', [["git", "commit"]]),
+    "a declaration that changes how a value reads": ('typeset -i x=1; git "$x"', [["git", DYNAMIC_PLACEHOLDER]]),
+    "export keeps the value it names": ('x=commit; export x; git "$x"', [["git", "commit"]]),
+    "getopts keeps the words and hides what it sets": (
+        'f() { getopts a o; git "$1" "$o"; }; f status',
+        [["git", "status", DYNAMIC_PLACEHOLDER]],
+    ),
+    "a shift by the count getopts leaves forgets the words": (
+        'f() { while getopts a o; do :; done; shift $((OPTIND-1)); git "$1"; }; f -a commit',
+        [["git", DYNAMIC_PLACEHOLDER]],
+    ),
+    "a definition after then": (
+        'f() { if true; then g() { git "$1"; }; fi; g commit; }; f status',
+        [["git", "commit"]],
     ),
 }
 GH_READING_CASES: dict[str, tuple[list[str], list[list[int]]]] = {
@@ -290,6 +448,189 @@ class WrapperTest(unittest.TestCase):
 
         self.assertEqual([call.argv for call in bare], [["env"]])
         self.assertEqual([call.argv for call in wrapped], [["node", "app.js"]])
+
+
+class PositionalParameterTest(unittest.TestCase):
+    """A function, a script, `source` with words, `sh -c`, and git and gh shell aliases get the words of their call as
+    `$1`, `$2`, and `"$@"`, so the commands inside them show those words instead of words known only when the
+    line runs."""
+
+    def test_calls_fill_the_positional_words(self) -> None:
+        for name, (command, expected) in POSITIONAL_CASES.items():
+            with self.subTest(name, command=command):
+                calls = expand_shell_command(command, WORK_DIRECTORY, NO_CONFIG_DIRECTORY)
+
+                self.assertEqual([call.argv for call in calls if call.argv[:1] == ["git"]], expected)
+
+    def test_words_the_hook_cannot_follow_stay_known_only_when_the_line_runs(self) -> None:
+        for name, command in UNKNOWN_POSITIONAL_CASES.items():
+            with self.subTest(name, command=command):
+                git_calls = [
+                    call
+                    for call in expand_shell_command(command, WORK_DIRECTORY, NO_CONFIG_DIRECTORY)
+                    if call.argv[:1] == ["git"]
+                ]
+
+                self.assertEqual([call.argv[1] for call in git_calls], [DYNAMIC_PLACEHOLDER])
+                self.assertTrue(git_calls[0].is_dynamic_word(1))
+
+    def test_each_way_the_line_may_run_is_read(self) -> None:
+        """Loops, branches, recursion, and traps may run a command with the words or values another pass leaves, so
+        the hook reads every pass until nothing changes and joins what the passes may leave."""
+        for name, (command, expected) in EVERY_RUN_CASES.items():
+            with self.subTest(name, command=command):
+                calls = expand_shell_command(command, WORK_DIRECTORY, NO_CONFIG_DIRECTORY)
+
+                self.assertEqual([call.argv for call in calls if call.argv[:1] == ["git"]], expected)
+
+    def test_zsh_parameter_forms_are_known_only_when_the_line_runs(self) -> None:
+        """zsh reads more after `$1`, `$@`, or `$#` than bash does, and `zparseopts -D` changes the positional words."""
+        for command in [
+            'f() { git "$10"; }; f a b c d e f g h i commit',
+            'f() { git "$@[1]"; }; f commit',
+            'f() { git "$1:l"; }; f COMMIT',
+            'f() { git "$#x"; }; f commit',
+            'f() { zparseopts -D -E a=flag; git "$1"; }; f -a commit',
+        ]:
+            with self.subTest(command=command):
+                calls = expand_shell_command(command, WORK_DIRECTORY, NO_CONFIG_DIRECTORY)
+
+                self.assertIn(DYNAMIC_PLACEHOLDER, next(call.argv for call in calls if call.argv[0] == "git")[1])
+
+    def test_a_folder_the_path_decides_is_each_folder_it_may_be(self) -> None:
+        """After an `&&`, `||`, or `if` that may or may not `cd`, each later call runs in every folder the line may be
+        in, and in an unknown folder past MAX_FOLDER_CANDIDATES of them."""
+        for command in ["true && cd /etc; touch a", "true || cd /etc; touch a", "if true; then cd /etc; fi; touch a"]:
+            with self.subTest(command=command):
+                calls = expand_shell_command(command, WORK_DIRECTORY, NO_CONFIG_DIRECTORY)
+
+                self.assertEqual(sorted(call.cwd for call in calls if call.argv == ["touch", "a"]), ["/etc", "/tmp"])
+        calls = expand_shell_command(
+            "case $x in a0) cd /f0;; a1) cd /f1;; a2) cd /f2;; a3) cd /f3;; a4) cd /f4;; a5) cd /f5;; a6) cd /f6;; a7) cd /f7;; a8) cd /f8;; esac; touch a",
+            WORK_DIRECTORY,
+            NO_CONFIG_DIRECTORY,
+        )
+
+        self.assertEqual([call.cwd for call in calls if call.argv == ["touch", "a"]], [None])
+
+    def test_a_function_moves_the_line_to_the_folder_it_enters(self) -> None:
+        """A function, `eval`, and a function run through `noglob` run in the calling shell, so a `cd` inside them moves
+        the commands after them."""
+        for command in [
+            "f() { cd /etc; }; f; touch a",
+            "eval 'cd /etc'; touch a",
+            "f() { cd /etc; }; noglob f; touch a",
+        ]:
+            with self.subTest(command=command):
+                calls = expand_shell_command(command, OTHER_WORK_DIRECTORY, NO_CONFIG_DIRECTORY)
+
+                self.assertEqual([call.cwd for call in calls if call.argv == ["touch", "a"]], ["/etc"])
+
+    def test_a_glob_passed_to_a_function_is_known_only_when_the_line_runs(self) -> None:
+        """An unquoted `$1` holding `*`, `?`, or brackets expands to the file names it matches."""
+        for command in ["f() { git $1; }; f 'com*'", "f() { git $1 alias.x y; }; f 'c?nfig'", "git com*"]:
+            with self.subTest(command=command):
+                git_calls = [
+                    call
+                    for call in expand_shell_command(command, WORK_DIRECTORY, NO_CONFIG_DIRECTORY)
+                    if call.argv[:1] == ["git"]
+                ]
+
+                self.assertTrue(git_calls[0].is_dynamic_word(1))
+
+    def test_after_a_name_reference_every_variable_is_known_only_when_the_line_runs(self) -> None:
+        """`declare -n` or `local -n` makes a name stand for another, so an assignment through it may change any."""
+        command = 'f() { local -n r=x; r=commit; git "$x"; }; x=status; f'
+        git_calls = [
+            call
+            for call in expand_shell_command(command, WORK_DIRECTORY, NO_CONFIG_DIRECTORY)
+            if call.argv[:1] == ["git"]
+        ]
+
+        self.assertTrue(git_calls[0].is_dynamic_word(1))
+
+    def test_a_same_name_program_is_read_before_the_body(self) -> None:
+        """The call may run a program of the function's name instead, from the folder the call starts in, so that
+        reading comes first and the folder the body may leave stays with the calls after it."""
+        command = 'f() { cd "/etc/$dir"; }; f; touch a'
+        calls = expand_shell_command(command, OTHER_WORK_DIRECTORY, NO_CONFIG_DIRECTORY)
+
+        self.assertEqual(
+            [(call.argv[0], call.cwd) for call in calls],
+            [("f", OTHER_WORK_DIRECTORY), ("cd", OTHER_WORK_DIRECTORY), ("touch", None)],
+        )
+
+    def test_words_through_positional_parameters_are_marked(self) -> None:
+        calls = expand_shell_command('f() { python3 "$1" x; }; f /a/b.py', WORK_DIRECTORY, NO_CONFIG_DIRECTORY)
+        python = [call for call in calls if call.argv[:1] == ["python3"]]
+
+        self.assertEqual([(call.argv, call.forwarded_words) for call in python], [(["python3", "/a/b.py", "x"], {1})])
+
+    def test_command_and_builtin_do_not_run_a_function(self) -> None:
+        """`command f` and `builtin f` look past functions, so a `cd` in `f` does not move the line."""
+        for command in ["f() { cd /etc; }; command f; touch a", "f() { cd /etc; }; builtin f; touch a"]:
+            with self.subTest(command=command):
+                calls = expand_shell_command(command, OTHER_WORK_DIRECTORY, NO_CONFIG_DIRECTORY)
+
+                self.assertEqual([call.cwd for call in calls if call.argv == ["touch", "a"]], [OTHER_WORK_DIRECTORY])
+
+    def test_a_redirection_after_a_definition_applies_at_each_call(self) -> None:
+        calls = expand_shell_command('f() { echo hi; } > "$1"; f /etc/out.log', WORK_DIRECTORY, NO_CONFIG_DIRECTORY)
+
+        self.assertEqual(
+            [call.write_targets for call in calls if call.argv == ["echo", "hi"]],
+            [["/etc/out.log"]],
+        )
+
+    def test_an_alias_beside_a_function_of_its_name_is_not_a_recursion(self) -> None:
+        """Only a function's own name inside its body calls it again; an alias such as `grep --color=auto` beside a
+        `grep` function keeps the reading it had."""
+        definitions = ShellDefinitions({"grep": "grep --color=auto"}, {"grep": 'command grep "$@"'})
+        expander = CommandExpander(definitions, _read_nothing_for, _read_nothing, _read_nothing)
+
+        calls = expander.expand("grep x f", WORK_DIRECTORY, {})
+
+        self.assertEqual([call.argv for call in calls], [["grep", "--color=auto", "x", "f"]])
+
+    def test_scripts_get_the_words_they_are_run_or_sourced_with(self) -> None:
+        with tempfile.TemporaryDirectory() as folder:
+            Path(folder, "run.sh").write_text('#!/bin/sh\ngit "$1"\n', encoding="utf-8")
+            Path(folder, "lib.sh").write_text('git "$2"\n', encoding="utf-8")
+            ran = expand_shell_command("./run.sh push", folder, NO_CONFIG_DIRECTORY)
+            sourced = expand_shell_command("source lib.sh a pull", folder, NO_CONFIG_DIRECTORY)
+
+            self.assertEqual([call.argv for call in ran if call.argv[:1] == ["git"]], [["git", "push"]])
+            self.assertEqual([call.argv for call in sourced if call.argv[:1] == ["git"]], [["git", "pull"]])
+
+    def test_a_definition_runs_its_body_at_the_call_only(self) -> None:
+        command = 'f() { git push "$@"; }; echo start; f origin main'
+        calls = expand_shell_command(command, WORK_DIRECTORY, NO_CONFIG_DIRECTORY)
+
+        self.assertEqual(
+            [call.argv for call in calls],
+            [["echo", "start"], ["f", "origin", "main"], ["git", "push", "origin", "main"]],
+        )
+
+    def test_a_body_with_a_here_document_after_it_keeps_the_word_reading(self) -> None:
+        """The here-document's lines follow the definition's line, so they are not commands of the body."""
+        calls = expand_shell_command("f() { cat <<EOF; }\nhi\nEOF\nf", WORK_DIRECTORY, NO_CONFIG_DIRECTORY)
+
+        self.assertEqual([call.argv for call in calls], [["f"], ["cat"], ["f"]])
+
+    def test_an_alias_that_ends_in_a_definition_still_defines_it(self) -> None:
+        definitions = ShellDefinitions({"x": 'f() { git push "$1"; }'}, {})
+        expander = CommandExpander(definitions, _read_nothing_for, _read_nothing, _read_nothing)
+        calls = expander.expand("x", WORK_DIRECTORY, {})
+
+        self.assertEqual([call.argv for call in calls], [["git", "push", DYNAMIC_PLACEHOLDER]])
+
+
+def _read_nothing(name: str) -> str | None:
+    return None
+
+
+def _read_nothing_for(work_dir: str | None, name: str) -> str | None:
+    return None
 
 
 if __name__ == "__main__":

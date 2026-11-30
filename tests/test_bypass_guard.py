@@ -625,6 +625,8 @@ class GitTest(GuardTestCase):
             [
                 ("git reset --hard", ASK),
                 ("git reset --har", ASK),
+                ("git res* --hard", ASK),
+                ("f() { git $1 --hard; }; f 'res*'", ASK),
                 ("git reset --soft HEAD", PASS),
                 ("git clean -fd", ASK),
                 ("git clean -n", PASS),
@@ -1774,6 +1776,19 @@ class ReplayFindingsTest(GuardTestCase):
                     PASS,
                 ),
                 ('cp a "$(dirname ~/.claude/scripts/commit.py)"; python3 ~/.claude/scripts/commit.py x', ASK),
+                ('for i in 1 2; do python3 ~/.claude/scripts/commit.py "$(cat m)"; done', PASS),
+                (
+                    'for i in 1 2; do python3 ~/.claude/scripts/commit.py x; done; cp a "$(dirname ~/.claude/scripts/commit.py)"',
+                    ASK,
+                ),
+                (
+                    'f() { python3 ~/.claude/scripts/commit.py x; }; f; f; cp a "$(dirname ~/.claude/scripts/commit.py)"',
+                    ASK,
+                ),
+                (
+                    'a() { python3 "$1" x; }; b() { python3 "$1" x; }; c() { a "$1"; b "$1"; }; c ~/.claude/scripts/commit.py; cp a "$(dirname ~/.claude/scripts/commit.py)"',
+                    ASK,
+                ),
                 ('cp a "$UNSET_WORD"; cat ~/.claude/settings.json', ASK),
                 ("awk '{print $5}' f > o; cat ~/.claude/settings.json", PASS),
             ],
