@@ -4,8 +4,10 @@ A world holds a bare repository standing in for the remote, the original
 checkout cloned from it, worktrees for tasks, and a `gh` shim on PATH that
 runs github_double.py against the bare repository. Git runs with a config
 of its own, so the user's global settings and hooks never apply, and the
-session running the tests passes none of its session ids on, so a tool under
-test sees a Claude session only where a test names one.
+session running the tests passes none of its session ids or its Orca folder
+on, so a tool under test sees a Claude session only where a test names one.
+HOME is a folder of the world's own, so no tool reads the desktop app's real
+session records.
 """
 
 from __future__ import annotations
@@ -27,7 +29,10 @@ POLICY_FILE = ".agent-workflow.json"
 BASE = "main"
 PASSED_CHECK = {"__typename": "CheckRun", "name": "checks", "status": "COMPLETED", "conclusion": "SUCCESS"}
 ENCODING = "utf-8"
-SESSION_VARIABLES = ("CLAUDE_CODE_HOST_SESSION_ID", "CLAUDE_CODE_SESSION_ID")
+SESSION_VARIABLES = ("CLAUDE_CODE_HOST_SESSION_ID", "CLAUDE_CODE_SESSION_ID", "ORCA_WORKTREE_ID")
+PULL_HEAD_REF = "refs/pull/{number}/head"
+APP_SUPPORT = Path("Library") / "Application Support" / "Claude"
+RECORDS_FOLDER = APP_SUPPORT / "claude-code-sessions" / "group" / "folder"
 
 
 def record_direct_workflow(checkout: Path) -> None:
@@ -67,6 +72,7 @@ class WorkflowWorld:
         self.remote = self.root / "remote.git"
         self.original = self.root / "original"
         self.state_folder = self.root / "github"
+        self.home = self.root / "home"
         self.environment = self._make_environment()
         self.state_folder.mkdir()
         self._write_shim()
@@ -110,6 +116,7 @@ class WorkflowWorld:
 
     def open_pull_request(self, number: int, branch: str, checkout: Path) -> None:
         self.git(checkout, "push", "-q", "-u", "origin", branch)
+        self.git(self.remote, "update-ref", PULL_HEAD_REF.format(number=number), f"refs/heads/{branch}")
         state = self.load_state()
         state["pulls"][str(number)] = {
             "head": branch,
@@ -204,8 +211,10 @@ class WorkflowWorld:
         }
 
         git_config.write_text("[user]\n\tname = Test\n\temail = test@example.com\n", encoding=ENCODING)
+        self.home.mkdir()
         environment.update(
             {
+                "HOME": str(self.home),
                 "GIT_CONFIG_GLOBAL": str(git_config),
                 "GIT_CONFIG_NOSYSTEM": "1",
                 "GITHUB_DOUBLE_STATE": str(self.state_folder),

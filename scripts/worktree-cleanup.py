@@ -11,7 +11,10 @@ uncommitted or untracked files, ignored files that .agent-workflow.json's
 cleanupIgnored does not list as regenerable, a folder holding its own Git
 repository, whose commits may exist nowhere else, or a process whose working
 folder is inside it other than the calling session and what that session
-started, and until the branch's last commit is integrated:
+started, and in the Orca terminal whose ORCA_WORKTREE_ID names it, since
+that session would lose its folder mid-task; the session that started it
+removes it from outside once it has closed that one. It also refuses until
+the branch's last commit is integrated:
 
   pull-request       a merged pull request's head is the branch's last commit.
                      A squash merge leaves the branch's commits out of the
@@ -59,6 +62,7 @@ from integration_commands import (
     REMOTE,
     CommandError,
     NotReadyError,
+    delete_local_branch,
     git,
     is_ancestor,
     list_worktree_users,
@@ -95,6 +99,8 @@ REPOSITORY_PROBLEM = "folders holding their own Git repository, whose commits ma
 KEPT_PROBLEM = "ignored files that cleanupIgnored does not list as regenerable (its patterns are read from the repository root; write **/<name> for any depth)"
 MAX_SHOWN_PATHS = 5
 PULL_REQUEST_FIELDS = "number,url,headRefOid"
+ORCA_WORKTREE_VARIABLE = "ORCA_WORKTREE_ID"
+ORCA_FOLDER_SEPARATOR = "::"
 
 
 def main(arguments: Sequence[str]) -> int:
@@ -110,6 +116,7 @@ def main(arguments: Sequence[str]) -> int:
             *list_branch_problems(branch),
             *list_file_problems(worktree, policy.cleanup_ignored),
             *list_process_problems(worktree),
+            *list_orca_problems(worktree),
             *([] if options.abandoned else list_integration_problems(worktree, original, policy, branch, tip)),
         ]
 
@@ -204,6 +211,17 @@ def list_process_problems(worktree: Path) -> list[str]:
             return []
 
 
+def list_orca_problems(worktree: Path) -> list[str]:
+    """Orca names the worktree each terminal works in as `<id>::<folder>`; a session removing its own folder was
+    closed partway through (2026-11-26)."""
+    _, separator, folder = os.environ.get(ORCA_WORKTREE_VARIABLE, "").rpartition(ORCA_FOLDER_SEPARATOR)
+
+    if separator and folder and Path(folder).resolve() == worktree:
+        return ["this Orca terminal works in it; the session that started this one removes it after closing it"]
+    else:
+        return []
+
+
 def list_integration_problems(
     worktree: Path,
     original: Path,
@@ -234,7 +252,7 @@ def remove(worktree: Path, original: Path, branch: str, tip: str, abandoned: boo
     if abandoned:
         print(f"Kept the branch {branch} at {tip[:12]}, since the task was abandoned.")
     else:
-        git(original, "update-ref", "-d", BRANCH_REF_PREFIX + branch, tip)
+        delete_local_branch(original, branch, tip)
         print(f"Deleted the local branch {branch}, whose last commit {tip[:12]} is integrated.")
         remove_remote_branch(original, branch, tip)
 

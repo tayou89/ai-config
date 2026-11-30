@@ -221,6 +221,25 @@ class PullRequestCleanupTest(unittest.TestCase):
         self.assertEqual(result.returncode, EXIT_DONE, result.stderr)
         self.assertFalse(worktree.exists())
 
+    def test_an_orca_terminal_leaves_its_own_folder_to_the_session_that_started_it(self) -> None:
+        worktree, _ = self.cleanup_world.make_task(1, "task-a")
+        self.merge(worktree)
+        self.world.environment["ORCA_WORKTREE_ID"] = f"terminal::{worktree}"
+        result = self.cleanup_world.cleanup(worktree)
+
+        self.assertEqual(result.returncode, EXIT_NOT_READY)
+        self.assertIn("this Orca terminal works in it", result.stdout + result.stderr)
+        self.assertTrue(worktree.exists())
+
+    def test_an_orca_terminal_in_another_folder_removes_this_one(self) -> None:
+        worktree, _ = self.cleanup_world.make_task(1, "task-a")
+        self.merge(worktree)
+        self.world.environment["ORCA_WORKTREE_ID"] = f"terminal::{self.world.original}"
+        result = self.cleanup_world.cleanup(worktree)
+
+        self.assertEqual(result.returncode, EXIT_DONE, result.stderr)
+        self.assertFalse(worktree.exists())
+
     def test_a_process_working_in_the_worktree_keeps_it(self) -> None:
         worktree, _ = self.cleanup_world.make_task(1, "task-a")
         self.merge(worktree)

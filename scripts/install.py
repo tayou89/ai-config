@@ -146,6 +146,7 @@ RUNTIME_SCRIPTS = (
     "integration_lock.py",
     "integration_commands.py",
     "pr-merge.py",
+    "branch_sweep.py",
     "local-integrate.py",
     "worktree-cleanup.py",
     "worktree-guard-hook.py",

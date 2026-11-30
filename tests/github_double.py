@@ -12,7 +12,8 @@ GITHUB_DOUBLE_STATE at a folder holding state.json:
      "mergeableSequences": {"1": ["UNKNOWN", "MERGEABLE"]},
      "afterUpdateChecks": [[<entries>], ...],
      "defaultChecks": [<entries for any other head>],
-     "mergeDelaySeconds": 0}
+     "mergeDelaySeconds": 0,
+     "deleteBranchOnMerge": false}
 
 A sequence answers each pull request read with its next item and then keeps
 its last, so a test can show checks that are still running or a conflict
@@ -20,7 +21,10 @@ check GitHub has not finished; afterUpdateChecks becomes the check sequence
 of the head each update-branch makes. Branch tips and the compare answer come from
 the bare repository; a merge really squashes the head onto the base there,
 and update-branch really merges the base into the head, so a test sees both
-branches move exactly as GitHub would. Each call is appended to calls.jsonl.
+branches move exactly as GitHub would. Before each call it points
+refs/pull/<number>/head at each open pull request's head, as GitHub keeps it
+for every pull request, and a merge with deleteBranchOnMerge deletes the head
+branch after that ref holds it. Each call is appended to calls.jsonl.
 The response shapes follow gh 2.103.3 (`gh pr view --json`, the REST compare,
 ref, and update-branch endpoints) as read on 2026-11-13 and 2026-11-17.
 """
@@ -45,6 +49,11 @@ LOCK_FILE = "state.lock"
 REF_PATH = "repos/{owner}/{repo}/git/ref/heads/"
 COMPARE_PATH = "repos/{owner}/{repo}/compare/"
 PULLS_PATH = "repos/{owner}/{repo}/pulls/"
+REPOSITORY_PATH = "repos/{owner}/{repo}"
+AUTO_DELETE_KEY = "deleteBranchOnMerge"
+MERGED_SINCE_PREFIX = "merged:>="
+MERGED_DAY_FORMAT = "%Y-%m-%d"
+PULL_HEAD_REF = "refs/pull/{number}/head"
 UPDATE_BRANCH_SUFFIX = "/update-branch"
 EXPECTED_HEAD_FIELD = "expected_head_sha="
 AFTER_UPDATE_CHECKS = "afterUpdateChecks"
@@ -61,6 +70,7 @@ def main(arguments: Sequence[str]) -> int:
     with open(folder / LOCK_FILE, "a", encoding=ENCODING) as lock:
         fcntl.flock(lock.fileno(), fcntl.LOCK_EX)
         state = json.loads((folder / STATE_FILE).read_text(encoding=ENCODING))
+        update_pull_refs(state)
         code = dispatch(state, list(arguments))
         (folder / STATE_FILE).write_text(json.dumps(state, indent=2), encoding=ENCODING)
         return code
@@ -95,14 +105,31 @@ def view_pull_request(state: dict[str, Any], arguments: list[str]) -> int:
 
 
 def list_pull_requests(state: dict[str, Any], arguments: list[str]) -> int:
-    head = arguments[arguments.index("--head") + 1]
-    wanted_state = arguments[arguments.index("--state") + 1].upper()
+    """Newest first like gh, filtered by --head, --base, --state (open by default), and a --search of
+    "merged:>=<day>", and cut at --limit."""
+    head = read_option(arguments, "--head")
+    base = read_option(arguments, "--base")
+    wanted_state = (read_option(arguments, "--state") or "open").upper()
+    limit = int(read_option(arguments, "--limit") or "30")
+    search = read_option(arguments, "--search") or ""
+    since = search.removeprefix(MERGED_SINCE_PREFIX) if search.startswith(MERGED_SINCE_PREFIX) else ""
     fields = arguments[arguments.index("--json") + 1].split(",")
-    records = [describe_pull_request(state, number) for number in state["pulls"]]
-    matching = [record for record in records if record["headRefName"] == head and record["state"] == wanted_state]
+    records = [describe_pull_request(state, number) for number in sorted(state["pulls"], key=int, reverse=True)]
+    matching = [
+        record
+        for record in records
+        if record["state"] == wanted_state
+        and head in (None, record["headRefName"])
+        and base in (None, record["baseRefName"])
+        and record["mergedAt"] >= since
+    ]
 
-    print(json.dumps([{field: record[field] for field in fields} for record in matching]))
+    print(json.dumps([{field: record[field] for field in fields} for record in matching[:limit]]))
     return 0
+
+
+def read_option(arguments: list[str], name: str) -> str | None:
+    return arguments[arguments.index(name) + 1] if name in arguments else None
 
 
 def merge_pull_request(state: dict[str, Any], arguments: list[str]) -> int:
@@ -119,6 +146,10 @@ def merge_pull_request(state: dict[str, Any], arguments: list[str]) -> int:
         pull["mergeCommit"] = squash_onto_base(state["remote"], pull["base"], pull["head"])
         pull["mergedHead"] = head
         pull["state"] = "MERGED"
+        pull["mergedAt"] = time.strftime(MERGED_DAY_FORMAT, time.gmtime())
+        run_git(state["remote"], ["update-ref", PULL_HEAD_REF.format(number=number), head])
+        if state.get(AUTO_DELETE_KEY, False):
+            run_git(state["remote"], ["update-ref", "-d", f"refs/heads/{pull['head']}", head])
         return 0
 
 
@@ -132,6 +163,9 @@ def answer_api(state: dict[str, Any], path: str, options: list[str]) -> int:
         return 0
     elif path.startswith(PULLS_PATH) and path.endswith(UPDATE_BRANCH_SUFFIX):
         return update_pull_branch(state, path[len(PULLS_PATH) : -len(UPDATE_BRANCH_SUFFIX)], options)
+    elif path == REPOSITORY_PATH and options == ["--jq", ".delete_branch_on_merge"]:
+        print(json.dumps(bool(state.get(AUTO_DELETE_KEY, False))))
+        return 0
     else:
         print(f"github_double: unsupported API path {path}", file=sys.stderr)
         return EXIT_FAILED
@@ -170,6 +204,18 @@ def merge_base_into_head(remote: str, base: str, head: str) -> int:
             return EXIT_FAILED
 
 
+def update_pull_refs(state: dict[str, Any]) -> None:
+    """Point each open pull request's ref at its head branch; a test may list a pull request it never pushed."""
+    for number, pull in state["pulls"].items():
+        if pull["state"] == "OPEN":
+            pull_ref = PULL_HEAD_REF.format(number=number)
+            subprocess.run(
+                ["git", "-C", state["remote"], "update-ref", pull_ref, f"refs/heads/{pull['head']}"],
+                capture_output=True,
+                check=False,
+            )
+
+
 def find_pull_number(state: dict[str, Any], selector: str | None) -> str | None:
     branch = selector or run_git(os.getcwd(), ["symbolic-ref", "--short", "HEAD"])
     numbers = [number for number, pull in state["pulls"].items() if number == branch or pull["head"] == branch]
@@ -192,6 +238,7 @@ def describe_pull_request(state: dict[str, Any], number: str) -> dict[str, Any]:
         "isDraft": pull.get("isDraft", False),
         "mergeable": mergeable,
         "baseRefName": pull["base"],
+        "mergedAt": pull.get("mergedAt") or time.strftime(MERGED_DAY_FORMAT, time.gmtime()),
         "headRefName": pull["head"],
         "headRefOid": head,
         "statusCheckRollup": checks,
