@@ -23,6 +23,11 @@ masking error hides every text field instead. No hook can replace a failed call'
 it was, also for a call made inside a Code Mode script (checked 2026-12-01), and a hook that cannot start lets the
 call through, so the settings also refuse reading the Orca connection files directly.
 
+It also refuses a write that would put masking marks a file does not hold now (Write, Edit, NotebookEdit, and shell
+lines that write `echo` or `printf` words or a program's fed text to a file): inside a Code Mode script the masked
+result is the value the script gets, so a script that rewrote a file it had read saved a regular expression as a mark
+(2026-12-01). Edit, and edit() in a script, work on the file itself and change its other lines safely.
+
 A call this hook cannot finish judging is refused (FAILURE_POLICY, and the settings entry blocks on failure), naming
 only the error's kind, since its message may quote what it read; README "Hooks" says how to recover from a terminal
 when the hook itself breaks.
@@ -33,6 +38,7 @@ from __future__ import annotations
 import os
 import re
 import sys
+from collections import Counter
 from collections.abc import Iterator
 from typing import Any
 
@@ -47,6 +53,7 @@ from hook_failure import (
     run_hook,
 )
 from secret_reads import (
+    MASK_MARK_PATTERN,
     hide_text_fields,
     is_config_name,
     list_certain_secrets,
@@ -56,6 +63,7 @@ from secret_reads import (
     read_file_url_path,
     split_key,
 )
+from shell_command import PIPE_TEXT_COMMANDS, CommandCall
 from tool_calls import FILE_PATH_KEYS, SHELL_TOOLS
 
 _HOOK_NAME = "secret-read-guard-hook"
@@ -67,6 +75,8 @@ _TOOL_RESPONSE_KEY = "tool_response"
 _UPDATED_OUTPUT_KEY = "updatedToolOutput"
 _READ_TOOL = "Read"
 _WRITE_TOOL = "Write"
+_EDIT_TOOL = "Edit"
+_NOTEBOOK_TOOL = "NotebookEdit"
 _GREP_TOOL = "Grep"
 _PATH_KEY = "path"
 _READ_PATH_KEYS = {**FILE_PATH_KEYS, _READ_TOOL: "file_path", "LSP": "filePath"}
@@ -87,6 +97,20 @@ _FAILURE_REASON = (
     "through. Retry it; if it keeps failing, tell the user."
 )
 _MASKING_FAILURE_NOTICE = "[hidden: the secret masking hook failed on this result]"
+_MARK_PATTERN = re.compile(f"{MASK_MARK_PATTERN.pattern}|{re.escape(_MASKING_FAILURE_NOTICE)}")
+_NEW_TEXT_KEYS = {_WRITE_TOOL: "content", _EDIT_TOOL: "new_string", _NOTEBOOK_TOOL: "new_source"}
+_OLD_TEXT_KEY = "old_string"
+_TEXT_ENCODING = "utf-8"
+_DECODE_ERRORS = "replace"
+_MARK_WRITE_START = (
+    "The secret read guard refused this write, since it would put masking marks in place of a file's own text:"
+)
+_MARK_WRITE_ADVICE = (
+    "Tool results in this session come back with secret-looking values masked, also the text a Code Mode script reads "
+    "with file() or a shell command, so writing a read result back replaces those values with the marks. Change only "
+    "the text you mean with Edit, or edit() in a script, which work on the file itself; to write about a mark, describe "
+    "it rather than copy it."
+)
 FAILURE_POLICY = FailurePolicy.blocking_by_error_kind(_HOOK_NAME, Decision.DENY, _FAILURE_REASON)
 
 
@@ -103,9 +127,18 @@ def make_output(hook_input: dict[str, Any]) -> dict[str, Any] | None:
 
 
 def _make_refusal(hook_input: dict[str, Any]) -> dict[str, Any] | None:
-    reads = _list_secret_reads(str(hook_input[TOOL_NAME_KEY]), hook_input[TOOL_INPUT_KEY], hook_input.get(_CWD_KEY))
+    tool_name = str(hook_input[TOOL_NAME_KEY])
+    tool_input = hook_input[TOOL_INPUT_KEY]
+    cwd = hook_input.get(_CWD_KEY)
+    reads = _list_secret_reads(tool_name, tool_input, cwd)
+    mark_writes = _list_mark_writes(tool_name, tool_input, cwd)
 
-    return make_decision(Decision.DENY, [_REFUSAL_START, *reads, _REFUSAL_ADVICE]) if reads else None
+    if reads:
+        return make_decision(Decision.DENY, [_REFUSAL_START, *reads, _REFUSAL_ADVICE])
+    elif mark_writes:
+        return make_decision(Decision.DENY, [_MARK_WRITE_START, *mark_writes, _MARK_WRITE_ADVICE])
+    else:
+        return None
 
 
 def _list_secret_reads(tool_name: str, tool_input: dict[str, Any], cwd: str | None) -> list[str]:
@@ -150,6 +183,63 @@ def _list_input_paths(value: Any, key: str = "") -> Iterator[str]:
         is_path_field = bool(parts) and parts[-1] in _PATH_FIELD_WORDS
 
         yield from ([path] if path.startswith(_PATH_STARTS) or (is_path_field and path) else [])
+
+
+def _list_mark_writes(tool_name: str, tool_input: dict[str, Any], cwd: str | None) -> list[str]:
+    """Writes that would put masking marks a file does not hold now: a read result written back loses the values the
+    masking replaced, and inside a Code Mode script the masked result is the value the script gets, so a script that
+    rewrote a file it had read saved a regular expression as a mark (2026-12-01)."""
+    if tool_name in SHELL_TOOLS:
+        return [line for call in expand_calls(tool_name, tool_input, cwd) for line in _describe_shell_marks(call, cwd)]
+    elif tool_name in _NEW_TEXT_KEYS:
+        return _describe_tool_marks(tool_name, tool_input, cwd)
+    else:
+        return []
+
+
+def _describe_tool_marks(tool_name: str, tool_input: dict[str, Any], cwd: str | None) -> list[str]:
+    """The replaced text is read only when the new text holds a mark."""
+    path = str(tool_input.get(FILE_PATH_KEYS[tool_name]) or "")
+    marks = Counter(_MARK_PATTERN.findall(str(tool_input.get(_NEW_TEXT_KEYS[tool_name]) or "")))
+    replaced = Counter(_MARK_PATTERN.findall(_read_replaced_text(tool_name, tool_input, path, cwd))) if marks else marks
+    count = sum((marks - replaced).values())
+
+    return [_describe_mark_write(path, count)] if count else []
+
+
+def _read_replaced_text(tool_name: str, tool_input: dict[str, Any], path: str, cwd: str | None) -> str:
+    """What the new text replaces: an edit's old text, or the whole file as it is now."""
+    if tool_name == _EDIT_TOOL:
+        return str(tool_input.get(_OLD_TEXT_KEY) or "")
+    else:
+        return _read_current_text(path, cwd)
+
+
+def _describe_shell_marks(call: CommandCall, cwd: str | None) -> list[str]:
+    """The text a call writes from its own line: `echo` and `printf` words, and text fed to the program's input; other
+    programs' words are patterns or code, such as a search for the marks, and pass."""
+    program = os.path.basename(call.argv[0]) if call.argv else ""
+    texts = [*(call.argv[1:] if program in PIPE_TEXT_COMMANDS else []), *call.stdin_texts]
+    count = sum(len(_MARK_PATTERN.findall(text)) for text in texts)
+    folder = call.cwd or cwd or ""
+    paths = [os.path.join(folder, os.path.expanduser(path)) for path in call.list_written_files()]
+
+    return [_describe_mark_write(path, count) for path in paths] if count else []
+
+
+def _read_current_text(path: str, cwd: str | None) -> str:
+    """A new file holds no marks; a file that cannot be read raises, so the call is refused rather than judged."""
+    try:
+        full_path = os.path.join(cwd or "", os.path.expanduser(path))
+
+        with open(full_path, encoding=_TEXT_ENCODING, errors=_DECODE_ERRORS) as current:
+            return current.read()
+    except FileNotFoundError:
+        return ""
+
+
+def _describe_mark_write(path: str, count: int) -> str:
+    return f"{path} would get {count} masking mark(s) it does not hold now"
 
 
 def _make_masked_output(hook_input: dict[str, Any]) -> dict[str, Any] | None:
