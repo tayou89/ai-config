@@ -88,6 +88,11 @@ RUNNERS_PATH = re.compile(r"^repos/\{owner\}/\{repo\}/actions/runners(\?.*)?$")
 FILE_COMMITS_PATH = re.compile(r"^repos/\{owner\}/\{repo\}/commits\?(.*)$")
 HEAD_PULLS_PATH = re.compile(r"^repos/\{owner\}/\{repo\}/commits/([0-9a-f]+)/pulls$")
 ACTIONS_APP = {"slug": "github-actions"}
+HOSTNAME_OPTION = "--hostname"
+GITHUB_HOST = "github.com"
+REPOSITORY_URL_COMMAND = ["repo", "view", "--json", "url", "--jq", ".url"]
+REPOSITORY_URL_KEY = "repositoryUrl"
+API_DELAY_KEY = "apiDelaySeconds"
 AFTER_UPDATE_CANCEL = "afterUpdateCancel"
 CHECKS_WORKFLOW = ".github/workflows/checks.yml"
 LOST_ANSWER = "connection reset before the answer"
@@ -120,8 +125,13 @@ def dispatch(state: dict[str, Any], arguments: list[str]) -> int:
         return list_pull_requests(state, arguments[2:])
     elif arguments[:2] == ["pr", "merge"]:
         return merge_pull_request(state, arguments[2:])
+    elif arguments[:1] == ["api"] and arguments[2:4] == [HOSTNAME_OPTION, GITHUB_HOST]:
+        return answer_api(state, arguments[1], arguments[4:])
     elif arguments[:1] == ["api"]:
         return answer_api(state, arguments[1], arguments[2:])
+    elif arguments == REPOSITORY_URL_COMMAND:
+        print(state.get(REPOSITORY_URL_KEY, f"https://{GITHUB_HOST}/owner/repo"))
+        return EXIT_SUCCESS
     elif arguments[:2] == ["alias", "list"]:
         return EXIT_SUCCESS
     else:
@@ -193,6 +203,7 @@ def merge_pull_request(state: dict[str, Any], arguments: list[str]) -> int:
 
 
 def answer_api(state: dict[str, Any], path: str, options: list[str]) -> int:
+    time.sleep(state.get(API_DELAY_KEY, 0))
     actions_answer = answer_actions_api(state, path, options)
 
     if actions_answer is not None:

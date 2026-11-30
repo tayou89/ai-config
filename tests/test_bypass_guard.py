@@ -14,6 +14,7 @@ import subprocess
 import sys
 import tempfile
 import unittest
+from collections.abc import Callable, Sequence
 from pathlib import Path
 from typing import Any
 from unittest import mock
@@ -23,6 +24,8 @@ from workflow_world import SCRIPTS_DIRECTORY, load_script
 guard = load_script("bypass-guard-hook")
 command_calls = sys.modules["command_calls"]
 command_reading = sys.modules["command_reading"]
+# The judge module the guard imported, so the judgments below are its own types.
+rerun_module = sys.modules[guard.RerunCallJudgment.__module__]
 install = load_script("install")
 HOOK_SCRIPT = SCRIPTS_DIRECTORY / "bypass-guard-hook.py"
 INSTALL_SCRIPT = SCRIPTS_DIRECTORY / "install.py"
@@ -36,6 +39,7 @@ DELETION_CHECK = "deletion"
 ENCODING = "utf-8"
 SESSION_ID = "session-under-test"
 OBSERVING_LINE = "_ENFORCING = False"
+RERUN_REFUSAL = rerun_module.describe_refusal(rerun_module.RerunJudgment(allowed=False, reasons=()))
 ENFORCING_LINE = "_ENFORCING = True"
 SECRET_WORD = "secret-looking-word"
 INSTALLED_PROGRAMS = ("orca",)
@@ -173,6 +177,18 @@ class GuardWorld:
         (folder / name).write_text(name, encoding=ENCODING)
         self.git(folder, "add", name)
         self.git(folder, "commit", "-q", "-m", f"Add {name}")
+
+
+def make_judge(judgment: Any) -> Callable[[str, Sequence[Any], Any], list[Any]]:
+    """A stand-in for the guard's judge that gives every re-run `judgment`, or no judgment at all when it is None."""
+
+    def judge(_command: str, calls: Sequence[Any], _environment: Any) -> list[Any]:
+        if judgment is None:
+            return []
+        else:
+            return [guard.RerunCallJudgment(call, judgment) for call in calls if rerun_module.is_rerun_call(call)]
+
+    return judge
 
 
 class GuardTestCase(unittest.TestCase):
@@ -758,7 +774,6 @@ class GitHubTest(GuardTestCase):
                 ("gh api graphql -f query='query { viewer { login } }'", PASS),
                 ("gh pr merge 1", ASK),
                 ("gh repo delete owner/repo", ASK),
-                ("gh run rerun 1", ASK),
                 ("gh auth token", ASK),
                 ("gh config set editor x", ASK),
                 ("gh api -X POST repos/owner/repo/issues", ASK),
@@ -770,6 +785,30 @@ class GitHubTest(GuardTestCase):
                 ("gh skill install owner/skill --scope=user", DENY),
             ]
         )
+
+    def test_a_rerun_passes_only_when_the_workflow_judge_allows_it(self) -> None:
+        """The judge reads GitHub, so a stand-in decides here; the judge's own cases are in test_workflow_rerun."""
+        allowed = rerun_module.RerunJudgment(allowed=True, reasons=())
+        refused = rerun_module.RerunJudgment(allowed=False, reasons=("the line re-runs more than once",))
+
+        for judgment, expected in ((allowed, PASS), (refused, ASK), (None, ASK)):
+            with self.subTest(judgment=judgment), mock.patch.object(guard, "judge_rerun_calls", make_judge(judgment)):
+                self.assertEqual(self.bash("gh run rerun 1"), expected)
+                self.assertEqual(self.bash("gh run cancel 1"), ASK)
+
+    def test_a_rerun_the_judge_refuses_is_asked_about_with_the_reason(self) -> None:
+        self.make_program(self.world.programs / "gh", b"#!/bin/sh\nexit 1\n")
+
+        for command, reason in (
+            ("gh run rerun 1", "could not read the run"),
+            ("while true; do gh run rerun 1; done", "plain words"),
+        ):
+            with self.subTest(command=command):
+                output = self.judge("Bash", {"command": command}, None, BYPASS)
+
+                self.assertEqual(output[OUTPUT_KEY][DECISION_KEY], ASK)
+                self.assertIn(RERUN_REFUSAL, output[OUTPUT_KEY][REASON_KEY])
+                self.assertIn(reason, output[OUTPUT_KEY][REASON_KEY])
 
 
 class AgentLaunchTest(GuardTestCase):

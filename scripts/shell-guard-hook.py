@@ -124,6 +124,7 @@ from workflow_policy import (
     read_checkout_policy,
     read_original_checkout,
 )
+from workflow_rerun import RerunJudgment, describe_refusal, judge_rerun_calls
 
 FAILURE_POLICY = FailurePolicy.blocking(
     "shell-guard-hook",
@@ -557,7 +558,7 @@ def decide(command: str, cwd: str | None, session_id: str | None = None) -> dict
         Check(functools.partial(find_merge_findings, merge_calls), Decision.DENY, make_git_failure_reason("merge")),
         make_git_check("push", Decision.ASK, functools.partial(find_push_reasons, git_commands, git_environment)),
         make_git_check("push route", Decision.ASK, functools.partial(find_push_route_reasons, calls, git_commands)),
-        make_git_check("GitHub write", Decision.ASK, functools.partial(find_github_write_reasons, calls)),
+        make_git_check("GitHub write", Decision.ASK, functools.partial(find_github_write_reasons, command, calls)),
         make_git_check(
             "unrecorded lines",
             Decision.ASK,
@@ -795,12 +796,33 @@ def is_push_route_setting(name: str) -> bool:
     return bool(PUSH_ROUTE_KEY_PATTERN.match(name) or PUSH_ROUTE_SECTION_PATTERN.match(name))
 
 
-def find_github_write_reasons(calls: list[CommandCall]) -> list[str]:
-    """The merge check already refuses or asks before a merge, so a merge is not asked about twice."""
+def find_github_write_reasons(command: str, calls: list[CommandCall]) -> list[str]:
+    """The merge check already refuses or asks before a merge, so a merge is not asked about twice; a re-run the
+    workflow judge allows passes, since the user decided a re-run that cannot deploy needs no question (2026-12-01)."""
     moves_settings = moves_gh_settings(calls)
-    writing = [call for call in calls if is_github_write(call, moves_settings) and not is_pull_request_merge(call)]
+    reruns = {id(item.call): item.judgment for item in judge_rerun_calls(command, calls, os.environ)}
+    writing = [
+        call
+        for call in calls
+        if is_github_write(call, moves_settings)
+        and not is_pull_request_merge(call)
+        and not is_allowed_rerun(reruns.get(id(call)), moves_settings)
+    ]
 
-    return [describe_call(GITHUB_WRITE_REASON, call) for call in writing]
+    return [describe_github_write(call, reruns.get(id(call))) for call in writing]
+
+
+def is_allowed_rerun(judgment: RerunJudgment | None, moves_settings: bool) -> bool:
+    return judgment is not None and judgment.allowed and not moves_settings
+
+
+def describe_github_write(call: CommandCall, judgment: RerunJudgment | None) -> str:
+    reason = describe_call(GITHUB_WRITE_REASON, call)
+
+    if judgment is None or judgment.allowed:
+        return reason
+    else:
+        return f"{reason}\n{describe_refusal(judgment)}"
 
 
 def moves_gh_settings(calls: list[CommandCall]) -> bool:

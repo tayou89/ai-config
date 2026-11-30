@@ -107,6 +107,7 @@ try:
         parse_git_command,
         read_embedded_tool,
     )
+    from workflow_rerun import RerunCallJudgment, describe_refusal, judge_rerun_calls
 except Exception as error:
     IMPORT_ERROR: Exception | None = error
 else:
@@ -1837,7 +1838,7 @@ def _list_checks(
         "program": (functools.partial(_find_unreadable_program, calls), Decision.ASK),
         "install": (functools.partial(_find_install_or_merge, calls), Decision.ASK),
         "git": (functools.partial(_find_git_risk, calls), Decision.ASK),
-        "gh": (functools.partial(_find_gh_write, calls), Decision.ASK),
+        "gh": (functools.partial(_find_gh_write, command, calls), Decision.ASK),
         "agent": (functools.partial(_find_agent_launch, calls), Decision.ASK),
         "tool": (functools.partial(_find_tool_risk, tool_name, tool_input), Decision.ASK),
         "secret": (
@@ -3047,10 +3048,14 @@ def _run_git(folder: str | None, arguments: list[str], environment: dict[str, st
             return None
 
 
-def _find_gh_write(calls: Sequence[CommandCall]) -> list[Finding]:
+def _find_gh_write(command: str, calls: Sequence[CommandCall]) -> list[Finding]:
+    """A re-run the workflow judge allows passes, since the user decided a re-run that cannot deploy needs no question
+    (2026-12-01)."""
+    reruns = {id(item.call): item for item in judge_rerun_calls(command, calls, os.environ)}
     findings = []
 
     for call in calls:
+        rerun = reruns.get(id(call))
         words = _list_words(call.argv[1:], _GH_GLOBAL_VALUE_OPTIONS) if read_program(call) == _GH_PROGRAM else []
 
         if (
@@ -3061,10 +3066,22 @@ def _find_gh_write(calls: Sequence[CommandCall]) -> list[Finding]:
         ):
             findings.append(Finding(Decision.DENY, _GH_SKILL_REASON.format(command=_describe(call))))
         elif (
-            read_program(call) == _GH_PROGRAM and not is_gh_help_call(call) and not _is_passed_gh(words, call.argv[1:])
+            read_program(call) == _GH_PROGRAM
+            and not is_gh_help_call(call)
+            and not _is_passed_gh(words, call.argv[1:])
+            and not (rerun is not None and rerun.judgment.allowed)
         ):
-            findings.append(Finding(Decision.ASK, _GH_REASON.format(command=_describe(call))))
+            findings.append(Finding(Decision.ASK, _describe_gh_ask(call, rerun)))
     return findings
+
+
+def _describe_gh_ask(call: CommandCall, rerun: RerunCallJudgment | None) -> str:
+    reason = _GH_REASON.format(command=_describe(call))
+
+    if rerun is None:
+        return reason
+    else:
+        return f"{reason}\n{describe_refusal(rerun.judgment)}"
 
 
 def _list_words(arguments: Sequence[str], value_options: frozenset[str]) -> list[str]:

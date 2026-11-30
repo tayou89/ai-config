@@ -48,12 +48,16 @@ import json
 import re
 import subprocess
 import time
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
-from urllib.parse import quote
+from urllib.parse import quote, urlparse
+
+from shell_command import CommandCall
 
 RUN_PATH = "repos/{{owner}}/{{repo}}/actions/runs/{run}"
+JOB_PATH = "repos/{{owner}}/{{repo}}/actions/jobs/{job}"
 REPOSITORY_PATH = "repos/{owner}/{repo}"
 RUNNERS_PATH = "repos/{owner}/{repo}/actions/runners?per_page=1"
 BRANCH_PATH = "repos/{{owner}}/{{repo}}/git/ref/heads/{branch}"
@@ -119,7 +123,29 @@ SHA_FIELD = "sha"
 TYPE_FIELD = "type"
 PERMISSIONS_KEY = "permissions"
 GH_PROGRAM = "gh"
+GIT_PROGRAM = "git"
+API_COMMAND = "api"
+REPOSITORY_URL_COMMAND = ("repo", "view", "--json", "url", "--jq", ".url")
+HOSTNAME_OPTION = "--hostname"
+GITHUB_HOST = "github.com"
 MIN_CALL_SECONDS = 0.5
+# The guards' own limit is 30 seconds (settings.json); a judgment of this repository took 5 to 6 seconds (2026-12-01).
+GUARD_SECONDS = 8
+RERUN_COMMAND = (GH_PROGRAM, "run", "rerun")
+JOB_OPTIONS = frozenset({"--job", "-j"})
+DEBUG_SWITCH = "--debug"
+DEBUG_SWITCHES = frozenset({DEBUG_SWITCH, "-d"})
+FAILED_SWITCH = "--failed"
+OPTION_PREFIX = "-"
+ID_PATTERN = re.compile(r"[1-9][0-9]*")
+PLAIN_RERUN_LINE = re.compile(r"[ \t]*gh[ \t]+run[ \t]+rerun(?:[ \t]+[A-Za-z0-9-]+)*[ \t]*")
+GITHUB_TARGET_VARIABLES = ("GH_REPO", "GH_HOST")
+ASK_BEFORE_PUSH_KEY = "shellGuard.askBeforePush"
+GIT_CONFIG_UNSET_EXIT = 1
+GIT_TRUE = "true"
+RUN_ID_FIELD = "run_id"
+CHECK_FAILED_REASON = "the re-run check failed: {error}"
+REFUSAL_TEXT = "배포할 수 없는 작업인지 확인하지 못한 까닭: {reasons}"
 
 
 @dataclass(frozen=True)
@@ -136,21 +162,237 @@ class _Line:
     raw: str
 
 
+@dataclass(frozen=True)
+class RerunCallJudgment:
+    call: CommandCall
+    judgment: RerunJudgment
+
+
+@dataclass(frozen=True)
+class _RerunTarget:
+    number: str
+    is_job: bool
+
+
+@dataclass(frozen=True)
+class _GitHub:
+    """`host_options` is empty where the caller reads from gh's default server."""
+
+    cwd: Path
+    deadline: float
+    host_options: tuple[str, ...]
+
+
 class _ReadError(Exception):
     """GitHub could not be read in time, or answered in a shape this module does not know."""
 
 
-def judge_rerun(run_id: str, cwd: Path, deadline: float) -> RerunJudgment:
-    """Whether re-running this run of the repository at `cwd` cannot deploy; never raises, since the guards call it."""
+class _CommandError(Exception):
+    """The command's words do not name one run in a form this module reads whole."""
+
+
+def judge_rerun_calls(
+    command: str,
+    calls: Sequence[CommandCall],
+    environment: Mapping[str, str],
+) -> list[RerunCallJudgment]:
+    """A judgment for each `gh run rerun` call of `command`, which a guard lets through without asking only when it
+    allows; `environment` is the one the line runs in. Never raises: a failure leaves the calls without a judgment,
+    which the guards ask about, since the bypass guard lets a line through when the guard itself fails."""
     try:
-        reasons = _list_rerun_problems(run_id, cwd, deadline)
+        reruns = [call for call in calls if is_rerun_call(call)]
+        deadline = time.monotonic() + GUARD_SECONDS
+
+        return [
+            RerunCallJudgment(call, _judge_line_rerun(command, calls, call, environment, deadline)) for call in reruns
+        ]
+    except Exception:
+        return []
+
+
+def is_rerun_call(call: CommandCall) -> bool:
+    return tuple(call.argv[: len(RERUN_COMMAND)]) == RERUN_COMMAND
+
+
+def describe_refusal(judgment: RerunJudgment) -> str:
+    return REFUSAL_TEXT.format(reasons="; ".join(judgment.reasons))
+
+
+def _judge_line_rerun(
+    command: str,
+    calls: Sequence[CommandCall],
+    call: CommandCall,
+    environment: Mapping[str, str],
+    deadline: float,
+) -> RerunJudgment:
+    problems = _list_line_problems(command, calls, environment)
+
+    if problems:
+        return _make_refusal(problems)
+    else:
+        return judge_rerun_call(call, deadline)
+
+
+def judge_rerun_call(call: CommandCall, deadline: float) -> RerunJudgment:
+    """Judged on the run it names in the repository gh finds from its folder; never raises."""
+    try:
+        target = _read_rerun_target(call.argv[len(RERUN_COMMAND) :])
+
+        if call.cwd is None:
+            return _make_refusal(["the folder it runs in is not known"])
+        elif _is_asked_before_push(call.cwd, deadline):
+            return _make_refusal([f"the repository asks before each push ({ASK_BEFORE_PUSH_KEY})"])
+        else:
+            return _judge_target(target, Path(call.cwd), deadline)
+    except _CommandError as error:
+        return _make_refusal([str(error)])
+    except _ReadError as error:
+        return _make_refusal([f"could not read the run on GitHub: {error}"])
+    except Exception as error:
+        # A guard lets a call through when the guard itself fails, so any failure here must become a refusal.
+        return _make_refusal([CHECK_FAILED_REASON.format(error=repr(error))])
+
+
+def _list_line_problems(command: str, calls: Sequence[CommandCall], environment: Mapping[str, str]) -> list[str]:
+    """Only a line that is the re-run alone, in plain words, is judged: a loop, a wrapper such as `env` or `sudo`, a
+    function, or a variable set earlier in the line changes how often, as whom, or where gh runs, which the expanded
+    calls do not keep (outside review, 2026-12-01)."""
+    named = [name for name in GITHUB_TARGET_VARIABLES if environment.get(name)]
+    problems = [
+        (not PLAIN_RERUN_LINE.fullmatch(command), "the line is more than one re-run in plain words"),
+        (len(calls) != 1 or calls[0].argv != command.split(), "the shell would run other words than the line's"),
+        (bool(named), f"{', '.join(named)} points gh at another repository"),
+    ]
+
+    return [text for applies, text in problems if applies]
+
+
+def _read_rerun_target(arguments: Sequence[str]) -> _RerunTarget:
+    """The run or job the words name, in the forms `<run>`, `--job <job>` or `-j <job>` (which gh prefers to a run),
+    with `--failed` and `--debug` at most once each; any other word or a repeat is not read."""
+    positionals: list[str] = []
+    jobs: list[str] = []
+    switches: list[str] = []
+    takes_job = False
+
+    for argument in arguments:
+        if takes_job:
+            jobs.append(argument)
+            takes_job = False
+        elif argument in JOB_OPTIONS:
+            takes_job = True
+        elif argument == FAILED_SWITCH or argument in DEBUG_SWITCHES:
+            switches.append(FAILED_SWITCH if argument == FAILED_SWITCH else DEBUG_SWITCH)
+        elif argument.startswith(OPTION_PREFIX):
+            raise _CommandError(f"it has an option this check does not read: {argument}")
+        else:
+            positionals.append(argument)
+    return _make_rerun_target(positionals, jobs, switches, takes_job)
+
+
+def _make_rerun_target(positionals: list[str], jobs: list[str], switches: list[str], takes_job: bool) -> _RerunTarget:
+    ids = [*positionals, *jobs]
+
+    if takes_job:
+        raise _CommandError("its job option has no value")
+    elif len(positionals) > 1 or len(jobs) > 1 or len(switches) != len(set(switches)):
+        raise _CommandError("it repeats a run, a job, or an option")
+    elif not ids:
+        raise _CommandError("it names no run, so gh would ask which one")
+    elif not all(ID_PATTERN.fullmatch(value) for value in ids):
+        raise _CommandError(f"a run or job is not a number: {' '.join(ids)}")
+    elif jobs:
+        return _RerunTarget(number=jobs[0], is_job=True)
+    else:
+        return _RerunTarget(number=positionals[0], is_job=False)
+
+
+def _is_asked_before_push(folder: str, deadline: float) -> bool:
+    """Whether the checkout sets `shellGuard.askBeforePush`, which marks a repository whose pushes deploy."""
+    seconds = deadline - time.monotonic()
+
+    if seconds < MIN_CALL_SECONDS:
+        raise _ReadError("the time for reading the checkout ran out")
+    else:
+        try:
+            result = subprocess.run(
+                [GIT_PROGRAM, "-C", folder, "config", "--bool", "--get", ASK_BEFORE_PUSH_KEY],
+                stdin=subprocess.DEVNULL,
+                capture_output=True,
+                text=True,
+                encoding=ENCODING,
+                timeout=seconds,
+                check=False,
+            )
+        except (OSError, subprocess.TimeoutExpired) as error:
+            raise _ReadError(f"git config {ASK_BEFORE_PUSH_KEY}: {error}") from error
+        if result.returncode == 0:
+            return result.stdout.strip() == GIT_TRUE
+        elif result.returncode == GIT_CONFIG_UNSET_EXIT:
+            return False
+        else:
+            raise _ReadError(f"git config {ASK_BEFORE_PUSH_KEY} failed: {result.stderr.strip()[:200]}")
+
+
+def _judge_target(target: _RerunTarget, cwd: Path, deadline: float) -> RerunJudgment:
+    """`gh api` reads from the server gh is signed in to by default while `gh run rerun` goes to the repository's own
+    server (gh 2.103.3, outside review, 2026-12-01), so every read names the repository's server."""
+    host = _read_repository_host(_GitHub(cwd=cwd, deadline=deadline, host_options=()))
+
+    if host == GITHUB_HOST:
+        github = _GitHub(cwd=cwd, deadline=deadline, host_options=(HOSTNAME_OPTION, host))
+
+        return _judge_run(_read_target_run(target, github), github)
+    else:
+        return _make_refusal([f"the repository is on {host}, not {GITHUB_HOST}"])
+
+
+def _read_repository_host(github: _GitHub) -> str:
+    url = _run_gh(REPOSITORY_URL_COMMAND, github).strip()
+    host = urlparse(url).hostname
+
+    if host:
+        return host
+    else:
+        raise _ReadError(f"gh named no server for the repository: {url[:200]}")
+
+
+def _read_target_run(target: _RerunTarget, github: _GitHub) -> str:
+    if target.is_job:
+        return _read_job_run(target.number, github)
+    else:
+        return target.number
+
+
+def _read_job_run(job_id: str, github: _GitHub) -> str:
+    run_id = _read_object(JOB_PATH.format(job=job_id), github).get(RUN_ID_FIELD)
+
+    if isinstance(run_id, int) and not isinstance(run_id, bool):
+        return str(run_id)
+    else:
+        raise _ReadError(f"job {job_id} names no run")
+
+
+def _make_refusal(reasons: Sequence[str]) -> RerunJudgment:
+    return RerunJudgment(allowed=False, reasons=tuple(reasons))
+
+
+def judge_rerun(run_id: str, cwd: Path, deadline: float) -> RerunJudgment:
+    """Whether re-running this run of the repository gh finds at `cwd` cannot deploy, read from gh's default server as
+    pr-merge's own re-run request is sent; never raises."""
+    return _judge_run(run_id, _GitHub(cwd=cwd, deadline=deadline, host_options=()))
+
+
+def _judge_run(run_id: str, github: _GitHub) -> RerunJudgment:
+    try:
+        reasons = _list_rerun_problems(run_id, github)
 
         return RerunJudgment(allowed=not reasons, reasons=tuple(reasons))
     except _ReadError as error:
-        return RerunJudgment(allowed=False, reasons=(f"could not read the workflows on GitHub: {error}",))
+        return _make_refusal([f"could not read the workflows on GitHub: {error}"])
     except Exception as error:
         # A guard lets a call through when the guard itself fails, so any failure here must become a refusal.
-        return RerunJudgment(allowed=False, reasons=(f"the re-run check failed: {error!r}",))
+        return _make_refusal([CHECK_FAILED_REASON.format(error=repr(error))])
 
 
 def find_shape_problems(text: str) -> list[str]:
@@ -164,14 +406,14 @@ def find_shape_problems(text: str) -> list[str]:
         return [*_list_trigger_problems(lines), *_list_permission_problems(lines), *_list_job_problems(lines)]
 
 
-def _list_rerun_problems(run_id: str, cwd: Path, deadline: float) -> list[str]:
-    run = _read_object(RUN_PATH.format(run=run_id), cwd, deadline)
+def _list_rerun_problems(run_id: str, github: _GitHub) -> list[str]:
+    run = _read_object(RUN_PATH.format(run=run_id), github)
     workflow_path = _read_text_field(run, PATH_FIELD)
     head = _read_text_field(run, HEAD_FIELD)
-    repository = _read_object(REPOSITORY_PATH, cwd, deadline)
+    repository = _read_object(REPOSITORY_PATH, github)
     branch = _read_text_field(repository, "default_branch")
-    tip = _read_text_field(_read_object(BRANCH_PATH.format(branch=branch), cwd, deadline).get("object"), SHA_FIELD)
-    files = _read_workflow_files(tip, cwd, deadline)
+    tip = _read_text_field(_read_object(BRANCH_PATH.format(branch=branch), github).get("object"), SHA_FIELD)
+    files = _read_workflow_files(tip, github)
     shape_problems = [
         f"{path}: {problem}" for path, text in sorted(files.items()) for problem in find_shape_problems(text)
     ]
@@ -180,23 +422,23 @@ def _list_rerun_problems(run_id: str, cwd: Path, deadline: float) -> list[str]:
         return shape_problems
     elif workflow_path not in files:
         return [f"{workflow_path} is not one of the workflows on {branch}"]
-    elif _read_file(workflow_path, head, cwd, deadline) != files[workflow_path]:
+    elif _read_file(workflow_path, head, github) != files[workflow_path]:
         return [f"{workflow_path} at the run's commit differs from {branch}, so the file that ran is not known"]
     else:
         return [
-            *_list_runner_problems(repository, cwd, deadline),
-            *_list_merge_problems(run, workflow_path, branch, cwd, deadline),
+            *_list_runner_problems(repository, github),
+            *_list_merge_problems(run, workflow_path, branch, github),
         ]
 
 
-def _list_runner_problems(repository: dict[str, Any], cwd: Path, deadline: float) -> list[str]:
+def _list_runner_problems(repository: dict[str, Any], github: _GitHub) -> list[str]:
     """A self-hosted runner may carry any label, so labels vouch for GitHub's machines only where none is registered."""
     owner = repository.get("owner")
 
     if not isinstance(owner, dict) or owner.get("type") != USER_OWNER:
         return ["an organization owns the repository, and its own runners are not listed here"]
     else:
-        count = _read_object(RUNNERS_PATH, cwd, deadline).get("total_count")
+        count = _read_object(RUNNERS_PATH, github).get("total_count")
 
         if count == 0:
             return []
@@ -210,8 +452,7 @@ def _list_merge_problems(
     run: dict[str, Any],
     workflow_path: str,
     branch: str,
-    cwd: Path,
-    deadline: float,
+    github: _GitHub,
 ) -> list[str]:
     """A pull request's run uses the workflow file of its merge with the base, whose commit the run does not record.
 
@@ -223,13 +464,13 @@ def _list_merge_problems(
 
     if run.get("event") != PULL_REQUEST_EVENT:
         return []
-    elif _read_pull_request_bases(head, cwd, deadline) != {branch}:
+    elif _read_pull_request_bases(head, github) != {branch}:
         return [f"the run's pull request does not target only {branch}"]
     else:
         commits_path = FILE_COMMITS_PATH.format(branch=quote(branch, safe=""), path=quote(workflow_path))
-        commits = _read_api(commits_path, cwd, deadline)
+        commits = _read_api(commits_path, github)
         change = _read_text_field(_read_only_entry(commits), SHA_FIELD)
-        status = _read_text_field(_read_object(COMPARE_PATH.format(base=change, head=head), cwd, deadline), "status")
+        status = _read_text_field(_read_object(COMPARE_PATH.format(base=change, head=head), github), "status")
 
         if status in ANCESTOR_STATUSES:
             return []
@@ -237,8 +478,8 @@ def _list_merge_problems(
             return [f"{workflow_path} changed on {branch} after the run's commit branched off, so what ran is not known"]
 
 
-def _read_pull_request_bases(head: str, cwd: Path, deadline: float) -> set[str]:
-    pulls = _read_api(HEAD_PULLS_PATH.format(head=head), cwd, deadline)
+def _read_pull_request_bases(head: str, github: _GitHub) -> set[str]:
+    pulls = _read_api(HEAD_PULLS_PATH.format(head=head), github)
 
     if isinstance(pulls, list) and pulls:
         return {_read_text_field(_read_dict(pull).get("base"), "ref") for pull in pulls}
@@ -253,8 +494,8 @@ def _read_only_entry(data: Any) -> Any:
         raise _ReadError("GitHub did not list one commit")
 
 
-def _read_workflow_files(ref: str, cwd: Path, deadline: float) -> dict[str, str]:
-    listing = _read_api(CONTENTS_PATH.format(path=WORKFLOWS_FOLDER, ref=ref), cwd, deadline)
+def _read_workflow_files(ref: str, github: _GitHub) -> dict[str, str]:
+    listing = _read_api(CONTENTS_PATH.format(path=WORKFLOWS_FOLDER, ref=ref), github)
 
     if not isinstance(listing, list):
         raise _ReadError(f"the {WORKFLOWS_FOLDER} listing is not a list")
@@ -264,7 +505,7 @@ def _read_workflow_files(ref: str, cwd: Path, deadline: float) -> dict[str, str]
         if len(paths) > MAX_WORKFLOW_FILES:
             raise _ReadError(f"{len(paths)} workflow files is more than {MAX_WORKFLOW_FILES}")
         else:
-            return {path: _read_file(path, ref, cwd, deadline) for path in paths}
+            return {path: _read_file(path, ref, github) for path in paths}
 
 
 def _read_workflow_path(entry: Any) -> str:
@@ -280,8 +521,8 @@ def _read_workflow_path(entry: Any) -> str:
         raise _ReadError(f"{path} is a {kind}, not a file")
 
 
-def _read_file(path: str, ref: str, cwd: Path, deadline: float) -> str:
-    answer = _read_object(CONTENTS_PATH.format(path=path, ref=ref), cwd, deadline)
+def _read_file(path: str, ref: str, github: _GitHub) -> str:
+    answer = _read_object(CONTENTS_PATH.format(path=path, ref=ref), github)
 
     if answer.get("encoding") != BASE64_ENCODING:
         raise _ReadError(f"{path} did not come as base64")
@@ -292,8 +533,8 @@ def _read_file(path: str, ref: str, cwd: Path, deadline: float) -> str:
             raise _ReadError(f"{path} could not be decoded: {error}") from error
 
 
-def _read_object(path: str, cwd: Path, deadline: float) -> dict[str, Any]:
-    return _read_dict(_read_api(path, cwd, deadline))
+def _read_object(path: str, github: _GitHub) -> dict[str, Any]:
+    return _read_dict(_read_api(path, github))
 
 
 def _read_dict(data: Any) -> dict[str, Any]:
@@ -312,16 +553,21 @@ def _read_text_field(data: Any, field: str) -> str:
         raise _ReadError(f"the answer has no {field}")
 
 
-def _read_api(path: str, cwd: Path, deadline: float) -> Any:
-    seconds = deadline - time.monotonic()
+def _read_api(path: str, github: _GitHub) -> Any:
+    return _parse_json(path, _run_gh([API_COMMAND, path, *github.host_options], github))
+
+
+def _run_gh(arguments: Sequence[str], github: _GitHub) -> str:
+    seconds = github.deadline - time.monotonic()
+    command = " ".join([GH_PROGRAM, *arguments])
 
     if seconds < MIN_CALL_SECONDS:
         raise _ReadError("the time for reading GitHub ran out")
     else:
         try:
             result = subprocess.run(
-                [GH_PROGRAM, "api", path],
-                cwd=cwd,
+                [GH_PROGRAM, *arguments],
+                cwd=github.cwd,
                 stdin=subprocess.DEVNULL,
                 capture_output=True,
                 text=True,
@@ -330,11 +576,11 @@ def _read_api(path: str, cwd: Path, deadline: float) -> Any:
                 check=False,
             )
         except (OSError, subprocess.TimeoutExpired) as error:
-            raise _ReadError(f"gh api {path}: {error}") from error
+            raise _ReadError(f"{command}: {error}") from error
         if result.returncode == 0:
-            return _parse_json(path, result.stdout)
+            return result.stdout
         else:
-            raise _ReadError(f"gh api {path} failed: {result.stderr.strip()[:200]}")
+            raise _ReadError(f"{command} failed: {result.stderr.strip()[:200]}")
 
 
 def _parse_json(path: str, text: str) -> Any:
