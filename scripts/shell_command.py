@@ -143,6 +143,12 @@ SUDO_OPTIONS_WITH_ARGUMENT = frozenset({
     "--user", "--group", "--host", "--prompt", "--close-from", "--chdir",
     "--chroot", "--role", "--type", "--other-user", "--command-timeout",
 })
+EXEC_NAME = "exec"
+EXEC_PROGRAM_NAME_OPTION = "-a"
+PROGRAM_NAME_VARIABLE = "ARGV0"
+CLAUDE_CODE_LINK = "~/.local/bin/claude"
+CLAUDE_CODE_VERSIONS = "~/.local/share/claude/versions"
+EMBEDDED_TOOLS = {"bfs": "find", "ugrep": "ugrep"}
 WRAPPER_OPTIONS_WITH_ARGUMENT = {
     "nohup": frozenset(),
     "builtin": frozenset(),
@@ -152,7 +158,7 @@ WRAPPER_OPTIONS_WITH_ARGUMENT = {
     "unbuffer": frozenset(),
     "arch": frozenset(),
     "command": frozenset(),
-    "exec": frozenset({"-a"}),
+    EXEC_NAME: frozenset({EXEC_PROGRAM_NAME_OPTION}),
     "nice": frozenset({"-n", "--adjustment"}),
     "caffeinate": frozenset({"-t", "-w"}),
     "stdbuf": frozenset({"-i", "-o", "-e"}),
@@ -167,8 +173,10 @@ TIMEOUT_NAMES = frozenset({"timeout", "gtimeout"})
 TIMEOUT_OPTIONS_WITH_ARGUMENT = frozenset({"-s", "--signal", "-k", "--kill-after"})
 ENV_OPTIONS_WITH_ARGUMENT = frozenset({"-u", "--unset", "-P"})
 ENV_DIRECTORY_OPTIONS = frozenset({"-C", "--chdir"})
-ENV_SPLIT_OPTIONS = frozenset({"-S", "--split-string"})
+ENV_SHORT_SPLIT_OPTION = "-S"
+ENV_SPLIT_OPTIONS = frozenset({ENV_SHORT_SPLIT_OPTION, "--split-string"})
 ENV_IGNORE_ENVIRONMENT = "-"
+ENV_VARIABLE_START = "${"
 ENV_ALL_OPTIONS_WITH_ARGUMENT = ENV_OPTIONS_WITH_ARGUMENT | ENV_DIRECTORY_OPTIONS | ENV_SPLIT_OPTIONS
 XARGS_OPTIONS_WITH_ARGUMENT = frozenset({
     "-I", "-J", "-n", "-P", "-L", "-d", "-s", "-E", "-a", "-R", "-S",
@@ -1029,7 +1037,7 @@ class CommandExpander:
         state: _ExpansionState,
     ) -> list[CommandCall]:
         name = arguments[0]
-        base = os.path.basename(name.text)
+        base = read_embedded_tool(name.text, assignments) or os.path.basename(name.text)
         handler = self._handlers.get(base)
 
         if self._is_reserved(name, RESERVED_LEADING_WORDS) or self._is_reserved(name, RESERVED_CLOSING_WORDS):
@@ -1096,6 +1104,7 @@ class CommandExpander:
         end = _find_options_end(arguments, options_with_argument)
         work_dir = state.cwd
         lookup_only = False
+        program_names: list[tuple[str, str]] = []
 
         for index in range(1, end):
             option, _, inline_value = arguments[index].text.partition("=")
@@ -1103,11 +1112,15 @@ class CommandExpander:
             lookup_only = lookup_only or (name == "command" and option in COMMAND_LOOKUP_OPTIONS)
             if option in WRAPPER_DIRECTORY_OPTIONS and name == "sudo":
                 work_dir = _option_directory(arguments, index, inline_value, work_dir)
+            if name == EXEC_NAME and option == EXEC_PROGRAM_NAME_OPTION and index + 1 < end:
+                program_names = [(PROGRAM_NAME_VARIABLE, arguments[index + 1].text)]
         rest = arguments[_skip_option_end(arguments, end):]
         if lookup_only or not rest:
             return []
         else:
-            return self._expand_arguments(rest, assignments, stdin_texts, dataclasses.replace(state, cwd=work_dir))
+            child = dataclasses.replace(state, cwd=work_dir)
+
+            return self._expand_arguments(rest, [*assignments, *program_names], stdin_texts, child)
 
     def _expand_timeout(
         self,
@@ -1131,16 +1144,23 @@ class CommandExpander:
         end = _find_options_end(arguments, ENV_ALL_OPTIONS_WITH_ARGUMENT, ENV_IGNORE_ENVIRONMENT)
         work_dir = state.cwd
         split_text = ""
+        split_dynamic = False
 
         for index in range(1, end):
-            option, _, inline_value = arguments[index].text.partition("=")
+            text = arguments[index].text
+            option, _, inline_value = text.partition("=")
 
             if option in ENV_DIRECTORY_OPTIONS:
                 work_dir = _option_directory(arguments, index, inline_value, work_dir)
             elif option in ENV_SPLIT_OPTIONS:
+                source = index if inline_value else index + 1
                 split_text = inline_value or _text_at(arguments, index + 1)
+                split_dynamic = source < len(arguments) and arguments[source].dynamic
+            elif text.startswith(ENV_SHORT_SPLIT_OPTION) and len(text) > len(ENV_SHORT_SPLIT_OPTION):
+                split_text = text[len(ENV_SHORT_SPLIT_OPTION) :]
+                split_dynamic = arguments[index].dynamic
         rest = arguments[_skip_option_end(arguments, end):]
-        words = [*_make_split_arguments(split_text, False), *rest]
+        words = [*_make_env_split_arguments(split_text, split_dynamic), *rest]
         count = _count_leading_assignments([word.text for word in words])
         given = [*assignments, *(_split_assignment(word.text) for word in words[:count])]
         variables = {**state.variables, **state.command_variables, **dict(map(_split_assigned_argument, words[:count]))}
@@ -1635,6 +1655,23 @@ class CommandExpander:
 
 
 
+def read_embedded_tool(program: str, assignments: Sequence[tuple[str, str]]) -> str:
+    """The tool Claude Code's own program runs as when started under a tool's name, as the shell functions it puts in
+    place of `find` and `grep` start it with `ARGV0=bfs` or `ARGV0=ugrep` (shell snapshot, read 2026-11-30), or ""
+    for any other call."""
+    tool = dict(assignments).get(PROGRAM_NAME_VARIABLE, "")
+
+    return EMBEDDED_TOOLS.get(tool, "") if _is_claude_code_program(program) else ""
+
+
+def _is_claude_code_program(word: str) -> bool:
+    path = os.path.expanduser(word)
+
+    return path == os.path.expanduser(CLAUDE_CODE_LINK) or os.path.dirname(path) == os.path.expanduser(
+        CLAUDE_CODE_VERSIONS,
+    )
+
+
 def find_script_index(argv: list[str], script_name: str) -> int:
     """Where a call names a script, run directly or by a Python interpreter with only options before it, or -1."""
     names = [os.path.basename(argument) for argument in argv]
@@ -1690,9 +1727,12 @@ def expand_shell_command(
     cwd: str | None,
     config_directory: Path,
     environment: Mapping[str, str] | None = None,
+    read_file: Callable[[str], str | None] | None = None,
 ) -> list[CommandCall]:
-    """The calls a command line may run, with the user's shell aliases and functions and git aliases followed."""
-    expander = CommandExpander(load_shell_definitions(config_directory), read_git_alias, read_gh_alias, read_text_file)
+    """The calls a command line may run, with the user's shell aliases and functions and git aliases followed, reading
+    each script it runs with `read_file` (`read_text_file` when none is given)."""
+    definitions = load_shell_definitions(config_directory)
+    expander = CommandExpander(definitions, read_git_alias, read_gh_alias, read_file or read_text_file)
 
     return expander.expand(command, cwd, environment)
 
@@ -2104,6 +2144,18 @@ def _make_hidden_argument() -> _Argument:
 def _make_split_arguments(text: str, dynamic: bool) -> list[_Argument]:
     """The words an unquoted text splits into, each known only when it runs when the text is."""
     return [_Argument(word, False, dynamic, word) for word in _split_words(text)]
+
+
+def _make_env_split_arguments(text: str, dynamic: bool) -> list[_Argument]:
+    """The words `env -S` splits its text into, also given attached as `-S'...'`: env fills in `${NAME}` itself
+    when it runs, so a word holding one is known only then (`man env`, macOS, read 2026-11-30; review of the code,
+    2026-11-30)."""
+    arguments = _make_split_arguments(text, dynamic)
+
+    return [
+        dataclasses.replace(argument, dynamic=argument.dynamic or ENV_VARIABLE_START in argument.text)
+        for argument in arguments
+    ]
 
 
 def _split_assigned_argument(argument: _Argument) -> tuple[str, _Argument]:
