@@ -131,8 +131,8 @@ FAILURE_POLICY = FailurePolicy.blocking(
     "The shell guard could not analyze this command ({error}), so it refuses it rather than let a commit, a push, a merge, or a production run through unchecked. Retry it or split it; if every command is refused, tell the user, since the README's Hooks section (failure handling) says how to repair the guard from a terminal.",
 )
 GIT_CHECK_FAILURE_REASON = "The shell guard could not finish its {check} check ({{error}}), so it refuses this command rather than let it through unchecked. Retry it; if it keeps failing, tell the user."
-SESSION_START_CHECK_FAILURE_REASON = "The shell guard could not finish its session-start check ({error}). Approve only if this command does not start a Claude session in Orca, or the first line of its --prompt marks this session as its starter."
-PRODUCTION_CHECK_FAILURE_REASON = "The shell guard could not finish its production-mode check ({error}). Approve only if this command does not start an application in production, staging, or live mode."
+SESSION_START_CHECK_FAILURE_REASON = "셸 감시가 세션 시작 검사를 끝내지 못했습니다({error}). 이 명령이 Orca에서 Claude 세션을 시작하지 않거나, --prompt 첫 줄에 이 세션이 시작했다고 적혀 있을 때만 승인해 주세요."
+PRODUCTION_CHECK_FAILURE_REASON = "셸 감시가 운영 모드 검사를 끝내지 못했습니다({error}). 이 명령이 운영 환경이나 배포 전 시험 환경에서 애플리케이션을 띄우지 않을 때만 승인해 주세요."
 TERMINAL_TOOL = "mcp__terminal__run_in_terminal"
 CONFIG_DIRECTORY_VARIABLE = "CLAUDE_CONFIG_DIR"
 DEFAULT_CONFIG_DIRECTORY = "~/.claude"
@@ -163,15 +163,13 @@ DYNAMIC_FILES_REASON = (
 INCLUDE_UNRECORDED_REASON = (
     "이 커밋에는 쓰기 기록으로는 이 세션이 썼다고 확인되지 않은 줄이 함께 들어갑니다. "
     "아래 줄이 이 커밋에 들어가도 되면 승인해 주세요. 거절하시면 세션이 그 파일을 빼고 커밋합니다.\n"
-    "{lines}\n명령: {command}{origin}"
+    "{lines}\n명령: {command}{korean_origin}"
 )
 INCLUDE_OFFER_UNKNOWN = "the dialog cannot keep what this call would commit of {paths}, since its session, repository, or index is not known before it runs"
 INCLUDE_LINES_MORE = "  … 그 밖에 {count}줄"
-PUSH_REASON = "This push needs your approval because it {risks}: {command}{origin}."
+PUSH_REASON = "이 올리기(push)는 다음 까닭으로 승인이 필요합니다: {risks}.\n명령: {command}{korean_origin}"
 PRODUCTION_REASON = (
-    "This starts an application in production, staging, or live mode "
-    "({trigger}): {command}{origin}. Approve only after checking which "
-    "config and endpoints it loads."
+    "이 명령에서 운영 환경이나 배포 전 시험 환경을 가리키는 값({trigger})을 찾았습니다. 어떤 환경에 접속하고 무엇을 실행하는지 확인한 뒤 승인해 주세요.\n명령: {command}{korean_origin}"
 )
 STARTER_LINE_REASON = (
     "This starts a Claude session in Orca, which keeps no record of which session started it, so "
@@ -200,38 +198,36 @@ MERGE_TOOL_REASON = (
     "contains the current base branch and its required checks passed: {command}{origin}."
 )
 MERGE_APPROVAL_REASON = (
-    "This merges a pull request in a repository that records no guarded pull-request "
-    "workflow, so it needs your approval: {command}{origin}."
+    "이 명령은 변경 요청(PR)을 합칠 수 있는데, 이 명령에 맞는 합치기 절차를 확인하지 못했습니다. 합쳐도 되면 승인해 주세요.\n명령: {command}{korean_origin}"
 )
 ADOPTION_REASON = (
     "이 명령은 다른 세션({sender})이 아직 커밋하지 않은 줄을 이 세션 것으로 넘겨받습니다: {files}. "
     "그 세션은 {state}. 그 세션이 이 파일을 넘긴 것이 맞을 때만 승인해 주세요. "
-    "거절하시면 커밋할 때 그 줄을 따로 여쭙니다.\n명령: {command}{origin}"
+    "거절하시면 커밋할 때 그 줄을 따로 여쭙니다.\n명령: {command}{korean_origin}"
 )
 ADOPTION_OPEN_STATE = "아직 닫히지 않았습니다"
 ADOPTION_UNKNOWN_STATE = "앱 기록에 없어 닫혔는지 알 수 없습니다"
-FORCE_PUSH_RISK = "rewrites history on the remote (force push)"
-DELETE_PUSH_RISK = "deletes a branch or tag on the remote"
-MIRROR_PUSH_RISK = "makes the remote match every local ref (mirror)"
-ALL_BRANCHES_PUSH_RISK = "pushes every branch"
-TAG_PUSH_RISK = "publishes tags"
-OTHER_OPTION_PUSH_RISK = "uses options outside a routine push ({options})"
-DYNAMIC_PUSH_RISK = "has a command name, folder, or arguments known only when it runs"
-GIT_ENVIRONMENT_PUSH_RISK = "sets Git environment variables that change what it pushes ({names})"
-FOLLOW_TAGS_PUSH_RISK = "publishes tags through push.followTags"
-UNKNOWN_FOLDER_PUSH_RISK = "runs in a folder the guard cannot see"
-DETACHED_PUSH_RISK = "runs with no current branch"
-OTHER_REMOTE_PUSH_RISK = "pushes to {remote} instead of the branch's remote {expected}"
-OTHER_REF_PUSH_RISK = "pushes refs other than the current branch ({refs})"
-OTHER_UPSTREAM_PUSH_RISK = "pushes to the upstream branch {merge}, not one named like the current branch"
-PUSH_DEFAULT_RISK = "relies on push.default={value}, which pushes more than the current branch"
-CONFIGURED_REFSPEC_PUSH_RISK = "follows the refs set in remote.{remote}.push"
-REPOSITORY_ASKS_PUSH_RISK = "is in a repository that asks before every push (shellGuard.askBeforePush)"
-BASE_BRANCH_PUSH_RISK = "pushes the base branch of a pull-request repository, which only merged pull requests change"
-REMOTE_ADDRESS_PUSH_RISK = "changes where pushes go with -c ({names})"
+FORCE_PUSH_RISK = "원격 저장소의 기록을 고쳐 씀(force push)"
+DELETE_PUSH_RISK = "원격 저장소의 브랜치나 태그를 지움"
+MIRROR_PUSH_RISK = "원격 저장소를 이 컴퓨터의 모든 브랜치·태그와 똑같이 맞춤(mirror)"
+ALL_BRANCHES_PUSH_RISK = "모든 브랜치를 올림"
+TAG_PUSH_RISK = "태그를 원격 저장소에 올림"
+OTHER_OPTION_PUSH_RISK = "평소 올리기에 쓰지 않는 옵션을 씀({options})"
+DYNAMIC_PUSH_RISK = "명령 이름이나 폴더, 인자를 실행할 때만 알 수 있음"
+GIT_ENVIRONMENT_PUSH_RISK = "올리는 내용을 바꾸는 Git 환경 변수를 정함({names})"
+FOLLOW_TAGS_PUSH_RISK = "push.followTags 설정 때문에 태그도 원격 저장소에 올림"
+UNKNOWN_FOLDER_PUSH_RISK = "감시가 볼 수 없는 폴더에서 실행함"
+DETACHED_PUSH_RISK = "현재 브랜치 없이 실행함"
+OTHER_REMOTE_PUSH_RISK = "브랜치의 원격 {expected} 대신 {remote}로 올림"
+OTHER_REF_PUSH_RISK = "현재 브랜치 말고 다른 브랜치나 태그를 올림({refs})"
+OTHER_UPSTREAM_PUSH_RISK = "현재 브랜치와 이름이 다른 원격 브랜치 {merge}로 올림"
+PUSH_DEFAULT_RISK = "감시가 평범한 올리기로 확인하지 않은 설정을 씀(push.default={value})"
+CONFIGURED_REFSPEC_PUSH_RISK = "remote.{remote}.push 설정에 정한 브랜치·태그를 올림"
+REPOSITORY_ASKS_PUSH_RISK = "올릴 때마다 묻도록 정한 저장소임(shellGuard.askBeforePush)"
+BASE_BRANCH_PUSH_RISK = "합치기 요청으로만 바뀌는 기본 브랜치에 바로 올림"
+REMOTE_ADDRESS_PUSH_RISK = "-c로 올리는 곳을 바꿈({names})"
 CONFIGURED_LINE_PUSH_REASON = (
-    "This line changes Git settings and also pushes, so the push may follow a setting the push check reads only "
-    "before the line runs: {command}{origin}. It needs your approval."
+    "이 줄은 Git 설정을 바꾸면서 올리기도 합니다. 올리기 검사는 줄이 실행되기 전의 설정만 읽어서, 실제 올리기는 바뀐 설정을 따를 수 있습니다. 실행해도 되면 승인해 주세요.\n명령: {command}{korean_origin}"
 )
 MOVED_CONFIG_SUBCOMMAND_REASON = (
     "This git command runs a subcommand Git does not have while the line moves or adds Git settings, so an alias "
@@ -242,16 +238,13 @@ HIDDEN_SUBCOMMAND_REASON = (
     "past the checks: {command}{origin}. Write the subcommand and its options out."
 )
 LOW_LEVEL_PUSH_REASON = (
-    "This sends commits to a remote with a low-level Git command that skips the push checks: {command}{origin}. "
-    "It needs your approval; git push is checked instead."
+    "이 명령은 git push가 아닌 Git 명령으로 커밋을 원격 저장소에 보낼 수 있어서 올리기 검사를 거치지 않습니다. git push로 하면 검사를 거칩니다. 실행해도 되면 승인해 주세요.\n명령: {command}{korean_origin}"
 )
 REMOTE_ADDRESS_REASON = (
-    "This changes where a remote's pushes go, which later pushes to that remote do not show: {command}{origin}. "
-    "It needs your approval."
+    "이 명령은 원격으로 올리는 곳을 바꿉니다. 그 원격에 나중에 올릴 때는 바뀐 곳이 명령에 드러나지 않습니다. 바꿔도 되면 승인해 주세요.\n명령: {command}{korean_origin}"
 )
 GITHUB_WRITE_REASON = (
-    "This gh command may change something on GitHub directly, outside the pull-request flow, or hides what it runs: "
-    "{command}{origin}. It needs your approval."
+    "이 gh 명령은 미리 허용해 둔 명령이 아닙니다. GitHub의 내용이나 이 컴퓨터를 바꾸거나 다른 프로그램을 실행할 수 있으니, 실행하려면 승인해 주세요.\n명령: {command}{korean_origin}"
 )
 GH_PROGRAM = "gh"
 GH_PULL_REQUEST_MERGE = ["pr", "merge"]
@@ -1187,7 +1180,7 @@ def add_offer(
 def make_include_reason(call: CommandCall, paths: Sequence[str], offer: IncludeOffer, session_id: str) -> str:
     listing = "\n".join(describe_unproven_lines(offer, index, path, session_id) for index, path in enumerate(paths))
 
-    return INCLUDE_UNRECORDED_REASON.format(lines=listing, command=show_command(call), origin=show_origin(call))
+    return INCLUDE_UNRECORDED_REASON.format(lines=listing, command=show_command(call), korean_origin=show_korean_origin(call))
 
 
 def describe_unproven_lines(offer: IncludeOffer, index: int, path: str, session_id: str) -> str:
@@ -1254,7 +1247,7 @@ def make_adoption_reason(call: CommandCall, sender: str, files: list[str], recor
         files=", ".join(files),
         state=state,
         command=show_command(call),
-        origin=show_origin(call),
+        korean_origin=show_korean_origin(call),
     )
 
 
@@ -1456,7 +1449,7 @@ def read_git_output(
 def describe_push(call: CommandCall, risks: list[str]) -> str:
     unique_risks = RISK_SEPARATOR.join(dict.fromkeys(risks))
 
-    return PUSH_REASON.format(risks=unique_risks, command=show_command(call), origin=show_origin(call))
+    return PUSH_REASON.format(risks=unique_risks, command=show_command(call), korean_origin=show_korean_origin(call))
 
 
 def find_production_reasons(calls: list[CommandCall]) -> list[str]:
@@ -1466,7 +1459,11 @@ def find_production_reasons(calls: list[CommandCall]) -> list[str]:
         trigger = find_production_trigger(call)
 
         if trigger:
-            reason = PRODUCTION_REASON.format(trigger=trigger, command=show_command(call), origin=show_origin(call))
+            reason = PRODUCTION_REASON.format(
+                trigger=trigger,
+                command=show_command(call),
+                korean_origin=show_korean_origin(call),
+            )
             reasons.append(reason)
     return reasons
 
@@ -1545,7 +1542,10 @@ def is_claude_command(call: CommandCall) -> bool:
 
 
 def describe_call(template: str, call: CommandCall, **fields: str) -> str:
-    return template.format(**fields, command=show_command(call), origin=show_origin(call))
+    origin = show_origin(call)
+    korean_origin = show_korean_origin(call)
+
+    return template.format(**fields, command=show_command(call), origin=origin, korean_origin=korean_origin)
 
 
 def read_pull_request_base(directory: str | None) -> str | None:
@@ -1634,7 +1634,7 @@ def find_production_target(name: str, arguments: list[str]) -> str | None:
 
     if name in PACKAGE_MANAGERS:
         script = find_package_script(arguments)
-        return f"{name} script {script}" if has_production_token(script) else None
+        return f"{name} 스크립트 {script}" if has_production_token(script) else None
     elif name in TASK_RUNNERS:
         targets = [target for target in positionals if "=" not in target and has_production_token(target)]
         return f"{name} {targets[0]}" if targets else None
@@ -1650,7 +1650,7 @@ def find_compose_file_trigger(name: str, arguments: list[str]) -> str | None:
     files = find_option_values(compose_arguments or [], COMPOSE_FILE_OPTIONS)
     production_files = [file for file in files if has_production_token(file)]
 
-    return f"compose file {production_files[0]}" if production_files else None
+    return f"compose 설정 파일 {production_files[0]}" if production_files else None
 
 
 def is_build_or_install(name: str, arguments: list[str]) -> bool:
@@ -1860,6 +1860,10 @@ def show_command(call: CommandCall) -> str:
 
 def show_origin(call: CommandCall) -> str:
     return f" (via {call.origin})" if call.origin else ""
+
+
+def show_korean_origin(call: CommandCall) -> str:
+    return f" (거쳐 온 곳: {call.origin})" if call.origin else ""
 
 
 if __name__ == "__main__":
