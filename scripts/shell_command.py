@@ -236,6 +236,9 @@ class CommandCall:
     `stdin_texts` holds the here-documents, here-strings, and text piped
     from echo, printf, or cat that reach the program itself through any
     wrappers; a redirection target is "" when the line gives none.
+    `dynamic_words` holds the positions in `argv` whose value depends on
+    something the line does not show, such as a variable or a command
+    substitution, so a literal `$` in quoted text is not mistaken for one.
     """
 
     argv: list[str]
@@ -246,6 +249,7 @@ class CommandCall:
     origin: str
     write_targets: list[str] = field(default_factory=list)
     stdin_texts: list[str] = field(default_factory=list)
+    dynamic_words: frozenset[int] = frozenset()
 
     @property
     def writes_file(self) -> bool:
@@ -1197,6 +1201,7 @@ class CommandExpander:
             unknown_arguments=state.unknown_arguments,
             origin=state.origin,
             stdin_texts=list(stdin_texts),
+            dynamic_words=frozenset(index for index, argument in enumerate(arguments) if argument.dynamic),
         )
 
     def _check_expansion_budget(self) -> None:
