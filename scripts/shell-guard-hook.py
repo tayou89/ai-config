@@ -95,12 +95,25 @@ from session_writes import (
     read_index_blobs,
 )
 from shell_command import (
+    GH_BUILTIN_COMMANDS,
+    GH_CONFIG_VARIABLES,
+    GH_OPTION_VALUE_SEPARATOR,
+    GH_REPOSITORY_OPTIONS,
+    GH_SHORT_OPTION_LENGTH,
+    GH_STANDARD_INPUT,
+    GIT_BUILTIN_COMMANDS,
+    GIT_CONFIG_SUBCOMMAND,
+    GIT_EXECUTABLES,
+    UNKNOWN_TEXT_START,
     CommandCall,
     GitCommand,
     expand_shell_command,
     find_script_index,
     join_directory,
+    list_gh_command_readings,
+    list_git_config_changes,
     parse_git_command,
+    read_gh_alias,
 )
 from workflow_policy import (
     GitReadError,
@@ -214,22 +227,125 @@ PUSH_DEFAULT_RISK = "relies on push.default={value}, which pushes more than the 
 CONFIGURED_REFSPEC_PUSH_RISK = "follows the refs set in remote.{remote}.push"
 REPOSITORY_ASKS_PUSH_RISK = "is in a repository that asks before every push (shellGuard.askBeforePush)"
 BASE_BRANCH_PUSH_RISK = "pushes the base branch of a pull-request repository, which only merged pull requests change"
+REMOTE_ADDRESS_PUSH_RISK = "changes where pushes go with -c ({names})"
+CONFIGURED_LINE_PUSH_REASON = (
+    "This line changes Git settings and also pushes, so the push may follow a setting the push check reads only "
+    "before the line runs: {command}{origin}. It needs your approval."
+)
+MOVED_CONFIG_SUBCOMMAND_REASON = (
+    "This git command runs a subcommand Git does not have while the line moves or adds Git settings, so an alias "
+    "the guard cannot read could commit or push: {command}{origin}. Write the Git command out."
+)
+HIDDEN_SUBCOMMAND_REASON = (
+    "This git command's subcommand, or an option before it, is known only when it runs, so it could commit or push "
+    "past the checks: {command}{origin}. Write the subcommand and its options out."
+)
+LOW_LEVEL_PUSH_REASON = (
+    "This sends commits to a remote with a low-level Git command that skips the push checks: {command}{origin}. "
+    "It needs your approval; git push is checked instead."
+)
+REMOTE_ADDRESS_REASON = (
+    "This changes where a remote's pushes go, which later pushes to that remote do not show: {command}{origin}. "
+    "It needs your approval."
+)
+GITHUB_WRITE_REASON = (
+    "This gh command may change something on GitHub directly, outside the pull-request flow, or hides what it runs: "
+    "{command}{origin}. It needs your approval."
+)
 GH_PROGRAM = "gh"
 GH_PULL_REQUEST_MERGE = ["pr", "merge"]
 GH_API_COMMAND = "api"
-GH_REPOSITORY_OPTIONS = frozenset({"-R", "--repo"})
+GH_OPEN_COMMANDS = frozenset({"browse", "completion", "help", "search", "status", "version"})
+GH_ALLOWED_SUBCOMMANDS = {
+    "alias": frozenset({"delete", "list", "set"}),
+    "auth": frozenset({"status", "token"}),
+    "cache": frozenset({"list"}),
+    "config": frozenset({"get", "list"}),
+    "extension": frozenset({"browse", "list", "search"}),
+    "gist": frozenset({"list", "view"}),
+    "issue": frozenset({"list", "status", "view"}),
+    "label": frozenset({"list"}),
+    "org": frozenset({"list"}),
+    "pr": frozenset({"checkout", "checks", "comment", "create", "diff", "edit", "list", "merge", "status", "view"}),
+    "project": frozenset({"field-list", "item-list", "list", "view"}),
+    "release": frozenset({"download", "list", "view"}),
+    "repo": frozenset({"clone", "list", "set-default", "view"}),
+    "ruleset": frozenset({"check", "list", "view"}),
+    "run": frozenset({"download", "list", "view", "watch"}),
+    "secret": frozenset({"list"}),
+    "variable": frozenset({"get", "list"}),
+    "workflow": frozenset({"list", "view"}),
+}
+GH_READING_METHODS = frozenset({"GET", "HEAD"})
+GH_INPUT_OPTION = "--input"
+GH_INPUT_OPTIONS = frozenset({GH_INPUT_OPTION})
+GH_SHORT_FIELD_OPTIONS = frozenset({"-f", "-F"})
+GH_FIELD_VALUE_OPTIONS = GH_SHORT_FIELD_OPTIONS | frozenset({"--field", "--raw-field"})
+GH_FIELD_OPTIONS = GH_FIELD_VALUE_OPTIONS | GH_INPUT_OPTIONS
 SHORT_METHOD_OPTION = "-X"
 GH_METHOD_OPTIONS = frozenset({SHORT_METHOD_OPTION, "--method"})
+GH_API_OPTIONS_WITH_VALUE = GH_FIELD_OPTIONS | GH_METHOD_OPTIONS | frozenset({
+    "-H",
+    "--header",
+    "-q",
+    "--jq",
+    "-t",
+    "--template",
+    "-p",
+    "--preview",
+    "--cache",
+    "--hostname",
+})
+GRAPHQL_MUTATION = "mutation"
 MERGE_METHOD = "PUT"
+BRANCH_MERGE_METHOD = "POST"
+DEFAULT_API_METHOD = "GET"
+FIELD_API_METHOD = "POST"
 MERGE_API_PATH = re.compile(r"(?:^|/)repos/[^/]+/[^/]+/pulls/\d+/merge/?$")
+BRANCH_MERGE_API_PATH = re.compile(r"(?:^|/)repos/[^/]+/[^/]+/merges/?$")
 GRAPHQL_PATH = "graphql"
-GRAPHQL_MERGE = "mergePullRequest"
+GRAPHQL_BRANCH_CHANGES = (
+    "mergePullRequest",
+    "mergeBranch",
+    "enablePullRequestAutoMerge",
+    "updateRef",
+    "updateRefs",
+    "deleteRef",
+    "createCommitOnBranch",
+)
+GRAPHQL_QUERY_FIELD = "query"
+GRAPHQL_FILE_MARK = "@"
+GH_CONFIG_FILE_NAMES = frozenset({"config.yml", "hosts.yml"})
+GH_CONFIG_FOLDER_NAME = "gh"
 RISK_SEPARATOR = "; "
 MAX_SHOWN_COMMAND_LENGTH = 160
 COMMIT_WRAPPER_NAME = "claude-commit.py"
 SESSION_WRITES_NAME = "session_writes.py"
 ADOPT_COMMAND = "adopt"
 FROM_OPTION = "--from"
+LOW_LEVEL_PUSH_SUBCOMMANDS = frozenset({"send-pack", "http-push"})
+FOREIGN_PUSH_ACTIONS = {"subtree": "push", "p4": "submit", "svn": "dcommit"}
+REMOTE_HELPER_PREFIX = "remote-"
+DASHED_GIT_PREFIX = "git-"
+GIT_PROGRAM = "git"
+REMOTE_SUBCOMMAND = "remote"
+REMOTE_ADDRESS_ACTIONS = frozenset({"add", "rename", "set-url"})
+REMOTE_ADDRESS_KEY_PATTERN = re.compile(
+    r"^(?:remote\..+\.(?:url|pushurl)|url\..+\.(?:insteadof|pushinsteadof))$",
+    re.IGNORECASE,
+)
+PUSH_ROUTE_KEY_PATTERN = re.compile(
+    r"^(?:remote\..+|branch\..+\.(?:remote|pushremote|merge)|push\..+|url\..+|include\..+|includeif\..+|alias\..+)$",
+    re.IGNORECASE,
+)
+PUSH_ROUTE_SECTION_PATTERN = re.compile(r"^(?:remote|branch|push|url|include|includeif|alias)(?:\..+)?$", re.IGNORECASE)
+CONFIG_ENV_OPTION = "--config-env"
+OPTION_VALUE_SEPARATOR = "="
+CONFIG_OPTION = "-c"
+CONFIG_INCLUDE_KEY_PATTERN = re.compile(r"^include(?:if)?\.", re.IGNORECASE)
+GIT_CONFIG_LOCATION_VARIABLES = frozenset({"HOME", "XDG_CONFIG_HOME"})
+GIT_CONFIG_VARIABLE_PREFIX = "GIT_CONFIG"
+GIT_CONFIG_FILE_SUFFIXES = ("/.gitconfig", "/.git/config", "/git/config")
 DYNAMIC_MARKER = "$"
 ORCA_PROGRAM = "orca"
 ORCA_BRIEFED_STARTS = frozenset({("agent", "launch"), ("worktree", "create")})
@@ -436,10 +552,18 @@ def decide(command: str, cwd: str | None, session_id: str | None = None) -> dict
     git_environment = find_git_environment_names(calls)
     checks = [
         make_git_check("commit", Decision.DENY, functools.partial(find_commit_reasons, git_commands)),
+        make_git_check("hidden subcommand", Decision.DENY, functools.partial(find_hidden_subcommand_reasons, calls)),
+        make_git_check(
+            "moved settings",
+            Decision.DENY,
+            functools.partial(find_moved_config_reasons, calls, git_commands),
+        ),
         make_git_check("commit file list", Decision.DENY, functools.partial(find_dynamic_file_reasons, calls)),
         make_git_check("credential", Decision.DENY, functools.partial(find_credential_reasons, calls, git_commands)),
         Check(functools.partial(find_merge_findings, merge_calls), Decision.DENY, make_git_failure_reason("merge")),
         make_git_check("push", Decision.ASK, functools.partial(find_push_reasons, git_commands, git_environment)),
+        make_git_check("push route", Decision.ASK, functools.partial(find_push_route_reasons, calls, git_commands)),
+        make_git_check("GitHub write", Decision.ASK, functools.partial(find_github_write_reasons, calls)),
         make_git_check(
             "unrecorded lines",
             Decision.ASK,
@@ -500,11 +624,24 @@ def find_git_commands(calls: list[CommandCall]) -> list[tuple[CommandCall, GitCo
     found: list[tuple[CommandCall, GitCommand]] = []
 
     for call in calls:
-        git_command = parse_git_command(call.argv, call.cwd) or parse_dynamic_git_command(call)
+        git_command = (
+            parse_git_command(call.argv, call.cwd) or parse_dashed_git_command(call) or parse_dynamic_git_command(call)
+        )
 
         if git_command:
             found.append((call, git_command))
     return found
+
+
+def parse_dashed_git_command(call: CommandCall) -> GitCommand | None:
+    """`git-commit` and the other programs in Git's own folder run their subcommand directly."""
+    name = os.path.basename(call.argv[0]) if call.argv else ""
+    subcommand = name[len(DASHED_GIT_PREFIX) :]
+
+    if name.startswith(DASHED_GIT_PREFIX) and subcommand:
+        return parse_git_command([GIT_PROGRAM, subcommand, *call.argv[1:]], call.cwd)
+    else:
+        return None
 
 
 def parse_dynamic_git_command(call: CommandCall) -> GitCommand | None:
@@ -522,6 +659,294 @@ def find_commit_reasons(git_commands: list[tuple[CommandCall, GitCommand]]) -> l
     return [COMMIT_REASON] if has_commit else []
 
 
+def find_hidden_subcommand_reasons(calls: list[CommandCall]) -> list[str]:
+    return [describe_call(HIDDEN_SUBCOMMAND_REASON, call) for call in calls if has_hidden_git_subcommand(call)]
+
+
+def has_hidden_git_subcommand(call: CommandCall) -> bool:
+    """A subcommand known only when the line runs: a word the line does not set, words `xargs` or a wrapper adds
+    after a git with no subcommand, or the first word after a program that is itself hidden. That last one counts only
+    in the line itself and only when the program's own name is hidden too: a script on disk runs its own arguments,
+    which the hook does not read, and launchers such as Orca's and Paseo's run `"$APP" "$@"` on every call."""
+    name = os.path.basename(call.argv[0]) if call.argv else ""
+    git_command = parse_git_command(call.argv, call.cwd)
+    hides_program = call.dynamic_name and not call.is_from_script_file and not has_written_name(call.argv[0])
+    hidden_program = parse_git_command([GIT_PROGRAM, *call.argv[1:]], call.cwd) if hides_program else None
+    is_hidden = git_command is not None and call.is_dynamic_word(git_command.subcommand_index)
+    is_appended = name in GIT_EXECUTABLES and git_command is None and call.unknown_arguments
+    hides_both = hidden_program is not None and call.is_dynamic_word(hidden_program.subcommand_index)
+
+    return is_hidden or is_appended or hides_both
+
+
+def has_written_name(program: str) -> bool:
+    """Whether a program's own name, after its last `/`, is written out, as in `"$VENV/bin/pip"`."""
+    _, separator, name = program.rpartition("/")
+
+    return bool(separator) and UNKNOWN_TEXT_START not in name
+
+
+def find_push_route_reasons(calls: list[CommandCall], git_commands: list[tuple[CommandCall, GitCommand]]) -> list[str]:
+    """Ask before a low-level or foreign push, a change to where a remote's pushes go, and any settings change in a
+    line that also pushes, since the push check knows remotes by name and reads the settings before the line runs; it
+    reads them with the push's own `-c` options, so those count only in the push check."""
+    low_level = [call for call, git_command in git_commands if is_low_level_push(git_command)]
+    rerouting = [call for call, git_command in git_commands if is_push_route_change(git_command)]
+    pushes = [call for call, git_command in git_commands if is_listed_push(git_command)]
+    has_push = bool(low_level) or bool(pushes)
+    configuring = [call for call in list_configuring_calls(calls, git_commands) if call not in [*rerouting, *pushes]]
+
+    return [
+        *(describe_call(LOW_LEVEL_PUSH_REASON, call) for call in low_level),
+        *(describe_call(REMOTE_ADDRESS_REASON, call) for call in rerouting),
+        *(describe_call(CONFIGURED_LINE_PUSH_REASON, call) for call in (configuring if has_push else [])),
+    ]
+
+
+def is_low_level_push(git_command: GitCommand) -> bool:
+    """A push that skips `git push`: the plumbing commands, a remote helper run by hand, and the bridges that send
+    commits to another system."""
+    subcommand = git_command.subcommand
+    foreign_action = FOREIGN_PUSH_ACTIONS.get(subcommand)
+    is_foreign_push = foreign_action is not None and foreign_action in git_command.arguments
+
+    return subcommand in LOW_LEVEL_PUSH_SUBCOMMANDS or subcommand.startswith(REMOTE_HELPER_PREFIX) or is_foreign_push
+
+
+def is_listed_push(git_command: GitCommand) -> bool:
+    return is_real_push(git_command, list_push_flags(git_command.arguments))
+
+
+def list_configuring_calls(
+    calls: list[CommandCall],
+    git_commands: list[tuple[CommandCall, GitCommand]],
+) -> list[CommandCall]:
+    """Calls that change Git settings: a `git config` write, a setting given with `-c` or `--config-env`, or a
+    shell write to a Git settings file. Settings given through variables count in the push check itself."""
+    writing = [call for call, git_command in git_commands if changes_git_settings(git_command)]
+    editing = [call for call in calls if any(is_git_config_file(path) for path in call.list_written_files())]
+
+    return [*writing, *(call for call in editing if not any(call is other for other in writing))]
+
+
+def changes_git_settings(git_command: GitCommand) -> bool:
+    is_config_write = git_command.subcommand == GIT_CONFIG_SUBCOMMAND and bool(
+        list_git_config_changes(git_command.arguments),
+    )
+    gives_settings = CONFIG_OPTION in git_command.global_options or gives_config_environment(git_command)
+
+    return is_config_write or gives_settings
+
+
+def is_git_config_file(path: str) -> bool:
+    return f"/{path}".endswith(GIT_CONFIG_FILE_SUFFIXES)
+
+
+def find_moved_config_reasons(
+    calls: list[CommandCall],
+    git_commands: list[tuple[CommandCall, GitCommand]],
+) -> list[str]:
+    """Refuse a subcommand Git does not have, which runs an alias, when the line moves Git's settings or writes them by
+    hand, since the alias the expansion read may not be the one that runs; a plain `git config alias.x` write is
+    followed by the expansion itself."""
+    moves_settings = moves_git_settings(calls) or any(is_git_config_file(path) for path in list_line_writes(calls))
+    unknown = [
+        call
+        for call, git_command in git_commands
+        if git_command.subcommand not in GIT_BUILTIN_COMMANDS and (moves_settings or includes_settings(git_command))
+    ]
+
+    return [describe_call(MOVED_CONFIG_SUBCOMMAND_REASON, call) for call in unknown]
+
+
+def moves_git_settings(calls: list[CommandCall]) -> bool:
+    names = {name for call in calls for name, _ in list_call_assignments(call)}
+
+    return any(name in GIT_CONFIG_LOCATION_VARIABLES or name.startswith(GIT_CONFIG_VARIABLE_PREFIX) for name in names)
+
+
+def includes_settings(git_command: GitCommand) -> bool:
+    included = any(CONFIG_INCLUDE_KEY_PATTERN.match(key) for key in git_command.config_values)
+
+    return included or gives_config_environment(git_command)
+
+
+def gives_config_environment(git_command: GitCommand) -> bool:
+    attached = f"{CONFIG_ENV_OPTION}{OPTION_VALUE_SEPARATOR}"
+
+    return any(option == CONFIG_ENV_OPTION or option.startswith(attached) for option in git_command.global_options)
+
+
+def list_line_writes(calls: list[CommandCall]) -> list[str]:
+    return [path for call in calls for path in call.list_written_files()]
+
+
+def is_push_route_change(git_command: GitCommand) -> bool:
+    """`git remote add` and `rename` count too, since renaming a remote away and adding one under its name sends
+    later pushes elsewhere. A `git config` call counts when it writes a remote, a branch's remote or upstream, a push,
+    a URL rewrite, an include, or an alias setting, or opens an editor that may change any of them."""
+    if git_command.subcommand == REMOTE_SUBCOMMAND:
+        return bool(set(list_positionals(git_command.arguments, frozenset())[:1]) & REMOTE_ADDRESS_ACTIONS)
+    elif git_command.subcommand == GIT_CONFIG_SUBCOMMAND:
+        changes = list_git_config_changes(git_command.arguments)
+
+        return any(change.name is None or is_push_route_setting(change.name) for change in changes)
+    else:
+        return False
+
+
+def is_push_route_setting(name: str) -> bool:
+    """A key, or a section a `--remove-section` or `--rename-section` call takes away whole, such as `remote` or
+    `branch.task`."""
+    return bool(PUSH_ROUTE_KEY_PATTERN.match(name) or PUSH_ROUTE_SECTION_PATTERN.match(name))
+
+
+def find_github_write_reasons(calls: list[CommandCall]) -> list[str]:
+    """The merge check already refuses or asks before a merge, so a merge is not asked about twice."""
+    moves_settings = moves_gh_settings(calls)
+    writing = [call for call in calls if is_github_write(call, moves_settings) and not is_pull_request_merge(call)]
+
+    return [describe_call(GITHUB_WRITE_REASON, call) for call in writing]
+
+
+def moves_gh_settings(calls: list[CommandCall]) -> bool:
+    """Whether the line points gh at other settings or writes its settings file, so the aliases the expansion read
+    may not be the ones that run."""
+    names = {name for call in calls for name, _ in list_call_assignments(call)}
+    writes_settings = any(is_gh_settings_file(path) for path in list_line_writes(calls))
+
+    return bool(names & set(GH_CONFIG_VARIABLES)) or writes_settings
+
+
+def is_gh_settings_file(path: str) -> bool:
+    folder, name = os.path.split(path)
+
+    return name in GH_CONFIG_FILE_NAMES and os.path.basename(folder) == GH_CONFIG_FOLDER_NAME
+
+
+def is_github_write(call: CommandCall, moves_settings: bool) -> bool:
+    """A gh call that changes a repository on GitHub directly, or may: see `reads_github_write`. Each way gh may
+    read its command words counts."""
+    is_gh = bool(call.argv) and os.path.basename(call.argv[0]) == GH_PROGRAM
+    readings = list_gh_command_readings(call.argv) if is_gh else []
+
+    return any(reads_github_write(call, reading, moves_settings) for reading in readings)
+
+
+def reads_github_write(call: CommandCall, reading: list[int], moves_settings: bool) -> bool:
+    """A writing API request, one of gh's own commands outside the list known to only read or to write what the
+    pull-request flow writes, a command word known only when it runs, or a word that is neither gh's own command nor
+    an alias gh is known to have, such as an extension. The merge check judges `gh pr merge` itself."""
+    words = [call.argv[index] for index in reading]
+    is_api = words[:1] == [GH_API_COMMAND]
+    hides_command = any(call.is_dynamic_word(index) for index in (reading[:1] if is_api else reading))
+    is_own_command = not words or words[0] in GH_BUILTIN_COMMANDS
+    is_unknown = not is_own_command and (moves_settings or read_gh_alias(words[0]) is None)
+
+    if is_api:
+        return hides_command or is_writing_api_call(call, call.argv[reading[0] + 1 :])
+    else:
+        return hides_command or (is_own_command and not is_allowed_gh_command(words)) or is_unknown
+
+
+def is_allowed_gh_command(words: list[str]) -> bool:
+    """gh alone or a listed command group alone prints help; anything else must be on the list."""
+    if not words or words[0] in GH_OPEN_COMMANDS:
+        return True
+    elif len(words) == 1:
+        return words[0] in GH_ALLOWED_SUBCOMMANDS
+    else:
+        return words[1] in GH_ALLOWED_SUBCOMMANDS.get(words[0], frozenset())
+
+
+def is_writing_api_call(call: CommandCall, arguments: list[str]) -> bool:
+    """gh api sends GET unless a method or a field says otherwise, whatever endpoint a hidden word names; a GraphQL
+    request writes when its query is a mutation or cannot be read, since its other fields only fill variables."""
+    positionals = list_positionals(arguments, GH_API_OPTIONS_WITH_VALUE)
+
+    if positionals[:1] == [GRAPHQL_PATH]:
+        return hides_graphql_query(call, arguments) or any(
+            GRAPHQL_MUTATION in text.lower() for text in list_graphql_texts(call, arguments)
+        )
+    else:
+        return read_api_method(arguments) not in GH_READING_METHODS
+
+
+def read_api_method(arguments: list[str]) -> str:
+    methods = [method.upper() for method, _ in find_api_methods(arguments)]
+    has_fields = any(is_api_field_option(argument) for argument in arguments)
+
+    if methods:
+        return methods[-1]
+    elif has_fields:
+        return FIELD_API_METHOD
+    else:
+        return DEFAULT_API_METHOD
+
+
+def hides_graphql_query(call: CommandCall, arguments: list[str]) -> bool:
+    """Whether a GraphQL query is read from a file or from standard input the line does not show, or is a word known
+    only when it runs; other fields only fill its variables."""
+    inputs = find_option_values(arguments, GH_INPUT_OPTIONS)
+    reads_input = any(value != GH_STANDARD_INPUT or not call.stdin_texts or call.hides_stdin for value in inputs)
+
+    return reads_input or any(hides_query_field(call, field) for field in list_api_fields(arguments))
+
+
+def list_graphql_texts(call: CommandCall, arguments: list[str]) -> list[str]:
+    """The query a GraphQL request sends: its query fields and the standard input --input reads; the other fields
+    only fill its variables, so a search for the word updateRef is not a branch change."""
+    fields = [field.partition(GH_OPTION_VALUE_SEPARATOR) for field in list_api_fields(arguments)]
+    queries = [value for name, _, value in fields if name == GRAPHQL_QUERY_FIELD]
+    reads_stdin = GH_STANDARD_INPUT in find_option_values(arguments, GH_INPUT_OPTIONS)
+
+    return [*queries, *(call.stdin_texts if reads_stdin else [])]
+
+
+def list_api_fields(arguments: list[str]) -> list[str]:
+    attached = [field for field in map(find_attached_field, arguments) if field is not None]
+
+    return [*find_option_values(arguments, GH_FIELD_VALUE_OPTIONS), *attached]
+
+
+def find_attached_field(argument: str) -> str | None:
+    """The field a short option carries in the same word, as `-fquery=...` does."""
+    is_attached = argument[:GH_SHORT_OPTION_LENGTH] in GH_SHORT_FIELD_OPTIONS and len(argument) > GH_SHORT_OPTION_LENGTH
+
+    return argument[GH_SHORT_OPTION_LENGTH:] if is_attached else None
+
+
+def hides_query_field(call: CommandCall, field: str) -> bool:
+    name, _, value = field.partition(GH_OPTION_VALUE_SEPARATOR)
+    is_dynamic = call.is_dynamic_text(field) or any(call.is_dynamic_text(word) and field in word for word in call.argv)
+    may_be_query = name == GRAPHQL_QUERY_FIELD or UNKNOWN_TEXT_START in name
+
+    return may_be_query and (is_dynamic or value.startswith(GRAPHQL_FILE_MARK))
+
+
+def is_api_field_option(argument: str) -> bool:
+    name = argument.split(GH_OPTION_VALUE_SEPARATOR, 1)[0]
+
+    return name in GH_FIELD_OPTIONS or find_attached_field(argument) is not None
+
+
+def find_api_methods(arguments: list[str]) -> list[tuple[str, int]]:
+    """Each method gh api is given, in the order gh reads them, with the position of the word holding it; gh uses
+    the last, so an attached `-XGET` before `-X PUT` still sends PUT."""
+    methods: list[tuple[str, int]] = []
+
+    for index, argument in enumerate(arguments):
+        option, separator, inline_value = argument.partition(GH_OPTION_VALUE_SEPARATOR)
+
+        if argument in GH_METHOD_OPTIONS and index + 1 < len(arguments):
+            methods.append((arguments[index + 1], index + 1))
+        elif separator and option in GH_METHOD_OPTIONS:
+            methods.append((inline_value, index))
+        elif argument.startswith(SHORT_METHOD_OPTION) and len(argument) > len(SHORT_METHOD_OPTION):
+            methods.append((argument[len(SHORT_METHOD_OPTION) :], index))
+    return methods
+
+
 def find_dynamic_file_reasons(calls: list[CommandCall]) -> list[str]:
     dynamic_calls = [call for call in calls if has_dynamic_wrapper_files(call)]
 
@@ -532,7 +957,7 @@ def has_dynamic_wrapper_files(call: CommandCall) -> bool:
     is_wrapper = find_commit_wrapper_index(call.argv) >= 0
     paths = find_commit_wrapper_files(call.argv)
 
-    return is_wrapper and (call.unknown_arguments or any(is_dynamic_path(path) for path in paths))
+    return is_wrapper and (call.unknown_arguments or any(is_dynamic_path(call, path) for path in paths))
 
 
 def find_credential_reasons(
@@ -554,7 +979,7 @@ def find_credential_reasons(
 
 def find_staged_credentials(call: CommandCall, git_command: GitCommand) -> list[str]:
     add_arguments = parse_add_arguments(git_command.arguments)
-    literal_pathspecs = [pathspec for pathspec in add_arguments.pathspecs if DYNAMIC_MARKER not in pathspec]
+    literal_pathspecs = [pathspec for pathspec in add_arguments.pathspecs if not call.is_dynamic_text(pathspec)]
     has_unknown_paths = call.unknown_arguments or len(literal_pathspecs) < len(add_arguments.pathspecs)
 
     if add_arguments.is_dry_run:
@@ -903,12 +1328,13 @@ def find_push_risks(
 ) -> list[str]:
     positionals = list_positionals(git_command.arguments, PUSH_OPTIONS_WITH_ARGUMENT)
     names = ", ".join(environment_names)
+    overrides = sorted(key for key in git_command.config_values if REMOTE_ADDRESS_KEY_PATTERN.match(key))
     risks = [
         *find_push_option_risks(flags, positionals[1:]),
         *([GIT_ENVIRONMENT_PUSH_RISK.format(names=names)] if environment_names else []),
+        *([REMOTE_ADDRESS_PUSH_RISK.format(names=", ".join(overrides))] if overrides else []),
     ]
-    texts = [*git_command.arguments, git_command.work_dir or ""]
-    is_dynamic = call.dynamic_name or call.unknown_arguments or any(DYNAMIC_MARKER in text for text in texts)
+    is_dynamic = call.dynamic_name or call.unknown_arguments or bool(call.dynamic_words)
 
     if is_dynamic:
         return [*risks, DYNAMIC_PUSH_RISK]
@@ -1350,8 +1776,8 @@ def is_dry_run(flags: list[str]) -> bool:
     return bool(dry_run_positions) and max(dry_run_positions) > max(real_run_positions, default=-1)
 
 
-def is_dynamic_path(path: str) -> bool:
-    return DYNAMIC_MARKER in path or bool(set(path) & GLOB_CHARACTERS)
+def is_dynamic_path(call: CommandCall, path: str) -> bool:
+    return call.is_dynamic_text(path) or bool(set(path) & GLOB_CHARACTERS)
 
 
 def is_branch_refspec(refspec: str, branch: str) -> bool:
@@ -1362,29 +1788,46 @@ def is_branch_refspec(refspec: str, branch: str) -> bool:
 
 
 def is_pull_request_merge(call: CommandCall) -> bool:
-    """`gh pr merge`, `gh api` sending PUT to a pull request's merge endpoint, or the GraphQL merge mutation."""
+    """`gh pr merge` in any way gh may read its command words, or a `gh api` request that merges or may."""
     name = os.path.basename(call.argv[0]) if call.argv else ""
-    arguments = call.argv[1:]
+    readings = list_gh_command_readings(call.argv) if name == GH_PROGRAM else []
 
-    if name == GH_PROGRAM and arguments[:2] == GH_PULL_REQUEST_MERGE:
+    return any(reads_pull_request_merge(call, reading) for reading in readings)
+
+
+def reads_pull_request_merge(call: CommandCall, reading: list[int]) -> bool:
+    words = [call.argv[index] for index in reading]
+
+    if words == GH_PULL_REQUEST_MERGE:
         return True
-    elif name == GH_PROGRAM and arguments[:1] == [GH_API_COMMAND]:
-        return is_merge_api_call(arguments[1:])
+    elif words[:1] == [GH_API_COMMAND]:
+        return is_merge_api_call(call, reading[0] + 1)
     else:
         return False
 
 
-def is_merge_api_call(arguments: list[str]) -> bool:
-    attached = [
-        argument[len(SHORT_METHOD_OPTION) :]
-        for argument in arguments
-        if argument.startswith(SHORT_METHOD_OPTION) and len(argument) > len(SHORT_METHOD_OPTION)
-    ]
-    methods = [*find_option_values(arguments, GH_METHOD_OPTIONS), *attached]
-    has_merge_path = any(MERGE_API_PATH.search(argument) for argument in arguments)
-    is_graphql_merge = arguments[:1] == [GRAPHQL_PATH] and any(GRAPHQL_MERGE in argument for argument in arguments)
+def is_merge_api_call(call: CommandCall, start: int) -> bool:
+    """PUT to a pull request's merge endpoint or POST to a repository's merges endpoint; a writing request to an
+    endpoint, or with a method, known only when it runs, which may be either; or a GraphQL request that merges or
+    moves a branch, or whose query cannot be read."""
+    arguments = call.argv[start:]
+    positionals = list_positionals(arguments, GH_API_OPTIONS_WITH_VALUE)
+    endpoint = positionals[0] if positionals else ""
+    method = read_api_method(arguments)
+    hides_method = any(call.is_dynamic_word(start + index) for _, index in find_api_methods(arguments))
+    is_merge = method == MERGE_METHOD and any(MERGE_API_PATH.search(argument) for argument in arguments)
+    is_branch_merge = method == BRANCH_MERGE_METHOD and any(
+        BRANCH_MERGE_API_PATH.search(argument) for argument in arguments
+    )
+    hides_target = (call.is_dynamic_text(endpoint) and method not in GH_READING_METHODS) or hides_method
 
-    return is_graphql_merge or (has_merge_path and any(method.upper() == MERGE_METHOD for method in methods))
+    if endpoint == GRAPHQL_PATH:
+        texts = list_graphql_texts(call, arguments)
+        changes_branch = any(name in text for name in GRAPHQL_BRANCH_CHANGES for text in texts)
+
+        return hides_graphql_query(call, arguments) or changes_branch
+    else:
+        return is_merge or is_branch_merge or hides_target
 
 
 def is_guarded_merge(call: CommandCall) -> bool:
