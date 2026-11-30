@@ -36,6 +36,10 @@ APPROVED_EXCEPTION_TEXT = "apart from an exception its project's rules record wi
 NOT_LOADED_TEXT = f"has not loaded the {LEAD_SKILL} skill"
 SIZE_TEXT = "Its context is about"
 MAIN_SESSION = "local_main"
+TERMINAL_MAIN_SESSION = "0a1b2c3d-0000-4000-8000-000000000001"
+TERMINAL_OTHER_SESSION = "0a1b2c3d-0000-4000-8000-000000000002"
+SESSION_START_STAMP = "2026-11-29T10:00:00Z"
+SESSION_START_TIME = 1_795_946_400
 CHILD_SESSION = "local_child"
 GRANDCHILD_SESSION = "local_grandchild"
 OTHER_SESSION = "local_other"
@@ -108,6 +112,14 @@ def make_skill_load_record(stamp: str, sidechain: bool = False) -> dict[str, Any
     message = {"role": "assistant", "content": [block]}
 
     return {"type": "assistant", "isSidechain": sidechain, "timestamp": stamp, "message": message}
+
+
+def make_prompt_record(text: str) -> dict[str, Any]:
+    return {"type": "user", "timestamp": SESSION_START_STAMP, "message": {"role": "user", "content": text}}
+
+
+def make_starter_brief(session_id: str) -> str:
+    return f"[STARTED BY SESSION {session_id}]\n\n# 작업\n조사합니다."
 
 
 class MainSessionHookTest(unittest.TestCase):
@@ -432,6 +444,37 @@ class MainSessionHookTest(unittest.TestCase):
 
         self.assertIn("started 2 other sessions", self._read_turn_context())
 
+    def test_terminal_session_that_briefed_one_is_told_its_role(self) -> None:
+        self._write_transcript(make_prompt_record("설정을 정리합니다."))
+        self._write_briefed_transcript("child", make_starter_brief(TERMINAL_MAIN_SESSION))
+        output = self._run_hook(None, {EVENT_KEY: USER_PROMPT_SUBMIT, "session_id": TERMINAL_MAIN_SESSION})
+        context = json.loads(output)["hookSpecificOutput"]["additionalContext"]
+
+        self.assertTrue(context.startswith(NOTICE_TAG))
+        self.assertIn("started 1 other session and", context)
+
+    def test_terminal_session_briefed_by_another_is_not_main_even_with_its_own_sessions(self) -> None:
+        self._write_transcript(make_prompt_record(make_starter_brief(TERMINAL_OTHER_SESSION)))
+        self._write_briefed_transcript("child", make_starter_brief(TERMINAL_MAIN_SESSION))
+
+        self.assertEqual(self._run_hook(None, {EVENT_KEY: USER_PROMPT_SUBMIT, "session_id": TERMINAL_MAIN_SESSION}), "")
+
+    def test_terminal_session_started_as_top_level_that_briefed_one_is_told_its_role(self) -> None:
+        self._write_transcript(make_prompt_record(f"[STARTED AS TOP-LEVEL BY SESSION {TERMINAL_OTHER_SESSION}]\n마스터"))
+        self._write_briefed_transcript("child", make_starter_brief(TERMINAL_MAIN_SESSION))
+        output = self._run_hook(None, {EVENT_KEY: USER_PROMPT_SUBMIT, "session_id": TERMINAL_MAIN_SESSION})
+
+        self.assertTrue(json.loads(output)["hookSpecificOutput"]["additionalContext"].startswith(NOTICE_TAG))
+
+    def test_briefs_older_than_the_session_and_other_starters_do_not_count(self) -> None:
+        self._write_transcript(make_prompt_record("설정을 정리합니다."))
+        older = self._write_briefed_transcript("older", make_starter_brief(TERMINAL_MAIN_SESSION))
+        self._write_briefed_transcript("other", make_starter_brief(TERMINAL_OTHER_SESSION))
+        self._write_briefed_transcript("quoted", f"인용: {make_starter_brief(TERMINAL_MAIN_SESSION)!r}")
+        os.utime(older, (time.time(), SESSION_START_TIME - 60))
+
+        self.assertEqual(self._run_hook(None, {EVENT_KEY: USER_PROMPT_SUBMIT, "session_id": TERMINAL_MAIN_SESSION}), "")
+
     def test_session_under_another_is_not_main_even_with_its_own_sessions(self) -> None:
         self._write_main_with_child()
         self._write_record(GRANDCHILD_SESSION, spawned_from=CHILD_SESSION)
@@ -706,6 +749,13 @@ class MainSessionHookTest(unittest.TestCase):
         if title is not None:
             record["title"] = title
         (self._records / f"{session_id}.json").write_text(json.dumps(record), encoding=ENCODING)
+
+    def _write_briefed_transcript(self, name: str, brief: str) -> Path:
+        path = self._claude_home / "projects" / "project" / f"{name}.jsonl"
+
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(json.dumps(make_prompt_record(brief)) + "\n", encoding=ENCODING)
+        return path
 
     def _write_rules(self, name: str, text: str) -> None:
         (self._project / name).write_text(text, encoding=ENCODING)

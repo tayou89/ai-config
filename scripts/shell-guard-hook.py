@@ -49,6 +49,17 @@ approved contents, such as one after HEAD moved, is not asked again,
 whatever else runs meanwhile (session_writes.is_include_approved).
 With --no-stage the wrapper commits its prepared index as it is, so the
 dialog lists and keeps the index's contents instead of the working tree's.
+
+A Claude session started in Orca has no app record of the session that
+started it, so the hooks that skip or reword their checks for such a session
+read the mark on the first line of its brief instead (`session_lineage`,
+user decision, 2026-11-30). The guard refuses `orca agent launch` or `orca
+worktree create` with a Claude agent unless every --prompt is literal text
+whose first line marks this session as its starter, as started by it or as
+top-level, and sends the other Claude starts it knows (`orca orchestration
+worker-start`, `orca terminal create --command claude …`) to those two, so
+the mark is never left out by habit. A brief typed later with `orca
+terminal send` is out of its reach.
 """
 
 from __future__ import annotations
@@ -67,7 +78,14 @@ from commit_arguments import CommitArguments, CommitArgumentsError, parse_commit
 from folder_owner import find_linked_worktree
 from hook_failure import Check, Decision, FailurePolicy, Finding, judge_checks, run_hook
 from secret_files import get_credential_reason, read_file_head
-from session_lineage import find_session_record, is_archived, read_session_title
+from session_lineage import (
+    find_brief_mark,
+    find_session_record,
+    is_archived,
+    make_starter_line,
+    make_top_level_line,
+    read_session_title,
+)
 from session_writes import (
     INDEX_VARIABLE,
     add_include_offer,
@@ -99,6 +117,7 @@ FAILURE_POLICY = FailurePolicy.blocking(
     "The shell guard could not analyze this command ({error}), so it refuses it rather than let a commit, a push, a merge, or a production run through unchecked. Retry it or split it; if every command is refused, tell the user, since the README's Hooks section (failure handling) says how to repair the guard from a terminal.",
 )
 GIT_CHECK_FAILURE_REASON = "The shell guard could not finish its {check} check ({{error}}), so it refuses this command rather than let it through unchecked. Retry it; if it keeps failing, tell the user."
+SESSION_START_CHECK_FAILURE_REASON = "The shell guard could not finish its session-start check ({error}). Approve only if this command does not start a Claude session in Orca, or the first line of its --prompt marks this session as its starter."
 PRODUCTION_CHECK_FAILURE_REASON = "The shell guard could not finish its production-mode check ({error}). Approve only if this command does not start an application in production, staging, or live mode."
 TERMINAL_TOOL = "mcp__terminal__run_in_terminal"
 CONFIG_DIRECTORY_VARIABLE = "CLAUDE_CONFIG_DIR"
@@ -139,6 +158,26 @@ PRODUCTION_REASON = (
     "This starts an application in production, staging, or live mode "
     "({trigger}): {command}{origin}. Approve only after checking which "
     "config and endpoints it loads."
+)
+STARTER_LINE_REASON = (
+    "This starts a Claude session in Orca, which keeps no record of which session started it, so "
+    "make the first line of the --prompt brief {line}, or {top_line} for a session that leads on its own such as a "
+    "new master, and run it again; the new session's hooks read that line: {command}{origin}."
+)
+MISSING_BRIEF_REASON = (
+    "This starts a Claude session in Orca without a brief, so its hooks cannot tell which session "
+    "started it: give --prompt a brief whose first line is {line}, or {top_line} for a session that leads on its own "
+    "such as a new master or a tab the user leads: {command}{origin}."
+)
+UNREADABLE_BRIEF_REASON = (
+    "This starts a Claude session in Orca with a brief that comes partly from a variable or a "
+    "command, which the guard cannot read: give the brief as text in --prompt, whose first line is {line}, or "
+    "{top_line} for a session that leads on its own: {command}{origin}."
+)
+UNCHECKED_START_REASON = (
+    "Start a Claude session in Orca with orca agent launch or orca worktree create and --prompt, "
+    "whose brief's first line the guard can check, so the new session's hooks know which session started it: "
+    "{command}{origin}."
 )
 MERGE_TOOL_REASON = (
     "This repository merges pull requests through ~/.claude/scripts/pr-merge.py "
@@ -192,6 +231,16 @@ SESSION_WRITES_NAME = "session_writes.py"
 ADOPT_COMMAND = "adopt"
 FROM_OPTION = "--from"
 DYNAMIC_MARKER = "$"
+ORCA_PROGRAM = "orca"
+ORCA_BRIEFED_STARTS = frozenset({("agent", "launch"), ("worktree", "create")})
+ORCA_UNCHECKED_STARTS = frozenset({("orchestration", "worker-start")})
+ORCA_TERMINAL_CREATE = ("terminal", "create")
+ORCA_GLOBAL_VALUE_OPTIONS = frozenset({"--pairing-code", "--environment"})
+ORCA_AGENT_OPTIONS = frozenset({"--agent"})
+ORCA_PROMPT_OPTIONS = frozenset({"--prompt"})
+ORCA_COMMAND_OPTIONS = frozenset({"--command"})
+CLAUDE_AGENT = "claude"
+CLAUDE_AGENT_PREFIX = "claude-"
 COMMIT_SUBCOMMAND = "commit"
 PUSH_SUBCOMMAND = "push"
 STAGE_SUBCOMMANDS = frozenset({"add", "stage"})
@@ -401,6 +450,15 @@ def decide(command: str, cwd: str | None, session_id: str | None = None) -> dict
             functools.partial(make_findings, Decision.ASK, functools.partial(find_production_reasons, calls)),
             Decision.ASK,
             PRODUCTION_CHECK_FAILURE_REASON,
+        ),
+        Check(
+            functools.partial(
+                make_findings,
+                Decision.DENY,
+                functools.partial(find_session_start_reasons, calls, session_id),
+            ),
+            Decision.ASK,
+            SESSION_START_CHECK_FAILURE_REASON,
         ),
     ]
 
@@ -986,8 +1044,81 @@ def find_production_reasons(calls: list[CommandCall]) -> list[str]:
     return reasons
 
 
-def describe_call(template: str, call: CommandCall) -> str:
-    return template.format(command=show_command(call), origin=show_origin(call))
+def find_session_start_reasons(calls: list[CommandCall], session_id: str | None) -> list[str]:
+    """A Claude session started in Orca learns who started it only from its brief's first line (`session_lineage`)."""
+    if session_id:
+        reasons = [find_session_start_reason(call, session_id) for call in calls]
+
+        return [reason for reason in reasons if reason]
+    else:
+        return []
+
+
+def find_session_start_reason(call: CommandCall, session_id: str) -> str | None:
+    name = os.path.basename(call.argv[0]) if call.argv else ""
+    subcommand = find_orca_subcommand(call.argv) if name == ORCA_PROGRAM else ()
+    is_claude_agent = any(is_claude_agent_id(value) for value in find_option_values(call.argv[1:], ORCA_AGENT_OPTIONS))
+
+    if subcommand in ORCA_BRIEFED_STARTS and is_claude_agent:
+        return find_brief_reason(call, session_id)
+    elif (subcommand in ORCA_UNCHECKED_STARTS and is_claude_agent) or (
+        subcommand == ORCA_TERMINAL_CREATE and is_claude_command(call)
+    ):
+        return describe_call(UNCHECKED_START_REASON, call)
+    else:
+        return None
+
+
+def find_brief_reason(call: CommandCall, session_id: str) -> str | None:
+    """A start passes when every --prompt is literal text whose first line names this session as its starter."""
+    prompts = find_option_items(call, ORCA_PROMPT_OPTIONS)
+    marks = [find_brief_mark(text) for text, _ in prompts]
+    mark_lines = {"line": make_starter_line(session_id), "top_line": make_top_level_line(session_id)}
+
+    if not prompts:
+        return describe_call(MISSING_BRIEF_REASON, call, **mark_lines)
+    elif call.unknown_arguments or any(is_dynamic for _, is_dynamic in prompts):
+        return describe_call(UNREADABLE_BRIEF_REASON, call, **mark_lines)
+    elif all(mark is not None and mark.starter_id == session_id for mark in marks):
+        return None
+    else:
+        return describe_call(STARTER_LINE_REASON, call, **mark_lines)
+
+
+def find_option_items(call: CommandCall, options: frozenset[str]) -> list[tuple[str, bool]]:
+    """Each value given to the options, with whether it depends on something the line does not show."""
+    positions = find_option_positions(call.argv, options)
+
+    return [(value, is_dynamic_argument(call, index)) for index, value in positions]
+
+
+def find_orca_subcommand(argv: list[str]) -> tuple[str, ...]:
+    """The first two words after the program, past the options Orca also takes before them, such as --json."""
+    value_positions = {index for index, _ in find_option_positions(argv, ORCA_GLOBAL_VALUE_OPTIONS)}
+    words = [argument for index, argument in enumerate(argv) if index > 0 and index not in value_positions]
+    commands = [word for word in words if not word.startswith("-")]
+
+    return tuple(commands[:2])
+
+
+def is_dynamic_argument(call: CommandCall, index: int) -> bool:
+    return index in call.dynamic_words
+
+
+def is_claude_agent_id(agent_id: str) -> bool:
+    return agent_id == CLAUDE_AGENT or agent_id.startswith(CLAUDE_AGENT_PREFIX)
+
+
+def is_claude_command(call: CommandCall) -> bool:
+    """A terminal created to run Claude Code, judged by the programs its --command line runs."""
+    commands = find_option_values(call.argv[1:], ORCA_COMMAND_OPTIONS)
+    inner_calls = [inner for command in commands for inner in expand_command(command, call.cwd)]
+
+    return any(inner.argv and os.path.basename(inner.argv[0]) == CLAUDE_AGENT for inner in inner_calls)
+
+
+def describe_call(template: str, call: CommandCall, **fields: str) -> str:
+    return template.format(**fields, command=show_command(call), origin=show_origin(call))
 
 
 def read_pull_request_base(directory: str | None) -> str | None:
@@ -1153,16 +1284,21 @@ def list_positionals(arguments: list[str], options_with_argument: frozenset[str]
 
 
 def find_option_values(arguments: list[str], options: frozenset[str]) -> list[str]:
-    values: list[str] = []
+    return [value for _, value in find_option_positions(arguments, options)]
+
+
+def find_option_positions(arguments: list[str], options: frozenset[str]) -> list[tuple[int, str]]:
+    """Each value given to the options, with its position in `arguments`."""
+    positions: list[tuple[int, str]] = []
 
     for index, argument in enumerate(arguments):
         option, separator, inline_value = argument.partition("=")
 
         if option in options and separator:
-            values.append(inline_value)
+            positions.append((index, inline_value))
         elif argument in options and index + 1 < len(arguments):
-            values.append(arguments[index + 1])
-    return values
+            positions.append((index + 1, arguments[index + 1]))
+    return positions
 
 
 def collect_flags(arguments: list[str]) -> set[str]:
