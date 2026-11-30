@@ -116,6 +116,8 @@ _ENFORCING = False
 _HOOK_NAME = "bypass-guard-hook"
 _EXIT_SUCCESS = 0
 _MODE_KEY = "permission_mode"
+_EVENT_KEY = "hook_event_name"
+_SKILL_COMMAND_EVENT = "PreSkillShellCommand"
 _SESSION_KEY = "session_id"
 _CWD_KEY = "cwd"
 _BYPASS_MODE = "bypassPermissions"
@@ -1500,6 +1502,7 @@ _SAFETY_SCRIPTS = frozenset(
 _FAILURE_REASON = "안전장치가 이 호출을 판단하지 못해 막았습니다: {error}"
 _CHECK_ERROR_REASON = "안전장치의 검사 하나가 끝나지 않아 여쭙니다: {error}"
 _MODE_NOTE = " (권한 모드: {mode})"
+_SKILL_COMMAND_NOTE = " 스킬을 불러올 때 돌리는 명령이라 확인 창을 띄울 수 없어, 묻는 대신 막힙니다. 필요하면 사용자께서 직접 돌려 주세요."
 _CONFIG_REASON = "이 컴퓨터에 설치된 Claude·Codex 설정과 검사 장치는 설정 저장소를 고친 뒤 설치로만 바꿉니다. 직접 고치는 것은 막았습니다: {target}"
 _POSSIBLE_CONFIG_REASON = "읽기만 하는지 알 수 없는 프로그램이 설치된 설정을 가리켜 여쭙니다: {target}"
 _HIDDEN_CONFIG_REASON = "실행할 때에야 정해지는 이름으로 설치된 설정에 쓸 수 있는 명령이라 여쭙니다: {command}"
@@ -1759,11 +1762,14 @@ def make_output(hook_input: dict[str, Any]) -> dict[str, Any] | None:
     named_checks = _list_checks(hook_input, calls, targets)
     output = judge_checks([check for _, check in named_checks])
     mode = str(hook_input.get(_MODE_KEY, _MISSING_MODE))
+    is_skill_command = hook_input.get(_EVENT_KEY) == _SKILL_COMMAND_EVENT
 
     if output:
         output[OUTPUT_KEY][_REASON_KEY] = _mask_secret_values(output[OUTPUT_KEY][_REASON_KEY], calls)
     if output and mode != _BYPASS_MODE:
         output[OUTPUT_KEY][_REASON_KEY] += _MODE_NOTE.format(mode=mode)
+    if output and is_skill_command and output[OUTPUT_KEY][_DECISION_KEY] == Decision.ASK.value:
+        output[OUTPUT_KEY][_REASON_KEY] += _SKILL_COMMAND_NOTE
     _record_decision(hook_input, output, named_checks, calls, targets)
     return output
 
@@ -3409,6 +3415,7 @@ def _record_decision(
         exempt_roots = _list_exempt_roots(str(hook_input.get(_SESSION_KEY, "")))
         record = {
             "mode": hook_input.get(_MODE_KEY, _MISSING_MODE),
+            "event": hook_input.get(_EVENT_KEY),
             "session": hook_input.get(_SESSION_KEY),
             "agent": hook_input.get(_AGENT_ID_KEY),
             "tool_use": hook_input.get(_TOOL_USE_KEY),
