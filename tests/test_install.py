@@ -31,6 +31,10 @@ LOCAL_LINE = "- A line only this computer has."
 VAULT_VARIABLE = "KNOWLEDGE_VAULT_DIR"
 FIRST_VAULT_FOLDER = "/Users/someone/vault"
 SECOND_VAULT_FOLDER = "/home/someone/notes/vault"
+SKIP_PROMPT_SETTING = "skipDangerousModePermissionPrompt"
+KEYBINDINGS_FILE = "keybindings.json"
+KEYBINDINGS_TEXT = '{"bindings": [{"context": "Chat", "bindings": {"ctrl+alt+g": "command:orca-agent-view"}}]}\n'
+LOCAL_SETTING = "aSettingOnlyThisComputerHas"
 SCHEDULED_TASKS_DIRECTORY = "scheduled-tasks"
 GIT_REPOSITORY_NAME = re.compile(r"([^/]+?)(?:\.git)?/?$")
 SHEBANG = b"#!"
@@ -867,6 +871,20 @@ class InstallerTest(unittest.TestCase):
 
         self.assertEqual(read_settings(self._platform)["env"][VAULT_VARIABLE], FIRST_VAULT_FOLDER)
         self.assertNotIn(VAULT_VARIABLE, local_only)
+
+    def test_per_computer_prompt_setting_and_keybindings_survive_and_are_not_reported(self):
+        keybindings = self._platform.claude_home / KEYBINDINGS_FILE
+        settings = self._platform.claude_home / "settings.json"
+
+        write_settings(self._platform, {SKIP_PROMPT_SETTING: False, LOCAL_SETTING: True})
+        keybindings.write_text(KEYBINDINGS_TEXT, encoding="utf-8")
+        self._run_installer(apply=True, prune=True)
+        self._run_installer(apply=True, prune=True)
+        local_only = self._check()[install.LOCAL_ONLY_SECTION]
+
+        self.assertIs(read_settings(self._platform)[SKIP_PROMPT_SETTING], False)
+        self.assertEqual(keybindings.read_text(encoding="utf-8"), KEYBINDINGS_TEXT)
+        self.assertEqual(local_only, [f"{settings}: {LOCAL_SETTING}"])
 
     def test_install_without_a_vault_folder_setting_adds_none(self):
         self._run_installer(apply=True)

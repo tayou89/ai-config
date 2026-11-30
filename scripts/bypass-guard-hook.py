@@ -1492,6 +1492,7 @@ _SAFETY_SCRIPTS = frozenset(
         "skill_gate_records",
         "tool_calls",
         "workflow_policy",
+        "workflow_rerun",
         "worktree-cleanup",
         "worktree-guard-hook",
     }
