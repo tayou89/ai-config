@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import subprocess
 import sys
 from collections.abc import Sequence
@@ -21,8 +22,10 @@ ENCODING = "utf-8"
 REMOTE = "origin"
 REMOTE_REF_PREFIX = "refs/remotes/origin/"
 BRANCH_REF_PREFIX = "refs/heads/"
+PULL_HEAD_REF = "refs/pull/{number}/head"
 _PROCESS_FIELD = "p"
 _NAME_FIELD = "n"
+_DELETED_TIP = re.compile(r"\(was ([0-9a-f]+)\)")
 
 
 class CommandError(Exception):
@@ -93,6 +96,29 @@ def has_tracked_changes(root: Path) -> bool:
 
 def is_ancestor(root: Path, commit: str, ref: str) -> bool:
     return run_command(["git", "-C", str(root), "merge-base", "--is-ancestor", commit, ref]).returncode == 0
+
+
+def delete_local_branch(root: Path, branch: str, tip: str) -> str:
+    """Delete a branch the caller saw at `tip` and return the commit Git removed. `git branch -D` refuses a branch a
+    worktree uses, rebases, or bisects, as `update-ref -d` does not (Git 2.54.0, 2026-11-30); a branch that moved after
+    the caller looked is put back where Git found it, so no commit is lost. LC_ALL=C keeps Git's "(was <commit>)"
+    readable, and a message without it counts as the caller's tip."""
+    result = run_command(["env", "LC_ALL=C", "git", "-C", str(root), "branch", "-D", branch])
+    match = _DELETED_TIP.search(result.stdout)
+    removed = match.group(1) if match is not None else tip
+
+    if result.returncode == 0:
+        return _check_deleted_tip(root, branch, tip, removed)
+    else:
+        raise CommandError(result.stderr.strip() or result.stdout.strip())
+
+
+def _check_deleted_tip(root: Path, branch: str, tip: str, removed: str) -> str:
+    if tip.startswith(removed):
+        return removed
+    else:
+        git(root, "branch", branch, removed)
+        raise CommandError(f"{branch} moved to {removed} while it was being deleted, so it was put back there")
 
 
 def list_worktree_users(worktree: Path) -> list[int]:

@@ -8,6 +8,8 @@ session the write record files go by, and `isArchived` marks one the app
 archived. These records are not a documented
 interface; when they or the app's session variable are missing, as in a
 terminal session, the record functions here report nothing.
+list_open_session_branches is the strict one: the branch sweep deletes what
+no session names, so a record it cannot read stops it instead of naming none.
 
 A Claude session started from a terminal, such as Orca's `orca agent launch`
 or `orca worktree create --agent claude`, has no such record, and Orca keeps
@@ -44,6 +46,9 @@ _TITLE_KEY = "title"
 _CLI_SESSION_ID_KEY = "cliSessionId"
 _ARCHIVED_KEY = "isArchived"
 _WORKTREE_PATH_KEY = "worktreePath"
+_BRANCH_KEY = "branch"
+_WRITTEN_BRANCHES_KEY = "writtenBranches"
+_WRITTEN_BRANCH_SEPARATOR = "\0"
 _ENCODING = "utf-8"
 _STARTED_WORDS = "STARTED BY SESSION"
 _TOP_LEVEL_WORDS = "STARTED AS TOP-LEVEL BY SESSION"
@@ -130,6 +135,10 @@ def count_brief_started_sessions(session_id: str | None, transcript_path: str | 
         return 0
 
 
+class SessionRecordError(Exception):
+    """A desktop app session record exists but cannot be read, so the sessions that use a branch are unknown."""
+
+
 def read_host_session_record() -> dict[str, Any] | None:
     """This session's own record, or None outside the desktop app or when the record is missing."""
     return _read_session_record(_get_host_session(), _get_records_directory())
@@ -192,6 +201,22 @@ def is_archived(record: dict[str, Any] | None) -> bool:
     return record is not None and record.get(_ARCHIVED_KEY) is True
 
 
+def list_open_session_branches() -> set[str]:
+    """Branches that sessions not archived name; none on a computer without the desktop app's records.
+
+    A record names the branch its session works on (`branch`) and every
+    folder and branch it wrote in (`writtenBranches`, folder and branch
+    joined by a NUL character). Raises SessionRecordError for a record that
+    cannot be read, such as one the app is still writing.
+    """
+    records = _get_records_directory()
+
+    if records.is_dir():
+        return {name for path in records.glob(_SESSION_RECORD_PATTERN) for name in _read_open_record_branches(path)}
+    else:
+        return set()
+
+
 def read_session_title(record: dict[str, Any]) -> str:
     title = record.get(_TITLE_KEY)
 
@@ -211,6 +236,25 @@ def read_parent_record(record: dict[str, Any]) -> dict[str, Any] | None:
         return find_session_record(parent_id)
     else:
         return None
+
+
+def _read_open_record_branches(path: Path) -> set[str]:
+    try:
+        record = json.loads(path.read_text(encoding=_ENCODING))
+    except (OSError, ValueError, RecursionError) as error:
+        raise SessionRecordError(f"could not read the app session record {path}: {error}") from error
+    else:
+        _check_record_object(path, record)
+        return set() if is_archived(record) else _list_record_branches(record)
+
+
+def _list_record_branches(record: dict[str, Any]) -> set[str]:
+    branch = record.get(_BRANCH_KEY)
+    written = record.get(_WRITTEN_BRANCHES_KEY)
+    entries = written if isinstance(written, list) else []
+    written_names = {entry.rpartition(_WRITTEN_BRANCH_SEPARATOR)[2] for entry in entries if isinstance(entry, str)}
+
+    return ({branch} | written_names if isinstance(branch, str) else written_names) - {""}
 
 
 def _get_host_session() -> str:
@@ -356,3 +400,8 @@ def _read_json(path: Path) -> Any:
         return json.loads(path.read_text(encoding=_ENCODING))
     except (OSError, ValueError, RecursionError):
         return None
+
+
+def _check_record_object(path: Path, record: Any) -> None:
+    if not isinstance(record, dict):
+        raise SessionRecordError(f"the app session record {path} is not an object")

@@ -8,10 +8,16 @@ Cleanup is its own step after the merge, so a cleanup that fails never
 repeats a merge, and it removes nothing it cannot show is kept elsewhere
 (user decision, 2026-11-13). It refuses while the worktree holds
 uncommitted or untracked files, ignored files that .agent-workflow.json's
-cleanupIgnored does not list as regenerable, a folder holding its own Git
+cleanupIgnored does not list as regenerable and no cache directory tag marks
+as a cache (an ignored CACHEDIR.TAG that is an ordinary file starting with
+the Cache Directory Tagging Specification's signature, as ruff, mypy, and
+pytest write; bford.info/cachedir, read 2026-11-30), a folder holding its own Git
 repository, whose commits may exist nowhere else, or a process whose working
 folder is inside it other than the calling session and what that session
-started, and until the branch's last commit is integrated:
+started, and in the Orca terminal whose ORCA_WORKTREE_ID names it, since
+that session would lose its folder mid-task; the session that started it
+removes it from outside once it has closed that one. It also refuses until
+the branch's last commit is integrated:
 
   pull-request       a merged pull request's head is the branch's last commit.
                      A squash merge leaves the branch's commits out of the
@@ -45,6 +51,7 @@ from __future__ import annotations
 
 import argparse
 import os
+import stat
 import sys
 from collections.abc import Sequence
 from pathlib import Path
@@ -59,6 +66,7 @@ from integration_commands import (
     REMOTE,
     CommandError,
     NotReadyError,
+    delete_local_branch,
     git,
     is_ancestor,
     list_worktree_users,
@@ -92,9 +100,13 @@ DISPLAY_ERRORS = "backslashreplace"
 STATUS_ARGUMENTS = ("status", "--porcelain", "--ignored", "--untracked-files=all", "-z")
 VOUCHED_ARGUMENTS = ("-c", "core.ignorecase=false", "ls-files", "--others", "--ignored", "-z")
 REPOSITORY_PROBLEM = "folders holding their own Git repository, whose commits may exist nowhere else"
-KEPT_PROBLEM = "ignored files that cleanupIgnored does not list as regenerable (its patterns are read from the repository root; write **/<name> for any depth)"
+KEPT_PROBLEM = "ignored files that cleanupIgnored does not list as regenerable and no CACHEDIR.TAG marks as a cache (its patterns are read from the repository root; write **/<name> for any depth)"
 MAX_SHOWN_PATHS = 5
+CACHE_TAG_FILE = b"CACHEDIR.TAG"
+CACHE_TAG_SIGNATURE = b"Signature: 8a477f597d28d172789f06886806bc55"
 PULL_REQUEST_FIELDS = "number,url,headRefOid"
+ORCA_WORKTREE_VARIABLE = "ORCA_WORKTREE_ID"
+ORCA_FOLDER_SEPARATOR = "::"
 
 
 def main(arguments: Sequence[str]) -> int:
@@ -110,6 +122,7 @@ def main(arguments: Sequence[str]) -> int:
             *list_branch_problems(branch),
             *list_file_problems(worktree, policy.cleanup_ignored),
             *list_process_problems(worktree),
+            *list_orca_problems(worktree),
             *([] if options.abandoned else list_integration_problems(worktree, original, policy, branch, tip)),
         ]
 
@@ -179,7 +192,8 @@ def list_file_problems(worktree: Path, patterns: Sequence[str]) -> list[str]:
     unsaved = [path for status, path in entries if status != IGNORED_STATUS]
     repositories = _list_nested_repositories(worktree)
     vouched = _list_vouched_paths(worktree, patterns)
-    kept = [path for path in ignored if not _is_vouched(path, vouched) and not _is_inside_any(path, repositories)]
+    skipped_folders = [*repositories, *_list_tagged_caches(worktree, ignored)]
+    kept = [path for path in ignored if not _is_vouched(path, vouched) and not _is_inside_any(path, skipped_folders)]
     problems = []
 
     if unsaved:
@@ -202,6 +216,17 @@ def list_process_problems(worktree: Path) -> list[str]:
             return [f"processes still work in it: {', '.join(str(pid) for pid in users)}"]
         else:
             return []
+
+
+def list_orca_problems(worktree: Path) -> list[str]:
+    """Orca names the worktree each terminal works in as `<id>::<folder>`; a session removing its own folder was
+    closed partway through (2026-11-26)."""
+    _, separator, folder = os.environ.get(ORCA_WORKTREE_VARIABLE, "").rpartition(ORCA_FOLDER_SEPARATOR)
+
+    if separator and folder and Path(folder).resolve() == worktree:
+        return ["this Orca terminal works in it; the session that started this one removes it after closing it"]
+    else:
+        return []
 
 
 def list_integration_problems(
@@ -234,7 +259,7 @@ def remove(worktree: Path, original: Path, branch: str, tip: str, abandoned: boo
     if abandoned:
         print(f"Kept the branch {branch} at {tip[:12]}, since the task was abandoned.")
     else:
-        git(original, "update-ref", "-d", BRANCH_REF_PREFIX + branch, tip)
+        delete_local_branch(original, branch, tip)
         print(f"Deleted the local branch {branch}, whose last commit {tip[:12]} is integrated.")
         remove_remote_branch(original, branch, tip)
 
@@ -309,6 +334,27 @@ def _list_vouched_paths(worktree: Path, patterns: Sequence[str]) -> set[bytes]:
         return set(output.split(ENTRY_SEPARATOR)) - {b""}
     else:
         return set()
+
+
+def _list_tagged_caches(worktree: Path, ignored: Sequence[bytes]) -> list[bytes]:
+    """The specification marks a folder's whole tree as rebuildable; only an ignored tag counts, so one Git tracks
+    cannot vouch for files beside it."""
+    tags = [path for path in ignored if os.path.basename(path) == CACHE_TAG_FILE]
+
+    return [os.path.dirname(tag) for tag in tags if _is_cache_tag(worktree / os.fsdecode(tag))]
+
+
+def _is_cache_tag(path: Path) -> bool:
+    """The specification requires an ordinary file, not a link, whose first 43 bytes are the signature."""
+    try:
+        return stat.S_ISREG(path.lstat().st_mode) and _read_start(path, len(CACHE_TAG_SIGNATURE)) == CACHE_TAG_SIGNATURE
+    except OSError:
+        return False
+
+
+def _read_start(path: Path, size: int) -> bytes:
+    with path.open("rb") as opened:
+        return opened.read(size)
 
 
 def _list_nested_repositories(worktree: Path) -> list[bytes]:

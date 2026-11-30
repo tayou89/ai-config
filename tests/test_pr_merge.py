@@ -3,14 +3,17 @@
 
 from __future__ import annotations
 
+import contextlib
+import io
 import subprocess
 import tempfile
 import time
 import unittest
 from pathlib import Path
 from typing import Any
+from unittest import mock
 
-from workflow_world import BASE, PASSED_CHECK, WorkflowWorld, load_script
+from workflow_world import BASE, PASSED_CHECK, RECORDS_FOLDER, WorkflowWorld, load_script
 
 pr_merge = load_script("pr-merge")
 integration_lock = load_script("integration_lock")
@@ -276,6 +279,24 @@ class MergeTest(unittest.TestCase):
         self.assertIn("did not answer JSON", result.stderr)
         self.assertNotIn("Traceback", result.stderr)
 
+    def test_reports_that_github_keeps_merged_branches_while_its_automatic_deletion_is_off(self) -> None:
+        worktree, _ = self.make_task(1, "task-a", "a.txt")
+        result = self.merge(worktree)
+
+        self.assertEqual(result.returncode, EXIT_MERGED, result.stderr)
+        self.assertIn("GitHub keeps task-a: its automatic deletion of merged branches is off.", result.stdout)
+
+    def test_a_failed_branch_sweep_leaves_the_merge_done(self) -> None:
+        worktree, _ = self.make_task(1, "task-a", "a.txt")
+        records = self.world.home / RECORDS_FOLDER
+        records.mkdir(parents=True)
+        (records / "local_broken.json").write_text("{", encoding="utf-8")
+        result = self.merge(worktree)
+
+        self.assertEqual(result.returncode, EXIT_MERGED, result.stderr)
+        self.assertIn("Branch sweep stopped", result.stdout)
+        self.assertEqual(self.world.git(self.world.original, "rev-parse", "HEAD"), self.world.remote_tip())
+
     def test_warns_when_a_merge_from_outside_lands_between_the_check_and_the_merge(self) -> None:
         worktree, _ = self.make_task(1, "task-a", "a.txt")
         self.world.update_state(mergeDelaySeconds=2)
@@ -393,6 +414,26 @@ class WaitTest(unittest.TestCase):
         self.assertEqual(cleanup.returncode, EXIT_MERGED, cleanup.stderr)
         self.assertFalse(worktree.exists())
 
+    def test_automatic_deletion_leaves_the_task_branch_at_the_merged_head_and_older_branches_swept(self) -> None:
+        old_worktree, old_head = open_task(self.world, 2, "task-old", "old.txt")
+        old_merge = ["gh", "pr", "merge", "2", "--squash", "--match-head-commit", old_head]
+        merged_old = subprocess.run(old_merge, cwd=old_worktree, env=self.world.environment, check=False)
+        self.world.git(self.world.original, "worktree", "remove", str(old_worktree))
+        worktree, head = self.make_task(1, "task-a", "a.txt")
+        self.world.push_base_commit("other.txt", "other\n")
+        self.world.update_state(afterUpdateChecks=[[PASSED_CHECK]], deleteBranchOnMerge=True)
+        result = self.wait_and_merge(worktree)
+        merged_head = self.world.load_state()["pulls"]["1"]["mergedHead"]
+
+        self.assertEqual(merged_old.returncode, 0)
+        self.assertEqual(result.returncode, EXIT_MERGED, result.stderr)
+        self.assertNotEqual(merged_head, head)
+        self.assertEqual(self.world.git(worktree, "rev-parse", "HEAD"), merged_head)
+        self.assertEqual(self.world.git(self.world.remote, "branch", "--list", "task-a"), "")
+        self.assertIn("GitHub deleted task-a after the merge.", result.stdout)
+        self.assertIn("Deleted task-old (merged)", result.stdout)
+        self.assertEqual(self.world.git(self.world.original, "branch", "--list", "task-old"), "")
+
     def test_leaves_a_conflicting_moved_base_to_the_session(self) -> None:
         worktree, _ = self.make_task(1, "task-a", "a.txt")
         self.world.push_base_commit("a.txt", "the base's own a\n")
@@ -481,6 +522,16 @@ class LockTest(unittest.TestCase):
                     with integration_lock.hold_integration_lock(Path(folder), 1.5, lambda: announcements.append("x")):
                         self.fail("the second holder got the lock")
         self.assertEqual(announcements, ["x"])
+
+    def test_the_sweep_after_a_merge_gives_up_on_a_held_lock(self) -> None:
+        world = WorkflowWorld(POLICY)
+        output = io.StringIO()
+
+        self.addCleanup(world.close)
+        with integration_lock.hold_integration_lock(world.original / ".git", 1, lambda: None):
+            with mock.patch.object(pr_merge, "SWEEP_LOCK_WAIT_SECONDS", 0.2), contextlib.redirect_stdout(output):
+                pr_merge.run_branch_sweep(world.original)
+        self.assertIn("Branch sweep stopped (exit 5)", output.getvalue())
 
 
 if __name__ == "__main__":
