@@ -25,6 +25,7 @@ from typing import Any, NamedTuple
 from urllib.parse import unquote, urlparse
 
 from command_reading import (
+    FIND_PROGRAM,
     LINE_BREAK,
     RUN_TIME_PREFIX,
     SSH_FAMILY,
@@ -44,6 +45,7 @@ from command_reading import (
 )
 from secret_files import ContentReader, get_credential_reason, read_file_head
 from shell_command import (
+    FIND_EXEC_ACTIONS,
     LOOP_KEYWORDS,
     OPTION_PREFIX,
     CommandCall,
@@ -424,6 +426,11 @@ _CONTENT_FREE_PROGRAMS = frozenset(
     }
 )
 _NAME_ONLY_GIT_ACTIONS = frozenset({"check-ignore", "ls-files", "status", "rm"})
+_FIND_PATTERN_TESTS = frozenset(
+    {"-name", "-iname", "-path", "-ipath", "-wholename", "-iwholename", "-regex", "-iregex"}
+)
+_FIND_NEGATIONS = frozenset({"-not", "!"})
+_FIND_PRUNE = "-prune"
 _SECRET_PRINTING_ACTIONS = (
     ("gh", "auth", "token"),
     ("op", "read"),
@@ -1194,9 +1201,18 @@ def _is_masked_read_call(call: CommandCall) -> bool:
 def _sees_names_only(call: CommandCall) -> bool:
     git_command = parse_git_command(call.argv, call.cwd)
 
-    return read_program(call) in _CONTENT_FREE_PROGRAMS or (
-        git_command is not None and git_command.subcommand in _NAME_ONLY_GIT_ACTIONS
+    return (
+        read_program(call) in _CONTENT_FREE_PROGRAMS
+        or (git_command is not None and git_command.subcommand in _NAME_ONLY_GIT_ACTIONS)
+        or _finds_names_only(call)
     )
+
+
+def _finds_names_only(call: CommandCall) -> bool:
+    """find prints the names it finds and shows content only through a program it runs on them (`-exec` and its kin),
+    so its tests name no file it shows; an ssh search's `-not -path '*/node_modules/*'` was refused as the secret
+    names that pattern could match (2026-12-01)."""
+    return read_program(call) == FIND_PROGRAM and FIND_EXEC_ACTIONS.isdisjoint(call.argv[1:])
 
 
 def _list_read_words(call: CommandCall) -> list[str]:
@@ -1516,7 +1532,8 @@ def _list_shown_paths(call: CommandCall) -> list[str]:
     to the program to use, and the strings in the code an interpreter gets inline."""
     program = read_program(call)
     consumed = _CONSUMING_LONG_OPTIONS | _CONSUMING_SHORT_OPTIONS.get(program, frozenset())
-    words = _drop_option_values(_drop_pattern(program, _list_read_words(call)), consumed)
+    read_words = _drop_find_exclusions(program, _list_read_words(call))
+    words = _drop_option_values(_drop_pattern(program, read_words), consumed)
     strings = [match.group(2) for match in _CODE_STRING_PATTERN.finditer(read_inline_code(call))]
     paths = [path for path in [*_list_named_files(words), *strings] if _may_be_path(call, path)]
 
@@ -1535,6 +1552,25 @@ def _drop_pattern(program: str, words: list[str]) -> list[str]:
         return [word for index, word in enumerate(kept) if index != first]
     else:
         return kept
+
+
+def _drop_find_exclusions(program: str, words: list[str]) -> list[str]:
+    """A find that runs a program on what it finds shows the files its tests keep, not those `-not -path X`,
+    `! -name X`, or `-path X -prune` leave out."""
+    if program == FIND_PROGRAM:
+        excluded = {index + 1 for index in range(len(words) - 1) if _is_find_exclusion(words, index)}
+
+        return [word for index, word in enumerate(words) if index not in excluded]
+    else:
+        return words
+
+
+def _is_find_exclusion(words: list[str], index: int) -> bool:
+    """Whether the test at the index leaves out what its pattern matches: a negated test, or one `-prune` follows."""
+    is_negated = index > 0 and words[index - 1] in _FIND_NEGATIONS
+    is_pruned = words[index + 2 : index + 3] == [_FIND_PRUNE]
+
+    return words[index] in _FIND_PATTERN_TESTS and (is_negated or is_pruned)
 
 
 def _drop_option_values(words: list[str], options: frozenset[str]) -> list[str]:
