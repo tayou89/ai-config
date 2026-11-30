@@ -121,6 +121,28 @@ class BackReferenceHookTest(unittest.TestCase):
         self.assertEqual(output["decision"], BLOCK)
         self.assertIn("앞서 보여", output["reason"])
 
+    def test_blocks_closing_message_asking_by_count_of_earlier_items(self) -> None:
+        message = "검토를 마쳤습니다.\n\n위 다섯 가지대로 고쳐도 될까요?"
+        output = self._run_stop(message, stop_hook_active=False)
+
+        self.assertEqual(output["decision"], BLOCK)
+        self.assertIn("위 다섯 가지", output["reason"])
+
+    def test_blocks_closing_message_asking_about_items_mentioned_before(self) -> None:
+        output = self._run_stop("정리했습니다.\n\n말씀드린 세 가지로 진행할까요?", stop_hook_active=False)
+
+        self.assertEqual(output["decision"], BLOCK)
+
+    def test_passes_closing_message_with_count_word_not_pointing_back(self) -> None:
+        output = self._run_stop("정리했습니다.\n\n세 가지 가운데 무엇을 먼저 할까요?", stop_hook_active=False)
+
+        self.assertIsNone(output)
+
+    def test_passes_closing_message_with_count_word_inside_a_noun(self) -> None:
+        output = self._run_stop("정리했습니다.\n\n위 두 개념을 합쳐도 될까요? 위 3개월 기록은 둘까요?", stop_hook_active=False)
+
+        self.assertIsNone(output)
+
     def test_passes_closing_message_with_linked_text(self) -> None:
         message = "앞서 보여 드린 문안은 [보고서](</notes/report one.md>) 2절에 있습니다. 이대로 고칠지 알려 주세요."
 
