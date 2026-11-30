@@ -45,6 +45,9 @@ class MaskSecretsTest(unittest.TestCase):
             ("password: this/isnot.aPath", True, True),
             ("APP_PASSWORD=hunter2", False, True),
             ("cache_path = /usr/local/share/app", True, False),
+            ('TOKEN_SPLIT_PATTERN = re.compile(r"[^A-Za-z0-9]+")', False, False),
+            ('TOKEN_SPLIT_PATTERN = re.compile(r"[^A-Za-z0-9]+")', True, True),
+            (f'TOKEN_ID = "{FAKE}"', False, True),
         ]
 
         for text, literal, masked in cases:

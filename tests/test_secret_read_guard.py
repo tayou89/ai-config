@@ -33,6 +33,8 @@ POST_TOOL_USE = "PostToolUse"
 OUTPUT_KEY = "hookSpecificOutput"
 ENCODING = "utf-8"
 MASK_START = "<masked secret: "
+MARK = f"{MASK_START}24 chars, sha256 85cd7776>"
+FAILURE_NOTICE = "[hidden: the secret masking hook failed on this result]"
 GUARDED_TOOLS = ("Read", "Grep", "Bash", "Monitor", "Edit", "Write", "NotebookEdit", "LSP", "mcp__docs__read")
 TOKEN = f"ghp_{make_fake(36, 5)}"
 
@@ -125,6 +127,52 @@ class GuardRunTest(unittest.TestCase):
         for tool_name, tool_input in cases:
             with self.subTest(tool=tool_name, tool_input=tool_input):
                 self.assertIsNone(self.judge(tool_name, tool_input))
+
+    def test_refuses_writes_that_would_add_masking_marks(self) -> None:
+        source = self.work / "source.py"
+        notebook = self.work / "notes.ipynb"
+        cases = [
+            ("Write", {"file_path": str(source), "content": f"PATTERN = {MARK}\n"}),
+            ("Write", {"file_path": str(self.work / "new.py"), "content": f"PATTERN = {MARK}\n"}),
+            ("Write", {"file_path": str(source), "content": FAILURE_NOTICE}),
+            ("Edit", {"file_path": str(source), "old_string": "PATTERN = 1", "new_string": f"PATTERN = {MARK}"}),
+            ("NotebookEdit", {"notebook_path": str(notebook), "new_source": MARK}),
+            ("Bash", {"command": f"cat > source.py <<'EOF'\nPATTERN = {MARK}\nEOF"}),
+            ("Bash", {"command": f"printf '%s\\n' 'PATTERN = {MARK}' > source.py"}),
+            ("Bash", {"command": f"echo '{MARK}' | tee source.py"}),
+        ]
+
+        source.write_text("PATTERN = 1\n", encoding=ENCODING)
+        notebook.write_text("{}", encoding=ENCODING)
+        for tool_name, tool_input in cases:
+            with self.subTest(tool=tool_name, tool_input=tool_input):
+                self.assertEqual(self.judge(tool_name, tool_input), DENY)
+
+    def test_passes_writes_that_keep_the_marks_a_file_holds(self) -> None:
+        source = self.work / "source.py"
+        kept = f"PATTERN = {MARK}"
+        cases = [
+            ("Write", {"file_path": str(source), "content": f"{kept}\nOTHER = 2\n"}),
+            ("Write", {"file_path": str(source), "content": "PATTERN = 2\n"}),
+            ("Edit", {"file_path": str(source), "old_string": kept, "new_string": f"{kept}  # kept"}),
+            ("Bash", {"command": f"grep -n '{MARK}' notes.txt > hits.txt"}),
+            ("Bash", {"command": f"echo '{MARK}'"}),
+        ]
+
+        source.write_text(f"{kept}\n", encoding=ENCODING)
+        for tool_name, tool_input in cases:
+            with self.subTest(tool=tool_name, tool_input=tool_input):
+                self.assertIsNone(self.judge(tool_name, tool_input))
+
+    def test_the_mark_refusal_names_the_file_and_the_safe_edit(self) -> None:
+        tool_input = {"file_path": str(self.work / "new.py"), "content": MARK}
+        hook_input = {"hook_event_name": PRE_TOOL_USE, "tool_name": "Write", "tool_input": tool_input}
+        code, output, _stderr = self.run_hook(hook_input)
+        reason = output[OUTPUT_KEY]["permissionDecisionReason"] if output else ""
+
+        self.assertEqual(code, 0)
+        self.assertIn("new.py would get 1 masking mark(s)", reason)
+        self.assertIn("edit() in a script", reason)
 
     def test_the_refusal_names_the_file_and_the_masked_reader(self) -> None:
         tool_input = {"file_path": str(self.work / ".env")}

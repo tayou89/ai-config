@@ -91,7 +91,7 @@ CREDENTIAL_STORES = (
     "/mnt/*/Users/*/.docker/config.json",
 )
 MASK_PREFIX = "<masked"
-_MASK_MARK_PATTERN = re.compile(re.escape(MASK_PREFIX) + r"[^>\n]*>")
+MASK_MARK_PATTERN = re.compile(re.escape(MASK_PREFIX) + r"[^>\n]*>")
 _KNOWN_VALUE_KIND = "known value"
 _FINGERPRINT_MIN_LENGTH = 20
 _KNOWN_VALUE_MIN_LENGTH = 6
@@ -792,7 +792,9 @@ def is_random_value(value: str) -> bool:
 
 def _is_secret_value(key: str, value: str, literal: bool) -> bool:
     """Whether a field's value is a secret: any real value of a secret field in a config file, one that also looks
-    like a credential elsewhere, and a random one under a field that only describes a credential."""
+    like a credential elsewhere, and a random one under a field that only describes a credential, which outside a
+    config file must not read as code either, as a secret field's value must not (a regular expression under a
+    `*_TOKEN_*_PATTERN` name was masked, 2026-12-01)."""
     key_class = KeyClass.PLAIN if _SOURCE_FILE_KEY_PATTERN.search(key) else read_key_class(key)
 
     if _is_plain_value(key, value):
@@ -800,7 +802,7 @@ def _is_secret_value(key: str, value: str, literal: bool) -> bool:
     elif key_class == KeyClass.SECRET:
         return literal or not _looks_like_code_value(value)
     elif key_class == KeyClass.DESCRIPTIVE:
-        return is_random_value(value)
+        return is_random_value(value) and (literal or not _looks_like_code_value(value))
     else:
         return False
 
@@ -870,7 +872,7 @@ def _find_spans(
         *_list_field_spans(text, literal),
         *_list_value_spans(text, known_values | json_values),
     ]
-    marks = [(found.start(), found.end()) for found in _MASK_MARK_PATTERN.finditer(text)]
+    marks = [(found.start(), found.end()) for found in MASK_MARK_PATTERN.finditer(text)]
 
     return _merge_spans([span for span in spans if not _overlaps_mark(span, marks)])
 
