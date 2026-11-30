@@ -12,6 +12,7 @@ what it leaves.
 
 from __future__ import annotations
 
+import ast
 import dataclasses
 import fnmatch
 import functools
@@ -25,12 +26,13 @@ import shutil
 import subprocess
 import sys
 import time
+from collections import Counter
 from collections.abc import Sequence
 from pathlib import Path
 from typing import Any, NamedTuple
 
 try:
-    from command_reading import is_reading_call
+    from command_reading import FIND_PROGRAM, VALUE_SEPARATOR, is_reading_call
     from hook_failure import (
         OUTPUT_KEY,
         TOOL_INPUT_KEY,
@@ -55,6 +57,8 @@ try:
         expand_shell_command,
         find_script_index,
         parse_git_command,
+        read_embedded_tool,
+        read_text_file,
     )
 except Exception as error:
     IMPORT_ERROR: Exception | None = error
@@ -117,6 +121,11 @@ _OTHER_PROTECTED_PATHS = (
     "~/.orca/agent-hooks",
     "~/Library/Application Support/orca/claude-hook-plugin",
 )
+_SETTINGS_FOLDER_PARTS = {
+    "claude": (*_CLAUDE_INSTALLED_PARTS, *_CLAUDE_TOOL_PARTS),
+    "codex": _CODEX_INSTALLED_PARTS,
+    "orca": ("agent-hooks",),
+}
 _ASKED_CONFIG_PARTS = ("dev-mods", "scheduled-tasks")
 _ASKED_HOME_PATHS = (
     "~/.zshrc",
@@ -155,7 +164,7 @@ _TRUNCATE_PROGRAM = "truncate"
 _GROWING_SIZE_PREFIX = "+"
 _TRUNCATE_SIZE_OPTION = "-s"
 _TRUNCATE_LONG_SIZE_OPTION = "--size"
-_FIND_DELETE_ACTION = "-delete"
+_FIND_DELETE_ACTIONS = frozenset({"-delete", "-rm"})
 _RSYNC_DELETE_PREFIXES = ("--del", "--remov")
 _MOVING_PROGRAMS = _DELETE_PROGRAMS | frozenset({"mv", "trash", "trash-put"})
 _SHELL_PROGRAMS = frozenset({"bash", "sh", "zsh", "dash", "ksh", "source", "."})
@@ -310,7 +319,48 @@ _GH_READ_ACTIONS = frozenset({"view", "list", "status", "diff", "checks", "searc
 _GH_PASSED_COMMANDS = frozenset(
     {("pr", "create"), ("pr", "edit"), ("auth", "status"), ("alias", "list"), ("config", "get"), ("config", "list")}
 )
-_GH_PASSED_GROUPS = frozenset({"ruleset"})
+_GH_PASSED_GROUPS = frozenset({"ruleset", "search", "status", "help"})
+_GH_LONG_HELP_OPTION = "--help"
+_GH_EXTENSION_GROUPS = frozenset({"extension", "extensions", "ext"})
+_GH_EXTENSION_RUN_ACTION = "exec"
+_GH_COMMANDS = frozenset(
+    {
+        "agent-task",
+        "alias",
+        "api",
+        "attestation",
+        "auth",
+        "browse",
+        "cache",
+        "co",
+        "codespace",
+        "completion",
+        "config",
+        "copilot",
+        "discussion",
+        "extension",
+        "gist",
+        "gpg-key",
+        "issue",
+        "label",
+        "licenses",
+        "org",
+        "pr",
+        "preview",
+        "project",
+        "release",
+        "repo",
+        "ruleset",
+        "run",
+        "search",
+        "secret",
+        "skill",
+        "ssh-key",
+        "status",
+        "variable",
+        "workflow",
+    }
+)
 _GH_API = "api"
 _GH_GRAPHQL = "graphql"
 _GH_MUTATION = "mutation"
@@ -360,7 +410,7 @@ _DISCARD_KEY = "discard_changes"
 _CRONTAB_PROGRAM = "crontab"
 _CRONTAB_LIST_OPTION = "-l"
 _AGENT_SETTING_GROUPS = frozenset({"config", "mcp", "plugin", "plugins"})
-_SETTING_READ_ACTIONS = frozenset({"list", "get", "show"})
+_SETTING_READ_ACTIONS = frozenset({"list", "get", "show", "details", "validate", "help"})
 _ORCA_PROGRAM = "orca"
 _ORCA_APP_MARK = "/Orca.app/Contents/"
 _ORCA_CLI_ENTRY = "/cli/index.js"
@@ -529,13 +579,45 @@ _INLINE_ENVIRONMENT_PATTERNS: dict[str, re.Pattern[str]] = {
     "ruby": re.compile(r"\bENV\b(?!\s*(?:\[|\.fetch\b))"),
     "php": re.compile(r"\bgetenv\(\s*\)|\$_ENV\b|\$_SERVER\b"),
 }
-_INLINE_PROTECTED_PATTERN = re.compile(
-    r"\.claude\b|\.codex\b|\.orca\b|claude-hook-plugin|claude_desktop_config|CLAUDE_CONFIG_DIR", re.IGNORECASE
+_SETTINGS_MENTION_PATTERN = re.compile(
+    r"(?<![\w-])\.(claude|codex|orca)(?![\w-])((?:(?:/|[\"']\s*/\s*[\"'])[^\s'\"\x60;|&<>(),]*)*)", re.IGNORECASE
 )
+_JOINED_PATH_PATTERN = re.compile(r"[\"']\s*/\s*[\"']")
+_UPWARD_PATH_PATTERN = re.compile(r"(?:^|[/\\\s\"'(=,])\.\.(?=$|[/\\\s\"'),])|\.parents?\b|\bdirname\b|\bpardir\b")
+_STORED_VALUE_PATTERN = re.compile(r"(?:=|=\([^)]*|<<<\s*|\b(?:for|select)\s+\w+\s+in\s[^;\n]*)$")
+_QUOTE_CHARACTERS = "\"'"
+_WORD_DELIMITERS = " \t\n\x60;|&<>()="
+_QUOTE_REMOVAL = str.maketrans("", "", _QUOTE_CHARACTERS)
+_HOME_VARIABLE_PATTERN = re.compile(r"^\$(?:HOME|\{HOME\})(?=/)")
+_HOME_MARK = "~"
+_NAMED_SETTINGS_PATTERN = re.compile(r"claude-hook-plugin|claude_desktop_config|CLAUDE_CONFIG_DIR", re.IGNORECASE)
+_UNREAD_PATH_CHARACTERS = frozenset("$\x60*?[{")
+_PARENT_FOLDER = ".."
+_EMPTY_PATH_PARTS = frozenset({"", "."})
 _INLINE_WRITE_PATTERN = re.compile(
-    r"write|dump|unlink|remove|rmtree|rename|replace|copy|move|symlink|chmod|truncate|mkdir|appendFile|['\"][wax]b?\+?['\"]"
+    r"write|dump(?!s)|unlink|remove|rmtree|rename|replace|copy|move|symlink|chmod|truncate|mkdir|appendFile|['\"][wax]b?\+?['\"]"
 )
-_INLINE_DELETE_PATTERN = re.compile(r"rmtree|unlink|remove|rmdir|rimraf|rmSync|rm_rf|\brm\(")
+_INLINE_DELETE_PATTERN = re.compile(
+    r"rmtree|unlink|remove(?!prefix|suffix)|rmdir|rimraf|rmSync|\brm(?:_\w+)?\s*\(|\brm_\w+\b|\.rm\b|\b(?:File|Dir)\.delete\b"
+)
+_PYTHON_DELETE_MODULES = frozenset({"os", "shutil", "pathlib", "send2trash"})
+_PYTHON_DELETE_FUNCTIONS = frozenset({"remove", "unlink", "rmdir", "removedirs", "rmtree", "send2trash"})
+_PYTHON_PATH_DELETE_METHODS = frozenset({"unlink", "rmdir", "rmtree"})
+_PYTHON_SHELL_MODULES = frozenset({"os", "subprocess"})
+_PYTHON_SHELL_RUNNERS = frozenset(
+    {"run", "call", "check_call", "check_output", "Popen", "system", "popen", "getoutput", "getstatusoutput"}
+)
+_PYTHON_PROGRAM_RUNNER_PREFIXES = ("exec", "spawn", "posix_spawn")
+_PYTHON_COMMAND_KEYWORD = "args"
+_PYTHON_DYNAMIC_BUILTINS = frozenset(
+    {"exec", "eval", "compile", "__import__", "import_module", "globals", "locals", "vars"}
+)
+_PYTHON_DYNAMIC_ATTRIBUTES = frozenset({"__dict__", "__import__", "import_module"})
+_PYTHON_BUILTINS_MODULE = "builtins"
+_GETATTR_NAME = "getattr"
+_GETATTR_NAME_POSITION = 1
+_PYTHON_MODULE_SEPARATOR = "."
+_STAR_IMPORT = "*"
 _BROWSER_BATCH_SUFFIX = "__browser_batch"
 _BATCH_ACTIONS_KEY = "actions"
 _BATCH_NAME_KEY = "name"
@@ -1083,34 +1165,130 @@ _PIPED_SSH_PATTERN = re.compile(r"\|\s*(?:\S*/)?ssh\b")
 _INNER_DEPTH = 3
 _REMOTE_ORIGIN_PREFIX = "remote command on "
 _RUNNER_ORIGIN_PREFIX = "runner "
-_UV_TOOL_VALUE_OPTIONS = frozenset(
+_UV_RUN_VALUE_OPTIONS = frozenset(
     {
-        "--from",
+        "--allow-insecure-host",
+        "--cache-dir",
+        "--color",
+        "--config-file",
+        "--config-setting",
+        "--config-settings-package",
+        "--default-index",
+        "--directory",
+        "--env-file",
+        "--exclude-newer",
+        "--exclude-newer-package",
+        "--extra",
+        "--extra-index-url",
+        "--find-links",
+        "--fork-strategy",
+        "--group",
+        "--index",
+        "--index-strategy",
+        "--index-url",
+        "--keyring-provider",
+        "--link-mode",
+        "--no-binary-package",
+        "--no-build-isolation-package",
+        "--no-build-package",
+        "--no-editable-package",
+        "--no-extra",
+        "--no-group",
+        "--no-sources-package",
+        "--only-group",
+        "--package",
+        "--prerelease",
+        "--prerelease-package",
+        "--project",
+        "--python",
+        "--python-platform",
+        "--refresh-package",
+        "--reinstall-package",
+        "--resolution",
+        "--upgrade-group",
+        "--upgrade-package",
         "--with",
         "--with-editable",
         "--with-requirements",
-        "-w",
-        "--python",
-        "-p",
-        "--index",
-        "--default-index",
-        "--index-url",
-        "--extra-index-url",
-        "--find-links",
+        "-C",
+        "-P",
         "-f",
-        "--config-file",
-        "--cache-dir",
+        "-i",
+        "-p",
+        "-w",
     }
 )
+_UV_TOOL_RUN_VALUE_OPTIONS = frozenset(
+    {
+        "--allow-insecure-host",
+        "--build-constraints",
+        "--cache-dir",
+        "--color",
+        "--config-file",
+        "--config-setting",
+        "--config-settings-package",
+        "--constraints",
+        "--default-index",
+        "--directory",
+        "--env-file",
+        "--exclude-newer",
+        "--exclude-newer-package",
+        "--extra-index-url",
+        "--find-links",
+        "--fork-strategy",
+        "--from",
+        "--index",
+        "--index-strategy",
+        "--index-url",
+        "--keyring-provider",
+        "--link-mode",
+        "--no-binary-package",
+        "--no-build-isolation-package",
+        "--no-build-package",
+        "--no-sources-package",
+        "--overrides",
+        "--prerelease",
+        "--prerelease-package",
+        "--project",
+        "--python",
+        "--python-platform",
+        "--refresh-package",
+        "--reinstall-package",
+        "--resolution",
+        "--torch-backend",
+        "--upgrade-group",
+        "--upgrade-package",
+        "--with",
+        "--with-editable",
+        "--with-requirements",
+        "-C",
+        "-P",
+        "-b",
+        "-c",
+        "-f",
+        "-i",
+        "-p",
+        "-w",
+    }
+)
+_UV_GLOBAL_VALUE_OPTIONS = frozenset(
+    {"--cache-dir", "--color", "--allow-insecure-host", "--directory", "--project", "--config-file"}
+)
+_UV_ALL_VALUE_OPTIONS = _UV_RUN_VALUE_OPTIONS | _UV_TOOL_RUN_VALUE_OPTIONS | _UV_GLOBAL_VALUE_OPTIONS
+_UV_PROGRAM = "uv"
+_UVX_PROGRAM = "uvx"
+_UV_PROGRAMS = frozenset({_UV_PROGRAM, _UVX_PROGRAM})
+_UV_RUN = (_UV_PROGRAM, "run")
+_UV_MODULE_OPTIONS = frozenset({"-m", "--module"})
+_UV_DIRECTORY_OPTION = "--directory"
+_UV_COMMAND_WORDS = frozenset({"run", "tool"})
+_STDIN_OPERAND = "-"
 _CONDA_VALUE_OPTIONS = frozenset({"-n", "--name", "-p", "--prefix", "--cwd"})
 _PACKAGE_FETCH_VALUE_OPTIONS = frozenset({"-p", "--package"})
 _PACKAGE_RUNNERS: dict[tuple[str, ...], frozenset[str]] = {
-    ("uv", "run"): _UV_TOOL_VALUE_OPTIONS
-    | frozenset(
-        {"--project", "--directory", "--env-file", "--extra", "--group", "--only-group", "--no-group", "--package"}
-    ),
-    ("uv", "tool", "run"): _UV_TOOL_VALUE_OPTIONS,
-    ("uvx",): _UV_TOOL_VALUE_OPTIONS,
+    _UV_RUN: _UV_RUN_VALUE_OPTIONS,
+    ("uv", "tool", "run"): _UV_TOOL_RUN_VALUE_OPTIONS,
+    (_UVX_PROGRAM,): _UV_TOOL_RUN_VALUE_OPTIONS,
     ("poetry", "run"): frozenset({"-C", "--directory", "-P", "--project"}),
     ("pipenv", "run"): frozenset(),
     ("pdm", "run"): frozenset({"-p", "--project"}),
@@ -1131,6 +1309,10 @@ _PACKAGE_RUNNERS: dict[tuple[str, ...], frozenset[str]] = {
     ("mise", "x"): frozenset(),
 }
 _SEPARATED_RUNNERS = frozenset({("mise", "exec"), ("mise", "x")})
+_UV_SCRIPT_OPTIONS = frozenset({"-s", "--script", "--gui-script"})
+_PYTHON_SCRIPT_SUFFIXES = (".py", ".pyw")
+_PYTHON_PROGRAM = "python"
+_KNOWN_APP_LAUNCHERS = ("/Applications/Orca.app/Contents/Resources/bin/orca",)
 _PYTHON_PROGRAMS = frozenset({"python", "python3"})
 _MODULE_OPTION = "-m"
 _HTTP_SERVER_MODULE = "http.server"
@@ -1638,6 +1820,15 @@ if IMPORT_ERROR is None:
     )
 
 
+class _PythonNames(NamedTuple):
+    """What Python code's imports name, whether it hands a delete or command module on as a value, and the call each
+    called expression makes, keyed by the expression's identity."""
+
+    imports: dict[str, str]
+    hands_modules_on: bool
+    calls: dict[int, ast.Call]
+
+
 class _Targets(NamedTuple):
     """The resolved paths a call surely writes, and those a program the guard cannot tell reads or writes names."""
 
@@ -1742,7 +1933,10 @@ def _list_checks(
     cwd = hook_input.get(_CWD_KEY)
     command = _read_command(tool_input)
     findings = {
-        "config": (functools.partial(_find_config_change, targets, calls, command), Decision.DENY),
+        "config": (
+            functools.partial(_find_config_change, targets, calls, command, cwd if isinstance(cwd, str) else None),
+            Decision.DENY,
+        ),
         "asked-path": (functools.partial(_find_asked_path, targets.written, targets.possible), Decision.ASK),
         "settings-command": (functools.partial(_find_settings_command, calls), Decision.ASK),
         "orca": (functools.partial(_find_orca_change, calls), Decision.ASK),
@@ -1793,13 +1987,42 @@ def _read_command(tool_input: dict[str, Any]) -> str:
 
 def _expand_calls(tool_name: str, tool_input: dict[str, Any], cwd: str | None) -> list[CommandCall]:
     if tool_name in _COMMAND_TOOLS:
-        calls = expand_shell_command(
-            _read_command(tool_input), cwd, _read_config_directory(), _list_shown_environment()
-        )
-
-        return _add_inner_calls(calls)
+        return _add_inner_calls(_expand_command(_read_command(tool_input), cwd))
     else:
         return []
+
+
+def _expand_command(command: str, cwd: str | None) -> list[CommandCall]:
+    """The calls a command line may run, reading no app launcher the guard knows, such as Orca's `orca`: the guard
+    judges such a launcher by the call that runs it, as it would a compiled program, since the parser cannot follow
+    the words a launcher hands on (`"$@"`), which made every Orca command run by its path look hidden (replay of 7
+    days of commands, 2026-11-30)."""
+    return expand_shell_command(
+        command,
+        cwd,
+        _read_config_directory(),
+        _list_shown_environment(),
+        _read_text_except_launchers,
+    )
+
+
+def _read_text_except_launchers(path: str) -> str | None:
+    return None if _is_known_app_launcher(path) else read_text_file(path)
+
+
+def _is_known_app_launcher(path: str) -> bool:
+    """Whether a path is a launcher an installed app ships whose whole work is to start a program of that app with
+    the words it gets: Orca's `orca` runs the session's own Orca command or the app's program with its command-line
+    script (`exec "$SESSION_CLI" "$@"`, read 2026-11-30). A script that only sits in an app's folder is read like
+    any other, since an app folder can be made anywhere (review of the code, 2026-11-30)."""
+    return any(_is_same_file(path, launcher) for launcher in _KNOWN_APP_LAUNCHERS)
+
+
+def _is_same_file(path: str, other: str) -> bool:
+    try:
+        return os.path.samefile(os.path.expanduser(path), other)
+    except OSError:
+        return False
 
 
 def _list_shown_environment() -> dict[str, str]:
@@ -1826,16 +2049,19 @@ def _list_file_tool_targets(tool_name: str, tool_input: dict[str, Any]) -> list[
         return []
 
 
-def _find_config_change(targets: _Targets, calls: Sequence[CommandCall], command: str) -> list[Finding]:
+def _find_config_change(
+    targets: _Targets, calls: Sequence[CommandCall], command: str, cwd: str | None
+) -> list[Finding]:
     """A write into installed settings, or deleting or moving a folder that holds them, is refused; a program that may
     write there, a change to a folder that holds them, a link to them, a word the guard cannot read that names them,
     and inline code that names them and may change files are asked about, so reading them with any tool still works
     after approval. The parser leaves only the rest of a redirection's target after a command substitution, so with
     one in the command a written file named like an installed part is asked about too (seen 2026-11-29); so is a
-    call that writes where only the run decides, in a command that names installed settings anywhere, as when `read`
-    takes the path from text it is fed (review of the code, 2026-11-30)."""
+    call that writes where only the run decides, in a command that names installed settings anywhere else than as the
+    installed script that call runs, as when `read` takes the path from text it is fed (review of the code,
+    2026-11-30)."""
     is_substituted = bool(_SUBSTITUTION_PATTERN.search(command))
-    names_protected = bool(_INLINE_PROTECTED_PATTERN.search(command))
+    names_settings = _names_settings_beyond_programs(command, calls, cwd)
     roots = _list_protected_roots()
     denied = [
         Finding(Decision.DENY, _CONFIG_REASON.format(target=target))
@@ -1872,16 +2098,99 @@ def _find_config_change(targets: _Targets, calls: Sequence[CommandCall], command
         for call in calls
         if any(map(_names_protected_part, _list_hidden_targets(call)))
         or (is_substituted and any(map(_names_protected_part, call.list_written_files())))
-        or (names_protected and bool(_list_hidden_targets(call)))
+        or (bool(_list_hidden_targets(call)) and names_settings)
     ]
     inline = [
         Finding(Decision.ASK, _INLINE_CONFIG_REASON.format(command=_describe(call)))
         for call in calls
         for code in [_read_given_code(call)]
-        if _INLINE_PROTECTED_PATTERN.search(code) and _INLINE_WRITE_PATTERN.search(code)
+        if _names_installed_settings(code) and _INLINE_WRITE_PATTERN.search(code)
     ]
 
     return denied + removed + contained + linked + patterned + asked + hidden + inline
+
+
+def _names_installed_settings(text: str) -> bool:
+    """Whether a text may name installed settings: a settings folder itself or a part of it the install writes, so
+    transcripts (`.claude/projects`) and a project's task folders (`.claude/worktrees`) do not count (replay of 7
+    days of commands, 2026-11-30)."""
+    return bool(_NAMED_SETTINGS_PATTERN.search(text)) or bool(_list_settings_mentions(text))
+
+
+def _is_settings_mention(match: re.Match[str]) -> bool:
+    """A path into a settings folder counts unless its first part, past any `.` or doubled `/`, is plainly one the
+    install does not write; a part known only when the line runs, a pattern, and a step up count (review of the code,
+    2026-11-30)."""
+    joined = _JOINED_PATH_PATTERN.sub(os.sep, match.group(2) or "").split(os.sep)
+    parts = [part for part in joined if part not in _EMPTY_PATH_PARTS]
+    first = parts[0] if parts else ""
+    installed = {part.casefold() for part in _SETTINGS_FOLDER_PARTS[match.group(1).lower()]}
+
+    return (
+        not first
+        or any(character in _UNREAD_PATH_CHARACTERS for character in first)
+        or _PARENT_FOLDER in parts
+        or first.casefold() in installed
+    )
+
+
+def _list_settings_mentions(text: str) -> list[re.Match[str]]:
+    """The paths into a settings folder that count, every one in a text that steps up anywhere, since code can build
+    a path from one and leave it (`.parent`, `os.path.dirname`, `".."` joined on), which the pattern cannot
+    follow; the text is searched for a step up once (review of the code, 2026-11-30)."""
+    steps_up = _UPWARD_PATH_PATTERN.search(text) is not None
+
+    return [match for match in _SETTINGS_MENTION_PATTERN.finditer(text) if steps_up or _is_settings_mention(match)]
+
+
+def _names_settings_beyond_programs(command: str, calls: Sequence[CommandCall], cwd: str | None) -> bool:
+    """Whether a command names installed settings other than as the path of an installed script one of its calls
+    runs, which names what runs rather than where it writes, as the commit wrapper given its message through
+    `$(cat <<EOF)` and the report check given a file known only at run time showed (replay of 7 days of commands,
+    2026-11-30). Each run accounts for one mention of its path, and not one a variable, a loop, or a here-string
+    keeps, since another call can take that value as where it writes (review of the code, 2026-11-30)."""
+    remaining = Counter(filter(None, map(_find_installed_program, calls)))
+    unexplained = 0
+
+    for match in _list_settings_mentions(command):
+        path = _read_mentioned_path(command, match, cwd)
+
+        if remaining[path] > 0 and not _is_stored_value(command, match):
+            remaining[path] -= 1
+        else:
+            unexplained += 1
+    return bool(_NAMED_SETTINGS_PATTERN.search(command)) or unexplained > 0
+
+
+def _find_installed_program(call: CommandCall) -> str:
+    """The resolved path of the installed script or program a call runs, or "" for any other."""
+    is_path = bool(call.argv) and _PATH_SEPARATOR in call.argv[0]
+    program = _find_interpreted_script(call) or (call.argv[0] if is_path else "")
+    path = _resolve(_join_cwd(call, program)) if program and not _is_hidden(program) else ""
+
+    return path if path and _is_under_any(path, _list_protected_roots()) else ""
+
+
+def _read_mentioned_path(command: str, match: re.Match[str], cwd: str | None) -> str:
+    """The resolved path of the word a settings mention sits in, its quotes taken out as the shell does, so
+    `"$HOME"/.claude/...` is one word; a leading `$HOME` reads as the home folder and a relative path from the folder
+    the command starts in (review of the code, 2026-11-30)."""
+    word = _JOINED_PATH_PATTERN.sub(os.sep, command[_find_word_start(command, match) : match.end()])
+    path = os.path.expanduser(_HOME_VARIABLE_PATTERN.sub(_HOME_MARK, word.translate(_QUOTE_REMOVAL)))
+
+    return _resolve(os.path.join(cwd, path) if cwd else path)
+
+
+def _find_word_start(command: str, match: re.Match[str]) -> int:
+    return max(map(command[: match.start()].rfind, _WORD_DELIMITERS)) + 1
+
+
+def _is_stored_value(command: str, match: re.Match[str]) -> bool:
+    """Whether a mention sits in a value the line keeps for later: an assignment, an array, a loop's words, or a
+    here-string."""
+    before = command[: _find_word_start(command, match)].rstrip(_QUOTE_CHARACTERS)
+
+    return _STORED_VALUE_PATTERN.search(before) is not None
 
 
 def _read_interpreter(call: CommandCall) -> str:
@@ -1986,7 +2295,7 @@ def _read_config_directory() -> Path:
 def _list_written_targets(call: CommandCall) -> list[str]:
     """The visible paths a call surely changes: its redirections and in-place edits, every operand of a program that
     deletes or changes files, what a move takes away, and where a copy, link, or move lands."""
-    written = [_join_cwd(call, path) for path in call.list_written_files() if not _is_hidden(path)]
+    written = [_join_cwd(call, path) for path in call.list_written_files() if not _is_hidden_text(call, path)]
     operands = _list_visible_operands(call)
     program = _read_program(call)
 
@@ -2031,20 +2340,42 @@ def _list_possible_targets(call: CommandCall) -> list[str]:
 
 
 def _list_visible_operands(call: CommandCall) -> list[str]:
-    return [_join_cwd(call, operand) for operand in _list_operands(call) if not _is_hidden(operand)]
+    """The operands the parser read in full, by the same record the hidden words use, so a path holding a quoted `$`
+    counts as the path it names (review of the code, 2026-11-30)."""
+    return [
+        _join_cwd(call, call.argv[index])
+        for index in range(1, len(call.argv))
+        if not call.argv[index].startswith(_OPTION_PREFIX) and not _is_hidden_word(call, index)
+    ]
 
 
 def _list_hidden_targets(call: CommandCall) -> list[str]:
     """Words only known when the call runs that may name where it writes: its written files always, a relative one too
     when its folder is unknown, and its other words unless it only reads (review of plan v3, 2026-11-29)."""
-    operands = [] if is_reading_call(call) else [word for word in call.argv[1:] if _is_hidden(word)]
+    operands = (
+        []
+        if is_reading_call(call)
+        else [call.argv[index] for index in range(1, len(call.argv)) if _is_hidden_word(call, index)]
+    )
     files = [
         path
         for path in call.list_written_files()
-        if _is_hidden(path) or (call.cwd is None and not os.path.isabs(os.path.expanduser(path)))
+        if _is_hidden_text(call, path) or (call.cwd is None and not os.path.isabs(os.path.expanduser(path)))
     ]
 
     return [*operands, *files]
+
+
+def _is_hidden_word(call: CommandCall, index: int) -> bool:
+    """A word of the call known only when it runs, by the parser's own record, so a quoted `$` as in awk's
+    `{print $5}` is not one (replay of 7 days of commands, 2026-11-30); a call read again from a runner's or ssh's
+    words may have lost that record, as quoting a runner's words again does, so there any `$` counts."""
+    return index in call.dynamic_words or (_count_inner_levels(call) > 0 and _is_hidden(call.argv[index]))
+
+
+def _is_hidden_text(call: CommandCall, text: str) -> bool:
+    """The same test for a written file, which the parser records by its text."""
+    return call.is_dynamic_text(text) or (_count_inner_levels(call) > 0 and _is_hidden(text))
 
 
 def _names_protected_part(word: str) -> bool:
@@ -2162,7 +2493,8 @@ def _choose_orca_reason(words: list[str]) -> str:
 
 def _is_agent_setting_change(words: list[str]) -> bool:
     """`claude mcp add`, `codex mcp remove`, `claude plugin install` and the like. The group word is searched for
-    rather than read first, since an option's value such as a model name comes before it."""
+    rather than read first, since an option's value such as a model name comes before it. `claude plugin --help`
+    lists `details` and `validate` as reads (read 2026-11-30)."""
     groups = [index for index, word in enumerate(words) if word in _AGENT_SETTING_GROUPS]
     action = words[groups[0] + 1] if groups and groups[0] + 1 < len(words) else ""
 
@@ -2224,21 +2556,206 @@ def _find_deletion(calls: Sequence[CommandCall], session_id: str) -> list[Findin
 
 
 def _is_deletion(call: CommandCall) -> bool:
+    """Inline code counts by the calls that delete files, read as `_deletes_in_code` describes; `find` and
+    Claude Code's `bfs` stand-in by their delete actions (`bfs --help`, read 2026-11-30)."""
     program = _read_program(call)
+    tool = (read_embedded_tool(call.argv[0], call.assignments) if call.argv else "") or program
     arguments = call.argv[1:]
 
     if call.dynamic_name or _is_hidden(call.argv[0] if call.argv else ""):
         return True
     elif program == _TRUNCATE_PROGRAM:
         return not _read_truncate_size(arguments).startswith(_GROWING_SIZE_PREFIX)
-    elif program == "find":
-        return _FIND_DELETE_ACTION in arguments
+    elif tool == FIND_PROGRAM:
+        return any(argument in _FIND_DELETE_ACTIONS for argument in arguments)
     elif program == "rsync":
         return any(argument.startswith(_RSYNC_DELETE_PREFIXES) for argument in arguments)
     elif _read_interpreter(call) in _CODE_INTERPRETERS:
-        return bool(_INLINE_DELETE_PATTERN.search(_read_given_code(call)))
+        return _deletes_in_code(_read_interpreter(call), _read_given_code(call))
     else:
         return program in _DELETE_PROGRAMS
+
+
+def _deletes_in_code(interpreter: str, code: str) -> bool:
+    """Python counts by what its syntax refers to, with the names its imports give, so a list's `remove` and a
+    string's `removeprefix` do not count, as 164 of 172 asks on the word showed (replay of 7 days of commands,
+    2026-11-30), while `os.remove` under any name, called, stored, or handed on, does; other languages, and Python
+    that does not parse or looks names up itself, count by the names their delete calls have, whatever spacing or
+    object comes before them (review of the code, 2026-11-30)."""
+    found = _finds_python_deletion(code) if interpreter in _PYTHON_PROGRAMS else None
+
+    return found if found is not None else bool(_INLINE_DELETE_PATTERN.search(code))
+
+
+def _finds_python_deletion(code: str) -> bool | None:
+    """Whether Python code refers to a delete function or runs a command that deletes, or None when it does not parse
+    or looks names up in ways only the text can show (`exec`, `__import__`, `__dict__`, `getattr` of a computed
+    name)."""
+    try:
+        tree = ast.parse(code)
+    except (SyntaxError, ValueError, RecursionError):
+        return None
+    else:
+        nodes = list(ast.walk(tree))
+        imports = _read_python_imports(nodes)
+        calls = {id(node.func): node for node in nodes if isinstance(node, ast.Call)}
+        names = _PythonNames(imports, _hands_modules_on(nodes, imports), calls)
+        looks_up = any(_looks_up_names(node, names) for node in nodes)
+
+        return None if looks_up else any(_is_python_deletion(node, names) for node in nodes)
+
+
+def _read_python_imports(nodes: Sequence[ast.AST]) -> dict[str, str]:
+    """What each imported name stands for (`o` for `os`, `remove` for `os.remove`), a star import keyed by
+    `*` and its module."""
+    names: dict[str, str] = {}
+
+    for node in nodes:
+        if isinstance(node, ast.Import):
+            for alias in node.names:
+                module = alias.name.partition(_PYTHON_MODULE_SEPARATOR)[0]
+                names[alias.asname or module] = module
+        elif isinstance(node, ast.ImportFrom):
+            module = node.module or ""
+
+            for alias in node.names:
+                key = _STAR_IMPORT + module if alias.name == _STAR_IMPORT else alias.asname or alias.name
+                names[key] = f"{module}{_PYTHON_MODULE_SEPARATOR}{alias.name}"
+    return names
+
+
+def _hands_modules_on(nodes: Sequence[ast.AST], imports: dict[str, str]) -> bool:
+    """Whether the code uses a delete or command module other than to reach one of its names, as a value it can keep
+    under another name or pass on (`o = os`, `f(os)`)."""
+    roots = {id(node.value) for node in nodes if isinstance(node, ast.Attribute)}
+    modules = _PYTHON_DELETE_MODULES | _PYTHON_SHELL_MODULES
+
+    return any(
+        isinstance(node, ast.Name) and id(node) not in roots and imports.get(node.id) in modules for node in nodes
+    )
+
+
+def _looks_up_names(node: ast.AST, names: _PythonNames) -> bool:
+    """Whether code reaches a name in a way only the text shows: running code it builds, importing by a computed name,
+    reading a namespace, or `getattr` with a name it computes or handed on; `re.compile` and other methods of the
+    same name do not count, as 8 asks on regular expressions showed (replay of 7 days of commands, 2026-11-30)."""
+    if isinstance(node, ast.Name):
+        return node.id in _PYTHON_DYNAMIC_BUILTINS or (
+            node.id == _GETATTR_NAME and _read_getattr_name(node, names) is None
+        )
+    elif isinstance(node, ast.Attribute):
+        return node.attr in _PYTHON_DYNAMIC_ATTRIBUTES
+    elif isinstance(node, (ast.Import, ast.ImportFrom)):
+        modules = [node.module] if isinstance(node, ast.ImportFrom) else [alias.name for alias in node.names]
+
+        return _PYTHON_BUILTINS_MODULE in modules
+    else:
+        return False
+
+
+def _read_getattr_name(function: ast.expr, names: _PythonNames) -> str | None:
+    """The name a `getattr` call fetches when the code gives it as text, or None when it computes it or hands
+    `getattr` on uncalled."""
+    call = names.calls.get(id(function))
+    name = call.args[_GETATTR_NAME_POSITION] if call and len(call.args) > _GETATTR_NAME_POSITION else None
+
+    return _read_python_text(name) if name else None
+
+
+def _is_python_deletion(node: ast.AST, names: _PythonNames) -> bool:
+    """A delete function by its imported name or fetched by `getattr`, a delete method of a path, a delete function
+    of a delete module rather than of a value the code made (a list's `remove`, `sys.path.remove`), or a command
+    runner of a command module that runs a command that deletes; a runner `getattr` fetches counts, since the
+    command it is given is not read."""
+    if isinstance(node, ast.Name):
+        origins = _list_name_origins(node.id, names.imports)
+        fetched = _read_getattr_name(node, names) if node.id == _GETATTR_NAME else None
+
+        return (
+            any(map(_is_delete_function, origins))
+            or (any(map(_is_command_runner, origins)) and _runs_deleting_command(node, names))
+            or (fetched is not None and (fetched in _PYTHON_DELETE_FUNCTIONS or _is_command_runner_name(fetched)))
+        )
+    elif isinstance(node, ast.Attribute):
+        return (
+            node.attr in _PYTHON_PATH_DELETE_METHODS
+            or (node.attr in _PYTHON_DELETE_FUNCTIONS and _reaches_module(node.value, _PYTHON_DELETE_MODULES, names))
+            or (
+                _is_command_runner_name(node.attr)
+                and _reaches_module(node.value, _PYTHON_SHELL_MODULES, names)
+                and _runs_deleting_command(node, names)
+            )
+        )
+    else:
+        return False
+
+
+def _list_name_origins(name: str, imports: dict[str, str]) -> list[str]:
+    """What a bare name may stand for: what its import gives, or the same name in each module imported with `*`."""
+    if name in imports:
+        return [imports[name]]
+    else:
+        modules = [key[len(_STAR_IMPORT) :] for key in imports if key.startswith(_STAR_IMPORT)]
+
+        return [f"{module}{_PYTHON_MODULE_SEPARATOR}{name}" for module in modules]
+
+
+def _is_delete_function(origin: str) -> bool:
+    module, _, name = origin.rpartition(_PYTHON_MODULE_SEPARATOR)
+
+    return module.partition(_PYTHON_MODULE_SEPARATOR)[0] in _PYTHON_DELETE_MODULES and name in _PYTHON_DELETE_FUNCTIONS
+
+
+def _is_command_runner(origin: str) -> bool:
+    module, _, name = origin.rpartition(_PYTHON_MODULE_SEPARATOR)
+
+    return module.partition(_PYTHON_MODULE_SEPARATOR)[0] in _PYTHON_SHELL_MODULES and _is_command_runner_name(name)
+
+
+def _is_command_runner_name(name: str) -> bool:
+    return name in _PYTHON_SHELL_RUNNERS or name.startswith(_PYTHON_PROGRAM_RUNNER_PREFIXES)
+
+
+def _reaches_module(value: ast.expr, modules: frozenset[str], names: _PythonNames) -> bool:
+    """Whether a method's object is one of the modules under any name it was imported as, or may be one because the
+    code hands such a module on; a value the code made, such as a list, is not, nor is another module (`sys`)."""
+    root: ast.expr = value
+
+    while isinstance(root, (ast.Attribute, ast.Subscript, ast.Call)):
+        root = root.func if isinstance(root, ast.Call) else root.value
+    if isinstance(root, ast.Name) and root.id in names.imports:
+        return names.imports[root.id].partition(_PYTHON_MODULE_SEPARATOR)[0] in modules
+    else:
+        return names.hands_modules_on
+
+
+def _runs_deleting_command(function: ast.expr, names: _PythonNames) -> bool:
+    """Whether a command runner deletes: called with a command that deletes, read by the rules for a command line, or
+    with one the code builds, or handed on uncalled, which only the run shows (review of the code, 2026-11-30)."""
+    call = names.calls.get(id(function))
+    command = _read_python_command(call) if call else None
+
+    return command is None or any(map(_is_deletion, _expand_command(command, None)))
+
+
+def _read_python_command(call: ast.Call) -> str | None:
+    """The command a runner call gives as one line: its first list of words, or else its first text; None when the
+    code builds it."""
+    arguments = [*call.args, *(keyword.value for keyword in call.keywords if keyword.arg == _PYTHON_COMMAND_KEYWORD)]
+    words = next((argument for argument in arguments if isinstance(argument, (ast.List, ast.Tuple))), None)
+
+    if words is not None:
+        texts = [text for text in map(_read_python_text, words.elts) if text is not None]
+
+        return shlex.join(texts) if len(texts) == len(words.elts) else None
+    elif arguments:
+        return _read_python_text(arguments[0])
+    else:
+        return None
+
+
+def _read_python_text(node: ast.expr) -> str | None:
+    return node.value if isinstance(node, ast.Constant) and isinstance(node.value, str) else None
 
 
 def _read_truncate_size(arguments: Sequence[str]) -> str:
@@ -2668,7 +3185,9 @@ def _list_words(arguments: Sequence[str], value_options: frozenset[str]) -> list
 
 
 def _is_passed_gh(words: Sequence[str], arguments: Sequence[str]) -> bool:
-    if words[:1] == [_GH_API]:
+    if _shows_gh_help(words, arguments):
+        return True
+    elif words[:1] == [_GH_API]:
         return _is_reading_gh_api(words, arguments)
     elif words[:1] and words[0] in _GH_PASSED_GROUPS:
         return True
@@ -2676,6 +3195,27 @@ def _is_passed_gh(words: Sequence[str], arguments: Sequence[str]) -> bool:
         return words[1] in _GH_READ_ACTIONS or (words[0], words[1]) in _GH_PASSED_COMMANDS
     else:
         return False
+
+
+def _shows_gh_help(words: Sequence[str], arguments: Sequence[str]) -> bool:
+    """`--help` after only a built-in command's words, the repository option, and options with their value attached
+    shows help and runs nothing. `-h` does not count, since several commands take it for a host or a home page and a
+    new gh release can give it that meaning in more, while no gh command in 7 days of commands used it for help (review
+    of the code and the frozen command set, 2026-11-30); an extension gets the word itself, as `extension exec` hands
+    it on, and another option before it might take it as its value (`gh help reference`, gh 2.103.3, read
+    2026-11-30)."""
+    index = next((position for position, argument in enumerate(arguments) if argument == _GH_LONG_HELP_OPTION), -1)
+    before = arguments[: max(index, 0)]
+    options = [argument for argument in before if argument.startswith(_OPTION_PREFIX)]
+    runs_extension = bool(words) and words[0] in _GH_EXTENSION_GROUPS and words[1:2] == [_GH_EXTENSION_RUN_ACTION]
+
+    return (
+        index >= 0
+        and (not words or words[0] in _GH_COMMANDS)
+        and not runs_extension
+        and all(option in _GH_GLOBAL_VALUE_OPTIONS or VALUE_SEPARATOR in option for option in options)
+        and not any(map(_is_hidden, before))
+    )
 
 
 def _is_reading_gh_api(words: Sequence[str], arguments: Sequence[str]) -> bool:
@@ -3464,6 +4004,9 @@ def _add_inner_calls(calls: list[CommandCall]) -> list[CommandCall]:
 
 
 def _list_inner_calls(call: CommandCall) -> list[CommandCall]:
+    """The calls a package runner starts and those ssh runs on the other machine, each given the text fed to the
+    runner or to ssh, which the command it starts reads, as `uv run --script -` runs the script fed to it (review
+    of the code, 2026-11-30)."""
     runner_words = _read_runner_words(call)
     runner_calls = _expand_runner_command(shlex.join(runner_words), call) if runner_words else []
     remote_calls = [inner for text in _list_remote_texts(call) for inner in _expand_remote_command(text)]
@@ -3471,15 +4014,23 @@ def _list_inner_calls(call: CommandCall) -> list[CommandCall]:
     remote_label = f"{_REMOTE_ORIGIN_PREFIX}{_read_remote_host(call)}"
 
     return [
-        *(_mark_origin(inner, call, runner_label) for inner in runner_calls),
-        *(_mark_origin(inner, call, remote_label) for inner in remote_calls),
+        *(_mark_origin(_give_input(inner, call), call, runner_label) for inner in runner_calls),
+        *(_mark_origin(_give_input(inner, call), call, remote_label) for inner in remote_calls),
     ]
+
+
+def _give_input(inner: CommandCall, outer: CommandCall) -> CommandCall:
+    return dataclasses.replace(
+        inner,
+        stdin_texts=[*outer.stdin_texts, *inner.stdin_texts],
+        hides_stdin=inner.hides_stdin or outer.hides_stdin,
+    )
 
 
 def _read_runner_words(call: CommandCall) -> list[str]:
     """The command a package runner starts, after the runner's own options and the values they take; a runner that
     names its tools first takes the words after `--` (review of the code, 2026-11-30)."""
-    argv = [_read_program(call), *call.argv[1:]] if call.argv else []
+    argv = _read_command_words(call)
     runner = next((prefix for prefix in _PACKAGE_RUNNERS if tuple(argv[: len(prefix)]) == prefix), ())
     words = argv[len(runner) :]
 
@@ -3488,23 +4039,108 @@ def _read_runner_words(call: CommandCall) -> list[str]:
     elif runner in _SEPARATED_RUNNERS and _OPTION_END in words:
         return words[words.index(_OPTION_END) + 1 :]
     else:
-        return _skip_runner_options(words, _PACKAGE_RUNNERS[runner])
+        rest = _skip_runner_options(words, _PACKAGE_RUNNERS[runner])
+
+        return _read_uv_run_command(words, rest) if runner == _UV_RUN else rest
+
+
+def _read_command_words(call: CommandCall) -> list[str]:
+    """The program's name and its words, without uv's global options before its command, since `uv --directory x
+    run` runs as `uv run` does (`uv help`, uv 0.12.19, read 2026-11-30)."""
+    words = [_read_program(call), *call.argv[1:]] if call.argv else []
+
+    if words[:1] == [_UV_PROGRAM]:
+        return [_UV_PROGRAM, *_skip_runner_options(words[1:], _UV_GLOBAL_VALUE_OPTIONS)]
+    else:
+        return words
+
+
+def _read_uv_run_command(words: Sequence[str], rest: Sequence[str]) -> list[str]:
+    """What `uv run` starts: `python -m` with the module `--module` names, Python with a script it names, or the
+    command itself (`uv help run`, uv 0.12.19, read 2026-11-30)."""
+    options = words[: len(words) - len(rest)]
+
+    if any(option in _UV_MODULE_OPTIONS for option in options):
+        return [_PYTHON_PROGRAM, _MODULE_OPTION, *rest]
+    elif _names_python_script(options, rest):
+        return [_PYTHON_PROGRAM, *rest]
+    else:
+        return list(rest)
+
+
+def _names_python_script(options: Sequence[str], rest: Sequence[str]) -> bool:
+    """Whether `uv run` hands its first word to Python: a file ending in .py, a web address, `-` for the script it
+    is fed, or any path after --script or --gui-script, which it does not run as a program (`uv help run`, uv
+    0.12.19, read 2026-11-30)."""
+    first = rest[0] if rest else ""
+
+    return (
+        any(option in _UV_SCRIPT_OPTIONS for option in options)
+        or first == _STDIN_OPERAND
+        or first.endswith(_PYTHON_SCRIPT_SUFFIXES)
+        or _URL_PATTERN.match(first) is not None
+    )
+
+
+def _runs_web_script(call: CommandCall) -> bool:
+    """`uv run` given a web address downloads that script and runs it (`uv help run`, read 2026-11-30)."""
+    words = _read_runner_words(call)
+
+    return words[:1] == [_PYTHON_PROGRAM] and _URL_PATTERN.match(words[1] if len(words) > 1 else "") is not None
 
 
 def _skip_runner_options(words: Sequence[str], value_options: frozenset[str]) -> list[str]:
+    """The words after a runner's options and their values; a lone `-` names the input, not an option."""
     index = 0
 
-    while index < len(words) and words[index].startswith(_OPTION_PREFIX) and words[index] != _OPTION_END:
+    while (
+        index < len(words)
+        and words[index].startswith(_OPTION_PREFIX)
+        and words[index] not in (_OPTION_END, _STDIN_OPERAND)
+    ):
         index += 2 if words[index] in value_options else 1
     return list(words[index + 1 :] if words[index : index + 1] == [_OPTION_END] else words[index:])
 
 
 def _expand_runner_command(command: str, runner: CommandCall) -> list[CommandCall]:
-    """A runner starts its command in its own folder here, and on the other machine when ssh runs the runner."""
+    """A runner starts its command in its own folder here, or in the one uv's `--directory` names, and on the other
+    machine when ssh runs the runner."""
     if _is_remote(runner):
         return _expand_remote_command(command)
     else:
-        return expand_shell_command(command, runner.cwd, _read_config_directory(), _list_shown_environment())
+        return _expand_command(command, _read_runner_folder(runner))
+
+
+def _read_runner_folder(runner: CommandCall) -> str | None:
+    """The folder `--directory` names before uv's or uvx's command starts its program (`uv help`, `uvx --help`, uv
+    0.12.19, read 2026-11-30), unknown when only the run decides it, or the runner's own folder."""
+    folder = _read_uv_directory(runner.argv[1:]) if _read_program(runner) in _UV_PROGRAMS else ""
+
+    if not folder:
+        return runner.cwd
+    elif _is_hidden(folder):
+        return None
+    else:
+        return _join_cwd(runner, folder)
+
+
+def _read_uv_directory(words: Sequence[str]) -> str:
+    folder = ""
+    index = 0
+
+    while index < len(words) and words[index] != _OPTION_END:
+        option, separator, value = words[index].partition(VALUE_SEPARATOR)
+
+        if option == _UV_DIRECTORY_OPTION:
+            folder = value if separator else (words[index + 1] if index + 1 < len(words) else "")
+            index += 1 if separator else 2
+        elif words[index].startswith(_OPTION_PREFIX) and words[index] != _STDIN_OPERAND:
+            index += 2 if words[index] in _UV_ALL_VALUE_OPTIONS else 1
+        elif words[index] in _UV_COMMAND_WORDS:
+            index += 1
+        else:
+            break
+    return folder
 
 
 @functools.cache
@@ -3669,7 +4305,7 @@ def _find_external_code(calls: Sequence[CommandCall], command: str) -> list[Find
     project, and a shell or interpreter that runs another program's output, which the guard cannot read; one given
     its own script or code reads its input as data (review of the code, 2026-11-30)."""
     downloaded = [command] if _DOWNLOAD_SUBSTITUTION_PATTERN.search(command) else []
-    installs = [_describe(call) for call in calls if _installs_globally(call)]
+    installs = [_describe(call) for call in calls if _installs_globally(call) or _runs_web_script(call)]
     piped = [_describe(call) for call in calls if call.hides_stdin and _reads_program_from_stdin(call)]
 
     return [
@@ -3795,9 +4431,14 @@ def _names_secret_or_sending(code: str) -> bool:
 
 def _read_given_code(call: CommandCall) -> str:
     """The code an interpreter other than a shell runs that Git does not hold unchanged: what it gets inline or on
-    its input, and a script file it runs that is not committed as it is (plan v3)."""
+    its input, and a script file it runs that is not committed as it is (plan v3). A script in the installed folders
+    is taken as committed, as the installed review budget tool showed by being asked about (seen 2026-11-30): the guard
+    trusts that only the install or an approved step changes them, since the settings refuse edits there and this
+    guard asks about the other writes it can read. The app launchers it knows count the same way."""
     script = _find_interpreted_script(call)
-    script_code = _read_uncommitted_text(_resolve(_join_cwd(call, script))) if script else ""
+    path = _resolve(_join_cwd(call, script)) if script else ""
+    is_installed = bool(path) and (_is_under_any(path, _list_protected_roots()) or _is_known_app_launcher(path))
+    script_code = _read_uncommitted_text(path) if path and not is_installed else ""
 
     return _LINE_BREAK.join(filter(None, [_read_inline_code(call), script_code]))
 
