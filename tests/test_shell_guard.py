@@ -30,7 +30,7 @@ from pathlib import Path
 from typing import Any
 from unittest import mock
 
-from workflow_world import record_direct_workflow
+from workflow_world import BASE, WorkflowWorld, record_direct_workflow
 
 
 REPOSITORY_ROOT = Path(__file__).resolve().parent.parent
@@ -38,6 +38,10 @@ SCRIPTS_DIRECTORY = REPOSITORY_ROOT / "scripts"
 HOOK_SCRIPT = SCRIPTS_DIRECTORY / "shell-guard-hook.py"
 COMMIT_WRAPPER = SCRIPTS_DIRECTORY / "claude-commit.py"
 TABLE_FLAG = "--table"
+CHECKS_WORKFLOW = ".github/workflows/checks.yml"
+RERUN_ID = "100"
+RERUN_LINE = f"gh run rerun {RERUN_ID}"
+RERUN_LOCATION = "rerun"
 DENY = "deny"
 ASK = "ask"
 PASS = "pass"
@@ -844,6 +848,46 @@ class ShellGuardHookTest(unittest.TestCase):
                     decision, reason = self.fixture.run_hook(case, Path(folder))
 
                     self.assertEqual(decision, expected, reason)
+
+    def test_a_rerun_passes_only_when_the_workflow_judge_allows_it(self) -> None:
+        """The hook as installed, with a gh stand-in that answers for a repository whose one workflow is this one's."""
+        world = WorkflowWorld({"mode": "pull-request", "base": BASE, "requiredChecks": ["checks"]})
+        programs = world.root / "guard-bin"
+        gh_shim = f'#!/bin/sh\nGITHUB_DOUBLE_STATE="{world.state_folder}" exec "{world.root / "bin" / "gh"}" "$@"\n'
+
+        self.addCleanup(world.close)
+        world.write(world.original, CHECKS_WORKFLOW, (REPOSITORY_ROOT / CHECKS_WORKFLOW).read_text(encoding="utf-8"))
+        world.git(world.original, "add", "-A")
+        world.git(world.original, "commit", "-q", "-m", "Chore: add the checks")
+        world.git(world.original, "push", "-q", "origin", BASE)
+        head = world.git(world.original, "rev-parse", "HEAD")
+        run = {"id": int(RERUN_ID), "run_attempt": 1, "head_sha": head, "path": CHECKS_WORKFLOW, "event": "push"}
+
+        world.update_state(runs={RERUN_ID: run})
+        programs.mkdir()
+        (programs / "gh").write_text(gh_shim, encoding="utf-8")
+        (programs / "gh").chmod(0o755)
+        self.fixture.locations[RERUN_LOCATION] = world.original
+        self.addCleanup(self.fixture.locations.pop, RERUN_LOCATION)
+        for command, expected in [
+            (RERUN_LINE, PASS),
+            (f"{RERUN_LINE} && gh run view {RERUN_ID}", ASK),
+            (f"while true; do {RERUN_LINE}; done", ASK),
+            (f"export PATH=/tmp/elsewhere:$PATH; {RERUN_LINE}", ASK),
+            (f"gh repo set-default someone/else && {RERUN_LINE}", ASK),
+            (f"{RERUN_LINE} -R someone/else", ASK),
+            (f"gh run cancel {RERUN_ID}", ASK),
+        ]:
+            with self.subTest(command=command):
+                case = GuardCase("github write", command, expected, RERUN_LOCATION)
+                decision, reason = self.fixture.run_hook(case, programs)
+
+                self.assertEqual(decision, expected, reason)
+        world.git(world.original, "config", "shellGuard.askBeforePush", "true")
+        decision, reason = self.fixture.run_hook(GuardCase("github write", RERUN_LINE, ASK, RERUN_LOCATION), programs)
+
+        self.assertEqual(decision, ASK, reason)
+        self.assertIn("asks before each push", reason)
 
     def test_wrapper_refuses_staged_credential_file(self) -> None:
         location = self.fixture.locations["secrets"]
