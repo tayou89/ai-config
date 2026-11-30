@@ -1721,6 +1721,7 @@ _SAFETY_SCRIPTS = frozenset(
         "shell-guard-hook",
         "shell_command",
         "workflow_policy",
+        "workflow_rerun",
         "worktree-cleanup",
         "worktree-guard-hook",
     }
