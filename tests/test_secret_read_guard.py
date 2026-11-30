@@ -1,0 +1,245 @@
+"""Tests for secret-read-guard-hook.py run as Claude Code runs it: refusals before a call, masking after it, and the
+settings entries that wire it in. Every secret here is a fake value built at run time."""
+
+from __future__ import annotations
+
+import contextlib
+import io
+import json
+import os
+import re
+import subprocess
+import sys
+import tempfile
+import unittest
+from pathlib import Path
+from typing import Any
+from unittest import mock
+
+from secret_fakes import FAKE, make_fake
+from workflow_world import SCRIPTS_DIRECTORY, load_script
+
+guard = load_script("secret-read-guard-hook")
+
+SCRIPT = SCRIPTS_DIRECTORY / "secret-read-guard-hook.py"
+SETTINGS_FILE = SCRIPTS_DIRECTORY.parent / "settings.json"
+SCRIPT_NAME = SCRIPT.name
+SCRIPT_PATTERN = re.compile(r'scripts/([a-z_-]+\.py)"')
+REPLACING_KEYS = ("updatedToolOutput", "updatedMCPToolOutput")
+PRE_TOOL_USE = "PreToolUse"
+PRE_SKILL_SHELL_COMMAND = "PreSkillShellCommand"
+DENY = "deny"
+POST_TOOL_USE = "PostToolUse"
+OUTPUT_KEY = "hookSpecificOutput"
+ENCODING = "utf-8"
+MASK_START = "<masked secret: "
+GUARDED_TOOLS = ("Read", "Grep", "Bash", "Monitor", "Edit", "Write", "NotebookEdit", "LSP", "mcp__docs__read")
+TOKEN = f"ghp_{make_fake(36, 5)}"
+
+
+class GuardRunTest(unittest.TestCase):
+    def setUp(self) -> None:
+        self._directory = tempfile.TemporaryDirectory()
+        self.home = Path(os.path.realpath(self._directory.name))
+        self.work = self.home / "work"
+        self.reader = self.home / ".claude" / "scripts" / "masked-read.py"
+        self.reader.parent.mkdir(parents=True)
+        self.work.mkdir()
+        self.reader.write_text("", encoding=ENCODING)
+        (self.work / ".env").write_text(f"API_KEY={FAKE}\n", encoding=ENCODING)
+        (self.work / "config.json").write_text(json.dumps({"authToken": FAKE}), encoding=ENCODING)
+        (self.work / "notes.txt").write_text("plain words", encoding=ENCODING)
+        (self.home / ".gnupg" / "private-keys-v1.d").mkdir(parents=True)
+
+    def tearDown(self) -> None:
+        self._directory.cleanup()
+
+    def run_hook(self, hook_input: dict[str, Any]) -> tuple[int, dict[str, Any] | None, str]:
+        environment = {"PATH": os.environ.get("PATH", ""), "HOME": str(self.home)}
+        result = subprocess.run(
+            [sys.executable, str(SCRIPT)],
+            input=json.dumps({"cwd": str(self.work), **hook_input}),
+            capture_output=True,
+            text=True,
+            env=environment,
+            check=False,
+        )
+
+        return result.returncode, json.loads(result.stdout) if result.stdout else None, result.stderr
+
+    def judge(self, tool_name: str, tool_input: dict[str, Any]) -> str | None:
+        hook_input = {"hook_event_name": PRE_TOOL_USE, "tool_name": tool_name, "tool_input": tool_input}
+        code, output, stderr = self.run_hook(hook_input)
+
+        self.assertEqual(code, 0, stderr)
+        self.assertNotIn(FAKE, json.dumps(output))
+        return output[OUTPUT_KEY]["permissionDecision"] if output else None
+
+    def test_refuses_reads_that_would_show_a_secret(self) -> None:
+        env_file = str(self.work / ".env")
+        cases = [
+            ("Read", {"file_path": env_file}),
+            ("Edit", {"file_path": str(self.work / "config.json"), "old_string": "a", "new_string": "b"}),
+            ("Write", {"file_path": env_file, "content": "API_KEY=other"}),
+            ("NotebookEdit", {"notebook_path": env_file, "new_source": "x"}),
+            ("LSP", {"operation": "hover", "filePath": env_file, "line": 1, "character": 1}),
+            ("Grep", {"pattern": "key", "path": str(self.home / ".gnupg" / "private-keys-v1.d")}),
+            ("Bash", {"command": "cat .env"}),
+            ("Monitor", {"command": "tail -f config.json"}),
+            ("mcp__files__upload", {"file": f"file://{self.work}/config.json"}),
+        ]
+
+        for tool_name, tool_input in cases:
+            with self.subTest(tool=tool_name):
+                self.assertEqual(self.judge(tool_name, tool_input), "deny")
+
+    def test_refuses_a_skill_load_command_that_would_show_a_secret(self) -> None:
+        hook_input = {
+            "hook_event_name": PRE_SKILL_SHELL_COMMAND,
+            "tool_name": "Bash",
+            "tool_input": {"command": "cat .env"},
+        }
+        code, output, stderr = self.run_hook(hook_input)
+
+        self.assertEqual(code, 0, stderr)
+        self.assertEqual(output[OUTPUT_KEY]["permissionDecision"] if output else None, DENY)
+
+    def test_refuses_tool_paths_given_relative_through_home_or_as_file_addresses(self) -> None:
+        cases = [{"path": ".env"}, {"file": "$HOME/work/.env"}, {"uri": f"file://{self.work}/.env"}]
+
+        for tool_input in cases:
+            with self.subTest(tool_input=tool_input):
+                self.assertEqual(self.judge("mcp__docs__read", tool_input), DENY)
+
+    def test_passes_other_calls_without_an_answer(self) -> None:
+        cases = [
+            ("Read", {"file_path": str(self.work / "notes.txt")}),
+            ("Write", {"file_path": str(self.work / "new.env"), "content": "API_KEY=new"}),
+            ("Grep", {"pattern": "key", "path": str(self.home)}),
+            ("Bash", {"command": "docker run --env-file .env image"}),
+            ("Bash", {"command": f"python3 {self.reader} .env"}),
+            ("Glob", {"pattern": "**/.env"}),
+            ("mcp__files__upload", {"file": str(self.work / "notes.txt")}),
+        ]
+
+        for tool_name, tool_input in cases:
+            with self.subTest(tool=tool_name, tool_input=tool_input):
+                self.assertIsNone(self.judge(tool_name, tool_input))
+
+    def test_the_refusal_names_the_file_and_the_masked_reader(self) -> None:
+        tool_input = {"file_path": str(self.work / ".env")}
+        hook_input = {"hook_event_name": PRE_TOOL_USE, "tool_name": "Read", "tool_input": tool_input}
+        code, output, _stderr = self.run_hook(hook_input)
+        reason = output[OUTPUT_KEY]["permissionDecisionReason"] if output else ""
+
+        self.assertEqual(code, 0)
+        self.assertIn(".env is a credential file by its name", reason)
+        self.assertIn("masked-read.py", reason)
+
+    def test_masks_a_result_and_keeps_its_shape(self) -> None:
+        response = {"stdout": f"pushed with {TOKEN}\nok", "stderr": "", "interrupted": False, "isImage": False}
+        hook_input = {
+            "hook_event_name": POST_TOOL_USE,
+            "tool_name": "Bash",
+            "tool_input": {"command": "git push"},
+            "tool_response": response,
+        }
+        code, output, _stderr = self.run_hook(hook_input)
+        payload = output[OUTPUT_KEY] if output else {}
+        masked = payload.get("updatedToolOutput", {})
+
+        self.assertEqual(code, 0)
+        self.assertEqual(payload.get("hookEventName"), POST_TOOL_USE)
+        self.assertEqual(set(masked), set(response))
+        self.assertEqual((masked["interrupted"], masked["isImage"]), (False, False))
+        self.assertNotIn(TOKEN, json.dumps(output))
+        self.assertTrue(masked["stdout"].startswith(f"pushed with {MASK_START}"))
+
+    def test_a_clean_result_gets_no_answer(self) -> None:
+        hook_input = {
+            "hook_event_name": POST_TOOL_USE,
+            "tool_name": "Bash",
+            "tool_input": {"command": "echo"},
+            "tool_response": {"stdout": "hello", "stderr": ""},
+        }
+        code, output, _stderr = self.run_hook(hook_input)
+
+        self.assertEqual((code, output), (0, None))
+
+    def test_a_settings_file_read_whole_masks_its_secret_fields(self) -> None:
+        text = 'password = "hunter2"\n'
+        read = {"type": "text", "file": {"filePath": str(self.work / "app.toml"), "content": text, "numLines": 1}}
+
+        self.assertIn(MASK_START, json.dumps(self.mask("Read", {"file_path": str(self.work / "app.toml")}, read)))
+        self.assertIsNone(self.mask("Bash", {"command": "cat notes.py"}, {"stdout": text, "stderr": ""}))
+
+    def mask(self, tool_name: str, tool_input: dict[str, Any], response: Any) -> dict[str, Any] | None:
+        hook_input = {
+            "hook_event_name": POST_TOOL_USE,
+            "tool_name": tool_name,
+            "tool_input": tool_input,
+            "tool_response": response,
+        }
+
+        with mock.patch.object(guard, "list_known_values", return_value=frozenset()):
+            return guard.make_output(hook_input)
+
+
+class MaskingFailureTest(unittest.TestCase):
+    def test_a_masking_error_hides_every_text_field(self) -> None:
+        response = {"stdout": f"value {FAKE}", "stderr": "", "interrupted": False}
+        hook_input = {
+            "hook_event_name": POST_TOOL_USE,
+            "tool_name": "Bash",
+            "tool_input": {"command": "x"},
+            "tool_response": response,
+        }
+
+        broken = mock.patch.object(guard, "mask_tool_response", side_effect=RuntimeError("broken on purpose"))
+        no_stores = mock.patch.object(guard, "list_known_values", return_value=frozenset())
+
+        with broken, no_stores, contextlib.redirect_stderr(io.StringIO()) as stderr:
+            output = guard.make_output(hook_input)
+        hidden = output[OUTPUT_KEY]["updatedToolOutput"] if output else {}
+
+        self.assertEqual(hidden["interrupted"], False)
+        self.assertNotIn(FAKE, json.dumps(hidden))
+        self.assertIn("masking hook failed", hidden["stdout"])
+        self.assertEqual(stderr.getvalue().strip(), "secret-read-guard-hook: RuntimeError")
+
+
+class SettingsContractTest(unittest.TestCase):
+    def setUp(self) -> None:
+        self.hooks = json.loads(SETTINGS_FILE.read_text(encoding=ENCODING))["hooks"]
+
+    def test_only_this_hook_replaces_tool_results(self) -> None:
+        """Claude Code keeps only one replaced result, so a second hook that replaces results could undo the masking."""
+        scripts = {
+            match.group(1)
+            for entries in self.hooks.values()
+            for entry in entries
+            for hook in entry["hooks"]
+            for match in SCRIPT_PATTERN.finditer(hook["command"])
+        }
+        replacing = {
+            name
+            for name in scripts
+            if any(key in (SCRIPTS_DIRECTORY / name).read_text(encoding=ENCODING) for key in REPLACING_KEYS)
+        }
+
+        self.assertEqual(replacing, {SCRIPT_NAME})
+
+    def test_entries_cover_every_reading_tool_and_every_result(self) -> None:
+        before = [entry for entry in self.hooks[PRE_TOOL_USE] if SCRIPT_NAME in json.dumps(entry)]
+        after = [entry for entry in self.hooks[POST_TOOL_USE] if SCRIPT_NAME in json.dumps(entry)]
+
+        self.assertEqual(len(before), 1)
+        for tool_name in GUARDED_TOOLS:
+            with self.subTest(tool=tool_name):
+                self.assertTrue(re.fullmatch(before[0]["matcher"], tool_name))
+        self.assertEqual([entry["matcher"] for entry in after], ["*"])
+        self.assertIs(self.hooks[POST_TOOL_USE][0], after[0])
+
+
+if __name__ == "__main__":
+    unittest.main()

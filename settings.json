@@ -193,6 +193,17 @@
         ]
       },
       {
+        "matcher": "Read|Grep|Bash|Monitor|Edit|Write|NotebookEdit|LSP|mcp__.*",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "python3 \"$HOME/.claude/scripts/secret-read-guard-hook.py\"",
+            "timeout": 30,
+            "onFailure": "block"
+          }
+        ]
+      },
+      {
         "matcher": "*",
         "hooks": [
           {
@@ -363,7 +374,30 @@
         ]
       }
     ],
+    "PreSkillShellCommand": [
+      {
+        "matcher": "Bash",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "python3 \"$HOME/.claude/scripts/secret-read-guard-hook.py\"",
+            "timeout": 30,
+            "onFailure": "block"
+          }
+        ]
+      }
+    ],
     "PostToolUse": [
+      {
+        "matcher": "*",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "python3 \"$HOME/.claude/scripts/secret-read-guard-hook.py\"",
+            "timeout": 10
+          }
+        ]
+      },
       {
         "matcher": "Edit|Write|NotebookEdit|Bash|Monitor|mcp__terminal__run_in_terminal",
         "hooks": [

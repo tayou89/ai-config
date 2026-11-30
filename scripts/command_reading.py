@@ -1,15 +1,20 @@
-"""Whether a parsed command call only reads, and whether a call that may write hides its target.
+"""How the guards read a parsed command call: whether it only reads, whether a call that may write hides its target,
+its program and operands, and where the paths it names lie.
 
-Moved from worktree-guard-hook.py so the bypass guard and the worktree guard share one reader test.
+Moved from worktree-guard-hook.py so the bypass guard and the worktree guard share one reader test, and the call
+helpers from bypass-guard-hook.py so the secret read guard reads calls the same way.
 """
 
 from __future__ import annotations
 
 import os
 import re
+from collections.abc import Sequence
+from pathlib import Path
 
 from shell_command import (
     OPTION_PREFIX,
+    ORIGIN_SEPARATOR,
     CommandCall,
     find_script_index,
     parse_git_command,
@@ -196,6 +201,35 @@ _CODEX_WRITING_OPTIONS = frozenset(
 _CODEX_CONFIG_OPTIONS = frozenset({"-c", "--config"})
 _CODEX_SANDBOX_CONFIG_KEYS = ("sandbox", "approval")
 VALUE_SEPARATOR = "="
+_SHELL_EXPANSION_START = "$"
+RUN_TIME_FOLDER = os.path.join(os.sep, "folder-known-only-at-run-time")
+RUN_TIME_PREFIX = RUN_TIME_FOLDER + os.sep
+_HIDDEN_NAME_PREFIX = "."
+QUOTES = "'\""
+URL_SCHEME_PATTERN = re.compile(r"^[A-Za-z][A-Za-z0-9+.-]*://")
+SSH_PROGRAM = "ssh"
+_SCP_PROGRAM = "scp"
+_SFTP_PROGRAM = "sftp"
+SSH_FAMILY = frozenset({SSH_PROGRAM, _SCP_PROGRAM, _SFTP_PROGRAM})
+REMOTE_ORIGIN_PREFIX = "remote command on "
+_PARENT_FOLDER = ".."
+CODE_INTERPRETERS = frozenset({"python", "python3", "node", "perl", "ruby", "php", "deno", "bun", "osascript"})
+_VERSIONED_INTERPRETER_PATTERN = re.compile(r"(python|pypy|node|nodejs|perl|ruby|php)[\d.]*")
+_INTERPRETER_ALIASES = {"pypy": "python", "nodejs": "node"}
+INLINE_CODE_LETTERS: dict[str, frozenset[str]] = {
+    "python": frozenset("c"),
+    "python3": frozenset("c"),
+    "node": frozenset("ep"),
+    "bun": frozenset("ep"),
+    "perl": frozenset("eE"),
+    "ruby": frozenset("e"),
+    "php": frozenset("rBRE"),
+    "osascript": frozenset("e"),
+}
+INLINE_CODE_LONG_OPTIONS = frozenset({"--eval", "--print"})
+_DENO_PROGRAM = "deno"
+_DENO_EVAL_ACTION = "eval"
+LINE_BREAK = "\n"
 
 
 def is_reading_call(call: CommandCall) -> bool:
@@ -351,3 +385,117 @@ def is_uncertain_call(call: CommandCall) -> bool:
 
 def _is_program_running_variable(name: str) -> bool:
     return name in _PROGRAM_RUNNING_VARIABLES or name.startswith(_GIT_CONFIG_VARIABLE_PREFIX)
+
+
+def is_unplaced_path(path: str) -> bool:
+    """Whether a joined path is a folder only the run decides or lies inside one."""
+    return path == RUN_TIME_FOLDER or path.startswith(RUN_TIME_PREFIX)
+
+
+def is_distinctive_end(parts: Sequence[str], index: int) -> bool:
+    """Whether a path's parts from `index` on tell it apart: two at least, or one naming a dot file or folder, since a
+    lone plain word such as `user`, `git`, or `config` is an ordinary argument too (frozen replay, 2026-11-30)."""
+    return len(parts) - index > 1 or parts[index].startswith(_HIDDEN_NAME_PREFIX)
+
+
+def names_action(call: CommandCall, action: tuple[str, ...]) -> bool:
+    """Whether the call runs the action's program with the action's other words in a row among its operands, so
+    options before them do not hide them."""
+    operands = list_operands(call)
+    size = len(action) - 1
+
+    return read_program(call) == action[0] and any(
+        tuple(operands[index : index + size]) == action[1:] for index in range(len(operands) - size + 1)
+    )
+
+
+def is_remote(call: CommandCall) -> bool:
+    return any(part.startswith(REMOTE_ORIGIN_PREFIX) for part in call.origin.split(ORIGIN_SEPARATOR))
+
+
+def is_short_option(argument: str) -> bool:
+    return len(argument) > 1 and argument.startswith(OPTION_PREFIX) and not argument.startswith(_LONG_OPTION_PREFIX)
+
+
+def list_operands(call: CommandCall) -> list[str]:
+    return [argument for argument in call.argv[1:] if not argument.startswith(OPTION_PREFIX)]
+
+
+def read_program(call: CommandCall) -> str:
+    return os.path.basename(call.argv[0]) if call.argv else ""
+
+
+def join_cwd(call: CommandCall, path: str) -> str:
+    return join_folder(call.cwd, path)
+
+
+def join_folder(folder: str | None, path: str) -> str:
+    """A relative path in a folder only the run decides, after `cd "$X"` or on another machine, lands in a folder that
+    holds nothing, so no check reads or places it as a file of the hook's own folder, which once stood in and made the
+    same command pass or ask by where the guard ran (frozen replay, 2026-11-30); a step up cancels the written part
+    before it, and one out of that folder leads somewhere unknown again, so it stays inside (review of the code,
+    2026-11-30)."""
+    expanded = os.path.expanduser(path)
+
+    if not folder and not os.path.isabs(expanded):
+        parts = Path(os.path.normpath(expanded)).parts
+        start = next((index for index, part in enumerate(parts) if part != _PARENT_FOLDER), len(parts))
+
+        return os.path.join(RUN_TIME_FOLDER, *parts[start:])
+    elif folder:
+        return os.path.join(folder, expanded)
+    else:
+        return expanded
+
+
+def is_hidden(word: str) -> bool:
+    """A word only known when the command runs: the parser keeps a variable it cannot set as `$NAME` and a command
+    it cannot follow as `${...}`."""
+    return _SHELL_EXPANSION_START in word
+
+
+def read_interpreter(call: CommandCall) -> str:
+    """The program's name, an interpreter's without its version, as `python3.11` runs Python."""
+    return normalize_interpreter(read_program(call))
+
+
+def normalize_interpreter(name: str) -> str:
+    match = _VERSIONED_INTERPRETER_PATTERN.fullmatch(name)
+    base = match.group(1) if match else name
+
+    return _INTERPRETER_ALIASES.get(base, base)
+
+
+def read_inline_code(call: CommandCall) -> str:
+    """The code an interpreter other than a shell gets inline: the value of `-c`, `-e`, and their kin, attached or
+    as the next word, `--eval=`, `deno eval`, and text fed to its input; the shell parser reads a shell's own
+    (review of the code, 2026-11-30)."""
+    program = read_interpreter(call)
+    letters = INLINE_CODE_LETTERS.get(program, frozenset())
+    arguments = call.argv[1:]
+    values = [_read_code_value(arguments, index, letters) for index in range(len(arguments))]
+    evaluated = arguments[1:2] if program == _DENO_PROGRAM and arguments[:1] == [_DENO_EVAL_ACTION] else []
+
+    return (
+        LINE_BREAK.join([*filter(None, values), *evaluated, *call.stdin_texts]) if program in CODE_INTERPRETERS else ""
+    )
+
+
+def _read_code_value(arguments: Sequence[str], index: int, letters: frozenset[str]) -> str:
+    """The code the word at `index` gives: the rest of a short option group after a code letter unless only option
+    letters follow, else the next word; the value after `--eval=`; "" for any other word."""
+    word = arguments[index]
+    following = arguments[index + 1] if index + 1 < len(arguments) else ""
+    name, separator, value = word.partition(VALUE_SEPARATOR)
+    group = word[1:] if is_short_option(word) else ""
+    position = next((place for place, letter in enumerate(group) if letter in letters), len(group))
+    rest = group[position + 1 :]
+
+    if name in INLINE_CODE_LONG_OPTIONS:
+        return value if separator else following
+    elif position == len(group):
+        return ""
+    elif rest and not set(rest) <= letters:
+        return rest
+    else:
+        return following

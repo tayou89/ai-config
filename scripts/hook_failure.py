@@ -11,7 +11,8 @@ error with the hook's `FailurePolicy`:
 
 - a blocking policy, for a hook whose settings entry blocks on failure:
   on a PreToolUse call it denies the call or asks the user, with the error
-  in the reason; on any other event, and when the input is not a hook
+  in the reason, or only its kind for a hook whose errors may quote what it
+  read (`blocking_by_error_kind`); on any other event, and when the input is not a hook
   input, it exits 1, which that entry turns into a block where it can.
 - a notice policy, for a hook whose settings entry lets the call go ahead
   on failure: it exits 1, so the call goes ahead with a hook error notice
@@ -61,12 +62,18 @@ class FailurePolicy:
         return cls(hook_name, on_error, reason)
 
     @classmethod
+    def blocking_by_error_kind(cls, hook_name: str, on_error: Decision, reason: str) -> FailurePolicy:
+        """A blocking policy that names only the error's kind, for a hook whose errors may quote a secret it read."""
+        return cls(hook_name, on_error, reason, False)
+
+    @classmethod
     def notice(cls, hook_name: str) -> FailurePolicy:
         return cls(hook_name, None, "")
 
     hook_name: str
     on_error: Decision | None
     reason: str
+    quotes_error: bool = True
 
     def is_blocking(self) -> bool:
         return self.on_error is not None
@@ -150,7 +157,7 @@ def _run_check(check: Check) -> list[Finding]:
 
 
 def _answer_error(policy: FailurePolicy, hook_input: dict[str, Any] | None, error: Exception) -> int:
-    description = _describe_error(error)
+    description = _describe_error(error) if policy.quotes_error else type(error).__name__
 
     print(f"{policy.hook_name}: {description}", file=sys.stderr)
     if policy.on_error is not None and _is_tool_call(hook_input):
