@@ -20,7 +20,7 @@ import os
 import re
 import shlex
 import subprocess
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Callable, Optional
@@ -347,8 +347,9 @@ class CommandCall:
 
     `stdin_texts` holds the here-documents, here-strings, and text piped
     from echo, printf, or cat that reach the program itself through any
-    wrappers; a redirection target is "" when the line gives none, and
-    `hides_stdin` says part of that text is known only when the line runs.
+    wrappers, with an empty text for any other program's output; a
+    redirection target is "" when the line gives none, and `hides_stdin`
+    says part of that text is known only when the line runs.
     `dynamic_words` and `dynamic_write_targets` hold the positions in
     `argv` and `write_targets` of words known only when the line runs
     (a command substitution, a variable the line or the environment does
@@ -475,6 +476,7 @@ class _ExpansionState:
     depth: int
     origin: str
     unknown_arguments: bool
+    environment: Mapping[str, str]
     command_variables: dict[str, _Argument] = field(default_factory=dict)
 
     def enter(self, origin: str, name: str) -> _ExpansionState:
@@ -904,7 +906,9 @@ class CommandExpander:
         self._handlers.update({name: self._expand_git for name in GIT_EXECUTABLES})
         self._handlers.update({name: self._expand_gh for name in GH_EXECUTABLES})
 
-    def expand(self, text: str, cwd: str | None) -> list[CommandCall]:
+    def expand(self, text: str, cwd: str | None, environment: Mapping[str, str] | None = None) -> list[CommandCall]:
+        """The calls a line may run, reading variables the line does not set from `environment`, the process's own
+        when none is given, so a caller can leave out values it must not show."""
         state = _ExpansionState(
             cwd=cwd,
             variables={},
@@ -913,6 +917,7 @@ class CommandExpander:
             depth=0,
             origin="",
             unknown_arguments=False,
+            environment=os.environ if environment is None else environment,
         )
 
         return self._expand_text(text, state)
@@ -1141,7 +1146,10 @@ class CommandExpander:
         variables = {**state.variables, **state.command_variables, **dict(map(_split_assigned_argument, words[:count]))}
         child = dataclasses.replace(state, cwd=work_dir, variables=variables, command_variables={})
 
-        return self._expand_arguments(words[count:], given, stdin_texts, child)
+        if words[count:]:
+            return self._expand_arguments(words[count:], given, stdin_texts, child)
+        else:
+            return [self._make_call(arguments, assignments, state, stdin_texts)]
 
     def _expand_variable_reader(
         self,
@@ -1227,7 +1235,7 @@ class CommandExpander:
         index = 1
         command_mode = False
         stdin_mode = False
-        calls = [self._make_call(arguments, assignments, state)]
+        calls = [self._make_call(arguments, assignments, state, stdin_texts)]
 
         while index < len(arguments) and _is_shell_option(arguments[index].text):
             option = arguments[index].text
@@ -1511,8 +1519,8 @@ class CommandExpander:
             return dataclasses.replace(resolved, dynamic=resolved.dynamic or substitutes)
 
     def _read_piped_output(self, source: SimpleCommand, state: _ExpansionState) -> list[_Argument]:
-        """What echo, printf, or cat sends down the pipe; a file that cannot be read counts as text known only when
-        the line runs."""
+        """What echo, printf, or cat sends down the pipe; a file that cannot be read, and any other program's output,
+        count as text known only when the line runs."""
         arguments = [self._resolve_word(word, state) for word in source.words]
         name = os.path.basename(arguments[0].text) if arguments else ""
         operands = [argument for argument in arguments[1:] if not _is_option(argument.text)]
@@ -1524,7 +1532,7 @@ class CommandExpander:
         elif name in PIPE_FILE_COMMANDS:
             return [self._read_piped_file(operand, state) for operand in operands]
         else:
-            return []
+            return [_Argument("", False, True, "")]
 
     def _read_piped_file(self, operand: _Argument, state: _ExpansionState) -> _Argument:
         path = join_directory(state.cwd, operand.text) or operand.text
@@ -1677,11 +1685,16 @@ def _parse_git_options(argv: list[str], cwd: str | None) -> GitCommand | None:
         return None
 
 
-def expand_shell_command(command: str, cwd: str | None, config_directory: Path) -> list[CommandCall]:
+def expand_shell_command(
+    command: str,
+    cwd: str | None,
+    config_directory: Path,
+    environment: Mapping[str, str] | None = None,
+) -> list[CommandCall]:
     """The calls a command line may run, with the user's shell aliases and functions and git aliases followed."""
     expander = CommandExpander(load_shell_definitions(config_directory), read_git_alias, read_gh_alias, read_text_file)
 
-    return expander.expand(command, cwd)
+    return expander.expand(command, cwd, environment)
 
 
 def _list_either_sed_file_indices(arguments: list[str]) -> list[int]:
@@ -2152,7 +2165,7 @@ def _read_variable(name: str, state: _ExpansionState) -> _Argument | None:
     elif name == OLDPWD_VARIABLE:
         return None
     else:
-        return _make_configured_argument(os.environ.get(name))
+        return _make_configured_argument(state.environment.get(name))
 
 
 def join_directory(base: str | None, path: str) -> str | None:

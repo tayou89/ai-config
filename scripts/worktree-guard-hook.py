@@ -65,7 +65,18 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
-from commit_arguments import CommitArguments, CommitArgumentsError, parse_commit_arguments
+from command_reading import (
+    SESSION_WRITES_NAME,
+    VALUE_SEPARATOR,
+    WORKTREE_SUBCOMMAND,
+    is_reading_call,
+    is_uncertain_call,
+)
+from commit_arguments import (
+    CommitArguments,
+    CommitArgumentsError,
+    parse_commit_arguments,
+)
 from folder_owner import (
     CLAIM_COMMAND,
     COMMONDIR_FILE,
@@ -105,6 +116,7 @@ from session_lineage import CLI_SESSION_VARIABLE, HOST_SESSION_VARIABLE
 from shell_command import (
     CD_NAMES,
     IN_PLACE_EDITORS,
+    OPTION_PREFIX,
     TEE_PROGRAM,
     UNKNOWN_TEXT_START,
     CommandCall,
@@ -180,155 +192,24 @@ _WRITING_GIT_SUBCOMMANDS = frozenset(
         "update-index",
     },
 )
-_READING_GIT_SUBCOMMANDS = frozenset(
-    {
-        "blame",
-        "cat-file",
-        "describe",
-        "diff",
-        "fetch",
-        "grep",
-        "log",
-        "ls-files",
-        "ls-tree",
-        "merge-base",
-        "rev-list",
-        "rev-parse",
-        "shortlog",
-        "show",
-        "status",
-    },
-)
-_PROGRAM_RUNNING_GIT_OPTIONS = ("--output", "--ext-diff", "--textconv", "--open-files-in-pager", "-O")
-_SAFE_GIT_CONFIG_PREFIXES = ("core.quotepath", "color.")
-_GIT_CONFIG_OPTION = "-c"
-_GIT_LOCATION_VARIABLES = frozenset({"GIT_DIR", "GIT_WORK_TREE", "GIT_INDEX_FILE", "GIT_COMMON_DIR"})
-_GIT_CONFIG_VARIABLE_PREFIX = "GIT_CONFIG"
 _SESSION_VARIABLES = frozenset({HOST_SESSION_VARIABLE, CLI_SESSION_VARIABLE})
-_PROGRAM_RUNNING_VARIABLES = frozenset(
-    {
-        "BROWSER",
-        "EDITOR",
-        "GH_BROWSER",
-        "GH_PAGER",
-        "GIT_ASKPASS",
-        "GIT_EDITOR",
-        "GIT_EXTERNAL_DIFF",
-        "GIT_PAGER",
-        "GIT_SSH",
-        "GIT_SSH_COMMAND",
-        "LESSCLOSE",
-        "LESSOPEN",
-        "PAGER",
-        "SSH_ASKPASS",
-        "VISUAL",
-    },
-)
-_SYSTEM_PROGRAM_FOLDERS = frozenset({"/bin", "/sbin", "/usr/bin", "/usr/sbin", "/usr/local/bin", "/opt/homebrew/bin"})
-_WORKTREE_LIST_ACTION = "list"
-_BRANCH_SUBCOMMAND = "branch"
-_LISTING_BRANCH_OPTIONS = frozenset({"--show-current", "--list", "-l", "-a", "--all", "-r", "--remotes", "-v", "-vv"})
 _WORKTREE_RECORD_PATTERN = "worktrees/*/gitdir"
 _OWNER_RECORD_PATTERNS = ("claude-owner*", "*/claude-owner*", "*/*/claude-owner*")
 _WILDCARD_CHARACTERS = "*?["
 _REMOVING_PROGRAMS = frozenset({"rm", "rmdir", "unlink", "mv"})
 _RSYNC_PROGRAM = "rsync"
 _RSYNC_REMOVE_OPTION = "--remove-source-files"
-_RG_PROGRAM = "rg"
-_RG_PROGRAM_OPTIONS = ("--pre",)
-_WORKTREE_SUBCOMMAND = "worktree"
 _WORKTREE_ADD_ACTION = "add"
 _WORKTREE_ADD_OPTIONS_WITH_VALUE = frozenset({"-b", "-B", "--reason"})
 _UNGUARDED_WORKTREE_ACTIONS = frozenset({"remove", "move"})
 _COMMIT_WRAPPER_NAME = "claude-commit.py"
 _FOLDER_OWNER_NAME = "folder_owner.py"
-_SESSION_WRITES_NAME = "session_writes.py"
 _ADOPT_COMMAND = "adopt"
 _READING_OWNER_COMMANDS = frozenset({SHOW_COMMAND, HAND_OVER_COMMAND})
-_REPORT_COMMAND = "report"
 _EVERY_OPERAND_WRITERS = frozenset({"rm", "rmdir", "unlink", "mv", "touch", "mkdir", "truncate"})
 _DESTINATION_WRITERS = frozenset({"cp", "ln", "install", "rsync"})
-_READING_PROGRAMS = frozenset(
-    {
-        "[",
-        "basename",
-        "cat",
-        "cd",
-        "cmp",
-        "column",
-        "comm",
-        "cut",
-        "date",
-        "df",
-        "diff",
-        "dirname",
-        "du",
-        "echo",
-        "egrep",
-        "exit",
-        "export",
-        "false",
-        "fgrep",
-        "file",
-        "grep",
-        "head",
-        "jq",
-        "ls",
-        "md5",
-        "nl",
-        "od",
-        "popd",
-        "printf",
-        "pushd",
-        "pwd",
-        "readlink",
-        "realpath",
-        "rg",
-        "shasum",
-        "sleep",
-        "stat",
-        "tail",
-        "test",
-        "tr",
-        "true",
-        "uname",
-        "unset",
-        "wc",
-        "which",
-    },
-)
-_FIND_PROGRAM = "find"
-_FIND_WRITING_ACTIONS = frozenset({"-delete", "-fprint", "-fprint0", "-fprintf", "-fls"})
-_SORT_PROGRAM = "sort"
-_SORT_OUTPUT_OPTIONS = ("-o", "--output")
-_SED_PROGRAMS = frozenset({"sed", "gsed"})
-_SED_READING_OPTIONS = frozenset({"-n", "-E", "-r", "--quiet", "--silent"})
-_SED_PRINT_SCRIPT = re.compile(r"(?:\d+|\$)(?:,(?:\d+|\$))?p")
-_GH_PROGRAM = "gh"
-_READING_GH_COMMANDS = {
-    "pr": frozenset({"view", "list", "checks", "status", "diff"}),
-    "run": frozenset({"view", "list", "watch"}),
-    "repo": frozenset({"view"}),
-}
-_CODEX_PROGRAM = "codex"
-_CODEX_EXEC_COMMANDS = frozenset({"exec", "e"})
-_CODEX_SANDBOX_OPTIONS = frozenset({"-s", "--sandbox"})
-_CODEX_READ_ONLY = "read-only"
-_CODEX_WRITING_OPTIONS = frozenset(
-    {
-        "--full-auto",
-        "--dangerously-bypass-approvals-and-sandbox",
-        "--yolo",
-        "-o",
-        "--output-last-message",
-    },
-)
-_CODEX_CONFIG_OPTIONS = frozenset({"-c", "--config"})
-_CODEX_SANDBOX_CONFIG_KEYS = ("sandbox", "approval")
 _ABSOLUTE_PATH_PATTERN = re.compile(r"""(?:^|(?<=[\s'"=(:]))((?:/|~/)[^\s'"<>|;&()`$]+)""")
 _HOME_PREFIX = "~"
-_OPTION_PREFIX = "-"
-_VALUE_SEPARATOR = "="
 _GIT_TIMEOUT_SECONDS = 5
 _MAX_SHOWN_GAPS = 5
 _DENY = "deny"
@@ -507,7 +388,7 @@ def _judge_command(command: str, cwd: str | None, identity: _IdentityReader) -> 
     known only when it runs, if it names or runs in a read-only original checkout, since not knowing must not read
     as safe. A command too deep to follow raises ExpansionLimitError, which the failure policy refuses."""
     calls = expand_shell_command(command, cwd, _get_config_directory())
-    is_uncertain = any(_is_uncertain_call(call) for call in calls)
+    is_uncertain = any(is_uncertain_call(call) for call in calls)
     fallback = _judge_uncertain_command(command, cwd, identity) if is_uncertain else _NO_VERDICT
 
     return _merge_verdicts([*(_judge_call(call, identity) for call in calls), fallback, _judge_hidden_writes(calls)])
@@ -556,7 +437,7 @@ def _find_hidden_cd_folder(call: CommandCall, folder: str | None) -> str | None:
     """Where a `cd` to a folder known only when it runs may go: under the literal part of its target, or for a
     target that starts unknown, the folder it ran in, as `cd "$(git rev-parse --show-toplevel)"` stays in it."""
     is_cd = bool(call.argv) and os.path.basename(call.argv[0]) in CD_NAMES
-    targets = [index for index in range(1, len(call.argv)) if not call.argv[index].startswith(_OPTION_PREFIX)]
+    targets = [index for index in range(1, len(call.argv)) if not call.argv[index].startswith(OPTION_PREFIX)]
 
     if is_cd and targets and call.is_dynamic_word(targets[0]):
         return _find_literal_folder(call.argv[targets[0]], folder)
@@ -610,7 +491,7 @@ def _list_call_uses(call: CommandCall, written_paths: list[Path]) -> list[_Folde
     such as `git worktree add`, write where they name."""
     what = _describe_call(call)
 
-    if _is_reading_call(call) or _is_file_command(call):
+    if is_reading_call(call) or _is_file_command(call):
         return _list_folder_uses(written_paths, what)
     elif parse_git_command(call.argv, call.cwd) is not None:
         return _list_folder_uses([*written_paths, *_list_work_dirs(call), *_list_named_paths(call)], what)
@@ -647,8 +528,8 @@ def _list_named_paths(call: CommandCall) -> list[Path]:
 
 def _list_path_candidates(word: str) -> list[str]:
     """The paths a word may name: itself or an option's value when it looks like a path, and absolute paths in it."""
-    is_option_value = word.startswith(_OPTION_PREFIX) and _VALUE_SEPARATOR in word
-    value = word.split(_VALUE_SEPARATOR, 1)[1] if is_option_value else word
+    is_option_value = word.startswith(OPTION_PREFIX) and VALUE_SEPARATOR in word
+    value = word.split(VALUE_SEPARATOR, 1)[1] if is_option_value else word
     direct = [value] if os.sep in value or value.startswith(_HOME_PREFIX) else []
 
     return [*direct, *_ABSOLUTE_PATH_PATTERN.findall(word)]
@@ -883,7 +764,7 @@ def _list_file_command_targets(call: CommandCall) -> list[str]:
     """What file commands change: every operand of `rm` or `touch`, the destination of `cp` or `ln`, and every
     operand of an rsync that removes its sources."""
     program = _read_call_program(call)
-    operands = [argument for argument in call.argv[1:] if not argument.startswith(_OPTION_PREFIX)]
+    operands = [argument for argument in call.argv[1:] if not argument.startswith(OPTION_PREFIX)]
 
     if program in _EVERY_OPERAND_WRITERS or _is_removing_rsync(call):
         return operands
@@ -907,7 +788,7 @@ def _read_owner_command(call: CommandCall) -> _OwnerCommand | None:
     """A call of the installed folder_owner.py, read by its own parser with the folder it acts on, or of
     `session_writes.py adopt`, which takes the folder it runs in; None for any other call."""
     owner_index = _find_installed_script(call, _FOLDER_OWNER_NAME)
-    writes_index = _find_installed_script(call, _SESSION_WRITES_NAME)
+    writes_index = _find_installed_script(call, SESSION_WRITES_NAME)
     parsed = parse_owner_command(call.argv[owner_index + 1 :]) if owner_index >= 0 else None
     adopt = call.argv[writes_index + 1 : writes_index + 4] if writes_index >= 0 else []
     folder = _resolve(call.cwd) if call.cwd else None
@@ -927,7 +808,7 @@ def _read_owner_command(call: CommandCall) -> _OwnerCommand | None:
 def _read_added_worktree(call: CommandCall) -> Path | None:
     """The folder a `git worktree add` call makes: its first operand after the options."""
     git_command = parse_git_command(call.argv, call.cwd)
-    arguments = git_command.arguments if git_command and git_command.subcommand == _WORKTREE_SUBCOMMAND else []
+    arguments = git_command.arguments if git_command and git_command.subcommand == WORKTREE_SUBCOMMAND else []
     positionals = _list_worktree_add_operands(arguments[1:]) if arguments[:1] == [_WORKTREE_ADD_ACTION] else []
 
     if git_command is not None and git_command.work_dir and positionals:
@@ -970,7 +851,7 @@ def _list_worktree_add_operands(arguments: list[str]) -> list[str]:
             skip_next = False
         elif argument in _WORKTREE_ADD_OPTIONS_WITH_VALUE:
             skip_next = True
-        elif not argument.startswith(_OPTION_PREFIX):
+        elif not argument.startswith(OPTION_PREFIX):
             operands.append(argument)
     return operands
 
@@ -1300,113 +1181,6 @@ def _require_identity(identity: _IdentityReader) -> SessionIdentity:
         raise _UnknownSessionError(_UNKNOWN_SESSION_ERROR)
 
 
-def _is_reading_call(call: CommandCall) -> bool:
-    """Whether a call's program only reads: known readers, read-only Git, gh, and Codex, and print-only sed, with no
-    option or variable that makes it run another program."""
-    program = _read_program_name(call.argv[0]) if call.argv else ""
-    git_command = parse_git_command(call.argv, call.cwd)
-    writes_index = find_script_index(call.argv, _SESSION_WRITES_NAME)
-    arguments = call.argv[1:]
-    runs_program = any(_is_program_running_variable(name) for name, _ in call.assignments)
-
-    if not call.argv:
-        return True
-    elif runs_program or call.dynamic_name:
-        return False
-    elif writes_index >= 0:
-        return call.argv[writes_index + 1 : writes_index + 2] == [_REPORT_COMMAND]
-    elif git_command is not None:
-        return _is_reading_git(git_command.subcommand, git_command.arguments, git_command.global_options)
-    elif program == _FIND_PROGRAM:
-        return not any(argument in _FIND_WRITING_ACTIONS for argument in arguments)
-    elif program == _SORT_PROGRAM:
-        return not any(argument.startswith(_SORT_OUTPUT_OPTIONS) for argument in arguments)
-    elif program == _RG_PROGRAM:
-        return not any(argument.startswith(_RG_PROGRAM_OPTIONS) for argument in arguments)
-    elif program in _SED_PROGRAMS:
-        return _is_print_only_sed(arguments)
-    elif program == _GH_PROGRAM:
-        return arguments[1:2] != [] and arguments[1] in _READING_GH_COMMANDS.get(arguments[0], frozenset())
-    elif program == _CODEX_PROGRAM:
-        return _is_read_only_codex(arguments)
-    else:
-        return program in _READING_PROGRAMS
-
-
-def _read_program_name(word: str) -> str:
-    """A program's bare name; a path counts only in the system's own program folders, since a local script can carry
-    a reading program's name."""
-    folder, name = os.path.split(word)
-
-    return name if not folder or folder in _SYSTEM_PROGRAM_FOLDERS else ""
-
-
-def _is_reading_git(subcommand: str, arguments: list[str], global_options: list[str]) -> bool:
-    """Read-only subcommands without options that run a program, and Git options without configuration, which may
-    name a program (a pager, a diff driver); a configuration Git reads from the environment makes the call writing."""
-    keys = [_read_git_config_key(global_options, index) for index in range(len(global_options))]
-    has_configuration = any(key is not None and not key.startswith(_SAFE_GIT_CONFIG_PREFIXES) for key in keys)
-    runs_program = any(argument.startswith(_PROGRAM_RUNNING_GIT_OPTIONS) for argument in arguments)
-
-    if has_configuration or runs_program:
-        return False
-    elif subcommand == _WORKTREE_SUBCOMMAND:
-        return arguments[:1] == [_WORKTREE_LIST_ACTION]
-    elif subcommand == _BRANCH_SUBCOMMAND:
-        return all(argument in _LISTING_BRANCH_OPTIONS for argument in arguments)
-    else:
-        return subcommand in _READING_GIT_SUBCOMMANDS
-
-
-def _read_git_config_key(global_options: list[str], index: int) -> str | None:
-    """The key a `-c key=value` or `-ckey=value` global option sets at this position, or None for another option."""
-    option = global_options[index]
-
-    if option == _GIT_CONFIG_OPTION and index + 1 < len(global_options):
-        return global_options[index + 1].split(_VALUE_SEPARATOR, 1)[0].lower()
-    elif option.startswith(_GIT_CONFIG_OPTION) and len(option) > len(_GIT_CONFIG_OPTION):
-        return option[len(_GIT_CONFIG_OPTION) :].split(_VALUE_SEPARATOR, 1)[0].lower()
-    else:
-        return None
-
-
-def _is_print_only_sed(arguments: list[str]) -> bool:
-    """`sed -n 1,20p <file>` and the like; any other script may write a file with its `w` command."""
-    options = [argument for argument in arguments if argument.startswith(_OPTION_PREFIX)]
-    operands = [argument for argument in arguments if not argument.startswith(_OPTION_PREFIX)]
-
-    return (
-        all(option in _SED_READING_OPTIONS for option in options)
-        and bool(operands)
-        and _SED_PRINT_SCRIPT.fullmatch(operands[0]) is not None
-    )
-
-
-def _is_read_only_codex(arguments: list[str]) -> bool:
-    """`codex exec` whose sandbox is named read-only on the command line, with no option that widens it or writes a
-    file of its own (`-o` saves the last message)."""
-    named_read_only = any(
-        (argument in _CODEX_SANDBOX_OPTIONS and arguments[index + 1 : index + 2] == [_CODEX_READ_ONLY])
-        or argument == f"--sandbox={_CODEX_READ_ONLY}"
-        for index, argument in enumerate(arguments)
-    )
-    widened = any(argument.split(_VALUE_SEPARATOR, 1)[0] in _CODEX_WRITING_OPTIONS for argument in arguments)
-    configured = [
-        arguments[index + 1] if index + 1 < len(arguments) else ""
-        for index, argument in enumerate(arguments)
-        if argument in _CODEX_CONFIG_OPTIONS
-    ]
-    widens_configuration = any(value.startswith(_CODEX_SANDBOX_CONFIG_KEYS) for value in configured)
-
-    return (
-        arguments[:1] != []
-        and arguments[0] in _CODEX_EXEC_COMMANDS
-        and named_read_only
-        and not widened
-        and not widens_configuration
-    )
-
-
 def _is_file_command(call: CommandCall) -> bool:
     """File commands and in-place editors change only the files they name, which the written paths already hold."""
     program = _read_call_program(call)
@@ -1421,14 +1195,6 @@ def _is_removing_rsync(call: CommandCall) -> bool:
     return program == _RSYNC_PROGRAM and _RSYNC_REMOVE_OPTION in call.argv[1:]
 
 
-def _is_uncertain_call(call: CommandCall) -> bool:
-    """Whether a call that may write hides where: a word only known when it runs, or a folder the hook cannot see."""
-    may_write = bool(call.write_targets) or not _is_reading_call(call)
-    moves_git = any(name in _GIT_LOCATION_VARIABLES for name, _ in call.assignments)
-
-    return may_write and (call.hides_words or call.unknown_arguments or call.cwd is None or moves_git)
-
-
 def _sets_session_identity(call: CommandCall) -> bool:
     """Whether a call names a session for the owner record or the commit wrapper, which read it from the variables
     Claude Code sets, so a call could otherwise speak as another session."""
@@ -1436,10 +1202,6 @@ def _sets_session_identity(call: CommandCall) -> bool:
     is_owner_tool = _read_owner_command(call) is not None or find_script_index(call.argv, _COMMIT_WRAPPER_NAME) >= 0
 
     return is_owner_tool and bool(names & _SESSION_VARIABLES)
-
-
-def _is_program_running_variable(name: str) -> bool:
-    return name in _PROGRAM_RUNNING_VARIABLES or name.startswith(_GIT_CONFIG_VARIABLE_PREFIX)
 
 
 def _is_ignored(root: Path, path: str) -> bool:
@@ -1451,7 +1213,7 @@ def _is_inside(path: Path, folder: Path) -> bool:
 
 
 def _is_unguarded_worktree_change(subcommand: str, arguments: list[str]) -> bool:
-    return subcommand == _WORKTREE_SUBCOMMAND and bool(arguments) and arguments[0] in _UNGUARDED_WORKTREE_ACTIONS
+    return subcommand == WORKTREE_SUBCOMMAND and bool(arguments) and arguments[0] in _UNGUARDED_WORKTREE_ACTIONS
 
 
 if __name__ == "__main__":

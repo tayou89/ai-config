@@ -112,6 +112,8 @@ EXECUTE_BITS = stat.S_IXUSR | stat.S_IXGRP | stat.S_IXOTH
 RUNTIME_SCRIPTS = (
     "back-reference-hook.py",
     "bulletin-hook.py",
+    "bypass-guard-hook.py",
+    "command_reading.py",
     "claude-commit.py",
     "config-sync-hook.py",
     "main-session-hook.py",

@@ -87,12 +87,20 @@ class Check:
     reason: str
 
 
-def run_hook(make_output: Callable[[dict[str, Any]], dict[str, Any] | None], policy: FailurePolicy) -> int:
-    """Print the hook's answer to the input on stdin and return its exit code; any error gets the policy's answer."""
+def run_hook(
+    make_output: Callable[[dict[str, Any]], dict[str, Any] | None],
+    policy: FailurePolicy,
+    hook_input_text: str | None = None,
+) -> int:
+    """Print the hook's answer to its input and return its exit code; any error gets the policy's answer.
+
+    The input is read from stdin unless the hook already read it, as a hook does that decides from the raw text
+    whether to check the call at all.
+    """
     hook_input: dict[str, Any] | None = None
 
     try:
-        hook_input = _read_hook_input()
+        hook_input = _read_hook_input(hook_input_text)
         output = make_output(hook_input)
 
         if output:
@@ -125,8 +133,8 @@ def make_decision(decision: Decision, reasons: Sequence[str]) -> dict[str, Any]:
     return {OUTPUT_KEY: payload}
 
 
-def _read_hook_input() -> dict[str, Any]:
-    hook_input = json.load(sys.stdin)
+def _read_hook_input(text: str | None) -> dict[str, Any]:
+    hook_input = json.load(sys.stdin) if text is None else json.loads(text)
 
     if isinstance(hook_input, dict) and _is_hook_input(hook_input):
         return hook_input
