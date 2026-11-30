@@ -16,6 +16,11 @@ the index being committed; the second copy takes a fraction of a second
 and keeps a run by hand, or an older copy of this script that a commit
 still holds, checking the index as well.
 
+The checks run in the listed order after the token scan. Once the scan or
+a check has failed, the test run, which takes minutes, is skipped and
+named as not run, since the commit is refused anyway; a commit that passes
+runs every check as before (user decision, 2026-11-30).
+
 With --against <commit>, as the GitHub Actions `checks` job runs it on
 every pull request and push, it runs the same checks on the checked-out
 tree instead and scans the lines added since that commit for tokens. A
@@ -46,11 +51,13 @@ CHECKS = (
     ("adapted Codex skills name their current Claude sources", ["scripts/check-codex-skills.py"]),
     ("tests", ["-m", "unittest", "discover", "-s", "tests", "-q"]),
 )
+SLOW_CHECKS = frozenset({"tests"})
 GIT_VARIABLE_PREFIX = "GIT_"
 CACHED_OPTION = "--cached"
 COPY_FAILURE = "could not copy the index being committed"
 DIFF_FAILURE = "could not read the changes for the token scan"
 SECRET_FAILURE = "live-looking secret on an added line: {finding}"
+SKIPPED_FAILURE = "{name}: not run, since a check above failed; fix it and commit again"
 EXIT_PASSED = 0
 EXIT_FAILED = 1
 
@@ -59,9 +66,9 @@ def main(arguments: Sequence[str]) -> int:
     against = parse_options(arguments)
 
     if against:
-        failures = find_secret_failures(make_range_diff_arguments(against)) + run_checks(os.getcwd())
+        failures = run_checks(os.getcwd(), find_secret_failures(make_range_diff_arguments(against)))
     else:
-        failures = find_secret_failures(list(STAGED_DIFF_ARGUMENTS)) + run_checks_on_index()
+        failures = run_checks_on_index(find_secret_failures(list(STAGED_DIFF_ARGUMENTS)))
     if failures:
         print("pre-commit check failed:\n" + "\n".join(f"  - {failure}" for failure in failures), file=sys.stderr)
         return EXIT_FAILED
@@ -91,16 +98,23 @@ def find_secret_failures(diff_arguments: list[str]) -> list[str]:
         return [DIFF_FAILURE]
 
 
-def run_checks_on_index() -> list[str]:
+def run_checks_on_index(earlier_failures: list[str]) -> list[str]:
     with tempfile.TemporaryDirectory() as directory:
         if copy_index(directory):
-            return run_checks(directory)
+            return run_checks(directory, earlier_failures)
         else:
-            return [COPY_FAILURE]
+            return [*earlier_failures, COPY_FAILURE]
 
 
-def run_checks(directory: str) -> list[str]:
-    return [name for name, arguments in CHECKS if not run_check(arguments, directory)]
+def run_checks(directory: str, earlier_failures: list[str]) -> list[str]:
+    failures = list(earlier_failures)
+
+    for name, arguments in CHECKS:
+        if failures and name in SLOW_CHECKS:
+            failures.append(SKIPPED_FAILURE.format(name=name))
+        elif not run_check(arguments, directory):
+            failures.append(name)
+    return failures
 
 
 def copy_index(directory: str) -> bool:
