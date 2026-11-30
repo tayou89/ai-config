@@ -116,6 +116,7 @@ RUNTIME_SCRIPTS = (
     "command_reading.py",
     "claude-commit.py",
     "config-sync-hook.py",
+    "handed_decisions.py",
     "main-session-hook.py",
     "compaction-instructions.txt",
     "session_lineage.py",
