@@ -2148,8 +2148,10 @@ def _names_settings_beyond_programs(command: str, calls: Sequence[CommandCall], 
     runs, which names what runs rather than where it writes, as the commit wrapper given its message through
     `$(cat <<EOF)` and the report check given a file known only at run time showed (replay of 7 days of commands,
     2026-11-30). Each run accounts for one mention of its path, and not one a variable, a loop, or a here-string
-    keeps, since another call can take that value as where it writes (review of the code, 2026-11-30)."""
-    remaining = Counter(filter(None, map(_find_installed_program, calls)))
+    keeps, since another call can take that value as where it writes (review of the code, 2026-11-30); a run read
+    again, as a loop's later round or a function's second call, is the same mention."""
+    first_readings = [call for call in calls if not call.rereads_text]
+    remaining = Counter(filter(None, map(_find_installed_program, first_readings)))
     unexplained = 0
 
     for match in _list_settings_mentions(command):
@@ -2163,10 +2165,13 @@ def _names_settings_beyond_programs(command: str, calls: Sequence[CommandCall], 
 
 
 def _find_installed_program(call: CommandCall) -> str:
-    """The resolved path of the installed script or program a call runs, or "" for any other."""
+    """The resolved path of the installed script or program a call runs, or "" for any other; a path that came
+    through `$1` or `"$@"` was written at a call of a function or script, where one word may reach several runs,
+    so its run accounts for no mention (review of the code, 2026-11-30)."""
     is_path = bool(call.argv) and _PATH_SEPARATOR in call.argv[0]
     program = _find_interpreted_script(call) or (call.argv[0] if is_path else "")
-    path = _resolve(_join_cwd(call, program)) if program and not _is_hidden(program) else ""
+    forwarded = any(call.argv[index] == program for index in call.forwarded_words)
+    path = _resolve(_join_cwd(call, program)) if program and not _is_hidden(program) and not forwarded else ""
 
     return path if path and _is_under_any(path, _list_protected_roots()) else ""
 
@@ -2893,7 +2898,7 @@ def _is_risky_git(git_command: GitCommand, call: CommandCall) -> bool:
     operands = _list_git_operands(subcommand, arguments)
     action = operands[0] if operands else ""
 
-    if _is_hidden(subcommand) or subcommand in _GIT_ALWAYS_ASKED:
+    if _is_hidden(subcommand) or git_command.subcommand_index in call.dynamic_words or subcommand in _GIT_ALWAYS_ASKED:
         return True
     elif subcommand == _GIT_CONFIG_SUBCOMMAND:
         return not _is_git_config_read(arguments)
