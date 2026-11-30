@@ -81,6 +81,7 @@ from typing import Any
 from hook_failure import FailurePolicy, run_hook
 from project_rules import list_not_main_role_titles, list_role_titles
 from session_lineage import (
+    count_brief_started_sessions,
     count_started_sessions,
     is_under_another_session,
     read_host_session_record,
@@ -105,6 +106,7 @@ _AGENT_ID_KEY = "agent_id"
 _TOOL_NAME_KEY = "tool_name"
 _TOOL_INPUT_KEY = "tool_input"
 _TRANSCRIPT_PATH_KEY = "transcript_path"
+_SESSION_ID_KEY = "session_id"
 _CWD_KEY = "cwd"
 _BACKGROUND_KEY = "run_in_background"
 _SOURCE_KEY = "source"
@@ -296,7 +298,7 @@ def _read_lead(hook_input: dict[str, Any]) -> _Lead | None:
     title = read_session_title(record) if record is not None else ""
     folder = _get_session_folder(hook_input)
     is_set_apart = bool(title) and title in list_not_main_role_titles(folder)
-    count = count_started_sessions(record) if record is not None and not is_set_apart else 0
+    count = _count_led_sessions(record, hook_input) if not is_set_apart else 0
 
     if count:
         return _Lead(
@@ -310,6 +312,21 @@ def _read_lead(hook_input: dict[str, Any]) -> _Lead | None:
         )
     else:
         return None
+
+
+def _count_led_sessions(record: dict[str, Any] | None, hook_input: dict[str, Any]) -> int:
+    """The sessions this one started, from the app's records, or for a session outside the app, such as one in Orca,
+    from the briefs whose first line names it; titles are not read there, so it is never judged a role session."""
+    if record is not None:
+        return count_started_sessions(record)
+    else:
+        session_id = hook_input.get(_SESSION_ID_KEY)
+        transcript = hook_input.get(_TRANSCRIPT_PATH_KEY)
+
+        return count_brief_started_sessions(
+            session_id if isinstance(session_id, str) else None,
+            transcript if isinstance(transcript, str) else None,
+        )
 
 
 def _is_role_session(record: dict[str, Any] | None, title: str, folder: Path, is_set_apart: bool) -> bool:

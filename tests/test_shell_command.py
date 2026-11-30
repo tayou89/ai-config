@@ -150,6 +150,15 @@ GH_READING_CASES: dict[str, tuple[list[str], list[list[int]]]] = {
 }
 
 
+class CommandCallTest(unittest.TestCase):
+    def test_each_argument_says_whether_its_value_is_dynamic(self) -> None:
+        command = "orca agent launch --prompt 'Cost $5' --name \"$NAME\" $(cat brief.md)"
+        calls = expand_shell_command(command, WORK_DIRECTORY, NO_CONFIG_DIRECTORY)
+        call = next(call for call in calls if call.argv[:1] == ["orca"])
+
+        self.assertEqual(call.dynamic_words, frozenset(range(6, len(call.argv))))
+
+
 class WrittenFilesTest(unittest.TestCase):
     def test_in_place_editors_write_only_the_files_they_edit(self) -> None:
         for name, (command, expected) in WRITTEN_FILE_CASES.items():
