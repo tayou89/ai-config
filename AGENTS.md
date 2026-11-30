@@ -33,6 +33,10 @@ This trial applies only to settings management (decision 2026-11-25: “네, 둘
 
 The plan, measurements, stop signals, and rollback steps are in `~/Documents/session-notes/ai-config/structure-trial-2026-11-25.md`.
 
+## Weekly vault results
+
+- On its first turn each Monday, and on the weekly knowledge-vault run's completion notice where it receives one, the master reads every entry added since its last check to ~/Documents/session-notes/second-brain/weekly-results.md and relays unresolved questions and what is left (changed files, unpushed commits, the lock) to the user in a line or two (decision 2026-11-23). A start without a result, a missing run, or a run still waiting is not "no questions": open that run's full record and keep its work open. A replacement master takes over the last-checked entry and, where its tool allows, the completion notice. Report-lesson gaps go to the affected project's sessions, and vault-rule changes to the owner this file's roles and trial name.
+
 ## Decisions
 
 - 2026-11-19, in the main session then titled “Claude 설정 관리”: the user proposed “아니면 그러면 이세션을 마스터 세션으로 두고 하위에 ai 설정세션 그리고 깃 설정 세션이런식으로 두던가 나머지는 필요하면 그때 늘리고”, and after the main session recommended keeping one session for all of it, chose the split: “일단 내가 이야기한대로 나눠줘 그게 나한테는 편할것 같아”. The main session chose the three titles above in the project master format; the user may change them. The user approved this text, with the handover of the existing Git session, on 2026-11-20 (“네, 둘 다 이대로” in the main session, “네, 맞아요” here).
