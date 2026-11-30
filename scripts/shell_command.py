@@ -1876,6 +1876,7 @@ def parse_git_command(argv: list[str], cwd: str | None) -> GitCommand | None:
 
 
 def _parse_git_options(argv: list[str], cwd: str | None) -> GitCommand | None:
+    """An empty `-C` keeps the folder Git runs in, as git(1) documents (Git-side review, 2026-12-01)."""
     index = 1
     work_dir = cwd
     global_options: list[str] = []
@@ -1886,7 +1887,7 @@ def _parse_git_options(argv: list[str], cwd: str | None) -> GitCommand | None:
         value = _text_value_at(argv, index + 1)
 
         if option == "-C":
-            work_dir = join_directory(work_dir, value)
+            work_dir = join_directory(work_dir, value) if value else work_dir
             index += 2
         elif option == "-c":
             key, _, config_value = value.partition("=")
