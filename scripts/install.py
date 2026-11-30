@@ -221,11 +221,16 @@ REVISION_FLAG = "--revision"
 PARTIAL_COPY_SUFFIX = ".partial"
 FETCH_HEAD_FILE = "FETCH_HEAD"
 FETCH_INTERVAL_SECONDS = 3600
-PER_COMPUTER_SETTINGS = ("enabledPlugins.discord@claude-plugins-official", "env.KNOWLEDGE_VAULT_DIR")
+PER_COMPUTER_SETTINGS = (
+    "enabledPlugins.discord@claude-plugins-official",
+    "env.KNOWLEDGE_VAULT_DIR",
+    "skipDangerousModePermissionPrompt",
+)
 ACCOUNT_SKILLS_NAME = "synced"
 CODEX_SYSTEM_SKILLS_NAME = ".system"
 CLAUDE_CONFIG_DIRECTORIES = (SKILLS_DIRECTORY, SCRIPTS_DIRECTORY, "agents", "commands", "output-styles")
 CLAUDE_CONFIG_FILES = ("keybindings.json",)
+CLAUDE_PER_COMPUTER_FILES = ("keybindings.json",)
 CODEX_CONFIG_DIRECTORIES = (SKILLS_DIRECTORY, "prompts", CODEX_RULES_DIRECTORY)
 CODEX_APP_KEYS = (
     "notify",
@@ -1368,7 +1373,7 @@ class Installer:
             for entry in sorted(list_entries(directory)):
                 if entry.name not in owned_names:
                     self._local_only.append(f"{entry} (not in the repository)")
-        for name in CLAUDE_CONFIG_FILES:
+        for name in sorted(set(CLAUDE_CONFIG_FILES) - set(CLAUDE_PER_COMPUTER_FILES)):
             path = self._platform.claude_home / name
             if path.exists() and not (REPOSITORY_ROOT / name).exists():
                 self._local_only.append(f"{path} (not in the repository)")
