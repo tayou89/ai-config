@@ -396,6 +396,17 @@
             "onFailure": "block"
           }
         ]
+      },
+      {
+        "matcher": "*",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "python3 \"$HOME/.claude/scripts/bypass-guard-hook.py\"",
+            "timeout": 30,
+            "onFailure": "continue"
+          }
+        ]
       }
     ],
     "PostToolUse": [

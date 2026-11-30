@@ -54,6 +54,7 @@ EXTERNAL_CODE_CHECK = "external-code"
 OUTPUT_KEY = "hookSpecificOutput"
 DECISION_KEY = "permissionDecision"
 REASON_KEY = "permissionDecisionReason"
+SKILL_COMMAND_EVENT = "PreSkillShellCommand"
 PYTHON_SUFFIX = ".py"
 SIBLING_PATH_METHOD = "with_name"
 SAFETY_ENTRY_SCRIPTS = {
@@ -345,6 +346,32 @@ class ModeGateTest(GuardTestCase):
                 self.assertEqual((result.returncode, result.stdout), (1, ""))
                 self.assertIn("ModuleNotFoundError", result.stderr)
         self.assertEqual((default.returncode, default.stdout, default.stderr), (0, "", ""))
+
+
+class SkillCommandTest(GuardTestCase):
+    def test_a_command_a_skill_runs_as_it_loads_is_judged_and_says_it_cannot_ask(self) -> None:
+        """No tool call shows a skill's load command, and Claude Code shows no dialog for it but blocks it on ask, so
+        the guard is registered there too and its reason says so (hooks documentation, PreSkillShellCommand, read
+        2026-12-01)."""
+        hook_input = {
+            "hook_event_name": SKILL_COMMAND_EVENT,
+            "session_id": SESSION_ID,
+            "permission_mode": BYPASS,
+            "tool_name": "Bash",
+            "tool_input": {"command": 'rm -rf "$FOLDER/skills"'},
+            "command_name": "example",
+            "cwd": str(self.world.root),
+        }
+        records: list[dict[str, Any]] = []
+        settings = json.loads(SETTINGS_FILE.read_text())
+        commands = [hook["command"] for entry in settings["hooks"][SKILL_COMMAND_EVENT] for hook in entry["hooks"]]
+
+        with mock.patch.object(guard, "_append_log", records.append):
+            output = guard.make_output(hook_input)
+        self.assertEqual(output[OUTPUT_KEY][DECISION_KEY], ASK)
+        self.assertIn("스킬을 불러올 때", output[OUTPUT_KEY][REASON_KEY])
+        self.assertEqual([record["event"] for record in records], [SKILL_COMMAND_EVENT])
+        self.assertIn('python3 "$HOME/.claude/scripts/bypass-guard-hook.py"', commands)
 
 
 class InstalledSettingsTest(GuardTestCase):
