@@ -13,7 +13,14 @@ GITHUB_DOUBLE_STATE at a folder holding state.json:
      "afterUpdateChecks": [[<entries>], ...],
      "defaultChecks": [<entries for any other head>],
      "mergeDelaySeconds": 0,
-     "deleteBranchOnMerge": false}
+     "deleteBranchOnMerge": false,
+     "checkRuns": {"<head commit>": [<REST check runs>]},
+     "jobs": {"<job id>": <REST job>}, "annotations": {"<job id>": [<annotations>]},
+     "runs": {"<run id>": <REST workflow run>},
+     "afterRerun": {"jobId": <new job id>, "rollup": [[<entries>], ...]},
+     "rerunAnswer": "ok" | "refused" | "lost" | "lost-unseen",
+     "selfHostedRunners": <count>, "ownerType": "User" | "Organization",
+     "afterUpdateCancel": {"runId": <id>, "jobId": <id>}}
 
 A sequence answers each pull request read with its next item and then keeps
 its last, so a test can show checks that are still running or a conflict
@@ -25,20 +32,34 @@ branches move exactly as GitHub would. Before each call it points
 refs/pull/<number>/head at each open pull request's head, as GitHub keeps it
 for every pull request, and a merge with deleteBranchOnMerge deletes the head
 branch after that ref holds it. Each call is appended to calls.jsonl.
+A job re-run (POST actions/jobs/<id>/rerun) raises its run's attempt, adds the
+new job afterRerun names as a second check run on the run's head, and makes
+afterRerun's rollup the head's check sequence; "refused" fails without doing
+that, "lost" does it and still fails, as a request whose answer never
+arrived, and "lost-unseen" fails while GitHub's records do not show the new
+attempt yet. afterUpdateCancel records a check of the head update-branch makes
+as cancelled before a runner took it. Check runs are listed across attempts only
+with filter=all, as GitHub lists only each check's latest run otherwise.
+Contents are read from the bare repository at the ref asked for.
 The response shapes follow gh 2.103.3 (`gh pr view --json`, the REST compare,
-ref, and update-branch endpoints) as read on 2026-11-13 and 2026-11-17.
+ref, and update-branch endpoints) as read on 2026-11-13 and 2026-11-17, and
+the REST check-run, job, annotation, run, and contents endpoints as read on
+2026-12-01.
 """
 
 from __future__ import annotations
 
+import base64
 import fcntl
 import json
 import os
+import re
 import subprocess
 import sys
 import tempfile
 import time
 from collections.abc import Sequence
+from urllib.parse import parse_qs, unquote
 from pathlib import Path
 from typing import Any
 
@@ -58,6 +79,21 @@ UPDATE_BRANCH_SUFFIX = "/update-branch"
 EXPECTED_HEAD_FIELD = "expected_head_sha="
 AFTER_UPDATE_CHECKS = "afterUpdateChecks"
 URL_PREFIX = "https://github.com/owner/repo/pull/"
+CHECK_RUNS_PATH = re.compile(r"^repos/\{owner\}/\{repo\}/commits/([0-9a-f]+)/check-runs\?(.*)$")
+JOB_PATH = re.compile(r"^repos/\{owner\}/\{repo\}/actions/jobs/(\d+)(/rerun)?$")
+RUN_PATH = re.compile(r"^repos/\{owner\}/\{repo\}/actions/runs/(\d+)$")
+ANNOTATIONS_PATH = re.compile(r"^repos/\{owner\}/\{repo\}/check-runs/(\d+)/annotations(\?.*)?$")
+CONTENTS_PATH = re.compile(r"^repos/\{owner\}/\{repo\}/contents/(.+)\?ref=(.+)$")
+RUNNERS_PATH = re.compile(r"^repos/\{owner\}/\{repo\}/actions/runners(\?.*)?$")
+FILE_COMMITS_PATH = re.compile(r"^repos/\{owner\}/\{repo\}/commits\?(.*)$")
+HEAD_PULLS_PATH = re.compile(r"^repos/\{owner\}/\{repo\}/commits/([0-9a-f]+)/pulls$")
+ACTIONS_APP = {"slug": "github-actions"}
+AFTER_UPDATE_CANCEL = "afterUpdateCancel"
+CHECKS_WORKFLOW = ".github/workflows/checks.yml"
+LOST_ANSWER = "connection reset before the answer"
+UNACQUIRED_MESSAGE = "The job was not acquired by Runner of type hosted even after multiple attempts"
+CHECK_RUN_URL = "https://api.github.com/repos/owner/repo/check-runs/{job}"
+JOB_DETAILS_URL = "https://github.com/owner/repo/actions/runs/{run}/job/{job}"
 ENCODING = "utf-8"
 EXIT_FAILED = 1
 EXIT_SUCCESS = 0
@@ -157,21 +193,173 @@ def merge_pull_request(state: dict[str, Any], arguments: list[str]) -> int:
 
 
 def answer_api(state: dict[str, Any], path: str, options: list[str]) -> int:
-    if path.startswith(REF_PATH):
-        print(read_branch_tip(state, path[len(REF_PATH) :]))
+    actions_answer = answer_actions_api(state, path, options)
+
+    if actions_answer is not None:
+        return actions_answer
+    elif path.startswith(REF_PATH):
+        tip = read_branch_tip(state, path[len(REF_PATH) :])
+        print(tip if "--jq" in options else json.dumps({"object": {"sha": tip}}))
         return 0
     elif path.startswith(COMPARE_PATH):
         base, head = path[len(COMPARE_PATH) :].split("...")
-        print(run_git(state["remote"], ["rev-list", "--count", f"{head}..{base}"]))
-        return 0
+        return compare_commits(state["remote"], base, head, options)
     elif path.startswith(PULLS_PATH) and path.endswith(UPDATE_BRANCH_SUFFIX):
         return update_pull_branch(state, path[len(PULLS_PATH) : -len(UPDATE_BRANCH_SUFFIX)], options)
     elif path == REPOSITORY_PATH and options == ["--jq", ".delete_branch_on_merge"]:
         print(json.dumps(bool(state.get(AUTO_DELETE_KEY, False))))
         return 0
+    elif path == REPOSITORY_PATH and not options:
+        owner = {"type": state.get("ownerType", "User")}
+        deletes = bool(state.get(AUTO_DELETE_KEY, False))
+
+        print(json.dumps({"default_branch": "main", "owner": owner, "delete_branch_on_merge": deletes}))
+        return 0
     else:
         print(f"github_double: unsupported API path {path}", file=sys.stderr)
         return EXIT_FAILED
+
+
+def answer_actions_api(state: dict[str, Any], path: str, options: list[str]) -> int | None:
+    """The check-run, job, annotation, run, and contents endpoints, or None for another path."""
+    check_runs = CHECK_RUNS_PATH.match(path)
+    job = JOB_PATH.match(path)
+    run = RUN_PATH.match(path)
+    annotations = ANNOTATIONS_PATH.match(path)
+    contents = CONTENTS_PATH.match(path)
+    runners = RUNNERS_PATH.match(path)
+    file_commits = FILE_COMMITS_PATH.match(path)
+    head_pulls = HEAD_PULLS_PATH.match(path)
+
+    if runners:
+        return print_json({"total_count": state.get("selfHostedRunners", 0), "runners": []})
+    elif file_commits:
+        return print_last_change(state["remote"], parse_qs(file_commits.group(1)))
+    elif head_pulls:
+        return print_json(list_head_pulls(state, head_pulls.group(1)))
+    elif check_runs:
+        return print_json(list_check_runs(state, check_runs.group(1), parse_qs(check_runs.group(2))))
+    elif job and job.group(2):
+        return rerun_job(state, job.group(1)) if "POST" in options else EXIT_FAILED
+    elif job:
+        return print_record(state.get("jobs", {}).get(job.group(1)))
+    elif run:
+        return print_record(state.get("runs", {}).get(run.group(1)))
+    elif annotations:
+        return print_json(state.get("annotations", {}).get(annotations.group(1), []))
+    elif contents:
+        return print_contents(state["remote"], unquote(contents.group(1)), unquote(contents.group(2)))
+    else:
+        return None
+
+
+def list_check_runs(state: dict[str, Any], head: str, query: dict[str, list[str]]) -> dict[str, Any]:
+    names = query.get("check_name", [])
+    runs = [entry for entry in state.get("checkRuns", {}).get(head, []) if not names or entry["name"] == names[0]]
+    latest = list({entry["name"]: entry for entry in runs}.values())
+    listed = runs if query.get("filter") == ["all"] else latest
+
+    return {"total_count": len(listed), "check_runs": listed}
+
+
+def print_last_change(remote: str, query: dict[str, list[str]]) -> int:
+    commit = run_git(remote, ["log", "-1", "--format=%H", query["sha"][0], "--", query["path"][0]])
+
+    return print_json([{"sha": commit}] if commit else [])
+
+
+def list_head_pulls(state: dict[str, Any], head: str) -> list[dict[str, Any]]:
+    return [
+        {"number": int(number), "base": {"ref": pull["base"]}}
+        for number, pull in state["pulls"].items()
+        if read_branch_tip(state, pull["head"]) == head
+    ]
+
+
+def compare_commits(remote: str, base: str, head: str, options: list[str]) -> int:
+    behind = run_git(remote, ["rev-list", "--count", f"{head}..{base}"])
+    ahead = run_git(remote, ["rev-list", "--count", f"{base}..{head}"])
+    status = {(True, True): "identical", (True, False): "ahead", (False, True): "behind"}.get(
+        (behind == "0", ahead == "0"),
+        "diverged",
+    )
+
+    if options:
+        print(behind)
+    else:
+        print(json.dumps({"status": status, "behind_by": int(behind), "ahead_by": int(ahead)}))
+    return EXIT_SUCCESS
+
+
+def rerun_job(state: dict[str, Any], job_id: str) -> int:
+    """Start a new attempt of the job's run as GitHub does, unless the test refuses it; "lost" starts it and fails."""
+    answer = state.get("rerunAnswer", "ok")
+
+    if answer == "refused":
+        print("re-run refused (HTTP 403)", file=sys.stderr)
+        return EXIT_FAILED
+    elif answer == "lost-unseen":
+        print(LOST_ANSWER, file=sys.stderr)
+        return EXIT_FAILED
+    else:
+        job = state["jobs"][job_id]
+        run = state["runs"][str(job["run_id"])]
+        after = state["afterRerun"]
+        new_id = str(after["jobId"])
+        new_job = {
+            **job,
+            "id": int(new_id),
+            "run_attempt": run["run_attempt"] + 1,
+            "runner_id": 1,
+            "check_run_url": CHECK_RUN_URL.format(job=new_id),
+            "steps": [{"name": "Set up job"}],
+        }
+        new_check_run = {
+            "id": int(new_id),
+            "name": "checks",
+            "status": "queued",
+            "conclusion": None,
+            "app": ACTIONS_APP,
+        }
+
+        run["run_attempt"] += 1
+        state["jobs"][new_id] = new_job
+        state["checkRuns"][run["head_sha"]].append(new_check_run)
+        state.setdefault("checkSequences", {})[run["head_sha"]] = after["rollup"]
+        if answer == "lost":
+            print(LOST_ANSWER, file=sys.stderr)
+            return EXIT_FAILED
+        else:
+            return EXIT_SUCCESS
+
+
+def print_contents(remote: str, path: str, ref: str) -> int:
+    kind = subprocess.run(["git", "-C", remote, "cat-file", "-t", f"{ref}:{path}"], capture_output=True, text=True)
+
+    if kind.stdout.strip() == "tree":
+        names = run_git(remote, ["ls-tree", "--name-only", f"{ref}:{path}"]).splitlines()
+
+        return print_json([{"name": name, "path": f"{path}/{name}", "type": "file"} for name in names])
+    elif kind.stdout.strip() == "blob":
+        content = subprocess.run(["git", "-C", remote, "show", f"{ref}:{path}"], capture_output=True, check=True).stdout
+
+        return print_json({"encoding": "base64", "content": base64.encodebytes(content).decode(ENCODING)})
+    else:
+        print(f"Not Found (HTTP 404): {path} at {ref}", file=sys.stderr)
+        return EXIT_FAILED
+
+
+def print_record(record: Any) -> int:
+    if record is None:
+        print("Not Found (HTTP 404)", file=sys.stderr)
+        return EXIT_FAILED
+    else:
+        return print_json(record)
+
+
+def print_json(data: Any) -> int:
+    print(json.dumps(data))
+    return EXIT_SUCCESS
 
 
 def update_pull_branch(state: dict[str, Any], number: str, options: list[str]) -> int:
@@ -184,10 +372,38 @@ def update_pull_branch(state: dict[str, Any], number: str, options: list[str]) -
         return EXIT_FAILED
     else:
         code = merge_base_into_head(state["remote"], pull["base"], pull["head"])
+        new_head = read_branch_tip(state, pull["head"])
 
         if code == 0 and AFTER_UPDATE_CHECKS in state:
-            state.setdefault("checkSequences", {})[read_branch_tip(state, pull["head"])] = state[AFTER_UPDATE_CHECKS]
+            state.setdefault("checkSequences", {})[new_head] = state[AFTER_UPDATE_CHECKS]
+        if code == 0 and AFTER_UPDATE_CANCEL in state:
+            record_unacquired_cancel(state, new_head, state[AFTER_UPDATE_CANCEL])
         return code
+
+
+def record_unacquired_cancel(state: dict[str, Any], head: str, ids: dict[str, int]) -> None:
+    """GitHub's records of a check on this head cancelled before any runner took it."""
+    job, run = str(ids["jobId"]), str(ids["runId"])
+
+    state.setdefault("checkRuns", {})[head] = [
+        {"id": int(job), "name": "checks", "status": "completed", "conclusion": "cancelled", "app": ACTIONS_APP},
+    ]
+    state.setdefault("jobs", {})[job] = {
+        "id": int(job),
+        "run_id": int(run),
+        "run_attempt": 1,
+        "runner_id": 0,
+        "steps": [],
+        "check_run_url": CHECK_RUN_URL.format(job=job),
+    }
+    state.setdefault("annotations", {})[job] = [{"annotation_level": "failure", "message": UNACQUIRED_MESSAGE}]
+    state.setdefault("runs", {})[run] = {
+        "id": int(run),
+        "run_attempt": 1,
+        "head_sha": head,
+        "path": CHECKS_WORKFLOW,
+        "event": "pull_request",
+    }
 
 
 def merge_base_into_head(remote: str, base: str, head: str) -> int:
