@@ -109,6 +109,7 @@ from shell_command import (
     GitCommand,
     expand_shell_command,
     find_script_index,
+    is_gh_help_call,
     join_directory,
     list_gh_command_readings,
     list_git_config_changes,
@@ -255,7 +256,7 @@ GITHUB_WRITE_REASON = (
 GH_PROGRAM = "gh"
 GH_PULL_REQUEST_MERGE = ["pr", "merge"]
 GH_API_COMMAND = "api"
-GH_OPEN_COMMANDS = frozenset({"browse", "completion", "help", "search", "status", "version"})
+GH_OPEN_COMMANDS = frozenset({"browse", "completion", "search", "status", "version"})
 GH_ALLOWED_SUBCOMMANDS = {
     "alias": frozenset({"delete", "list", "set"}),
     "auth": frozenset({"status", "token"}),
@@ -828,7 +829,7 @@ def is_github_write(call: CommandCall, moves_settings: bool) -> bool:
     """A gh call that changes a repository on GitHub directly, or may: see `reads_github_write`. Each way gh may
     read its command words counts."""
     is_gh = bool(call.argv) and os.path.basename(call.argv[0]) == GH_PROGRAM
-    readings = list_gh_command_readings(call.argv) if is_gh else []
+    readings = list_gh_command_readings(call.argv) if is_gh and not is_gh_help_call(call) else []
 
     return any(reads_github_write(call, reading, moves_settings) for reading in readings)
 
@@ -1790,7 +1791,7 @@ def is_branch_refspec(refspec: str, branch: str) -> bool:
 def is_pull_request_merge(call: CommandCall) -> bool:
     """`gh pr merge` in any way gh may read its command words, or a `gh api` request that merges or may."""
     name = os.path.basename(call.argv[0]) if call.argv else ""
-    readings = list_gh_command_readings(call.argv) if name == GH_PROGRAM else []
+    readings = list_gh_command_readings(call.argv) if name == GH_PROGRAM and not is_gh_help_call(call) else []
 
     return any(reads_pull_request_merge(call, reading) for reading in readings)
 
