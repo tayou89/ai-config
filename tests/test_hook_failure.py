@@ -51,6 +51,7 @@ JUDGMENT_PARTS = {
     "notes-place-hook.py": "_find_notes_place_reason",
     "plain-words-hook.py": "_make_output",
     "plan-reminder-hook.py": "_is_plan_file",
+    "question-log-hook.py": "_make_output",
     "recommendation-change-hook.py": "_make_output",
     "reply-language-hook.py": "_make_output",
     "session-notes-hook.py": "_copy_app_notes",

@@ -1,0 +1,85 @@
+#!/usr/bin/env python3
+"""Find the user's past answers before asking, and record an answer once its meaning is clear.
+
+Usage:
+  past-answers.py find <words> [--limit N]
+  past-answers.py add --target T --answer A --relation R --scope S --source SOURCE [--conditions C]
+
+The question log, every notes index's table rows, and memory are searched by
+shared words. A decision recorded with `add` is the only kind of match that
+may be acted on as given; the rest are leads whose source must be read.
+"""
+
+from __future__ import annotations
+
+import argparse
+import sys
+
+import question_log
+
+_DEFAULT_LIMIT = 8
+_FIND_COMMAND = "find"
+_ADD_COMMAND = "add"
+_FIND_MINIMUM_SCORE = 2
+_EXIT_INCOMPLETE = 3
+
+
+def main(arguments: list[str]) -> int:
+    parsed = _make_parser().parse_args(arguments)
+
+    if parsed.command == _FIND_COMMAND:
+        return _print_matches(" ".join(parsed.words), parsed.limit)
+    else:
+        question_log.add_decision(
+            parsed.target,
+            parsed.answer,
+            parsed.relation,
+            parsed.scope,
+            parsed.source,
+            parsed.conditions,
+        )
+        print("recorded")
+        return 0
+
+
+def _print_matches(text: str, limit: int) -> int:
+    search = question_log.find_matches(text, _FIND_MINIMUM_SCORE, limit)
+
+    for match in search.matches:
+        print(
+            f"[{match.source}] {match.date or 'undated'} score {match.score}: {match.terms} "
+            f"{question_log.mask_secrets(match.text)[:400]}\n  from {match.place}"
+        )
+    if search.failures:
+        print(f"search incomplete, so a missing answer is not no answer: {'; '.join(search.failures)}")
+        return _EXIT_INCOMPLETE
+    elif not search.matches:
+        print("no match (a search with other words may still find one)")
+        return 0
+    else:
+        return 0
+
+
+def _make_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(description="Find or record the user's past answers.")
+    commands = parser.add_subparsers(dest="command", required=True)
+    finder = commands.add_parser(_FIND_COMMAND)
+    adder = commands.add_parser(_ADD_COMMAND)
+
+    finder.add_argument("words", nargs="+")
+    finder.add_argument("--limit", type=int, default=_DEFAULT_LIMIT)
+    adder.add_argument("--target", required=True)
+    adder.add_argument("--answer", required=True, help="the user's words, quoted")
+    adder.add_argument("--relation", required=True, choices=question_log.RELATIONS)
+    adder.add_argument("--scope", required=True, choices=question_log.SCOPES)
+    adder.add_argument(
+        "--source",
+        required=True,
+        help="session or transcript and line where the user answered",
+    )
+    adder.add_argument("--conditions", default="")
+    return parser
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))

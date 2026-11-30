@@ -33,7 +33,7 @@ Skipping this step produces avoidable plan revisions when implementation surface
 
 ## 3a. Design Prerequisites Gate (mandatory)
 
-Before planning an implementation step, list the designs it depends on (module structure, data model, request/response and error contracts, authentication flow, non-functional targets such as response time, and, for a step that ships to users, the operations plan's logging, alerts, and rollback from product-planning "Operations readiness"), each with its status (approved, draft, missing) and the steps it gates, and show the list to the user whenever it changes. Plan the step only after those designs are approved, and propose a missing design as its own task first. Design the data model for the whole release scope before writing the first table, then build it incrementally: tables reference each other, and schema changes become the costliest to undo once real data exists. Work that depends on no pending design (tooling, scaffolding) may proceed in parallel when stated as such.
+Before planning an implementation step, list the designs it depends on (module structure, data model, request/response and error contracts, authentication flow, non-functional targets such as response time, and, for a step that ships to users, the operations plan's logging, alerts, and rollback from product-planning "Operations readiness"), each with its status (approved, draft, missing) and the steps it gates, and show the list to the user whenever it changes. Plan the step only after those designs are approved, separately or as part of an approved plan, and propose a missing design as its own task first. Design the data model for the whole release scope before writing the first table, then build it incrementally: tables reference each other, and schema changes become the costliest to undo once real data exists. Work that depends on no pending design (tooling, scaffolding) may proceed in parallel when stated as such.
 
 ## 3b. Agent Tooling Check
 
@@ -132,7 +132,7 @@ Before requesting plan approval, audit every diff block line-by-line against eve
 
 ## 7. Request Approval
 
-Show plan summary and wait for **explicit approval**, given in this session or relayed as `session-management` "Working alongside other sessions" describes. No implementation code before approval.
+Show plan summary and wait for **explicit approval**, given in this session or relayed as `session-management` "Working alongside other sessions" describes. No implementation code before approval. The plan lists the decisions left to the user, each rule change as one plain line, the prerequisite designs, and the `collaboration-core` "Tools and permissions" asks it needs; its approval covers the rest and those designs, and approval already given for the same plan stays valid (decision 2026-11-30).
 In a project whose rules adopt `milestone-delivery`, an approved milestone plan is the approval for the implementation steps inside it, under that skill's conditions.
 
 ## 8. After Approval
@@ -143,7 +143,7 @@ Plans are written at a point in time and may omit applicable rules. When executi
 
 ## 9. Mid-Implementation Changes
 
-**Design changes** (logic, API, architecture): write new version (v{N+1}), mark previous as SUPERSEDED, get approval.
+**Design changes** (logic, API, architecture): write new version (v{N+1}), mark previous as SUPERSEDED, and get approval only when the change leaves the approved goal or scope or adds a "Tools and permissions" ask; otherwise report it under "먼저 정한 것" (decision 2026-11-30).
 In a `milestone-delivery` project, a child-plan revision that stays inside the approved milestone scope and approved designs is recorded as a new version without a new approval; changing an approved design still needs approval.
 **Minor fixes** (params, typos, user-directed): inline edit in current version, no separate approval needed.
 **Plan-implementation gap**: If implementation surfaces 3+ unanticipated changes (cast additions, signature mismatches, narrowing requirements, type errors not predicted by plan) beyond plan scope, halt and re-evaluate the plan's feasibility assumptions before proceeding. Don't accumulate workarounds — each unplanned cast is a signal that the plan-time feasibility check missed something. Update the plan or switch alternatives based on actual implementation findings. Halt at once when one finding already shows the design is wrong; the count is for changes whose cause is not yet clear.
