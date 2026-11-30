@@ -348,6 +348,34 @@ class ModeGateTest(GuardTestCase):
         self.assertEqual((default.returncode, default.stdout, default.stderr), (0, "", ""))
 
 
+class GlobWordTest(GuardTestCase):
+    def test_a_glob_word_is_judged_by_the_folder_its_fixed_part_names(self) -> None:
+        """A glob's matches stay inside the folder before its pattern, so a copy from installed scripts and a search of
+        a project's files pass, while a glob that lands in installed settings is still refused (replay of 7 days of
+        commands by the shell function arguments task, handed over 2026-12-01)."""
+        config = self.world.config
+        temporary = self.world.temporary
+        awk = "awk 'length($0)>120 {print FILENAME}'"
+
+        self.check_commands(
+            [
+                (f"cp {config}/scripts/*.py {temporary}/proto/", PASS),
+                (f"{awk} src/a.ts scripts/staging/*", PASS),
+                (f"cd {self.world.root} && {awk} src/a.ts scripts/staging/*", PASS),
+                (f"cp a {config}/scripts/*", DENY),
+                (f"sed -i '' s/a/b/ {config}/rules/*.md", DENY),
+                (f"mv {temporary}/*.md {config}/rules/", DENY),
+                (f"{awk} {config}/skills/*/SKILL.md", ASK),
+            ]
+        )
+
+    def test_a_brace_or_hidden_part_still_hides_where_a_word_points(self) -> None:
+        config = self.world.config
+
+        self.assertNotEqual(self.bash(f"cp a {config}/{{rules,skills}}/*.md"), PASS)
+        self.assertNotEqual(self.bash(f'cp a "$UNSET_FOLDER"/{config.name}/scripts/*'), PASS)
+
+
 class SkillCommandTest(GuardTestCase):
     def test_a_command_a_skill_runs_as_it_loads_is_judged_and_says_it_cannot_ask(self) -> None:
         """No tool call shows a skill's load command, and Claude Code shows no dialog for it but blocks it on ask, so
