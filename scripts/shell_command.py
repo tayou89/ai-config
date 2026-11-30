@@ -23,7 +23,9 @@ import subprocess
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Callable, Optional
+from typing import Callable, Optional, TypeVar, Union
+
+_Value = TypeVar("_Value")
 
 
 GitAliasReader = Callable[[Optional[str], str], Optional[str]]
@@ -36,6 +38,10 @@ TEMP_FILE_MARK = "\x02"
 SPLIT_VARIABLE_MARK = "\x03"
 FIELD_BREAK = "\x04"
 DYNAMIC_PART_MARK = "\x05"
+ELEMENT_MARK = "\x06"
+EMPTY_LIST_MARK = "\x07"
+OPEN_COUNT_MARK = "\x08"
+FORWARDED_MARK = "\x0e"
 DYNAMIC_PLACEHOLDER = "${...}"
 UNKNOWN_TEXT_START = "$"
 HEREDOC_SUBSTITUTION_STARTS = ("$(", "`")
@@ -64,14 +70,97 @@ PIPE_OPERATORS = frozenset({"|", "|&"})
 REDIRECTION_PATTERN = re.compile(r"&>>|&>|\d*(?:<<<|<<-|<<|<>|<&|>&|>>|>\||<|>)")
 HEREDOC_OPERATORS = frozenset({"<<", "<<-"})
 FILE_WRITE_OPERATORS = frozenset({">", ">>", ">|", "&>", "&>>", "<>", ">&"})
+FILE_READ_OPERATORS = frozenset({"<", "<>"})
 DUPLICATION_OPERATOR = ">&"
 DUPLICATION_TARGET_PATTERN = re.compile(r"\d+-?|-")
 NULL_DEVICE_TARGETS = frozenset({"/dev/null", "/dev/stdout", "/dev/stderr"})
 HERE_STRING_OPERATOR = "<<<"
 NAME_PATTERN = re.compile(r"[A-Za-z_][A-Za-z0-9_]*")
 SPECIAL_PARAMETER_CHARACTERS = frozenset("0123456789@*#?$!-")
+POSITIONAL_FIRST_CHARACTERS = frozenset("123456789@*#")
+POSITIONAL_NAME_PATTERN = re.compile(r"[1-9][0-9]*|[@*#]")
+POSITIONAL_ALL = "@"
+POSITIONAL_JOINED = "*"
+POSITIONAL_COUNT = "#"
+FORWARD_ALL_PATTERN = re.compile(r'1\+"\$(?:@|\{@\})"')
+QUOTED_POSITIONAL_ALL = f"{VARIABLE_MARK}{POSITIONAL_ALL}{VARIABLE_MARK}"
+SPLIT_POSITIONAL_LISTS = frozenset(
+    {
+        f"{SPLIT_VARIABLE_MARK}{POSITIONAL_ALL}{SPLIT_VARIABLE_MARK}",
+        f"{SPLIT_VARIABLE_MARK}{POSITIONAL_JOINED}{SPLIT_VARIABLE_MARK}",
+    }
+)
+GLOB_CHARACTERS = frozenset("*?[")
+GLOB_PATTERN = re.compile(r"[*?\[]")
+EXPANDING_PATTERN = re.compile(r"[*?]|\[[^\]]+\]|\{[^{}]*(?:,|\.\.)[^{}]*\}")
+FIELD_SEPARATOR_VARIABLE = "IFS"
+POSITIONAL_ARRAY_NAME = "argv"
+POSITIONAL_ASSIGNMENT_PATTERN = re.compile(r"^(?:argv(?:\[[^\]]*\])?|[0-9]+)\+?=")
+FUNCTION_HEADER_PATTERN = re.compile(r"\([ \t]*\)")
+MAX_REPEATED_ROUNDS = 8
+IF_WORD = "if"
+THEN_WORD = "then"
+ELIF_WORD = "elif"
+ELSE_WORD = "else"
+FI_WORD = "fi"
+DO_WORD = "do"
+DONE_WORD = "done"
+MAX_FOLDER_CANDIDATES = 8
+CASE_WORD = "case"
+IN_WORD = "in"
+CASE_HEADER_LENGTH = 3
+ESAC_WORD = "esac"
+GROUP_OPEN = "{"
+GROUP_CLOSE = "}"
+ARM_END = ";;"
+CONDITION_LOOP_WORDS = frozenset({"while", "until"})
+LIST_LOOP_WORDS = frozenset({"for", "select"})
+STRUCTURE_WORDS = CONDITION_LOOP_WORDS | {
+    IF_WORD,
+    THEN_WORD,
+    ELIF_WORD,
+    ELSE_WORD,
+    FI_WORD,
+    DO_WORD,
+    DONE_WORD,
+    ESAC_WORD,
+    GROUP_OPEN,
+    GROUP_CLOSE,
+}
+HEADER_OPENERS = LIST_LOOP_WORDS | {CASE_WORD}
+CASE_ARM_ENDS = frozenset({ARM_END, ";&", ";;&"})
+AND_OPERATOR = "&&"
+AND_OR_OPERATORS = frozenset({AND_OPERATOR, "||"})
+DO_STOPS = frozenset({DO_WORD})
+DONE_STOPS = frozenset({DONE_WORD})
+THEN_STOPS = frozenset({THEN_WORD})
+ARM_STOPS = frozenset({ELIF_WORD, ELSE_WORD, FI_WORD})
+FI_STOPS = frozenset({FI_WORD})
+CASE_STOPS = frozenset({ESAC_WORD, ARM_END})
+GROUP_STOPS = frozenset({GROUP_CLOSE})
+TRAP_NAME = "trap"
+TRAP_RESET_WORDS = frozenset({"-", ""})
+DECLARATION_NAMES = frozenset({"local", "typeset", "declare", "integer", "float", "readonly", "export"})
+LOCAL_DECLARATION_NAMES = frozenset({"local", "typeset", "declare", "integer", "float"})
+NUMBER_DECLARATION_NAMES = frozenset({"integer", "float"})
+VALUE_KEEPING_DECLARATIONS = frozenset({"export", "readonly"})
+LITERAL_DECLARATION_LETTERS = frozenset("rxg")
+LISTING_DECLARATION_LETTERS = frozenset("pfF")
+GLOBAL_DECLARATION_LETTER = "g"
+LOCAL_NAME = "local"
+CURRENT_SHELL_WRAPPERS = frozenset({"builtin", "command", "noglob", "nocorrect", "time"})
+FUNCTION_WRAPPERS = frozenset({"noglob", "nocorrect", "time"})
+LOOP_EXIT_NAMES = frozenset({"break", "continue"})
+RETURN_NAME = "return"
+REFERENCE_DECLARATION_LETTER = "n"
+NAME_REFERENCE_KEY = f"{VARIABLE_MARK}name-reference"
+SHIFT_NAME = "shift"
+ZPARSEOPTS_NAME = "zparseopts"
+SET_NAME = "set"
 ASSIGNMENT_PATTERN = re.compile(r"^([A-Za-z_][A-Za-z0-9_]*)\+?=")
-MARKED_VARIABLE_PATTERN = re.compile(f"([{VARIABLE_MARK}{SPLIT_VARIABLE_MARK}])([A-Za-z_][A-Za-z0-9_]*)\\1")
+MARKED_VARIABLE_PATTERN = re.compile(
+    f"([{VARIABLE_MARK}{SPLIT_VARIABLE_MARK}])([A-Za-z_][A-Za-z0-9_]*|[1-9][0-9]*|[@*#])\\1",
+)
 FIELD_SEPARATOR_PATTERN = re.compile(r"[ \t\n]+")
 ANSI_C_ESCAPES = {
     "n": "\n",
@@ -94,9 +183,13 @@ FUNCTION_START_PATTERN = re.compile(
     r"^(?:function\s+([^\s()]+)\s*(?:\(\))?|([^\s()]+)\s*\(\))\s*(\{)?\s*$"
 )
 FUNCTION_END_PATTERN = re.compile(r"^\}\s*$")
+FUNCTION_DEFINITION_PATTERN = re.compile(
+    r"(?:function[ \t]+([A-Za-z_][A-Za-z0-9_.:-]*)(?:[ \t]*\([ \t]*\))?|([A-Za-z_][A-Za-z0-9_.:-]*)[ \t]*\([ \t]*\))\s*\{(?=\s)"
+)
 SHELL_NAMES = frozenset({"sh", "bash", "zsh", "dash", "ksh", "mksh", "ash", "fish"})
 SHELL_OPTIONS_WITH_ARGUMENT = frozenset({"--rcfile", "--init-file"})
 PYTHON_PATTERN = re.compile(r"^python(?:\d+(?:\.\d+)?)?(?:\.exe)?$")
+_PYTHON_FLAG_PATTERN = re.compile(r"-[bBdEhiIOPqRsSuvVx]+")
 GIT_EXECUTABLES = frozenset({"git", "git.exe", "hub"})
 GIT_OPTIONS_WITH_ARGUMENT = frozenset({
     "--git-dir",
@@ -137,7 +230,9 @@ GIT_REBASE_EXEC_OPTIONS = frozenset({"-x", "--exec"})
 RESERVED_LEADING_WORDS = frozenset({"if", "then", "elif", "else", "while", "until", "do", "!", "{", "coproc"})
 RESERVED_CLOSING_WORDS = frozenset({"fi", "done", "esac", "}", "]]"})
 FUNCTION_KEYWORDS = frozenset({"function"})
+COMMAND_START_WORDS = RESERVED_LEADING_WORDS | RESERVED_CLOSING_WORDS
 OPTION_END = "--"
+SET_OPTION_END_WORDS = frozenset({OPTION_END, "-"})
 SUDO_OPTIONS_WITH_ARGUMENT = frozenset({
     "-u", "-g", "-h", "-p", "-C", "-D", "-R", "-T", "-U", "-r", "-t",
     "--user", "--group", "--host", "--prompt", "--close-from", "--chdir",
@@ -508,15 +603,25 @@ class GhAliasReadError(Exception):
 
 @dataclass
 class Word:
+    """`open_count`: the word may become any number of words when the line runs, as an unquoted `$(...)`, glob, or
+    brace expansion may, or a `"$@"` joined to other text."""
+
     text: str
     quoted: bool
     unquoted_prefix: str
+    open_count: bool = False
 
 
 @dataclass
 class SimpleCommand:
     """One command of a line; `subshells` names the subshells it runs in, outermost first, so the expander can undo
-    a `cd` made inside one when the line leaves it, as the shell does."""
+    a `cd` made inside one when the line leaves it, as the shell does. `ends_case_arm` marks the last command of a
+    `case` arm, `forgets_positional` the name of a function whose body is not a `{ }` group, and
+    `first_command_index` where the commands its substitutions run start among the line's commands.
+    `and_or` is the `&&` or `||` a command follows, by which the status of the commands before it decides whether
+    it runs, and `level` the subshells its list runs in, leaving out the one a pipe adds; `feeds_pipe` marks a part
+    before `|`, and `ends_pipe_apart` the last part of a pipe that bash and sh run in a subshell, either of which
+    puts a compound command it opens or closes in a subshell."""
 
     words: list[Word] = field(default_factory=list)
     heredocs: list[Word] = field(default_factory=list)
@@ -524,6 +629,14 @@ class SimpleCommand:
     piped_from: SimpleCommand | None = None
     redirections: list[_FileRedirection] = field(default_factory=list)
     subshells: tuple[int, ...] = ()
+    function_definition: _FunctionDefinition | None = None
+    ends_case_arm: bool = False
+    forgets_positional: bool = False
+    first_command_index: int | None = None
+    and_or: str = ""
+    level: tuple[int, ...] = ()
+    feeds_pipe: bool = False
+    ends_pipe_apart: bool = False
 
 
 @dataclass
@@ -535,10 +648,20 @@ class CommandCall:
     wrappers, with an empty text for any other program's output; a
     redirection target is "" when the line gives none, and `hides_stdin`
     says part of that text is known only when the line runs.
+    `input_files` holds the files its `<` redirections feed to its input.
     `dynamic_words` and `dynamic_write_targets` hold the positions in
     `argv` and `write_targets` of words known only when the line runs
     (a command substitution, a variable the line or the environment does
     not set), whose text holds `${...}` or the variable's name.
+    `rereads_text` marks a call read from text already read once: a
+    loop's later round, a recursion, a function's later call, or a trap
+    at the line's end, so a check that matches calls to places in the
+    line counts each place once. `forwarded_words` holds the positions
+    of words whose text came, at least in part, through `$1`, `"$@"`,
+    or `$*`, so one word written in the line may reach several calls.
+    `cwd_candidates` holds, while the expander reads the line, the folders
+    a call may run in when the path the line takes decides it; the calls
+    the expander returns have each of those folders as `cwd` instead.
     """
 
     argv: list[str]
@@ -548,10 +671,14 @@ class CommandCall:
     unknown_arguments: bool
     origin: str
     write_targets: list[str] = field(default_factory=list)
+    input_files: list[str] = field(default_factory=list)
     stdin_texts: list[str] = field(default_factory=list)
     hides_stdin: bool = False
     dynamic_words: frozenset[int] = frozenset()
     dynamic_write_targets: frozenset[int] = frozenset()
+    rereads_text: bool = False
+    forwarded_words: frozenset[int] = frozenset()
+    cwd_candidates: tuple[str, ...] = ()
 
     @property
     def writes_file(self) -> bool:
@@ -629,11 +756,13 @@ class _FileRedirection:
 
 
 @dataclass
-class _SubshellEntry:
-    """The folder and variables a subshell started with, which the line gets back when the subshell ends."""
+class _FunctionDefinition:
+    """A function a line defines, `name() { body; } > file`, whose body runs only when the line calls it, with the
+    redirections after it applying to each call."""
 
-    cwd: str | None
-    variables: dict[str, _Argument]
+    name: str
+    body: str
+    redirections: list[_FileRedirection] = field(default_factory=list)
 
 
 @dataclass
@@ -646,10 +775,73 @@ class _PendingHeredoc:
 
 @dataclass
 class _Argument:
+    """`count_known`: the word stands for exactly one word, so the words after it keep their positions. `attributed`:
+    a declaration such as `local -l` or `integer` gave the variable an attribute that changes the text later
+    assignments give it, so those are known only when the line runs. `forwarded`: the text came, at least in part,
+    from `$1`, `"$@"`, or `$*`, so one word written in the line may reach several calls this way."""
+
     text: str
     quoted: bool
     dynamic: bool
     unquoted_prefix: str
+    count_known: bool = True
+    attributed: bool = False
+    forwarded: bool = False
+
+
+@dataclass
+class _PositionalParameters:
+    """The words `$1`, `$2`, and `"$@"` stand for in a function, a script, or `sh -c` text; None where they are known
+    only when the line runs: at the top of the line, in a command `find -exec` or `xargs` adds words to, and after a
+    `shift` or `set` that may or may not run. `open_tail` says more words known only when the line runs may follow
+    `words`, as after an unquoted `$(...)` or glob, which may stand for any number of words."""
+
+    words: list[_Argument] | None = None
+    open_tail: bool = False
+
+    def forget(self) -> None:
+        self.words = None
+        self.open_tail = False
+
+    def copy(self) -> _PositionalParameters:
+        return _PositionalParameters(None if self.words is None else list(self.words), self.open_tail)
+
+    def substitute(self, name: str, quoted: bool, splits: bool) -> str:
+        """The text `$name` becomes, marked as a variable's value is; `"$@"` in a command word gives a field for each
+        word, an empty one kept, and no word at all when there are none. A part known only when the line runs is
+        marked as one that may stand for any number of words where the shell splits it."""
+        words = self.words
+        opens = OPEN_COUNT_MARK if splits and (not quoted or name == POSITIONAL_ALL) else ""
+
+        if words is None:
+            return opens + UNKNOWN_MARK
+        elif name == POSITIONAL_COUNT:
+            return UNKNOWN_MARK if self.open_tail else str(len(words))
+        elif name == POSITIONAL_ALL and quoted and splits:
+            elements = [ELEMENT_MARK + _place_value(word, False) for word in words]
+            tail = [ELEMENT_MARK + OPEN_COUNT_MARK + UNKNOWN_MARK] if self.open_tail else []
+
+            return FIELD_BREAK.join([*elements, *tail]) or EMPTY_LIST_MARK
+        elif name in (POSITIONAL_ALL, POSITIONAL_JOINED):
+            return opens + UNKNOWN_MARK if self.open_tail else self._join_words(words, splits and not quoted)
+        elif int(name) > len(words) and self.open_tail:
+            return opens + UNKNOWN_MARK
+        else:
+            return _place_value(self._read_word(words, int(name)), splits and not quoted)
+
+    @staticmethod
+    def _join_words(words: list[_Argument], splits: bool) -> str:
+        if splits:
+            return FIELD_BREAK.join(_place_value(word, True) for word in words)
+        else:
+            joined = " ".join(word.text for word in words)
+            dynamic = any(word.dynamic for word in words)
+
+            return _place_value(_Argument(joined, False, dynamic, joined, forwarded=bool(words)), False)
+
+    @staticmethod
+    def _read_word(words: list[_Argument], number: int) -> _Argument:
+        return words[number - 1] if number <= len(words) else _make_literal_argument("")
 
 
 @dataclass
@@ -663,6 +855,25 @@ class _ExpansionState:
     unknown_arguments: bool
     environment: Mapping[str, str]
     command_variables: dict[str, _Argument] = field(default_factory=dict)
+    functions: dict[str, tuple[_FunctionDefinition, ...]] = field(default_factory=dict)
+    positional: _PositionalParameters = field(default_factory=_PositionalParameters)
+    local_names: set[str] | None = None
+    running_functions: frozenset[str] = frozenset()
+    recursed: frozenset[str] = frozenset()
+    last_part_in_subshell: bool = False
+    cwd_candidates: tuple[str, ...] = ()
+
+    def take_folder(self, other: _ExpansionState) -> None:
+        """Move to the folder, or the folders, another state of the same shell reached."""
+        self.cwd = other.cwd
+        self.cwd_candidates = other.cwd_candidates
+
+    def move_into(self, path: str) -> None:
+        """`cd` to a path the line gives from each folder the shell may be in."""
+        moved = list(dict.fromkeys(join_directory(folder, path) for folder in _list_folders(self) or [None]))
+        known = tuple(folder for folder in moved if folder is not None)
+
+        self.cwd, self.cwd_candidates = (moved[0], ()) if len(moved) == 1 else (None, known)
 
     def enter(self, origin: str, name: str) -> _ExpansionState:
         if self.depth >= MAX_EXPANSION_DEPTH:
@@ -676,12 +887,306 @@ class _ExpansionState:
                 origin=combined_origin,
             )
 
-    def enter_process(self, origin: str, name: str) -> _ExpansionState:
-        """Enter a program another process runs, such as `sh -c`, whose variables and aliases do not come back."""
+    def enter_process(self, origin: str, name: str, last_part_in_subshell: bool = True) -> _ExpansionState:
+        """Enter a program another process runs, such as `sh -c`, whose variables and aliases do not come back;
+        `last_part_in_subshell` says its shell runs the last part of a pipe in a subshell, as bash and sh do."""
         child = self.enter(origin, name)
         variables = {**self.variables, **self.command_variables}
 
-        return dataclasses.replace(child, variables=variables, aliases=dict(self.aliases), command_variables={})
+        return dataclasses.replace(
+            child,
+            variables=variables,
+            aliases=dict(self.aliases),
+            command_variables={},
+            functions=dict(self.functions),
+            positional=_PositionalParameters(),
+            local_names=None,
+            last_part_in_subshell=last_part_in_subshell,
+        )
+
+    def assign(self, name: str, value: _Argument) -> None:
+        """Set a variable, whose value an attribute a declaration gave it, as `local -l` does, makes known only when
+        the line runs."""
+        current = self.variables.get(name)
+
+        self.variables[name] = _make_attributed_argument() if current is not None and current.attributed else value
+
+    def bind_positional(self, words: Sequence[_Argument]) -> _ExpansionState:
+        """The same shell with `$1`, `$2`, and `"$@"` standing for `words`, which stay unknown in a command `find
+        -exec` or `xargs` runs, since those add words only when the line runs; from a word that may stand for any
+        number of words, such as an unquoted `$(...)`, on, they are known only when the line runs too."""
+        exact = [
+            dataclasses.replace(word, forwarded=True)
+            for word in itertools.takewhile(lambda word: word.count_known, words)
+        ]
+        known = _PositionalParameters(exact, len(exact) < len(words))
+
+        return dataclasses.replace(self, positional=_PositionalParameters() if self.unknown_arguments else known)
+
+    def take_snapshot(self) -> _ShellSnapshot:
+        return _ShellSnapshot(
+            self.cwd,
+            dict(self.variables),
+            dict(self.functions),
+            self.positional.copy(),
+            self.cwd_candidates,
+        )
+
+    def restore(self, snapshot: _ShellSnapshot) -> None:
+        """Put a state back in place, since the states of one shell share their variables, functions, and words."""
+        self.cwd = snapshot.cwd
+        self.cwd_candidates = snapshot.cwd_candidates
+        self.variables.clear()
+        self.variables.update(snapshot.variables)
+        self.functions.clear()
+        self.functions.update(snapshot.functions)
+        self.positional.words = snapshot.positional.copy().words
+        self.positional.open_tail = snapshot.positional.open_tail
+
+
+@dataclass
+class _ShellSnapshot:
+    """What commands change in the shell they run in, put back when a subshell ends and joined where the shell may
+    take different paths, such as the arms of an `if` or the rounds of a loop; `cwd_candidates` holds the folders
+    the shell may be in when those paths leave it in different ones."""
+
+    cwd: str | None
+    variables: dict[str, _Argument]
+    functions: dict[str, tuple[_FunctionDefinition, ...]]
+    positional: _PositionalParameters
+    cwd_candidates: tuple[str, ...] = ()
+
+    def join(self, other: _ShellSnapshot) -> _ShellSnapshot:
+        """A value both states agree on stays, any other is known only when the line runs, and a function keeps every
+        body either state gives it."""
+        names = [*self.variables, *(name for name in other.variables if name not in self.variables)]
+        function_names = [*self.functions, *(name for name in other.functions if name not in self.functions)]
+        variables = {name: _join_values(self.variables.get(name), other.variables.get(name)) for name in names}
+        functions = {
+            name: _merge_definitions(self.functions.get(name, ()), other.functions.get(name, ()))
+            for name in function_names
+        }
+        positional = self.positional.copy() if self.positional == other.positional else _PositionalParameters()
+        cwd, candidates = _join_folders(self, other)
+
+        return _ShellSnapshot(cwd, variables, functions, positional, candidates)
+
+    def overlay(self, before: _ShellSnapshot, after: _ShellSnapshot) -> _ShellSnapshot:
+        """This state with what another path of the shell changed, going from `before` to `after`, in place of its own
+        values, so a join with it leaves the values that path changed known only when the line runs."""
+        moved = (after.cwd, after.cwd_candidates) != (before.cwd, before.cwd_candidates)
+        cwd, candidates = (after.cwd, after.cwd_candidates) if moved else (self.cwd, self.cwd_candidates)
+        variables = _overlay_changes(self.variables, before.variables, after.variables)
+        functions = _overlay_changes(self.functions, before.functions, after.functions)
+
+        return _ShellSnapshot(cwd, variables, functions, self.positional.copy(), candidates)
+
+
+@dataclass
+class _PendingTrap:
+    """A trap the line sets, with the join of every state the shell it was set in passes through after setting it,
+    any of which a signal may find."""
+
+    text: str
+    state: _ExpansionState
+    reached: _ShellSnapshot
+
+
+@dataclass
+class _Loop:
+    """`while`, `until`, `for`, or `select`: `head` is the condition or the word list read before each round, and
+    `level` the subshells the loop runs in."""
+
+    head: list[_Node]
+    body: list[_Node]
+    level: tuple[int, ...]
+
+
+@dataclass
+class _Branches:
+    """An `if` with its `elif` arms, each condition running when the ones before it fail."""
+
+    arms: list[tuple[list[_Node], list[_Node]]]
+    otherwise: list[_Node] | None
+    level: tuple[int, ...]
+
+
+@dataclass
+class _Case:
+    """A `case`, whose arms may run one, none, or one after another; also commands whose order the hook cannot
+    tell."""
+
+    head: list[_Node]
+    arms: list[list[_Node]]
+    level: tuple[int, ...]
+
+
+@dataclass
+class _Group:
+    """A `{ }` group, or a compound command that is a part of a pipe, which with `in_subshell` runs in a subshell, so
+    the state its commands leave is put back after it."""
+
+    body: list[_Node]
+    in_subshell: bool
+
+
+@dataclass
+class _AndOr:
+    """Commands joined by `&&` and `||`: `first` always runs, and each later part runs after `&&` when the list
+    before it succeeded and after `||` when it failed; a part holds the rest of a pipe it starts."""
+
+    first: list[_Node]
+    rest: list[tuple[str, list[_Node]]]
+    level: tuple[int, ...]
+
+
+_Node = Union[SimpleCommand, _Loop, _Branches, _Case, _Group, _AndOr]
+
+
+@dataclass
+class _StructureToken:
+    """A reserved word of a compound command, `;;` ending a `case` arm, or, with no word, the command itself;
+    `and_or` holds, on the first token of a command, the `&&` or `||` it follows, and `trailing` marks a `}` after
+    a command's other words, which zsh reads as closing a group."""
+
+    word: str
+    command: SimpleCommand
+    and_or: str = ""
+    trailing: bool = False
+
+
+class _StructureError(Exception):
+    """Raised when a line's reserved words do not pair up as the hook reads them."""
+
+
+class _StructureReader:
+    """Group a line's commands into the loops, `if` arms, and `case` arms their reserved words make, so each can be
+    read as often, and from the states, the shell may run it with."""
+
+    def __init__(self, commands: list[SimpleCommand]) -> None:
+        self._tokens = [token for command in commands for token in _list_structure_tokens(command)]
+        self._index = 0
+
+    def read(self) -> list[_Node]:
+        return self._read_list(frozenset())
+
+    def _read_list(self, stops: frozenset[str]) -> list[_Node]:
+        """`;;` outside a `case`, and a `}` after a command's words outside a group, which bash reads as a word, end
+        nothing."""
+        nodes: list[_Node] = []
+
+        while self._index < len(self._tokens) and self._tokens[self._index].word not in stops:
+            token = self._tokens[self._index]
+
+            self._index += 1
+            if token.word != ARM_END and not token.trailing:
+                _add_to_list(nodes, token, self._read_node(token))
+        if stops and self._index >= len(self._tokens):
+            raise _StructureError(f"no {' or '.join(sorted(stops))} to end a compound command")
+        else:
+            return nodes
+
+    def _read_node(self, token: _StructureToken) -> _Node:
+        if not token.word:
+            return token.command
+        elif token.word in CONDITION_LOOP_WORDS:
+            return self._read_loop([], token.command)
+        elif token.word in LIST_LOOP_WORDS:
+            return self._read_loop([self._take_command()], token.command)
+        elif token.word == IF_WORD:
+            return self._read_branches(token.command)
+        elif token.word == CASE_WORD:
+            return self._read_case(token.command)
+        elif token.word == GROUP_OPEN:
+            return self._read_group(token.command)
+        else:
+            raise _StructureError(f"{token.word} outside the compound command it ends")
+
+    def _read_loop(self, head: list[_Node], opener: SimpleCommand) -> _Node:
+        condition = self._read_list(DO_STOPS)
+
+        self._expect(DO_WORD)
+        body = self._read_list(DONE_STOPS)
+        closer = self._expect(DONE_WORD)
+
+        return _place_in_pipe(_Loop([*head, *condition], body, opener.subshells), opener, closer)
+
+    def _read_branches(self, opener: SimpleCommand) -> _Node:
+        arms: list[tuple[list[_Node], list[_Node]]] = []
+        ending = _StructureToken(ELIF_WORD, opener)
+
+        while ending.word == ELIF_WORD:
+            condition = self._read_list(THEN_STOPS)
+
+            self._expect(THEN_WORD)
+            arms.append((condition, self._read_list(ARM_STOPS)))
+            ending = self._take_token()
+        if ending.word == ELSE_WORD:
+            otherwise: list[_Node] | None = self._read_list(FI_STOPS)
+            closer = self._expect(FI_WORD)
+        else:
+            otherwise = None
+            closer = ending.command
+        return _place_in_pipe(_Branches(arms, otherwise, opener.subshells), opener, closer)
+
+    def _read_case(self, opener: SimpleCommand) -> _Node:
+        head: list[_Node] = [self._take_command()]
+        arms: list[list[_Node]] = []
+        ending = _StructureToken(ARM_END, opener)
+
+        while ending.word == ARM_END:
+            arms.append(self._read_list(CASE_STOPS))
+            ending = self._take_token()
+        return _place_in_pipe(_Case(head, arms, opener.subshells), opener, ending.command)
+
+    def _read_group(self, opener: SimpleCommand) -> _Group:
+        body = self._read_list(GROUP_STOPS)
+        closer = self._expect(GROUP_CLOSE)
+
+        return _Group(body, opener.ends_pipe_apart or closer.feeds_pipe)
+
+    def _take_command(self) -> SimpleCommand:
+        token = self._tokens[self._index] if self._index < len(self._tokens) else None
+
+        if token is None or token.word:
+            raise _StructureError("a compound command without its first command")
+        else:
+            self._index += 1
+            return token.command
+
+    def _take_token(self) -> _StructureToken:
+        token = self._tokens[self._index]
+
+        self._index += 1
+        return token
+
+    def _expect(self, word: str) -> SimpleCommand:
+        """The command holding the reserved word the compound command needs next."""
+        token = self._take_token()
+
+        if token.word != word:
+            raise _StructureError(f"no {word} where the compound command needs one")
+        else:
+            return token.command
+
+
+@dataclass
+class _SubshellTracker:
+    """The subshells the commands read so far run in, each with the state it started with."""
+
+    current: tuple[int, ...] = ()
+    entered: dict[int, _ShellSnapshot] = field(default_factory=dict)
+
+    def move(self, following: tuple[int, ...], state: _ExpansionState) -> None:
+        """Leave the subshells the next command does not run in, getting their starting state back, then enter the
+        ones it does."""
+        for number in reversed([number for number in self.current if number not in following]):
+            state.restore(self.entered.pop(number))
+        if any(number not in self.entered for number in following):
+            snapshot = state.take_snapshot()
+
+            self.entered.update({number: snapshot for number in following if number not in self.entered})
+        self.current = following
 
 
 class _Lexer:
@@ -694,6 +1199,9 @@ class _Lexer:
         self._commands: list[SimpleCommand] = []
         self._pending_heredocs: list[_PendingHeredoc] = []
         self._subshells: list[int] = []
+        self._open_count = False
+        self._open_cases = 0
+        self._pattern_due = False
 
     def parse(self) -> list[SimpleCommand]:
         self._parse_sequence("")
@@ -720,6 +1228,8 @@ class _Lexer:
     def _parse_next(self, current: SimpleCommand) -> SimpleCommand:
         character = self._text[self._index]
 
+        if current.first_command_index is None:
+            current.first_command_index = len(self._commands)
         if character in " \t":
             self._index += 1
             return current
@@ -730,13 +1240,20 @@ class _Lexer:
             self._index += 1
             self._finish(current)
             self._read_heredoc_bodies()
-            return SimpleCommand()
+            return _start_after_line_break(current)
         elif character == "#":
             self._skip_comment()
             return current
+        elif self._pattern_due and not self._is_at_case_end():
+            return self._read_case_pattern(current)
         elif self._text.startswith("((", self._index) and not current.words:
             self._skip_balanced_parentheses()
             return current
+        elif character == "(" and self._is_at_function_header(current):
+            self._index = self._text.index(")", self._index) + 1
+            current.forgets_positional = True
+            self._finish(current)
+            return SimpleCommand()
         elif character == "(":
             self._index += 1
             self._finish(current)
@@ -754,17 +1271,153 @@ class _Lexer:
             return current
         elif character in ";&|":
             return self._read_operator(current)
+        elif self._is_at_function_definition(current):
+            return self._read_function_definition(current)
         else:
             current.words.append(self._read_word())
+            self._note_case_word(current)
             return current
 
+    def _note_case_word(self, current: SimpleCommand) -> None:
+        """`case word in` makes the words up to the next `)` a pattern, and an `esac` that starts a command closes the
+        innermost `case`."""
+        rest = [None if word.quoted else word.text for word in current.words[_count_reserved_words(current.words) :]]
+        last = current.words[-1]
+
+        if len(rest) == CASE_HEADER_LENGTH and rest[0] == CASE_WORD and rest[-1] == IN_WORD:
+            self._open_cases += 1
+            self._pattern_due = True
+        elif not rest and self._open_cases and not last.quoted and last.text == ESAC_WORD:
+            self._open_cases -= 1
+            self._pattern_due = False
+
+    def _is_at_case_end(self) -> bool:
+        end = self._index + len(ESAC_WORD)
+
+        return self._text.startswith(ESAC_WORD, self._index) and (
+            end == len(self._text) or self._text[end] in WORD_BREAK_CHARACTERS
+        )
+
+    def _read_case_pattern(self, current: SimpleCommand) -> SimpleCommand:
+        """The words of a `case` pattern, up to its `)`, are matched rather than run, so they make no command, while
+        the commands a substitution in one runs stay among the line's commands."""
+        self._finish(current)
+        self._pattern_due = False
+        if self._text.startswith("(", self._index):
+            self._index += 1
+        while self._index < len(self._text) and self._text[self._index] != ")":
+            if self._is_word_break():
+                self._index += 1
+            else:
+                self._read_word()
+        self._index += 1
+        return SimpleCommand()
+
     def _finish(self, command: SimpleCommand) -> None:
-        if command.words or command.heredocs or command.here_strings or command.redirections:
+        has_content = command.words or command.heredocs or command.here_strings or command.redirections
+
+        if has_content or command.function_definition:
             ends_pipe = self._last_part_in_subshell and command.piped_from is not None
             pipe_subshell = (self._take_subshell_number(),) if ends_pipe else ()
 
             command.subshells = (*self._subshells, *pipe_subshell)
+            command.level = tuple(self._subshells)
+            command.ends_pipe_apart = ends_pipe
+            if command.function_definition:
+                command.function_definition.redirections = command.redirections
+            self._split_reserved_words(command)
             self._commands.append(command)
+
+    def _split_reserved_words(self, command: SimpleCommand) -> None:
+        """The commands a substitution in a command runs come before it but after its leading reserved words, as
+        `else` in `else echo $(git x)`, so those words become a command of their own ahead of them, keeping whether
+        the `&&` or `||` before the command or that it ends a pipe, which then holds for the compound command they
+        open."""
+        start = command.first_command_index
+        count = _count_reserved_words(command.words)
+
+        if start is not None and start < len(self._commands) and 0 < count < len(command.words):
+            reserved = SimpleCommand(
+                words=command.words[:count],
+                subshells=tuple(self._subshells),
+                and_or=command.and_or,
+                level=tuple(self._subshells),
+                ends_pipe_apart=command.ends_pipe_apart,
+            )
+
+            self._commands.insert(start, reserved)
+            command.words = command.words[count:]
+            command.and_or = ""
+
+    def _read_function_definition(self, current: SimpleCommand) -> SimpleCommand:
+        """Keep `name() { body; }` as a definition whose body runs at each call, ending the reserved words before it,
+        such as `then`, as a command of their own; the definition gathers the redirections after it, and one that
+        starts the command stays after the `&&`, `||`, or `|` before it. A body this reading cannot close is read
+        word by word as before."""
+        match = FUNCTION_DEFINITION_PATTERN.match(self._text, self._index)
+        body_start = match.end() if match else self._index
+        body_end = self._find_function_body_end(body_start)
+
+        if match and body_end is not None:
+            definition = _FunctionDefinition(match.group(1) or match.group(2), self._text[body_start:body_end])
+
+            self._index = body_end + 1
+            self._finish(current)
+            return SimpleCommand(
+                function_definition=definition,
+                piped_from=None if current.words else current.piped_from,
+                and_or="" if current.words else current.and_or,
+            )
+        else:
+            current.words.append(self._read_word())
+            return current
+
+    def _find_function_body_end(self, start: int) -> int | None:
+        """Where the `}` closing a function body is: one that starts a command and closes no `{` group the body
+        opens. None when the line ends first or a here-document of the body is still to read after it."""
+        lexer = _Lexer(self._text)
+        current = SimpleCommand()
+        depth = 0
+
+        lexer._index = start
+        while lexer._index < len(lexer._text):
+            if lexer._is_at_reserved_brace(current, GROUP_CLOSE):
+                if depth == 0:
+                    return None if lexer._pending_heredocs else lexer._index
+                else:
+                    depth -= 1
+                    lexer._index += 1
+            elif lexer._is_at_reserved_brace(current, GROUP_OPEN):
+                depth += 1
+                lexer._index += 1
+            else:
+                current = lexer._parse_next(current)
+        return None
+
+    def _is_at_function_definition(self, current: SimpleCommand) -> bool:
+        """A definition starts a command; one read while a here-document waits for its body is left to the word
+        reading, since the body lines that follow belong to that here-document."""
+        starts_command = _count_reserved_words(current.words) == len(current.words) and not self._pending_heredocs
+
+        return starts_command and bool(FUNCTION_DEFINITION_PATTERN.match(self._text, self._index))
+
+    def _is_at_function_header(self, current: SimpleCommand) -> bool:
+        """`name()` before a body that is not a `{ }` group, as `name() ( body )`, which this reading does not keep
+        as a definition."""
+        rest = current.words[_count_reserved_words(current.words) :]
+        names = [word for word in rest if word.text not in FUNCTION_KEYWORDS]
+        is_name = len(names) == 1 and not names[0].quoted and "=" not in names[0].text
+
+        return is_name and bool(FUNCTION_HEADER_PATTERN.match(self._text, self._index))
+
+    def _is_at_reserved_brace(self, current: SimpleCommand, brace: str) -> bool:
+        """`{` and `}` are reserved words only where a command starts, which is also right after another reserved
+        word such as `then` or `fi`."""
+        following = self._text[self._index + 1 : self._index + 2]
+        starts_command = all(not word.quoted and word.text in COMMAND_START_WORDS for word in current.words)
+        is_word = not following or following in WORD_BREAK_CHARACTERS
+
+        return starts_command and is_word and self._text.startswith(brace, self._index)
 
     def _parse_subshell(self) -> None:
         self._subshells.append(self._take_subshell_number())
@@ -784,14 +1437,22 @@ class _Lexer:
         return next(_SUBSHELL_NUMBERS)
 
     def _read_operator(self, current: SimpleCommand) -> SimpleCommand:
+        """A command after `&&` or `||` runs by the status of the commands before it; a part before `|`, a function
+        definition too, runs in a subshell of its own."""
         operator = next(item for item in OPERATORS if self._text.startswith(item, self._index))
-        following = SimpleCommand()
+        is_pipe = operator in PIPE_OPERATORS
+        following = SimpleCommand(and_or=operator if operator in AND_OR_OPERATORS else "")
 
         self._index += len(operator)
         self._finish(current)
-        if operator in PIPE_OPERATORS and current.words:
+        if operator in CASE_ARM_ENDS and self._commands:
+            self._commands[-1].ends_case_arm = True
+        if operator in CASE_ARM_ENDS:
+            self._pattern_due = self._open_cases > 0
+        if is_pipe and (current.words or current.function_definition):
             following.piped_from = current
             current.subshells = (*current.subshells, self._take_subshell_number())
+            current.feeds_pipe = True
         return following
 
     def _read_redirection(self, current: SimpleCommand) -> None:
@@ -808,7 +1469,7 @@ class _Lexer:
             self._pending_heredocs.append(pending)
         elif operator == HERE_STRING_OPERATOR:
             current.here_strings.append(target)
-        elif operator in FILE_WRITE_OPERATORS:
+        elif operator in FILE_WRITE_OPERATORS or operator in FILE_READ_OPERATORS:
             current.redirections.append(_FileRedirection(operator, target))
 
     def _read_heredoc_bodies(self) -> None:
@@ -837,12 +1498,17 @@ class _Lexer:
         return "\n".join(lines)
 
     def _read_word(self) -> Word:
+        """Read one word, keeping whether it may become any number of words; a substitution inside it reads words of
+        its own, so the outer word's reading is put back after it."""
         parts: list[str] = []
         prefix: list[str] = []
+        bare: list[str] = []
         start = self._index
         quoted = False
         literal = True
+        outer_open_count = self._open_count
 
+        self._open_count = False
         while self._index < len(self._text) and not self._is_word_break():
             character = self._text[self._index]
 
@@ -865,23 +1531,28 @@ class _Lexer:
             elif character == "`":
                 parts.append(self._read_backtick())
                 literal = False
+                self._open_count = True
             elif character == "$":
                 text, is_quoted = self._read_dollar(False)
 
                 parts.append(text)
                 quoted = quoted or is_quoted
                 literal = False
+                self._open_count = self._open_count or (not is_quoted and _opens_field_count(text))
             elif character in "<>":
                 parts.append(self._read_process_substitution())
                 literal = False
             else:
                 parts.append(character)
+                bare.append(character)
                 self._index += 1
                 if literal:
                     prefix.append(character)
+        open_count = self._open_count or _expands_bare_text("".join(bare)) or _joins_positional_list(parts)
+        self._open_count = outer_open_count
         if self._index == start:
             self._index += 1
-        return Word("".join(parts), quoted, "".join(prefix))
+        return Word("".join(parts), quoted, "".join(prefix), open_count)
 
     def _read_single_quoted(self) -> str:
         end = self._text.find("'", self._index + 1)
@@ -939,12 +1610,28 @@ class _Lexer:
 
             self._index = match.end()
             return _mark_variable(match.group(), inside_double_quotes), False
+        elif following and following in POSITIONAL_FIRST_CHARACTERS and not self._is_at_zsh_parameter_form(following):
+            self._index += 2
+            return _mark_variable(following, inside_double_quotes), False
         elif following and following in SPECIAL_PARAMETER_CHARACTERS:
             self._index += 2
             return UNKNOWN_MARK, False
         else:
             self._index += 1
             return "$", False
+
+    def _is_at_zsh_parameter_form(self, following: str) -> bool:
+        """zsh reads `$10` as the tenth word, `$#name` as a length, `$@[1]` as a subscript, and `$1:h` as a modifier,
+        where bash reads `${1}0` and plain text after the parameter, so either reading may be the one that runs."""
+        after = self._text[self._index + 2 : self._index + 4]
+        first, second = after[:1], after[1:2]
+
+        return (
+            (following.isdigit() and first.isdigit())
+            or (following == POSITIONAL_COUNT and (first.isalnum() or first == "_"))
+            or first == "["
+            or (first == ":" and second.isalpha())
+        )
 
     def _read_ansi_c_quoted(self) -> str:
         parts: list[str] = []
@@ -994,9 +1681,12 @@ class _Lexer:
             end += 1
         inner = self._text[self._index + 2:end]
         self._index = end + 1
-        if NAME_PATTERN.fullmatch(inner):
+        if NAME_PATTERN.fullmatch(inner) or POSITIONAL_NAME_PATTERN.fullmatch(inner):
             return _mark_variable(inner, inside_double_quotes)
+        elif FORWARD_ALL_PATTERN.fullmatch(inner):
+            return _mark_variable(POSITIONAL_ALL, True)
         else:
+            self._open_count = self._open_count or POSITIONAL_ALL in inner
             self._add_subshell_commands(_Lexer(inner).scan_substitutions())
             return UNKNOWN_MARK
 
@@ -1067,8 +1757,18 @@ class CommandExpander:
         self._read_text_file = read_text_file
         self._git_aliases: dict[str, _Argument] = {}
         self._gh_aliases: dict[str, _Argument] = {}
+        self._uncalled_functions: dict[int, tuple[_FunctionDefinition, _ExpansionState]] = {}
+        self._pending_traps: list[_PendingTrap] = []
+        self._seen_traps: dict[tuple[str, int], _ExpansionState] = {}
+        self._read_definitions: dict[int, _FunctionDefinition] = {}
+        self._loop_exits: list[list[_ShellSnapshot]] = []
+        self._return_states: list[list[_ShellSnapshot]] = []
         self._expanded_count = 0
         self._handlers = {
+            SHIFT_NAME: self._expand_positional_change,
+            ZPARSEOPTS_NAME: self._expand_positional_change,
+            TRAP_NAME: self._expand_trap,
+            SET_NAME: self._expand_set,
             "for": self._expand_variable_reader,
             "select": self._expand_variable_reader,
             "read": self._expand_variable_reader,
@@ -1083,7 +1783,10 @@ class CommandExpander:
             EVAL_NAME: self._expand_eval,
             ALIAS_BUILTIN: self._expand_alias_definition,
         }
+        self._handlers.update({name: self._expand_loop_exit for name in LOOP_EXIT_NAMES})
+        self._handlers[RETURN_NAME] = self._expand_return
         self._handlers.update({name: self._expand_wrapper for name in WRAPPER_OPTIONS_WITH_ARGUMENT})
+        self._handlers.update({name: self._expand_declaration for name in DECLARATION_NAMES})
         self._handlers.update({name: self._expand_timeout for name in TIMEOUT_NAMES})
         self._handlers.update({name: self._expand_shell for name in SHELL_NAMES})
         self._handlers.update({name: self._expand_source for name in SOURCE_NAMES})
@@ -1103,68 +1806,256 @@ class CommandExpander:
             origin="",
             unknown_arguments=False,
             environment=os.environ if environment is None else environment,
+            functions={name: (_FunctionDefinition(name, body),) for name, body in self._definitions.functions.items()},
         )
 
-        return self._expand_text(text, state)
+        self._uncalled_functions = {}
+        self._pending_traps = []
+        self._seen_traps = {}
+        self._read_definitions = {}
+        self._loop_exits = []
+        self._return_states = []
+        calls = self._expand_text(text, state)
 
-    def _expand_text(self, text: str, state: _ExpansionState, last_part_in_subshell: bool = False) -> list[CommandCall]:
-        """Expand each command in order; leaving a subshell restores the folder and variables its commands started
-        with."""
+        while self._pending_traps or self._uncalled_functions:
+            calls.extend(self._expand_pending_traps())
+            calls.extend(self._expand_uncalled_functions())
+        return [placed for call in calls for placed in _place_in_each_folder(call)]
+
+    def _expand_pending_traps(self) -> list[CommandCall]:
+        """A trap also runs when a signal comes after any later command of the shell it was set in, or when that shell
+        exits, so it is read again from the join of every state the shell passes through after setting it."""
         calls: list[CommandCall] = []
-        entered: dict[int, _SubshellEntry] = {}
-        current: tuple[int, ...] = ()
 
-        for command in _Lexer(text, last_part_in_subshell).parse():
-            self._leave_subshells(current, command.subshells, entered, state)
-            entered.update(
-                {
-                    number: _SubshellEntry(state.cwd, dict(state.variables))
-                    for number in command.subshells
-                    if number not in entered
-                },
-            )
-            current = command.subshells
+        while self._pending_traps:
+            trap = self._pending_traps.pop(0)
 
-            calls.extend(self._expand_command(command, state))
-        self._leave_subshells(current, (), entered, state)
+            trap.state.restore(trap.reached.join(trap.state.take_snapshot()))
+            calls.extend(_mark_reread(self._expand_trap_action(trap.text, trap.state)))
         return calls
 
-    def _leave_subshells(
-        self,
-        current: tuple[int, ...],
-        following: tuple[int, ...],
-        entered: dict[int, _SubshellEntry],
-        state: _ExpansionState,
-    ) -> None:
-        """Restore the variables in place, since the states of the same shell share them."""
-        for number in reversed([number for number in current if number not in following]):
-            entry = entered.pop(number)
+    def _keep_trap_states(self, state: _ExpansionState) -> None:
+        """A signal may come after any command, so each trap set in the shell a command runs in keeps the state it
+        leaves; the states of one shell share their variables."""
+        for trap in self._pending_traps:
+            if trap.state.variables is state.variables:
+                trap.reached = trap.reached.join(state.take_snapshot())
 
-            state.cwd = entry.cwd
-            state.variables.clear()
-            state.variables.update(entry.variables)
+    def _expand_uncalled_functions(self) -> list[CommandCall]:
+        """A function the line defines but never calls by name may still run, from a trap or under a name known only
+        when the line runs, so its body counts once with its arguments unknown."""
+        calls: list[CommandCall] = []
+
+        while self._uncalled_functions:
+            _, (definition, state) = self._uncalled_functions.popitem()
+
+            calls.extend(self._run_definition(definition, state, _forget_positional))
+        return calls
+
+    def _expand_text(self, text: str, state: _ExpansionState) -> list[CommandCall]:
+        """Expand each command in the order, and as often, as the shell may run it; leaving a subshell restores the
+        state its commands started with."""
+        tracker = _SubshellTracker()
+        commands = _Lexer(text, state.last_part_in_subshell).parse()
+        calls = self._expand_nodes(_read_structure(commands), state, tracker)
+
+        tracker.move((), state)
+        return calls
+
+    def _expand_nodes(self, nodes: list[_Node], state: _ExpansionState, tracker: _SubshellTracker) -> list[CommandCall]:
+        calls: list[CommandCall] = []
+
+        for node in nodes:
+            calls.extend(self._expand_node(node, state, tracker))
+        return calls
+
+    def _expand_node(self, node: _Node, state: _ExpansionState, tracker: _SubshellTracker) -> list[CommandCall]:
+        if isinstance(node, SimpleCommand):
+            tracker.move(node.subshells, state)
+            calls = self._expand_command(node, state)
+
+            self._keep_trap_states(state)
+            return calls
+        elif isinstance(node, _Loop):
+            return self._expand_loop(node, state, tracker)
+        elif isinstance(node, _Branches):
+            return self._expand_branches(node, state, tracker)
+        elif isinstance(node, _Case):
+            return self._expand_case(node, state, tracker)
+        elif isinstance(node, _AndOr):
+            return self._expand_and_or(node, state, tracker)
+        else:
+            return self._expand_group(node, state, tracker)
+
+    def _expand_and_or(self, and_or: _AndOr, state: _ExpansionState, tracker: _SubshellTracker) -> list[CommandCall]:
+        """Whether a command succeeds is known only when it runs, so each part after `&&` runs from the states in which
+        the list before it may have succeeded, each part after `||` from those in which it may have failed, and the
+        list leaves any of them."""
+        calls = self._expand_nodes(and_or.first, state, tracker)
+
+        tracker.move(and_or.level, state)
+        start = state.take_snapshot()
+        succeeded, failed = [start], [start]
+
+        for operator, nodes in and_or.rest:
+            state.restore(functools.reduce(_ShellSnapshot.join, succeeded if operator == AND_OPERATOR else failed))
+            calls.extend(self._expand_nodes(nodes, state, tracker))
+            tracker.move(and_or.level, state)
+            after = state.take_snapshot()
+            succeeded, failed = (
+                ([after], [*failed, after]) if operator == AND_OPERATOR else ([*succeeded, after], [after])
+            )
+        state.restore(functools.reduce(_ShellSnapshot.join, [*succeeded, *failed]))
+        return calls
+
+    def _expand_loop(self, loop: _Loop, state: _ExpansionState, tracker: _SubshellTracker) -> list[CommandCall]:
+        """A loop may run its body any number of times, so it is read again from the states earlier rounds leave
+        until they stop changing, and it leaves any state its condition or body may leave, including the one a
+        `break` or `continue` in it is read in."""
+        exits: list[_ShellSnapshot] = []
+
+        def read_round() -> tuple[list[CommandCall], list[_ShellSnapshot]]:
+            calls = self._expand_nodes(loop.head, state, tracker)
+
+            tracker.move(loop.level, state)
+            after_head = state.take_snapshot()
+
+            calls.extend(self._expand_nodes(loop.body, state, tracker))
+            tracker.move(loop.level, state)
+            return calls, [after_head, state.take_snapshot(), *exits]
+
+        self._loop_exits.append(exits)
+        try:
+            return self._repeat_until_stable(state, read_round)
+        finally:
+            self._loop_exits.pop()
+
+    def _expand_group(self, group: _Group, state: _ExpansionState, tracker: _SubshellTracker) -> list[CommandCall]:
+        """A group in a subshell gets back the state it started with, its commands tracking their own subshells
+        apart from the ones around it."""
+        if group.in_subshell:
+            entry = state.take_snapshot()
+            calls = self._expand_nodes(group.body, state, _SubshellTracker(tracker.current, dict(tracker.entered)))
+
+            state.restore(entry)
+            return calls
+        else:
+            return self._expand_nodes(group.body, state, tracker)
+
+    def _expand_branches(
+        self,
+        branches: _Branches,
+        state: _ExpansionState,
+        tracker: _SubshellTracker,
+    ) -> list[CommandCall]:
+        """Each arm runs from the state its condition leaves, and the `if` leaves the state of any arm, or of the last
+        condition when no arm runs."""
+        calls: list[CommandCall] = []
+        reached: list[_ShellSnapshot] = []
+
+        for condition, body in branches.arms:
+            calls.extend(self._expand_nodes(condition, state, tracker))
+            tracker.move(branches.level, state)
+            after_condition = state.take_snapshot()
+
+            calls.extend(self._expand_nodes(body, state, tracker))
+            tracker.move(branches.level, state)
+            reached.append(state.take_snapshot())
+            state.restore(after_condition)
+        if branches.otherwise is not None:
+            calls.extend(self._expand_nodes(branches.otherwise, state, tracker))
+            tracker.move(branches.level, state)
+        reached.append(state.take_snapshot())
+        state.restore(functools.reduce(_ShellSnapshot.join, reached))
+        return calls
+
+    def _expand_case(self, case: _Case, state: _ExpansionState, tracker: _SubshellTracker) -> list[CommandCall]:
+        """Each arm may run from the state the head leaves, or after another arm falls through to it, so the arms are
+        read from the joined states they leave until those stop changing."""
+        head_calls = self._expand_nodes(case.head, state, tracker)
+
+        def read_round() -> tuple[list[CommandCall], list[_ShellSnapshot]]:
+            start = state.take_snapshot()
+            calls: list[CommandCall] = []
+            reached: list[_ShellSnapshot] = []
+
+            for arm in case.arms:
+                state.restore(start)
+                calls.extend(self._expand_nodes(arm, state, tracker))
+                tracker.move(case.level, state)
+                reached.append(state.take_snapshot())
+            return calls, reached
+
+        return head_calls + self._repeat_until_stable(state, read_round)
+
+    def _repeat_until_stable(
+        self,
+        state: _ExpansionState,
+        read_round: Callable[[], tuple[list[CommandCall], list[_ShellSnapshot]]],
+    ) -> list[CommandCall]:
+        """Read a part again from the join of its starting state and every state it reached, until that join stops
+        changing; the part then leaves the join, which holds every state it may leave."""
+        calls: list[CommandCall] = []
+        joined = state.take_snapshot()
+
+        for round_number in range(MAX_REPEATED_ROUNDS):
+            state.restore(joined)
+            round_calls, reached = read_round()
+            following = functools.reduce(_ShellSnapshot.join, reached, joined)
+
+            calls.extend(round_calls if round_number == 0 else _mark_reread(round_calls))
+            if following == joined:
+                state.restore(joined)
+                return calls
+            else:
+                joined = following
+        raise ExpansionLimitError(f"state still changing after {MAX_REPEATED_ROUNDS} readings of a loop or recursion")
 
     def _expand_command(self, command: SimpleCommand, state: _ExpansionState) -> list[CommandCall]:
+        """A function whose body is not a `{ }` group, as `name() ( body )`, is read where it stands, so `$1` there
+        and after it is known only when the line runs."""
+        if command.forgets_positional:
+            state.positional.forget()
+        if command.function_definition is None:
+            return self._expand_simple_command(command, state)
+        else:
+            return self._define_function(command.function_definition, state)
+
+    def _define_function(self, definition: _FunctionDefinition, state: _ExpansionState) -> list[CommandCall]:
+        """A definition runs nothing itself; its body runs at each call, or once at the end of the line when nothing
+        calls it."""
+        state.functions[definition.name] = (definition,)
+        self._uncalled_functions[id(definition)] = (definition, _forget_positional(state))
+        return []
+
+    def _expand_simple_command(self, command: SimpleCommand, state: _ExpansionState) -> list[CommandCall]:
         """Resolve the redirection targets before the command runs, as the shell does, so a `cd` or an assignment in
         the command does not reach them."""
         arguments = [argument for word in command.words for argument in self._resolve_fields(word, state)]
         stdin_texts = self._collect_stdin_texts(command, state)
-        targets = self._resolve_write_targets(command, state)
+        targets = self._resolve_write_targets(command.redirections, state)
+        sources = self._resolve_input_files(command, state)
         cwd = state.cwd
-        calls = self._expand_arguments(arguments, [], stdin_texts, state)
+        calls = [_add_input_files(call, sources, cwd) for call in self._expand_arguments(arguments, [], stdin_texts, state)]
 
         if targets:
             return [_add_write_targets(call, targets, cwd) for call in calls or [self._make_call([], [], state)]]
         else:
             return calls
 
-    def _resolve_write_targets(self, command: SimpleCommand, state: _ExpansionState) -> list[_Argument]:
+    def _resolve_write_targets(self, redirections: list[_FileRedirection], state: _ExpansionState) -> list[_Argument]:
         resolved = [
-            (redirection.operator, self._resolve_word(redirection.target, state))
-            for redirection in command.redirections
+            (redirection.operator, self._resolve_word(redirection.target, state)) for redirection in redirections
         ]
 
         return [target for operator, target in resolved if _is_file_write(operator, target.text)]
+
+    def _resolve_input_files(self, command: SimpleCommand, state: _ExpansionState) -> list[_Argument]:
+        return [
+            self._resolve_word(redirection.target, state)
+            for redirection in command.redirections
+            if redirection.operator in FILE_READ_OPERATORS
+        ]
 
     def _expand_arguments(
         self,
@@ -1172,7 +2063,10 @@ class CommandExpander:
         assignments: list[tuple[str, str]],
         stdin_texts: list[_Argument],
         state: _ExpansionState,
+        finds_functions: bool = True,
     ) -> list[CommandCall]:
+        """`finds_functions` is false after `command`, `builtin`, and the programs that run another program, such as
+        `env` or `sudo`, none of which runs a shell function of the name."""
         count = _count_leading_assignments([argument.unquoted_prefix for argument in arguments])
         all_assignments = assignments + [_split_assignment(argument.text) for argument in arguments[:count]]
         assigned = [_split_assigned_argument(argument) for argument in arguments[:count]]
@@ -1181,10 +2075,21 @@ class CommandExpander:
         self._expanded_count += 1
         self._check_expansion_budget()
         if remaining:
-            return self._expand_with_command_variables(remaining, all_assignments, stdin_texts, state, dict(assigned))
+            variables = dict(assigned)
+
+            return self._expand_with_command_variables(
+                remaining,
+                all_assignments,
+                stdin_texts,
+                state,
+                variables,
+                finds_functions,
+            )
         elif all_assignments:
-            state.variables.update({name: _make_literal_argument(value) for name, value in assignments})
-            state.variables.update(assigned)
+            for name, value in [*((name, _make_literal_argument(text)) for name, text in assignments), *assigned]:
+                state.assign(name, value)
+            if any(name == POSITIONAL_ARRAY_NAME for name, _ in assigned):
+                state.positional.forget()
             return [self._make_call([], all_assignments, state)]
         else:
             return []
@@ -1196,13 +2101,14 @@ class CommandExpander:
         stdin_texts: list[_Argument],
         state: _ExpansionState,
         variables: dict[str, _Argument],
+        finds_functions: bool,
     ) -> list[CommandCall]:
         """Assignments before a command reach only the process it starts, such as `C=commit sh -c 'git $C'`."""
         previous = state.command_variables
 
         state.command_variables = {**previous, **variables}
         try:
-            return self._expand_named(arguments, assignments, stdin_texts, state)
+            return self._expand_named(arguments, assignments, stdin_texts, state, finds_functions)
         finally:
             state.command_variables = previous
 
@@ -1212,6 +2118,7 @@ class CommandExpander:
         assignments: list[tuple[str, str]],
         stdin_texts: list[_Argument],
         state: _ExpansionState,
+        finds_functions: bool = True,
     ) -> list[CommandCall]:
         name = arguments[0]
         base = read_embedded_tool(name.text, assignments) or os.path.basename(name.text)
@@ -1221,14 +2128,21 @@ class CommandExpander:
             return self._expand_arguments(arguments[1:], assignments, stdin_texts, state)
         elif self._is_reserved(name, FUNCTION_KEYWORDS):
             return self._expand_arguments(arguments[2:], assignments, stdin_texts, state)
+        elif POSITIONAL_ASSIGNMENT_PATTERN.match(name.unquoted_prefix):
+            state.positional.forget()
+            return [self._make_call(arguments, assignments, state, stdin_texts)]
         elif self._is_expandable_name(name, state.aliases, state):
             return self._expand_alias(arguments, assignments, stdin_texts, state)
-        elif self._is_expandable_name(name, self._definitions.functions, state):
+        elif finds_functions and self._is_function_name(name, state):
             return self._expand_function(arguments, assignments, stdin_texts, state)
+        elif finds_functions and self._is_recursive_call(name, state):
+            return self._expand_recursive_call(arguments, assignments, stdin_texts, state)
         elif handler and not name.dynamic:
             return handler(arguments, assignments, stdin_texts, state)
         elif "/" in name.text and not name.dynamic:
-            script_calls = self._expand_script_file(name.text, state.enter_process(name.text, f"run:{name.text}"), True)
+            script_words = _list_words_after(arguments, 1)
+            script_state = state.enter_process(name.text, f"run:{name.text}").bind_positional(script_words)
+            script_calls = self._expand_script_file(name.text, script_state, True)
 
             return [*script_calls, self._make_call(arguments, assignments, state, stdin_texts)]
         else:
@@ -1241,9 +2155,12 @@ class CommandExpander:
         stdin_texts: list[_Argument],
         state: _ExpansionState,
     ) -> list[CommandCall]:
+        """An alias that ends in a function definition still defines it, the words after the alias then forming a
+        command of their own."""
         name = arguments[0].text
         child = state.enter(f"alias {name}", name)
-        commands = _Lexer(state.aliases[name]).parse() or [SimpleCommand()]
+        parsed = _Lexer(state.aliases[name]).parse()
+        commands = parsed if parsed and parsed[-1].function_definition is None else [*parsed, SimpleCommand()]
         calls: list[CommandCall] = []
         last = commands[-1]
 
@@ -1253,6 +2170,7 @@ class CommandExpander:
         last_stdin = self._collect_stdin_texts(last, child) + stdin_texts
 
         calls.extend(self._expand_arguments([*last_words, *arguments[1:]], assignments, last_stdin, child))
+        state.take_folder(child)
         return calls
 
     def _expand_function(
@@ -1262,12 +2180,137 @@ class CommandExpander:
         stdin_texts: list[_Argument],
         state: _ExpansionState,
     ) -> list[CommandCall]:
+        """The call may run the program or builtin of the function's name instead, as where the function is not
+        defined when it runs, so that is read first from the state the call starts in, on a copy, and what it changes
+        is known only when the line runs."""
         name = arguments[0].text
-        child = state.enter(f"function {name}", name)
-        same_name_command = dataclasses.replace(state, active_names=state.active_names | {name})
-        body_calls = self._expand_text(self._definitions.functions[name], child)
+        words = _list_words_after(arguments, 1)
+        entry = state.take_snapshot()
+        same_name_command = dataclasses.replace(
+            state,
+            active_names=state.active_names | {name},
+            variables=dict(state.variables),
+            functions=dict(state.functions),
+            positional=state.positional.copy(),
+        )
+        same_name_calls = self._expand_named(arguments, assignments, stdin_texts, same_name_command)
+        body_calls = self._run_function(name, state, lambda child: child.bind_positional(words))
+        reached = state.take_snapshot()
 
-        return body_calls + self._expand_named(arguments, assignments, stdin_texts, same_name_command)
+        state.restore(reached.join(reached.overlay(entry, same_name_command.take_snapshot())))
+        return same_name_calls + body_calls
+
+    def _expand_recursive_call(
+        self,
+        arguments: list[_Argument],
+        assignments: list[tuple[str, str]],
+        stdin_texts: list[_Argument],
+        state: _ExpansionState,
+    ) -> list[CommandCall]:
+        """A function that calls itself may go any number of calls deep, so its body is read again, with its words
+        known only when the line runs, until the state it leaves stops changing; calls inside that reading stop
+        there."""
+        name = arguments[0].text
+        recursing = dataclasses.replace(state, recursed=state.recursed | {name})
+
+        def read_round() -> tuple[list[CommandCall], list[_ShellSnapshot]]:
+            return self._run_function(name, recursing, _forget_positional), [recursing.take_snapshot()]
+
+        calls = _mark_reread(self._repeat_until_stable(recursing, read_round))
+
+        state.take_folder(recursing)
+        return [*calls, self._make_call(arguments, assignments, state, stdin_texts)]
+
+    def _run_function(
+        self,
+        name: str,
+        state: _ExpansionState,
+        bind: Callable[[_ExpansionState], _ExpansionState],
+    ) -> list[CommandCall]:
+        """Run each body the function may have from the same state, leaving any state one of them may leave."""
+        entry = state.take_snapshot()
+        calls: list[CommandCall] = []
+        reached: list[_ShellSnapshot] = []
+
+        for definition in state.functions[name]:
+            state.restore(entry)
+            calls.extend(self._run_definition(definition, state, bind))
+            reached.append(state.take_snapshot())
+        state.restore(functools.reduce(_ShellSnapshot.join, reached))
+        return calls
+
+    def _run_definition(
+        self,
+        definition: _FunctionDefinition,
+        state: _ExpansionState,
+        bind: Callable[[_ExpansionState], _ExpansionState],
+    ) -> list[CommandCall]:
+        """A body runs in the caller's shell: its `cd` stays after it, while its `local` names and the assignments
+        written before the call, set once as it starts, get back the values they had before; the redirections after
+        the definition apply to each call."""
+        local_names = set(state.command_variables)
+        before = dict(state.variables)
+        entered = bind(state.enter(f"function {definition.name}", definition.name))
+        running = entered.running_functions | {definition.name}
+        child = dataclasses.replace(entered, local_names=local_names, running_functions=running, command_variables={})
+        targets = self._resolve_write_targets(definition.redirections, child)
+
+        for name, value in state.command_variables.items():
+            state.assign(name, value)
+        calls = self._read_returning(lambda: self._expand_text(definition.body, child), child)
+
+        if id(definition) in self._read_definitions:
+            calls = _mark_reread(calls)
+        self._read_definitions[id(definition)] = definition
+        self._uncalled_functions.pop(id(definition), None)
+        for local_name in local_names:
+            if local_name in before:
+                state.variables[local_name] = before[local_name]
+            else:
+                state.variables.pop(local_name, None)
+        if targets:
+            calls = [_add_write_targets(call, targets, state.cwd) for call in calls or [self._make_call([], [], child)]]
+        state.take_folder(child)
+        return calls
+
+    def _read_returning(self, read: Callable[[], list[CommandCall]], state: _ExpansionState) -> list[CommandCall]:
+        """Read a function body or a sourced file, where a `return` leaves the rest unread, so the state each `return`
+        is read in is one the reading may leave."""
+        returns: list[_ShellSnapshot] = []
+
+        self._return_states.append(returns)
+        try:
+            calls = read()
+        finally:
+            self._return_states.pop()
+        state.restore(functools.reduce(_ShellSnapshot.join, returns, state.take_snapshot()))
+        return calls
+
+    def _expand_loop_exit(
+        self,
+        arguments: list[_Argument],
+        assignments: list[tuple[str, str]],
+        stdin_texts: list[_Argument],
+        state: _ExpansionState,
+    ) -> list[CommandCall]:
+        """`break` and `continue` leave the rest of a round unread, so the state they are read in is one the loops
+        around them may leave or start a round from; bash lets one in a function end the caller's loop."""
+        snapshot = state.take_snapshot()
+
+        for exits in self._loop_exits:
+            exits.append(snapshot)
+        return [self._make_call(arguments, assignments, state, stdin_texts)]
+
+    def _expand_return(
+        self,
+        arguments: list[_Argument],
+        assignments: list[tuple[str, str]],
+        stdin_texts: list[_Argument],
+        state: _ExpansionState,
+    ) -> list[CommandCall]:
+        if self._return_states:
+            self._return_states[-1].append(state.take_snapshot())
+        return [self._make_call(arguments, assignments, state, stdin_texts)]
 
     def _expand_wrapper(
         self,
@@ -1296,8 +2339,12 @@ class CommandExpander:
             return []
         else:
             child = dataclasses.replace(state, cwd=work_dir)
+            finds_functions = name in FUNCTION_WRAPPERS
+            calls = self._expand_arguments(rest, [*assignments, *program_names], stdin_texts, child, finds_functions)
 
-            return self._expand_arguments(rest, [*assignments, *program_names], stdin_texts, child)
+            if name in CURRENT_SHELL_WRAPPERS:
+                state.take_folder(child)
+            return calls
 
     def _expand_timeout(
         self,
@@ -1309,7 +2356,7 @@ class CommandExpander:
         end = _find_options_end(arguments, TIMEOUT_OPTIONS_WITH_ARGUMENT)
         duration_index = _skip_option_end(arguments, end)
 
-        return self._expand_arguments(arguments[duration_index + 1:], assignments, stdin_texts, state)
+        return self._expand_arguments(arguments[duration_index + 1 :], assignments, stdin_texts, state, False)
 
     def _expand_env(
         self,
@@ -1344,7 +2391,7 @@ class CommandExpander:
         child = dataclasses.replace(state, cwd=work_dir, variables=variables, command_variables={})
 
         if words[count:]:
-            return self._expand_arguments(words[count:], given, stdin_texts, child)
+            return self._expand_arguments(words[count:], given, stdin_texts, child, False)
         else:
             return [self._make_call(arguments, assignments, state, stdin_texts)]
 
@@ -1358,9 +2405,12 @@ class CommandExpander:
         """A loop or a reading builtin sets variables to values known only when the line runs, so a value an earlier
         assignment gave them no longer holds: `C=status; for C in commit; do git $C; done` commits."""
         call = self._make_call(arguments, assignments, state, stdin_texts)
+        names = _list_read_variables([argument.text for argument in arguments])
 
-        for name in _list_read_variables([argument.text for argument in arguments]):
-            state.variables[name] = _make_hidden_argument()
+        for name in names:
+            state.assign(name, _make_hidden_argument())
+        if POSITIONAL_ARRAY_NAME in names:
+            state.positional.forget()
         return [call]
 
     def _expand_xargs(
@@ -1375,7 +2425,7 @@ class CommandExpander:
         default_command = [_Argument(XARGS_DEFAULT_COMMAND, False, False, XARGS_DEFAULT_COMMAND)]
         rest = arguments[_skip_option_end(arguments, end):] or default_command
 
-        return self._expand_arguments(rest, assignments, [], child)
+        return self._expand_arguments(rest, assignments, [], child, False)
 
     def _expand_find(
         self,
@@ -1397,7 +2447,7 @@ class CommandExpander:
                 ]
                 end = terminators[0] if terminators else len(arguments)
 
-                calls.extend(self._expand_arguments(arguments[index + 1:end], [], [], child))
+                calls.extend(self._expand_arguments(arguments[index + 1 : end], [], [], child, False))
                 index = end
             index += 1
         return calls
@@ -1414,7 +2464,7 @@ class CommandExpander:
         rest = arguments[_skip_option_end(arguments, end):]
 
         if exec_mode:
-            return self._expand_arguments(rest, assignments, [], state)
+            return self._expand_arguments(rest, assignments, [], state, False)
         else:
             text = " ".join(argument.text for argument in rest)
 
@@ -1428,7 +2478,7 @@ class CommandExpander:
         state: _ExpansionState,
     ) -> list[CommandCall]:
         name = os.path.basename(arguments[0].text)
-        child = state.enter_process(f"{name} -c", f"shell:{state.depth}")
+        child = state.enter_process(f"{name} -c", f"shell:{state.depth}", name not in CURRENT_SHELL_PIPE_SHELLS)
         index = 1
         command_mode = False
         stdin_mode = False
@@ -1444,15 +2494,20 @@ class CommandExpander:
             if option == OPTION_END:
                 break
         positional = arguments[index:]
-        last_part_in_subshell = name not in CURRENT_SHELL_PIPE_SHELLS
 
         if command_mode and positional:
-            calls.extend(self._expand_text(positional[0].text, child, last_part_in_subshell))
+            text_state = child.bind_positional(_list_words_after(arguments, index + 2))
+
+            calls.extend(self._expand_text(positional[0].text, text_state))
         elif positional and not stdin_mode:
-            calls.extend(self._expand_script_file(positional[0].text, child, False, last_part_in_subshell))
+            script_state = child.bind_positional(_list_words_after(arguments, index + 1))
+
+            calls.extend(self._expand_script_file(positional[0].text, script_state, False))
         else:
+            stdin_state = child.bind_positional(_list_words_after(arguments, index))
+
             for text in stdin_texts:
-                calls.extend(self._expand_text(text.text, child, last_part_in_subshell))
+                calls.extend(self._expand_text(text.text, stdin_state))
         return calls
 
     def _expand_eval(
@@ -1463,8 +2518,11 @@ class CommandExpander:
         state: _ExpansionState,
     ) -> list[CommandCall]:
         text = " ".join(argument.text for argument in arguments[1:])
+        child = state.enter(EVAL_NAME, f"eval:{state.depth}")
+        calls = self._expand_text(text, child)
 
-        return self._expand_text(text, state.enter(EVAL_NAME, f"eval:{state.depth}"))
+        state.take_folder(child)
+        return calls
 
     def _expand_source(
         self,
@@ -1473,11 +2531,126 @@ class CommandExpander:
         stdin_texts: list[_Argument],
         state: _ExpansionState,
     ) -> list[CommandCall]:
+        """`source file words` runs the file with `$1`, `$2` standing for the words; without words it keeps the
+        caller's."""
         calls = [self._make_call(arguments, assignments, state)]
+        script_state = state.bind_positional(_list_words_after(arguments, 2)) if len(arguments) > 2 else state
 
         if len(arguments) > 1:
-            calls.extend(self._expand_script_file(arguments[1].text, state, False))
+            read_file = functools.partial(self._expand_script_file, arguments[1].text, script_state, False)
+
+            calls.extend(self._read_returning(read_file, script_state))
+        state.take_folder(script_state)
         return calls
+
+    def _expand_positional_change(
+        self,
+        arguments: list[_Argument],
+        assignments: list[tuple[str, str]],
+        stdin_texts: list[_Argument],
+        state: _ExpansionState,
+    ) -> list[CommandCall]:
+        """`shift` may run in a loop or behind a test, and zsh's `zparseopts -D` takes the options it reads out of the
+        positional words, so after either the hook no longer knows what `$1` stands for."""
+        call = self._make_call(arguments, assignments, state, stdin_texts)
+
+        state.positional.forget()
+        return [call]
+
+    def _expand_set(
+        self,
+        arguments: list[_Argument],
+        assignments: list[tuple[str, str]],
+        stdin_texts: list[_Argument],
+        state: _ExpansionState,
+    ) -> list[CommandCall]:
+        """`set -- words` and `set word` replace the positional words; `set -e` and `set -o name` leave them."""
+        call = self._make_call(arguments, assignments, state, stdin_texts)
+
+        if _changes_positional([argument.text for argument in arguments[1:]]):
+            state.positional.forget()
+        return [call]
+
+    def _expand_trap(
+        self,
+        arguments: list[_Argument],
+        assignments: list[tuple[str, str]],
+        stdin_texts: list[_Argument],
+        state: _ExpansionState,
+    ) -> list[CommandCall]:
+        """`trap 'text' SIGNAL` runs the text when the signal comes or the shell exits: it is read now, as if a signal
+        came at once, which the line may outlive, and again at the end of the line from every state it may find; `-`,
+        an empty text, or a number resets the signals instead."""
+        call = self._make_call(arguments, assignments, state, stdin_texts)
+        operands = [
+            argument for argument in arguments[1:] if argument.text != OPTION_END and not _is_option(argument.text)
+        ]
+        action = operands[0].text if len(operands) > 1 else ""
+        key = (action, id(state))
+
+        if action not in TRAP_RESET_WORDS and not action.isdigit():
+            if key not in self._seen_traps:
+                self._seen_traps[key] = state
+                self._pending_traps.append(_PendingTrap(action, state, state.take_snapshot()))
+            return [call, *self._expand_trap_action(action, state)]
+        else:
+            return [call]
+
+    def _expand_trap_action(self, text: str, state: _ExpansionState) -> list[CommandCall]:
+        """A trap runs in the shell it was set in, with words known only when the line runs; the line goes on from
+        the state it may leave or the one before it."""
+        entry = state.take_snapshot()
+        child = _forget_positional(state.enter(TRAP_NAME, f"trap:{state.depth}"))
+        calls = self._expand_text(text, child)
+
+        state.take_folder(child)
+        state.restore(entry.join(state.take_snapshot()))
+        return calls
+
+    def _expand_declaration(
+        self,
+        arguments: list[_Argument],
+        assignments: list[tuple[str, str]],
+        stdin_texts: list[_Argument],
+        state: _ExpansionState,
+    ) -> list[CommandCall]:
+        """`local`, `typeset`, `declare`, `export`, and their kin set the variables they name: a value written out
+        stays known unless an option such as `-i`, `-l`, or `-a` gives the name an attribute that changes how it
+        reads, which keeps every later value known only when the line runs, and a name without one is empty
+        afterwards, except for `export` and `readonly`; after `-n`, a name refers to another, through which any
+        variable may change. In a function, `local` names, and `typeset` and `declare` ones without `-g`, get their
+        values back when it returns; outside one, bash refuses `local` while zsh takes it, so its value is known
+        only when the line runs. `-p` and `-f` only show or mark."""
+        call = self._make_call(arguments, assignments, state, stdin_texts)
+        name = os.path.basename(arguments[0].text)
+        options = [argument.text for argument in arguments[1:] if _is_shell_option(argument.text)]
+        letters = {letter for option in options if option != OPTION_END for letter in option[1:]}
+        local_names = state.local_names
+        is_local = name in LOCAL_DECLARATION_NAMES and GLOBAL_DECLARATION_LETTER not in letters
+        is_known_scope = local_names is not None or name != LOCAL_NAME
+        attributed = not letters <= LITERAL_DECLARATION_LETTERS or name in NUMBER_DECLARATION_NAMES
+        keeps_text = not attributed and is_known_scope
+        operands = [argument for argument in arguments[1:] if not _is_shell_option(argument.text)]
+        changed = [] if letters & LISTING_DECLARATION_LETTERS else operands
+
+        if changed and REFERENCE_DECLARATION_LETTER in letters:
+            state.variables[NAME_REFERENCE_KEY] = _make_hidden_argument()
+        for argument in changed:
+            written_name, separator, _ = argument.text.partition("=")
+            variable = written_name.rstrip("+")
+
+            if variable == POSITIONAL_ARRAY_NAME:
+                state.positional.forget()
+            elif VARIABLE_NAME_PATTERN.match(variable):
+                if is_local and local_names is not None:
+                    local_names.add(variable)
+                if attributed:
+                    state.variables[variable] = _make_attributed_argument()
+                elif separator and keeps_text and not written_name.endswith("+"):
+                    state.assign(variable, _split_assigned_argument(argument)[1])
+                elif separator or name not in VALUE_KEEPING_DECLARATIONS:
+                    state.assign(variable, _make_hidden_argument())
+        return [call]
 
     def _expand_alias_definition(
         self,
@@ -1511,11 +2684,11 @@ class CommandExpander:
         call = self._make_call(arguments, assignments, state)
 
         if not targets:
-            state.cwd = str(Path.home())
+            state.cwd, state.cwd_candidates = str(Path.home()), ()
         elif targets[0].dynamic or targets[0].text == CD_PREVIOUS_DIRECTORY:
-            state.cwd = None
+            state.cwd, state.cwd_candidates = None, ()
         else:
-            state.cwd = join_directory(state.cwd, targets[0].text)
+            state.move_into(targets[0].text)
         return [call]
 
     def _expand_git(
@@ -1588,14 +2761,17 @@ class CommandExpander:
         stdin_texts: list[_Argument],
         state: _ExpansionState,
     ) -> list[CommandCall]:
-        """A shell alias runs its text with `sh -c`, which gets the call's words as `$1`, `$2`, unknown here; any
+        """A shell alias runs its text with `sh -c`, which gets the words after the alias's name as `$1`, `$2`; any
         other alias fills them into its text the way gh does."""
         name = arguments[position].text
         origin = f"gh alias {name}"
         active_name = f"{GH_ALIAS_PREFIX}{name}"
 
         if value.text.startswith(SHELL_ALIAS_MARK):
-            return self._expand_text(value.text[1:], state.enter_process(origin, active_name))
+            words = _list_words_after(arguments, position + 1)
+            shell_state = state.enter_process(origin, active_name).bind_positional(words)
+
+            return self._expand_text(value.text[1:], shell_state)
         else:
             replaced = [*arguments[:position], *_fill_gh_alias(value, arguments[position + 1 :])]
 
@@ -1643,9 +2819,10 @@ class CommandExpander:
         active_name = f"{GIT_ALIAS_PREFIX}{name}"
 
         if value.text.startswith(SHELL_ALIAS_MARK):
-            text = " ".join([value.text[1:], *[shlex.quote(argument) for argument in git_command.arguments]])
+            words = _list_words_after(arguments, git_command.subcommand_index + 1)
+            shell_state = state.enter_process(origin, active_name).bind_positional(words)
 
-            return self._expand_text(text, state.enter_process(origin, active_name))
+            return self._expand_text(f'{value.text[1:]} "$@"', shell_state)
         else:
             index = git_command.subcommand_index
             replaced = [*arguments[:index], *_make_split_arguments(value.text, value.dynamic), *arguments[index + 1 :]]
@@ -1659,33 +2836,41 @@ class CommandExpander:
         if git_command.subcommand == "submodule" and "foreach" in arguments:
             command_words = arguments[arguments.index("foreach") + 1:]
             rest = [argument for argument in command_words if argument not in GIT_SUBMODULE_FOREACH_OPTIONS]
-            return self._expand_text(" ".join(rest), child.enter("git submodule foreach", f"git-nested:{state.depth}"))
+            nested = dataclasses.replace(
+                child.enter("git submodule foreach", f"git-nested:{state.depth}"),
+                last_part_in_subshell=True,
+            )
+
+            return self._expand_text(" ".join(rest), nested)
         elif git_command.subcommand == "rebase":
             texts = _find_option_values(arguments, GIT_REBASE_EXEC_OPTIONS)
-            nested = child.enter("git rebase --exec", f"git-nested:{state.depth}")
+            nested = dataclasses.replace(
+                child.enter("git rebase --exec", f"git-nested:{state.depth}"),
+                last_part_in_subshell=True,
+            )
+
             return [call for text in texts for call in self._expand_text(text, nested)]
         elif git_command.subcommand == "bisect" and arguments[:1] == ["run"]:
             nested_arguments = [_Argument(argument, False, False, argument) for argument in arguments[1:]]
             nested = child.enter("git bisect run", f"git-nested:{state.depth}")
-            return self._expand_arguments(nested_arguments, [], [], nested)
+            return self._expand_arguments(nested_arguments, [], [], nested, False)
         else:
             return []
 
-    def _expand_script_file(
-        self,
-        path: str,
-        state: _ExpansionState,
-        executed_directly: bool,
-        last_part_in_subshell: bool = False,
-    ) -> list[CommandCall]:
+    def _expand_script_file(self, path: str, state: _ExpansionState, executed_directly: bool) -> list[CommandCall]:
+        """A file run directly runs in the shell its first line names, sh when it names none; a sourced one, or one a
+        shell is given, runs in that shell."""
         full_path = join_directory(state.cwd, path)
-        content = self._read_text_file(full_path) if full_path else None
+        content = (self._read_text_file(full_path) if full_path else None) or ""
         is_text = bool(content) and "\x00" not in content
 
         if is_text and (not executed_directly or not content.startswith(SHEBANG) or _has_shell_shebang(content)):
-            script_state = state.enter(f"{SCRIPT_ORIGIN_PREFIX}{path}", f"script:{full_path}")
+            entered = state.enter(f"{SCRIPT_ORIGIN_PREFIX}{path}", f"script:{full_path}")
+            script_state = _enter_script_shell(entered, content) if executed_directly else entered
+            calls = self._expand_text(content, script_state)
 
-            return self._expand_text(content, script_state, last_part_in_subshell)
+            state.take_folder(script_state)
+            return calls
         else:
             return []
 
@@ -1779,31 +2964,38 @@ class CommandExpander:
         if ASSIGNMENT_PATTERN.match(word.unquoted_prefix):
             return [self._resolve_word(word, state)]
         else:
-            parts = self._substitute_variables(word.text, state, True).split(FIELD_BREAK)
-            fields = [part for part in parts if part.replace(DYNAMIC_PART_MARK, "")]
+            substituted = self._substitute_variables(word.text, state, True)
+            fields = [part for part in substituted.split(FIELD_BREAK) if _holds_field(part)]
             arguments = [
                 _make_resolved_argument(part, word.quoted, word.unquoted_prefix if index == 0 else "")
                 for index, part in enumerate(fields)
             ]
 
-            return arguments or ([_make_resolved_argument("", True, "")] if word.quoted else [])
+            if word.open_count or OPEN_COUNT_MARK in substituted:
+                return [_mark_count_unknown(argument) for argument in arguments] or [_make_open_argument()]
+            elif arguments or not word.quoted or _is_empty_list(substituted):
+                return arguments
+            else:
+                return [_make_resolved_argument("", True, "")]
 
     def _substitute_variables(self, text: str, state: _ExpansionState, splits: bool) -> str:
         """The text with each variable's value in place and its parts known only when the line runs marked; with
-        `splits`, the blanks in an unquoted variable's value become field breaks."""
+        `splits`, the blanks in an unquoted variable's value become field breaks. Once the line sets `IFS`, an
+        unquoted value splits where only the run knows, and `"$*"` joins with a character only the run knows."""
+        changes_splitting = _changes_field_splitting(state)
 
         def substitute(match: re.Match[str]) -> str:
-            value = _read_variable(match.group(2), state)
-            mark = DYNAMIC_PART_MARK if value is None or value.dynamic else ""
+            name = match.group(2)
+            quoted = match.group(1) == VARIABLE_MARK
 
-            if value is None:
-                return f"{mark}${match.group(2)}"
-            elif splits and match.group(1) == SPLIT_VARIABLE_MARK:
-                fields = FIELD_SEPARATOR_PATTERN.split(value.text)
-
-                return FIELD_BREAK.join(_mark_hidden_field(field) if mark else field for field in fields)
+            if changes_splitting and splits and not quoted:
+                return OPEN_COUNT_MARK + UNKNOWN_MARK
+            elif changes_splitting and name == POSITIONAL_JOINED:
+                return UNKNOWN_MARK
+            elif POSITIONAL_NAME_PATTERN.fullmatch(name):
+                return state.positional.substitute(name, quoted, splits)
             else:
-                return mark + value.text
+                return _place_variable(name, state, splits and not quoted)
 
         return MARKED_VARIABLE_PATTERN.sub(substitute, text).replace(TEMP_FILE_MARK, _describe_temp_file(state))
 
@@ -1824,6 +3016,8 @@ class CommandExpander:
             stdin_texts=[text.text for text in stdin_texts],
             hides_stdin=any(text.dynamic for text in stdin_texts),
             dynamic_words=frozenset(index for index, argument in enumerate(arguments) if argument.dynamic),
+            forwarded_words=frozenset(index for index, argument in enumerate(arguments) if argument.forwarded),
+            cwd_candidates=state.cwd_candidates if state.cwd is None else (),
         )
 
     def _check_expansion_budget(self) -> None:
@@ -1836,6 +3030,17 @@ class CommandExpander:
     def _is_expandable_name(self, name: _Argument, definitions: dict[str, str], state: _ExpansionState) -> bool:
         return not name.quoted and not name.dynamic and name.text in definitions and name.text not in state.active_names
 
+    def _is_function_name(self, name: _Argument, state: _ExpansionState) -> bool:
+        """The shell finds a function by a command's first word quoted or not, as `"$@"` passes it; only an alias needs
+        it unquoted."""
+        return not name.dynamic and name.text in state.functions and name.text not in state.active_names
+
+    def _is_recursive_call(self, name: _Argument, state: _ExpansionState) -> bool:
+        """A function's own name inside its body; an alias of the same name, as `alias grep='grep --color'` beside a
+        `grep` function, is not a recursion."""
+        is_running = name.text in state.functions and name.text in state.running_functions
+
+        return not name.dynamic and is_running and name.text not in state.recursed
 
 
 def read_embedded_tool(program: str, assignments: Sequence[tuple[str, str]]) -> str:
@@ -1856,14 +3061,16 @@ def _is_claude_code_program(word: str) -> bool:
 
 
 def find_script_index(argv: list[str], script_name: str) -> int:
-    """Where a call names a script, run directly or by a Python interpreter with only options before it, or -1."""
+    """Where a call names a script, run directly or by a Python interpreter with only flags before it, or -1; an
+    option that takes code, a module, or a value, such as `-c'...'`, means the script is only a word of that code
+    (review of the code, 2026-12-01)."""
     names = [os.path.basename(argument) for argument in argv]
 
     if names[:1] == [script_name]:
         return 0
     elif names and PYTHON_PATTERN.match(names[0]) and script_name in names[1:]:
         position = names.index(script_name, 1)
-        return position if all(argument.startswith("-") for argument in argv[1:position]) else -1
+        return position if all(_PYTHON_FLAG_PATTERN.fullmatch(argument) for argument in argv[1:position]) else -1
     else:
         return -1
 
@@ -2122,9 +3329,17 @@ def decode_shell_word(raw: str) -> str:
 
 
 def restore_marks(text: str) -> str:
-    restored = MARKED_VARIABLE_PATTERN.sub(r"$\2", text)
+    restored = MARKED_VARIABLE_PATTERN.sub(_restore_marked_name, text)
 
     return restored.replace(UNKNOWN_MARK, DYNAMIC_PLACEHOLDER).replace(TEMP_FILE_MARK, DYNAMIC_PLACEHOLDER)
+
+
+def _restore_marked_name(match: re.Match[str]) -> str:
+    """A variable shows by its name; a positional parameter, which only a call binds, shows as known only when the
+    line runs."""
+    name = match.group(2)
+
+    return DYNAMIC_PLACEHOLDER if POSITIONAL_NAME_PATTERN.fullmatch(name) else f"${name}"
 
 
 def list_gh_command_readings(argv: list[str]) -> list[list[int]]:
@@ -2416,7 +3631,7 @@ def _fill_gh_alias(value: _Argument, rest: list[_Argument]) -> list[_Argument]:
     otherwise they follow the text. A word known only when it runs makes every word so, as it may split."""
     has_placeholders = "$" in value.text
     text = value.text
-    dynamic = value.dynamic or any(argument.dynamic for argument in rest)
+    dynamic = value.dynamic or any(argument.dynamic or not argument.count_known for argument in rest)
 
     for number, argument in enumerate(rest, start=1):
         text = text.replace(f"${number}", argument.text) if has_placeholders else text
@@ -2447,6 +3662,15 @@ def _make_literal_argument(text: str) -> _Argument:
 
 def _make_hidden_argument() -> _Argument:
     return _Argument(DYNAMIC_PLACEHOLDER, False, True, DYNAMIC_PLACEHOLDER)
+
+
+def _make_attributed_argument() -> _Argument:
+    return dataclasses.replace(_make_hidden_argument(), attributed=True)
+
+
+def _make_open_argument() -> _Argument:
+    """A word known only when the line runs that may stand for any number of words."""
+    return dataclasses.replace(_make_hidden_argument(), count_known=False)
 
 
 def _make_split_arguments(text: str, dynamic: bool) -> list[_Argument]:
@@ -2487,6 +3711,14 @@ def _add_write_targets(call: CommandCall, targets: list[_Argument], cwd: str | N
     )
 
 
+def _add_input_files(call: CommandCall, sources: list[_Argument], cwd: str | None) -> CommandCall:
+    """Add the files a command's `<` redirections feed to a call it runs, opened like its write targets before the
+    command runs."""
+    texts = [_join_write_target(cwd, source.text) if call.cwd != cwd else source.text for source in sources]
+
+    return dataclasses.replace(call, input_files=[*call.input_files, *texts]) if texts else call
+
+
 def _join_write_target(cwd: str | None, target: str) -> str:
     return os.path.join(cwd, target) if cwd is not None and is_relative_path(target) else target
 
@@ -2517,8 +3749,12 @@ def _describe_temp_file(state: _ExpansionState) -> str:
 
 def _read_variable(name: str, state: _ExpansionState) -> _Argument | None:
     """A variable as the line sets it, keeping whether its value is known only when the line runs, else as the
-    environment does; the shell keeps `PWD` at the folder it is in, and `OLDPWD` is known only when it runs."""
-    if name in state.variables:
+    environment does; the shell keeps `PWD` at the folder it is in, and `OLDPWD` is known only when it runs. Once the
+    line declares a name reference (`declare -n`), an assignment through it may change any variable, so each is known
+    only when the line runs."""
+    if NAME_REFERENCE_KEY in state.variables:
+        return None
+    elif name in state.variables:
         return state.variables[name]
     elif name == PWD_VARIABLE:
         return _make_configured_argument(state.cwd)
@@ -2576,6 +3812,227 @@ def _mark_variable(name: str, inside_double_quotes: bool) -> str:
     return f"{mark}{name}{mark}"
 
 
+def _place_variable(name: str, state: _ExpansionState, splits: bool) -> str:
+    value = _read_variable(name, state)
+
+    if value is None:
+        return f"{OPEN_COUNT_MARK if splits else ''}{DYNAMIC_PART_MARK}${name}"
+    else:
+        return _place_value(value, splits)
+
+
+def _place_value(value: _Argument, splits: bool) -> str:
+    """A value's text in a word, marked when it is known only when the line runs; with `splits`, split at blanks into
+    fields, as an unquoted value is. bash splits it and expands globs in it while zsh does neither, so such a value,
+    or one known only when the line runs, may stand for any number of words. A value that came through `$1` or
+    `"$@"` keeps that mark on each word."""
+    mark = DYNAMIC_PART_MARK if value.dynamic else ""
+    forwarded = FORWARDED_MARK if value.forwarded else ""
+
+    if splits:
+        fields = FIELD_SEPARATOR_PATTERN.split(value.text)
+        opens = value.dynamic or len(fields) > 1 or bool(GLOB_PATTERN.search(value.text))
+        joined = FIELD_BREAK.join(forwarded + (_mark_hidden_field(field) if mark else field) for field in fields)
+
+        return f"{OPEN_COUNT_MARK}{joined}" if opens else joined
+    else:
+        return forwarded + mark + value.text
+
+
+def _holds_field(part: str) -> bool:
+    """Whether a part between field breaks is a word: one with text, or a word of `"$@"`, kept even when empty."""
+    return ELEMENT_MARK in part or bool(
+        _remove_marks(part, (DYNAMIC_PART_MARK, EMPTY_LIST_MARK, OPEN_COUNT_MARK, FORWARDED_MARK)),
+    )
+
+
+def _is_empty_list(text: str) -> bool:
+    """Whether a quoted word is only `"$@"` with no words, which gives no word at all."""
+    marks = (EMPTY_LIST_MARK, DYNAMIC_PART_MARK, OPEN_COUNT_MARK, FORWARDED_MARK)
+
+    return EMPTY_LIST_MARK in text and not _remove_marks(text, marks)
+
+
+def _remove_marks(text: str, marks: Sequence[str]) -> str:
+    return functools.reduce(lambda remaining, mark: remaining.replace(mark, ""), marks, text)
+
+
+def _changes_field_splitting(state: _ExpansionState) -> bool:
+    """Whether the line sets `IFS`, for the whole shell or for the command being read."""
+    return FIELD_SEPARATOR_VARIABLE in state.variables or FIELD_SEPARATOR_VARIABLE in state.command_variables
+
+
+def _opens_field_count(text: str) -> bool:
+    """Whether an unquoted `$` part may become any number of words: a substitution, or `$@` and `$*`."""
+    return UNKNOWN_MARK in text or text in SPLIT_POSITIONAL_LISTS
+
+
+def _expands_bare_text(text: str) -> bool:
+    """Whether a word's unquoted text holds a glob or brace expansion."""
+    return any(character in GLOB_CHARACTERS for character in text) or ("{" in text and "}" in text)
+
+
+def _joins_positional_list(parts: list[str]) -> bool:
+    """Whether `"$@"` shares its word with other text, even an empty `""`, which turns a missing list into a word."""
+    return any(QUOTED_POSITIONAL_ALL in part for part in parts) and parts != [QUOTED_POSITIONAL_ALL]
+
+
+def _list_words_after(arguments: Sequence[_Argument], start: int) -> list[_Argument]:
+    """The words from `start` on, or one word of unknown count when a word before them may stand for any number of
+    words, which moves them."""
+    if all(argument.count_known for argument in arguments[:start]):
+        return list(arguments[start:])
+    else:
+        return [_make_open_argument()]
+
+
+def _mark_reread(calls: list[CommandCall]) -> list[CommandCall]:
+    return [dataclasses.replace(call, rereads_text=True) for call in calls]
+
+
+def _forget_positional(state: _ExpansionState) -> _ExpansionState:
+    return dataclasses.replace(state, positional=_PositionalParameters())
+
+
+def _join_values(first: _Argument | None, second: _Argument | None) -> _Argument:
+    """A value both states agree on, else one known only when the line runs, keeping an attribute either gave it."""
+    if first is not None and first == second:
+        return first
+    elif any(value is not None and value.attributed for value in (first, second)):
+        return _make_attributed_argument()
+    else:
+        return _make_hidden_argument()
+
+
+def _list_folders(state: _ShellSnapshot | _ExpansionState) -> tuple[str, ...]:
+    return (state.cwd,) if state.cwd is not None else state.cwd_candidates
+
+
+def _join_folders(first: _ShellSnapshot, second: _ShellSnapshot) -> tuple[str | None, tuple[str, ...]]:
+    """The folders either state may be in, one folder when they agree; a state whose folder is unknown, or more than
+    MAX_FOLDER_CANDIDATES folders, leave it unknown."""
+    sides = [_list_folders(first), _list_folders(second)]
+    folders = tuple(dict.fromkeys(folder for side in sides for folder in side))
+
+    if not all(sides) or len(folders) > MAX_FOLDER_CANDIDATES:
+        return None, ()
+    elif len(folders) == 1:
+        return folders[0], ()
+    else:
+        return None, folders
+
+
+def _place_in_each_folder(call: CommandCall) -> list[CommandCall]:
+    """A call whose folder depends on the path the line takes runs in each folder it may be in, so every check sees a
+    folder it knows; the copies after the first count as read again, so a check that counts places in the line
+    counts the call's place once."""
+    if call.cwd is None and call.cwd_candidates:
+        return [
+            dataclasses.replace(call, cwd=folder, cwd_candidates=(), rereads_text=call.rereads_text or index > 0)
+            for index, folder in enumerate(call.cwd_candidates)
+        ]
+    else:
+        return [call]
+
+
+def _overlay_changes(own: dict[str, _Value], before: dict[str, _Value], after: dict[str, _Value]) -> dict[str, _Value]:
+    """`own` with each name whose value differs from `before` to `after` given its `after` value, or left out when
+    `after` has none."""
+    changed = {name for name in {*before, *after} if before.get(name) != after.get(name)}
+    kept = {name: value for name, value in own.items() if name not in changed}
+
+    return {**kept, **{name: after[name] for name in changed if name in after}}
+
+
+def _merge_definitions(
+    first: tuple[_FunctionDefinition, ...],
+    second: tuple[_FunctionDefinition, ...],
+) -> tuple[_FunctionDefinition, ...]:
+    return (*first, *(definition for definition in second if definition not in first))
+
+
+def _count_reserved_words(words: list[Word]) -> int:
+    """How many words at the start of a command are reserved words, such as `then` or `do`."""
+    return len(list(itertools.takewhile(lambda word: not word.quoted and word.text in COMMAND_START_WORDS, words)))
+
+
+def _list_structure_tokens(command: SimpleCommand) -> list[_StructureToken]:
+    """The reserved words of a command that open, divide, or close a compound command, then the command itself;
+    `for`, `select`, and `case` open one with the command they start, a `}` after its other words may close a
+    group, as zsh reads it, and `;;` after a command ends a `case` arm."""
+    count = _count_reserved_words(command.words)
+    name = command.words[count] if count < len(command.words) else None
+    last = command.words[-1] if len(command.words) > count else None
+    reserved = [word.text for word in command.words[:count] if word.text in STRUCTURE_WORDS]
+    opener = [name.text] if name is not None and not name.quoted and name.text in HEADER_OPENERS else []
+    closes_group = last is not None and not last.quoted and last.text == GROUP_CLOSE
+    arm_end = [ARM_END] if command.ends_case_arm else []
+    tokens = [
+        *(_StructureToken(word, command) for word in [*reserved, *opener]),
+        _StructureToken("", command),
+        *([_StructureToken(GROUP_CLOSE, command, trailing=True)] if closes_group else []),
+        *(_StructureToken(word, command) for word in arm_end),
+    ]
+
+    tokens[0].and_or = command.and_or
+    return tokens
+
+
+def _add_to_list(nodes: list[_Node], token: _StructureToken, node: _Node) -> None:
+    """A command after `&&` or `||` joins the list of the command before it, and a later part of a pipe the part of
+    that list it follows."""
+    last = nodes[-1] if nodes else None
+
+    if token.and_or and isinstance(last, _AndOr):
+        last.rest.append((token.and_or, [node]))
+    elif token.and_or and last is not None:
+        nodes[-1] = _AndOr([last], [(token.and_or, [node])], token.command.level)
+    elif token.command.piped_from is not None and isinstance(last, _AndOr):
+        last.rest[-1][1].append(node)
+    else:
+        nodes.append(node)
+
+
+def _place_in_pipe(node: _Node, opener: SimpleCommand, closer: SimpleCommand) -> _Node:
+    """A compound command before `|`, or after it in bash and sh, runs in a subshell of its own."""
+    return _Group([node], True) if opener.ends_pipe_apart or closer.feeds_pipe else node
+
+
+def _start_after_line_break(previous: SimpleCommand) -> SimpleCommand:
+    """The command after a line break, which still follows the `&&`, `||`, or `|` that ended the line when no
+    command came between them."""
+    is_empty = not (previous.words or previous.redirections or previous.heredocs or previous.here_strings)
+
+    if is_empty and previous.function_definition is None:
+        return SimpleCommand(piped_from=previous.piped_from, and_or=previous.and_or)
+    else:
+        return SimpleCommand()
+
+
+def _read_structure(commands: list[SimpleCommand]) -> list[_Node]:
+    """A line whose reserved words do not pair up as the hook reads them is read as commands that may run in any
+    order, any number of times."""
+    try:
+        return _StructureReader(commands).read()
+    except _StructureError:
+        return [_Case([], [[command] for command in commands], ())]
+
+
+def _changes_positional(words: list[str]) -> bool:
+    """Whether `set` gets operands, which replace the positional words: any word after `--` or `-`, or one that is
+    not an option; an option word holding `o` takes the option name after it."""
+    index = 0
+
+    while index < len(words):
+        word = words[index]
+
+        if word in SET_OPTION_END_WORDS or not word.startswith(("-", "+")):
+            return True
+        else:
+            index += 2 if "o" in word[1:] else 1
+    return False
+
+
 def _mark_hidden_field(field: str) -> str:
     """Mark a word split from a value known only in part, when the word holds an unknown part, written `${...}` or
     as the variable's name."""
@@ -2584,9 +4041,18 @@ def _mark_hidden_field(field: str) -> str:
 
 def _make_resolved_argument(text: str, quoted: bool, unquoted_prefix: str) -> _Argument:
     dynamic = DYNAMIC_PART_MARK in text or UNKNOWN_MARK in text
-    shown = text.replace(DYNAMIC_PART_MARK, "").replace(UNKNOWN_MARK, DYNAMIC_PLACEHOLDER)
+    marks = (DYNAMIC_PART_MARK, ELEMENT_MARK, EMPTY_LIST_MARK, OPEN_COUNT_MARK, FORWARDED_MARK)
+    shown = _remove_marks(text, marks).replace(UNKNOWN_MARK, DYNAMIC_PLACEHOLDER)
 
-    return _Argument(shown, quoted, dynamic, unquoted_prefix)
+    return _Argument(shown, quoted, dynamic, unquoted_prefix, forwarded=FORWARDED_MARK in text)
+
+
+def _mark_count_unknown(argument: _Argument) -> _Argument:
+    """A word that may stand for any number of words; one holding a glob or brace pattern stands for the file names
+    or words it expands to, known only when the line runs."""
+    dynamic = argument.dynamic or EXPANDING_PATTERN.search(argument.text) is not None
+
+    return dataclasses.replace(argument, count_known=False, dynamic=dynamic)
 
 
 def _list_read_variables(words: list[str]) -> list[str]:
@@ -2692,12 +4158,23 @@ def _is_shell_option(text: str) -> bool:
 
 
 def _has_shell_shebang(content: str) -> bool:
+    return _read_shebang_shell(content) in SHELL_NAMES
+
+
+def _enter_script_shell(state: _ExpansionState, content: str) -> _ExpansionState:
+    separates_last_part = _read_shebang_shell(content) not in CURRENT_SHELL_PIPE_SHELLS
+
+    return dataclasses.replace(state, last_part_in_subshell=separates_last_part)
+
+
+def _read_shebang_shell(content: str) -> str:
+    """The program a file's first line runs it with, read past `env`; "" when the file has no such line."""
     first_line = content.split("\n", 1)[0]
     words = first_line[len(SHEBANG):].split() if first_line.startswith(SHEBANG) else []
     interpreter = os.path.basename(words[0]) if words else ""
     arguments = [word for word in words[1:] if not word.startswith("-")]
 
     if interpreter == ENV_NAME:
-        return bool(arguments) and os.path.basename(arguments[0]) in SHELL_NAMES
+        return os.path.basename(arguments[0]) if arguments else ""
     else:
-        return interpreter in SHELL_NAMES
+        return interpreter

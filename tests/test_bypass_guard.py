@@ -14,6 +14,7 @@ import subprocess
 import sys
 import tempfile
 import unittest
+from collections.abc import Callable, Sequence
 from pathlib import Path
 from typing import Any
 from unittest import mock
@@ -21,6 +22,10 @@ from unittest import mock
 from workflow_world import SCRIPTS_DIRECTORY, load_script
 
 guard = load_script("bypass-guard-hook")
+command_calls = sys.modules["command_calls"]
+command_reading = sys.modules["command_reading"]
+# The judge module the guard imported, so the judgments below are its own types.
+rerun_module = sys.modules[guard.RerunCallJudgment.__module__]
 install = load_script("install")
 HOOK_SCRIPT = SCRIPTS_DIRECTORY / "bypass-guard-hook.py"
 INSTALL_SCRIPT = SCRIPTS_DIRECTORY / "install.py"
@@ -34,9 +39,9 @@ DELETION_CHECK = "deletion"
 ENCODING = "utf-8"
 SESSION_ID = "session-under-test"
 OBSERVING_LINE = "_ENFORCING = False"
+RERUN_REFUSAL = rerun_module.describe_refusal(rerun_module.RerunJudgment(allowed=False, reasons=()))
 ENFORCING_LINE = "_ENFORCING = True"
 SECRET_WORD = "secret-looking-word"
-READ_RULE_PREFIX = "Read("
 INSTALLED_PROGRAMS = ("orca",)
 PROGRAM_MODE = 0o755
 CONFIG_CHECK = "config"
@@ -53,6 +58,7 @@ EXTERNAL_CODE_CHECK = "external-code"
 OUTPUT_KEY = "hookSpecificOutput"
 DECISION_KEY = "permissionDecision"
 REASON_KEY = "permissionDecisionReason"
+SKILL_COMMAND_EVENT = "PreSkillShellCommand"
 PYTHON_SUFFIX = ".py"
 SIBLING_PATH_METHOD = "with_name"
 SAFETY_ENTRY_SCRIPTS = {
@@ -171,6 +177,18 @@ class GuardWorld:
         (folder / name).write_text(name, encoding=ENCODING)
         self.git(folder, "add", name)
         self.git(folder, "commit", "-q", "-m", f"Add {name}")
+
+
+def make_judge(judgment: Any) -> Callable[[str, Sequence[Any], Any], list[Any]]:
+    """A stand-in for the guard's judge that gives every re-run `judgment`, or no judgment at all when it is None."""
+
+    def judge(_command: str, calls: Sequence[Any], _environment: Any) -> list[Any]:
+        if judgment is None:
+            return []
+        else:
+            return [guard.RerunCallJudgment(call, judgment) for call in calls if rerun_module.is_rerun_call(call)]
+
+    return judge
 
 
 class GuardTestCase(unittest.TestCase):
@@ -296,7 +314,7 @@ class ModeGateTest(GuardTestCase):
 
     def test_observing_an_error_in_the_judgment_logs_it_and_answers_nothing(self) -> None:
         payload = self.make_payload(BYPASS, "Bash", {"command": "true"})
-        broken = mock.patch.object(guard, "_expand_calls", side_effect=RuntimeError("broken on purpose"))
+        broken = mock.patch.object(guard, "expand_calls", side_effect=RuntimeError("broken on purpose"))
         stdin = mock.patch("sys.stdin", io.StringIO(payload))
         stdout = io.StringIO()
         stderr = io.StringIO()
@@ -344,6 +362,60 @@ class ModeGateTest(GuardTestCase):
                 self.assertEqual((result.returncode, result.stdout), (1, ""))
                 self.assertIn("ModuleNotFoundError", result.stderr)
         self.assertEqual((default.returncode, default.stdout, default.stderr), (0, "", ""))
+
+
+class GlobWordTest(GuardTestCase):
+    def test_a_glob_word_is_judged_by_the_folder_its_fixed_part_names(self) -> None:
+        """A glob's matches stay inside the folder before its pattern, so a copy from installed scripts and a search of
+        a project's files pass, while a glob that lands in installed settings is still refused (replay of 7 days of
+        commands by the shell function arguments task, handed over 2026-12-01)."""
+        config = self.world.config
+        temporary = self.world.temporary
+        awk = "awk 'length($0)>120 {print FILENAME}'"
+
+        self.check_commands(
+            [
+                (f"cp {config}/scripts/*.py {temporary}/proto/", PASS),
+                (f"{awk} src/a.ts scripts/staging/*", PASS),
+                (f"cd {self.world.root} && {awk} src/a.ts scripts/staging/*", PASS),
+                (f"cp a {config}/scripts/*", DENY),
+                (f"sed -i '' s/a/b/ {config}/rules/*.md", DENY),
+                (f"mv {temporary}/*.md {config}/rules/", DENY),
+                (f"{awk} {config}/skills/*/SKILL.md", ASK),
+            ]
+        )
+
+    def test_a_brace_or_hidden_part_still_hides_where_a_word_points(self) -> None:
+        config = self.world.config
+
+        self.assertNotEqual(self.bash(f"cp a {config}/{{rules,skills}}/*.md"), PASS)
+        self.assertNotEqual(self.bash(f'cp a "$UNSET_FOLDER"/{config.name}/scripts/*'), PASS)
+
+
+class SkillCommandTest(GuardTestCase):
+    def test_a_command_a_skill_runs_as_it_loads_is_judged_and_says_it_cannot_ask(self) -> None:
+        """No tool call shows a skill's load command, and Claude Code shows no dialog for it but blocks it on ask, so
+        the guard is registered there too and its reason says so (hooks documentation, PreSkillShellCommand, read
+        2026-12-01)."""
+        hook_input = {
+            "hook_event_name": SKILL_COMMAND_EVENT,
+            "session_id": SESSION_ID,
+            "permission_mode": BYPASS,
+            "tool_name": "Bash",
+            "tool_input": {"command": 'rm -rf "$FOLDER/skills"'},
+            "command_name": "example",
+            "cwd": str(self.world.root),
+        }
+        records: list[dict[str, Any]] = []
+        settings = json.loads(SETTINGS_FILE.read_text())
+        commands = [hook["command"] for entry in settings["hooks"][SKILL_COMMAND_EVENT] for hook in entry["hooks"]]
+
+        with mock.patch.object(guard, "_append_log", records.append):
+            output = guard.make_output(hook_input)
+        self.assertEqual(output[OUTPUT_KEY][DECISION_KEY], ASK)
+        self.assertIn("스킬을 불러올 때", output[OUTPUT_KEY][REASON_KEY])
+        self.assertEqual([record["event"] for record in records], [SKILL_COMMAND_EVENT])
+        self.assertIn('python3 "$HOME/.claude/scripts/bypass-guard-hook.py"', commands)
 
 
 class InstalledSettingsTest(GuardTestCase):
@@ -597,6 +669,8 @@ class GitTest(GuardTestCase):
             [
                 ("git reset --hard", ASK),
                 ("git reset --har", ASK),
+                ("git res* --hard", ASK),
+                ("f() { git $1 --hard; }; f 'res*'", ASK),
                 ("git reset --soft HEAD", PASS),
                 ("git clean -fd", ASK),
                 ("git clean -n", PASS),
@@ -728,7 +802,6 @@ class GitHubTest(GuardTestCase):
                 ("gh api graphql -f query='query { viewer { login } }'", PASS),
                 ("gh pr merge 1", ASK),
                 ("gh repo delete owner/repo", ASK),
-                ("gh run rerun 1", ASK),
                 ("gh auth token", ASK),
                 ("gh config set editor x", ASK),
                 ("gh api -X POST repos/owner/repo/issues", ASK),
@@ -740,6 +813,30 @@ class GitHubTest(GuardTestCase):
                 ("gh skill install owner/skill --scope=user", DENY),
             ]
         )
+
+    def test_a_rerun_passes_only_when_the_workflow_judge_allows_it(self) -> None:
+        """The judge reads GitHub, so a stand-in decides here; the judge's own cases are in test_workflow_rerun."""
+        allowed = rerun_module.RerunJudgment(allowed=True, reasons=())
+        refused = rerun_module.RerunJudgment(allowed=False, reasons=("the line re-runs more than once",))
+
+        for judgment, expected in ((allowed, PASS), (refused, ASK), (None, ASK)):
+            with self.subTest(judgment=judgment), mock.patch.object(guard, "judge_rerun_calls", make_judge(judgment)):
+                self.assertEqual(self.bash("gh run rerun 1"), expected)
+                self.assertEqual(self.bash("gh run cancel 1"), ASK)
+
+    def test_a_rerun_the_judge_refuses_is_asked_about_with_the_reason(self) -> None:
+        self.make_program(self.world.programs / "gh", b"#!/bin/sh\nexit 1\n")
+
+        for command, reason in (
+            ("gh run rerun 1", "could not read the run"),
+            ("while true; do gh run rerun 1; done", "plain words"),
+        ):
+            with self.subTest(command=command):
+                output = self.judge("Bash", {"command": command}, None, BYPASS)
+
+                self.assertEqual(output[OUTPUT_KEY][DECISION_KEY], ASK)
+                self.assertIn(RERUN_REFUSAL, output[OUTPUT_KEY][REASON_KEY])
+                self.assertIn(reason, output[OUTPUT_KEY][REASON_KEY])
 
 
 class AgentLaunchTest(GuardTestCase):
@@ -1246,7 +1343,9 @@ class OutwardTest(GuardTestCase):
     def test_a_step_up_in_a_folder_only_the_run_decides_stays_inside_it(self) -> None:
         """A step up cancels the written part before it and one past the start stays unknown, while one after an
         unknown part, which may stand for several, keeps the end it shows (checklist review, 2026-11-30)."""
-        self.assertEqual(guard._join_folder(None, "a/../../b"), os.path.join(guard._RUN_TIME_FOLDER, "b"))
+        self.assertEqual(
+            command_reading.join_folder(None, "a/../../b"), os.path.join(command_reading.RUN_TIME_FOLDER, "b")
+        )
         self.assertEqual(guard._read_visible_end(".config/git/../git/config"), [".config", "git", "config"])
         self.assertEqual(guard._read_visible_end("a/$X/../.ssh/config"), [".ssh", "config"])
         self.assertEqual(guard._read_visible_end("$X/.."), [])
@@ -1696,7 +1795,7 @@ class ReplayFindingsTest(GuardTestCase):
         known = self.make_program(self.world.other / "Orca.app" / "Contents" / "Resources" / "bin" / "orca", launcher)
         other = self.make_program(self.world.home / "Applications" / "Tool.app" / "Contents" / "bin" / "tool", launcher)
 
-        with mock.patch.object(guard, "_KNOWN_APP_LAUNCHERS", (str(known),)):
+        with mock.patch.object(command_calls, "_KNOWN_APP_LAUNCHERS", (str(known),)):
             self.check_commands([(f"{known} status", PASS), (f"{other} status", ASK)], self.world.other)
 
     def test_uv_runs_python_scripts_and_web_addresses_with_python(self) -> None:
@@ -1746,6 +1845,19 @@ class ReplayFindingsTest(GuardTestCase):
                     PASS,
                 ),
                 ('cp a "$(dirname ~/.claude/scripts/commit.py)"; python3 ~/.claude/scripts/commit.py x', ASK),
+                ('for i in 1 2; do python3 ~/.claude/scripts/commit.py "$(cat m)"; done', PASS),
+                (
+                    'for i in 1 2; do python3 ~/.claude/scripts/commit.py x; done; cp a "$(dirname ~/.claude/scripts/commit.py)"',
+                    ASK,
+                ),
+                (
+                    'f() { python3 ~/.claude/scripts/commit.py x; }; f; f; cp a "$(dirname ~/.claude/scripts/commit.py)"',
+                    ASK,
+                ),
+                (
+                    'a() { python3 "$1" x; }; b() { python3 "$1" x; }; c() { a "$1"; b "$1"; }; c ~/.claude/scripts/commit.py; cp a "$(dirname ~/.claude/scripts/commit.py)"',
+                    ASK,
+                ),
                 ('cp a "$UNSET_WORD"; cat ~/.claude/settings.json', ASK),
                 ("awk '{print $5}' f > o; cat ~/.claude/settings.json", PASS),
             ],
@@ -1823,7 +1935,7 @@ class ReplayFindingsTest(GuardTestCase):
         outside = self.make_program(self.world.other / "x.py", code)
 
         self.check_commands([(f"python3 {inside}", ASK), (f"python3 {outside}", ASK)], self.world.other)
-        with mock.patch.object(guard, "_KNOWN_APP_LAUNCHERS", (str(inside),)):
+        with mock.patch.object(command_calls, "_KNOWN_APP_LAUNCHERS", (str(inside),)):
             self.check_commands([(f"python3 {inside}", PASS)], self.world.other)
 
 
@@ -1832,7 +1944,7 @@ class ReplayFixReviewTest(GuardTestCase):
     must still pass."""
 
     def list_reading(self, command: str) -> list[tuple[str, bool]]:
-        calls = guard._expand_calls("Bash", {"command": command}, str(self.world.other))
+        calls = command_calls.expand_calls("Bash", {"command": command}, str(self.world.other))
 
         return [(call.argv[0] if call.argv else "", guard.is_reading_call(call)) for call in calls]
 
@@ -2009,7 +2121,7 @@ class ChecklistReviewTest(GuardTestCase):
 
     def test_uv_runs_the_script_it_is_fed_and_the_module_it_names_as_python(self) -> None:
         deleting = "echo 'import os; os.remove(\"/elsewhere/x\")'"
-        calls = guard._expand_command("uv run -m http.server --bind 127.0.0.1", str(self.world.other))
+        calls = command_calls.expand_command("uv run -m http.server --bind 127.0.0.1", str(self.world.other))
 
         self.check_deletion(
             [
@@ -2018,7 +2130,7 @@ class ChecklistReviewTest(GuardTestCase):
                 ("echo 'print(1)' | uv run -", False),
             ]
         )
-        self.assertEqual(guard._list_inner_calls(calls[0])[0].argv[:3], ["python", "-m", "http.server"])
+        self.assertEqual(command_calls._list_inner_calls(calls[0])[0].argv[:3], ["python", "-m", "http.server"])
 
     def test_a_current_folder_step_in_a_settings_path_still_names_it(self) -> None:
         plain = self.list_asking_checks(self.run_python("open('.claude/settings.json', 'w')"))
@@ -2030,9 +2142,9 @@ class ChecklistReviewTest(GuardTestCase):
 
     def test_uvx_starts_its_command_in_the_folder_directory_names(self) -> None:
         project = self.world.other
-        calls = guard._expand_command(f"uvx --directory {project} --from ruff ruff check", str(self.world.root))
+        calls = command_calls.expand_command(f"uvx --directory {project} --from ruff ruff check", str(self.world.root))
 
-        self.assertEqual(guard._list_inner_calls(calls[0])[0].cwd, str(project))
+        self.assertEqual(command_calls._list_inner_calls(calls[0])[0].cwd, str(project))
 
     def test_a_quoted_home_before_a_settings_path_names_one_word(self) -> None:
         self.make_program(self.world.config / "scripts" / "report_check.py", b"print('check')\n")
@@ -2069,14 +2181,6 @@ class ContractTest(unittest.TestCase):
         missing = [path for path in expected if f"Edit({path})" not in denied and f"Edit({path}/**)" not in denied]
 
         self.assertEqual(missing, [])
-
-    def test_credential_stores_match_the_read_deny_list(self) -> None:
-        """The guard asks before a command copies or sends what the app's settings refuse to read."""
-        settings = json.loads(SETTINGS_FILE.read_text(encoding=ENCODING))
-        read_rules = {rule for rule in settings["permissions"]["deny"] if rule.startswith(READ_RULE_PREFIX)}
-        stores = (f"/{store}" if store.startswith("/") else store for store in guard._CREDENTIAL_STORES)
-
-        self.assertEqual(read_rules, {f"{READ_RULE_PREFIX}{store})" for store in stores})
 
     def test_install_options_match_the_options_install_reads(self) -> None:
         source = INSTALL_SCRIPT.read_text(encoding=ENCODING)
@@ -2224,7 +2328,7 @@ class RunTimeFolderTest(GuardTestCase):
         output = self.judge("Bash", {"command": 'cd "$W" && echo x > .git/hooks/pre-commit'}, None, BYPASS)
         reason = output[OUTPUT_KEY][guard._REASON_KEY]
 
-        self.assertNotIn(guard._RUN_TIME_FOLDER, reason)
+        self.assertNotIn(command_reading.RUN_TIME_FOLDER, reason)
         self.assertEqual(reason.count(".git/hooks/pre-commit"), 1)
 
     def test_a_script_the_guard_cannot_read_first_is_asked_about(self) -> None:

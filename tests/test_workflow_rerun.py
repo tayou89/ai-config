@@ -13,10 +13,19 @@ from unittest import mock
 from workflow_world import BASE, REPOSITORY_ROOT, WorkflowWorld, load_script
 
 workflow_rerun = load_script("workflow_rerun")
+shell_command = load_script("shell_command")
 
 CHECKS_FILE = ".github/workflows/checks.yml"
 REAL_WORKFLOW = (REPOSITORY_ROOT / CHECKS_FILE).read_text(encoding="utf-8")
 RUN_ID = "100"
+JOB_ID = "200"
+OTHER_RUN_ID = "300"
+RERUN_LINE = f"gh run rerun {RUN_ID}"
+NOT_PLAIN = "more than one re-run in plain words"
+UNREAD_OPTION = "option this check does not read"
+REPEATS = "repeats"
+SHORT_GUARD_SECONDS = 1
+SLOW_ANSWER_SECONDS = 3
 JUDGE_SECONDS = 30.0
 SIMPLE = """on:
   pull_request:
@@ -113,7 +122,7 @@ class ShapeTest(unittest.TestCase):
                 self.assertNotEqual(workflow_rerun.find_shape_problems(text), [], text)
 
 
-class JudgeTest(unittest.TestCase):
+class WorldTestCase(unittest.TestCase):
     def setUp(self) -> None:
         self.world = WorkflowWorld({"mode": "pull-request", "base": BASE, "requiredChecks": ["checks"]})
         self.addCleanup(self.world.close)
@@ -145,6 +154,8 @@ class JudgeTest(unittest.TestCase):
         self.world.save_state(state)
         return head
 
+
+class JudgeTest(WorldTestCase):
     def judge(self) -> Any:
         """A workflow_rerun.RerunJudgment; the script is loaded at run time, so its type is not known statically."""
         return workflow_rerun.judge_rerun(RUN_ID, self.world.original, time.monotonic() + JUDGE_SECONDS)
@@ -250,6 +261,131 @@ class JudgeTest(unittest.TestCase):
         with mock.patch.dict(os.environ, {"PATH": str(Path(self.world.root) / "nothing")}):
             self.assertFalse(self.judge().allowed)
         self.assertFalse(workflow_rerun.judge_rerun(RUN_ID, self.world.original, time.monotonic()).allowed)
+
+
+class CommandTest(WorldTestCase):
+    def setUp(self) -> None:
+        super().setUp()
+        head = self.push_files({CHECKS_FILE: REAL_WORKFLOW})
+
+        self.record_run(head)
+        self.world.update_state(jobs={JOB_ID: {"id": int(JOB_ID), "run_id": int(RUN_ID)}})
+
+    def expand(self, line: str) -> list[Any]:
+        return shell_command.expand_shell_command(line, str(self.world.original), self.world.home / ".claude")
+
+    def judge_line(self, line: str, environment: dict[str, str] | None = None) -> list[Any]:
+        return workflow_rerun.judge_rerun_calls(line, self.expand(line), environment or {})
+
+    def assert_refused(self, line: str, reason: str, environment: dict[str, str] | None = None) -> None:
+        judgments = [item.judgment for item in self.judge_line(line, environment)]
+        reasons = " ".join(text for judgment in judgments for text in judgment.reasons)
+
+        self.assertTrue(judgments)
+        self.assertFalse(any(judgment.allowed for judgment in judgments), reasons)
+        self.assertIn(reason, reasons)
+
+    def test_allows_a_rerun_by_run_or_job_in_a_safe_repository(self) -> None:
+        lines = [
+            RERUN_LINE,
+            f"gh run rerun --job {JOB_ID}",
+            f"  {RERUN_LINE} --failed -d ",
+            f"gh run rerun -j {JOB_ID}",
+            f"gh run rerun {OTHER_RUN_ID} --job {JOB_ID}",
+        ]
+
+        for line in lines:
+            with self.subTest(line=line):
+                judgments = self.judge_line(line)
+
+                self.assertEqual(len(judgments), 1)
+                self.assertTrue(judgments[0].judgment.allowed, judgments[0].judgment.reasons)
+
+    def test_reads_github_from_the_repository_server(self) -> None:
+        self.judge_line(RERUN_LINE)
+        api_calls = [call for call in self.world.list_gh_calls() if call[:1] == ["api"]]
+
+        self.assertTrue(api_calls)
+        self.assertTrue(all(call[2:4] == ["--hostname", "github.com"] for call in api_calls), api_calls)
+
+    def test_refuses_a_repository_on_another_server(self) -> None:
+        self.world.update_state(repositoryUrl="https://example.invalid/owner/repo")
+
+        self.assert_refused(RERUN_LINE, "not github.com")
+
+    def test_refuses_a_line_that_is_more_than_the_rerun_itself(self) -> None:
+        """Each of these can change how often, as whom, or where gh runs (outside and checklist reviews, 2026-12-01)."""
+        lines = [
+            f"{RERUN_LINE} -R someone/else",
+            f"gh run rerun --job={JOB_ID}",
+            f"cd {self.world.original} && {RERUN_LINE}",
+            f"GH_REPO=someone/else {RERUN_LINE}",
+            f"export PATH=/tmp/elsewhere:$PATH; {RERUN_LINE}",
+            f"export GIT_DIR=/tmp/elsewhere; {RERUN_LINE}",
+            f"gh repo set-default someone/else && {RERUN_LINE}",
+            f"{RERUN_LINE}; {RERUN_LINE}",
+            f"while true; do {RERUN_LINE}; done",
+            f"watch -n 2 {RERUN_LINE}",
+            f"sudo -u other {RERUN_LINE}",
+            f"env -i {RERUN_LINE}",
+            "gh run rerun $RUN_NUMBER_FROM_ELSEWHERE",
+            f"gh run rerun $'{RUN_ID}\\n'",
+            f"{RERUN_LINE}\n",
+        ]
+
+        for line in lines:
+            with self.subTest(line=line):
+                self.assert_refused(line, NOT_PLAIN)
+
+    def test_refuses_words_it_cannot_tie_to_one_run(self) -> None:
+        cases = {
+            "gh run rerun": "names no run",
+            f"{RERUN_LINE} --repo elsewhere": UNREAD_OPTION,
+            f"{RERUN_LINE} -R elsewhere": UNREAD_OPTION,
+            f"{RERUN_LINE} --failed --failed": REPEATS,
+            f"{RERUN_LINE} --debug -d": REPEATS,
+            f"{RERUN_LINE} {RUN_ID}": REPEATS,
+            f"{RERUN_LINE} --job": "no value",
+            "gh run rerun first": "not a number",
+            "gh run rerun 0100": "not a number",
+            f"gh run rerun --job {OTHER_RUN_ID}": "could not read the run",
+        }
+
+        for line, reason in cases.items():
+            with self.subTest(line=line):
+                self.assert_refused(line, reason)
+
+    def test_refuses_where_the_shell_would_run_other_words(self) -> None:
+        """A session's alias or function can turn the line's words into others, which the expanded call shows."""
+        judgments = workflow_rerun.judge_rerun_calls(RERUN_LINE, self.expand(f"{RERUN_LINE} --failed"), {})
+
+        self.assertIn("other words than the line's", " ".join(judgments[0].judgment.reasons))
+
+    def test_refuses_where_the_environment_points_gh_at_another_repository(self) -> None:
+        self.assert_refused(RERUN_LINE, "points gh at another repository", {"GH_REPO": "someone/else"})
+
+    def test_refuses_a_checkout_that_asks_before_each_push(self) -> None:
+        self.world.git(self.world.original, "config", "shellGuard.askBeforePush", "true")
+
+        self.assert_refused(RERUN_LINE, "asks before each push")
+
+    def test_refuses_when_the_time_for_reading_has_run_out(self) -> None:
+        call = self.expand(RERUN_LINE)[0]
+
+        self.assertIn("ran out", " ".join(workflow_rerun.judge_rerun_call(call, time.monotonic()).reasons))
+
+    def test_refuses_when_github_answers_too_slowly_for_the_guard(self) -> None:
+        self.world.update_state(apiDelaySeconds=SLOW_ANSWER_SECONDS)
+
+        with mock.patch.object(workflow_rerun, "GUARD_SECONDS", SHORT_GUARD_SECONDS):
+            self.assert_refused(RERUN_LINE, "timed out")
+
+    def test_a_failure_inside_the_judge_leaves_the_line_unjudged(self) -> None:
+        with mock.patch.object(workflow_rerun, "_list_line_problems", side_effect=RuntimeError("broken")):
+            self.assertEqual(self.judge_line(RERUN_LINE), [])
+
+    def test_leaves_other_gh_calls_to_the_guards(self) -> None:
+        self.assertEqual(self.judge_line("gh run cancel 1; gh run view 1; gh workflow run checks.yml"), [])
 
 
 if __name__ == "__main__":

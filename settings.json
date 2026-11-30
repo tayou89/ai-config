@@ -193,6 +193,17 @@
         ]
       },
       {
+        "matcher": "Read|Grep|Bash|Monitor|Edit|Write|NotebookEdit|LSP|mcp__.*",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "python3 \"$HOME/.claude/scripts/secret-read-guard-hook.py\"",
+            "timeout": 30,
+            "onFailure": "block"
+          }
+        ]
+      },
+      {
         "matcher": "*",
         "hooks": [
           {
@@ -374,7 +385,41 @@
         ]
       }
     ],
+    "PreSkillShellCommand": [
+      {
+        "matcher": "Bash",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "python3 \"$HOME/.claude/scripts/secret-read-guard-hook.py\"",
+            "timeout": 30,
+            "onFailure": "block"
+          }
+        ]
+      },
+      {
+        "matcher": "*",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "python3 \"$HOME/.claude/scripts/bypass-guard-hook.py\"",
+            "timeout": 30,
+            "onFailure": "continue"
+          }
+        ]
+      }
+    ],
     "PostToolUse": [
+      {
+        "matcher": "*",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "python3 \"$HOME/.claude/scripts/secret-read-guard-hook.py\"",
+            "timeout": 10
+          }
+        ]
+      },
       {
         "matcher": "mcp__ccd_turn__wrap_up|AskUserQuestion",
         "hooks": [
