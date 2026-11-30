@@ -97,6 +97,7 @@ try:
     from shell_command import (
         ENV_NAME,
         GH_HELP_COMMAND,
+        GLOB_PATTERN,
         ORIGIN_SEPARATOR,
         SHEBANG,
         TEMP_DIRECTORY_VARIABLE,
@@ -1502,6 +1503,8 @@ _SAFETY_SCRIPTS = frozenset(
 _FAILURE_REASON = "안전장치가 이 호출을 판단하지 못해 막았습니다: {error}"
 _CHECK_ERROR_REASON = "안전장치의 검사 하나가 끝나지 않아 여쭙니다: {error}"
 _MODE_NOTE = " (권한 모드: {mode})"
+_BRACE_OPEN = "{"
+_BRACE_CLOSE = "}"
 _SKILL_COMMAND_NOTE = " 스킬을 불러올 때 돌리는 명령이라 확인 창을 띄울 수 없어, 묻는 대신 막힙니다. 필요하면 사용자께서 직접 돌려 주세요."
 _CONFIG_REASON = "이 컴퓨터에 설치된 Claude·Codex 설정과 검사 장치는 설정 저장소를 고친 뒤 설치로만 바꿉니다. 직접 고치는 것은 막았습니다: {target}"
 _POSSIBLE_CONFIG_REASON = "읽기만 하는지 알 수 없는 프로그램이 설치된 설정을 가리켜 여쭙니다: {target}"
@@ -2187,12 +2190,27 @@ def _is_hidden_word(call: CommandCall, index: int) -> bool:
     """A word of the call known only when it runs, by the parser's own record, so a quoted `$` as in awk's
     `{print $5}` is not one (replay of 7 days of commands, 2026-11-30); a call read again from a runner's or ssh's
     words may have lost that record, as quoting a runner's words again does, so there any `$` counts."""
-    return index in call.dynamic_words or (_count_inner_levels(call) > 0 and is_hidden(call.argv[index]))
+    word = call.argv[index]
+    is_marked = index in call.dynamic_words and not _is_placed_pattern(word)
+
+    return is_marked or (_count_inner_levels(call) > 0 and is_hidden(word))
 
 
 def _is_hidden_text(call: CommandCall, text: str) -> bool:
     """The same test for a written file, which the parser records by its text."""
-    return call.is_dynamic_text(text) or (_count_inner_levels(call) > 0 and is_hidden(text))
+    is_marked = call.is_dynamic_text(text) and not _is_placed_pattern(text)
+
+    return is_marked or (_count_inner_levels(call) > 0 and is_hidden(text))
+
+
+def _is_placed_pattern(text: str) -> bool:
+    """A word the parser marks only for its glob, whose matches stay inside the folder its fixed part names, so it is
+    judged by its text as a pattern, as a copy from installed scripts to a temporary folder and a search of a
+    project's files showed (replay of 7 days of commands by the shell function arguments task, handed over
+    2026-12-01); a brace expansion may name any word it lists and a hidden part any place, so those stay hidden."""
+    has_braces = _BRACE_OPEN in text and _BRACE_CLOSE in text
+
+    return GLOB_PATTERN.search(text) is not None and not has_braces and not is_hidden(text)
 
 
 def _names_protected_part(word: str) -> bool:
