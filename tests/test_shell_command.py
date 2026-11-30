@@ -33,8 +33,10 @@ if str(SCRIPTS_DIRECTORY) not in sys.path:
 from shell_command import (  # noqa: E402
     DYNAMIC_PLACEHOLDER,
     GhAliasReadError,
+    GitCommand,
     expand_shell_command,
     list_gh_command_readings,
+    parse_git_command,
     read_gh_alias,
 )
 
@@ -212,6 +214,16 @@ class DynamicWordTest(unittest.TestCase):
                 last = expand_shell_command(command, WORK_DIRECTORY, NO_CONFIG_DIRECTORY)[-1]
 
                 self.assertEqual(last.is_dynamic_word(1), expected)
+
+
+class GitOptionTest(unittest.TestCase):
+    def test_an_empty_folder_option_keeps_the_folder_git_runs_in(self) -> None:
+        """Git reads `-C ""` as the folder it already runs in, so an alias there stays readable (Git-side review,
+        2026-12-01)."""
+        self.assertEqual(
+            parse_git_command(["git", "-C", "", "zz"], WORK_DIRECTORY),
+            GitCommand("zz", [], [], {}, WORK_DIRECTORY, 3),
+        )
 
 
 class GhAliasReadingTest(unittest.TestCase):
