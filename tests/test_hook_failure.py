@@ -46,6 +46,7 @@ UNREADABLE_INPUTS = (
 # every adopted hook needs an entry, so a new one cannot skip the test.
 JUDGMENT_PARTS = {
     "back-reference-hook.py": "_make_output",
+    "bypass-guard-hook.py": "make_output",
     "main-session-hook.py": "_make_hook_output",
     "notes-place-hook.py": "_find_notes_place_reason",
     "plain-words-hook.py": "_make_output",
@@ -253,7 +254,9 @@ class HookFaultTest(unittest.TestCase):
                 module = load_script(name)
                 recorder = mock.Mock(return_value=0)
 
-                with mock.patch.object(module, "run_hook", recorder), mock.patch("sys.argv", [name]):
+                stdin = mock.patch("sys.stdin", io.StringIO(json.dumps(TOOL_CALL)))
+
+                with mock.patch.object(module, "run_hook", recorder), mock.patch("sys.argv", [name]), stdin:
                     module.main()
                 self.assertIs(recorder.call_args.args[1], module.FAILURE_POLICY)
 

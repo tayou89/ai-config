@@ -260,5 +260,15 @@ class GhCommandReadingTest(unittest.TestCase):
                 self.assertEqual(list_gh_command_readings(argv), expected)
 
 
+class WrapperTest(unittest.TestCase):
+    def test_env_without_a_command_stays_a_call_since_it_prints_the_environment(self) -> None:
+        """A bare `env` lists every variable, the session's tokens included, so the guards must see it."""
+        bare = expand_shell_command("env", WORK_DIRECTORY, NO_CONFIG_DIRECTORY)
+        wrapped = expand_shell_command("env NAME=value node app.js", WORK_DIRECTORY, NO_CONFIG_DIRECTORY)
+
+        self.assertEqual([call.argv for call in bare], [["env"]])
+        self.assertEqual([call.argv for call in wrapped], [["node", "app.js"]])
+
+
 if __name__ == "__main__":
     unittest.main()
