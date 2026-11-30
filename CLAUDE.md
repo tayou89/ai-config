@@ -5,10 +5,10 @@
 Hooks enforce these and say why when they stop or ask; follow their message, and see "Hooks" in the shared configuration repository's README for how each works (decisions 2026-11-08 to 11-18):
 
 - Commits go only through the `git-commit` wrapper; the shell guard asks before an unusual push, a production, staging, or live-mode run, or, outside task worktrees, a commit of lines the session's write record does not show as its own; in a task worktree only its owner session commits and no other session writes.
-- Starting a session needs a model and effort; when a start goes ahead on an overloaded computer, tell the user the load in one line.
+- Starting a session needs a model and effort, and a Claude session started in Orca a brief whose first line names its starter; when a start goes ahead on an overloaded computer, tell the user the load in one line.
 - Writing code, screen files, notes-folder reports, Figma content, or a motion length or easing it detects in a write, a brief, or a Codex prompt, or asking a question with two or more choices or one that mentions a session or committing, pushing, or merging, is refused until the skills that decide it are loaded with the Skill tool; in a session that has loaded `ux-design`, a choice question also needs a record of what shows each option, or why it is not about a screen.
 - A question that points elsewhere in the chat, or a question dialog in a session another session started, is sent back to where the user sees it (`[BACK-REFERENCE]`, `[SUB-SESSION QUESTION]`).
-- A closing message that says a recommendation changed without saying when its evidence appeared, or that is not in the user's language, is continued once (`[RECOMMENDATION CHANGE]`, `[REPLY LANGUAGE]`).
+- A closing message that says a recommendation changed without saying when its evidence appeared, that is not in the user's language, or that advises `/clear` or `/compact` in a session another session started, is continued once (`[RECOMMENDATION CHANGE]`, `[REPLY LANGUAGE]`, `[SUB-SESSION ADVICE]`).
 - A next-step box or question dialog holding a commit number, command option, exit code, file name, or code is sent back, and a next-step box that asks a decision carries a notice for the closing message (`[PLAIN WORDS]`).
 - Notices never block: `[CONFIG SYNC]`, `[PROJECT GOAL]`, `[BULLETIN]`, `[MAIN SESSION]`, `[ROLE SESSION]`, `[LANGUAGE REMINDER]`, `[PLAN CODE REMINDER]`, and `[REPORT CHECK]`.
 
