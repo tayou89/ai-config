@@ -1555,8 +1555,10 @@ class CommandExpander:
             return [_Argument("", False, True, "")]
 
     def _read_piped_file(self, operand: _Argument, state: _ExpansionState) -> _Argument:
-        path = join_directory(state.cwd, operand.text) or operand.text
-        content = None if operand.dynamic else self._read_text_file(path)
+        """A relative file in a folder only the run decides stays unread rather than read from the checking process's
+        own folder (review of the code, 2026-11-30)."""
+        path = join_directory(state.cwd, operand.text)
+        content = None if operand.dynamic or path is None else self._read_text_file(path)
 
         return _Argument(content or "", False, not content, "")
 
@@ -1567,7 +1569,9 @@ class CommandExpander:
         state: _ExpansionState,
     ) -> _Argument | None:
         """An alias `-c` sets is known only when it runs if any word before the subcommand is, and so is any alias
-        when such a word may name the repository or a setting, as `git -C "$REPO" zz` or `git -c "$(...)" zz`."""
+        when such a word may name the repository or a setting, as `git -C "$REPO" zz` or `git -c "$(...)" zz`, or when
+        the line runs it in a folder only the run decides, whose repository may set its own, rather than read from the
+        checking process's own folder (review of the code, 2026-11-30)."""
         name = git_command.subcommand
         configured = git_command.config_values.get(f"{GIT_ALIAS_SECTION}{name.lower()}")
         is_candidate = name not in GIT_BUILTIN_COMMANDS and f"{GIT_ALIAS_PREFIX}{name}" not in state.active_names
@@ -1581,6 +1585,8 @@ class CommandExpander:
             return _make_hidden_argument()
         elif name.lower() in self._git_aliases:
             return self._git_aliases[name.lower()]
+        elif git_command.work_dir is None:
+            return _make_hidden_argument()
         else:
             return _make_configured_argument(self._read_git_alias(git_command.work_dir, name))
 
