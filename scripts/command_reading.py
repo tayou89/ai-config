@@ -1,6 +1,6 @@
 """Whether a parsed command call only reads, and whether a call that may write hides its target.
 
-Moved unchanged from worktree-guard-hook.py so the bypass guard and the worktree guard share one reader test.
+Moved from worktree-guard-hook.py so the bypass guard and the worktree guard share one reader test.
 """
 
 from __future__ import annotations
@@ -13,6 +13,7 @@ from shell_command import (
     CommandCall,
     find_script_index,
     parse_git_command,
+    read_embedded_tool,
 )
 
 _READING_GIT_SUBCOMMANDS = frozenset(
@@ -70,14 +71,19 @@ _REPORT_COMMAND = "report"
 _READING_PROGRAMS = frozenset(
     {
         "[",
+        "[[",
         "basename",
+        "break",
+        "case",
         "cat",
         "cd",
         "cmp",
         "column",
         "comm",
+        "continue",
         "cut",
         "date",
+        "declare",
         "df",
         "diff",
         "dirname",
@@ -89,40 +95,85 @@ _READING_PROGRAMS = frozenset(
         "false",
         "fgrep",
         "file",
+        "for",
+        "getopts",
         "grep",
         "head",
         "jq",
+        "local",
         "ls",
+        "mapfile",
         "md5",
         "nl",
         "od",
         "popd",
         "printf",
+        "ps",
         "pushd",
         "pwd",
+        "read",
+        "readarray",
         "readlink",
+        "readonly",
         "realpath",
+        "return",
         "rg",
+        "select",
+        "seq",
         "shasum",
+        "shift",
         "sleep",
         "stat",
         "tail",
         "test",
         "tr",
         "true",
+        "typeset",
         "uname",
         "unset",
         "wc",
         "which",
     },
 )
-_FIND_PROGRAM = "find"
-_FIND_WRITING_ACTIONS = frozenset({"-delete", "-fprint", "-fprint0", "-fprintf", "-fls"})
+FIND_PROGRAM = "find"
+_FIND_WRITING_ACTIONS = frozenset({"-delete", "-rm", "-fprint", "-fprint0", "-fprintf", "-fls"})
 _SORT_PROGRAM = "sort"
 _SORT_OUTPUT_OPTIONS = ("-o", "--output")
 _SED_PROGRAMS = frozenset({"sed", "gsed"})
 _SED_READING_OPTIONS = frozenset({"-n", "-E", "-r", "--quiet", "--silent"})
-_SED_PRINT_SCRIPT = re.compile(r"(?:\d+|\$)(?:,(?:\d+|\$))?p")
+_SED_ADDRESS = r"(?:\d+|\$|/(?:[^/\\\n]|\\.)*/)"
+_SED_PRINT_SCRIPT = re.compile(rf"{_SED_ADDRESS}(?:,{_SED_ADDRESS})?p")
+_UGREP_PROGRAM = "ugrep"
+_UGREP_PROGRAM_OPTION_PARTS = ("-filter", "-pager", "-view", "-format-open", "-config")
+_UGREP_CONFIG_PREFIX = "---"
+_SUBSCRIPT_BUILTINS = frozenset(
+    {
+        "[",
+        "[[",
+        "break",
+        "continue",
+        "declare",
+        "export",
+        "for",
+        "getopts",
+        "local",
+        "mapfile",
+        "printf",
+        "read",
+        "readarray",
+        "readonly",
+        "return",
+        "select",
+        "shift",
+        "test",
+        "typeset",
+        "unset",
+    }
+)
+_SUBSTITUTION_MARKS = ("$(", "`")
+_CALLBACK_READERS = frozenset({"mapfile", "readarray"})
+_CALLBACK_OPTION_LETTER = "C"
+_LONG_OPTION_PREFIX = "--"
 _GH_PROGRAM = "gh"
 _READING_GH_COMMANDS = {
     "pr": frozenset({"view", "list", "checks", "status", "diff"}),
@@ -149,8 +200,9 @@ VALUE_SEPARATOR = "="
 
 def is_reading_call(call: CommandCall) -> bool:
     """Whether a call's program only reads: known readers, read-only Git, gh, and Codex, and print-only sed, with no
-    option or variable that makes it run another program."""
-    program = _read_program_name(call.argv[0]) if call.argv else ""
+    option or variable that makes it run another program. The commands find's `-exec` runs are listed as calls of
+    their own, so find counts by its own actions."""
+    program = _read_reading_name(call)
     git_command = parse_git_command(call.argv, call.cwd)
     writes_index = find_script_index(call.argv, SESSION_WRITES_NAME)
     arguments = call.argv[1:]
@@ -164,20 +216,54 @@ def is_reading_call(call: CommandCall) -> bool:
         return call.argv[writes_index + 1 : writes_index + 2] == [_REPORT_COMMAND]
     elif git_command is not None:
         return _is_reading_git(git_command.subcommand, git_command.arguments, git_command.global_options)
-    elif program == _FIND_PROGRAM:
+    elif program == FIND_PROGRAM:
         return not any(argument in _FIND_WRITING_ACTIONS for argument in arguments)
     elif program == _SORT_PROGRAM:
         return not any(argument.startswith(_SORT_OUTPUT_OPTIONS) for argument in arguments)
     elif program == _RG_PROGRAM:
         return not any(argument.startswith(_RG_PROGRAM_OPTIONS) for argument in arguments)
+    elif program == _UGREP_PROGRAM:
+        return not any(map(_is_ugrep_program_option, arguments))
     elif program in _SED_PROGRAMS:
         return _is_print_only_sed(arguments)
     elif program == _GH_PROGRAM:
         return arguments[1:2] != [] and arguments[1] in _READING_GH_COMMANDS.get(arguments[0], frozenset())
     elif program == _CODEX_PROGRAM:
         return _is_read_only_codex(arguments)
+    elif program in _SUBSCRIPT_BUILTINS:
+        return not _runs_given_code(call, program)
     else:
         return program in _READING_PROGRAMS
+
+
+def _runs_given_code(call: CommandCall, program: str) -> bool:
+    """Whether a shell builtin may run code its words hold: bash works out an array subscript in a name or an
+    arithmetic word, running a command substitution in it even from quoted text (`read 'a[$(cmd)]'`), and
+    mapfile runs the command its `-C` names (`help mapfile`, bash 5; review of the code, 2026-11-30)."""
+    words = [word for index, word in enumerate(call.argv[1:], start=1) if index not in call.dynamic_words]
+    has_callback = program in _CALLBACK_READERS and any(
+        word.startswith(OPTION_PREFIX) and not word.startswith(_LONG_OPTION_PREFIX) and _CALLBACK_OPTION_LETTER in word
+        for word in call.argv[1:]
+    )
+
+    return has_callback or any(mark in word for word in words for mark in _SUBSTITUTION_MARKS)
+
+
+def _read_reading_name(call: CommandCall) -> str:
+    """The program a call runs, for the reader test, reading Claude Code's own program under a tool's name as that
+    tool, as `read_embedded_tool` describes."""
+    if call.argv:
+        return read_embedded_tool(call.argv[0], call.assignments) or _read_program_name(call.argv[0])
+    else:
+        return ""
+
+
+def _is_ugrep_program_option(argument: str) -> bool:
+    """The ugrep options that run another program or read settings that may name one, which the `grep` stand-in
+    leaves to the system's grep for the same reason."""
+    return argument.startswith(_UGREP_CONFIG_PREFIX) or (
+        argument.startswith(OPTION_PREFIX) and any(part in argument for part in _UGREP_PROGRAM_OPTION_PARTS)
+    )
 
 
 def _read_program_name(word: str) -> str:
@@ -218,7 +304,8 @@ def _read_git_config_key(global_options: list[str], index: int) -> str | None:
 
 
 def _is_print_only_sed(arguments: list[str]) -> bool:
-    """`sed -n 1,20p <file>` and the like; any other script may write a file with its `w` command."""
+    """`sed -n 1,20p <file>`, `sed -n '/^## 1/,/^## 2/p' <file>`, and the like; any other script may write a file with
+    its `w` command."""
     options = [argument for argument in arguments if argument.startswith(OPTION_PREFIX)]
     operands = [argument for argument in arguments if not argument.startswith(OPTION_PREFIX)]
 
