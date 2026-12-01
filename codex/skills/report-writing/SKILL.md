@@ -7,7 +7,7 @@ description: Write and shape reports, plans, reviews, decision documents, and an
 
 # Report Writing Principles
 
-Apply when writing or revising a report, plan, review, decision document, or any other document that the user or another session will read later, in a notes folder or a project, and when keeping a notes folder. The prose principles come first and apply to any document others will read; the rest sets the shape of reports and plans. Follow project rules first.
+Apply when writing or revising a report, plan, review, decision document, or any other document that the user or another session will read later, in a notes folder or a project, and when keeping a notes folder. Before starting a report or review about a possible future risk, apply `product-planning` "Demand first". The prose principles come first and apply to any document others will read; the rest sets the shape of reports and plans. Follow project rules first.
 
 ## Prose
 
@@ -48,7 +48,7 @@ Apply these principles when writing or revising documents, plans, reports, and e
 ## First screen
 
 - Fit what the reader needs to act into about the first 1,500 characters, one screen in the note app: a title that states the finding in everyday words, then a section headed `요약` (user decision, 2026-11-16; corrected 2026-11-30, when the user could not find a callout summary).
-- In that section, give the findings as short lines with one key number each, the changes as a numbered list saying what each changes, the cost, main risk, and how to undo it in a line or two, the status, and what the user must decide or do with your recommendation and its reason, describing each option in its own words; for a decision, put the five-axis table right after it, and give the same summary in the chat (user decision, 2026-11-16; corrected 2026-11-30).
+- In that section, give the findings as short lines with one key number each, the changes as a numbered list saying what each changes, the cost, main risk, and how to undo it in a line or two, the status, and what the user must decide or do with your recommendation and its reason, describing each option in its own words; for a decision, put the five-axis table right after it; the reply opens with the same summary, as `collaboration-core` "Plain replies and labels" sets (user decision, 2026-11-16; corrected 2026-11-30).
 - Put record details (author session, requester, date, commits, source file) in the note's properties at the top (YAML front matter), and session ids, commands, file names, and check output in the body or appendix, not in the opening (user decision, 2026-11-16).
 
 ## Current state only

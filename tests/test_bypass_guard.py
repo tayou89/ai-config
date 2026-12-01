@@ -2070,6 +2070,28 @@ class ReplayFixReviewTest(GuardTestCase):
             with self.subTest(command=command):
                 self.assertEqual(self.list_reading(command), [("set", reads)])
 
+    def test_arithmetic_substitutions_are_still_judged(self) -> None:
+        """A substitution inside `$(( ))`, `(( ))`, or `$[ ]` runs, quoted or not, a `((` that does not close as `))`
+        is a subshell, and a command after math or a `${ }` with quoted brackets still runs (reviews of the code,
+        2026-12-01; checked in bash 3.2 and zsh 5.9)."""
+        config = self.world.config
+
+        self.check_commands(
+            [
+                (f": $(( $(touch {config}/rules/probe) + 1 ))", DENY),
+                (f'(( "$(touch {config}/rules/probe)" ))', DENY),
+                (f"((touch {config}/rules/probe); true)", DENY),
+                (f'(( ${{y:-"{{"}} )); touch {config}/rules/probe; # }}', DENY),
+                (f": $(( '))$(touch {config}/rules/probe)' ))", DENY),
+                (f": $(( $(true # ((\n) )); touch {config}/rules/probe; # ))", DENY),
+                (f": $[ '$(touch {config}/rules/probe)' ]", DENY),
+                (f': ${{y:-"{{"}}; touch {config}/rules/probe; # }}', DENY),
+                (f"echo $(( 1 + 2 )) && ls {config}", PASS),
+                (f"(( 1 + \\$(touch {config}/rules/probe) )); ls {config}", PASS),
+            ],
+            self.world.other,
+        )
+
     def test_builtins_that_run_code_from_their_words_do_not_only_read(self) -> None:
         self.check_commands([("readarray -C 'touch ~/.claude/rules/probe; :' < input", ASK)], self.world.other)
         for command, reads in [
