@@ -41,6 +41,7 @@ if str(SCRIPTS_DIRECTORY) not in sys.path:
 from shell_command import (  # noqa: E402
     DYNAMIC_PLACEHOLDER,
     CommandExpander,
+    ExpansionLimitError,
     GhAliasReadError,
     GitCommand,
     SecretCodeError,
@@ -55,6 +56,7 @@ from shell_command import (  # noqa: E402
 OTHER_WORK_DIRECTORY = "/home/someone"
 NESTING_DEPTH = 16
 NESTING_READ_LIMIT = 2 * NESTING_DEPTH
+VALUE_CHAIN_LENGTH = 10
 TEMP_FOLDER = os.environ.get("TMPDIR", "/tmp").rstrip("/")
 GH_ALIAS_LIST_TEXT = "co: pr checkout\nml: |-\n    pr\n    merge\nq: 'pr view'\n"
 
@@ -377,6 +379,172 @@ PARAMETER_CASES: dict[str, tuple[str, list[str]]] = {
     "a bare brace, which zsh counts and bash does not": (": ${y:-{}; git y", [":", ":", "git"]),
     "a substitution in a default runs": (": ${y:-$(git y)}", ["git", ":"]),
 }
+VALUE_REREAD_CASES: dict[str, tuple[str, list[str]]] = {
+    "let reads its words as math": ("let 'a[$(git y)]=1'", ["git", "let"]),
+    "let reads a double-quoted word as math": ('let "a[\\$(git y)]=1"', ["git", "let"]),
+    "let reads a variable's value as math": ("x='a[$(git y)]'; let x", ["git", "let"]),
+    "math reads a variable's value as math": ("x='a[$(git y)]'; : $((x))", ["git", ":"]),
+    "math reads an expanded value as math": ("x='a[$(git y)]'; : $(( $x ))", ["git", ":"]),
+    "an arithmetic command reads a value as math": ("x='a[$(git y)]'; (( x ))", ["git"]),
+    "the old $[ ] form reads a value as math": ("x='a[$(git y)]'; : $[x]", ["git", ":"]),
+    "math follows a chain of names": ("y='a[$(git y)]'; x=y; : $((x))", ["git", ":"]),
+    "math leaves a plain substitution in a value as text": ("x='$(git y)'; : $((x))", [":"]),
+    "math reads a nested subscript in a value": ("x='1+a[b[$(git y)]]'; : $((x))", ["git", ":"]),
+    "math reads a backtick in a subscript": ("x='a[`git y`]'; : $((x))", ["git", ":"]),
+    "math reads the known part of a partial value": ('x="b[\\$(git y)]$unknown"; : $((x))', ["git", ":"]),
+    "an arithmetic command after if": ("x='a[$(git y)]'; if ((x)); then :; fi", ["git", ":"]),
+    "an arithmetic command after while": ("x='a[$(git y)]'; while ((x)); do break; done", ["git", "break"]),
+    "an arithmetic command after until": ("x='a[$(git y)]'; until ((x)); do break; done", ["git", "break"]),
+    "an arithmetic command after elif": (
+        "x='a[$(git y)]'; if false; then :; elif ((x)); then :; fi",
+        ["false", ":", "git", ":"],
+    ),
+    "an arithmetic command after else": ("x='a[$(git y)]'; if false; then :; else ((x)); fi", ["false", ":", "git"]),
+    "an arithmetic command after do": ("x='a[$(git y)]'; for i in 1; do ((x)); done", ["for", "git", "for", "git"]),
+    "an arithmetic command in a group": ("x='a[$(git y)]'; { ((x)); }", ["git"]),
+    "an arithmetic command after !": ("x='a[$(git y)]'; ! ((x))", ["git"]),
+    "an arithmetic command after time": ("x='a[$(git y)]'; time ((x))", ["git"]),
+    "a counting loop reads its math": ("x='a[$(git y)]'; for ((i=x; i<0; i++)); do :; done", ["git", "for", ":"]),
+    "a -i declaration reads its value as math": ("declare -i x='a[$(git y)]'", ["git", "declare"]),
+    "a later assignment to a -i variable is read as math": ("declare -i x; x='a[$(git y)]'", ["declare", "git"]),
+    "appending to a -i variable is read as math": ("declare -i x=1; x+='a[$(git y)]'", ["declare", "git"]),
+    "a local -i variable in a function": ("f(){ local -i x; x='a[$(git y)]'; }; f", ["f", "local", "git"]),
+    "+i takes the math away": ("declare +i x; x='a[$(git y)]'", ["declare"]),
+    "+i after -i takes the math away": ("declare -i x; declare +i x; x='a[$(git y)]'", ["declare", "declare"]),
+    "-a keeps -i": ("declare -i n; declare -a n; n='b[$(git y)]'", ["declare", "declare", "git"]),
+    "a loop reads its words into a -i variable as math": (
+        "declare -i x; for x in 'a[$(git y)]'; do :; done",
+        ["declare", "git", "for", ":"],
+    ),
+    "read gives a -i variable its input as math": (
+        "declare -i x; read x <<< 'a[$(git y)]'",
+        ["declare", "git", "read"],
+    ),
+    "read in a pipe gives a -i variable its input as math": (
+        "declare -i n; printf '%s\\n' 'b[$(git y)]' | read -r n",
+        ["declare", "printf", "git", "read"],
+    ),
+    "printf -v gives a -i variable its text as math": (
+        "declare -i n; printf -v n %s 'b[$(git y)]'",
+        ["declare", "git", "printf"],
+    ),
+    "export sets a -i variable as math": ("declare -i n; export n='b[$(git y)]'", ["declare", "git", "export"]),
+    "readonly sets a -i variable as math": ("declare -i n; readonly n='b[$(git y)]'", ["declare", "git", "readonly"]),
+    "declare sets a -i variable as math": ("declare -i n; declare n='b[$(git y)]'", ["declare", "git", "declare"]),
+    "local sets a -i variable as math": (
+        "f(){ local -i n; local n='b[$(git y)]'; }; f",
+        ["f", "local", "git", "local"],
+    ),
+    "assignments in one command are read in order": ("declare -i n; x='b[$(git y)]' n=x", ["declare", "git"]),
+    "[[ ]] reads compared numbers as math": ("[[ 'a[$(git y)]' -eq 0 ]]", ["git", "[["]),
+    "[[ ]] reads an expanded number as math": ("x='a[$(git y)]'; [[ $x -eq 0 ]]", ["git", "[["]),
+    "[[ ]] reads a compared name as math": ("x='a[$(git y)]'; [[ x -eq 0 ]]", ["git", "[["]),
+    "[[ ]] reads the numbers of each comparison": ("x='b[$(git y)]'; [[ 1 -eq 1 && x -eq 0 ]]", ["git", "[["]),
+    "[[ ]] reads no math in a string comparison beside one": ("x='b[$(git y)]'; [[ 1 -eq 1 && x == x ]]", ["[["]),
+    "[ ] compares numbers without math": ("x='a[$(git y)]'; [ \"$x\" -eq 0 ]", ["["]),
+    "test compares numbers without math": ("test 'a[$(git y)]' -eq 0", ["test"]),
+    "an element assignment reads its subscript as math": ("a['$(git y)']=1", ["git", "a[$(git y)]=1"]),
+    "an element assignment reads a name in its subscript": ("x='b[$(git y)]'; a[x]=2", ["git", "a[x]=2"]),
+    "a second element assignment reads its subscript": ("x='b[$(git y)]'; a[0]=0 a[x]=1", ["git", "a[0]=0"]),
+    "an element of an undeclared array reads its subscript": ("x='b[$(git y)]'; m[x]=1", ["git", "m[x]=1"]),
+    "math reads an element's value": ("a[0]='b[$(git y)]'; : $((a[0]))", ["a[0]=b[$(git y)]", "git", ":"]),
+    "an element of a -i array is read as math": (
+        "declare -ia a; a[0]='b[$(git y)]'",
+        ["declare", "git", "a[0]=b[$(git y)]"],
+    ),
+    "an element read reads its subscript as math": ("x='b[$(git y)]'; : ${a[x]}", ["git", ":"]),
+    "an offset is read as math": ("x='b[$(git y)]'; s=hello; : ${s:x}", ["git", ":"]),
+    "a length is read as math": ("x='a[$(git y)]'; s=abc; : ${s:0:x}", ["git", ":"]),
+    "an indirect name reads its subscript": ("x='a[$(git y)]'; : ${!x}", ["git", ":"]),
+    "an indirect name with a default reads its subscript": ("x='a[$(git y)]'; : ${!x:-z}", ["git", ":"]),
+    "a list offset is read as math": ("x='a[$(git y)]'; arr=(zero one); : ${arr[@]:x}", ["zero", "git", ":"]),
+    "a subscript inside a subscript is read as math": (
+        "x='a[$(git y)]'; arr=(0 1); : ${arr[arr[0]+x]}",
+        ["0", "git", ":"],
+    ),
+    "a word list offset is read as math": ("x='a[$(git y)]'; set -- 1 2; : ${@:x}", ["set", "git", ":"]),
+    "a joined word list offset is read as math": ("x='a[$(git y)]'; set -- 1 2; : ${*:x}", ["set", "git", ":"]),
+    "a word's offset is read as math": ("x='a[$(git y)]'; set -- abc; : ${1:x}", ["set", "git", ":"]),
+    "zsh's e flag reads a value again": ("x='$(git y)'; : ${(e)x}", ["git", ":"]),
+    "zsh's e flag reads a nested value again": ("x='$(git y)'; : ${(e)${x}}", ["git", ":"]),
+    "zsh's Qe flags read a quoted value again": ("x='\\$(git y)'; : ${(Qe)x}", ["git", ":"]),
+    "zsh's e flag reads an element value again": (
+        "typeset -A a; a[key]='$(git y)'; : ${(e)a[key]}",
+        ["typeset", "a[key]=$(git y)", "git", ":"],
+    ),
+    "math in a here-document reads a value as math": ("x='a[$(git y)]'; cat <<EOF\n$((x))\nEOF", ["git", "cat"]),
+    "a here-document is read before its command sets the value": (
+        "x='b[$(git y)]'\nread -r x <<EOF\n$((x))\nEOF",
+        ["git", "read"],
+    ),
+    "math in a here-string reads a value as math": ("x='a[$(git y)]'; cat <<< $((x))", ["git", "cat"]),
+    "an alias's last command reads its math": (
+        "alias arith=': $((x))'\nx='b[$(git y)]'\narith",
+        ["alias", ":", "arith", "git", ":"],
+    ),
+    "math reads the last word before": (": 'b[$(git y)]'; : $((_))", [":", "git", ":"]),
+    "let reads the last word before": (": 'b[$(git y)]'; let _", [":", "git", "let"]),
+    "a name math assigns is not read": ("x='b[$(git y)]'; ((x=0))", []),
+    "a name in a substitution in math is not read": ("x='b[$(git y)]'; : $(( $(printf 1 x) ))", ["printf", ":"]),
+    "printf -v sets a subscripted name": ("printf -v 'a[$(git y)]' %s 1", ["git", "printf"]),
+    "read sets a subscripted name": ("read 'a[$(git y)]' <<< 1", ["git", "read"]),
+    "read -n reads a subscripted word": ("read -n 'a[$(git y)]' y <<< 1", ["git", "read"]),
+    "declare sets a subscripted name": ("declare 'a[$(git y)]=1'", ["git", "declare"]),
+    "local sets a subscripted name": ("f(){ local 'a[$(git y)]=1'; }; f", ["f", "git", "local"]),
+    "export sets a subscripted name": ("export 'a[$(git y)]=1'", ["git", "export"]),
+    "getopts sets a subscripted name": ("getopts a 'a[$(git y)]' -a", ["git", "getopts"]),
+    "[[ -v ]] tests a subscripted name": ("[[ -v 'a[$(git y)]' ]]", ["git", "[["]),
+    "[ -v ] tests a subscripted name": ("[ -v 'a[$(git y)]' ]", ["git", "["]),
+    "mapfile leaves its name as written": ("mapfile 'a[$(git y)]' <<< 1", ["mapfile"]),
+    "readonly leaves its name as written": ("readonly 'a[$(git y)]=1'", ["readonly"]),
+    "unset leaves its name as written": ("unset 'a[$(git y)]'", ["unset"]),
+    "exit reads its number without math": ("( exit 'a[$(git y)]' )", ["exit"]),
+    "shift reads its number without math": ("x='a[$(git y)]'; f(){ shift \"$x\"; }; f 1 2", ["f", "shift"]),
+    "printf %d reads its number without math": ("printf '%d' 'a[$(git y)]'", ["printf"]),
+    "kill reads its signal without math": ("kill -s 0 'a[$(git y)]'", ["kill"]),
+    "a known number runs nothing": ("n=3; echo $((n+1))", ["echo"]),
+    "a number known only when the line runs adds nothing": (
+        "n=$(grep -c y README.md); echo $((n+1))",
+        ["grep", "echo"],
+    ),
+    "a value not read as math runs nothing": ("x='a[$(git y)]'; echo \"$x\"", ["echo"]),
+    "a string comparison runs nothing": ("x='a[$(git y)]'; [[ $x == 0 ]]", ["[["]),
+    "a prefix assignment to a -i variable runs nothing": ("declare -i x; x='a[$(git y)]' true", ["declare", "true"]),
+    "zsh's integer does not read a value again": ("integer x='a[$(git y)]'", ["integer"]),
+    "zsh's integer does not read a later value again": ("integer x; x='a[$(git y)]'", ["integer"]),
+    "export -i gives no math": ("export -i n='a[$(git y)]'", ["export"]),
+    "declare -F sets no number": ("declare -F x='a[$(git y)]'", ["declare"]),
+    "a value naming itself is read once": ("x=y; y=x; : $((x))", [":"]),
+    "an = inside a declared subscript stays in it": ("declare 'a[$(echo x=1; git y)]=1'", ["echo", "git", "declare"]),
+    "an = inside a read subscript stays in it": ("read 'a[$(echo x=1; git y)]' <<< 1", ["echo", "git", "read"]),
+}
+LAST_WORD_CASES: dict[str, tuple[str, str | None]] = {
+    "a simple command's last word": ('mkdir -p d && cd "$_" && git status', "/tmp/d"),
+    "after a pipe": ('printf x | cat d; cd "$_"; git status', None),
+    "after a subshell": (': a; (cd x); cd "$_"; git status', None),
+    "after a glob": ('ls *.md; cd "$_"; git status', None),
+    "after an assignment only": (': d; x=1; cd "$_"; git status', None),
+    "after a declaration": ('declare y=d; cd "$_"; git status', None),
+    "after [[ ]]": (': d; [[ -n x ]]; cd "$_"; git status', "/tmp/d"),
+    "after a background job": (': d &\ncd "$_"; git status', None),
+    "after a function call": ('f(){ : c; }; f d; cd "$_"; git status', "/tmp/d"),
+    "inside a function at its start": ('f(){ cd "$_"; git status; }; : d; f e', None),
+    "after a loop": ('for i in a; do : d; done; cd "$_"; git status', None),
+    "after a command with no arguments": ('pwd; cd "$_"; git status', "/tmp/pwd"),
+    "after a while loop, whose condition ran last": (': a; while false; do : d; done; cd "$_"; git status', None),
+    "after an until loop": (': a; until true; do : d; done; cd "$_"; git status', None),
+    "after a counting loop": (': a; for ((i=0;i<1;i++)); do : d; done; cd "$_"; git status', None),
+    "after a declaration behind builtin": (': a; builtin export NOPE=1; cd "$_"; git status', None),
+    "after a declaration behind time": (': a; time export NOPE=1; cd "$_"; git status', None),
+    "after eval behind builtin": (': a; builtin eval ": q"; cd "$_"; git status', None),
+    "after alias behind builtin": (': a; builtin alias zz=:; cd "$_"; git status', None),
+    "after exec with only redirections": (': a; exec 2>/dev/null; cd "$_"; git status', None),
+    "after a plain command behind builtin": (': a; builtin : d; cd "$_"; git status', "/tmp/d"),
+    "after a plain command behind command -p": (': a; command -p : d; cd "$_"; git status', "/tmp/d"),
+    "after a variable word": ('v=d; : "$v"; cd "$_"; git status', "/tmp/d"),
+    "inside bash": ("bash -c ': d; cd \"$_\"; git status'", "/tmp/d"),
+    "inside sh, which may be dash and keeps its first value": ("sh -c ': d; cd \"$_\"; git status'", None),
+}
 GH_READING_CASES: dict[str, tuple[list[str], list[list[int]]]] = {
     "an unknown option before the command is read both ways": (
         ["gh", "-b", "x", "pr", "merge"],
@@ -422,6 +590,22 @@ class CommandCallTest(unittest.TestCase):
         call = next(call for call in calls if call.argv[:1] == ["orca"])
 
         self.assertEqual(call.dynamic_words, frozenset(range(6, len(call.argv))))
+
+    def test_the_last_word_before_is_known_where_both_shells_agree(self) -> None:
+        """`$_` holds the last word of the command the shell ran before; bash and zsh set it alike after a simple
+        command, `[[ ]]`, a function call, or a plain command behind `builtin` or `command`, and differently after
+        a pipe, a subshell, a glob, a loop, a declaration, `eval`, or `alias` even behind `builtin` or `time`, an
+        `exec` with only redirections, a background job, or inside a function, where it is known only when the line runs, as at the line's start,
+        which the hook process's own `_` does not tell, and throughout `sh`, which is dash on Debian and Ubuntu and
+        keeps the value it started with (checked in bash 3.2 and 5.2, zsh 5.9, and dash 0.5.12, 2026-12-01)."""
+        shown = expand_shell_command("echo $_", WORK_DIRECTORY, NO_CONFIG_DIRECTORY)
+
+        self.assertEqual(shown[0].dynamic_words, frozenset({1}))
+        for name, (command, expected) in LAST_WORD_CASES.items():
+            with self.subTest(name, command=command):
+                calls = expand_shell_command(command, WORK_DIRECTORY, NO_CONFIG_DIRECTORY)
+
+                self.assertEqual([call.cwd for call in calls if call.argv[:1] == ["git"]], [expected])
 
 
 class ConditionalExpressionTest(unittest.TestCase):
@@ -483,6 +667,37 @@ class MathAndParameterReadingTest(unittest.TestCase):
                 calls = expand_shell_command(command, WORK_DIRECTORY, NO_CONFIG_DIRECTORY)
 
                 self.assertEqual([call.argv[0] for call in calls], expected)
+
+    def test_values_the_shell_reads_again_as_math_run_their_substitutions(self) -> None:
+        """Bash reads a variable's value again as math wherever math names the variable, and reads as math the words
+        of `let`, the numbers `[[` compares, values a `-i` variable takes, array subscripts, offsets, and lengths,
+        and the subscripts of names that builtins set or test, running the substitutions inside the subscripts of
+        that text; zsh does so for `let`, compared numbers, and subscripts written in the line, and runs every
+        substitution in the value `${(e)name}` names. `[`, `test`, `exit`, `shift`, `kill`, and `printf %d` read
+        numbers without math (checked in bash 3.2 and 5.2 and zsh 5.9, 2026-12-01)."""
+        for name, (command, expected) in VALUE_REREAD_CASES.items():
+            with self.subTest(name, command=command):
+                calls = expand_shell_command(command, WORK_DIRECTORY, NO_CONFIG_DIRECTORY)
+
+                self.assertEqual([call.argv[0] for call in calls if call.argv], expected)
+
+    def test_each_value_is_read_once_per_command(self) -> None:
+        """Each name a command's math reads is read once, so a chain of values whose subscripts each name the next
+        twice is read once per value, not about 2 to the chain's length times."""
+        values = [f"a{index}='b[$(: $((a{index + 1})) $((a{index + 1})))]'" for index in range(VALUE_CHAIN_LENGTH)]
+        rerun = CommandExpander._expand_rerun_substitutions
+        counting = mock.patch.object(CommandExpander, "_expand_rerun_substitutions", autospec=True, side_effect=rerun)
+
+        with counting as reading:
+            expand_shell_command("; ".join([*values, ": $((a0))"]), WORK_DIRECTORY, NO_CONFIG_DIRECTORY)
+
+        self.assertEqual(reading.call_count, VALUE_CHAIN_LENGTH)
+
+    def test_values_that_name_each_other_stop_at_the_depth_limit(self) -> None:
+        command = "x='b[$(: $((y)))]'; y='b[$(: $((x)))]'; : $((x))"
+
+        with self.assertRaises(ExpansionLimitError):
+            expand_shell_command(command, WORK_DIRECTORY, NO_CONFIG_DIRECTORY)
 
     def test_nested_math_is_read_a_bounded_number_of_times(self) -> None:
         """Math found not to close is taken back and read as a substitution, and a line with quotes in math is read
@@ -904,6 +1119,9 @@ class CredentialFileTest(unittest.TestCase):
             f'eval "${SECRET_NAME} push"',
             f'sh <<<"${SECRET_NAME}"',
             f"{SECRET_NAME}=git; ${SECRET_NAME} push",
+            f"(( {SECRET_NAME} ))",
+            f"echo $(( ${SECRET_NAME} + 1 ))",
+            f"declare -i COUNT; COUNT={SECRET_NAME}",
         ]:
             with self.subTest(command=command), self.assertRaises(SecretCodeError):
                 expand_shell_command(command, WORK_DIRECTORY, NO_CONFIG_DIRECTORY, environment)
