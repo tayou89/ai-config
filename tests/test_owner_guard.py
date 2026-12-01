@@ -32,6 +32,7 @@ from owner_world import (
     THIRD,
     OwnerWorld,
     Session,
+    ended_process_start,
 )
 from workflow_world import BASE, ENCODING
 
@@ -105,6 +106,11 @@ class OwnerGuardTest(unittest.TestCase):
             "set -x; true",
             "set -A 'a[$(touch notes.txt)]' x",
             'a=cat; set -A a touch; "$a" notes.txt',
+            ": $(( $(touch notes.txt) ))",
+            '(( "(" )); touch notes.txt',
+            '(( ${y:-"{"} )); touch notes.txt; # }',
+            ": $(( '))$(touch notes.txt)' ))",
+            ": $[ '$(touch notes.txt)' ]",
         ]
 
         for command in commands:
@@ -428,7 +434,7 @@ class OwnerClaimTest(unittest.TestCase):
         self.assertEqual(self.world.decide(OTHER, "Write", self.write_input, self.world.root), DENY)
 
     def test_a_terminal_owner_whose_process_ended_has_left(self) -> None:
-        self.world.write_owner(self.worktree, TERMINAL, {"pid": 999_999, "started": "Thu Jan  1 00:00:00 1970"})
+        self.world.write_owner(self.worktree, TERMINAL, {"pid": 999_999, "started": ended_process_start()})
         self.assertEqual(self.world.decide(OTHER, "Write", self.write_input, self.world.root), PASS)
         self.assertEqual(self.world.read_owner_cli(self.worktree), OTHER.cli)
 

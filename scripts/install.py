@@ -180,6 +180,8 @@ HOOKS_PATH_KEY = "core.hooksPath"
 COMMIT_HOOKS_DIRECTORY = ".githooks"
 MERGE_BY_NAME_KEYS = ("enabledPlugins", "extraKnownMarketplaces", "env")
 HOOKS_KEY = "hooks"
+PERMISSIONS_KEY = "permissions"
+DENY_KEY = "deny"
 HOOK_HANDLERS_KEY = "hooks"
 HOOK_COMMAND_KEY = "command"
 HOOK_PREVIEW_CHARACTERS = 80
@@ -412,8 +414,10 @@ def merge_settings(
     repository: dict[str, Any],
     machine_values: dict[str, Any],
     owned_hooks: set[HookHandler],
+    owned_denials: set[str],
 ) -> dict[str, Any]:
-    """Merge settings.json: repository values win, and lines only this computer has stay, other apps' hooks included."""
+    """Merge settings.json: repository values win, and lines only this computer has stay, other apps' hooks and this
+    computer's own deny rules included."""
     merged = dict(installed)
     keys = list(repository) + [key for key in machine_values if key not in repository]
 
@@ -422,6 +426,8 @@ def merge_settings(
             merged[key] = {**installed.get(key, {}), **repository.get(key, {}), **machine_values.get(key, {})}
         elif key == HOOKS_KEY:
             merged[key] = merge_hooks(installed.get(key), repository[key], owned_hooks)
+        elif key == PERMISSIONS_KEY:
+            merged[key] = merge_permissions(installed.get(key), repository[key], owned_denials)
         else:
             merged[key] = repository[key]
     return merged
@@ -433,6 +439,29 @@ def merge_hooks(installed: object, repository: Mapping[str, Any], owned: set[Hoo
     events = list(repository) + [event for event in kept if event not in repository]
 
     return {event: [*repository.get(event, []), *kept.get(event, [])] for event in events}
+
+
+def merge_permissions(installed: object, repository: Mapping[str, Any], owned: set[str]) -> dict[str, Any]:
+    """Take the repository's permissions and keep after its deny rules those only this computer added, such as a folder
+    of its own that sessions must not read, since a deny rule only narrows what a session may do (decision 2026-12-01);
+    allow rules and the other keys stay the repository's."""
+    kept = keep_unowned_denials(installed, owned | set(list_deny_rules(repository)))
+
+    if kept:
+        return {**repository, DENY_KEY: [*list_deny_rules(repository), *kept]}
+    else:
+        return dict(repository)
+
+
+def keep_unowned_denials(permissions: object, owned: set[str]) -> list[str]:
+    return list(dict.fromkeys(rule for rule in list_deny_rules(permissions) if rule not in owned))
+
+
+def list_deny_rules(permissions: object) -> list[str]:
+    """The text rules of a settings `permissions` value's deny list in order; a value of another shape holds none."""
+    rules = permissions.get(DENY_KEY) if isinstance(permissions, dict) else None
+
+    return [rule for rule in rules if isinstance(rule, str)] if isinstance(rules, list) else []
 
 
 def keep_unowned_hooks(hooks: object, owned: set[HookHandler]) -> dict[str, list[Any]]:
@@ -1172,7 +1201,7 @@ class Installer:
         repository = load_json(REPOSITORY_ROOT / SETTINGS_FILE)
         installed = load_json(path) if path.exists() else {}
         machine_values = make_machine_settings(claude_home, self._mods)
-        merged = merge_settings(installed, repository, machine_values, self._owned_hooks)
+        merged = merge_settings(installed, repository, machine_values, self._owned_hooks, self._owned_denials)
 
         if merged != installed:
             self._write(path, format_json(merged), claude_home)
@@ -1412,20 +1441,35 @@ class Installer:
 
     def _make_repository_settings(self) -> dict:
         repository = load_json(REPOSITORY_ROOT / SETTINGS_FILE)
+        machine_values = make_machine_settings(self._platform.claude_home, self._mods)
 
-        return merge_settings({}, repository, make_machine_settings(self._platform.claude_home, self._mods), set())
+        return merge_settings({}, repository, machine_values, set(), set())
 
     @cached_property
     def _owned_hooks(self) -> set[HookHandler]:
         """Hooks the repository installs now or installed here before; a missing or damaged record reads the history."""
-        record = find_base_copy(self._platform.claude_home, Path(SETTINGS_FILE))
-        recorded = parse_json_object(record.read_text(encoding="utf-8")) if record.exists() else {}
+        recorded = self._read_settings_record()
         current = list_hook_handlers(load_json(REPOSITORY_ROOT / SETTINGS_FILE).get(HOOKS_KEY))
 
         if HOOKS_KEY in recorded:
             return current | list_hook_handlers(recorded[HOOKS_KEY])
         else:
             return current | self._read_committed_hooks()
+
+    @cached_property
+    def _owned_denials(self) -> set[str]:
+        """Deny rules the repository installs now or recorded at the last install. Unlike hooks, a rule whose source
+        the record cannot show stays, since keeping a deny rule only narrows access, while matching the history by its
+        text could drop a rule this computer added (review of the code, 2026-12-01)."""
+        recorded = self._read_settings_record()
+        current = set(list_deny_rules(load_json(REPOSITORY_ROOT / SETTINGS_FILE).get(PERMISSIONS_KEY)))
+
+        return current | set(list_deny_rules(recorded.get(PERMISSIONS_KEY)))
+
+    def _read_settings_record(self) -> dict[str, Any]:
+        record = find_base_copy(self._platform.claude_home, Path(SETTINGS_FILE))
+
+        return parse_json_object(record.read_text(encoding="utf-8")) if record.exists() else {}
 
     def _read_committed_hooks(self) -> set[HookHandler]:
         """Every hook a committed settings.json held, since earlier installs replaced the list with one of those."""
