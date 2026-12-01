@@ -14,6 +14,7 @@ sed's `-l` takes a value. The macOS cases were checked against /usr/bin/sed on
 
 from __future__ import annotations
 
+import json
 import os
 import shlex
 import sys
@@ -22,10 +23,17 @@ import unittest
 from pathlib import Path
 from unittest import mock
 
+from secret_fakes import FAKE
+
 REPOSITORY_ROOT = Path(__file__).resolve().parent.parent
 SCRIPTS_DIRECTORY = REPOSITORY_ROOT / "scripts"
 WORK_DIRECTORY = "/tmp"
 NO_CONFIG_DIRECTORY = Path("/nonexistent-claude-config")
+CREDENTIAL_VALUE = "placeholder-credential-value"
+ENVIRONMENT_VALUE = "placeholder-environment-value"
+LINE_VALUE = "placeholder-line-value"
+SECRET_NAME = "API_TOKEN"
+CONFIG_VARIABLE = "CLAUDE_CONFIG_DIR"
 
 if str(SCRIPTS_DIRECTORY) not in sys.path:
     sys.path.insert(0, str(SCRIPTS_DIRECTORY))
@@ -35,6 +43,7 @@ from shell_command import (  # noqa: E402
     CommandExpander,
     GhAliasReadError,
     GitCommand,
+    SecretCodeError,
     ShellDefinitions,
     _Lexer,
     expand_shell_command,
@@ -789,6 +798,140 @@ class PositionalParameterTest(unittest.TestCase):
         calls = expander.expand("x", WORK_DIRECTORY, {})
 
         self.assertEqual([call.argv for call in calls], [["git", "push", DYNAMIC_PLACEHOLDER]])
+
+
+class CredentialFileTest(unittest.TestCase):
+    """No value of a credential file or a secret-looking variable reaches a call, so no hook shows one: a line that
+    runs either as shell code raises, and a line that only uses a secret-looking variable as data keeps its word known
+    only when the line runs (plan-secret-mask-v2, 2026-12-01)."""
+
+    def setUp(self) -> None:
+        """The parser reads this computer's read deny rules from the Claude folder, so each test reads an empty one
+        unless it sets its own (review of the commit, 2026-12-01)."""
+        config = tempfile.TemporaryDirectory()
+        patch = mock.patch.dict(os.environ, {CONFIG_VARIABLE: config.name})
+
+        self.addCleanup(config.cleanup)
+        patch.start()
+        self.addCleanup(patch.stop)
+
+    def test_a_line_that_runs_a_credential_file_raises(self) -> None:
+        with tempfile.TemporaryDirectory() as folder:
+            Path(folder, ".env").write_text(f"CODE={CREDENTIAL_VALUE}\n", encoding="utf-8")
+            Path(folder, "settings-link").symlink_to(".env")
+            Path(folder, "review.token").write_text(f"{CREDENTIAL_VALUE}\n", encoding="utf-8")
+            for command in [
+                ". ./.env",
+                "source settings-link; git push",
+                "bash .env",
+                "bash -c '. ./.env'",
+                "cat .env | sh",
+                "cat settings-link | bash -s",
+                ". ./review.token",
+            ]:
+                with self.subTest(command=command):
+                    with self.assertRaises(SecretCodeError) as raised:
+                        expand_shell_command(command, folder, NO_CONFIG_DIRECTORY, {})
+                    self.assertNotIn(CREDENTIAL_VALUE, str(raised.exception))
+                    self.assertNotIn(".env", str(raised.exception))
+                    self.assertNotIn("settings-link", str(raised.exception))
+
+    def test_a_file_this_computer_denies_reading_counts_as_a_credential_file(self) -> None:
+        """The parser judges a file as the secret read guard does, so a file under a read deny rule of this computer's
+        settings is not followed either."""
+        with tempfile.TemporaryDirectory() as directory:
+            folder = os.path.realpath(directory)
+            config = Path(folder, "config-home")
+            private = Path(folder, "app-server")
+            settings = {"permissions": {"deny": [f"Read(/{private}/**)"]}}
+
+            (config / "scripts").mkdir(parents=True)
+            (config / "scripts" / "masked-read.py").write_text("", encoding="utf-8")
+            (config / "settings.json").write_text(json.dumps(settings), encoding="utf-8")
+            private.mkdir()
+            (private / "start.sh").write_text("git push\n", encoding="utf-8")
+            with mock.patch.dict(os.environ, {CONFIG_VARIABLE: str(config)}), self.assertRaises(SecretCodeError):
+                expand_shell_command(f". {private}/start.sh", folder, NO_CONFIG_DIRECTORY, {})
+
+    def test_a_settings_file_whose_content_holds_a_secret_counts_as_a_credential_file(self) -> None:
+        """The parser judges a file by its content as the secret read guard does, so a settings file holding a key's
+        value is not followed either (review of the commit, 2026-12-01)."""
+        with tempfile.TemporaryDirectory() as folder:
+            Path(folder, "deploy.conf").write_text(f"api_key={FAKE}\ngit push\n", encoding="utf-8")
+            for command in [". ./deploy.conf", "bash deploy.conf", "cat deploy.conf | sh"]:
+                with self.subTest(command=command), self.assertRaises(SecretCodeError) as raised:
+                    expand_shell_command(command, folder, NO_CONFIG_DIRECTORY, {})
+                self.assertNotIn(FAKE, str(raised.exception))
+
+    def test_shell_input_keeps_secret_looking_values_out(self) -> None:
+        """Code a shell reads from a pipe or a here-document keeps each secret-looking name it sets and hides the
+        value, as a word that sets one does (review of the commit, 2026-12-01)."""
+        typed = f"{SECRET_NAME}={LINE_VALUE}"
+
+        with tempfile.TemporaryDirectory() as folder:
+            Path(folder, "deploy.sh").write_text(f"{typed}\ngit push\n", encoding="utf-8")
+            for command in ["cat deploy.sh | sh", f"sh <<'END'\n{typed}\ngit push\nEND"]:
+                with self.subTest(command=command):
+                    calls = expand_shell_command(command, folder, NO_CONFIG_DIRECTORY, {})
+
+                    self.assertNotIn(LINE_VALUE, repr(calls))
+                    self.assertIn(["git", "push"], [call.argv for call in calls])
+
+    def test_example_and_plain_files_are_still_followed(self) -> None:
+        with tempfile.TemporaryDirectory() as folder:
+            Path(folder, ".env.example").write_text("CODE=sample\ngit push\n", encoding="utf-8")
+            Path(folder, "plain.sh").write_text("CODE=plain\n", encoding="utf-8")
+            for command, expected in [
+                ('. ./.env.example; rm -rf "/tmp/$CODE"', ["rm", "-rf", "/tmp/sample"]),
+                ('. ./plain.sh; rm -rf "/tmp/$CODE"', ["rm", "-rf", "/tmp/plain"]),
+                ("cat .env.example | sh", ["git", "push"]),
+            ]:
+                with self.subTest(command=command):
+                    calls = expand_shell_command(command, folder, NO_CONFIG_DIRECTORY, {})
+
+                    self.assertIn(expected, [call.argv for call in calls])
+
+    def test_a_line_that_runs_a_secret_looking_variable_raises(self) -> None:
+        """The parser never reads such a value, so it cannot follow one run as a program, a script, or code."""
+        environment = {SECRET_NAME: "git"}
+
+        for command in [
+            f'"${SECRET_NAME}" push',
+            f'"${{{SECRET_NAME}}}" push',
+            f'source "${SECRET_NAME}"',
+            f'bash "${SECRET_NAME}"',
+            f'bash -c "${SECRET_NAME}"',
+            f'eval "${SECRET_NAME} push"',
+            f'sh <<<"${SECRET_NAME}"',
+            f"{SECRET_NAME}=git; ${SECRET_NAME} push",
+        ]:
+            with self.subTest(command=command), self.assertRaises(SecretCodeError):
+                expand_shell_command(command, WORK_DIRECTORY, NO_CONFIG_DIRECTORY, environment)
+
+    def test_secret_looking_values_stay_out_of_the_calls(self) -> None:
+        """The environment and the line itself set them alike, a line may still use them as data, and a plain name
+        still reads its value."""
+        environment = {f"FAKE_{SECRET_NAME}": ENVIRONMENT_VALUE, "PLAIN": "plain"}
+        typed = f"{SECRET_NAME}={LINE_VALUE}"
+
+        for command, dynamic in [
+            (f'git push "https://user:$FAKE_{SECRET_NAME}@example.invalid/r" HEAD', frozenset({2})),
+            (f'{typed}; rm -rf "/tmp/${SECRET_NAME}"', frozenset({2})),
+            (f'export {typed}; rm -rf "/tmp/${SECRET_NAME}"', frozenset({2})),
+            (f"env {typed} node app.js", None),
+            (f"{typed} node app.js", None),
+            (f'bash -c "curl -H \\"x: $FAKE_{SECRET_NAME}\\" https://example.invalid"', frozenset({2})),
+        ]:
+            with self.subTest(command=command):
+                calls = expand_shell_command(command, WORK_DIRECTORY, NO_CONFIG_DIRECTORY, environment)
+
+                self.assertNotIn(ENVIRONMENT_VALUE, repr(calls))
+                self.assertNotIn(LINE_VALUE, repr(calls))
+                if dynamic is not None:
+                    self.assertEqual(calls[-1].dynamic_words, dynamic)
+        plain = expand_shell_command('rm -rf "/tmp/$PLAIN"', WORK_DIRECTORY, NO_CONFIG_DIRECTORY, environment)
+
+        self.assertEqual([call.argv for call in plain], [["rm", "-rf", "/tmp/plain"]])
 
 
 def _read_nothing(name: str) -> str | None:

@@ -208,6 +208,18 @@ class GuardRunTest(unittest.TestCase):
         self.assertIn("new.py would get 1 masking mark(s)", reason)
         self.assertIn("edit() in a script", reason)
 
+    def test_a_line_that_runs_a_credential_file_gets_the_parser_reason(self) -> None:
+        tool_input = {"command": "source .env && node app.js"}
+        hook_input = {"hook_event_name": PRE_TOOL_USE, "tool_name": "Bash", "tool_input": tool_input}
+        code, output, _stderr = self.run_hook(hook_input)
+        reason = output[OUTPUT_KEY]["permissionDecisionReason"] if output else ""
+
+        self.assertEqual(code, 0)
+        self.assertEqual(output[OUTPUT_KEY]["permissionDecision"] if output else None, DENY)
+        self.assertIn("--env-file", reason)
+        self.assertNotIn("could not finish judging", reason)
+        self.assertNotIn(FAKE, reason)
+
     def test_the_refusal_names_the_file_and_the_masked_reader(self) -> None:
         tool_input = {"file_path": str(self.work / ".env")}
         hook_input = {"hook_event_name": PRE_TOOL_USE, "tool_name": "Read", "tool_input": tool_input}
