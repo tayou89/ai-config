@@ -263,6 +263,23 @@ CHECKOUT_SECTION = "Repository checkout"
 NOT_INSTALLED_SECTION = "Repository changes not installed here"
 LOCAL_ONLY_SECTION = "Only on this computer (bring into the repository, or list as per-computer in install.py)"
 IN_SYNC_MESSAGE = "This computer matches the repository."
+COVERAGE_FILE = "tool-coverage.json"
+COVERAGE_HEADING = f"Hook checks per AI tool ({COVERAGE_FILE}; applied means a test passed in that tool)"
+COVERAGE_UNREADABLE = f"{COVERAGE_FILE} could not be read, so these counts are unknown"
+UNLISTED_SYSTEM_REASON = f"No environment in {COVERAGE_FILE} covers {{system}}, so every check counts as missing there."
+UNLISTED_SYSTEM_PLACE = "no environment for {system}"
+APPLIED_STATUS = "applied"
+MISSING_STATUS = "missing"
+NOT_APPLICABLE_STATUS = "not-applicable"
+PARTLY_APPLIED_STATUS = "partly-applied"
+COVERAGE_STATUSES = (APPLIED_STATUS, MISSING_STATUS, NOT_APPLICABLE_STATUS)
+REPORTED_STATUSES = (APPLIED_STATUS, PARTLY_APPLIED_STATUS, MISSING_STATUS, NOT_APPLICABLE_STATUS)
+SUITE_EVIDENCE = "suite"
+UNTESTED_LABEL = "not tested"
+ANY_PATH = "*"
+VERSION_OPTION = "--version"
+VERSION_PATTERN = re.compile(r"\d+(?:\.\d+)+")
+UNKNOWN_VERSION = "version unknown"
 MANUAL_STEPS = (
     "Sign in to the Claude app and run `claude` once to sign in there too.",
     "Sign in to the ChatGPT app and run `codex login`.",
@@ -749,6 +766,135 @@ def list_setting_names(settings: Mapping[str, Any]) -> Set[str]:
     return names
 
 
+def list_coverage_rows(coverage: Mapping[str, Any], environment: str) -> list[dict[str, Any]]:
+    """The feature rows of one environment, each with its feature id; in an environment not tested yet every feature
+    counts as missing for that environment's reason."""
+    environment_entry = coverage["environments"][environment]
+
+    if environment_entry["tested"]:
+        return [
+            {**row, "feature": feature["id"]}
+            for feature in coverage["features"]
+            for row in feature["rows"]
+            if row["environment"] == environment
+        ]
+    else:
+        return make_untested_rows(coverage, environment_entry["tool"], environment, environment_entry["reason"])
+
+
+def make_untested_rows(coverage: Mapping[str, Any], tool: str, environment: str, reason: str) -> list[dict[str, Any]]:
+    """A row per feature for a place no test covers: missing for `reason`, except a feature the tool's tested
+    environments find not applicable, which no system makes applicable."""
+    tool_environments = {name for name, entry in coverage["environments"].items() if entry["tool"] == tool}
+    rows: list[dict[str, Any]] = []
+
+    for feature in coverage["features"]:
+        tool_rows = [row for row in feature["rows"] if row["environment"] in tool_environments]
+        status = NOT_APPLICABLE_STATUS if tool_rows and is_not_applicable(tool_rows) else MISSING_STATUS
+        reason_given = tool_rows[0]["reason"] if status == NOT_APPLICABLE_STATUS else reason
+
+        rows.append(
+            {
+                "feature": feature["id"],
+                "environment": environment,
+                "path": ANY_PATH,
+                "status": status,
+                "reason": reason_given,
+            }
+        )
+    return rows
+
+
+def is_not_applicable(rows: Sequence[Mapping[str, Any]]) -> bool:
+    return all(row["status"] == NOT_APPLICABLE_STATUS for row in rows)
+
+
+def find_coverage_environment(coverage: Mapping[str, Any], tool: str, system_name: str) -> str | None:
+    environments = coverage["environments"].items()
+
+    return next(
+        (name for name, entry in environments if entry["tool"] == tool and system_name in entry["systems"]),
+        None,
+    )
+
+
+def find_feature_status(rows: Sequence[Mapping[str, Any]]) -> str:
+    """One check's status over its paths in an environment: applied only when every path is."""
+    statuses = {row["status"] for row in rows}
+
+    if statuses == {APPLIED_STATUS}:
+        return APPLIED_STATUS
+    elif APPLIED_STATUS in statuses:
+        return PARTLY_APPLIED_STATUS
+    elif statuses == {NOT_APPLICABLE_STATUS}:
+        return NOT_APPLICABLE_STATUS
+    else:
+        return MISSING_STATUS
+
+
+def format_coverage_counts(rows: Sequence[Mapping[str, Any]]) -> str:
+    """Checks counted once each by `find_feature_status`, so a check with several paths is not counted twice."""
+    rows_by_feature: dict[str, list[Mapping[str, Any]]] = {}
+
+    for row in rows:
+        rows_by_feature.setdefault(row["feature"], []).append(row)
+    counts = Counter(find_feature_status(feature_rows) for feature_rows in rows_by_feature.values())
+    listed = ", ".join(f"{status.replace('-', ' ')} {counts[status]}" for status in REPORTED_STATUSES)
+
+    return f"{listed} of {len(rows_by_feature)} checks"
+
+
+def describe_missing_rows(coverage: Mapping[str, Any], tool: str, rows: Sequence[Mapping[str, Any]]) -> list[str]:
+    reasons: dict[str, list[str]] = {}
+    missing_rows = [row for row in rows if row["status"] == MISSING_STATUS]
+
+    for row in missing_rows:
+        label = row["feature"] if row["path"] == ANY_PATH else f"{row['feature']} ({row['path']})"
+        reasons.setdefault(row["reason"], []).append(label)
+    missing_features = {row["feature"] for row in missing_rows}
+    restrictions_by_feature = {
+        feature["id"]: feature.get("restrictions", {}).get(tool, [])
+        for feature in coverage["features"]
+        if feature["id"] in missing_features
+    }
+    restriction_ids = dict.fromkeys(name for names in restrictions_by_feature.values() for name in names)
+    unlimited = [feature for feature, names in restrictions_by_feature.items() if not names]
+
+    return [
+        *(f"missing: {', '.join(features)}. {reason}" for reason, features in reasons.items()),
+        *(describe_restriction(coverage["restrictions"][name]) for name in restriction_ids),
+        *([f"nothing limits the risk of these yet: {', '.join(unlimited)}"] if unlimited else []),
+    ]
+
+
+def describe_restriction(restriction: Mapping[str, Any]) -> str:
+    check = restriction["check"]
+    confirmation = (
+        ", ".join(check["tests"]) if check["kind"] == SUITE_EVIDENCE else f"{check['how']}, read {check['date']}"
+    )
+
+    return (
+        f"restriction: {restriction['summary']} It limits {restriction['limits']}; still open: "
+        f"{restriction['remains']} (confirmed by {confirmation})"
+    )
+
+
+def read_tool_version(run: Runner, tool: str) -> str:
+    try:
+        match = VERSION_PATTERN.search(run([tool, VERSION_OPTION]).stdout)
+    except (OSError, subprocess.SubprocessError):
+        match = None
+    return match.group(0) if match else UNKNOWN_VERSION
+
+
+def print_hook_coverage(entries: Sequence[tuple[str, Sequence[str]]]) -> None:
+    print(f"{COVERAGE_HEADING}:")
+    for summary, details in entries:
+        print(f"  - {summary}")
+        for detail in details:
+            print(f"      {detail}")
+
+
 def find_base_copy(root: Path, destination: Path) -> Path:
     """The copy of an instruction file or settings.json installed last time, which its merge compares against."""
     return root / STATE_DIRECTORY / BASE_DIRECTORY / destination.name
@@ -1097,9 +1243,42 @@ class Installer:
                 print(f"  - {line}")
         if self._options.apply and self._changes:
             print(f"Backups: {self._find_backup(self._platform.claude_home)} and {self._find_backup(self._platform.codex_home)}")
+        print_hook_coverage(self.list_hook_coverage())
         print("Do by hand on a new computer:")
         for line in MANUAL_STEPS:
             print(f"  - {line}")
+
+    def list_hook_coverage(self) -> list[tuple[str, list[str]]]:
+        """Each AI tool installed here with its counts line and what it misses; the report only informs, so a table
+        it cannot read becomes a line saying so rather than stopping the install or its check."""
+        try:
+            coverage = load_json(REPOSITORY_ROOT / COVERAGE_FILE)
+            tools = sorted({entry["tool"] for entry in coverage["environments"].values()})
+        except (OSError, ValueError, KeyError, TypeError, AttributeError) as error:
+            return [(f"{COVERAGE_UNREADABLE} ({error!r})", [])]
+        return [self._describe_tool_coverage(coverage, tool) for tool in tools if self._which(tool)]
+
+    def _describe_tool_coverage(self, coverage: Mapping[str, Any], tool: str) -> tuple[str, list[str]]:
+        """One tool's line and what it misses; an error in one tool's part of the table leaves the others' lines."""
+        system_name = self._platform.system_name
+
+        try:
+            environment = find_coverage_environment(coverage, tool, system_name)
+            entries = [entry for entry in coverage["environments"].values() if entry["tool"] == tool]
+            name = entries[0]["name"]
+            version = read_tool_version(self._run, tool)
+
+            if environment is None:
+                place, tested_as = UNLISTED_SYSTEM_PLACE.format(system=system_name), UNTESTED_LABEL
+                rows = make_untested_rows(coverage, tool, place, UNLISTED_SYSTEM_REASON.format(system=system_name))
+            else:
+                rows = list_coverage_rows(coverage, environment)
+                place, tested_as = environment, coverage["environments"][environment]["tested_as"]
+            summary = f"{name} (installed {version}; {place}): {format_coverage_counts(rows)}; tested as: {tested_as}"
+
+            return summary, describe_missing_rows(coverage, tool, rows)
+        except (KeyError, TypeError, IndexError, AttributeError) as error:
+            return f"{tool}: {COVERAGE_UNREADABLE} ({error!r})", []
 
     def check_conflicts(self) -> None:
         if self._conflicts:
@@ -1619,6 +1798,7 @@ def run_check(platform_paths: Platform, options: Options) -> int:
     found = {heading: lines for heading, lines in sections.items() if lines}
 
     print_check_report(found)
+    print_hook_coverage([(summary, []) for summary, _ in installer.list_hook_coverage()])
     return EXIT_DIFFERENCES_FOUND if found else 0
 
 
