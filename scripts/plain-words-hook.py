@@ -12,22 +12,45 @@ word from an internal one, so the notice names the kinds of words that
 confused the user instead of listing words: a replay showed that quoted
 labels taken from briefs were mostly the user's own answers, screen copy, and
 session names.
+
+Apps without that box (Orca and other terminals) ask in the closing message,
+where nothing checked the words, and the re-asks of 11-29 to 12-01 came from
+there; the past-answers search a session runs before asking was skipped in 42
+of 47 such asks on 12-01. So the search's result gets the same notice, with
+the names this conversation used that the user never wrote as clues, and a
+closing message that asks a decision in a turn with neither that search nor a
+box or dialog is continued once with the search's result and the notice. The
+continued reply follows the one already shown, so the notice before asking is
+the main path and the continuation the fallback. Telling a question and its
+names apart is in `plain_words.py`, which reads plain text so other tools'
+hooks can use it.
 """
 
 from __future__ import annotations
 
+import json
 import re
 import sys
+from dataclasses import dataclass, field
+from pathlib import Path
 from typing import Any
 
+import plain_words
+import question_log
+import tool_calls
 from hook_failure import FailurePolicy, run_hook
 
 FAILURE_POLICY = FailurePolicy.notice("plain-words-hook")
 _PRE_TOOL_USE = "PreToolUse"
+_POST_TOOL_USE = "PostToolUse"
+_STOP = "Stop"
 _WRAP_UP_TOOL = "mcp__ccd_turn__wrap_up"
 _QUESTION_TOOL = "AskUserQuestion"
 _HOOK_OUTPUT_KEY = "hookSpecificOutput"
 _HOOK_EVENT_KEY = "hookEventName"
+_ADDITIONAL_CONTEXT_KEY = "additionalContext"
+_TYPE_KEY = "type"
+_TEXT_KEY = "text"
 _ASK_FIELD = "ask"
 _LABEL_FIELD = "label"
 _NOTICE_PREFIX = "[PLAIN WORDS]"
@@ -53,7 +76,31 @@ _IGNORED_SPANS = (
     re.compile(r"https?://\S+"),
     re.compile(r"\blocal_[0-9a-f-]{8,}"),
 )
+_QUESTION_TOOLS = (_WRAP_UP_TOOL, _QUESTION_TOOL)
+_ENCODING = "utf-8"
+_USER_TYPE = "user"
+_ASSISTANT_TYPE = "assistant"
+_RECENT_MESSAGES = 5
+_ITEM_SENTENCE = "Each item the user decides reads on its own when it says what the thing is in words about their work, why it is asked now (the request it came from), and what a yes and a no change"
+_SEARCH_NOTICE = f"{_NOTICE_PREFIX} A question to the user usually follows this search. {_ITEM_SENTENCE}; names this conversation used that the user never wrote: {{names}}."
+_CLOSING_REASON = f"{_NOTICE_PREFIX} This closing message asks the user to decide, in a turn that ran no past-answers search and showed no next-step box or question dialog. Past answers that share its words:\n{{answers}}\n{_ITEM_SENTENCE}; names this conversation used that the user never wrote: {{names}}. A short follow-up can restate only the question in everyday words, or say in one line that it stands as written ({_RULE_NAME})."
+_NO_NAMES = "none found"
+_NO_ANSWERS = "- none found"
 _DECISION_NOTICE = f"{_NOTICE_PREFIX} The closing message comes next and asks the user to decide. Describe each choice by what it does, in words the user has used or everyday ones: a developer word (main, branch, pull request, hook), a label from a brief or another session's message, and a name coined earlier in this conversation, Korean renamings included, each need a plain sentence in its place ({_RULE_NAME})."
+
+
+@dataclass
+class _Conversation:
+    entry_count: int = 0
+    user_texts: list[str] = field(default_factory=list)
+    assistant_texts: list[str] = field(default_factory=list)
+    turn_calls: list[tuple[str, dict[str, Any]]] = field(default_factory=list)
+
+    def is_checked_before_asking(self) -> bool:
+        return any(
+            name in _QUESTION_TOOLS or _runs_past_answers_search(name, tool_input)
+            for name, tool_input in self.turn_calls
+        )
 
 
 def main() -> int:
@@ -61,13 +108,124 @@ def main() -> int:
 
 
 def _make_output(hook_input: dict[str, Any]) -> dict[str, Any] | None:
+    event = hook_input.get("hook_event_name")
     tool_name = _to_text(hook_input.get("tool_name"))
     tool_input = hook_input.get("tool_input") or {}
+    transcript = _to_text(hook_input.get("transcript_path"))
 
-    if hook_input.get("hook_event_name") == _PRE_TOOL_USE and tool_name in (_WRAP_UP_TOOL, _QUESTION_TOOL):
+    if event == _PRE_TOOL_USE and tool_name in _QUESTION_TOOLS:
         return _make_box_output(tool_name, tool_input)
+    elif event == _POST_TOOL_USE and _runs_past_answers_search(tool_name, tool_input):
+        return _make_search_notice(_read_conversation(transcript))
+    elif event == _STOP and not hook_input.get("stop_hook_active"):
+        return _make_closing_decision(_to_text(hook_input.get("last_assistant_message")), transcript)
     else:
         return None
+
+
+def _make_search_notice(conversation: _Conversation) -> dict[str, Any]:
+    recent = [question_log.mask_secrets(text) for text in conversation.assistant_texts[-_RECENT_MESSAGES:]]
+    names = plain_words.list_unshared_names(recent, conversation.user_texts, _MAXIMUM_LISTED)
+    notice = _SEARCH_NOTICE.format(names=", ".join(names) or _NO_NAMES)
+
+    return {
+        _HOOK_OUTPUT_KEY: {_HOOK_EVENT_KEY: _POST_TOOL_USE, _ADDITIONAL_CONTEXT_KEY: question_log.mask_secrets(notice)}
+    }
+
+
+def _make_closing_decision(message: str, transcript: str) -> dict[str, Any] | None:
+    conversation = _read_conversation(transcript) if plain_words.asks_decision(message) else _Conversation()
+
+    if conversation.entry_count and not conversation.is_checked_before_asking():
+        question = question_log.mask_secrets(message[-plain_words.CLOSING_TAIL_LIMIT :])
+        search = question_log.find_matches(question, question_log.CONTEXT_MINIMUM_SCORE, question_log.CONTEXT_LIMIT)
+        answers = question_log.format_matches(search.matches, search.failures, question_log.CONTEXT_TEXT_LIMIT)
+        names = plain_words.list_unshared_names([question], conversation.user_texts, _MAXIMUM_LISTED)
+        reason = _CLOSING_REASON.format(answers=answers or _NO_ANSWERS, names=", ".join(names) or _NO_NAMES)
+
+        return {"decision": "block", "reason": question_log.mask_secrets(reason)}
+    else:
+        return None
+
+
+def _read_conversation(transcript: str) -> _Conversation:
+    conversation = _Conversation()
+    unreadable = 0
+
+    if transcript:
+        with Path(transcript).open(encoding=_ENCODING, errors="replace") as lines:
+            for line in lines:
+                entry = _parse_entry(line)
+
+                unreadable += entry is None and bool(line.strip())
+                _add_entry(conversation, entry or {})
+    if unreadable:
+        raise ValueError(
+            f"{unreadable} transcript lines are not JSON, so whether this turn searched past answers is unknown"
+        )
+    else:
+        return conversation
+
+
+def _parse_entry(line: str) -> dict[str, Any] | None:
+    try:
+        entry = json.loads(line)
+
+        return entry if isinstance(entry, dict) else None
+    except json.JSONDecodeError:
+        return None
+
+
+def _add_entry(conversation: _Conversation, entry: dict[str, Any]) -> None:
+    message = entry.get("message")
+    content = message.get("content") if isinstance(message, dict) else None
+    blocks = [block for block in content if isinstance(block, dict)] if isinstance(content, list) else []
+    is_main_chain = bool(entry) and not entry.get("isSidechain") and not entry.get("isMeta")
+    text = content if isinstance(content, str) else _join_texts(blocks)
+    is_human_input = (
+        entry.get(_TYPE_KEY) == _USER_TYPE
+        and not entry.get("isCompactSummary")
+        and not any(block.get(_TYPE_KEY) == "tool_result" for block in blocks)
+        and question_log.is_human_text(text)
+    )
+
+    conversation.entry_count += bool(entry)
+    if is_main_chain and is_human_input:
+        conversation.turn_calls = []
+        conversation.user_texts.append(text)
+    elif is_main_chain and entry.get(_TYPE_KEY) == _ASSISTANT_TYPE:
+        _add_assistant_blocks(conversation, blocks)
+
+
+def _add_assistant_blocks(conversation: _Conversation, blocks: list[dict[str, Any]]) -> None:
+    for block in blocks:
+        tool_input = block.get("input")
+
+        if block.get(_TYPE_KEY) == _TEXT_KEY:
+            conversation.assistant_texts.append(_to_text(block.get(_TEXT_KEY)))
+        elif block.get(_TYPE_KEY) == "tool_use":
+            conversation.turn_calls.append((_to_text(block.get("name")), _to_input(tool_input)))
+
+
+def _join_texts(blocks: list[dict[str, Any]]) -> str:
+    return "\n".join(_to_text(block.get(_TEXT_KEY)) for block in blocks if block.get(_TYPE_KEY) == _TEXT_KEY)
+
+
+def _runs_past_answers_search(tool_name: str, tool_input: dict[str, Any]) -> bool:
+    command = _to_text(tool_input.get(tool_calls.COMMAND_KEY))
+
+    if tool_name in tool_calls.SHELL_TOOLS and question_log.PAST_ANSWERS_SCRIPT in command:
+        return any(_is_search_call(call.argv) for call in tool_calls.list_line_calls(command, None))
+    else:
+        return False
+
+
+def _is_search_call(argv: list[str]) -> bool:
+    return any(
+        Path(word).name == question_log.PAST_ANSWERS_SCRIPT
+        and argv[index + 1 : index + 2] == [question_log.FIND_COMMAND]
+        for index, word in enumerate(argv)
+    )
 
 
 def _find_identifiers(text: str) -> list[str]:
@@ -99,7 +257,7 @@ def _make_box_output(tool_name: str, tool_input: dict[str, Any]) -> dict[str, An
             },
         }
     elif _asks_decision(tool_name, tool_input):
-        return {_HOOK_OUTPUT_KEY: {_HOOK_EVENT_KEY: _PRE_TOOL_USE, "additionalContext": _DECISION_NOTICE}}
+        return {_HOOK_OUTPUT_KEY: {_HOOK_EVENT_KEY: _PRE_TOOL_USE, _ADDITIONAL_CONTEXT_KEY: _DECISION_NOTICE}}
     else:
         return None
 
@@ -122,6 +280,10 @@ def _read_box_fields(tool_name: str, tool_input: dict[str, Any]) -> list[str]:
 
 def _asks_decision(tool_name: str, tool_input: dict[str, Any]) -> bool:
     return tool_name == _WRAP_UP_TOOL and bool(_to_text(tool_input.get(_ASK_FIELD)).strip())
+
+
+def _to_input(value: object) -> dict[str, Any]:
+    return value if isinstance(value, dict) else {}
 
 
 def _to_text(value: object) -> str:

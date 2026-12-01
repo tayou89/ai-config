@@ -142,6 +142,7 @@ RUNTIME_SCRIPTS = (
     "commit_arguments.py",
     "reply-language-hook.py",
     "plain-words-hook.py",
+    "plain_words.py",
     "question-log-hook.py",
     "question_log.py",
     "past-answers.py",

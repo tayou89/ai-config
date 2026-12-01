@@ -18,7 +18,7 @@ import sys
 import question_log
 
 _DEFAULT_LIMIT = 8
-_FIND_COMMAND = "find"
+_FIND_COMMAND = question_log.FIND_COMMAND
 _ADD_COMMAND = "add"
 _FIND_MINIMUM_SCORE = 2
 _EXIT_INCOMPLETE = 3
