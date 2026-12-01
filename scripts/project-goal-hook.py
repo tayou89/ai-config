@@ -17,13 +17,13 @@ and it never blocks or fails the session start.
 
 from __future__ import annotations
 
-import json
 import os
 import sys
 from pathlib import Path
 from typing import Any
 
 from project_rules import find_project_root, list_headings, list_rules_files
+from tool_protocol import ToolProtocol, print_answer, select_protocol
 
 _CONFIG_DIRECTORY_VARIABLE = "CLAUDE_CONFIG_DIR"
 _DEFAULT_CONFIG_DIRECTORY = "~/.claude"
@@ -43,20 +43,22 @@ _NOTICE = (
 
 def main() -> int:
     try:
-        _add_notice(_read_hook_input())
+        protocol = select_protocol(sys.argv[1:])
+
+        _add_notice(protocol, _read_hook_input(protocol))
     except Exception as error:
         # The reminder is advisory: a failure must not delay or break the session it runs for.
         print(f"project-goal-hook: {error}", file=sys.stderr)
     return 0
 
 
-def _read_hook_input() -> dict[str, Any]:
+def _read_hook_input(protocol: ToolProtocol) -> dict[str, Any]:
     text = sys.stdin.read()
 
-    return json.loads(text) if text.strip() else {}
+    return protocol.read_input(text) if text.strip() else {}
 
 
-def _add_notice(hook_input: dict[str, Any]) -> None:
+def _add_notice(protocol: ToolProtocol, hook_input: dict[str, Any]) -> None:
     folder = Path(hook_input.get("cwd") or os.getcwd()).resolve()
     root = find_project_root(folder)
 
@@ -64,7 +66,7 @@ def _add_notice(hook_input: dict[str, Any]) -> None:
         rules_files = list_rules_files(root)
 
         if rules_files and not any(_has_goal(path) for path in rules_files):
-            print(json.dumps(_make_hook_output(root, rules_files)))
+            print_answer(protocol, _HOOK_EVENT, _make_hook_output(root, rules_files))
 
 
 def _list_excluded_folders() -> list[Path]:

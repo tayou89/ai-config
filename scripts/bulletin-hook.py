@@ -27,6 +27,8 @@ import time
 from pathlib import Path
 from typing import Any
 
+from tool_protocol import ToolProtocol, print_answer, select_protocol
+
 _HOOK_NAME = "bulletin-hook"
 _CONFIG_DIRECTORY_VARIABLE = "CLAUDE_CONFIG_DIR"
 _DEFAULT_CONFIG_DIRECTORY = "~/.claude"
@@ -53,29 +55,31 @@ _MORE_ENTRIES = "The bulletin has {count} more new entries, older than these."
 
 def main() -> int:
     try:
-        _add_notice(_read_hook_input())
+        protocol = select_protocol(sys.argv[1:])
+
+        _add_notice(protocol, _read_hook_input(protocol))
     except Exception as error:
         # The notice is advisory: a failure must not delay or break the user's turn.
         print(f"{_HOOK_NAME}: {type(error).__name__}: {error}", file=sys.stderr)
     return 0
 
 
-def _read_hook_input() -> dict[str, Any]:
+def _read_hook_input(protocol: ToolProtocol) -> dict[str, Any]:
     text = sys.stdin.read()
-    hook_input = json.loads(text) if text.strip() else {}
+    hook_input = protocol.read_input(text) if text.strip() else {}
 
     return hook_input if isinstance(hook_input, dict) else {}
 
 
-def _add_notice(hook_input: dict[str, Any]) -> None:
+def _add_notice(protocol: ToolProtocol, hook_input: dict[str, Any]) -> None:
     session_id = hook_input.get(_SESSION_ID_KEY)
     bulletin = Path.home() / _BULLETIN_PATH
 
     if isinstance(session_id, str) and session_id and bulletin.is_file():
-        _show_new_entries(bulletin, _get_record_directory() / f"{_to_safe_name(session_id)}{_RECORD_SUFFIX}")
+        _show_new_entries(protocol, bulletin, _get_record_directory() / f"{_to_safe_name(session_id)}{_RECORD_SUFFIX}")
 
 
-def _show_new_entries(bulletin: Path, record: Path) -> None:
+def _show_new_entries(protocol: ToolProtocol, bulletin: Path, record: Path) -> None:
     entries = {_hash_entry(entry): entry for entry in _read_recent_entries(bulletin)}
     is_new_session = not record.is_file()
     seen = _read_seen(record)
@@ -83,7 +87,7 @@ def _show_new_entries(bulletin: Path, record: Path) -> None:
 
     _write_seen(record, set(entries))
     if new_entries:
-        print(json.dumps(_make_hook_output(bulletin, new_entries)))
+        print_answer(protocol, _HOOK_EVENT, _make_hook_output(bulletin, new_entries))
     if is_new_session:
         _remove_expired_records(record.parent)
 

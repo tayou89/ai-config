@@ -12,12 +12,12 @@ and any failure leaves the write as it was.
 
 from __future__ import annotations
 
-import json
 import sys
 from pathlib import Path
 from typing import Any
 
 from report_check import INDEX_FILE_NAME, check_report, format_findings, is_notes_report
+from tool_protocol import print_answer, select_protocol
 
 _TOOL_INPUT_KEY = "tool_input"
 _FILE_PATH_KEY = "file_path"
@@ -31,10 +31,10 @@ _NOTICE = "[REPORT CHECK] {findings}. The report-writing skill's limits cover th
 
 def main() -> int:
     try:
-        output = make_output(json.load(sys.stdin))
+        protocol = select_protocol(sys.argv[1:])
+        hook_input = protocol.read_input(sys.stdin.read())
 
-        if output:
-            print(json.dumps(output))
+        print_answer(protocol, _POST_TOOL_USE, make_output(hook_input))
     except Exception as error:
         # The notice is advisory: a failure must not disturb the write it follows.
         print(f"report-check-hook: {type(error).__name__}: {error}", file=sys.stderr)

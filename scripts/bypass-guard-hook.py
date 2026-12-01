@@ -1495,6 +1495,7 @@ _SAFETY_SCRIPTS = frozenset(
         "shell_command",
         "skill_gate_records",
         "tool_calls",
+        "tool_protocol",
         "workflow_policy",
         "workflow_rerun",
         "worktree-cleanup",

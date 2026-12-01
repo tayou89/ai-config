@@ -9,6 +9,7 @@ need no network.
 
 from __future__ import annotations
 
+import ast
 import importlib.util
 import io
 import json
@@ -515,6 +516,30 @@ class RegistrationTest(unittest.TestCase):
             for cache in (".mypy_cache", ".ruff_cache", ".pytest_cache"):
                 (root / "scripts" / cache).mkdir(parents=True)
             install.check_registered_entries(root)
+
+    def test_each_script_is_installed_after_the_scripts_it_imports(self) -> None:
+        order = list(install.RUNTIME_SCRIPTS)
+        late = [
+            f"{script} imports {imported}"
+            for script in order
+            for imported in list_imported_scripts(REPOSITORY_ROOT / "scripts" / script, set(order))
+            if order.index(imported) > order.index(script)
+        ]
+
+        self.assertEqual(late, [])
+
+
+def list_imported_scripts(script: Path, scripts: set[str]) -> list[str]:
+    """The scripts among `scripts` that a Python script imports from beside it by an import statement; a script
+    loaded by its path, as a hyphenated name must be, is not seen, and none in scripts/ loads another so."""
+    if script.suffix == ".py":
+        tree = ast.parse(script.read_text(encoding="utf-8"))
+        modules = [alias.name for node in ast.walk(tree) if isinstance(node, ast.Import) for alias in node.names]
+        modules += [node.module for node in ast.walk(tree) if isinstance(node, ast.ImportFrom) and node.module]
+
+        return [f"{module}.py" for module in modules if f"{module}.py" in scripts]
+    else:
+        return []
 
 
 class ScriptModeTest(unittest.TestCase):
