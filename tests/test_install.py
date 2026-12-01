@@ -35,6 +35,9 @@ SKIP_PROMPT_SETTING = "skipDangerousModePermissionPrompt"
 KEYBINDINGS_FILE = "keybindings.json"
 KEYBINDINGS_TEXT = '{"bindings": [{"context": "Chat", "bindings": {"ctrl+alt+g": "command:orca-agent-view"}}]}\n'
 LOCAL_SETTING = "aSettingOnlyThisComputerHas"
+LOCAL_DENY_RULE = "Read(~/.config/app-server/**)"
+SHARED_DENY_RULE = "Read(~/.netrc)"
+DROPPED_DENY_RULE = "Read(~/.old-store/**)"
 SCHEDULED_TASKS_DIRECTORY = "scheduled-tasks"
 GIT_REPOSITORY_NAME = re.compile(r"([^/]+?)(?:\.git)?/?$")
 SHEBANG = b"#!"
@@ -189,8 +192,12 @@ def find_settings_record(platform: install.Platform) -> Path:
     return platform.claude_home / install.STATE_DIRECTORY / install.BASE_DIRECTORY / "settings.json"
 
 
+def read_repository_settings() -> dict:
+    return json.loads((REPOSITORY_ROOT / "settings.json").read_text(encoding="utf-8"))
+
+
 def read_repository_hooks() -> dict:
-    return json.loads((REPOSITORY_ROOT / "settings.json").read_text(encoding="utf-8"))["hooks"]
+    return read_repository_settings()["hooks"]
 
 
 class DetectPlatformTest(unittest.TestCase):
@@ -246,7 +253,7 @@ class MergeSettingsTest(unittest.TestCase):
             "enabledPlugins": {"shared@market": True},
             "hooks": {"PreToolUse": [make_hook_group("new hook", "Bash")]},
         }
-        merged = install.merge_settings(installed, repository, {}, install.list_hook_handlers(old_hooks))
+        merged = install.merge_settings(installed, repository, {}, install.list_hook_handlers(old_hooks), set())
 
         self.assertEqual(merged["enabledPlugins"], {"local@market": True, "shared@market": True})
         self.assertEqual(
@@ -258,7 +265,7 @@ class MergeSettingsTest(unittest.TestCase):
     def test_machine_values_fill_paths(self):
         mods = [install.Mod(name="usage-panel", marketplace="local-mods")]
         machine = install.make_machine_settings(Path("/Users/someone/.claude"), mods)
-        merged = install.merge_settings({}, {"env": {"WATCH": "1"}}, machine, set())
+        merged = install.merge_settings({}, {"env": {"WATCH": "1"}}, machine, set(), set())
 
         self.assertEqual(merged["env"]["WATCH"], "1")
         self.assertEqual(merged["env"]["CLAUDE_CODE_PLUGIN_DIRS"], "/Users/someone/.claude/mods/usage-panel")
@@ -266,6 +273,19 @@ class MergeSettingsTest(unittest.TestCase):
             merged["extraKnownMarketplaces"]["local-mods"],
             {"source": {"source": "directory", "path": "/Users/someone/.claude/mods/usage-panel"}},
         )
+
+    def test_keeps_only_the_deny_rules_this_computer_added(self):
+        installed = {
+            "permissions": {
+                "allow": ["Bash(local *)"],
+                "deny": [DROPPED_DENY_RULE, LOCAL_DENY_RULE, SHARED_DENY_RULE, LOCAL_DENY_RULE],
+            },
+        }
+        repository = {"permissions": {"allow": ["Read"], "deny": [SHARED_DENY_RULE]}}
+        merged = install.merge_settings(installed, repository, {}, set(), {DROPPED_DENY_RULE})
+
+        self.assertEqual(merged["permissions"], {"allow": ["Read"], "deny": [SHARED_DENY_RULE, LOCAL_DENY_RULE]})
+        self.assertEqual(repository["permissions"]["deny"], [SHARED_DENY_RULE])
 
     def test_no_mods_means_no_machine_values(self):
         self.assertEqual(install.make_machine_settings(Path("/Users/someone/.claude"), []), {})
@@ -786,6 +806,37 @@ class InstallerTest(unittest.TestCase):
             make_hook_group(LOCAL_HOOK_COMMAND),
         )
         self.assertEqual([line for line in local_only if "hooks." in line], [expected])
+
+    def test_deny_rule_added_here_is_kept_and_not_reported(self):
+        write_settings(self._platform, {"permissions": {"deny": [LOCAL_DENY_RULE]}})
+        self._run_installer(apply=True)
+        second = self._run_installer(apply=True)
+        deny = read_settings(self._platform)["permissions"]["deny"]
+
+        self.assertEqual(deny[-1], LOCAL_DENY_RULE)
+        self.assertEqual(deny[:-1], read_repository_settings()["permissions"]["deny"])
+        self.assertFalse(any("settings.json" in change for change in second._changes))
+        self.assertEqual(self._check(), {install.NOT_INSTALLED_SECTION: [], install.LOCAL_ONLY_SECTION: []})
+
+    def test_recorded_deny_rules_the_repository_dropped_are_removed(self):
+        self._run_installer(apply=True)
+        settings = read_settings(self._platform)
+        record = find_settings_record(self._platform)
+        recorded = json.loads(record.read_text(encoding="utf-8"))
+
+        settings["permissions"]["deny"].append(DROPPED_DENY_RULE)
+        recorded["permissions"]["deny"].append(DROPPED_DENY_RULE)
+        record.write_text(json.dumps(recorded), encoding="utf-8")
+        write_settings(self._platform, settings)
+        self._run_installer(apply=True)
+        self.assertNotIn(DROPPED_DENY_RULE, read_settings(self._platform)["permissions"]["deny"])
+
+    def test_without_a_record_a_deny_rule_from_the_history_stays(self):
+        self._commands.committed_settings = {OLD_COMMIT: json.dumps({"permissions": {"deny": [DROPPED_DENY_RULE]}})}
+        write_settings(self._platform, {"permissions": {"deny": [DROPPED_DENY_RULE]}})
+        self._run_installer(apply=True)
+
+        self.assertEqual(read_settings(self._platform)["permissions"]["deny"][-1], DROPPED_DENY_RULE)
 
     def test_first_install_removes_hooks_an_earlier_version_installed(self):
         old_hooks = {"PostCompact": [make_hook_group(DROPPED_HOOK_COMMAND)]}
