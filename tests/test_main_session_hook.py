@@ -45,7 +45,10 @@ CHILD_SESSION = "local_child"
 GRANDCHILD_SESSION = "local_grandchild"
 OTHER_SESSION = "local_other"
 ROLE_NOTICE_TAG = "[ROLE SESSION]"
-ROLE_TOOL_NOTICE_TEXT = "where file changes and long commands go to a task session under it"
+SMALL_JOB_TEXT = "small jobs, a few brief calls that create or modify no file or setting"
+ROLE_TOOL_NOTICE_TEXT = (
+    f"which does itself only {SMALL_JOB_TEXT}; file or setting changes and long commands go to a task session under it"
+)
 ROLE_TOOL_NOTICE = f"{ROLE_NOTICE_TAG} This is a role session, {ROLE_TOOL_NOTICE_TEXT} unless the tool allows neither starting nor proposing one."
 SKILL_CHANGED_TEXT = "skill file was modified after this session last called the Skill tool for it"
 MANAGEMENT_ROLE = "웹사이트 관리"
@@ -517,6 +520,8 @@ class MainSessionHookTest(unittest.TestCase):
         context = self._read_context(CHILD_SESSION, USER_PROMPT_SUBMIT)
 
         self.assertTrue(context.startswith(ROLE_NOTICE_TAG))
+        self.assertIn(f"it does itself only {SMALL_JOB_TEXT}", context)
+        self.assertIn("file or setting changes, research, longer checks", context)
         self.assertIn("belong to a task session under it, other sessions' requests included", context)
         self.assertIn("about 812k, 84% of the 967k automatic compaction point its settings give, below", context)
         self.assertIn(SKILL_CHANGED_TEXT, context)
@@ -534,6 +539,13 @@ class MainSessionHookTest(unittest.TestCase):
         hook_input = {EVENT_KEY: PRE_TOOL_USE, TOOL_NAME_KEY: "Bash", TOOL_INPUT_KEY: {"command": "git status"}}
 
         self.assertEqual(self._run_hook(CHILD_SESSION, hook_input), "")
+
+    def test_role_session_background_server_start_gets_the_tool_notice(self) -> None:
+        self._write_master_with_development_role()
+        tool_input = {"command": "npm run dev", "run_in_background": True}
+        context = self._read_context(CHILD_SESSION, PRE_TOOL_USE, tool_name="Bash", tool_input=tool_input)
+
+        self.assertEqual(context, ROLE_TOOL_NOTICE)
 
     def test_task_session_outside_the_role_list_gets_nothing(self) -> None:
         self._write_master_with_development_role()
