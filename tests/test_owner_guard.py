@@ -105,6 +105,11 @@ class OwnerGuardTest(unittest.TestCase):
             "set -x; true",
             "set -A 'a[$(touch notes.txt)]' x",
             'a=cat; set -A a touch; "$a" notes.txt',
+            ": $(( $(touch notes.txt) ))",
+            '(( "(" )); touch notes.txt',
+            '(( ${y:-"{"} )); touch notes.txt; # }',
+            ": $(( '))$(touch notes.txt)' ))",
+            ": $[ '$(touch notes.txt)' ]",
         ]
 
         for command in commands:

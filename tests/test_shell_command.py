@@ -330,6 +330,44 @@ CONDITIONAL_CASES: dict[str, tuple[str, list[str]]] = {
         ["cat", "[[", "git"],
     ),
 }
+
+ARITHMETIC_CASES: dict[str, tuple[str, list[str]]] = {
+    "a substitution in an arithmetic expansion runs": (": $(( $(git y) + 1 ))", ["git", ":"]),
+    "a substitution in an arithmetic command runs": ("(( $(git y) )) && git status", ["git", "git"]),
+    "a backtick substitution in arithmetic runs": (": $(( `git y` ))", ["git", ":"]),
+    "a substitution in quotes in arithmetic runs by both shells' rules": (
+        ": $(( '$(git y)' ))",
+        ["git", ":", "git", ":"],
+    ),
+    "a parameter default in arithmetic runs its substitution": (": $(( ${y:-$(git y)} ))", ["git", ":"]),
+    "nested arithmetic runs its substitution": (": $(( $(( $(git y) )) ))", ["git", ":"]),
+    "arithmetic inside double quotes runs its substitution": ('echo "$(( $(git y) ))"', ["git", "echo"]),
+    "plain arithmetic runs nothing": ("echo $(( 1 + (2 * 3) )) && (( x = 1 )) && git status", ["echo", "git"]),
+    "a command substitution that starts with a subshell": (": $((git y); git z)", ["git", "git", ":"]),
+    "a subshell that starts with a subshell": ("((git y); git z)", ["git", "git"]),
+    "a quoted parenthesis zsh closes as a subshell": (': $(( ")" )); git y', [")", ":", "git", ":", "git"]),
+    "an opening parenthesis zsh reads as a command": ('(( "(" )); git y', ["(", "git", "git"]),
+    "a quoted brace in a parameter default keeps the arithmetic closed": ('(( ${y:-"{"} )); git y; # }', ["git"]),
+    "a quoted close bash skips and zsh reads": (": $(( '))$(git y)' ))", ["git", ":", "git", ":"]),
+    "a quoted close in a parameter default": (": $(( ${y:-\"))\"} + '$(git y)' ))", ["git", ":", "git", ":"]),
+    "a comment in a substitution in arithmetic": (": $(( $(true # ((\n) )); git y; # ))", ["true", ":", "git"]),
+    "the old $[ ] form runs its substitutions": (": $[ '$(git y)' ]", ["git", ":", "git", ":"]),
+    "brackets in $[ ] close in pairs": (": $[ 1 + [2] ] && git y", [":", "git"]),
+    "an escaped substitution in arithmetic runs nothing": ("(( 1 + \\$(git y) )); ls", ["ls"]),
+    "an escaped backtick in arithmetic runs nothing": ("(( 1 + \\`git y\\` )); ls", ["ls"]),
+    "a backslash keeps ( from opening in bash but not in zsh": (
+        ": $(( 1 \\( + 1 )); git y",
+        ["1", ":", "git", ":", "git"],
+    ),
+}
+PARAMETER_CASES: dict[str, tuple[str, list[str]]] = {
+    "a quoted brace in a default": (': ${y:-"{"}; git y; # }', [":", "git"]),
+    "a quoted closing brace in a default": (': ${y:-"}"}; git y', [":", "git"]),
+    "a single-quoted closing brace": (": ${y:-'}'}; git y", [":", "git"]),
+    "single quotes in double quotes, which zsh reads as plain": (": \"${y:-'}'}\"; git y", [":", "git", ":", "git"]),
+    "a bare brace, which zsh counts and bash does not": (": ${y:-{}; git y", [":", ":", "git"]),
+    "a substitution in a default runs": (": ${y:-$(git y)}", ["git", ":"]),
+}
 GH_READING_CASES: dict[str, tuple[list[str], list[list[int]]]] = {
     "an unknown option before the command is read both ways": (
         ["gh", "-b", "x", "pr", "merge"],
@@ -347,6 +385,25 @@ GH_READING_CASES: dict[str, tuple[list[str], list[list[int]]]] = {
     "--version below the top level is read both ways": (["gh", "pr", "--version", "view", "merge"], [[1, 3], [1, 4]]),
     "the words after the path are not read": (["gh", "pr", "view", "--json", "x", "3"], [[1, 2]]),
 }
+
+
+def _check_nested_reads_bounded(test: unittest.TestCase, shapes: dict[str, str], method_name: str) -> None:
+    """Nest each shape `NESTING_DEPTH` deep around `git status` and check that the command is still found and that
+    the lexer method is called at most `NESTING_READ_LIMIT` times."""
+    method = getattr(_Lexer, method_name)
+
+    for name, shape in shapes.items():
+        command = "git status"
+
+        for _ in range(NESTING_DEPTH):
+            command = shape.replace("{}", command)
+        counting = mock.patch.object(_Lexer, method_name, autospec=True, side_effect=method)
+
+        with test.subTest(name), counting as reading:
+            calls = expand_shell_command(command, WORK_DIRECTORY, NO_CONFIG_DIRECTORY)
+
+            test.assertIn(["git", "status"], [call.argv for call in calls])
+            test.assertLessEqual(reading.call_count, NESTING_READ_LIMIT)
 
 
 class CommandCallTest(unittest.TestCase):
@@ -388,25 +445,54 @@ class ConditionalExpressionTest(unittest.TestCase):
             "closed in a parameter default": "[[ ${x:-$( {} )} ]]",
         }
 
-        for name, shape in shapes.items():
-            command = "git status"
-
-            for _ in range(NESTING_DEPTH):
-                command = shape.replace("{}", command)
-            counting = mock.patch.object(
-                _Lexer, "_read_conditional", autospec=True, side_effect=_Lexer._read_conditional
-            )
-
-            with self.subTest(name), counting as reading:
-                calls = expand_shell_command(command, WORK_DIRECTORY, NO_CONFIG_DIRECTORY)
-
-                self.assertIn(["git", "status"], [call.argv for call in calls])
-                self.assertLessEqual(reading.call_count, NESTING_READ_LIMIT)
+        _check_nested_reads_bounded(self, shapes, "_read_conditional")
 
     def test_a_comparison_in_a_conditional_expression_reads_no_file(self) -> None:
         calls = expand_shell_command("[[ b < c ]]", WORK_DIRECTORY, NO_CONFIG_DIRECTORY)
 
         self.assertEqual([(call.argv, sorted(call.input_files)) for call in calls], [(["[[", "b", "<", "c", "]]"], [])])
+
+
+class MathAndParameterReadingTest(unittest.TestCase):
+    def test_arithmetic_runs_its_substitutions(self) -> None:
+        """Bash and zsh run command substitutions anywhere in `$(( ))`, `(( ))`, and `$[ ]`, inside quotes too, read
+        a `((` whose parentheses do not close as `))` as a subshell or a command substitution, and end math by
+        different rules, so a line they read differently runs the commands of both readings (checked in bash 3.2
+        and zsh 5.9, 2026-12-01)."""
+        for name, (command, expected) in ARITHMETIC_CASES.items():
+            with self.subTest(name, command=command):
+                calls = expand_shell_command(command, WORK_DIRECTORY, NO_CONFIG_DIRECTORY)
+
+                self.assertEqual([call.argv[0] for call in calls], expected)
+
+    def test_a_parameter_ends_where_the_shell_ends_it(self) -> None:
+        """Bash and zsh end `${ }` past quoted and escaped braces, and read single quotes inside double quotes,
+        backticks, and bare braces differently, so a line they read differently runs the commands of both readings
+        (checked in bash 3.2 and zsh 5.9, 2026-12-01)."""
+        for name, (command, expected) in PARAMETER_CASES.items():
+            with self.subTest(name, command=command):
+                calls = expand_shell_command(command, WORK_DIRECTORY, NO_CONFIG_DIRECTORY)
+
+                self.assertEqual([call.argv[0] for call in calls], expected)
+
+    def test_nested_math_is_read_a_bounded_number_of_times(self) -> None:
+        """Math found not to close is taken back and read as a substitution, and a line with quotes in math is read
+        by both shells' rules, so without the record of places found not to be arithmetic a nesting
+        `NESTING_DEPTH` deep was read about 2 to that power times."""
+        shapes = {
+            "closed": ": $(( $( {} ) ))",
+            "closed as a substitution": ": $(( $( {} ) ) )",
+            "quoted": ": $(( '$( {} )' ))",
+        }
+
+        _check_nested_reads_bounded(self, shapes, "_read_math")
+
+    def test_each_reading_of_an_alias_gets_its_arguments(self) -> None:
+        """An alias bash and zsh end differently runs either reading's commands, and each reading's last command
+        takes the words after the alias."""
+        calls = expand_shell_command("alias g=': $(( \")\" )); git'\ng push", WORK_DIRECTORY, NO_CONFIG_DIRECTORY)
+
+        self.assertEqual([call.argv for call in calls].count(["git", "push"]), 2)
 
 
 class WrittenFilesTest(unittest.TestCase):
