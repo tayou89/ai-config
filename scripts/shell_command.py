@@ -112,6 +112,13 @@ CASE_HEADER_LENGTH = 3
 ESAC_WORD = "esac"
 GROUP_OPEN = "{"
 GROUP_CLOSE = "}"
+CONDITIONAL_OPEN = "[["
+CONDITIONAL_CLOSE = "]]"
+CONDITIONAL_OPERATORS = ("&&", "||", "(", ")", "|", "&", "<", ">")
+# Bash and zsh end `[[` and `]]` at a redirection too, as in `]]>out`, which writes `out` (checked 2026-12-01).
+CONDITIONAL_BREAKS = WORD_BREAK_CHARACTERS | frozenset("<>")
+CONDITIONAL_STOP = ";"
+CONDITIONAL_WORD_LIMIT = 10_000
 ARM_END = ";;"
 CONDITION_LOOP_WORDS = frozenset({"while", "until"})
 LIST_LOOP_WORDS = frozenset({"for", "select"})
@@ -233,6 +240,8 @@ FUNCTION_KEYWORDS = frozenset({"function"})
 COMMAND_START_WORDS = RESERVED_LEADING_WORDS | RESERVED_CLOSING_WORDS
 OPTION_END = "--"
 SET_OPTION_END_WORDS = frozenset({OPTION_END, "-"})
+SET_OPTION_NAME_LETTER = "o"
+SET_ARRAY_LETTER = "A"
 SUDO_OPTIONS_WITH_ARGUMENT = frozenset({
     "-u", "-g", "-h", "-p", "-C", "-D", "-R", "-T", "-U", "-r", "-t",
     "--user", "--group", "--host", "--prompt", "--close-from", "--chdir",
@@ -766,6 +775,41 @@ class _FunctionDefinition:
 
 
 @dataclass
+class _ConditionalReading:
+    """What the lexers reading one line share about its `[[` tests: the places, by text and position, where one was
+    found unclosed, and how many more words they may read in tests, so a test nested in substitutions, each read by
+    a lexer of its own, is read a bounded number of times however deep it goes."""
+
+    unclosed: set[tuple[str, int]] = field(default_factory=set)
+    words_left: int = CONDITIONAL_WORD_LIMIT
+
+
+@dataclass(frozen=True)
+class SetOptions:
+    """What `set` gets before its operands, by place among the words after `set`: the option letters, the names its
+    `-o` options take, the array name zsh's `-A` takes, and where the operands start. Bash takes a name for each
+    `o` of a word, so `set -oo errexit xtrace` turns both on (checked 2026-12-01); after zsh's `-A` name come the
+    array's values."""
+
+    letters: str
+    name_places: tuple[int, ...]
+    array_place: int | None
+    operand_start: int
+
+
+@dataclass(frozen=True)
+class _LexerMark:
+    """Where a lexer stood before a reading it may take back."""
+
+    index: int
+    command_count: int
+    pending_heredocs: list[_PendingHeredoc]
+    open_count: bool
+    open_cases: int
+    pattern_due: bool
+
+
+@dataclass
 class _PendingHeredoc:
     delimiter: str
     strip_tabs: bool
@@ -1190,9 +1234,15 @@ class _SubshellTracker:
 
 
 class _Lexer:
-    def __init__(self, text: str, last_part_in_subshell: bool = False) -> None:
+    def __init__(
+        self,
+        text: str,
+        last_part_in_subshell: bool = False,
+        conditional_reading: _ConditionalReading | None = None,
+    ) -> None:
         """`last_part_in_subshell`: the shell runs a pipe's last part in a subshell too, as bash and sh do; zsh, the
-        tool shell, runs it in the current shell."""
+        tool shell, runs it in the current shell. `conditional_reading`: what the lexer reading the text around
+        this one knows about its `[[` tests."""
         self._text = text
         self._last_part_in_subshell = last_part_in_subshell
         self._index = 0
@@ -1202,6 +1252,7 @@ class _Lexer:
         self._open_count = False
         self._open_cases = 0
         self._pattern_due = False
+        self._conditional_reading = conditional_reading or _ConditionalReading()
 
     def parse(self) -> list[SimpleCommand]:
         self._parse_sequence("")
@@ -1249,6 +1300,8 @@ class _Lexer:
         elif self._text.startswith("((", self._index) and not current.words:
             self._skip_balanced_parentheses()
             return current
+        elif self._is_at_conditional_open(current) and self._read_conditional(current):
+            return current
         elif character == "(" and self._is_at_function_header(current):
             self._index = self._text.index(")", self._index) + 1
             current.forgets_positional = True
@@ -1294,9 +1347,10 @@ class _Lexer:
     def _is_at_case_end(self) -> bool:
         end = self._index + len(ESAC_WORD)
 
-        return self._text.startswith(ESAC_WORD, self._index) and (
-            end == len(self._text) or self._text[end] in WORD_BREAK_CHARACTERS
-        )
+        return self._text.startswith(ESAC_WORD, self._index) and self._ends_at(end, WORD_BREAK_CHARACTERS)
+
+    def _ends_at(self, position: int, breaks: frozenset[str]) -> bool:
+        return position == len(self._text) or self._text[position] in breaks
 
     def _read_case_pattern(self, current: SimpleCommand) -> SimpleCommand:
         """The words of a `case` pattern, up to its `)`, are matched rather than run, so they make no command, while
@@ -1312,6 +1366,93 @@ class _Lexer:
                 self._read_word()
         self._index += 1
         return SimpleCommand()
+
+    def _is_at_conditional_open(self, current: SimpleCommand) -> bool:
+        """A `[[` that starts a command and was not already found unclosed at this place, so a test nested in
+        substitutions is read a bounded number of times."""
+        return (
+            self._text.startswith(CONDITIONAL_OPEN, self._index)
+            and self._ends_at(self._index + len(CONDITIONAL_OPEN), CONDITIONAL_BREAKS)
+            and _count_reserved_words(current.words) == len(current.words)
+            and (self._text, self._index) not in self._conditional_reading.unclosed
+            and self._conditional_reading.words_left > 0
+        )
+
+    def _read_conditional(self, current: SimpleCommand) -> bool:
+        """Inside `[[ ]]` the shell reads `&&`, `||`, parentheses, `<`, and `>` as parts of the test rather than as
+        joined commands, a subshell, or redirections, so they stay words of the `[[` command, while the commands a
+        substitution in it runs stay among the line's commands. Bash and zsh read on over line breaks and comments
+        until `]]` and refuse the whole text, running none of it, when a `;` or its end comes first (checked
+        2026-12-01). Such a test, a line break while a here-document waits for its body, or a test past the shared
+        word limit takes the reading back, and the words are read as before, which finds every command the shell
+        may run there."""
+        mark = _LexerMark(
+            self._index,
+            len(self._commands),
+            list(self._pending_heredocs),
+            self._open_count,
+            self._open_cases,
+            self._pattern_due,
+        )
+        words = [Word(CONDITIONAL_OPEN, False, CONDITIONAL_OPEN)]
+
+        self._index += len(CONDITIONAL_OPEN)
+        while self._is_inside_conditional():
+            word = self._read_conditional_word()
+
+            if word is not None:
+                words.append(word)
+                self._conditional_reading.words_left -= 1
+        if self._index < len(self._text) and self._is_at_conditional_close():
+            current.words.extend([*words, Word(CONDITIONAL_CLOSE, False, CONDITIONAL_CLOSE)])
+            self._index += len(CONDITIONAL_CLOSE)
+            return True
+        else:
+            self._conditional_reading.unclosed.add((self._text, mark.index))
+            self._return_to(mark)
+            return False
+
+    def _return_to(self, mark: _LexerMark) -> None:
+        self._index = mark.index
+        del self._commands[mark.command_count :]
+        self._pending_heredocs = mark.pending_heredocs
+        self._open_count = mark.open_count
+        self._open_cases = mark.open_cases
+        self._pattern_due = mark.pattern_due
+
+    def _read_conditional_word(self) -> Word | None:
+        """One word of a conditional expression, an operator that joins, groups, or compares its tests included; None
+        for the blanks, line breaks, and comments between them."""
+        operator = next((item for item in CONDITIONAL_OPERATORS if self._text.startswith(item, self._index)), None)
+
+        if self._text[self._index] in " \t\n":
+            self._index += 1
+            return None
+        elif self._text[self._index] == "#":
+            self._skip_comment()
+            return None
+        elif self._text.startswith("\\\n", self._index):
+            self._index += 2
+            return None
+        elif operator is not None and not self._is_process_substitution():
+            self._index += len(operator)
+            return Word(operator, False, operator)
+        else:
+            return self._read_word()
+
+    def _is_inside_conditional(self) -> bool:
+        return (
+            self._index < len(self._text)
+            and not self._is_at_conditional_close()
+            and self._text[self._index] != CONDITIONAL_STOP
+            and not (self._text[self._index] == "\n" and self._pending_heredocs)
+            and self._conditional_reading.words_left > 0
+        )
+
+    def _is_at_conditional_close(self) -> bool:
+        end = self._index + len(CONDITIONAL_CLOSE)
+
+        return self._text.startswith(CONDITIONAL_CLOSE, self._index) and self._ends_at(end, CONDITIONAL_BREAKS)
 
     def _finish(self, command: SimpleCommand) -> None:
         has_content = command.words or command.heredocs or command.here_strings or command.redirections
@@ -1375,7 +1516,7 @@ class _Lexer:
     def _find_function_body_end(self, start: int) -> int | None:
         """Where the `}` closing a function body is: one that starts a command and closes no `{` group the body
         opens. None when the line ends first or a here-document of the body is still to read after it."""
-        lexer = _Lexer(self._text)
+        lexer = self._make_inner_lexer(self._text)
         current = SimpleCommand()
         depth = 0
 
@@ -1432,6 +1573,11 @@ class _Lexer:
             command.subshells = (*self._subshells, number, *command.subshells)
         self._commands.extend(commands)
 
+    def _make_inner_lexer(self, text: str) -> _Lexer:
+        """A lexer for text this line runs inside its own, such as a substitution's, sharing what is known of its
+        `[[` tests."""
+        return _Lexer(text, conditional_reading=self._conditional_reading)
+
     def _take_subshell_number(self) -> int:
         """A number no other subshell in this process has, so subshells read by nested lexers never share one."""
         return next(_SUBSHELL_NUMBERS)
@@ -1478,7 +1624,7 @@ class _Lexer:
 
             pending.owner.heredocs.append(Word(body, not pending.expands, ""))
             if pending.expands:
-                self._add_subshell_commands(_Lexer(body).scan_substitutions())
+                self._add_subshell_commands(self._make_inner_lexer(body).scan_substitutions())
         self._pending_heredocs = []
 
     def _read_heredoc_body(self, pending: _PendingHeredoc) -> str:
@@ -1687,7 +1833,7 @@ class _Lexer:
             return _mark_variable(POSITIONAL_ALL, True)
         else:
             self._open_count = self._open_count or POSITIONAL_ALL in inner
-            self._add_subshell_commands(_Lexer(inner).scan_substitutions())
+            self._add_subshell_commands(self._make_inner_lexer(inner).scan_substitutions())
             return UNKNOWN_MARK
 
     def _read_backtick(self) -> str:
@@ -1697,7 +1843,7 @@ class _Lexer:
             end += 2 if self._text[end] == "\\" else 1
         inner = re.sub(r"\\([`\\$])", r"\1", self._text[self._index + 1:end])
         self._index = end + 1
-        self._add_subshell_commands(_Lexer(inner).parse())
+        self._add_subshell_commands(self._make_inner_lexer(inner).parse())
         return UNKNOWN_MARK
 
     def _read_process_substitution(self) -> str:
@@ -2564,10 +2710,15 @@ class CommandExpander:
         stdin_texts: list[_Argument],
         state: _ExpansionState,
     ) -> list[CommandCall]:
-        """`set -- words` and `set word` replace the positional words; `set -e` and `set -o name` leave them."""
+        """`set -- words` and `set word` replace the positional words; `set -e` and `set -o name` leave them; zsh's
+        `set -A name words` and `set +A name words` set the array they name instead, whose value is then known only
+        when the line runs, and a name known only then may be any variable's."""
         call = self._make_call(arguments, assignments, state, stdin_texts)
+        options = read_set_options([argument.text for argument in arguments[1:]])
 
-        if _changes_positional([argument.text for argument in arguments[1:]]):
+        if options.array_place is not None:
+            _forget_set_array(arguments[options.array_place + 1], state)
+        elif options.operand_start < len(arguments) - 1:
             state.positional.forget()
         return [call]
 
@@ -4018,19 +4169,37 @@ def _read_structure(commands: list[SimpleCommand]) -> list[_Node]:
         return [_Case([], [[command] for command in commands], ())]
 
 
-def _changes_positional(words: list[str]) -> bool:
-    """Whether `set` gets operands, which replace the positional words: any word after `--` or `-`, or one that is
-    not an option; an option word holding `o` takes the option name after it."""
+def read_set_options(words: Sequence[str]) -> SetOptions:
+    letters = ""
+    name_places: list[int] = []
+    array_place: int | None = None
     index = 0
 
-    while index < len(words):
-        word = words[index]
+    while index < len(words) and array_place is None and _is_set_option(words[index]):
+        option_letters = words[index][1:]
+        name_count = option_letters.count(SET_OPTION_NAME_LETTER)
 
-        if word in SET_OPTION_END_WORDS or not word.startswith(("-", "+")):
-            return True
-        else:
-            index += 2 if "o" in word[1:] else 1
-    return False
+        letters += option_letters
+        name_places.extend(range(index + 1, min(index + 1 + name_count, len(words))))
+        array_place = index + 1 if SET_ARRAY_LETTER in option_letters and index + 1 < len(words) else None
+        index += 1 + name_count
+    return SetOptions(letters, tuple(name_places), array_place, min(index, len(words)))
+
+
+def _is_set_option(word: str) -> bool:
+    """Whether a word given to `set` is an option, as `-e` or `+o`, rather than `--`, `-`, or an operand."""
+    return word.startswith(("-", "+")) and word not in SET_OPTION_END_WORDS and len(word) > 1
+
+
+def _forget_set_array(argument: _Argument, state: _ExpansionState) -> None:
+    """The array zsh's `set -A` sets is known only when the line runs, and a name known only then may be any
+    variable's."""
+    name = argument.text.partition("[")[0]
+
+    if not argument.dynamic and VARIABLE_NAME_PATTERN.fullmatch(name):
+        state.assign(name, _make_open_argument())
+    else:
+        state.variables[NAME_REFERENCE_KEY] = _make_hidden_argument()
 
 
 def _mark_hidden_field(field: str) -> str:

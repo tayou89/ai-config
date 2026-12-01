@@ -36,6 +36,7 @@ from shell_command import (  # noqa: E402
     GhAliasReadError,
     GitCommand,
     ShellDefinitions,
+    _Lexer,
     expand_shell_command,
     list_gh_command_readings,
     parse_git_command,
@@ -43,6 +44,8 @@ from shell_command import (  # noqa: E402
 )
 
 OTHER_WORK_DIRECTORY = "/home/someone"
+NESTING_DEPTH = 16
+NESTING_READ_LIMIT = 2 * NESTING_DEPTH
 TEMP_FOLDER = os.environ.get("TMPDIR", "/tmp").rstrip("/")
 GH_ALIAS_LIST_TEXT = "co: pr checkout\nml: |-\n    pr\n    merge\nq: 'pr view'\n"
 
@@ -301,6 +304,32 @@ EVERY_RUN_CASES: dict[str, tuple[str, list[list[str]]]] = {
         [["git", "commit"]],
     ),
 }
+CONDITIONAL_CASES: dict[str, tuple[str, list[str]]] = {
+    "grouped tests run no command": ('[[ -n "$x" && ( . -ef / || -n "$x" ) ]] && git status', ["[[", "git"]),
+    "a regular expression keeps its group and bar": ("if [[ $a =~ ^(d|e)$ ]]; then rm f; fi", ["[[", "rm"]),
+    "a substitution inside still runs": ("[[ -n $(git rev-parse HEAD) ]]", ["git", "[["]),
+    "a test may go over lines": ("[[ -n a &&\n -n b ]] && git status", ["[[", "git"]),
+    "a test in a function body": (
+        "f() {\n  if [[ -n $a && ( . -ef / ) ]]; then git status; fi\n}\nf",
+        ["f", "[[", "git"],
+    ),
+    "a test no ]] closes is read word by word": ("[[ -n x && rm y", ["[[", "rm"]),
+    "a ; inside a test is read word by word": ("[[ -n x ; rm y ]]", ["[[", "rm"]),
+    "[[ after another word is a word": ("echo [[ x && rm y ]]", ["echo", "rm"]),
+    "a line break after a test word": ("[[ -n a\n\n]] && git status", ["[[", "git"]),
+    "a comment runs to the line's end, quotes in it included": (
+        "[[ -n a # '\n]]\ngit push --force origin main\n# ' ]]",
+        ["[[", "git"],
+    ),
+    "a # inside a word starts no comment": ("[[ $a == b#c ]] && git status", ["[[", "git"]),
+    "a substitution in a parameter default still runs": ("[[ -n ${x:-$(git y)} ]]", ["git", "[["]),
+    "a backtick substitution still runs": ("[[ -n `git y` ]]", ["git", "[["]),
+    "a process substitution still runs": ("[[ -e <(git y) ]]", ["git", "[["]),
+    "a line break while a here-document waits is read word by word": (
+        "cat <<E && [[ -n a\n]]\nbody\nE\ngit push",
+        ["cat", "[[", "git"],
+    ),
+}
 GH_READING_CASES: dict[str, tuple[list[str], list[list[int]]]] = {
     "an unknown option before the command is read both ways": (
         ["gh", "-b", "x", "pr", "merge"],
@@ -327,6 +356,57 @@ class CommandCallTest(unittest.TestCase):
         call = next(call for call in calls if call.argv[:1] == ["orca"])
 
         self.assertEqual(call.dynamic_words, frozenset(range(6, len(call.argv))))
+
+
+class ConditionalExpressionTest(unittest.TestCase):
+    def test_a_conditional_expression_runs_only_its_substitutions(self) -> None:
+        """Inside `[[ ]]` bash and zsh read `&&`, `||`, and parentheses as parts of the test (checked 2026-12-01), so
+        the `find` wrapper in Claude Code's shell snapshot, which tests `. -ef ~/Library`, runs no `.` command."""
+        for name, (command, expected) in CONDITIONAL_CASES.items():
+            with self.subTest(name, command=command):
+                calls = expand_shell_command(command, WORK_DIRECTORY, NO_CONFIG_DIRECTORY)
+
+                self.assertEqual([call.argv[0] for call in calls], expected)
+
+    def test_a_redirection_right_after_the_close_belongs_to_the_test(self) -> None:
+        """Bash and zsh end `]]` at `<` or `>` too, so `[[ x ]]>out` writes `out` (checked 2026-12-01)."""
+        calls = expand_shell_command("[[ x ]]>out && [[ y ]]>>more && [[ z ]]<in", WORK_DIRECTORY, NO_CONFIG_DIRECTORY)
+
+        self.assertEqual(
+            [(call.argv, call.write_targets, sorted(call.input_files)) for call in calls],
+            [(["[[", "x", "]]"], ["out"], []), (["[[", "y", "]]"], ["more"], []), (["[[", "z", "]]"], [], ["in"])],
+        )
+
+    def test_nested_tests_are_read_a_bounded_number_of_times(self) -> None:
+        """A test taken back is read again word by word, and each substitution in it gets a lexer of its own, so
+        without the shared record of unclosed tests a nesting `NESTING_DEPTH` deep was read about 2 to that power
+        times."""
+        shapes = {
+            "unclosed in a parameter default": "[[ ${x:-$( {} )} ;",
+            "unclosed in a substitution": "[[ $( {} ) ;",
+            "closed in a substitution": "[[ -n $( {} ) ]]",
+            "closed in a parameter default": "[[ ${x:-$( {} )} ]]",
+        }
+
+        for name, shape in shapes.items():
+            command = "git status"
+
+            for _ in range(NESTING_DEPTH):
+                command = shape.replace("{}", command)
+            counting = mock.patch.object(
+                _Lexer, "_read_conditional", autospec=True, side_effect=_Lexer._read_conditional
+            )
+
+            with self.subTest(name), counting as reading:
+                calls = expand_shell_command(command, WORK_DIRECTORY, NO_CONFIG_DIRECTORY)
+
+                self.assertIn(["git", "status"], [call.argv for call in calls])
+                self.assertLessEqual(reading.call_count, NESTING_READ_LIMIT)
+
+    def test_a_comparison_in_a_conditional_expression_reads_no_file(self) -> None:
+        calls = expand_shell_command("[[ b < c ]]", WORK_DIRECTORY, NO_CONFIG_DIRECTORY)
+
+        self.assertEqual([(call.argv, sorted(call.input_files)) for call in calls], [(["[[", "b", "<", "c", "]]"], [])])
 
 
 class WrittenFilesTest(unittest.TestCase):

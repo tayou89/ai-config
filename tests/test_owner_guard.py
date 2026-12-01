@@ -100,6 +100,11 @@ class OwnerGuardTest(unittest.TestCase):
             "codex exec --full-auto 'fix the tests'",
             "codex exec 'fix the tests'",
             "python3 ~/.claude/scripts/claude-commit.py 'Fix: x' README.md",
+            "[[ -n x ]]>README.md",
+            "[[ -n a # '\n]]\ntouch notes.txt\n# ' ]]",
+            "set -x; true",
+            "set -A 'a[$(touch notes.txt)]' x",
+            'a=cat; set -A a touch; "$a" notes.txt',
         ]
 
         for command in commands:
@@ -137,6 +142,8 @@ class OwnerGuardTest(unittest.TestCase):
             ("ls && git status && git log -1", self.worktree),
             ("gh pr view 3", self.worktree),
             ("git worktree list", self.worktree),
+            ("set -e; cat README.md", self.worktree),
+            ("set -euo pipefail; [[ -n x && ( . -ef / ) ]] && git status", self.worktree),
         ]
 
         for command, cwd in commands:
