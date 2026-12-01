@@ -1,6 +1,6 @@
 # Report Writing Principles
 
-Apply when writing or revising a report, plan, review, decision document, or any other document that the user or another session will read later, in a notes folder or a project, and when keeping a notes folder. The prose principles come first and apply to any document others will read; the rest sets the shape of reports and plans. Follow project rules first.
+Apply when writing or revising a report, plan, review, decision document, or any other document that the user or another session will read later, in a notes folder or a project, and when keeping a notes folder. Before starting a report or review about a possible future risk, apply `product-planning` "Demand first". The prose principles come first and apply to any document others will read; the rest sets the shape of reports and plans. Follow project rules first.
 
 ## Prose
 
