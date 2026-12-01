@@ -92,6 +92,24 @@ CREDENTIAL_STORES = (
     "/mnt/*/Users/*/.claude/.credentials.json",
     "/mnt/*/Users/*/.docker/config.json",
 )
+_SETTINGS_FILE_NAME = "settings.json"
+_PERMISSIONS_KEY = "permissions"
+_DENY_KEY = "deny"
+_READ_RULE_PATTERN = re.compile(r"Read\((?P<path>(?:~/|//).+)\)")
+_ROOT_RULE_PREFIX = "//"
+_RULE_WILDCARD_PATTERN = re.compile(r"(\*\*/|/\*\*$|\*\*|\*|\?)")
+_RULE_CONTENTS_EXPRESSION = "(?:/.*)?"
+_RULE_WILDCARD_EXPRESSIONS = {
+    "**/": "(?:.*/)?",
+    "/**": _RULE_CONTENTS_EXPRESSION,
+    "**": ".*",
+    "*": "[^/]*",
+    "?": "[^/]",
+}
+_SETTINGS_SHAPE_ERROR = (
+    "settings.json holds a permissions or deny value of the wrong shape, so its read bans cannot be read"
+)
+_DENIED_HERE_DETAIL = "this computer's settings refuse reading it"
 MASK_PREFIX = "<masked"
 MASK_MARK_PATTERN = re.compile(re.escape(MASK_PREFIX) + r"[^>\n]*>")
 _KNOWN_VALUE_KIND = "known value"
@@ -673,7 +691,33 @@ def list_known_values() -> frozenset[str]:
 def is_credential_store(path: str) -> bool:
     resolved = _resolve(path).casefold()
 
-    return any(fnmatch.fnmatchcase(resolved, _resolve(store).casefold()) for store in CREDENTIAL_STORES)
+    return any(fnmatch.fnmatchcase(resolved, _resolve(store).casefold()) for store in list_credential_stores())
+
+
+def list_credential_stores() -> tuple[str, ...]:
+    """The listed stores and every path this computer's own settings.json refuses to read, so a deny rule one computer
+    adds for a folder of its own, such as a project's secrets kept outside the repository, also stops the shell and
+    other tools from showing it (decision 2026-12-01). Only rules written from the home folder (`~/`) or the root
+    (`//`) count, since the other forms are read against a folder that changes with the session."""
+    return (*CREDENTIAL_STORES, *_read_settings_stores())
+
+
+def is_denied_here(path: str) -> bool:
+    """Whether a read deny rule only this computer's settings hold names a path, read as Claude Code reads the rule
+    (`*` within a folder, `**` across folders, a rule without wildcards covering what lies inside it), by the path
+    as written and by where its links lead, or a folder holds what such a rule names, since a search from it would
+    show it (review of the code, 2026-12-01). The rule names the path itself, so the public-key exception of the
+    shared stores does not apply."""
+    written = os.path.normpath(os.path.abspath(os.path.expanduser(path)))
+    targets = {written.casefold(), os.path.realpath(written).casefold()}
+    rules = [_expand_rule(rule) for rule in _read_settings_stores() if rule not in CREDENTIAL_STORES]
+    is_folder = os.path.isdir(written)
+
+    return any(
+        _compile_rule(rule).fullmatch(target) is not None or (is_folder and _is_folder_above_rule(target, rule))
+        for rule in rules
+        for target in targets
+    )
 
 
 def find_content_secrets(text: str, name: str) -> list[str]:
@@ -1030,10 +1074,78 @@ def _list_store_files() -> list[str]:
     """The listed stores that are single small files on this computer; folders and patterns are left to the shape
     rules, and a private key is masked by its shape."""
     paths = [
-        os.path.expanduser(store) for store in CREDENTIAL_STORES if not any(mark in store for mark in _WILDCARD_MARKS)
+        os.path.expanduser(store)
+        for store in list_credential_stores()
+        if not any(mark in store for mark in _WILDCARD_MARKS)
     ]
 
     return [path for path in paths if os.path.isfile(path) and os.path.getsize(path) <= _STORE_READ_LIMIT]
+
+
+def _read_settings_stores() -> tuple[str, ...]:
+    settings = get_config_directory() / _SETTINGS_FILE_NAME
+
+    return _read_denied_stores(str(settings), _read_file_stamp(settings))
+
+
+def _expand_rule(rule: str) -> str:
+    return os.path.expanduser(rule).casefold()
+
+
+@functools.cache
+def _compile_rule(expanded: str) -> re.Pattern[str]:
+    pieces = _RULE_WILDCARD_PATTERN.split(expanded)
+    expression = "".join(_RULE_WILDCARD_EXPRESSIONS.get(piece) or re.escape(piece) for piece in pieces)
+
+    return re.compile(expression if len(pieces) > 1 else expression + _RULE_CONTENTS_EXPRESSION)
+
+
+def _is_folder_above_rule(folder: str, expanded: str) -> bool:
+    """Whether a folder is, holds, or lies inside the fixed part of a rule, the folder named before its first
+    wildcard."""
+    fixed = _RULE_WILDCARD_PATTERN.split(expanded)[0]
+    rule_folder = fixed.rstrip(os.sep) if _RULE_WILDCARD_PATTERN.search(expanded) is None else os.path.dirname(fixed)
+
+    return os.path.commonpath([folder, rule_folder]) in (folder, rule_folder)
+
+
+def _read_file_stamp(path: Path) -> tuple[int, int] | None:
+    try:
+        status = path.stat()
+    except FileNotFoundError:
+        return None
+    else:
+        return (status.st_mtime_ns, status.st_size)
+
+
+@functools.cache
+def _read_denied_stores(path: str, stamp: tuple[int, int] | None) -> tuple[str, ...]:
+    """The stores a settings file's read deny rules name, read once for each version of the file (the stamp). A file
+    that is there but cannot be read or parsed raises, so the guard refuses rather than judging without this computer's
+    own rules."""
+    if stamp is None:
+        return ()
+    else:
+        settings = json.loads(Path(path).read_text(encoding=_TEXT_ENCODING))
+        matches = [_READ_RULE_PATTERN.fullmatch(rule) for rule in _read_deny_rules(settings)]
+
+        return tuple(_to_store(match.group("path")) for match in matches if match is not None)
+
+
+def _read_deny_rules(settings: object) -> list[str]:
+    """A settings file without permissions or a deny list bans nothing, while one whose values have another shape
+    raises, since Claude Code may still read rules from it that the guard would then miss."""
+    permissions = settings.get(_PERMISSIONS_KEY, {}) if isinstance(settings, dict) else None
+    rules = permissions.get(_DENY_KEY, []) if isinstance(permissions, dict) else None
+
+    if isinstance(rules, list) and all(isinstance(rule, str) for rule in rules):
+        return rules
+    else:
+        raise ValueError(_SETTINGS_SHAPE_ERROR)
+
+
+def _to_store(rule_path: str) -> str:
+    return rule_path[1:] if rule_path.startswith(_ROOT_RULE_PREFIX) else rule_path
 
 
 def _read_store_values(path: str) -> list[str]:
@@ -1281,7 +1393,7 @@ def _is_in_store_folder(path: str) -> bool:
     resolved = _resolve(path).casefold()
     folders = [
         _resolve(store.removesuffix(_STORE_FOLDER_SUFFIX)).casefold()
-        for store in CREDENTIAL_STORES
+        for store in list_credential_stores()
         if store.endswith(_STORE_FOLDER_SUFFIX)
     ]
 
@@ -1289,8 +1401,11 @@ def _is_in_store_folder(path: str) -> bool:
 
 
 def _judge_local_file(path: str) -> SecretFinding | None:
-    """A public key, and a device or pipe, hold nothing to hide; a folder counts only inside a store folder."""
-    if path.lower().endswith(_PUBLIC_KEY_SUFFIX):
+    """A public key, and a device or pipe, hold nothing to hide; a folder counts only inside a store folder or above
+    what this computer's own rules refuse."""
+    if is_denied_here(path):
+        return SecretFinding(path, SecretKind.STORE, _DENIED_HERE_DETAIL)
+    elif path.lower().endswith(_PUBLIC_KEY_SUFFIX):
         return None
     elif os.path.isdir(path):
         return SecretFinding(path, SecretKind.STORE, _STORE_FOLDER_DETAIL) if _is_in_store_folder(path) else None
@@ -1312,7 +1427,9 @@ def _judge_unread_file(path: str) -> SecretFinding | None:
         else is_credential_store(path) or (bool(home_path) and is_credential_store(home_path))
     )
 
-    if path.lower().endswith(_PUBLIC_KEY_SUFFIX):
+    if is_denied_here(path) and not is_unplaced_path(path):
+        return SecretFinding(path, SecretKind.STORE, _DENIED_HERE_DETAIL)
+    elif path.lower().endswith(_PUBLIC_KEY_SUFFIX):
         return None
     elif is_store:
         return SecretFinding(path, SecretKind.STORE, "")
@@ -1390,7 +1507,7 @@ def _may_be_credential_store(path: str) -> bool:
     """Whether what can be read of a path in an unknown folder matches an end of a store's path that tells it apart,
     from a part that holds a name rather than only a wildcard."""
     end = path.removeprefix(RUN_TIME_PREFIX).casefold()
-    stores = [Path(_resolve(store).casefold()).parts for store in CREDENTIAL_STORES]
+    stores = [Path(_resolve(store).casefold()).parts for store in list_credential_stores()]
     tails = [
         os.path.join(*parts[index:])
         for parts in stores
