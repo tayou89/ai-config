@@ -20,18 +20,22 @@ import sys
 from typing import Any, NamedTuple
 
 from command_reading import LINE_BREAK, QUOTES
+from secret_paths import (
+    decode_text,
+    is_binary_content,
+)
 from secret_reads import (
+    list_known_values,
+)
+from secret_text import (
     DEEP_MASK,
     MASK_PREFIX,
     MAX_NESTING,
     KeyClass,
-    decode_text,
     describe_value,
-    is_binary_content,
     is_config_name,
     is_random_value,
     is_secret_number_key,
-    list_known_values,
     mask_secrets,
     read_key_class,
     split_key,

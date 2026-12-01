@@ -3,10 +3,10 @@ name: code-plan
 description: Prepare evidence-based plans for substantial features, structural changes, or complex fixes; skip trivial edits and already settled planning.
 ---
 
-<!-- Adapted from skills/code-plan/SKILL.md at c6ed1e415df3694b9f238ffb7b2ec9411429d72d -->
+<!-- Adapted from skills/code-plan/SKILL.md at e7e33958fe6f240b4c3f030918f11a308f618ad5 -->
 <!-- Left out or changed on purpose (audited 2026-11-24):
 - The opening authorization line, and sections 7 and 9 reuse existing approval instead of asking again: Codex permissions (codex/MIGRATION.md, "Repeated plan/build/commit approvals"). Section 10 also asks to confirm the commit is your own and unpushed before amending, which Claude's commit wrapper checks.
-- Section 1 uses the project's plan folder or plans/ and leaves global Git ignore settings alone: codex/MIGRATION.md, "claude-plans/ plus global Git ignore changes".
+- Section 1 uses the project's plan folder or plans/ and leaves global Git ignore settings to the shared install: codex/MIGRATION.md, "claude-plans/ plus global Git ignore changes".
 - Section 3 names typescript for .ts only: the Codex code-style still holds the rules JavaScript and TypeScript share, which Claude moved into typescript on 2026-11-12.
 - Section 3b adds how a review applies the check, since Codex reviews plans and installs nothing (user decision, 2026-11-24).
 - Section 3c says "command guards and approval reviews": Codex has no shell guard hook (codex/MIGRATION.md, "Claude commit wrapper and PreToolUse hooks").
@@ -46,7 +46,7 @@ Skipping this step produces avoidable plan revisions when implementation surface
 
 ## 3a. Design Prerequisites Gate (mandatory)
 
-Before planning an implementation step, list the designs it depends on (module structure, data model, request/response and error contracts, authentication flow, non-functional targets such as response time, and, for a step that ships to users, the operations plan's logging, alerts, and rollback from product-planning "Operations readiness"), each with its status (approved, draft, missing) and the steps it gates, and show the list to the user whenever it changes. Plan the step only after those designs are approved, separately or as part of an approved plan, and propose a missing design as its own task first. Design the data model for the whole release scope before writing the first table, then build it incrementally: tables reference each other, and schema changes become the costliest to undo once real data exists. Work that depends on no pending design (tooling, scaffolding) may proceed in parallel when stated as such.
+Before planning an implementation step, list the designs it depends on (module structure, data model, request/response and error contracts, authentication flow, non-functional targets such as response time, and, for a step that ships to users, the operations plan's logging, alerts, and rollback from product-planning "Operations readiness"; an item that plan defers under "Demand first" is not a missing design), each with its status (approved, draft, missing) and the steps it gates, and show the list to the user whenever it changes. Plan the step only after those designs are approved, separately or as part of an approved plan, and propose a missing design as its own task first. Design the data model for the whole release scope before writing the first table, then build it incrementally: tables reference each other, and schema changes become the costliest to undo once real data exists. Work that depends on no pending design (tooling, scaffolding) may proceed in parallel when stated as such.
 
 ## 3b. Agent Tooling Check
 

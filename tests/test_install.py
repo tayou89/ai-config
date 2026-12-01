@@ -16,6 +16,7 @@ import io
 import json
 import os
 import re
+import shutil
 import stat
 import subprocess
 import sys
@@ -23,7 +24,7 @@ import tempfile
 import unittest
 from collections.abc import Callable
 from contextlib import redirect_stderr, redirect_stdout
-from pathlib import Path
+from pathlib import Path, PurePosixPath, PureWindowsPath
 from typing import Any, List, Sequence
 from unittest import mock
 
@@ -38,6 +39,9 @@ SKIP_PROMPT_SETTING = "skipDangerousModePermissionPrompt"
 KEYBINDINGS_FILE = "keybindings.json"
 KEYBINDINGS_TEXT = '{"bindings": [{"context": "Chat", "bindings": {"ctrl+alt+g": "command:orca-agent-view"}}]}\n'
 LOCAL_SETTING = "aSettingOnlyThisComputerHas"
+LOCAL_DENY_RULE = "Read(~/.config/app-server/**)"
+SHARED_DENY_RULE = "Read(~/.netrc)"
+DROPPED_DENY_RULE = "Read(~/.old-store/**)"
 SCHEDULED_TASKS_DIRECTORY = "scheduled-tasks"
 GIT_REPOSITORY_NAME = re.compile(r"([^/]+?)(?:\.git)?/?$")
 SHEBANG = b"#!"
@@ -162,6 +166,8 @@ class StubCommands:
         self.shell_errors = f"{install.LOGIN_SHELL_PROBE_REASON}\n"
         self.shell_timeout: float | None = None
         self.git_config: dict = {}
+        self.excludes_file: str | None = None
+        self.unignored: set = set()
         self.committed_settings: dict = {}
         self._codex_config = codex_config
         self._marketplaces = [{"name": plugin.split("@", 1)[1]} for plugin in plugins]
@@ -185,6 +191,10 @@ class StubCommands:
         elif command[:4] == ["codex", "plugin", "marketplace", "add"]:
             self._record_codex_marketplace(command[4])
             return self._answer("")
+        elif command[:1] == ["git"] and command[3:5] == ["config", "--includes"]:
+            return self._answer_excludes_file()
+        elif command[:1] == ["git"] and command[3:4] == ["check-ignore"]:
+            return subprocess.CompletedProcess([], 1 if command[-1] in self.unignored else 0, stdout="", stderr="")
         elif command[:1] == ["git"] and command[3:5] == ["config", "--get"]:
             return self._answer(self.git_config.get(command[5], ""))
         elif command[:1] == ["git"] and command[3:4] == ["config"]:
@@ -203,6 +213,12 @@ class StubCommands:
         entry = f"\n[marketplaces.{name}]\nsource = {json.dumps(source)}\n"
 
         self._codex_config.write_text(current + entry, encoding="utf-8")
+
+    def _answer_excludes_file(self) -> "subprocess.CompletedProcess[str]":
+        if self.excludes_file is None:
+            return subprocess.CompletedProcess([], install.GIT_CONFIG_UNSET_EXIT, stdout="", stderr="")
+        else:
+            return self._answer(self.excludes_file + "\n")
 
     def _answer(self, stdout: str) -> "subprocess.CompletedProcess[str]":
         return subprocess.CompletedProcess([], 0, stdout=stdout, stderr="")
@@ -268,6 +284,7 @@ def make_test_platform(home: Path) -> "install.Platform":
         application_paths=(),
         hook_commands=("python3",),
         links_ego_skill=True,
+        git_ignore_default=home / ".config" / "git" / "ignore",
     )
 
 
@@ -306,8 +323,12 @@ def find_settings_record(platform: install.Platform) -> Path:
     return platform.claude_home / install.STATE_DIRECTORY / install.BASE_DIRECTORY / "settings.json"
 
 
+def read_repository_settings() -> dict:
+    return json.loads((REPOSITORY_ROOT / "settings.json").read_text(encoding="utf-8"))
+
+
 def read_repository_hooks() -> dict:
-    return json.loads((REPOSITORY_ROOT / "settings.json").read_text(encoding="utf-8"))["hooks"]
+    return read_repository_settings()["hooks"]
 
 
 def find_commands_but_codex(command: str) -> str | None:
@@ -391,10 +412,219 @@ class DetectPlatformTest(unittest.TestCase):
         self.assertEqual(detected.claude_home, Path("/elsewhere/claude"))
         self.assertEqual(detected.codex_home, Path("/elsewhere/codex"))
 
+    def test_git_ignore_default_follows_xdg_config_home(self):
+        environment = {"HOME": "/home/someone", "XDG_CONFIG_HOME": "/elsewhere/config"}
+
+        self.assertEqual(
+            install.detect_platform(environment, "Linux").git_ignore_default,
+            Path("/elsewhere/config/git/ignore"),
+        )
+        self.assertEqual(
+            install.detect_platform({"HOME": "/home/someone"}, "Linux").git_ignore_default,
+            Path("/home/someone/.config/git/ignore"),
+        )
+
+    def test_relative_xdg_config_home_stops(self):
+        with self.assertRaises(install.InstallError):
+            install.detect_platform({"HOME": "/home/someone", "XDG_CONFIG_HOME": "config"}, "Linux")
+
+    def test_windows_git_home_prefers_home_then_a_reachable_share_over_user_profile(self):
+        with tempfile.TemporaryDirectory() as directory:
+            share = Path(directory)
+            system_folder = share / "Windows" / "System32"
+            profile = {"USERPROFILE": "C:/Users/someone"}
+            with_home = {**profile, "HOME": "D:/home"}
+            with_share = {**profile, "HOMEDRIVE": str(share.parent), "HOMEPATH": f"/{share.name}"}
+            disconnected = {**profile, "HOMEDRIVE": "E:", "HOMEPATH": "/people/someone"}
+            in_system_folder = {**profile, "HOMEDRIVE": str(share), "HOMEPATH": "/Windows/System32"}
+
+            system_folder.mkdir(parents=True)
+            self.assertEqual(
+                install.detect_platform(with_home, "Windows").git_ignore_default,
+                Path("D:/home/.config/git/ignore"),
+            )
+            self.assertEqual(
+                install.detect_platform(with_share, "Windows").git_ignore_default,
+                share / ".config" / "git" / "ignore",
+            )
+            for environment in (profile, disconnected, in_system_folder):
+                with self.subTest(environment=environment):
+                    self.assertEqual(
+                        install.detect_platform(environment, "Windows").git_ignore_default,
+                        Path("C:/Users/someone/.config/git/ignore"),
+                    )
+
     def test_unknown_system_stops(self):
         with self.assertRaises(install.InstallError) as raised:
             install.detect_platform({"HOME": "/home/someone"}, "Plan9")
         self.assertEqual(raised.exception.exit_code, install.EXIT_UNSUPPORTED_PLATFORM)
+
+
+class GlobalGitIgnoreTextTest(unittest.TestCase):
+    def test_adds_missing_lines_in_a_block_above_the_user_lines(self):
+        text = "*.swp\n!claude-plans/\n"
+        merged = install.add_ignore_lines(text, list(install.GLOBAL_GIT_IGNORE))
+
+        self.assertEqual(
+            merged,
+            "".join(f"{line}\n" for line in [install.GLOBAL_GIT_IGNORE_HEADER, *install.GLOBAL_GIT_IGNORE]) + text,
+        )
+
+    def test_adds_into_an_existing_block_and_keeps_line_endings(self):
+        text = f"{install.GLOBAL_GIT_IGNORE_HEADER}\r\nclaude-plans/\r\n*.log"
+        merged = install.add_ignore_lines(text, install.list_missing_ignore_lines(text))
+
+        self.assertEqual(
+            merged,
+            f"{install.GLOBAL_GIT_IGNORE_HEADER}\r\n**/.claude/.cc-writes/\r\nclaude-plans/\r\n*.log\r\n",
+        )
+
+    def test_lines_anywhere_count_as_present(self):
+        text = "*.log\nclaude-plans/  \n**/.claude/.cc-writes/\n"
+
+        self.assertEqual(install.list_missing_ignore_lines(text), [])
+
+    def test_a_leading_space_makes_another_line(self):
+        text = "  claude-plans/\n**/.claude/.cc-writes/\n"
+
+        self.assertEqual(install.list_missing_ignore_lines(text), ["claude-plans/"])
+
+    def test_keeps_a_byte_order_mark_first(self):
+        merged = install.add_ignore_lines("\ufeffsecret/\n", ["claude-plans/"])
+
+        self.assertEqual(merged, f"\ufeff{install.GLOBAL_GIT_IGNORE_HEADER}\nclaude-plans/\nsecret/\n")
+        self.assertEqual(install.list_missing_ignore_lines("\ufeffclaude-plans/\n"), ["**/.claude/.cc-writes/"])
+
+    def test_lines_for_a_folder_the_user_names_are_left_to_them(self):
+        every_line = list(install.GLOBAL_GIT_IGNORE)
+        named = "# claude-plans/ notes\nclaude-plans/*\n!claude-plans/keep.md\n"
+
+        self.assertEqual(install.list_user_managed_ignore_lines(named, every_line), ["claude-plans/"])
+        self.assertEqual(install.list_user_managed_ignore_lines("# claude-plans/\n", every_line), [])
+
+    def test_a_file_name_keeps_its_spaces(self):
+        answer = subprocess.CompletedProcess([], 0, stdout="/tmp/ignore \n", stderr="")
+
+        self.assertEqual(install.choose_global_git_ignore(answer, Path("/d/ignore")), Path("/tmp/ignore "))
+
+    def test_backups_of_two_drives_stay_apart(self):
+        first = install.make_backup_relative_path(PureWindowsPath("C:/Users/someone/ignore"))
+        second = install.make_backup_relative_path(PureWindowsPath("D:/Users/someone/ignore"))
+
+        self.assertEqual(first, PureWindowsPath("C/Users/someone/ignore"))
+        self.assertNotEqual(first, second)
+        self.assertEqual(
+            install.make_backup_relative_path(PurePosixPath("/home/someone/ignore")),
+            PurePosixPath("home/someone/ignore"),
+        )
+
+    def test_unset_setting_means_the_default_file(self):
+        unset = subprocess.CompletedProcess([], install.GIT_CONFIG_UNSET_EXIT, stdout="", stderr="")
+
+        self.assertEqual(install.choose_global_git_ignore(unset, Path("/d/ignore")), Path("/d/ignore"))
+
+    def test_settings_git_would_not_read_stop(self):
+        answers = [
+            subprocess.CompletedProcess([], 0, stdout="\n", stderr=""),
+            subprocess.CompletedProcess([], 0, stdout="relative/ignore\n", stderr=""),
+            subprocess.CompletedProcess([], 3, stdout="", stderr="bad config line 2"),
+        ]
+
+        for answer in answers:
+            with self.subTest(answer=answer), self.assertRaises(install.InstallError):
+                install.choose_global_git_ignore(answer, Path("/d/ignore"))
+
+
+class GlobalGitIgnoreWithGitTest(unittest.TestCase):
+    """Runs the global ignore step with the real git in a temporary home, since only Git can say what a line means."""
+
+    def setUp(self):
+        self._directory = tempfile.TemporaryDirectory()
+        self._home = Path(self._directory.name)
+        self._platform = make_test_platform(self._home)
+        self._environment = mock.patch.dict(os.environ, {"HOME": str(self._home), "GIT_CONFIG_NOSYSTEM": "1"})
+        self._environment.start()
+        for name in ("XDG_CONFIG_HOME", "GIT_CONFIG_GLOBAL", "GIT_CONFIG_SYSTEM"):
+            os.environ.pop(name, None)
+        install.clear_local_git_environment(install.run_command, shutil.which)
+        self._repository = self._home / "repository"
+        self._run_git("init", "--quiet", "--template=", str(self._repository))
+
+    def tearDown(self):
+        self._environment.stop()
+        self._directory.cleanup()
+
+    def test_a_new_file_makes_git_ignore_every_sample(self):
+        installer = self._install()
+
+        self.assertEqual(installer._unignored, [])
+        for samples in install.GLOBAL_GIT_IGNORE.values():
+            for sample in samples:
+                self.assertTrue(self._is_ignored(sample), sample)
+
+    def test_an_exception_inside_the_folder_still_holds(self):
+        self._configure_file("claude-plans/*\n!claude-plans/keep.md\n")
+        installer = self._install()
+
+        self.assertFalse(self._is_ignored("claude-plans/keep.md"))
+        self.assertTrue(self._is_ignored("claude-plans/plan-example.md"))
+        self.assertEqual(installer._unignored, [])
+
+    def test_a_rule_after_a_byte_order_mark_still_holds(self):
+        self._configure_file("\ufeffsecret/\n")
+        self._install()
+
+        self.assertTrue(self._is_ignored("secret/plan.md"))
+        self.assertTrue(self._is_ignored("claude-plans/plan-example.md"))
+
+    def test_an_exception_above_the_block_holds_and_is_reported(self):
+        self._configure_file(f"!claude-plans/\n{install.GLOBAL_GIT_IGNORE_HEADER}\n**/.claude/.cc-writes/\n")
+        installer = self._install()
+
+        self.assertFalse(self._is_ignored("claude-plans/plan-example.md"))
+        self.assertEqual(len(installer._unignored), 1)
+        self.assertIn("left claude-plans/ out", installer._unignored[0])
+
+    def test_an_exception_at_the_repository_top_is_reported(self):
+        lines = [install.GLOBAL_GIT_IGNORE_HEADER, *install.GLOBAL_GIT_IGNORE, "!/.claude/.cc-writes/"]
+        self._configure_file("".join(f"{line}\n" for line in lines))
+        installer = self._install()
+
+        self.assertEqual(len(installer._unignored), 1)
+        self.assertTrue(installer._unignored[0].startswith(".claude/.cc-writes/staged-file:"))
+
+    def test_a_git_dir_left_by_a_hook_does_not_move_the_lookup(self):
+        other = self._home / "other"
+
+        self._run_git("init", "--quiet", "--template=", str(other))
+        self._run_git("-C", str(other), "config", install.EXCLUDES_FILE_KEY, str(self._home / "elsewhere"))
+        os.environ["GIT_DIR"] = str(other / ".git")
+        install.clear_local_git_environment(install.run_command, shutil.which)
+        self._install()
+
+        self.assertNotIn("GIT_DIR", os.environ)
+        self.assertTrue(self._platform.git_ignore_default.is_file())
+        self.assertFalse((self._home / "elsewhere").exists())
+
+    def _configure_file(self, text: str) -> None:
+        configured = self._home / "dotfiles" / "ignore"
+
+        configured.parent.mkdir()
+        configured.write_bytes(text.encode("utf-8"))
+        self._run_git("config", "--global", install.EXCLUDES_FILE_KEY, str(configured))
+
+    def _install(self) -> "install.Installer":
+        options = install.Options(apply=True, prune=False, allow_dirty=True, first_merge="")
+        installer = install.Installer(self._platform, options, install.run_command, find_any_command)
+
+        installer._install_global_git_ignore()
+        return installer
+
+    def _is_ignored(self, sample: str) -> bool:
+        return self._run_git("-C", str(self._repository), "check-ignore", "--quiet", sample).returncode == 0
+
+    def _run_git(self, *arguments: str) -> "subprocess.CompletedProcess[str]":
+        return subprocess.run(["git", *arguments], capture_output=True, text=True, check=False)
 
 
 class MergeSettingsTest(unittest.TestCase):
@@ -409,7 +639,7 @@ class MergeSettingsTest(unittest.TestCase):
             "enabledPlugins": {"shared@market": True},
             "hooks": {"PreToolUse": [make_hook_group("new hook", "Bash")]},
         }
-        merged = install.merge_settings(installed, repository, {}, install.list_hook_handlers(old_hooks))
+        merged = install.merge_settings(installed, repository, {}, install.list_hook_handlers(old_hooks), set())
 
         self.assertEqual(merged["enabledPlugins"], {"local@market": True, "shared@market": True})
         self.assertEqual(
@@ -421,7 +651,7 @@ class MergeSettingsTest(unittest.TestCase):
     def test_machine_values_fill_paths(self):
         mods = [install.Mod(name="usage-panel", marketplace="local-mods")]
         machine = install.make_machine_settings(Path("/Users/someone/.claude"), mods)
-        merged = install.merge_settings({}, {"env": {"WATCH": "1"}}, machine, set())
+        merged = install.merge_settings({}, {"env": {"WATCH": "1"}}, machine, set(), set())
 
         self.assertEqual(merged["env"]["WATCH"], "1")
         self.assertEqual(merged["env"]["CLAUDE_CODE_PLUGIN_DIRS"], "/Users/someone/.claude/mods/usage-panel")
@@ -429,6 +659,19 @@ class MergeSettingsTest(unittest.TestCase):
             merged["extraKnownMarketplaces"]["local-mods"],
             {"source": {"source": "directory", "path": "/Users/someone/.claude/mods/usage-panel"}},
         )
+
+    def test_keeps_only_the_deny_rules_this_computer_added(self):
+        installed = {
+            "permissions": {
+                "allow": ["Bash(local *)"],
+                "deny": [DROPPED_DENY_RULE, LOCAL_DENY_RULE, SHARED_DENY_RULE, LOCAL_DENY_RULE],
+            },
+        }
+        repository = {"permissions": {"allow": ["Read"], "deny": [SHARED_DENY_RULE]}}
+        merged = install.merge_settings(installed, repository, {}, set(), {DROPPED_DENY_RULE})
+
+        self.assertEqual(merged["permissions"], {"allow": ["Read"], "deny": [SHARED_DENY_RULE, LOCAL_DENY_RULE]})
+        self.assertEqual(repository["permissions"]["deny"], [SHARED_DENY_RULE])
 
     def test_no_mods_means_no_machine_values(self):
         self.assertEqual(install.make_machine_settings(Path("/Users/someone/.claude"), []), {})
@@ -810,6 +1053,96 @@ class InstallerTest(unittest.TestCase):
         self.assertTrue(installer._changes)
         self.assertFalse(self._platform.claude_home.exists())
 
+    def test_creates_the_default_git_ignore_file_once(self):
+        default = self._platform.git_ignore_default
+        dry_run = self._run_installer(apply=False)
+        created_by_dry_run = default.exists()
+        applied = self._run_installer(apply=True)
+        again = self._run_installer(apply=True)
+        expected = "".join(f"{line}\n" for line in [install.GLOBAL_GIT_IGNORE_HEADER, *install.GLOBAL_GIT_IGNORE])
+
+        self.assertFalse(created_by_dry_run)
+        self.assertIn(["git", "init", "--quiet", "--template="], [call[:4] for call in self._commands.calls])
+        self.assertTrue(any(str(default) in change for change in dry_run._changes))
+        self.assertTrue(any(str(default) in change for change in applied._changes))
+        self.assertEqual(default.read_text(encoding="utf-8"), expected)
+        self.assertFalse(any(str(default) in change for change in again._changes))
+
+    def test_adds_to_the_configured_file_and_keeps_its_lines(self):
+        configured = Path(self._directory.name) / "dotfiles" / "gitignore"
+        link = Path(self._directory.name) / ".gitignore_global"
+
+        configured.parent.mkdir()
+        configured.write_text("*.swp\nclaude-plans/\n", encoding="utf-8")
+        link.symlink_to(configured)
+        self._commands.excludes_file = str(link)
+        self._run_installer(apply=True)
+        backup_pattern = f"*/{install.GLOBAL_GIT_IGNORE_BACKUP}/**/.gitignore_global"
+        backups = list((self._platform.claude_home / "backups").glob(backup_pattern))
+
+        self.assertTrue(link.is_symlink())
+        self.assertEqual(
+            configured.read_text(encoding="utf-8"),
+            f"{install.GLOBAL_GIT_IGNORE_HEADER}\n**/.claude/.cc-writes/\n*.swp\nclaude-plans/\n",
+        )
+        self.assertEqual([backup.read_text(encoding="utf-8") for backup in backups], ["*.swp\nclaude-plans/\n"])
+        self.assertFalse(self._platform.git_ignore_default.exists())
+
+    def test_check_reports_missing_lines_without_writing(self):
+        changes = self._check()[install.NOT_INSTALLED_SECTION]
+
+        self.assertTrue(any("claude-plans/" in change for change in changes))
+        self.assertFalse(self._platform.git_ignore_default.exists())
+
+    def test_check_reports_a_line_the_user_overrides(self):
+        self._run_installer(apply=True)
+        self._commands.unignored = set(install.GLOBAL_GIT_IGNORE["claude-plans/"])
+        changes = self._check()[install.NOT_INSTALLED_SECTION]
+
+        self.assertEqual(len(changes), 1)
+        self.assertIn("although", changes[0])
+
+    def test_leaves_out_a_line_for_a_folder_the_user_names_and_reports_it(self):
+        configured = Path(self._directory.name) / "gitignore"
+
+        configured.write_text("!claude-plans/keep.md\n", encoding="utf-8")
+        self._commands.excludes_file = str(configured)
+        self._commands.unignored = set(install.GLOBAL_GIT_IGNORE["claude-plans/"])
+        installer = self._run_installer(apply=True)
+
+        self.assertEqual(
+            configured.read_text(encoding="utf-8"),
+            f"{install.GLOBAL_GIT_IGNORE_HEADER}\n**/.claude/.cc-writes/\n!claude-plans/keep.md\n",
+        )
+        self.assertEqual(len(installer._unignored), 1)
+        self.assertIn("left claude-plans/ out", installer._unignored[0])
+
+    def test_unreadable_or_unwritable_file_stops_with_a_plain_message(self):
+        configured = Path(self._directory.name) / "gitignore"
+        denied = PermissionError(13, "Permission denied", str(configured))
+
+        configured.write_text("*.swp\n", encoding="utf-8")
+        self._commands.excludes_file = str(configured)
+
+        for function, words in (("decode_ignore_text", "unchanged"), ("write_text", "copy from before")):
+            with self.subTest(function=function), mock.patch.object(install, function, side_effect=denied):
+                with self.assertRaises(install.InstallError) as raised:
+                    self._run_installer(apply=True)
+                self.assertIn(words, str(raised.exception))
+        self.assertEqual(configured.read_text(encoding="utf-8"), "*.swp\n")
+
+    def test_broken_link_or_folder_stops(self):
+        link = Path(self._directory.name) / "missing-target"
+        folder = Path(self._directory.name) / "a-folder"
+
+        link.symlink_to(Path(self._directory.name) / "nowhere")
+        folder.mkdir()
+
+        for path in (link, folder):
+            self._commands.excludes_file = str(path)
+            with self.subTest(path=path), self.assertRaises(install.InstallError):
+                self._run_installer(apply=True)
+
     def test_points_hooks_path_at_commit_check(self):
         dry_run = self._run_installer(apply=False)
         applied = self._run_installer(apply=True)
@@ -1036,6 +1369,40 @@ class InstallerTest(unittest.TestCase):
             make_hook_group(LOCAL_HOOK_COMMAND),
         )
         self.assertEqual([line for line in local_only if "hooks." in line], [expected])
+
+    def test_deny_rule_added_here_is_kept_and_not_reported(self):
+        write_settings(self._platform, {"permissions": {"deny": [LOCAL_DENY_RULE]}})
+        self._run_installer(apply=True)
+        second = self._run_installer(apply=True)
+        deny = read_settings(self._platform)["permissions"]["deny"]
+
+        self.assertEqual(deny[-1], LOCAL_DENY_RULE)
+        self.assertEqual(deny[:-1], read_repository_settings()["permissions"]["deny"])
+        self.assertFalse(any("settings.json" in change for change in second._changes))
+        self.assertEqual(
+            self._check(),
+            {install.NOT_INSTALLED_SECTION: [], install.CODEX_HOOKS_SECTION: [], install.LOCAL_ONLY_SECTION: []},
+        )
+
+    def test_recorded_deny_rules_the_repository_dropped_are_removed(self):
+        self._run_installer(apply=True)
+        settings = read_settings(self._platform)
+        record = find_settings_record(self._platform)
+        recorded = json.loads(record.read_text(encoding="utf-8"))
+
+        settings["permissions"]["deny"].append(DROPPED_DENY_RULE)
+        recorded["permissions"]["deny"].append(DROPPED_DENY_RULE)
+        record.write_text(json.dumps(recorded), encoding="utf-8")
+        write_settings(self._platform, settings)
+        self._run_installer(apply=True)
+        self.assertNotIn(DROPPED_DENY_RULE, read_settings(self._platform)["permissions"]["deny"])
+
+    def test_without_a_record_a_deny_rule_from_the_history_stays(self):
+        self._commands.committed_settings = {OLD_COMMIT: json.dumps({"permissions": {"deny": [DROPPED_DENY_RULE]}})}
+        write_settings(self._platform, {"permissions": {"deny": [DROPPED_DENY_RULE]}})
+        self._run_installer(apply=True)
+
+        self.assertEqual(read_settings(self._platform)["permissions"]["deny"][-1], DROPPED_DENY_RULE)
 
     def test_first_install_removes_hooks_an_earlier_version_installed(self):
         old_hooks = {"PostCompact": [make_hook_group(DROPPED_HOOK_COMMAND)]}
@@ -1761,6 +2128,7 @@ class FromUpstreamTest(unittest.TestCase):
             application_paths=(),
             hook_commands=("python3",),
             links_ego_skill=False,
+            git_ignore_default=self._root / ".config" / "git" / "ignore",
         )
         self._options = install.Options(apply=True, prune=False, allow_dirty=False, first_merge="", from_upstream=True)
         self._executed: list[list[str]] = []

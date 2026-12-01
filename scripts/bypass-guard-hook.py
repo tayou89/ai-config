@@ -87,14 +87,17 @@ try:
         run_hook,
     )
     from patch_files import PATCH_TOOL, PatchFile, PatchFileKind, read_patch
-    from secret_files import read_file_head
+    from secret_files import (
+        is_secret_variable_name,
+        names_secret_variable,
+        read_file_head,
+    )
     from secret_reads import (
         KEYCHAIN_PROGRAM,
         is_secret_file,
-        is_secret_variable_name,
-        names_secret_variable,
         uses_secret,
     )
+    from secret_text import mask_command_text
     from shell_command import (
         ENV_NAME,
         GH_HELP_COMMAND,
@@ -1491,6 +1494,8 @@ _SAFETY_SCRIPTS = frozenset(
         "path_listing",
         "pr-merge",
         "secret_files",
+        "secret_paths",
+        "secret_text",
         "secret-read-guard-hook",
         "secret_reads",
         "session-writes-hook",
@@ -1777,7 +1782,7 @@ def make_output(hook_input: dict[str, Any]) -> dict[str, Any] | None:
     is_skill_command = hook_input.get(_EVENT_KEY) == _SKILL_COMMAND_EVENT
 
     if output:
-        output[OUTPUT_KEY][_REASON_KEY] = _mask_secret_values(output[OUTPUT_KEY][_REASON_KEY], calls)
+        output[OUTPUT_KEY][_REASON_KEY] = _mask_secret_values(output[OUTPUT_KEY][_REASON_KEY])
     if output and mode != _BYPASS_MODE:
         output[OUTPUT_KEY][_REASON_KEY] += _MODE_NOTE.format(mode=mode)
     if output and is_skill_command and output[OUTPUT_KEY][_DECISION_KEY] == Decision.ASK.value:
@@ -1786,22 +1791,24 @@ def make_output(hook_input: dict[str, Any]) -> dict[str, Any] | None:
     return output
 
 
-def _mask_secret_values(text: str, calls: Sequence[CommandCall]) -> str:
-    """The parser puts the values of the variables a session has, and of those the line sets, into the words it
-    reads, so a reason names each secret-looking variable again instead of showing its value in the dialog and the
-    transcript (review of the code, 2026-11-30)."""
-    line_values = [assignment for call in calls for assignment in call.assignments]
+def _mask_secret_values(text: str) -> str:
+    """A reason names each of the session's secret-looking variables again instead of showing its value in the dialog
+    and the transcript (review of the code, 2026-11-30), and masks every value the line itself types after a
+    secret-looking name, whatever it looks like, since a reason may quote the line; the parser keeps such values out of
+    the calls (plan-secret-mask-v2, 2026-12-01)."""
     secrets = sorted(
         (
             (name, value)
-            for name, value in [*os.environ.items(), *line_values]
+            for name, value in os.environ.items()
             if is_secret_variable_name(name) and len(value) >= _MIN_SECRET_VALUE_LENGTH
         ),
         key=lambda item: len(item[1]),
         reverse=True,
     )
 
-    return functools.reduce(lambda masked, item: masked.replace(item[1], f"${item[0]}"), secrets, text)
+    named = functools.reduce(lambda masked, item: masked.replace(item[1], f"${item[0]}"), secrets, text)
+
+    return mask_command_text(named)
 
 
 def _read_mode(text: str) -> str:

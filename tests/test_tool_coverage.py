@@ -196,6 +196,7 @@ def make_installer(system_name: str, run: Runner = answer_version) -> Any:
         application_paths=(),
         hook_commands=("python3",),
         links_ego_skill=False,
+        git_ignore_default=home / ".config" / "git" / "ignore",
     )
     options = install.Options(apply=False, prune=False, allow_dirty=True, first_merge="", check=True)
 

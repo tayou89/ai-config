@@ -29,7 +29,10 @@ a Code Mode script the masked result is the value the script gets, so a script t
 regular expression as a mark (2026-12-01). Edit, and edit() in a script, work on the file itself and change its other
 lines safely. A patch shows nothing of the files it changes, so it gets no read refusal.
 
-A call this hook cannot finish judging is refused (FAILURE_POLICY, and the settings entry blocks on failure), naming
+A shell line that runs a credential file or a secret-looking variable's value as code is refused with the shared
+parser's own fixed reason, which names neither the file nor the value and points to the program's own option for
+loading such a file (plan-secret-mask-v2, 2026-12-01). Any other call this hook cannot finish judging is refused
+(FAILURE_POLICY, and the settings entry blocks on failure), naming
 only the error's kind, since its message may quote what it read; README "Hooks" says how to recover from a terminal
 when the hook itself breaks.
 """
@@ -56,17 +59,19 @@ from hook_failure import (
 )
 from patch_files import PATCH_TOOL, PatchFile, PatchFileKind
 from secret_reads import (
-    MASK_MARK_PATTERN,
-    hide_text_fields,
-    is_config_name,
     list_certain_secrets,
     list_known_values,
     list_secret_reads,
-    mask_tool_response,
     read_file_url_path,
+)
+from secret_text import (
+    MASK_MARK_PATTERN,
+    hide_text_fields,
+    is_config_name,
+    mask_tool_response,
     split_key,
 )
-from shell_command import PIPE_TEXT_COMMANDS, CommandCall
+from shell_command import PIPE_TEXT_COMMANDS, CommandCall, SecretCodeError
 from tool_calls import FILE_PATH_KEYS, SHELL_TOOLS, read_tool_patch
 
 _HOOK_NAME = "secret-read-guard-hook"
@@ -130,6 +135,13 @@ def make_output(hook_input: dict[str, Any]) -> dict[str, Any] | None:
 
 
 def _make_refusal(hook_input: dict[str, Any]) -> dict[str, Any] | None:
+    try:
+        return _judge_call(hook_input)
+    except SecretCodeError as error:
+        return make_decision(Decision.DENY, [str(error)])
+
+
+def _judge_call(hook_input: dict[str, Any]) -> dict[str, Any] | None:
     tool_name = str(hook_input[TOOL_NAME_KEY])
     tool_input = hook_input[TOOL_INPUT_KEY]
     cwd = hook_input.get(_CWD_KEY)

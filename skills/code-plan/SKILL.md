@@ -7,7 +7,7 @@ description: Write implementation plans and get user approval before starting no
 
 ## 1. Prepare claude-plans Folder
 
-Ensure `claude-plans/` exists in the project root, the original checkout's when the project uses worktrees: the worktree guard leaves it writable there, and a plan must outlive the task's worktree (user decision, 2026-11-13). Verify `claude-plans/` is in global gitignore (`~/.gitignore_global`) and `core.excludesfile` is set.
+Ensure `claude-plans/` exists in the project root, the original checkout's when the project uses worktrees: the worktree guard leaves it writable there, and a plan must outlive the task's worktree (user decision, 2026-11-13). The shared configuration's install puts `claude-plans/` in the global Git ignore file on every computer, and its `--check` lists the line when it is missing or overridden; when `git check-ignore -q claude-plans/x` still fails in the project, find which setting un-ignores it (the project's own ignore files, or an install not run on this computer) and tell the user rather than editing the global file by hand.
 
 ## 2. Determine Plan File
 
@@ -33,7 +33,7 @@ Skipping this step produces avoidable plan revisions when implementation surface
 
 ## 3a. Design Prerequisites Gate (mandatory)
 
-Before planning an implementation step, list the designs it depends on (module structure, data model, request/response and error contracts, authentication flow, non-functional targets such as response time, and, for a step that ships to users, the operations plan's logging, alerts, and rollback from product-planning "Operations readiness"), each with its status (approved, draft, missing) and the steps it gates, and show the list to the user whenever it changes. Plan the step only after those designs are approved, separately or as part of an approved plan, and propose a missing design as its own task first. Design the data model for the whole release scope before writing the first table, then build it incrementally: tables reference each other, and schema changes become the costliest to undo once real data exists. Work that depends on no pending design (tooling, scaffolding) may proceed in parallel when stated as such.
+Before planning an implementation step, list the designs it depends on (module structure, data model, request/response and error contracts, authentication flow, non-functional targets such as response time, and, for a step that ships to users, the operations plan's logging, alerts, and rollback from product-planning "Operations readiness"; an item that plan defers under "Demand first" is not a missing design), each with its status (approved, draft, missing) and the steps it gates, and show the list to the user whenever it changes. Plan the step only after those designs are approved, separately or as part of an approved plan, and propose a missing design as its own task first. Design the data model for the whole release scope before writing the first table, then build it incrementally: tables reference each other, and schema changes become the costliest to undo once real data exists. Work that depends on no pending design (tooling, scaffolding) may proceed in parallel when stated as such.
 
 ## 3b. Agent Tooling Check
 

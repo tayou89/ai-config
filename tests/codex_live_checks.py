@@ -63,7 +63,6 @@ _RESULT_FILE = f"tests/live-results/{_ENVIRONMENT}.json"
 _TODAY = datetime.date.today().isoformat()
 FINGERPRINT_KEY = "fingerprint"
 LIVE_EVIDENCE = "live"
-_HOME_VARIABLE = "HOME"
 _PATH_VARIABLE = "PATH"
 _CODEX_HOME_VARIABLE = "CODEX_HOME"
 _HASH_PREFIX = "sha256:"
@@ -344,7 +343,7 @@ class _World:
         result = subprocess.run(
             [_GIT, *arguments],
             cwd=self.project,
-            env={**_GIT_ENVIRONMENT, _HOME_VARIABLE: str(self.home)},
+            env={**_GIT_ENVIRONMENT, _install.HOME_VARIABLE: str(self.home)},
             capture_output=True,
             text=True,
             check=True,
@@ -397,7 +396,7 @@ class _World:
     def _make_environment(self, path: str) -> dict[str, str]:
         """Only what Codex, the install, and the hooks need, so nothing of this computer's own setup reaches the run."""
         return {
-            _HOME_VARIABLE: str(self.home),
+            _install.HOME_VARIABLE: str(self.home),
             _PATH_VARIABLE: path,
             "TMPDIR": f"{self.root / _TEMPORARY_FOLDER}/",
             _CODEX_HOME_VARIABLE: str(self.codex_home),
