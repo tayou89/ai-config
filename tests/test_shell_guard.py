@@ -356,6 +356,8 @@ CASES = [
     GuardCase("push", "gpf", ASK, "pushing"),
     GuardCase("push", "ggp", ASK, "pushing"),
     GuardCase("push", "git push --force origin main", ASK, "pushing"),
+    GuardCase("push", "[[ -n a # '\n]]\ngit push --force origin main\n# ' ]]", ASK, "pushing"),
+    GuardCase("push", "[[ -n x ]]&&git push --force origin main", ASK, "pushing"),
     GuardCase("push", "git push origin +main", ASK, "pushing"),
     GuardCase("push", "git push origin :old-branch", ASK, "pushing"),
     GuardCase("push", "git push --delete origin old-branch", ASK, "pushing"),

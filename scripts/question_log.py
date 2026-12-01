@@ -43,6 +43,13 @@ RELATION_WITHDRAW = "withdraw"
 RELATIONS = ("approve", "decline", "hold", "ask-back", "partial", RELATION_WITHDRAW)
 SCOPES = ("once", "way-of-working")
 MASKED_ANSWER = "[masked: answer to a question about a secret]"
+PAST_ANSWERS_SCRIPT = "past-answers.py"
+FIND_COMMAND = "find"
+CONTEXT_MINIMUM_SCORE = 3
+CONTEXT_LIMIT = 3
+CONTEXT_TEXT_LIMIT = 240
+_MACHINE_PREFIXES = ("<", "[STARTED", "Background (from", "Caveat:", "Stop hook feedback:")
+_PASTED_PREFIX = "<pasted_content"
 _ENCODING = "utf-8"
 _KIND = "kind"
 _KEY = "key"
@@ -212,6 +219,24 @@ def find_matches(text: str, minimum_score: int, limit: int) -> Search:
 
     search.matches = sorted(by_date, key=lambda match: (match.source != SOURCE_DECISION, -match.score))[:limit]
     return search
+
+
+def format_matches(matches: list[Match], failures: list[str], text_limit: int) -> str:
+    lines = [
+        f"- {match.source}, {match.date or 'undated'}: {match.terms} {mask_secrets(match.text)[:text_limit]} ({match.place})"
+        for match in matches
+    ]
+    incomplete = (
+        [f"- search incomplete, so a missing answer is not no answer: {'; '.join(failures)}"] if failures else []
+    )
+
+    return "\n".join([*lines, *incomplete])
+
+
+def is_human_text(text: str) -> bool:
+    stripped = text.lstrip()
+
+    return bool(stripped) and (stripped.startswith(_PASTED_PREFIX) or not stripped.startswith(_MACHINE_PREFIXES))
 
 
 def list_words(text: str) -> set[str]:
