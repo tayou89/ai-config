@@ -37,6 +37,18 @@ MARK = f"{MASK_START}24 chars, sha256 85cd7776>"
 FAILURE_NOTICE = "[hidden: the secret masking hook failed on this result]"
 GUARDED_TOOLS = ("Read", "Grep", "Bash", "Monitor", "Edit", "Write", "NotebookEdit", "LSP", "mcp__docs__read")
 TOKEN = f"ghp_{make_fake(36, 5)}"
+_EMPTY_CONFIG = tempfile.TemporaryDirectory()
+_EMPTY_CONFIG_PATCH = mock.patch.dict(os.environ, {"CLAUDE_CONFIG_DIR": _EMPTY_CONFIG.name})
+
+
+def setUpModule() -> None:
+    """Calls made in this process read an empty settings folder, so this computer's deny rules change none."""
+    _EMPTY_CONFIG_PATCH.start()
+
+
+def tearDownModule() -> None:
+    _EMPTY_CONFIG_PATCH.stop()
+    _EMPTY_CONFIG.cleanup()
 
 
 class GuardRunTest(unittest.TestCase):
@@ -94,6 +106,28 @@ class GuardRunTest(unittest.TestCase):
         for tool_name, tool_input in cases:
             with self.subTest(tool=tool_name):
                 self.assertEqual(self.judge(tool_name, tool_input), "deny")
+
+    def test_refuses_reads_of_a_folder_this_computer_denies(self) -> None:
+        values = self.home / ".config" / "app-server" / "values.txt"
+        public_key = values.with_suffix(".pub")
+        settings = {"permissions": {"deny": ["Read(~/.config/app-server/**)"]}}
+        cases = [
+            ("Read", {"file_path": str(values)}),
+            ("Bash", {"command": f"cat {values}"}),
+            ("Bash", {"command": "cat ~/.config/app-server/values.txt"}),
+            ("Bash", {"command": f"python3 -c 'print(open(\"{values}\").read())'"}),
+            ("Bash", {"command": f"python3 -c 'print(open(\"{public_key}\").read())'"}),
+            ("Grep", {"pattern": "word", "path": str(self.home / ".config")}),
+        ]
+
+        values.parent.mkdir(parents=True)
+        values.write_text("plain words", encoding=ENCODING)
+        public_key.write_text("plain words", encoding=ENCODING)
+        (self.home / ".claude" / "settings.json").write_text(json.dumps(settings), encoding=ENCODING)
+        for tool_name, tool_input in cases:
+            with self.subTest(input=tool_input):
+                self.assertEqual(self.judge(tool_name, tool_input), "deny")
+        self.assertIsNone(self.judge("Bash", {"command": f"ls {values.parent}"}))
 
     def test_refuses_a_skill_load_command_that_would_show_a_secret(self) -> None:
         hook_input = {
@@ -173,6 +207,18 @@ class GuardRunTest(unittest.TestCase):
         self.assertEqual(code, 0)
         self.assertIn("new.py would get 1 masking mark(s)", reason)
         self.assertIn("edit() in a script", reason)
+
+    def test_a_line_that_runs_a_credential_file_gets_the_parser_reason(self) -> None:
+        tool_input = {"command": "source .env && node app.js"}
+        hook_input = {"hook_event_name": PRE_TOOL_USE, "tool_name": "Bash", "tool_input": tool_input}
+        code, output, _stderr = self.run_hook(hook_input)
+        reason = output[OUTPUT_KEY]["permissionDecisionReason"] if output else ""
+
+        self.assertEqual(code, 0)
+        self.assertEqual(output[OUTPUT_KEY]["permissionDecision"] if output else None, DENY)
+        self.assertIn("--env-file", reason)
+        self.assertNotIn("could not finish judging", reason)
+        self.assertNotIn(FAKE, reason)
 
     def test_the_refusal_names_the_file_and_the_masked_reader(self) -> None:
         tool_input = {"file_path": str(self.work / ".env")}

@@ -30,7 +30,6 @@ from command_reading import (
     read_interpreter,
     read_program,
 )
-from secret_reads import list_shown_environment
 from shell_command import (
     OPTION_END,
     OPTION_PREFIX,
@@ -231,8 +230,7 @@ def expand_command(command: str, cwd: str | None) -> list[CommandCall]:
         command,
         cwd,
         get_config_directory(),
-        list_shown_environment(),
-        _read_text_except_launchers,
+        read_file=_read_text_except_launchers,
     )
 
 

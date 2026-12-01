@@ -82,7 +82,7 @@ import time
 from collections import Counter
 from dataclasses import dataclass
 from functools import cached_property
-from pathlib import Path
+from pathlib import Path, PurePath, PurePosixPath
 from typing import Any, Callable, Dict, FrozenSet, Iterator, List, Mapping, Sequence, Set, Tuple
 
 
@@ -137,6 +137,8 @@ RUNTIME_SCRIPTS = (
     "shell_command.py",
     "secret_files.py",
     "secret_reads.py",
+    "secret_paths.py",
+    "secret_text.py",
     "secret-read-guard-hook.py",
     "masked-read.py",
     "commit_arguments.py",
@@ -177,9 +179,36 @@ MAINTENANCE_SCRIPTS = (
     "check-codex-skills.py",
 )
 HOOKS_PATH_KEY = "core.hooksPath"
+EXCLUDES_FILE_KEY = "core.excludesFile"
+# Each line every repository must ignore, with the paths Git checks to confirm it: claude-plans/ for the plans the
+# worktree guard lets sessions write in an original checkout, and the folder Claude Code stages its file writes in, at a
+# repository's top and below it.
+GLOBAL_GIT_IGNORE = {
+    "claude-plans/": ("claude-plans/plan-example.md",),
+    "**/.claude/.cc-writes/": (".claude/.cc-writes/staged-file", "project/.claude/.cc-writes/staged-file"),
+}
+GLOBAL_GIT_IGNORE_HEADER = "# Paths every repository ignores, from ai-config scripts/install.py; lines below this block can override them"
+GLOBAL_GIT_IGNORE_BACKUP = "global-git-ignore"
+GIT_LOOKUP_PREFIX = "ai-config-git-ignore-"
+GIT_LOOKUP_REPOSITORY = "repository"
+GIT_CONFIG_UNSET_EXIT = 1
+GIT_NOT_IGNORED_EXIT = 1
+XDG_CONFIG_HOME_VARIABLE = "XDG_CONFIG_HOME"
+HOME_VARIABLE = "HOME"
+HOME_DRIVE_VARIABLE = "HOMEDRIVE"
+HOME_PATH_VARIABLE = "HOMEPATH"
+GIT_DEFAULT_IGNORE_FILE = Path("git") / "ignore"
+CONFIG_FOLDER = ".config"
+UTF8_BYTE_ORDER_MARK = "\ufeff"
+IGNORE_COMMENT_MARK = "#"
+WINDOWS_SYSTEM_FOLDER = ("windows", "system32")
+WINDOWS_NEWLINE = "\r\n"
+UNIX_NEWLINE = "\n"
 COMMIT_HOOKS_DIRECTORY = ".githooks"
 MERGE_BY_NAME_KEYS = ("enabledPlugins", "extraKnownMarketplaces", "env")
 HOOKS_KEY = "hooks"
+PERMISSIONS_KEY = "permissions"
+DENY_KEY = "deny"
 HOOK_HANDLERS_KEY = "hooks"
 HOOK_COMMAND_KEY = "command"
 HOOK_PREVIEW_CHARACTERS = 80
@@ -263,6 +292,7 @@ CHECKOUT_SECTION = "Repository checkout"
 NOT_INSTALLED_SECTION = "Repository changes not installed here"
 LOCAL_ONLY_SECTION = "Only on this computer (bring into the repository, or list as per-computer in install.py)"
 IN_SYNC_MESSAGE = "This computer matches the repository."
+UNIGNORED_SECTION = "Paths Git should ignore in every repository but does not here"
 MANUAL_STEPS = (
     "Sign in to the Claude app and run `claude` once to sign in there too.",
     "Sign in to the ChatGPT app and run `codex login`.",
@@ -303,6 +333,7 @@ class Platform:
     application_paths: Tuple[Path, ...]
     hook_commands: Tuple[str, ...]
     links_ego_skill: bool
+    git_ignore_default: Path
 
 
 @dataclass(frozen=True)
@@ -397,7 +428,60 @@ def make_platform(
         application_paths=application_paths,
         hook_commands=hook_commands,
         links_ego_skill=links_ego_skill,
+        git_ignore_default=find_default_git_ignore(environment, system_name, home),
     )
+
+
+def find_default_git_ignore(environment: Mapping[str, str], system_name: str, home: Path) -> Path:
+    """The file Git reads for global ignores when core.excludesFile is unset (gitignore(5)): under XDG_CONFIG_HOME
+    when it is set, else under the home folder Git uses, which on Windows is HOME before USERPROFILE."""
+    config_home = environment.get(XDG_CONFIG_HOME_VARIABLE, "")
+
+    if config_home:
+        full_path = require_full_path(XDG_CONFIG_HOME_VARIABLE, config_home, EXIT_UNSUPPORTED_PLATFORM)
+
+        return full_path / GIT_DEFAULT_IGNORE_FILE
+    else:
+        return find_git_home(environment, system_name, home) / CONFIG_FOLDER / GIT_DEFAULT_IGNORE_FILE
+
+
+def require_full_path(name: str, value: str, exit_code: int) -> Path:
+    """The value as a path, or an error for a relative one, which Git would read from whatever folder it runs in."""
+    if Path(value).is_absolute():
+        return Path(value)
+    else:
+        raise InstallError(
+            exit_code,
+            f"{name} is the relative path {value}, which Git reads from whatever folder it runs in; set it to a full path.",
+        )
+
+
+def find_git_home(environment: Mapping[str, str], system_name: str, home: Path) -> Path:
+    """Git for Windows takes HOME, then HOMEDRIVE with HOMEPATH when that is a folder outside the system folder, a
+    home share that may be disconnected, then USERPROFILE (compat/mingw.c), which may differ from the tools' folder."""
+    if system_name == SYSTEM_WINDOWS:
+        return find_windows_git_home(environment, home)
+    else:
+        return home
+
+
+def find_windows_git_home(environment: Mapping[str, str], profile: Path) -> Path:
+    git_home = environment.get(HOME_VARIABLE, "")
+    drive = environment.get(HOME_DRIVE_VARIABLE, "")
+    folder = environment.get(HOME_PATH_VARIABLE, "")
+
+    if git_home:
+        return Path(git_home)
+    elif drive and folder and is_home_share(Path(drive + folder)):
+        return Path(drive + folder)
+    else:
+        return profile
+
+
+def is_home_share(share: Path) -> bool:
+    folders = tuple(part.lower() for part in share.parts[-len(WINDOWS_SYSTEM_FOLDER) :])
+
+    return folders != WINDOWS_SYSTEM_FOLDER and share.is_dir()
 
 
 def resolve_tool_home(environment: Mapping[str, str], variable: str, default: Path) -> Path:
@@ -412,8 +496,10 @@ def merge_settings(
     repository: dict[str, Any],
     machine_values: dict[str, Any],
     owned_hooks: set[HookHandler],
+    owned_denials: set[str],
 ) -> dict[str, Any]:
-    """Merge settings.json: repository values win, and lines only this computer has stay, other apps' hooks included."""
+    """Merge settings.json: repository values win, and lines only this computer has stay, other apps' hooks and this
+    computer's own deny rules included."""
     merged = dict(installed)
     keys = list(repository) + [key for key in machine_values if key not in repository]
 
@@ -422,6 +508,8 @@ def merge_settings(
             merged[key] = {**installed.get(key, {}), **repository.get(key, {}), **machine_values.get(key, {})}
         elif key == HOOKS_KEY:
             merged[key] = merge_hooks(installed.get(key), repository[key], owned_hooks)
+        elif key == PERMISSIONS_KEY:
+            merged[key] = merge_permissions(installed.get(key), repository[key], owned_denials)
         else:
             merged[key] = repository[key]
     return merged
@@ -433,6 +521,29 @@ def merge_hooks(installed: object, repository: Mapping[str, Any], owned: set[Hoo
     events = list(repository) + [event for event in kept if event not in repository]
 
     return {event: [*repository.get(event, []), *kept.get(event, [])] for event in events}
+
+
+def merge_permissions(installed: object, repository: Mapping[str, Any], owned: set[str]) -> dict[str, Any]:
+    """Take the repository's permissions and keep after its deny rules those only this computer added, such as a folder
+    of its own that sessions must not read, since a deny rule only narrows what a session may do (decision 2026-12-01);
+    allow rules and the other keys stay the repository's."""
+    kept = keep_unowned_denials(installed, owned | set(list_deny_rules(repository)))
+
+    if kept:
+        return {**repository, DENY_KEY: [*list_deny_rules(repository), *kept]}
+    else:
+        return dict(repository)
+
+
+def keep_unowned_denials(permissions: object, owned: set[str]) -> list[str]:
+    return list(dict.fromkeys(rule for rule in list_deny_rules(permissions) if rule not in owned))
+
+
+def list_deny_rules(permissions: object) -> list[str]:
+    """The text rules of a settings `permissions` value's deny list in order; a value of another shape holds none."""
+    rules = permissions.get(DENY_KEY) if isinstance(permissions, dict) else None
+
+    return [rule for rule in rules if isinstance(rule, str)] if isinstance(rules, list) else []
 
 
 def keep_unowned_hooks(hooks: object, owned: set[HookHandler]) -> dict[str, list[Any]]:
@@ -956,6 +1067,111 @@ def format_json(value: dict) -> str:
     return json.dumps(value, indent=2, ensure_ascii=False) + "\n"
 
 
+def choose_global_git_ignore(result: "subprocess.CompletedProcess[str]", default: Path) -> Path:
+    """The file a `git config --get core.excludesFile` answer names: the default when it is unset, and an error for
+    a value the install cannot add to, since Git would not read what it wrote. Only the newline Git ends its answer
+    with comes off, since a file name may end in a space."""
+    value = result.stdout.removesuffix(UNIX_NEWLINE)
+
+    if result.returncode == GIT_CONFIG_UNSET_EXIT:
+        return default
+    elif result.returncode != 0:
+        raise InstallError(EXIT_COMMAND_FAILED, f"Could not read {EXCLUDES_FILE_KEY}: {result.stderr.strip()}")
+    elif not value:
+        raise InstallError(
+            EXIT_COMMAND_FAILED,
+            f"{EXCLUDES_FILE_KEY} is set to nothing, so Git reads no global ignore file; remove the setting or name a file.",
+        )
+    else:
+        return require_full_path(EXCLUDES_FILE_KEY, value, EXIT_COMMAND_FAILED)
+
+
+def read_ignore_text(path: Path) -> str:
+    """The file's text exactly, line endings included, or nothing when it does not exist yet."""
+    if path.is_file():
+        return decode_ignore_text(path)
+    elif path.exists():
+        raise InstallError(EXIT_COMMAND_FAILED, f"{path} is not a file, so Git cannot read ignore lines from it.")
+    elif path.is_symlink():
+        raise InstallError(EXIT_COMMAND_FAILED, f"{path} links to a file that does not exist; fix the link first.")
+    else:
+        return ""
+
+
+def decode_ignore_text(path: Path) -> str:
+    try:
+        return path.read_bytes().decode("utf-8")
+    except UnicodeDecodeError as error:
+        raise InstallError(EXIT_COMMAND_FAILED, f"{path} is not UTF-8 text, so the install leaves it alone.") from error
+
+
+def list_missing_ignore_lines(text: str) -> List[str]:
+    """Lines the file lacks, compared as Git reads them: a leading space counts, trailing spaces do not."""
+    present = {line.rstrip() for line in text.removeprefix(UTF8_BYTE_ORDER_MARK).splitlines()}
+
+    return [line for line in GLOBAL_GIT_IGNORE if line not in present]
+
+
+def list_user_managed_ignore_lines(text: str, missing: Sequence[str]) -> List[str]:
+    """Missing lines for a folder the user's own lines already name, such as `!claude-plans/keep.md`: adding ours
+    would ignore the whole folder and so cancel such an exception, since Git does not look inside an ignored folder."""
+    rules = [line for line in text.removeprefix(UTF8_BYTE_ORDER_MARK).splitlines() if is_ignore_rule(line)]
+
+    return [line for line in missing if any(find_ignored_folder_name(line) in rule for rule in rules)]
+
+
+def is_ignore_rule(line: str) -> bool:
+    return bool(line.strip()) and not line.startswith(IGNORE_COMMENT_MARK)
+
+
+def find_ignored_folder_name(line: str) -> str:
+    return PurePosixPath(line.rstrip("/")).name
+
+
+def add_ignore_lines(text: str, missing: Sequence[str]) -> str:
+    """Put the missing lines in the install's block at the top, so the user's own lines after it still decide,
+    keeping every existing line, the file's line endings, and a byte order mark first, where Git looks for it."""
+    mark = UTF8_BYTE_ORDER_MARK if text.startswith(UTF8_BYTE_ORDER_MARK) else ""
+    body = text.removeprefix(mark)
+    newline = WINDOWS_NEWLINE if WINDOWS_NEWLINE in body else UNIX_NEWLINE
+    lines = body.splitlines(keepends=True)
+    stripped = [line.strip() for line in lines]
+    added = [line + newline for line in missing]
+
+    if lines and not lines[-1].endswith(UNIX_NEWLINE):
+        lines[-1] += newline
+    if GLOBAL_GIT_IGNORE_HEADER in stripped:
+        position = stripped.index(GLOBAL_GIT_IGNORE_HEADER) + 1
+
+        return "".join([mark, *lines[:position], *added, *lines[position:]])
+    else:
+        return "".join([mark, GLOBAL_GIT_IGNORE_HEADER + newline, *added, *lines])
+
+
+def make_backup_relative_path(path: PurePath) -> PurePath:
+    """The file's full path under the backup folder, its drive included, so files on two drives keep two backups."""
+    drive = re.sub(r"[\\/:]+", "-", path.drive).strip("-")
+    relative = path.relative_to(path.anchor)
+
+    return type(relative)(drive, relative) if drive else relative
+
+
+def describe_unignored_path(sample: str, line: str, path: Path, is_left_out: bool) -> str:
+    if is_left_out:
+        return f"{sample}: Git does not ignore it, and the install left {line} out of {path} because lines of yours there name that folder"
+    else:
+        return f"{sample}: Git does not ignore it although {path} holds {line}"
+
+
+def clear_local_git_environment(run: Runner, which: Callable[[str], str | None]) -> None:
+    """Drop the variables that tie Git to one repository, such as GIT_DIR from a Git hook that starts the install,
+    so each Git command acts on the folder it names: the list `git rev-parse --local-env-vars` gives, which Git's own
+    scripts clear before working in another repository."""
+    if which("git"):
+        for name in run_required(run, ["git", "rev-parse", "--local-env-vars"]).split():
+            os.environ.pop(name, None)
+
+
 def write_text(path: Path, text: str) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
     with open(path, "w", encoding="utf-8", newline="\n") as file:
@@ -1051,6 +1267,7 @@ class Installer:
         self._notes: List[str] = []
         self._conflicts: List[str] = []
         self._local_only: List[str] = []
+        self._unignored: List[str] = []
         self._mods = find_mods(REPOSITORY_ROOT)
         self._recorded_checkout = read_checkout_record(platform_paths.claude_home)
         self._checkout = resolve_checkout(options.checkout, self._recorded_checkout, REPOSITORY_ROOT)
@@ -1058,6 +1275,7 @@ class Installer:
     def install(self) -> None:
         self._report_prerequisites()
         self._set_commit_hooks_path()
+        self._install_global_git_ignore()
         self._record_checkout()
         self._install_instruction_files()
         self._install_claude_files()
@@ -1070,6 +1288,7 @@ class Installer:
     def check(self) -> Dict[str, List[str]]:
         """Collect differences without writing and without the plugin commands, which take seconds."""
         self._set_commit_hooks_path()
+        self._install_global_git_ignore()
         self._record_checkout()
         self._install_instruction_files()
         self._install_claude_files()
@@ -1077,7 +1296,11 @@ class Installer:
         self._link_ego_skill()
         self._find_local_only()
         return {
-            NOT_INSTALLED_SECTION: self._changes + [conflict.splitlines()[0] for conflict in self._conflicts],
+            NOT_INSTALLED_SECTION: [
+                *self._changes,
+                *[conflict.splitlines()[0] for conflict in self._conflicts],
+                *self._unignored,
+            ],
             LOCAL_ONLY_SECTION: self._local_only,
         }
 
@@ -1090,6 +1313,10 @@ class Installer:
         if self._local_only:
             print(f"{LOCAL_ONLY_SECTION}:")
             for line in self._local_only:
+                print(f"  - {line}")
+        if self._unignored:
+            print(f"{UNIGNORED_SECTION}:")
+            for line in self._unignored:
                 print(f"  - {line}")
         if self._notes:
             print("Notes:")
@@ -1123,6 +1350,84 @@ class Installer:
 
         if current != COMMIT_HOOKS_DIRECTORY:
             self._run_action(["git", "-C", repository, "config", HOOKS_PATH_KEY, COMMIT_HOOKS_DIRECTORY])
+
+    def _install_global_git_ignore(self) -> None:
+        """Add the lines every repository must ignore to the file Git reads for that, then ask Git whether it ignores
+        them, since a later line or setting can override a line the file holds."""
+        try:
+            with tempfile.TemporaryDirectory(prefix=GIT_LOOKUP_PREFIX) as directory:
+                path = self._find_global_git_ignore(directory)
+                text = read_ignore_text(path)
+                missing = list_missing_ignore_lines(text)
+                left_out = list_user_managed_ignore_lines(text, missing)
+                added = [line for line in missing if line not in left_out]
+
+                if added:
+                    self._write_global_git_ignore(path, add_ignore_lines(text, added), added)
+                if self._options.apply or not added:
+                    self._find_unignored_paths(Path(directory) / GIT_LOOKUP_REPOSITORY, path, left_out)
+        except OSError as error:
+            raise InstallError(
+                EXIT_COMMAND_FAILED,
+                f"Could not use {error.filename} ({error.strerror}), so the global Git ignore file is unchanged.",
+            ) from error
+
+    def _find_global_git_ignore(self, directory: str) -> Path:
+        """Ask Git from a folder outside any repository, so it reads the settings of this computer and its user,
+        not those of the folder the install runs in."""
+        lookup = ["git", "-C", directory, "config", "--includes", "--path", "--get", EXCLUDES_FILE_KEY]
+
+        return choose_global_git_ignore(self._run(lookup), self._platform.git_ignore_default)
+
+    def _write_global_git_ignore(self, path: Path, text: str, missing: Sequence[str]) -> None:
+        change = f"add {', '.join(missing)} at the top of {path}, the file Git reads for what every repository ignores"
+
+        self._changes.append(change)
+        if self._options.apply:
+            self._back_up_global_git_ignore(path)
+            self._replace_global_git_ignore(path, text)
+
+    def _back_up_global_git_ignore(self, path: Path) -> None:
+        """Copy the file under its full path, so the backup says where to restore it."""
+        if path.exists():
+            backup = self._find_global_git_ignore_backup() / make_backup_relative_path(path)
+
+            backup.parent.mkdir(parents=True, exist_ok=True)
+            shutil.copy2(path, backup)
+
+    def _replace_global_git_ignore(self, path: Path, text: str) -> None:
+        try:
+            write_text(path, text)
+        except OSError as error:
+            raise InstallError(
+                EXIT_COMMAND_FAILED,
+                f"Could not write {path} ({error.strerror}); its copy from before this run, if it existed, is under {self._find_global_git_ignore_backup()}.",
+            ) from error
+
+    def _find_global_git_ignore_backup(self) -> Path:
+        return self._find_backup(self._platform.claude_home) / GLOBAL_GIT_IGNORE_BACKUP
+
+    def _find_unignored_paths(self, repository: Path, path: Path, left_out: Sequence[str]) -> None:
+        """Ask Git in an empty repository made without templates, which could hold ignore lines of their own."""
+        run_required(self._run, ["git", "init", "--quiet", "--template=", str(repository)])
+        for line, samples in GLOBAL_GIT_IGNORE.items():
+            for sample in samples:
+                if not self._is_ignored_by_git(repository, sample):
+                    self._unignored.append(describe_unignored_path(sample, line, path, line in left_out))
+
+    def _is_ignored_by_git(self, repository: Path, sample: str) -> bool:
+        arguments = ["git", "-C", str(repository), "check-ignore", "--quiet", sample]
+        result = self._run(arguments)
+
+        if result.returncode == 0:
+            return True
+        elif result.returncode == GIT_NOT_IGNORED_EXIT:
+            return False
+        else:
+            raise InstallError(
+                EXIT_COMMAND_FAILED,
+                f"Git could not say whether it ignores {sample} ({result.stderr.strip()}), so the check is incomplete.",
+            )
 
     def _record_checkout(self) -> None:
         """Write where the working checkout is, so the session-start hook runs its --check there."""
@@ -1172,7 +1477,7 @@ class Installer:
         repository = load_json(REPOSITORY_ROOT / SETTINGS_FILE)
         installed = load_json(path) if path.exists() else {}
         machine_values = make_machine_settings(claude_home, self._mods)
-        merged = merge_settings(installed, repository, machine_values, self._owned_hooks)
+        merged = merge_settings(installed, repository, machine_values, self._owned_hooks, self._owned_denials)
 
         if merged != installed:
             self._write(path, format_json(merged), claude_home)
@@ -1412,20 +1717,35 @@ class Installer:
 
     def _make_repository_settings(self) -> dict:
         repository = load_json(REPOSITORY_ROOT / SETTINGS_FILE)
+        machine_values = make_machine_settings(self._platform.claude_home, self._mods)
 
-        return merge_settings({}, repository, make_machine_settings(self._platform.claude_home, self._mods), set())
+        return merge_settings({}, repository, machine_values, set(), set())
 
     @cached_property
     def _owned_hooks(self) -> set[HookHandler]:
         """Hooks the repository installs now or installed here before; a missing or damaged record reads the history."""
-        record = find_base_copy(self._platform.claude_home, Path(SETTINGS_FILE))
-        recorded = parse_json_object(record.read_text(encoding="utf-8")) if record.exists() else {}
+        recorded = self._read_settings_record()
         current = list_hook_handlers(load_json(REPOSITORY_ROOT / SETTINGS_FILE).get(HOOKS_KEY))
 
         if HOOKS_KEY in recorded:
             return current | list_hook_handlers(recorded[HOOKS_KEY])
         else:
             return current | self._read_committed_hooks()
+
+    @cached_property
+    def _owned_denials(self) -> set[str]:
+        """Deny rules the repository installs now or recorded at the last install. Unlike hooks, a rule whose source
+        the record cannot show stays, since keeping a deny rule only narrows access, while matching the history by its
+        text could drop a rule this computer added (review of the code, 2026-12-01)."""
+        recorded = self._read_settings_record()
+        current = set(list_deny_rules(load_json(REPOSITORY_ROOT / SETTINGS_FILE).get(PERMISSIONS_KEY)))
+
+        return current | set(list_deny_rules(recorded.get(PERMISSIONS_KEY)))
+
+    def _read_settings_record(self) -> dict[str, Any]:
+        record = find_base_copy(self._platform.claude_home, Path(SETTINGS_FILE))
+
+        return parse_json_object(record.read_text(encoding="utf-8")) if record.exists() else {}
 
     def _read_committed_hooks(self) -> set[HookHandler]:
         """Every hook a committed settings.json held, since earlier installs replaced the list with one of those."""
@@ -1637,6 +1957,7 @@ def main(arguments: Sequence[str]) -> int:
         options = parse_options(arguments)
         platform_paths = detect_platform(os.environ, platform.system())
 
+        clear_local_git_environment(run_command, shutil.which)
         if options.check:
             return run_check(platform_paths, options)
         elif options.from_upstream:

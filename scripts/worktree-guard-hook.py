@@ -386,7 +386,8 @@ def _judge_command(command: str, cwd: str | None, identity: _IdentityReader) -> 
     """Judge each call; when a call that may write hides where it writes (a variable, an unknown folder), also refuse
     the whole command if it names a folder another open session owns, and when a file it writes is named by a word
     known only when it runs, if it names or runs in a read-only original checkout, since not knowing must not read
-    as safe. A command too deep to follow raises ExpansionLimitError, which the failure policy refuses."""
+    as safe. A command too deep to follow raises ExpansionLimitError, which the failure policy refuses, and so does
+    one that runs a credential file or a secret-looking variable as shell code (SecretCodeError, a kind of it)."""
     calls = expand_shell_command(command, cwd, _get_config_directory())
     is_uncertain = any(is_uncertain_call(call) for call in calls)
     fallback = _judge_uncertain_command(command, cwd, identity) if is_uncertain else _NO_VERDICT
