@@ -111,6 +111,9 @@ class OwnerGuardTest(unittest.TestCase):
             '(( ${y:-"{"} )); touch notes.txt; # }',
             ": $(( '))$(touch notes.txt)' ))",
             ": $[ '$(touch notes.txt)' ]",
+            "x='a[$(touch notes.txt)]'; : $((x))",
+            "x='a[$(touch notes.txt)]'; [[ $x -eq 0 ]]",
+            "read 'a[$(touch notes.txt)]' <<< 1",
         ]
 
         for command in commands:
