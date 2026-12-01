@@ -59,7 +59,10 @@ whose first line marks this session as its starter, as started by it or as
 top-level, and sends the other Claude starts it knows (`orca orchestration
 worker-start`, `orca terminal create --command claude …`) to those two, so
 the mark is never left out by habit. A brief typed later with `orca
-terminal send` is out of its reach.
+terminal send` is out of its reach. Whoever runs them, it also refuses those
+two starts with a Claude agent, or an agent it cannot read, unless every
+--surface is terminal, since a chat tab runs Claude Code without its
+terminal features (decision 2026-12-01).
 """
 
 from __future__ import annotations
@@ -133,6 +136,7 @@ FAILURE_POLICY = FailurePolicy.blocking(
 )
 GIT_CHECK_FAILURE_REASON = "The shell guard could not finish its {check} check ({{error}}), so it refuses this command rather than let it through unchecked. Retry it; if it keeps failing, tell the user."
 SESSION_START_CHECK_FAILURE_REASON = "셸 감시가 세션 시작 검사를 끝내지 못했습니다({error}). 이 명령이 Orca에서 Claude 세션을 시작하지 않거나, --prompt 첫 줄에 이 세션이 시작했다고 적혀 있을 때만 승인해 주세요."
+SURFACE_CHECK_FAILURE_REASON = "셸 감시가 Orca 탭 종류 검사를 끝내지 못했습니다({error}). 이 명령이 Orca에서 Claude 세션을 시작하지 않거나, --surface terminal로 시작할 때만 승인해 주세요."
 PRODUCTION_CHECK_FAILURE_REASON = "셸 감시가 운영 모드 검사를 끝내지 못했습니다({error}). 이 명령이 운영 환경이나 배포 전 시험 환경에서 애플리케이션을 띄우지 않을 때만 승인해 주세요."
 TERMINAL_TOOL = "mcp__terminal__run_in_terminal"
 CONFIG_DIRECTORY_VARIABLE = "CLAUDE_CONFIG_DIR"
@@ -187,6 +191,7 @@ UNREADABLE_BRIEF_REASON = (
     "command, which the guard cannot read: give the brief as text in --prompt, whose first line is {line}, or "
     "{top_line} for a session that leads on its own: {command}{origin}."
 )
+SURFACE_REASON = "This starts a Claude session in Orca that the guard cannot tell opens as a terminal tab, and a chat tab runs Claude Code without its terminal features such as code mode: add --surface terminal, give every other option as text, and run it again: {command}{origin}."
 UNCHECKED_START_REASON = (
     "Start a Claude session in Orca with orca agent launch or orca worktree create and --prompt, "
     "whose brief's first line the guard can check, so the new session's hooks know which session started it: "
@@ -346,10 +351,34 @@ ORCA_PROGRAM = "orca"
 ORCA_BRIEFED_STARTS = frozenset({("agent", "launch"), ("worktree", "create")})
 ORCA_UNCHECKED_STARTS = frozenset({("orchestration", "worker-start")})
 ORCA_TERMINAL_CREATE = ("terminal", "create")
-ORCA_GLOBAL_VALUE_OPTIONS = frozenset({"--pairing-code", "--environment"})
 ORCA_AGENT_OPTIONS = frozenset({"--agent"})
 ORCA_PROMPT_OPTIONS = frozenset({"--prompt"})
+ORCA_SURFACE_OPTIONS = frozenset({"--surface"})
 ORCA_COMMAND_OPTIONS = frozenset({"--command"})
+ORCA_VALUE_OPTIONS = (
+    ORCA_AGENT_OPTIONS
+    | ORCA_PROMPT_OPTIONS
+    | ORCA_SURFACE_OPTIONS
+    | ORCA_COMMAND_OPTIONS
+    | frozenset(
+        {
+            "--base-branch",
+            "--branch",
+            "--comment",
+            "--effort",
+            "--environment",
+            "--host",
+            "--model",
+            "--name",
+            "--pairing-code",
+            "--project",
+            "--repo",
+            "--spec",
+            "--worktree",
+        }
+    )
+)
+ORCA_TERMINAL_SURFACE = "terminal"
 CLAUDE_AGENT = "claude"
 CLAUDE_AGENT_PREFIX = "claude-"
 COMMIT_SUBCOMMAND = "commit"
@@ -578,6 +607,11 @@ def decide(command: str, cwd: str | None, session_id: str | None = None) -> dict
             ),
             Decision.ASK,
             SESSION_START_CHECK_FAILURE_REASON,
+        ),
+        Check(
+            functools.partial(make_findings, Decision.DENY, functools.partial(find_surface_reasons, calls)),
+            Decision.ASK,
+            SURFACE_CHECK_FAILURE_REASON,
         ),
     ]
 
@@ -1501,14 +1535,13 @@ def find_session_start_reasons(calls: list[CommandCall], session_id: str | None)
 
 
 def find_session_start_reason(call: CommandCall, session_id: str) -> str | None:
-    name = os.path.basename(call.argv[0]) if call.argv else ""
-    subcommand = find_orca_subcommand(call.argv) if name == ORCA_PROGRAM else ()
+    subcommands = find_orca_subcommands(call)
     is_claude_agent = any(is_claude_agent_id(value) for value in find_option_values(call.argv[1:], ORCA_AGENT_OPTIONS))
 
-    if subcommand in ORCA_BRIEFED_STARTS and is_claude_agent:
+    if is_any_orca_command(subcommands, ORCA_BRIEFED_STARTS) and is_claude_agent:
         return find_brief_reason(call, session_id)
-    elif (subcommand in ORCA_UNCHECKED_STARTS and is_claude_agent) or (
-        subcommand == ORCA_TERMINAL_CREATE and is_claude_command(call)
+    elif (is_any_orca_command(subcommands, ORCA_UNCHECKED_STARTS) and is_claude_agent) or (
+        is_any_orca_command(subcommands, frozenset({ORCA_TERMINAL_CREATE})) and is_claude_command(call)
     ):
         return describe_call(UNCHECKED_START_REASON, call)
     else:
@@ -1531,6 +1564,43 @@ def find_brief_reason(call: CommandCall, session_id: str) -> str | None:
         return describe_call(STARTER_LINE_REASON, call, **mark_lines)
 
 
+def find_surface_reasons(calls: list[CommandCall]) -> list[str]:
+    """Every Claude start in Orca opens as a terminal, whoever runs it (decision 2026-12-01)."""
+    reasons = [find_surface_reason(call) for call in calls]
+
+    return [reason for reason in reasons if reason]
+
+
+def find_surface_reason(call: CommandCall) -> str | None:
+    """A start passes only when every --surface is terminal; an agent the guard cannot read counts as Claude."""
+    is_start = is_any_orca_command(find_orca_subcommands(call), ORCA_BRIEFED_STARTS)
+
+    if is_start and may_start_claude(call) and not is_terminal_surface(call):
+        return describe_call(SURFACE_REASON, call)
+    else:
+        return None
+
+
+def may_start_claude(call: CommandCall) -> bool:
+    agents = find_option_items(call, ORCA_AGENT_OPTIONS)
+
+    return has_loose_dynamic_words(call) or any(is_dynamic or is_claude_agent_id(value) for value, is_dynamic in agents)
+
+
+def is_terminal_surface(call: CommandCall) -> bool:
+    """Every --surface has the value terminal, and no word the line leaves to run time can add another."""
+    surfaces = find_option_items(call, ORCA_SURFACE_OPTIONS)
+    is_each_option_valued = len(surfaces) == count_option_mentions(call.argv, ORCA_SURFACE_OPTIONS)
+    is_line_known = not call.unknown_arguments and not has_loose_dynamic_words(call)
+
+    return (
+        bool(surfaces)
+        and is_each_option_valued
+        and is_line_known
+        and all(value == ORCA_TERMINAL_SURFACE and not is_dynamic for value, is_dynamic in surfaces)
+    )
+
+
 def find_option_items(call: CommandCall, options: frozenset[str]) -> list[tuple[str, bool]]:
     """Each value given to the options, with whether it depends on something the line does not show."""
     positions = find_option_positions(call.argv, options)
@@ -1538,13 +1608,58 @@ def find_option_items(call: CommandCall, options: frozenset[str]) -> list[tuple[
     return [(value, is_dynamic_argument(call, index)) for index, value in positions]
 
 
-def find_orca_subcommand(argv: list[str]) -> tuple[str, ...]:
-    """The first two words after the program, past the options Orca also takes before them, such as --json."""
-    value_positions = {index for index, _ in find_option_positions(argv, ORCA_GLOBAL_VALUE_OPTIONS)}
-    words = [argument for index, argument in enumerate(argv) if index > 0 and index not in value_positions]
-    commands = [word for word in words if not word.startswith("-")]
+def find_orca_subcommands(call: CommandCall) -> frozenset[tuple[str, ...]]:
+    """The command Orca runs, read once with each option it does not know taking a value and once without, since
+    Orca reads options before, between, and after the command words and gives a value to every option it does not
+    count as a switch (Orca 1.4.283 parseArgs, read 2026-12-01)."""
+    name = os.path.basename(call.argv[0]) if call.argv else ""
 
-    return tuple(commands[:2])
+    if name == ORCA_PROGRAM:
+        return frozenset(find_orca_command_words(call, gives_unknown_value) for gives_unknown_value in (True, False))
+    else:
+        return frozenset()
+
+
+def find_orca_command_words(call: CommandCall, gives_unknown_value: bool) -> tuple[str, ...]:
+    """The first two command words, a word known only when the line runs written as the dynamic marker."""
+    words: list[str] = []
+    index = 1
+
+    while index < len(call.argv) and len(words) < 2:
+        argument = call.argv[index]
+        is_option = argument.startswith(LONG_OPTION_PREFIX)
+        has_value_next = index + 1 < len(call.argv) and not call.argv[index + 1].startswith(LONG_OPTION_PREFIX)
+        takes_value = has_value_next and (argument in ORCA_VALUE_OPTIONS or gives_unknown_value)
+
+        if is_option and takes_value and OPTION_VALUE_SEPARATOR not in argument:
+            index += 2
+        elif is_option:
+            index += 1
+        else:
+            words.append(DYNAMIC_MARKER if is_dynamic_argument(call, index) else argument)
+            index += 1
+    return tuple(words)
+
+
+def is_any_orca_command(subcommands: frozenset[tuple[str, ...]], commands: frozenset[tuple[str, ...]]) -> bool:
+    """A command word known only when the line runs may be any word, so it matches every command."""
+    return any(
+        len(words) == len(command) and all(word in (part, DYNAMIC_MARKER) for word, part in zip(words, command))
+        for words in subcommands
+        for command in commands
+    )
+
+
+def has_loose_dynamic_words(call: CommandCall) -> bool:
+    """A word known only when the line runs can become an option such as --surface=chat, unless it is the value of an
+    option that takes one."""
+    return any(not is_orca_option_value(call.argv, index) for index in call.dynamic_words if index > 0)
+
+
+def is_orca_option_value(argv: list[str], index: int) -> bool:
+    option, separator, _ = argv[index].partition(OPTION_VALUE_SEPARATOR)
+
+    return (bool(separator) and option in ORCA_VALUE_OPTIONS) or argv[index - 1] in ORCA_VALUE_OPTIONS
 
 
 def is_dynamic_argument(call: CommandCall, index: int) -> bool:
@@ -1734,6 +1849,10 @@ def list_positionals(arguments: list[str], options_with_argument: frozenset[str]
 
 def find_option_values(arguments: list[str], options: frozenset[str]) -> list[str]:
     return [value for _, value in find_option_positions(arguments, options)]
+
+
+def count_option_mentions(arguments: list[str], options: frozenset[str]) -> int:
+    return sum(1 for argument in arguments if argument.partition(OPTION_VALUE_SEPARATOR)[0] in options)
 
 
 def find_option_positions(arguments: list[str], options: frozenset[str]) -> list[tuple[int, str]]:
