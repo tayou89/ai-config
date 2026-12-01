@@ -3,6 +3,7 @@
 
 from __future__ import annotations
 
+import contextlib
 import json
 import os
 import subprocess
@@ -14,12 +15,32 @@ import unittest
 from pathlib import Path
 from unittest.mock import patch
 
-from owner_world import OTHER, OWNER, TERMINAL, THIRD, OwnerWorld, Session
+from owner_world import (
+    OTHER,
+    OWNER,
+    PS_START,
+    TERMINAL,
+    THIRD,
+    OwnerWorld,
+    Session,
+    ended_process_start,
+)
 from workflow_world import ENCODING, SCRIPTS_DIRECTORY, load_script
 
 folder_owner = load_script("folder_owner")
 CONTENDERS = 8
 CLAIM_ROUNDS = 12
+BOOT_ID = "0b6e0a8e-7f6f-4f3c-9c55-0c1a2b3c4d5e"
+OTHER_BOOT_ID = "5d1f9c2a-0e4b-4a7d-8f60-6b7c8d9e0f1a"
+BROKEN_MARK = "linux-boot-ticks:a:123"
+STAT_PID = 4321
+STAT_PROGRAM = "prog"
+HIDDEN_PID = 5432
+STAT_PARENT = 77
+STAT_START = "98765"
+OTHER_START = "12345"
+STAT_FILLER_COUNT = 17
+MISSING_PID = 9999
 CONTENDER_SCRIPT = textwrap.dedent(
     """
     import sys, time
@@ -44,6 +65,20 @@ CONTENDER_SCRIPT = textwrap.dedent(
 
 def identity(session: Session) -> folder_owner.SessionIdentity:
     return folder_owner.SessionIdentity(session.app, session.cli, None)
+
+
+def boot_ticks(boot_id: str, start: str) -> str:
+    return f"linux-boot-ticks:{boot_id}:{start}"
+
+
+def terminal_owner(process: folder_owner.ProcessMark | None) -> folder_owner.FolderOwner:
+    return folder_owner.FolderOwner(
+        folder_owner.SessionIdentity(None, TERMINAL.cli, process),
+        "",
+        5.0,
+        folder_owner.ClaimMethod.HANDED_OVER,
+        identity(OWNER),
+    )
 
 
 class FolderOwnerTest(unittest.TestCase):
@@ -197,7 +232,7 @@ class FolderOwnerTest(unittest.TestCase):
             (OWNER, None, True, folder_owner.OwnerState.GONE),
             (Session("local_missing", "cli-missing", ""), None, False, folder_owner.OwnerState.UNKNOWN),
             (TERMINAL, live_mark, False, folder_owner.OwnerState.ACTIVE),
-            (TERMINAL, folder_owner.ProcessMark(dead.pid, "Thu Jan  1 00:00:00 1970"), False, folder_owner.OwnerState.GONE),
+            (TERMINAL, folder_owner.ProcessMark(dead.pid, ended_process_start()), False, folder_owner.OwnerState.GONE),
             (TERMINAL, None, False, folder_owner.OwnerState.UNKNOWN),
         ]
 
@@ -215,8 +250,18 @@ class FolderOwnerTest(unittest.TestCase):
 
                 self.assertEqual(folder_owner.read_owner_state(owner), expected)
 
+    def test_this_process_reads_twice_as_the_same_running_mark_in_this_computers_form(self) -> None:
+        """Run on each computer the checks run on, so a change in how `ps` or /proc writes a start shows here first."""
+        first = folder_owner.read_process_mark(os.getpid())
+        second = folder_owner.read_process_mark(os.getpid())
+
+        self.assertIsNotNone(first)
+        self.assertEqual(folder_owner._read_mark_form(first.started), folder_owner._get_reading_form())
+        self.assertEqual(first, second)
+        self.assertEqual(folder_owner._read_process_state(first), folder_owner.OwnerState.ACTIVE)
+
     def test_a_process_lookup_that_fails_is_unknown_not_gone(self) -> None:
-        mark = folder_owner.ProcessMark(os.getpid(), "Thu Jan  1 00:00:00 1970")
+        mark = folder_owner.ProcessMark(os.getpid(), PS_START)
         owner = folder_owner.FolderOwner(
             folder_owner.SessionIdentity(None, TERMINAL.cli, mark),
             "",
@@ -225,8 +270,9 @@ class FolderOwnerTest(unittest.TestCase):
             None,
         )
         timeout = subprocess.TimeoutExpired("ps", 3)
+        ps_only = patch.object(folder_owner, "_USES_PROC", False)
 
-        with patch.object(folder_owner.subprocess, "run", side_effect=timeout):
+        with ps_only, patch.object(folder_owner.subprocess, "run", side_effect=timeout):
             self.assertEqual(folder_owner.read_owner_state(owner), folder_owner.OwnerState.UNKNOWN)
 
     def test_refreshing_the_owners_process_keeps_the_rest_of_the_record(self) -> None:
@@ -237,7 +283,7 @@ class FolderOwnerTest(unittest.TestCase):
             folder_owner.ClaimMethod.HANDED_OVER,
             identity(OWNER),
         )
-        mark = folder_owner.ProcessMark(os.getpid(), "Thu Jan  1 00:00:00 1970")
+        mark = folder_owner.ProcessMark(os.getpid(), PS_START)
         acting = folder_owner.SessionIdentity(None, TERMINAL.cli, mark)
 
         with folder_owner._write_temporary_record(self.worktree, handed) as temporary:
@@ -247,6 +293,28 @@ class FolderOwnerTest(unittest.TestCase):
 
         self.assertEqual(refreshed.owner.process, mark)
         self.assertEqual((refreshed.previous, refreshed.claimed_at), (identity(OWNER), 5.0))
+
+    def test_the_owner_rewrites_its_own_process_only_when_recorded_in_another_form(self) -> None:
+        pid = os.getpid()
+        current = folder_owner.ProcessMark(pid, boot_ticks(BOOT_ID, STAT_START))
+        acting = folder_owner.SessionIdentity(None, TERMINAL.cli, current)
+        other_process = folder_owner.ProcessMark(pid + 1, PS_START)
+        other_start = folder_owner.ProcessMark(pid, boot_ticks(BOOT_ID, OTHER_START))
+        cases = [
+            (folder_owner.ProcessMark(pid, PS_START), current),
+            (folder_owner.ProcessMark(pid, BROKEN_MARK), current),
+            (other_process, other_process),
+            (other_start, other_start),
+        ]
+
+        for stored, expected in cases:
+            with self.subTest(stored=stored):
+                owner = terminal_owner(stored)
+
+                with folder_owner._write_temporary_record(self.worktree, owner) as temporary:
+                    os.replace(temporary, self.worktree.owner_file)
+                folder_owner.refresh_owner_process(self.worktree, owner, acting)
+                self.assertEqual(folder_owner.read_owner(self.worktree).owner.process, expected)
 
     def test_app_worktree_names_the_session_the_app_made_it_for(self) -> None:
         self.world.write_app_record(OTHER, worktreePath=str(self.worktree_path))
@@ -342,6 +410,138 @@ class FolderOwnerTest(unittest.TestCase):
         for (_, error), process in zip(outputs, processes):
             self.assertEqual(process.returncode, 0, error)
         return [output.strip() for output, _ in outputs]
+
+
+class LinuxProcessMarkTest(unittest.TestCase):
+    """Reads a fake `/proc`, so the Linux marks are tested on macOS too."""
+
+    def setUp(self) -> None:
+        stack = contextlib.ExitStack()
+        self.proc = Path(stack.enter_context(tempfile.TemporaryDirectory()))
+        self.boot_id_file = self.proc / "boot_id"
+        self.running: dict[int, OSError | None] = {STAT_PID: None, HIDDEN_PID: None}
+
+        self.addCleanup(stack.close)
+        stack.enter_context(patch.object(folder_owner, "_USES_PROC", True))
+        stack.enter_context(patch.object(folder_owner, "_PROC_ROOT", self.proc))
+        stack.enter_context(patch.object(folder_owner, "_BOOT_ID_PATH", self.boot_id_file))
+        stack.enter_context(patch.object(folder_owner.os, "kill", side_effect=self.check_signal))
+        self.addCleanup(folder_owner._read_boot_id.cache_clear)
+        self.write_boot_id(BOOT_ID)
+        self.write_stat(STAT_PROGRAM, STAT_START)
+
+    def check_signal(self, pid: int, signal: int) -> None:
+        """Stands in for os.kill: a signal-0 check finds the processes this test runs, hidden from /proc or not."""
+        if pid in self.running:
+            error = self.running[pid]
+
+            if error is not None:
+                raise error
+        else:
+            raise ProcessLookupError(pid)
+
+    def write_boot_id(self, text: str) -> None:
+        self.write_boot_id_bytes(f"{text}\n".encode(ENCODING))
+
+    def write_boot_id_bytes(self, data: bytes) -> None:
+        self.boot_id_file.write_bytes(data)
+        folder_owner._read_boot_id.cache_clear()
+
+    def write_stat(self, command: str, start: str) -> None:
+        fields = " ".join(["S", str(STAT_PARENT), *["0"] * STAT_FILLER_COUNT, start, "1000", "200"])
+
+        self.write_stat_line(f"{STAT_PID} ({command}) {fields}")
+
+    def write_stat_line(self, line: str) -> None:
+        folder = self.proc / str(STAT_PID)
+
+        folder.mkdir(exist_ok=True)
+        (folder / "stat").write_text(f"{line}\n", encoding=ENCODING)
+
+    def read_state(self, started: str, pid: int = STAT_PID) -> folder_owner.OwnerState:
+        return folder_owner.read_owner_state(terminal_owner(folder_owner.ProcessMark(pid, started)))
+
+    def test_a_stat_line_gives_the_parent_and_the_start_counted_from_boot(self) -> None:
+        started = boot_ticks(BOOT_ID, STAT_START)
+
+        self.write_stat("my (odd) prog", STAT_START)
+        self.assertEqual(
+            folder_owner._read_process_row(STAT_PID),
+            folder_owner._ProcessRow(STAT_PARENT, started, "my (odd) prog"),
+        )
+        self.assertEqual(folder_owner.read_process_mark(STAT_PID), folder_owner.ProcessMark(STAT_PID, started))
+
+    def test_owner_state_compares_the_boot_and_the_start_ticks(self) -> None:
+        cases = [
+            (boot_ticks(BOOT_ID, STAT_START), STAT_PID, folder_owner.OwnerState.ACTIVE),
+            (boot_ticks(BOOT_ID, OTHER_START), STAT_PID, folder_owner.OwnerState.GONE),
+            (boot_ticks(OTHER_BOOT_ID, STAT_START), STAT_PID, folder_owner.OwnerState.GONE),
+            (boot_ticks(BOOT_ID, STAT_START), MISSING_PID, folder_owner.OwnerState.GONE),
+        ]
+
+        for started, pid, expected in cases:
+            with self.subTest(started=started, pid=pid):
+                self.assertEqual(self.read_state(started, pid), expected)
+
+    def test_a_broken_mark_or_one_written_by_ps_is_unknown_even_when_its_process_is_gone(self) -> None:
+        marks = [
+            BROKEN_MARK,
+            "",
+            boot_ticks(BOOT_ID, STAT_START).replace("ticks", "tick"),
+            boot_ticks(BOOT_ID.upper(), STAT_START),
+            boot_ticks(BOOT_ID, f"{STAT_START}a"),
+            PS_START,
+        ]
+
+        for started in marks:
+            for pid in [STAT_PID, MISSING_PID]:
+                with self.subTest(started=started, pid=pid):
+                    self.assertEqual(self.read_state(started, pid), folder_owner.OwnerState.UNKNOWN)
+
+    def test_a_ps_reader_takes_only_ps_marks(self) -> None:
+        ps_reader = patch.object(folder_owner, "_USES_PROC", False)
+
+        with ps_reader:
+            for started in [boot_ticks(BOOT_ID, STAT_START), BROKEN_MARK, "yesterday"]:
+                with self.subTest(started=started):
+                    self.assertEqual(self.read_state(started, os.getpid()), folder_owner.OwnerState.UNKNOWN)
+
+    def test_a_process_hidden_from_proc_is_unknown_not_gone(self) -> None:
+        started = boot_ticks(BOOT_ID, STAT_START)
+
+        self.running[HIDDEN_PID] = PermissionError(HIDDEN_PID)
+        for pid in [HIDDEN_PID, STAT_PID]:
+            with self.subTest(pid=pid):
+                (self.proc / str(STAT_PID) / "stat").unlink(missing_ok=True)
+                self.assertEqual(self.read_state(started, pid), folder_owner.OwnerState.UNKNOWN)
+        self.assertEqual(self.read_state(started, MISSING_PID), folder_owner.OwnerState.GONE)
+
+    def test_a_stat_line_or_boot_id_it_cannot_read_is_unknown(self) -> None:
+        started = boot_ticks(BOOT_ID, STAT_START)
+        stat_lines = [
+            f"{STAT_PID} (prog S {STAT_PARENT}",
+            f"{STAT_PID} (prog) S {STAT_PARENT} 0",
+            f"{STAT_PID} (prog) S {STAT_PARENT} {' '.join(['0'] * STAT_FILLER_COUNT)} x{STAT_START}",
+        ]
+
+        for line in stat_lines:
+            with self.subTest(line=line):
+                self.write_stat_line(line)
+                self.assertEqual(self.read_state(started), folder_owner.OwnerState.UNKNOWN)
+        (self.proc / str(STAT_PID) / "stat").unlink()
+        (self.proc / str(STAT_PID) / "stat").mkdir()
+        self.assertEqual(self.read_state(started), folder_owner.OwnerState.UNKNOWN)
+        (self.proc / str(STAT_PID) / "stat").rmdir()
+        self.write_stat(STAT_PROGRAM, STAT_START)
+        for text in ["", "not-a-boot-id", BOOT_ID.upper()]:
+            with self.subTest(boot_id=text):
+                self.write_boot_id(text)
+                self.assertEqual(self.read_state(started), folder_owner.OwnerState.UNKNOWN)
+        self.write_boot_id_bytes(b"\xff\xfe")
+        self.assertEqual(self.read_state(started), folder_owner.OwnerState.UNKNOWN)
+        self.boot_id_file.unlink()
+        folder_owner._read_boot_id.cache_clear()
+        self.assertEqual(self.read_state(started), folder_owner.OwnerState.UNKNOWN)
 
 
 class FolderOwnerCommandTest(unittest.TestCase):

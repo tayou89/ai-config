@@ -369,6 +369,11 @@
           },
           {
             "type": "command",
+            "command": "python3 \"$HOME/.claude/scripts/plain-words-hook.py\"",
+            "timeout": 10
+          },
+          {
+            "type": "command",
             "command": "python3 \"$HOME/.claude/scripts/reply-language-hook.py\"",
             "timeout": 10
           },
@@ -426,6 +431,16 @@
           {
             "type": "command",
             "command": "python3 \"$HOME/.claude/scripts/question-log-hook.py\"",
+            "timeout": 10
+          }
+        ]
+      },
+      {
+        "matcher": "Bash|Monitor|mcp__terminal__run_in_terminal",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "python3 \"$HOME/.claude/scripts/plain-words-hook.py\"",
             "timeout": 10
           }
         ]
