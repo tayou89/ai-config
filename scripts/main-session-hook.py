@@ -187,8 +187,9 @@ _TOOL_NOTICE = (
     "unless the tool allows neither starting nor proposing one."
 )
 _ROLE_NOTICE_TAG = "[ROLE SESSION]"
-_ROLE_SESSION_NOTICE = f"{_ROLE_NOTICE_TAG} Its project's role list and its place in the session tree mark this session `{{title}}` as a role session; under {_LEAD_SKILL}, file changes, runs, and preparing a new estimate, analysis, comparison, or review belong to a task session under it, other sessions' requests included."
-_ROLE_TOOL_NOTICE = f"{_ROLE_NOTICE_TAG} This is a role session, where file changes and long commands go to a task session under it unless the tool allows neither starting nor proposing one."
+_SMALL_JOB_TEXT = "small jobs, a few brief calls that create or modify no file or setting"
+_ROLE_SESSION_NOTICE = f"{_ROLE_NOTICE_TAG} Its project's role list and its place in the session tree mark this session `{{title}}` as a role session; under {_LEAD_SKILL}, it does itself only {_SMALL_JOB_TEXT}, while file or setting changes, research, longer checks, and preparing a new estimate, analysis, comparison, or review belong to a task session under it, other sessions' requests included."
+_ROLE_TOOL_NOTICE = f"{_ROLE_NOTICE_TAG} This is a role session, which does itself only {_SMALL_JOB_TEXT}; file or setting changes and long commands go to a task session under it unless the tool allows neither starting nor proposing one."
 
 
 @dataclass(frozen=True)
