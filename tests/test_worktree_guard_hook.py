@@ -108,6 +108,9 @@ class WorktreeGuardHookTest(unittest.TestCase):
             ("touch new.txt", DENY),
             ("cp /etc/hosts hosts.txt", DENY),
             ("cp README.md /tmp/readme-copy.txt", PASS),
+            ("[[ -n x ]]>README.md", DENY),
+            ("[[ -n a # '\n]]\ntouch new.txt\n# ' ]]", DENY),
+            ("set -e; cat README.md", PASS),
         ]
 
         for command, expected in cases:

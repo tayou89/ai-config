@@ -15,10 +15,13 @@ from pathlib import Path
 from shell_command import (
     OPTION_PREFIX,
     ORIGIN_SEPARATOR,
+    SET_NAME,
+    SET_OPTION_NAME_LETTER,
     CommandCall,
     find_script_index,
     parse_git_command,
     read_embedded_tool,
+    read_set_options,
 )
 
 _READING_GIT_SUBCOMMANDS = frozenset(
@@ -125,7 +128,6 @@ _READING_PROGRAMS = frozenset(
         "rg",
         "select",
         "seq",
-        "set",
         "shasum",
         "shift",
         "sleep",
@@ -149,6 +151,8 @@ _SED_PROGRAMS = frozenset({"sed", "gsed"})
 _SED_READING_OPTIONS = frozenset({"-n", "-E", "-r", "--quiet", "--silent"})
 _SED_ADDRESS = r"(?:\d+|\$|/(?:[^/\\\n]|\\.)*/)"
 _SED_PRINT_SCRIPT = re.compile(rf"{_SED_ADDRESS}(?:,{_SED_ADDRESS})?p")
+_SET_READING_LETTERS = frozenset("eufC")
+_SET_READING_OPTION_NAMES = frozenset({"errexit", "nounset", "pipefail", "noclobber", "noglob"})
 _UGREP_PROGRAM = "ugrep"
 _UGREP_PROGRAM_OPTION_PARTS = ("-filter", "-pager", "-view", "-format-open", "-config")
 _UGREP_CONFIG_PREFIX = "---"
@@ -267,6 +271,8 @@ def is_reading_call(call: CommandCall) -> bool:
         return _is_read_only_codex(arguments)
     elif program in _SUBSCRIPT_BUILTINS:
         return not _runs_given_code(call, program)
+    elif program == SET_NAME:
+        return _is_reading_set(call)
     else:
         return program in _READING_PROGRAMS
 
@@ -282,6 +288,29 @@ def _runs_given_code(call: CommandCall, program: str) -> bool:
     )
 
     return has_callback or any(mark in word for word in words for mark in _SUBSTITUTION_MARKS)
+
+
+def _is_reading_set(call: CommandCall) -> bool:
+    """Whether `set` only lists, sets the positional words, or turns on options that run nothing and change no
+    reading of the line: `-x` and `-o xtrace` expand `PS4` before each later command, running a substitution in
+    it, zsh's `-A` works out a subscript in the array name it gets, and other options change how later text is
+    read or which variables reach the programs it runs (bash 5 and zsh 5 manuals; review of the code, 2026-12-01).
+    A word known only when the line runs among the options, or as the first word after them, may be any option."""
+    words = call.argv[1:]
+    options = read_set_options(words)
+    hides_option = any(place + 1 in call.dynamic_words for place in range(min(options.operand_start + 1, len(words))))
+
+    return (
+        not hides_option
+        and options.array_place is None
+        and set(options.letters) - {SET_OPTION_NAME_LETTER} <= _SET_READING_LETTERS
+        and all(_normalize_set_option_name(words[place]) in _SET_READING_OPTION_NAMES for place in options.name_places)
+    )
+
+
+def _normalize_set_option_name(name: str) -> str:
+    """zsh reads an option name in any case and with any underscores, so `ERR_EXIT` names `errexit`."""
+    return name.lower().replace("_", "")
 
 
 def _read_reading_name(call: CommandCall) -> str:

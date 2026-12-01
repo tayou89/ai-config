@@ -2037,6 +2037,39 @@ class ReplayFixReviewTest(GuardTestCase):
             self.world.other,
         )
 
+    def test_tests_and_set_that_write_or_run_code_are_still_judged(self) -> None:
+        """Review findings on reading `[[ ]]` and `set` (Codex, 2026-12-01): a redirection right after `]]`, a
+        comment inside a test that holds a quote, zsh's `set -A` subscript, and an array `set -A` changes stay
+        judged, and `set -x`, which runs a substitution in `PS4`, does not only read."""
+        config = self.world.config
+
+        self.check_commands(
+            [
+                (f"[[ -n x ]]>{config}/rules/probe && [[ -n y ]]", DENY),
+                (f"[[ -n a # '\n]]\ntouch {config}/rules/probe\n# ' ]]", DENY),
+                (f"cd {config} && set -e && ls", PASS),
+                (f"set -A 'a[$(touch {config}/rules/probe)]' x", ASK),
+                (f'a=echo; set -A a touch; "$a" {config}/rules/probe', ASK),
+            ],
+            self.world.other,
+        )
+        for command, reads in [
+            ("set -e", True),
+            ("set -euo pipefail", True),
+            ("set -o ERR_EXIT", True),
+            ("set -- a b", True),
+            ("set", True),
+            ("set -x", False),
+            ("set -o xtrace", False),
+            ("set -A a x", False),
+            ("set -a", False),
+            ("set $flags", False),
+            ("set -oo errexit xtrace", False),
+            ("set -eoo errexit pipefail", True),
+        ]:
+            with self.subTest(command=command):
+                self.assertEqual(self.list_reading(command), [("set", reads)])
+
     def test_builtins_that_run_code_from_their_words_do_not_only_read(self) -> None:
         self.check_commands([("readarray -C 'touch ~/.claude/rules/probe; :' < input", ASK)], self.world.other)
         for command, reads in [
