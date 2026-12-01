@@ -115,6 +115,21 @@ GROUP_CLOSE = "}"
 CONDITIONAL_OPEN = "[["
 CONDITIONAL_CLOSE = "]]"
 CONDITIONAL_OPERATORS = ("&&", "||", "(", ")", "|", "&", "<", ">")
+# Bash and zsh find the end of `$(( ))`, `(( ))`, `$[ ]`, and `${ }` by different rules (checked in bash 3.2 and zsh
+# 5.9, 2026-12-01). In math bash skips quoted text and backtick substitutions and escapes any character after a
+# backslash, where zsh reads quotes and backticks as plain characters and escapes only the characters below, the
+# closing bracket, and in `$[ ]` any bracket. A `((` whose parenthesis closing the second `(` is not right before
+# another `)` is a subshell or a command substitution in both, so `$(( ")" ))` runs `)` as a command in zsh.
+ARITHMETIC_OPEN = "(("
+ARITHMETIC_CLOSE = "))"
+BRACKET_MATH_OPEN = "$["
+BRACKET_MATH_CLOSE = "]"
+PARAMETER_OPEN = "${"
+MATH_PARENTHESES = ("(", ")")
+MATH_BRACKETS = ("[", BRACKET_MATH_CLOSE)
+MATH_QUOTE_CHARACTERS = frozenset("'\"`")
+ZSH_MATH_ESCAPES = frozenset("$\\`\n")
+ZSH_BRACKET_ESCAPES = frozenset("[](){}")
 # Bash and zsh end `[[` and `]]` at a redirection too, as in `]]>out`, which writes `out` (checked 2026-12-01).
 CONDITIONAL_BREAKS = WORD_BREAK_CHARACTERS | frozenset("<>")
 CONDITIONAL_STOP = ";"
@@ -784,6 +799,16 @@ class _ConditionalReading:
     words_left: int = CONDITIONAL_WORD_LIMIT
 
 
+@dataclass
+class _ShellReading:
+    """Whose rules the lexers reading one line follow where bash and zsh end math or a `${ }` at different places,
+    and whether the line holds such a place, so the caller reads it by the other shell's rules too and counts the
+    commands of both readings."""
+
+    bash_rules: bool = False
+    differs: bool = False
+
+
 @dataclass(frozen=True)
 class SetOptions:
     """What `set` gets before its operands, by place among the words after `set`: the option letters, the names its
@@ -1239,10 +1264,12 @@ class _Lexer:
         text: str,
         last_part_in_subshell: bool = False,
         conditional_reading: _ConditionalReading | None = None,
+        shell_reading: _ShellReading | None = None,
     ) -> None:
         """`last_part_in_subshell`: the shell runs a pipe's last part in a subshell too, as bash and sh do; zsh, the
         tool shell, runs it in the current shell. `conditional_reading`: what the lexer reading the text around
-        this one knows about its `[[` tests."""
+        this one knows about its `[[` tests. `shell_reading`: whose rules end math and `${ }` in the line this text
+        is part of."""
         self._text = text
         self._last_part_in_subshell = last_part_in_subshell
         self._index = 0
@@ -1253,6 +1280,8 @@ class _Lexer:
         self._open_cases = 0
         self._pattern_due = False
         self._conditional_reading = conditional_reading or _ConditionalReading()
+        self._shell_reading = shell_reading or _ShellReading()
+        self._non_arithmetic: set[int] = set()
 
     def parse(self) -> list[SimpleCommand]:
         self._parse_sequence("")
@@ -1297,8 +1326,11 @@ class _Lexer:
             return current
         elif self._pattern_due and not self._is_at_case_end():
             return self._read_case_pattern(current)
-        elif self._text.startswith("((", self._index) and not current.words:
-            self._skip_balanced_parentheses()
+        elif (
+            self._text.startswith(ARITHMETIC_OPEN, self._index)
+            and not current.words
+            and self._read_arithmetic(self._index)
+        ):
             return current
         elif self._is_at_conditional_open(current) and self._read_conditional(current):
             return current
@@ -1386,14 +1418,7 @@ class _Lexer:
         2026-12-01). Such a test, a line break while a here-document waits for its body, or a test past the shared
         word limit takes the reading back, and the words are read as before, which finds every command the shell
         may run there."""
-        mark = _LexerMark(
-            self._index,
-            len(self._commands),
-            list(self._pending_heredocs),
-            self._open_count,
-            self._open_cases,
-            self._pattern_due,
-        )
+        mark = self._mark_place()
         words = [Word(CONDITIONAL_OPEN, False, CONDITIONAL_OPEN)]
 
         self._index += len(CONDITIONAL_OPEN)
@@ -1411,6 +1436,16 @@ class _Lexer:
             self._conditional_reading.unclosed.add((self._text, mark.index))
             self._return_to(mark)
             return False
+
+    def _mark_place(self) -> _LexerMark:
+        return _LexerMark(
+            self._index,
+            len(self._commands),
+            list(self._pending_heredocs),
+            self._open_count,
+            self._open_cases,
+            self._pattern_due,
+        )
 
     def _return_to(self, mark: _LexerMark) -> None:
         self._index = mark.index
@@ -1575,8 +1610,8 @@ class _Lexer:
 
     def _make_inner_lexer(self, text: str) -> _Lexer:
         """A lexer for text this line runs inside its own, such as a substitution's, sharing what is known of its
-        `[[` tests."""
-        return _Lexer(text, conditional_reading=self._conditional_reading)
+        `[[` tests and whose rules end its math."""
+        return _Lexer(text, conditional_reading=self._conditional_reading, shell_reading=self._shell_reading)
 
     def _take_subshell_number(self) -> int:
         """A number no other subshell in this process has, so subshells read by nested lexers never share one."""
@@ -1739,9 +1774,9 @@ class _Lexer:
         elif following == '"' and not inside_double_quotes:
             self._index += 2
             return self._read_double_quoted('"'), True
-        elif self._text.startswith("$((", self._index):
-            self._index += 1
-            self._skip_balanced_parentheses()
+        elif self._text.startswith(ARITHMETIC_OPEN, self._index + 1) and self._read_arithmetic(self._index + 1):
+            return UNKNOWN_MARK, False
+        elif self._text.startswith(BRACKET_MATH_OPEN, self._index) and self._read_bracket_math():
             return UNKNOWN_MARK, False
         elif following == "(":
             body_start = self._index + 2
@@ -1812,20 +1847,10 @@ class _Lexer:
             return following
 
     def _read_braced_parameter(self, inside_double_quotes: bool) -> str:
-        depth = 0
-        end = self._index + 1
+        start = self._index + len(PARAMETER_OPEN)
+        end = self._find_parameter_end(start, inside_double_quotes)
+        inner = self._text[start:end]
 
-        while end < len(self._text):
-            character = self._text[end]
-
-            if character == "{":
-                depth += 1
-            elif character == "}":
-                depth -= 1
-                if depth == 0:
-                    break
-            end += 1
-        inner = self._text[self._index + 2:end]
         self._index = end + 1
         if NAME_PATTERN.fullmatch(inner) or POSITIONAL_NAME_PATTERN.fullmatch(inner):
             return _mark_variable(inner, inside_double_quotes)
@@ -1836,11 +1861,59 @@ class _Lexer:
             self._add_subshell_commands(self._make_inner_lexer(inner).scan_substitutions())
             return UNKNOWN_MARK
 
-    def _read_backtick(self) -> str:
-        end = self._index + 1
+    def _find_parameter_end(self, start: int, inside_double_quotes: bool) -> int:
+        """Where the `}` ending a `${` is, from the position after it. Both shells skip escaped characters, double
+        quotes, single quotes outside double quotes, and a nested `${ }` there; bash also skips single quotes inside
+        double quotes and backtick substitutions, which zsh reads as plain characters, and zsh counts a bare `{`
+        outside double quotes, which bash does not (checked in bash 3.2 and zsh 5.9, 2026-12-01)."""
+        depth = 0
+        index = start
 
-        while end < len(self._text) and self._text[end] != "`":
-            end += 2 if self._text[end] == "\\" else 1
+        while index < len(self._text) and not (depth == 0 and self._text[index] == "}"):
+            step, depth_change = self._read_parameter_character(index, inside_double_quotes)
+
+            index += step
+            depth += depth_change
+        return min(index, len(self._text))
+
+    def _read_parameter_character(self, index: int, inside_double_quotes: bool) -> tuple[int, int]:
+        """How far the character at a position in a `${ }` reaches, and by how much it changes the braces left open."""
+        character = self._text[index]
+        bash_rules = self._shell_reading.bash_rules
+        is_bare_brace = character == GROUP_OPEN and not inside_double_quotes
+        is_skipped_quote = (
+            character == '"'
+            or (character == "'" and (bash_rules or not inside_double_quotes))
+            or (character == "`" and bash_rules)
+        )
+        differs = character == "`" or (character == "'" and inside_double_quotes) or is_bare_brace
+
+        self._shell_reading.differs = self._shell_reading.differs or differs
+        if character == "\\":
+            return 2, 0
+        elif is_skipped_quote:
+            return self._find_closing_quote(index) + 1 - index, 0
+        elif self._text.startswith(PARAMETER_OPEN, index):
+            return len(PARAMETER_OPEN), 1
+        elif is_bare_brace and not bash_rules:
+            return 1, 1
+        elif character == GROUP_CLOSE:
+            return 1, -1
+        else:
+            return 1, 0
+
+    def _find_closing_quote(self, index: int) -> int:
+        """Where the quote closing the one at a position is, or the text's end, past the characters a backslash
+        escapes in double quotes and backticks."""
+        quote = self._text[index]
+        end = index + 1
+
+        while end < len(self._text) and self._text[end] != quote:
+            end += 2 if quote != "'" and self._text[end] == "\\" else 1
+        return min(end, len(self._text))
+
+    def _read_backtick(self) -> str:
+        end = self._find_closing_quote(self._index)
         inner = re.sub(r"\\([`\\$])", r"\1", self._text[self._index + 1:end])
         self._index = end + 1
         self._add_subshell_commands(self._make_inner_lexer(inner).parse())
@@ -1851,19 +1924,98 @@ class _Lexer:
         self._parse_subshell()
         return UNKNOWN_MARK
 
-    def _skip_balanced_parentheses(self) -> None:
-        depth = 0
+    def _read_arithmetic(self, start: int) -> bool:
+        """Read the arithmetic `((` at a position with the substitutions it runs, which bash and zsh run anywhere in
+        it, inside quotes too (checked in bash 3.2 and zsh 5.9, 2026-12-01), or take the reading back and return
+        False where the shell reads a subshell or a command substitution instead. A position found not to be
+        arithmetic is remembered, so text read again after a reading around it is taken back is not walked again."""
+        mark = self._mark_place()
+        is_arithmetic = (
+            start not in self._non_arithmetic
+            and self._read_math(start + len(ARITHMETIC_OPEN), *MATH_PARENTHESES)
+            and self._text.startswith(ARITHMETIC_CLOSE, self._index)
+        )
 
-        while self._index < len(self._text):
+        if is_arithmetic:
+            self._index += len(ARITHMETIC_CLOSE)
+        else:
+            self._non_arithmetic.add(start)
+            self._return_to(mark)
+        return is_arithmetic
+
+    def _read_bracket_math(self) -> bool:
+        """Read the old `$[ ]` form of `$(( ))`, which bash and zsh still run (checked in bash 3.2 and zsh 5.9,
+        2026-12-01), or take the reading back and return False when it does not close."""
+        mark = self._mark_place()
+        is_closed = self._read_math(self._index + len(BRACKET_MATH_OPEN), *MATH_BRACKETS)
+
+        if is_closed:
+            self._index += len(BRACKET_MATH_CLOSE)
+        else:
+            self._return_to(mark)
+        return is_closed
+
+    def _read_math(self, start: int, opening: str, closing: str) -> bool:
+        """Read math from a position up to the `closing` that ends it, past the brackets it opens, with the
+        substitutions it runs, False when the text ends first."""
+        depth = 0
+        inside_backtick = False
+
+        self._index = start
+        while self._index < len(self._text) and not (depth == 0 and self._text[self._index] == closing):
             character = self._text[self._index]
 
+            if character in (opening, closing):
+                depth += 1 if character == opening else -1
+                self._index += 1
+            elif character == "\\":
+                self._read_math_escape(closing)
+            elif character == "$":
+                self._read_dollar(inside_double_quotes=True)
+            elif character in MATH_QUOTE_CHARACTERS:
+                inside_backtick = self._read_math_quote(character, inside_backtick)
+            else:
+                self._index += 1
+        return self._index < len(self._text)
+
+    def _read_math_escape(self, closing: str) -> None:
+        """Bash escapes any character after a backslash in math, and zsh only some, so `\\(` opens a parenthesis in
+        zsh."""
+        escaped = self._text[self._index + 1 : self._index + 2]
+        bracket_escapes = ZSH_BRACKET_ESCAPES if closing == BRACKET_MATH_CLOSE else frozenset()
+        escapes_in_zsh = escaped in ZSH_MATH_ESCAPES | bracket_escapes | {closing}
+
+        self._shell_reading.differs = self._shell_reading.differs or not escapes_in_zsh
+        self._index += 2 if escapes_in_zsh or self._shell_reading.bash_rules else 1
+
+    def _read_math_quote(self, character: str, inside_backtick: bool) -> bool:
+        """Bash skips quoted text and backtick substitutions as it looks for the end of math, and zsh reads them as
+        plain characters; both run the substitutions inside them. Returns whether zsh's reading is inside a backtick
+        substitution after the character, whose commands it reads at the opening backtick."""
+        bash_rules = self._shell_reading.bash_rules
+        is_backtick = character == "`"
+
+        self._shell_reading.differs = True
+        if bash_rules and is_backtick:
+            self._read_backtick()
+        elif bash_rules and character == "'":
+            self._add_subshell_commands(self._make_inner_lexer(self._read_single_quoted()).scan_substitutions())
+        elif bash_rules:
             self._index += 1
-            if character == "(":
-                depth += 1
-            elif character == ")":
-                depth -= 1
-                if depth == 0:
-                    break
+            self._read_double_quoted('"')
+        elif is_backtick and not inside_backtick:
+            self._add_backtick_commands()
+        else:
+            self._index += 1
+        return inside_backtick != (is_backtick and not bash_rules)
+
+    def _add_backtick_commands(self) -> None:
+        """Read the commands of the backtick substitution at the position, moving only past its opening backtick, as
+        zsh reads the rest of it as plain math."""
+        opening = self._index
+
+        self._read_backtick()
+        self._index = opening + 1
 
     def _skip_comment(self) -> None:
         end = self._text.find("\n", self._index)
@@ -2000,10 +2152,16 @@ class CommandExpander:
 
     def _expand_text(self, text: str, state: _ExpansionState) -> list[CommandCall]:
         """Expand each command in the order, and as often, as the shell may run it; leaving a subshell restores the
-        state its commands started with."""
+        state its commands started with. A line bash reads otherwise than zsh runs the commands of either reading, as
+        the arms of a `case`."""
         tracker = _SubshellTracker()
-        commands = _Lexer(text, state.last_part_in_subshell).parse()
-        calls = self._expand_nodes(_read_structure(commands), state, tracker)
+        commands, bash_commands = _read_both_ways(text, state.last_part_in_subshell)
+        nodes: list[_Node] = (
+            [_Case([], [_read_structure(commands), _read_structure(bash_commands)], ())]
+            if bash_commands
+            else _read_structure(commands)
+        )
+        calls = self._expand_nodes(nodes, state, tracker)
 
         tracker.move((), state)
         return calls
@@ -2301,11 +2459,33 @@ class CommandExpander:
         stdin_texts: list[_Argument],
         state: _ExpansionState,
     ) -> list[CommandCall]:
-        """An alias that ends in a function definition still defines it, the words after the alias then forming a
-        command of their own."""
+        """An alias bash reads otherwise than zsh runs the commands of either reading, each from the state the alias
+        starts in, and leaves the state either one leaves."""
         name = arguments[0].text
         child = state.enter(f"alias {name}", name)
-        parsed = _Lexer(state.aliases[name]).parse()
+        parsed, bash_parsed = _read_both_ways(state.aliases[name])
+        start = child.take_snapshot()
+        calls = self._expand_alias_reading(parsed, arguments, assignments, stdin_texts, child)
+
+        if bash_parsed:
+            after_zsh_reading = child.take_snapshot()
+
+            child.restore(start)
+            calls.extend(self._expand_alias_reading(bash_parsed, arguments, assignments, stdin_texts, child))
+            child.restore(after_zsh_reading.join(child.take_snapshot()))
+        state.take_folder(child)
+        return calls
+
+    def _expand_alias_reading(
+        self,
+        parsed: list[SimpleCommand],
+        arguments: list[_Argument],
+        assignments: list[tuple[str, str]],
+        stdin_texts: list[_Argument],
+        child: _ExpansionState,
+    ) -> list[CommandCall]:
+        """An alias that ends in a function definition still defines it, the words after the alias then forming a
+        command of their own."""
         commands = parsed if parsed and parsed[-1].function_definition is None else [*parsed, SimpleCommand()]
         calls: list[CommandCall] = []
         last = commands[-1]
@@ -2316,7 +2496,6 @@ class CommandExpander:
         last_stdin = self._collect_stdin_texts(last, child) + stdin_texts
 
         calls.extend(self._expand_arguments([*last_words, *arguments[1:]], assignments, last_stdin, child))
-        state.take_folder(child)
         return calls
 
     def _expand_function(
@@ -4167,6 +4346,46 @@ def _read_structure(commands: list[SimpleCommand]) -> list[_Node]:
         return _StructureReader(commands).read()
     except _StructureError:
         return [_Case([], [[command] for command in commands], ())]
+
+
+def _read_both_ways(text: str, last_part_in_subshell: bool = False) -> tuple[list[SimpleCommand], list[SimpleCommand]]:
+    """The commands of a line as zsh, the tool shell, reads it, and as bash reads it when the line holds a place
+    where they end math or a `${ }` differently and the readings find different commands, otherwise no second
+    list; either reading may be the one that runs."""
+    reading = _ShellReading()
+    commands = _Lexer(text, last_part_in_subshell, shell_reading=reading).parse()
+
+    if reading.differs:
+        bash_commands = _Lexer(text, last_part_in_subshell, shell_reading=_ShellReading(bash_rules=True)).parse()
+        is_same = _describe_commands(bash_commands) == _describe_commands(commands)
+
+        return commands, [] if is_same else bash_commands
+    else:
+        return commands, []
+
+
+def _describe_commands(commands: list[SimpleCommand]) -> list[tuple[SimpleCommand, int | None]]:
+    """Commands with their subshells numbered by first appearance and the command each is piped from given by its
+    place, so two readings that find the same commands compare equal."""
+    numbers: dict[int, int] = {}
+    places = {id(command): place for place, command in enumerate(commands)}
+
+    return [
+        (
+            dataclasses.replace(
+                command,
+                subshells=_renumber_subshells(command.subshells, numbers),
+                level=_renumber_subshells(command.level, numbers),
+                piped_from=None,
+            ),
+            None if command.piped_from is None else places.get(id(command.piped_from)),
+        )
+        for command in commands
+    ]
+
+
+def _renumber_subshells(subshells: tuple[int, ...], numbers: dict[int, int]) -> tuple[int, ...]:
+    return tuple(numbers.setdefault(number, len(numbers)) for number in subshells)
 
 
 def read_set_options(words: Sequence[str]) -> SetOptions:
