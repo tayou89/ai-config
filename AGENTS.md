@@ -2,6 +2,10 @@
 
 Rules for work on this repository itself. The root `CLAUDE.md` is the global Claude file and `codex/AGENTS.md` the global Codex file that `scripts/install.py` installs for every project, so rules that only this repository follows live here: Codex reads this file in this repository, Claude Code reads it through `.claude/CLAUDE.md`, and the session hooks read its role list through `scripts/project_rules.py`.
 
+## Goal
+
+This repository makes the user's rules and automatic checks apply the same way in whichever AI tool or model they work with, on every computer that installs it: Claude Code and Codex today, and any tool they add, such as Gemini, Antigravity, or Grok. A check counts as applied in a tool only once a test shows it works there; for a tool that cannot yet receive a rule or check, the install shows what it misses and the restriction that limits the risk, so no tool misses one silently (user decision, 2026-12-01: “코덱스든 클로드든 다른 모델이든 내가 여기서 어떤 에이아이를 쓰든 동일하게 적용되어야한다니까 다른 규칙도 모두?”, goal text approved the same day: “응 그방향으로 해줘”).
+
 ## Role sessions
 
 - `설정 관리 마스터`: the project master. Decisions between the two fields with the user, assigning requests whose owner is unclear or that change both fields, and the table of open sessions and what waits on the user.
