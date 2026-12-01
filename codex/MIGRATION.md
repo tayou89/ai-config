@@ -15,7 +15,7 @@ The detailed code style remains a personal preference: braces, positive conditio
 | Claude Skill/Agent tools and slash commands | Discoverable SKILL.md files and available Codex tools; no assumed Claude commands or model names. |
 | Repeated plan/build/commit approvals | Preserve actual review checkpoints and explicit authorization; do not re-ask for an action already approved in the same scope. Read-only verification proceeds normally. |
 | Claude commit wrapper and PreToolUse hooks | Preserve scoped staging, review, message checks, and push authorization as instructions. No automatic command interception is installed. |
-| `claude-plans/` plus global Git ignore changes | Use the project's established plan directory, otherwise `plans/`; no automatic global Git configuration changes. |
+| `claude-plans/` plus global Git ignore changes | Use the project's established plan directory, otherwise `plans/`; the skill makes no global Git configuration changes (the shared install puts the global ignore lines on every computer). |
 | Automatic stashing, rebase aborts, and cleanup | Inspect and preserve user/concurrent work; continue the appropriate Git operation instead of blindly resetting it. |
 | Runtime test probes and remote fixes | Probe required authorized test endpoints; a blocked ping is not proof of failure. Other repositories and infrastructure need their own authorized scope. |
 | Mandatory soak tests and automatic test-stash pop | Use bounded soak tests when in scope; inspect and apply only the specific authorized test patch. |

@@ -3,10 +3,10 @@ name: code-plan
 description: Prepare evidence-based plans for substantial features, structural changes, or complex fixes; skip trivial edits and already settled planning.
 ---
 
-<!-- Adapted from skills/code-plan/SKILL.md at 01ade3971d4a6682390ef89591dd0dd8a3a91f23 -->
+<!-- Adapted from skills/code-plan/SKILL.md at e7e33958fe6f240b4c3f030918f11a308f618ad5 -->
 <!-- Left out or changed on purpose (audited 2026-11-24):
 - The opening authorization line, and sections 7 and 9 reuse existing approval instead of asking again: Codex permissions (codex/MIGRATION.md, "Repeated plan/build/commit approvals"). Section 10 also asks to confirm the commit is your own and unpushed before amending, which Claude's commit wrapper checks.
-- Section 1 uses the project's plan folder or plans/ and leaves global Git ignore settings alone: codex/MIGRATION.md, "claude-plans/ plus global Git ignore changes".
+- Section 1 uses the project's plan folder or plans/ and leaves global Git ignore settings to the shared install: codex/MIGRATION.md, "claude-plans/ plus global Git ignore changes".
 - Section 3 names typescript for .ts only: the Codex code-style still holds the rules JavaScript and TypeScript share, which Claude moved into typescript on 2026-11-12.
 - Section 3b adds how a review applies the check, since Codex reviews plans and installs nothing (user decision, 2026-11-24).
 - Section 3c says "command guards and approval reviews": Codex has no shell guard hook (codex/MIGRATION.md, "Claude commit wrapper and PreToolUse hooks").
