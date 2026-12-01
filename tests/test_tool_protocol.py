@@ -56,6 +56,66 @@ CACHE_FOLDER_NAMES = frozenset({"__pycache__", "Caches"})
 REPORT_FILE = "home/Documents/session-notes/demo/report.md"
 BULLETIN_FILE = "home/Library/Application Support/Claude/side-session-notes/bulletin.md"
 INSTALL_RECORD_FOLDER = "claude/.ai-config-install"
+CODEX_TRANSCRIPT = "/experiment/home/.codex/sessions/2026/12/01/rollout-2026-12-01T15-41-35-01a23056.jsonl"
+# Inputs Codex 0.163.0 sent its hooks in isolated runs on 2026-12-01, with the run's folder written as /experiment.
+CODEX_INPUTS = {
+    "PreToolUsePatch": json.dumps(
+        {
+            "session_id": "01a23056-5cc2-7fc3-bdb6-59adc7d81ecd",
+            "turn_id": "01a23056-5d30-76c2-948d-57ebb3b42071",
+            "transcript_path": CODEX_TRANSCRIPT,
+            "cwd": "/experiment/project",
+            "hook_event_name": "PreToolUse",
+            "model": "gpt-6-astra",
+            "permission_mode": "bypassPermissions",
+            "tool_name": "apply_patch",
+            "tool_input": {"command": "*** Begin Patch\n*** Add File: a.txt\n+hello\n*** End Patch\n"},
+            "tool_use_id": "c2",
+        }
+    ),
+    "StopFirst": json.dumps(
+        {
+            "session_id": "01a2305c-6bd4-7452-9058-15530cbe1659",
+            "turn_id": "01a2305c-6c30-79d0-9af8-6ca20f89d885",
+            "transcript_path": CODEX_TRANSCRIPT,
+            "cwd": "/experiment/project",
+            "hook_event_name": "Stop",
+            "model": "gpt-6-astra",
+            "permission_mode": "bypassPermissions",
+            "stop_hook_active": False,
+            "last_assistant_message": "first answer",
+        }
+    ),
+    "SessionStart": json.dumps(
+        {
+            "session_id": "01a23056-5cc2-7fc3-bdb6-59adc7d81ecd",
+            "transcript_path": CODEX_TRANSCRIPT,
+            "cwd": "/experiment/project",
+            "hook_event_name": "SessionStart",
+            "model": "gpt-6-astra",
+            "permission_mode": "bypassPermissions",
+            "source": "startup",
+        }
+    ),
+}
+_UNIVERSAL_FIELDS = frozenset({"systemMessage"})
+CODEX_TEXT_FIELDS = frozenset({"reason", "permissionDecisionReason", "additionalContext", "systemMessage"})
+CODEX_ANSWER_FIELDS = {
+    PRE_TOOL_USE: (
+        _UNIVERSAL_FIELDS | {"hookSpecificOutput", "decision", "reason"},
+        frozenset({"hookEventName", "permissionDecision", "permissionDecisionReason", "additionalContext"}),
+    ),
+    POST_TOOL_USE: (
+        _UNIVERSAL_FIELDS | {"hookSpecificOutput", "decision", "reason"},
+        frozenset({"hookEventName", "additionalContext"}),
+    ),
+    USER_PROMPT_SUBMIT: (
+        _UNIVERSAL_FIELDS | {"hookSpecificOutput", "decision", "reason"},
+        frozenset({"hookEventName", "additionalContext"}),
+    ),
+    SESSION_START: (_UNIVERSAL_FIELDS | {"hookSpecificOutput"}, frozenset({"hookEventName", "additionalContext"})),
+    "Stop": (_UNIVERSAL_FIELDS | {"decision", "reason"}, frozenset()),
+}
 
 
 def load_module(name: str) -> ModuleType:
@@ -71,8 +131,14 @@ def load_module(name: str) -> ModuleType:
         raise ImportError(f"cannot load {name}")
 
 
+if str(SCRIPTS_DIRECTORY) not in sys.path:
+    sys.path.insert(0, str(SCRIPTS_DIRECTORY))
+
+from patch_files import PatchError
+
 tool_protocol = load_module("tool_protocol")
 CLAUDE_CODE_ARGUMENTS = [tool_protocol.TOOL_OPTION, tool_protocol.CLAUDE_CODE]
+CODEX_ARGUMENTS = [tool_protocol.TOOL_OPTION, tool_protocol.CODEX]
 
 
 class Answer(NamedTuple):
@@ -213,6 +279,153 @@ class ClaudeCodeProtocolTest(unittest.TestCase):
             tool_protocol.CLAUDE_CODE_PROTOCOL.read_input("not json")
 
 
+class CodexProtocolTest(unittest.TestCase):
+    """The answers follow Codex 0.163.0's hook schemas (codex-rs/hooks/schema/generated/*.command.output.schema.json)
+    and its output parser, which refuses `continue:false`, `stopReason`, and `suppressOutput` before a call, an
+    allow without a changed input, an ask, an old-form approve, a field holding something other than text where text
+    goes, and a changed result after a call, dropping the whole answer."""
+
+    protocol = tool_protocol.select_protocol(CODEX_ARGUMENTS)
+
+    def test_the_option_names_codex_in_either_form(self) -> None:
+        inline = tool_protocol.select_protocol([f"{tool_protocol.TOOL_OPTION}={tool_protocol.CODEX}"])
+
+        self.assertIs(inline, self.protocol)
+        self.assertIsNot(self.protocol, tool_protocol.CLAUDE_CODE_PROTOCOL)
+
+    def test_input_is_read_without_codex_s_own_session_file(self) -> None:
+        for name, text in CODEX_INPUTS.items():
+            with self.subTest(name=name):
+                expected = {key: value for key, value in json.loads(text).items() if key != "transcript_path"}
+
+                self.assertEqual(self.protocol.read_input(text), expected)
+        self.assertEqual(self.protocol.read_input("[1]"), [1])
+
+    def test_a_shell_line_codex_applies_as_a_patch_reaches_the_checks_as_the_patch_tool(self) -> None:
+        """Codex applies a lone here-document to apply_patch itself, as written, in the `cd` folder joined as written
+        (experiment e13 and invocation.rs); Claude Code runs the same line in the shell."""
+        patch = "*** Begin Patch\n*** Add File: a.txt\n+$HOME\n*** End Patch"
+        cases = (
+            ("apply_patch <<'EOF'\n" + patch + "\nEOF\n", "/work"),
+            ("cd ~ && apply_patch <<EOF\n" + patch + "\nEOF", "/work/~"),
+            ("cd /abs && applypatch first second <<'EOF'\n" + patch + "\nEOF", "/abs"),
+        )
+
+        for command, folder in cases:
+            with self.subTest(command=command):
+                shell_call = {TOOL_NAME_KEY: BASH, TOOL_INPUT_KEY: {"command": command}, "cwd": "/work", "turn_id": "t"}
+                patch_call = {TOOL_NAME_KEY: "apply_patch", TOOL_INPUT_KEY: {"command": patch}, "cwd": folder}
+
+                self.assertEqual(self.protocol.read_input(json.dumps(shell_call)), {**patch_call, "turn_id": "t"})
+                self.assertEqual(tool_protocol.CLAUDE_CODE_PROTOCOL.read_input(json.dumps(shell_call)), shell_call)
+
+    def test_a_shell_line_codex_runs_stays_a_shell_call_and_an_unclear_one_raises(self) -> None:
+        patch = "*** Begin Patch\n*** Add File: a.txt\n+x\n*** End Patch"
+        run = {TOOL_NAME_KEY: BASH, TOOL_INPUT_KEY: {"command": "apply_patch <<'EOF'\n" + patch + "\nEOF\necho done"}}
+        unclear = {
+            TOOL_NAME_KEY: BASH,
+            TOOL_INPUT_KEY: {"command": 'cd "$DIR" && apply_patch <<EOF\n' + patch + "\nEOF"},
+        }
+
+        self.assertEqual(self.protocol.read_input(json.dumps(run)), run)
+        with self.assertRaises(PatchError):
+            self.protocol.read_input(json.dumps(unclear))
+
+    def test_answers_codex_reads_pass_unchanged(self) -> None:
+        cases = (
+            (PRE_TOOL_USE, deny_answer("blocked")),
+            (PRE_TOOL_USE, {"hookSpecificOutput": {"hookEventName": PRE_TOOL_USE, "additionalContext": "note"}}),
+            (POST_TOOL_USE, {"hookSpecificOutput": {"hookEventName": POST_TOOL_USE, "additionalContext": "note"}}),
+            (POST_TOOL_USE, {"decision": "block", "reason": "why"}),
+            (PRE_TOOL_USE, {"decision": "block", "reason": "old form"}),
+            (SESSION_START, {"hookSpecificOutput": {"hookEventName": SESSION_START, "additionalContext": "note"}}),
+            (
+                USER_PROMPT_SUBMIT,
+                {"hookSpecificOutput": {"hookEventName": USER_PROMPT_SUBMIT, "additionalContext": "x"}},
+            ),
+            ("Stop", {"decision": "block", "reason": "write it in Korean"}),
+            ("Stop", {"systemMessage": "shown"}),
+        )
+
+        for event, answer in cases:
+            with self.subTest(event=event, answer=answer):
+                self.assertEqual(self.protocol.write_output(event, answer), answer)
+
+    def test_an_ask_becomes_a_deny_that_hands_the_call_to_the_user(self) -> None:
+        answer = {
+            "hookSpecificOutput": {
+                "hookEventName": PRE_TOOL_USE,
+                "permissionDecision": "ask",
+                "permissionDecisionReason": "a push",
+            }
+        }
+        written = self.protocol.write_output(PRE_TOOL_USE, answer) or {}
+        output = written["hookSpecificOutput"]
+
+        self.assertEqual(output["permissionDecision"], "deny")
+        self.assertTrue(output["permissionDecisionReason"].startswith("Codex cannot ask the user before a call"))
+        self.assertTrue(output["permissionDecisionReason"].endswith(":\na push"))
+
+    def test_an_ask_without_a_reason_still_hands_the_call_to_the_user(self) -> None:
+        answer = {"hookSpecificOutput": {"hookEventName": PRE_TOOL_USE, "permissionDecision": "ask"}}
+        output = (self.protocol.write_output(PRE_TOOL_USE, answer) or {})["hookSpecificOutput"]
+
+        self.assertEqual(output["permissionDecision"], "deny")
+        self.assertTrue(output["permissionDecisionReason"].startswith("Codex cannot ask the user before a call"))
+
+    def test_an_allow_and_an_empty_answer_give_none(self) -> None:
+        allow = {
+            "hookSpecificOutput": {
+                "hookEventName": PRE_TOOL_USE,
+                "permissionDecision": "allow",
+                "permissionDecisionReason": "fine",
+            }
+        }
+        allow_with_note = {"hookSpecificOutput": {**allow["hookSpecificOutput"], "additionalContext": "note"}}
+
+        self.assertIsNone(self.protocol.write_output(PRE_TOOL_USE, allow))
+        self.assertIsNone(self.protocol.write_output(PRE_TOOL_USE, None))
+        self.assertIsNone(self.protocol.write_output(PRE_TOOL_USE, {}))
+        self.assertEqual(
+            self.protocol.write_output(PRE_TOOL_USE, allow_with_note),
+            {"hookSpecificOutput": {"hookEventName": PRE_TOOL_USE, "additionalContext": "note"}},
+        )
+
+    def test_answers_codex_would_drop_raise(self) -> None:
+        cases = (
+            (POST_TOOL_USE, {"hookSpecificOutput": {"hookEventName": POST_TOOL_USE, "updatedToolOutput": {}}}),
+            (PRE_TOOL_USE, {"continue": False, "stopReason": "stop"}),
+            (PRE_TOOL_USE, {"suppressOutput": True}),
+            (PRE_TOOL_USE, {"decision": "approve", "reason": "old form"}),
+            (PRE_TOOL_USE, {**deny_answer("new form"), "decision": "block", "reason": "old form"}),
+            (PRE_TOOL_USE, deny_answer("   ")),
+            (PRE_TOOL_USE, {"hookSpecificOutput": {"hookEventName": PRE_TOOL_USE, "updatedInput": {}}}),
+            (PRE_TOOL_USE, {"hookSpecificOutput": {"hookEventName": PRE_TOOL_USE, "permissionDecision": "deny"}}),
+            (PRE_TOOL_USE, {"hookSpecificOutput": {"hookEventName": PRE_TOOL_USE, "permissionDecision": "defer"}}),
+            (PRE_TOOL_USE, {"hookSpecificOutput": {"hookEventName": PRE_TOOL_USE, "permissionDecisionReason": "x"}}),
+            (PRE_TOOL_USE, {"hookSpecificOutput": {"hookEventName": POST_TOOL_USE, "additionalContext": "x"}}),
+            (POST_TOOL_USE, {"decision": "block", "reason": "  "}),
+            (POST_TOOL_USE, {"decision": "approve", "reason": "x"}),
+            (POST_TOOL_USE, {"reason": "no decision"}),
+            ("Stop", {"hookSpecificOutput": {"hookEventName": "Stop", "additionalContext": "x"}}),
+            ("Notification", {"systemMessage": "x"}),
+        )
+
+        for event, answer in cases:
+            with self.subTest(event=event, answer=answer), self.assertRaises(ValueError):
+                self.protocol.write_output(event, answer)
+        wrong_types: tuple[dict[str, Any], ...] = (
+            {"hookSpecificOutput": "deny"},
+            {"hookSpecificOutput": {"hookEventName": PRE_TOOL_USE, "additionalContext": 42}},
+            {"systemMessage": {}},
+            {"decision": "block", "reason": ["why"]},
+        )
+
+        for answer in wrong_types:
+            with self.subTest(answer=answer), self.assertRaises(TypeError):
+                self.protocol.write_output(PRE_TOOL_USE, answer)
+
+
 class PrintAnswerTest(unittest.TestCase):
     def test_an_answer_is_printed_as_json_and_no_answer_prints_nothing(self) -> None:
         answer = {"hookSpecificOutput": {"hookEventName": SESSION_START, "additionalContext": "note"}}
@@ -272,6 +485,23 @@ class HookAnswerTest(unittest.TestCase):
                     answered.add(script)
         self.assertEqual(set(ANSWERING_INPUTS) - answered, set(), "these hooks gave no answer")
 
+    def test_every_answering_hook_answers_codex_in_its_form(self) -> None:
+        """Codex gets the answer Claude Code gets, as its protocol writes it, in fields Codex takes."""
+        codex = tool_protocol.select_protocol(CODEX_ARGUMENTS)
+
+        for script, event in list_hook_runs():
+            hook_input = ANSWERING_INPUTS[script](self._root) if script in ANSWERING_INPUTS else {}
+
+            if hook_input.get(EVENT_KEY) == event:
+                with self.subTest(script=script, event=event):
+                    claude_answer = self._run(script, event, [])
+                    codex_answer = self._run(script, event, CODEX_ARGUMENTS)
+                    written = codex.write_output(event, json.loads(claude_answer.stdout))
+                    answer = json.loads(codex_answer.stdout)
+
+                    self.assertEqual((codex_answer.exit_code, answer), (claude_answer.exit_code, written))
+                    self.assertTrue(is_codex_answer(event, answer), answer)
+
     def test_every_answering_hook_is_registered(self) -> None:
         self.assertLessEqual(set(ANSWERING_INPUTS), {script for script, _ in list_hook_runs()})
 
@@ -324,6 +554,32 @@ class HookAnswerTest(unittest.TestCase):
         paths = [path for path in self._root.rglob("*") if path.is_file() and not _is_cache(path)]
 
         return tuple(sorted(str(path.relative_to(self._root)) for path in paths))
+
+
+def deny_answer(reason: str) -> dict[str, Any]:
+    payload = {"hookEventName": PRE_TOOL_USE, "permissionDecision": "deny", "permissionDecisionReason": reason}
+
+    return {"hookSpecificOutput": payload}
+
+
+def is_codex_answer(event: str, answer: dict[str, Any]) -> bool:
+    """Whether an answer holds only fields and values Codex 0.163.0 takes for the event, read from its schemas."""
+    fields, specific_fields = CODEX_ANSWER_FIELDS[event]
+    specific = answer.get("hookSpecificOutput", {})
+    decision = answer.get("decision")
+    permission = specific.get("permissionDecision")
+    texts = [value for key, value in (*answer.items(), *specific.items()) if key in CODEX_TEXT_FIELDS]
+
+    return (
+        set(answer) <= fields
+        and all(isinstance(text, str) for text in texts)
+        and set(specific) <= specific_fields
+        and specific.get("hookEventName", event) == event
+        and decision in (None, "block")
+        and (decision is None or bool(str(answer.get("reason", "")).strip()))
+        and permission in (None, "deny")
+        and (permission is None or bool(str(specific.get("permissionDecisionReason", "")).strip()))
+    )
 
 
 def _is_cache(path: Path) -> bool:

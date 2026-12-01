@@ -567,10 +567,13 @@
         "PostToolUse"
       ],
       "inputs": [
-        "tool_input.file_path"
+        "cwd",
+        "tool_input.command",
+        "tool_input.file_path",
+        "tool_name"
       ],
       "environment": [],
-      "state": "Reads the report just written.",
+      "state": "Reads each report just written, by a file tool or a patch.",
       "on_failure": {
         "PostToolUse": "own error: prints it and exits 0; failed run: default"
       }

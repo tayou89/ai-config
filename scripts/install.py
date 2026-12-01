@@ -112,6 +112,7 @@ EXECUTE_BITS = stat.S_IXUSR | stat.S_IXGRP | stat.S_IXOTH
 # Installed in this order, each script after the scripts it imports, so a hook that starts while an install is copying
 # finds the modules it needs at least as new as itself; tests/test_install.py keeps the order.
 RUNTIME_SCRIPTS = (
+    "patch_files.py",
     "tool_protocol.py",
     "hook_failure.py",
     "back-reference-hook.py",

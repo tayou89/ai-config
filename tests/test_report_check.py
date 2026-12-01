@@ -417,6 +417,34 @@ class ReportCheckHookTest(unittest.TestCase):
         self.assertIn("[history]", context)
         self.assertEqual(output["hookSpecificOutput"]["hookEventName"] if output else None, "PostToolUse")
 
+    def test_each_report_a_patch_leaves_written_gets_its_notice(self) -> None:
+        self._write("old.md", BAD_REPORT)
+        self._write("gone.md", BAD_REPORT)
+        self._write("good.md", GOOD_REPORT)
+        (self.folder / "moved.md").write_text(BAD_REPORT, encoding="utf-8")
+        patch = (
+            "*** Begin Patch\n*** Update File: old.md\n*** Move to: moved.md\n-x\n+y\n*** Delete File: gone.md\n"
+            "*** Update File: good.md\n-x\n+y\n*** End Patch"
+        )
+        hook_input = {"tool_name": "apply_patch", "tool_input": {"command": patch}, "cwd": str(self.folder)}
+        output = report_check_hook.make_output(hook_input)
+        context = output["hookSpecificOutput"]["additionalContext"] if output else ""
+
+        self.assertTrue(context.startswith("[REPORT CHECK] moved.md: "), context)
+        self.assertNotIn("gone.md", context)
+        self.assertNotIn("good.md", context)
+        self.assertEqual(context.count("[REPORT CHECK]"), 1)
+
+    def test_a_report_a_shell_patch_program_writes_gets_its_notice(self) -> None:
+        """Codex may run apply_patch as a program of a shell line rather than as its patch tool."""
+        self._write("old.md", BAD_REPORT)
+        command = "apply_patch <<'EOF'\n*** Begin Patch\n*** Update File: old.md\n-x\n+y\n*** End Patch\nEOF\necho done"
+        hook_input = {"tool_name": "Bash", "tool_input": {"command": command}, "cwd": str(self.folder)}
+        output = report_check_hook.make_output(hook_input)
+        context = output["hookSpecificOutput"]["additionalContext"] if output else ""
+
+        self.assertTrue(context.startswith("[REPORT CHECK] old.md: "), context)
+
     def test_a_shortening_table_notice_points_to_rule_writing(self) -> None:
         report = self._write("merge.md", make_shortening_report(BATCH_TWO_DRAFT_ROWS, count=3))
         output = report_check_hook.make_output({"tool_input": {"file_path": str(report)}})

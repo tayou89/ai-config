@@ -1,7 +1,9 @@
 #!/usr/bin/env python3
 """Notice the shape problems of a report right after it is written to a notes folder.
 
-A PostToolUse hook on Edit and Write. When the written file is a Markdown
+A PostToolUse hook on Edit and Write, and on Codex's apply_patch and the shell
+lines that run a patch program, whose patch may write several files. When a
+written file is a Markdown
 report in a project notes folder or in a session folder of the app's notes
 folder (not an index), it
 runs the checks in `report_check.py` and, if any finds a problem, adds a
@@ -17,10 +19,14 @@ from pathlib import Path
 from typing import Any
 
 from report_check import INDEX_FILE_NAME, check_report, format_findings, is_notes_report
+from tool_calls import list_patch_results
 from tool_protocol import print_answer, select_protocol
 
+_TOOL_NAME_KEY = "tool_name"
 _TOOL_INPUT_KEY = "tool_input"
 _FILE_PATH_KEY = "file_path"
+_CWD_KEY = "cwd"
+_NOTICE_SEPARATOR = "\n"
 _HOOK_OUTPUT_KEY = "hookSpecificOutput"
 _HOOK_EVENT_KEY = "hookEventName"
 _CONTEXT_KEY = "additionalContext"
@@ -42,16 +48,34 @@ def main() -> int:
 
 
 def make_output(hook_input: dict[str, Any]) -> dict[str, Any] | None:
-    file_path = str((hook_input.get(_TOOL_INPUT_KEY) or {}).get(_FILE_PATH_KEY) or "")
-    path = Path(file_path).expanduser()
-    is_report = bool(file_path) and is_notes_report(file_path) and path.name != INDEX_FILE_NAME and path.is_file()
-    findings = check_report(path.read_text(encoding=_ENCODING)) if is_report else []
+    notices = [notice for file_path in _list_written_files(hook_input) for notice in _make_report_notices(file_path)]
 
-    if findings:
-        notice = _NOTICE.format(findings=format_findings(path.name, findings))
-        return {_HOOK_OUTPUT_KEY: {_HOOK_EVENT_KEY: _POST_TOOL_USE, _CONTEXT_KEY: notice}}
+    if notices:
+        return {_HOOK_OUTPUT_KEY: {_HOOK_EVENT_KEY: _POST_TOOL_USE, _CONTEXT_KEY: _NOTICE_SEPARATOR.join(notices)}}
     else:
         return None
+
+
+def _list_written_files(hook_input: dict[str, Any]) -> list[str]:
+    """A file tool's file, or each file a patch leaves written, from the patch tool or a patch program a shell line
+    runs, placed in its call's folder; a deleted file has none."""
+    tool_name = str(hook_input.get(_TOOL_NAME_KEY) or "")
+    tool_input = hook_input.get(_TOOL_INPUT_KEY) or {}
+    file_path = str(tool_input.get(_FILE_PATH_KEY) or "")
+    cwd = hook_input.get(_CWD_KEY)
+
+    if file_path:
+        return [file_path]
+    else:
+        return list_patch_results(tool_name, tool_input, cwd if isinstance(cwd, str) else None)
+
+
+def _make_report_notices(file_path: str) -> list[str]:
+    path = Path(file_path).expanduser()
+    is_report = is_notes_report(file_path) and path.name != INDEX_FILE_NAME and path.is_file()
+    findings = check_report(path.read_text(encoding=_ENCODING)) if is_report else []
+
+    return [_NOTICE.format(findings=format_findings(path.name, findings))] if findings else []
 
 
 if __name__ == "__main__":

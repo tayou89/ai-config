@@ -25,6 +25,8 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Callable, Optional, TypeVar, Union
 
+from patch_files import PATCH_PROGRAMS, PatchError, PatchFile, read_patch
+
 _Value = TypeVar("_Value")
 
 
@@ -45,6 +47,7 @@ FORWARDED_MARK = "\x0e"
 DYNAMIC_PLACEHOLDER = "${...}"
 UNKNOWN_TEXT_START = "$"
 HEREDOC_SUBSTITUTION_STARTS = ("$(", "`")
+_HEREDOC_EXPANSION_MARKS = ("$", "`", "\\")
 VARIABLE_NAME_PATTERN = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
 LOOP_KEYWORDS = frozenset({"for", "select"})
 CURRENT_SHELL_PIPE_SHELLS = frozenset({"zsh", "ksh"})
@@ -75,6 +78,11 @@ DUPLICATION_OPERATOR = ">&"
 DUPLICATION_TARGET_PATTERN = re.compile(r"\d+-?|-")
 NULL_DEVICE_TARGETS = frozenset({"/dev/null", "/dev/stdout", "/dev/stderr"})
 HERE_STRING_OPERATOR = "<<<"
+_PATCH_PROGRAM_WORDS = 2
+_UNREAD_PATCH_ERROR = (
+    "the patch reaches apply_patch from a file, another program, an unquoted here-document the shell expands, or"
+    " words known only when the line runs"
+)
 NAME_PATTERN = re.compile(r"[A-Za-z_][A-Za-z0-9_]*")
 SPECIAL_PARAMETER_CHARACTERS = frozenset("0123456789@*#?$!-")
 POSITIONAL_FIRST_CHARACTERS = frozenset("123456789@*#")
@@ -657,6 +665,11 @@ class CommandCall:
     wrappers, with an empty text for any other program's output; a
     redirection target is "" when the line gives none, and `hides_stdin`
     says part of that text is known only when the line runs.
+    `approximates_stdin` says part of it is only close to what the program
+    gets: echo and printf words joined without their formats or escapes, a
+    file cat sends as it is before the line runs, or an unquoted
+    here-document holding a `$`, a backquote, or a backslash, whose
+    expansion the reader may not repeat exactly.
     `input_files` holds the files its `<` redirections feed to its input.
     `dynamic_words` and `dynamic_write_targets` hold the positions in
     `argv` and `write_targets` of words known only when the line runs
@@ -683,6 +696,7 @@ class CommandCall:
     input_files: list[str] = field(default_factory=list)
     stdin_texts: list[str] = field(default_factory=list)
     hides_stdin: bool = False
+    approximates_stdin: bool = False
     dynamic_words: frozenset[int] = frozenset()
     dynamic_write_targets: frozenset[int] = frozenset()
     rereads_text: bool = False
@@ -704,8 +718,29 @@ class CommandCall:
         return any(part.startswith(SCRIPT_ORIGIN_PREFIX) for part in self.origin.split(ORIGIN_SEPARATOR))
 
     def list_written_files(self) -> list[str]:
-        """The files the call writes: its redirections, the operands of `tee`, and the files in-place editors edit."""
-        return [*self.write_targets, *(self.argv[index] for index in self._list_written_word_indices())]
+        """The files the call writes: its redirections, the operands of `tee`, the files in-place editors edit, and
+        the files an `apply_patch` program's patch changes."""
+        return [
+            *self.write_targets,
+            *(self.argv[index] for index in self._list_written_word_indices()),
+            *(path for patch_file in self.read_patch_files() for path in patch_file.list_paths()),
+        ]
+
+    def read_patch_files(self) -> list[PatchFile]:
+        """The files an `apply_patch` program changes, read from its one word or the text fed to its input; a call with
+        more words writes nothing, since the program refuses it (Codex 0.163.0 standalone_executable.rs). A word known
+        only when the line runs, words the line does not show, as `xargs` adds, and a patch fed from a file, another
+        program, or text the shell expands raise PatchError, since the program may get another patch or another count
+        of words, so a check refuses what it cannot read."""
+        program = os.path.basename(self.argv[0]) if self.argv else ""
+        is_patch_program = program in PATCH_PROGRAMS
+
+        if is_patch_program and (self.unknown_arguments or bool(self.dynamic_words)):
+            raise PatchError(_UNREAD_PATCH_ERROR)
+        elif is_patch_program and len(self.argv) <= _PATCH_PROGRAM_WORDS:
+            return read_patch(self._read_patch_text())
+        else:
+            return []
 
     def is_dynamic_word(self, index: int) -> bool:
         return index in self.dynamic_words
@@ -717,6 +752,17 @@ class CommandCall:
         dynamic_targets = (self.write_targets[index] for index in self.dynamic_write_targets)
 
         return text in {*dynamic_words, *dynamic_targets}
+
+    def _read_patch_text(self) -> str:
+        if len(self.argv) == _PATCH_PROGRAM_WORDS:
+            return self.argv[1]
+        elif len(self.stdin_texts) == 1 and self._feeds_exact_text():
+            return self.stdin_texts[0]
+        else:
+            raise PatchError(_UNREAD_PATCH_ERROR)
+
+    def _feeds_exact_text(self) -> bool:
+        return not self.hides_stdin and not self.approximates_stdin and not self.input_files
 
     def _list_written_word_indices(self) -> list[int]:
         """The positions in `argv` of the files the program writes: `tee` operands and the files edited in place."""
@@ -822,7 +868,8 @@ class _Argument:
     """`count_known`: the word stands for exactly one word, so the words after it keep their positions. `attributed`:
     a declaration such as `local -l` or `integer` gave the variable an attribute that changes the text later
     assignments give it, so those are known only when the line runs. `forwarded`: the text came, at least in part,
-    from `$1`, `"$@"`, or `$*`, so one word written in the line may reach several calls this way."""
+    from `$1`, `"$@"`, or `$*`, so one word written in the line may reach several calls this way. `approximate`: the
+    text fed to a program's input is only close to what it gets, as `CommandCall.approximates_stdin` describes."""
 
     text: str
     quoted: bool
@@ -831,6 +878,7 @@ class _Argument:
     count_known: bool = True
     attributed: bool = False
     forwarded: bool = False
+    approximate: bool = False
 
 
 @dataclass
@@ -3048,20 +3096,24 @@ class CommandExpander:
         else:
             resolved = _make_resolved_argument(self._substitute_variables(word.text, state, False), True, "")
             substitutes = any(start in word.text for start in HEREDOC_SUBSTITUTION_STARTS)
+            approximates = any(mark in word.text for mark in _HEREDOC_EXPANSION_MARKS)
 
-            return dataclasses.replace(resolved, dynamic=resolved.dynamic or substitutes)
+            return dataclasses.replace(resolved, dynamic=resolved.dynamic or substitutes, approximate=approximates)
 
     def _read_piped_output(self, source: SimpleCommand, state: _ExpansionState) -> list[_Argument]:
         """What echo, printf, or cat sends down the pipe; a file that cannot be read, and any other program's output,
-        count as text known only when the line runs."""
+        count as text known only when the line runs. A cat without files sends its own input, which the receiver
+        already gets, and one given options sends it changed, as `cat -n` numbers its lines, so only approximately."""
         arguments = [self._resolve_word(word, state) for word in source.words]
         name = os.path.basename(arguments[0].text) if arguments else ""
         operands = [argument for argument in arguments[1:] if not _is_option(argument.text)]
 
-        if name in PIPE_TEXT_COMMANDS:
+        if name in PIPE_FILE_COMMANDS and not operands and len(arguments) > 1:
+            return [_Argument("", False, False, "", approximate=True)]
+        elif name in PIPE_TEXT_COMMANDS:
             text = " ".join(operand.text for operand in operands)
 
-            return [_Argument(text, False, any(operand.dynamic for operand in operands), "")]
+            return [_Argument(text, False, any(operand.dynamic for operand in operands), "", approximate=True)]
         elif name in PIPE_FILE_COMMANDS:
             return [self._read_piped_file(operand, state) for operand in operands]
         else:
@@ -3073,7 +3125,7 @@ class CommandExpander:
         path = join_directory(state.cwd, operand.text)
         content = None if operand.dynamic or path is None else self._read_text_file(path)
 
-        return _Argument(content or "", False, not content, "")
+        return _Argument(content or "", False, not content, "", approximate=True)
 
     def _find_git_alias(
         self,
@@ -3166,6 +3218,7 @@ class CommandExpander:
             origin=state.origin,
             stdin_texts=[text.text for text in stdin_texts],
             hides_stdin=any(text.dynamic for text in stdin_texts),
+            approximates_stdin=any(text.approximate for text in stdin_texts),
             dynamic_words=frozenset(index for index, argument in enumerate(arguments) if argument.dynamic),
             forwarded_words=frozenset(index for index, argument in enumerate(arguments) if argument.forwarded),
             cwd_candidates=state.cwd_candidates if state.cwd is None else (),

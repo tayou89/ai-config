@@ -64,6 +64,7 @@ class GuardRunTest(unittest.TestCase):
             capture_output=True,
             text=True,
             env=environment,
+            cwd=self.work,
             check=False,
         )
 
@@ -140,6 +141,23 @@ class GuardRunTest(unittest.TestCase):
             ("Bash", {"command": f"cat > source.py <<'EOF'\nPATTERN = {MARK}\nEOF"}),
             ("Bash", {"command": f"printf '%s\\n' 'PATTERN = {MARK}' > source.py"}),
             ("Bash", {"command": f"echo '{MARK}' | tee source.py"}),
+            ("apply_patch", {"command": f"*** Begin Patch\n*** Add File: new.py\n+PATTERN = {MARK}\n*** End Patch"}),
+            (
+                "apply_patch",
+                {
+                    "command": f"*** Begin Patch\n*** Update File: source.py\n-PATTERN = 1\n+PATTERN = {MARK}\n*** End Patch"
+                },
+            ),
+            (
+                "Bash",
+                {"command": f"apply_patch <<'EOF'\n*** Begin Patch\n*** Add File: new.py\n+{MARK}\n*** End Patch\nEOF"},
+            ),
+            (
+                "Bash",
+                {
+                    "command": f"cd sub && apply_patch <<'EOF'\n*** Begin Patch\n*** Add File: n.py\n+{MARK}\n*** End Patch\nEOF"
+                },
+            ),
         ]
 
         source.write_text("PATTERN = 1\n", encoding=ENCODING)
@@ -157,12 +175,34 @@ class GuardRunTest(unittest.TestCase):
             ("Edit", {"file_path": str(source), "old_string": kept, "new_string": f"{kept}  # kept"}),
             ("Bash", {"command": f"grep -n '{MARK}' notes.txt > hits.txt"}),
             ("Bash", {"command": f"echo '{MARK}'"}),
+            (
+                "apply_patch",
+                {"command": f"*** Begin Patch\n*** Update File: source.py\n {kept}\n+OTHER = 2\n*** End Patch"},
+            ),
+            ("apply_patch", {"command": f"*** Begin Patch\n*** Add File: source.py\n+{kept}\n*** End Patch"}),
+            ("apply_patch", {"command": "*** Begin Patch\n*** Delete File: source.py\n*** End Patch"}),
+            (
+                "apply_patch",
+                {
+                    "command": f"*** Begin Patch\n*** Update File: source.py\n*** Move to: moved.py\n {kept}\n*** End Patch"
+                },
+            ),
         ]
 
         source.write_text(f"{kept}\n", encoding=ENCODING)
         for tool_name, tool_input in cases:
             with self.subTest(tool=tool_name, tool_input=tool_input):
                 self.assertIsNone(self.judge(tool_name, tool_input))
+
+    def test_a_patch_in_a_folder_only_the_run_decides_is_not_judged_by_the_hook_s_own_folder(self) -> None:
+        """The hook runs in the session's folder, whose source.py keeps the mark; after `cd "$UNSET"` the patch may
+        replace another source.py that holds none (review of the code, 2026-12-01)."""
+        kept = f"PATTERN = {MARK}"
+        patch = f"*** Begin Patch\n*** Add File: source.py\n+{kept}\n*** End Patch"
+        command = f"cd \"$SECRET_TEST_UNSET_FOLDER\"; apply_patch '{patch}'"
+
+        (self.work / "source.py").write_text(f"{kept}\n", encoding=ENCODING)
+        self.assertEqual(self.judge("Bash", {"command": command}), DENY)
 
     def test_the_mark_refusal_names_the_file_and_the_safe_edit(self) -> None:
         tool_input = {"file_path": str(self.work / "new.py"), "content": MARK}
@@ -173,6 +213,17 @@ class GuardRunTest(unittest.TestCase):
         self.assertEqual(code, 0)
         self.assertIn("new.py would get 1 masking mark(s)", reason)
         self.assertIn("edit() in a script", reason)
+
+    def test_a_patch_s_mark_refusal_names_the_file_it_leaves_written(self) -> None:
+        patch = (
+            f"*** Begin Patch\n*** Update File: notes.txt\n*** Move to: moved.txt\n-plain words\n+{MARK}\n*** End Patch"
+        )
+        hook_input = {"hook_event_name": PRE_TOOL_USE, "tool_name": "apply_patch", "tool_input": {"command": patch}}
+        code, output, _stderr = self.run_hook(hook_input)
+        reason = output[OUTPUT_KEY]["permissionDecisionReason"] if output else ""
+
+        self.assertEqual(code, 0)
+        self.assertIn(f"{self.work / 'moved.txt'} would get 1 masking mark(s)", reason)
 
     def test_the_refusal_names_the_file_and_the_masked_reader(self) -> None:
         tool_input = {"file_path": str(self.work / ".env")}
