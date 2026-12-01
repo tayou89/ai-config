@@ -40,11 +40,7 @@ _NOTICE_PREFIX = "[PAST ANSWERS]"
 _CHANNEL_DIALOG = "question dialog"
 _CHANNEL_BOX = "next-step box"
 _CHANNEL_CLOSING = "closing message"
-_MINIMUM_SCORE = 3
-_SHOWN_LIMIT = 3
-_SHOWN_TEXT_LIMIT = 240
 _CLOSING_TAIL_LIMIT = 900
-_MACHINE_PREFIXES = ("<", "[STARTED", "Background (from", "Caveat:")
 _QUESTION_PATTERN = re.compile(r"\?|까요|주세요|주십시오|할지|실지")
 _PARAGRAPH_BREAK = re.compile(r"\n\s*\n")
 
@@ -75,14 +71,15 @@ def _make_output(hook_input: dict[str, Any]) -> dict[str, Any] | None:
 
 
 def _check_recorded_decision(question: str, session: str) -> dict[str, Any] | None:
-    search = question_log.find_matches(question, _MINIMUM_SCORE, _SHOWN_LIMIT)
+    search = question_log.find_matches(question, question_log.CONTEXT_MINIMUM_SCORE, question_log.CONTEXT_LIMIT)
     decisions = [match for match in search.matches if match.source == question_log.SOURCE_DECISION]
 
     if question.strip() and decisions and question_log.mark_checked(session, question_log.make_question_key(question)):
         reason = (
             f"{_NOTICE_PREFIX} The user already answered a question like this; read the recorded answer below "
             "and ask only what it does not cover (a different target, cost, audience, or effect, or a withdrawal). "
-            "Asking the same question again goes through.\n" + _format_matches(decisions, search.failures)
+            "Asking the same question again goes through.\n"
+            + question_log.format_matches(decisions, search.failures, question_log.CONTEXT_TEXT_LIMIT)
         )
 
         return {
@@ -119,7 +116,7 @@ def _record_closing_question(message: str, session: str, transcript: str) -> Non
 
 
 def _record_user_input(prompt: str, session: str) -> dict[str, Any] | None:
-    if prompt.strip() and not prompt.lstrip().startswith(_MACHINE_PREFIXES):
+    if question_log.is_human_text(prompt):
         context = _make_context(prompt)
 
         question_log.add_input(session, prompt)
@@ -129,31 +126,22 @@ def _record_user_input(prompt: str, session: str) -> dict[str, Any] | None:
 
 
 def _make_context(text: str) -> dict[str, Any] | None:
-    search = question_log.find_matches(text, _MINIMUM_SCORE, _SHOWN_LIMIT)
+    search = question_log.find_matches(text, question_log.CONTEXT_MINIMUM_SCORE, question_log.CONTEXT_LIMIT)
 
     if search.matches or search.failures:
         context = (
             f"{_NOTICE_PREFIX} Past answers that share words with this: an observation pairs a question with the "
             "next input and is unconfirmed until its source is read.\n"
-            + _format_matches(search.matches, search.failures)
+            + question_log.format_matches(
+                search.matches,
+                search.failures,
+                question_log.CONTEXT_TEXT_LIMIT,
+            )
         )
 
         return {_HOOK_OUTPUT_KEY: {_HOOK_EVENT_KEY: _USER_PROMPT_SUBMIT, "additionalContext": context}}
     else:
         return None
-
-
-def _format_matches(matches: list[question_log.Match], failures: list[str]) -> str:
-    lines = [
-        f"- {match.source}, {match.date or 'undated'}: {match.terms} "
-        f"{question_log.mask_secrets(match.text)[:_SHOWN_TEXT_LIMIT]} ({match.place})"
-        for match in matches
-    ]
-    incomplete = (
-        [f"- search incomplete, so a missing answer is not no answer: {'; '.join(failures)}"] if failures else []
-    )
-
-    return "\n".join([*lines, *incomplete])
 
 
 def _read_question(hook_input: dict[str, Any]) -> str:
