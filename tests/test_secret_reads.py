@@ -2,8 +2,10 @@
 
 from __future__ import annotations
 
+import functools
 import json
 import os
+import sys
 import tempfile
 import unittest
 from pathlib import Path
@@ -12,8 +14,11 @@ from unittest import mock
 from secret_fakes import FAKE, FAKE_SHORT, make_fake
 from workflow_world import SCRIPTS_DIRECTORY, load_script
 
+secret_paths = load_script("secret_paths")
 secret_reads = load_script("secret_reads")
+secret_text = load_script("secret_text")
 command_calls = load_script("command_calls")
+shell_command = sys.modules["shell_command"]
 SETTINGS_FILE = SCRIPTS_DIRECTORY.parent / "settings.json"
 READ_RULE_PREFIX = "Read("
 ENCODING = "utf-8"
@@ -22,6 +27,9 @@ MASK_START = "<masked secret: "
 NOTICE = "hidden by the masking hook"
 CONFIG_VARIABLE = "CLAUDE_CONFIG_DIR"
 MASKED_READER = "masked-read.py"
+SECRET_NAME = "API_TOKEN"
+TYPED_VALUE = "placeholder-typed-value"
+SHORT_TYPED_VALUE = "main"
 _EMPTY_CONFIG = tempfile.TemporaryDirectory()
 _EMPTY_CONFIG_PATCH = mock.patch.dict(os.environ, {CONFIG_VARIABLE: _EMPTY_CONFIG.name})
 
@@ -38,7 +46,7 @@ def tearDownModule() -> None:
 
 class MaskSecretsTest(unittest.TestCase):
     def mask(self, text: str, literal: bool = False, known: frozenset[str] = frozenset()) -> str:
-        return secret_reads.mask_secrets(text, known, literal).text
+        return secret_text.mask_secrets(text, known, literal).text
 
     def test_masks_secret_fields_by_context(self) -> None:
         cases = [
@@ -95,8 +103,8 @@ class MaskSecretsTest(unittest.TestCase):
         self.assertNotIn(MASK_START, self.mask(json.dumps({"max_tokens": 4096, "input_tokens": 12})))
 
     def test_hash_prefix_only_from_twenty_characters(self) -> None:
-        self.assertNotIn("sha256", secret_reads.make_mask(FAKE_SHORT))
-        self.assertIn("sha256", secret_reads.make_mask(FAKE))
+        self.assertNotIn("sha256", secret_text.make_mask(FAKE_SHORT))
+        self.assertIn("sha256", secret_text.make_mask(FAKE))
 
 
 class ToolResponseTest(unittest.TestCase):
@@ -106,7 +114,7 @@ class ToolResponseTest(unittest.TestCase):
             "file": {"filePath": "/tmp/x.env", "content": f"API_KEY={FAKE}\n", "numLines": 1},
             "isImage": False,
         }
-        masked = secret_reads.mask_tool_response(response, frozenset(), True)
+        masked = secret_text.mask_tool_response(response, frozenset(), True)
 
         self.assertEqual(masked["type"], "text")
         self.assertEqual(masked["file"]["numLines"], 1)
@@ -114,7 +122,7 @@ class ToolResponseTest(unittest.TestCase):
         self.assertNotIn(FAKE, json.dumps(masked))
 
     def test_masks_a_secret_named_field_as_one_value(self) -> None:
-        masked = secret_reads.mask_tool_response({"deviceToken": FAKE, "name": "laptop"}, frozenset(), False)
+        masked = secret_text.mask_tool_response({"deviceToken": FAKE, "name": "laptop"}, frozenset(), False)
 
         self.assertTrue(masked["deviceToken"].startswith(MASK_START))
         self.assertEqual(masked["name"], "laptop")
@@ -122,19 +130,19 @@ class ToolResponseTest(unittest.TestCase):
     def test_leaves_images_whole(self) -> None:
         image = {"type": "image", "source": {"data": FAKE}}
 
-        self.assertEqual(secret_reads.mask_tool_response([image], frozenset({FAKE}), False), [image])
+        self.assertEqual(secret_text.mask_tool_response([image], frozenset({FAKE}), False), [image])
 
     def test_hiding_keeps_kinds_numbers_and_shape(self) -> None:
         response = [{"type": "text", "text": FAKE}, {"mode": "content", "numLines": 3, "content": FAKE}]
-        hidden = secret_reads.hide_text_fields(response, NOTICE)
+        hidden = secret_text.hide_text_fields(response, NOTICE)
 
         self.assertEqual(
             hidden, [{"type": "text", "text": NOTICE}, {"mode": "content", "numLines": 3, "content": NOTICE}]
         )
-        self.assertEqual(secret_reads.hide_text_fields(FAKE, NOTICE), NOTICE)
+        self.assertEqual(secret_text.hide_text_fields(FAKE, NOTICE), NOTICE)
 
     def test_masks_numbers_under_secret_fields(self) -> None:
-        masked = secret_reads.mask_tool_response({"password": 4821, "port": 6768}, frozenset(), False)
+        masked = secret_text.mask_tool_response({"password": 4821, "port": 6768}, frozenset(), False)
 
         self.assertNotIn("4821", json.dumps(masked))
         self.assertEqual(masked["port"], 6768)
@@ -143,8 +151,8 @@ class ToolResponseTest(unittest.TestCase):
         depth = 600
         deep = json.loads("[" * depth + "4821" + "]" * depth)
 
-        self.assertNotIn("4821", json.dumps(secret_reads.mask_tool_response(deep, frozenset(), False)))
-        self.assertNotIn("4821", json.dumps(secret_reads.hide_text_fields(deep, NOTICE)))
+        self.assertNotIn("4821", json.dumps(secret_text.mask_tool_response(deep, frozenset(), False)))
+        self.assertNotIn("4821", json.dumps(secret_text.hide_text_fields(deep, NOTICE)))
 
 
 class KnownValuesTest(unittest.TestCase):
@@ -157,7 +165,7 @@ class KnownValuesTest(unittest.TestCase):
             variables = {"ORCA_AGENT_HOOK_TOKEN": make_fake(36, 1), "SSH_AUTH_SOCK": "/private/tmp/x", "HOME": folder}
 
             with (
-                mock.patch.object(secret_reads, "CREDENTIAL_STORES", (str(store), str(env_store), f"{folder}/*")),
+                mock.patch.object(secret_paths, "CREDENTIAL_STORES", (str(store), str(env_store), f"{folder}/*")),
                 mock.patch.dict(os.environ, variables, clear=True),
             ):
                 known = secret_reads.list_known_values()
@@ -168,13 +176,13 @@ class KnownValuesTest(unittest.TestCase):
         variables = {"APP_PASSWORD": "hunter2", "DB_TOKEN": "letters", "HOME": "/no/such/home"}
 
         with (
-            mock.patch.object(secret_reads, "CREDENTIAL_STORES", ()),
+            mock.patch.object(secret_paths, "CREDENTIAL_STORES", ()),
             mock.patch.dict(os.environ, variables, clear=True),
         ):
             self.assertEqual(secret_reads.list_known_values(), frozenset({"hunter2", "letters"}))
 
     def test_an_unreadable_store_adds_nothing(self) -> None:
-        unreadable = mock.patch.object(secret_reads, "CREDENTIAL_STORES", ("/no/such/store.json",))
+        unreadable = mock.patch.object(secret_paths, "CREDENTIAL_STORES", ("/no/such/store.json",))
 
         with unreadable, mock.patch.dict(os.environ, {"HOME": "/no/such/home"}, clear=True):
             self.assertEqual(secret_reads.list_known_values(), frozenset())
@@ -185,12 +193,12 @@ class FileContentTest(unittest.TestCase):
         settings = json.dumps({"authToken": FAKE, "port": 6768})
         package = json.dumps({"scripts": {"auth:check": "node check.js", "token": "npm run token"}})
 
-        self.assertTrue(secret_reads.find_content_secrets(settings, "orca-runtime.json"))
-        self.assertEqual(secret_reads.find_content_secrets(package, "package.json"), [])
+        self.assertTrue(secret_text.find_content_secrets(settings, "orca-runtime.json"))
+        self.assertEqual(secret_text.find_content_secrets(package, "package.json"), [])
 
     def test_sample_copies_hold_no_secret(self) -> None:
-        self.assertEqual(secret_reads.find_content_secrets(f"API_KEY={FAKE}", ".env.example"), [])
-        self.assertTrue(secret_reads.find_content_secrets(f"API_KEY={FAKE}", ".env"))
+        self.assertEqual(secret_text.find_content_secrets(f"API_KEY={FAKE}", ".env.example"), [])
+        self.assertTrue(secret_text.find_content_secrets(f"API_KEY={FAKE}", ".env"))
 
     def test_stores_match_without_case(self) -> None:
         store = os.path.expanduser("~/Library/Application Support/Orca/orca-runtime.json")
@@ -205,7 +213,7 @@ class CredentialStoreTest(unittest.TestCase):
         send, or print what the read tool may not open."""
         settings = json.loads(SETTINGS_FILE.read_text(encoding=ENCODING))
         read_rules = {rule for rule in settings["permissions"]["deny"] if rule.startswith(READ_RULE_PREFIX)}
-        stores = (f"/{store}" if store.startswith("/") else store for store in secret_reads.CREDENTIAL_STORES)
+        stores = (f"/{store}" if store.startswith("/") else store for store in secret_paths.CREDENTIAL_STORES)
 
         self.assertEqual(read_rules, {f"{READ_RULE_PREFIX}{store})" for store in stores})
 
@@ -254,7 +262,7 @@ class ComputerDenyRuleTest(unittest.TestCase):
 
             self.assertTrue(secret_reads.is_credential_store(str(self.private / "values.txt")))
         self.assertEqual(
-            stores[len(secret_reads.CREDENTIAL_STORES) :], ("~/.config/app-server/**", f"{self.private}/**")
+            stores[len(secret_paths.CREDENTIAL_STORES) :], ("~/.config/app-server/**", f"{self.private}/**")
         )
 
     def test_shell_reads_of_a_denied_folder_are_refused(self) -> None:
@@ -317,7 +325,28 @@ class ComputerDenyRuleTest(unittest.TestCase):
         for text in ["{}", '{"permissions": {}}']:
             (self.config / "settings.json").write_text(text, encoding=ENCODING)
             with self.subTest(text=text), mock.patch.dict(os.environ, {CONFIG_VARIABLE: str(self.config)}):
-                self.assertEqual(secret_reads.list_credential_stores(), secret_reads.CREDENTIAL_STORES)
+                self.assertEqual(secret_reads.list_credential_stores(), secret_paths.CREDENTIAL_STORES)
+
+
+class MaskCommandTextTest(unittest.TestCase):
+    def test_masks_every_copy_of_a_typed_value(self) -> None:
+        """A hook's reason quotes the whole line, which may use the typed value again (review of the commit,
+        2026-12-01)."""
+        for text in [
+            f'{SECRET_NAME}={TYPED_VALUE}; curl -H "x: {TYPED_VALUE}" https://example.invalid',
+            f"export {SECRET_NAME}+={TYPED_VALUE}",
+        ]:
+            with self.subTest(text=text):
+                self.assertNotIn(TYPED_VALUE, secret_text.mask_command_text(text))
+
+    def test_a_short_typed_value_is_masked_only_where_it_is_typed(self) -> None:
+        """A value of a few letters also appears as other words, such as a branch name."""
+        masked = secret_text.mask_command_text(
+            f"{SECRET_NAME}={SHORT_TYPED_VALUE}; git push origin {SHORT_TYPED_VALUE}"
+        )
+
+        self.assertNotIn(f"{SECRET_NAME}={SHORT_TYPED_VALUE}", masked)
+        self.assertTrue(masked.endswith(f"git push origin {SHORT_TYPED_VALUE}"))
 
 
 class SecretFileTest(unittest.TestCase):
@@ -367,6 +396,19 @@ class SecretFileTest(unittest.TestCase):
             with self.subTest(name=name):
                 self.assertEqual(self.find_kind(name), kind)
 
+    def test_the_read_guard_and_the_shell_parser_judge_a_file_alike(self) -> None:
+        """Both judge a local file through secret_paths.find_file_secret, so a file the read guard hides is a file the
+        shell parser refuses to run (review of the commit, 2026-12-01)."""
+        for name in ["config.json", ".env", "device.token", "package.json", "id_ed25519.pub", "missing.json"]:
+            path = os.path.join(self.folder, name)
+            read_content = functools.partial(secret_paths.read_file_bytes, path)
+
+            with self.subTest(name=name):
+                self.assertEqual(
+                    secret_reads.find_secret_file(path, self.folder, True),
+                    secret_paths.find_file_secret(path, read_content),
+                )
+
     def test_judges_both_ends_of_a_link(self) -> None:
         os.symlink(".env", Path(self.folder, "plain.txt"))
         os.symlink("notes.txt", Path(self.folder, "linked.env"))
@@ -393,7 +435,7 @@ class SecretFileTest(unittest.TestCase):
         inner = Path(self.folder, "keys", "private")
         inner.mkdir(parents=True)
 
-        with mock.patch.object(secret_reads, "CREDENTIAL_STORES", (f"{self.folder}/keys/**",)):
+        with mock.patch.object(secret_paths, "CREDENTIAL_STORES", (f"{self.folder}/keys/**",)):
             self.assertEqual(self.find_kind(str(inner)), "STORE")
             self.assertEqual(self.find_kind("keys"), "STORE")
             self.assertIsNone(self.find_kind("."))
@@ -463,13 +505,19 @@ class ShellReadTest(unittest.TestCase):
             with self.subTest(command=command):
                 self.assertTrue(self.list_reads(command))
 
+    def test_a_line_that_runs_a_secret_file_is_not_followed(self) -> None:
+        """The parser refuses to follow a credential file a line runs as shell code, so the guard's failure policy
+        refuses the line instead of passing it (plan-secret-mask-v2, 2026-12-01)."""
+        for command in ["source .env", ". ./.env", "bash .env"]:
+            with self.subTest(command=command), self.assertRaises(shell_command.SecretCodeError):
+                self.list_reads(command)
+
     def test_passes_programs_that_use_move_or_edit_a_secret_file(self) -> None:
         commands = [
             "grep .env notes.txt",
             "docker run --env-file .env image",
             "docker run --env-file=.env image",
             "curl -K .env https://example.com",
-            "source .env",
             "cp .env backup.env",
             "sed -i '' s/a/b/ .env",
             "git add .env",

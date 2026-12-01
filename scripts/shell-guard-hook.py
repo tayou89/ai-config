@@ -79,7 +79,7 @@ from typing import Any
 
 from commit_arguments import CommitArguments, CommitArgumentsError, parse_commit_arguments
 from folder_owner import find_linked_worktree
-from hook_failure import Check, Decision, FailurePolicy, Finding, judge_checks, run_hook
+from hook_failure import Check, Decision, FailurePolicy, Finding, judge_checks, make_decision, run_hook
 from secret_files import get_credential_reason, read_file_head
 from session_lineage import (
     find_brief_mark,
@@ -110,6 +110,7 @@ from shell_command import (
     UNKNOWN_TEXT_START,
     CommandCall,
     GitCommand,
+    SecretCodeError,
     expand_shell_command,
     find_script_index,
     is_gh_help_call,
@@ -568,9 +569,17 @@ def read_tool_command(payload: dict) -> tuple[str, str | None]:
 
 
 def decide(command: str, cwd: str | None, session_id: str | None = None) -> dict[str, Any] | None:
-    """Run each check on its own, so a check that fails gives its own answer and keeps the others' findings; an error
-    before them, such as a command too deep to follow, raises to the failure policy."""
-    calls = expand_command(command, cwd)
+    """An error before the checks, such as a command too deep to follow, raises to the failure policy, except a line
+    that runs a credential file or a secret-looking variable's value as code, which is refused with its own reason,
+    since the guard works as meant there (plan-secret-mask-v2, 2026-12-01)."""
+    try:
+        return _judge_calls(command, expand_command(command, cwd), session_id)
+    except SecretCodeError as error:
+        return make_decision(Decision.DENY, [str(error)])
+
+
+def _judge_calls(command: str, calls: list[CommandCall], session_id: str | None) -> dict[str, Any] | None:
+    """Run each check on its own, so a check that fails gives its own answer and keeps the others' findings."""
     git_commands = find_git_commands(calls)
     merge_calls = [call for call in calls if is_pull_request_merge(call)]
     git_environment = find_git_environment_names(calls)

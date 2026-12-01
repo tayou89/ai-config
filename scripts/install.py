@@ -137,6 +137,8 @@ RUNTIME_SCRIPTS = (
     "shell_command.py",
     "secret_files.py",
     "secret_reads.py",
+    "secret_paths.py",
+    "secret_text.py",
     "secret-read-guard-hook.py",
     "masked-read.py",
     "commit_arguments.py",

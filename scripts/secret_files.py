@@ -5,6 +5,9 @@ final staged set). Names that always hold secrets are matched by name;
 names that only sometimes do (.pem, .key, .json, registry configs) are
 matched only when their content carries a private key or a token.
 Example and template copies (.env.example, secrets.sample.json) pass.
+
+It also names the variables that hold secrets, for the shell parser, which never
+reads their values, and for the checks that mask tool results.
 """
 
 from __future__ import annotations
@@ -98,6 +101,12 @@ DIFF_ADDED_PREFIX = "+"
 DIFF_NEW_SIDE_PREFIX = "b/"
 DIFF_PATH_QUOTE = '"'
 DIFF_PATH_END = "\t"
+_SECRET_NAME_PARTS = frozenset(
+    {"TOKEN", "TOKENS", "SECRET", "SECRETS", "PASSWORD", "PASSWD", "CREDENTIAL", "CREDENTIALS", "AUTH"}
+)
+_SECRET_NAME_PAIRS = frozenset({("API", "KEY"), ("ACCESS", "KEY"), ("PRIVATE", "KEY")})
+_NAME_PART_SEPARATOR = "_"
+_VARIABLE_REFERENCE_PATTERN = re.compile(r"\$\{[#!]?([A-Za-z_][A-Za-z0-9_]*)|\$([A-Za-z_][A-Za-z0-9_]*)")
 
 
 def get_credential_reason(path: str, read_content: ContentReader) -> str | None:
@@ -167,6 +176,21 @@ def read_file_head(path: str) -> bytes | None:
             return handle.read(MAX_CONTENT_BYTES)
     except (FileNotFoundError, IsADirectoryError, NotADirectoryError):
         return None
+
+
+def is_secret_variable_name(name: str) -> bool:
+    parts = name.upper().split(_NAME_PART_SEPARATOR)
+
+    return bool(_SECRET_NAME_PARTS.intersection(parts)) or any(
+        tuple(parts[index : index + 2]) in _SECRET_NAME_PAIRS for index in range(len(parts) - 1)
+    )
+
+
+def names_secret_variable(text: str) -> bool:
+    """Whether a text refers to a secret-looking variable, as `$NAME`, `${NAME}`, `${#NAME}`, or `${!NAME}`."""
+    names = [match.group(1) or match.group(2) for match in _VARIABLE_REFERENCE_PATTERN.finditer(text)]
+
+    return any(map(is_secret_variable_name, names))
 
 
 def _find_content_reason(read_content: ContentReader, pattern: re.Pattern[bytes], reason: str) -> str | None:

@@ -25,6 +25,10 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Callable, Optional, TypeVar, Union
 
+from secret_files import is_secret_variable_name, names_secret_variable
+from secret_paths import find_file_secret
+from secret_text import list_assignment_spans
+
 _Value = TypeVar("_Value")
 
 
@@ -649,6 +653,9 @@ GH_SUBCOMMANDS: dict[tuple[str, ...], frozenset[str]] = {
     ("variable",): frozenset({"delete", "get", "list", "ls", "remove", "set"}),
     ("workflow",): frozenset({"disable", "enable", "list", "ls", "run", "view"}),
 }
+_CREDENTIAL_FILE_MESSAGE = "this line runs a credential file as shell code, which the hook cannot follow without showing its values; load it with the program's own option, such as node --env-file or uv run --env-file, or ask the user to run the line"
+_SECRET_CODE_MESSAGE = "this line runs a secret-looking variable's value as a command, a script, or math the shell reads again, which the hook cannot follow without showing the value; write the command out, or ask the user to run the line"
+_TEXT_ENCODING = "utf-8"
 
 
 class ExpansionLimitError(Exception):
@@ -657,6 +664,12 @@ class ExpansionLimitError(Exception):
 
 class GhAliasReadError(Exception):
     """Raised when gh's alias list cannot be read, so a gh call is not taken as running no alias."""
+
+
+class SecretCodeError(ExpansionLimitError):
+    """Raised when a line runs a credential file, or a secret-looking variable's value, as shell code: following it
+    would put the values in the calls a hook shows, so the line counts as one the hook cannot follow. The message
+    names no file or value, since a file's name may be built from a value."""
 
 
 @dataclass
@@ -894,7 +907,8 @@ class _Argument:
     makes bash read each value later assigned to the variable as math. `forwarded`: the text came, at least in part,
     from `$1`, `"$@"`, or `$*`, so one word written in the line may reach several calls this way. `split_apart`:
     bash split the word out of an unquoted variable's value, which zsh keeps whole. `reread_texts`: the texts a value
-    known only when the line runs may have, as the arms of an `if` give it, which the shell may read again."""
+    known only when the line runs may have, as the arms of an `if` give it, which the shell may read again.
+    `hides_credential`: the text is a credential file's, left unread, which no shell may be given to run."""
 
     text: str
     quoted: bool
@@ -906,6 +920,7 @@ class _Argument:
     forwarded: bool = False
     split_apart: bool = False
     reread_texts: tuple[str, ...] = ()
+    hides_credential: bool = False
 
 
 @dataclass
@@ -2582,6 +2597,7 @@ class CommandExpander:
     ) -> list[CommandCall]:
         name = arguments[0]
 
+        _check_script_word(name)
         if self._is_reserved(name, RESERVED_LEADING_WORDS) or self._is_reserved(name, RESERVED_CLOSING_WORDS):
             return self._expand_arguments(arguments[1:], assignments, stdin_texts, state)
         elif self._is_reserved(name, FUNCTION_KEYWORDS):
@@ -3037,11 +3053,13 @@ class CommandExpander:
         elif positional and not stdin_mode:
             script_state = child.bind_positional(_list_words_after(arguments, index + 1))
 
+            _check_script_word(positional[0])
             calls.extend(self._expand_script_file(positional[0].text, script_state, False))
         else:
             stdin_state = child.bind_positional(_list_words_after(arguments, index))
 
             for text in stdin_texts:
+                _check_shell_input(text)
                 calls.extend(self._expand_text(text.text, stdin_state))
         return calls
 
@@ -3074,6 +3092,7 @@ class CommandExpander:
         if len(arguments) > 1:
             read_file = functools.partial(self._expand_script_file, arguments[1].text, script_state, False)
 
+            _check_script_word(arguments[1])
             calls.extend(self._read_returning(read_file, script_state))
         state.take_folder(script_state)
         return calls
@@ -3411,12 +3430,15 @@ class CommandExpander:
 
     def _expand_script_file(self, path: str, state: _ExpansionState, executed_directly: bool) -> list[CommandCall]:
         """A file run directly runs in the shell its first line names, sh when it names none; a sourced one, or one a
-        shell is given, runs in that shell."""
+        shell is given, runs in that shell. A credential file is not followed, since its values would reach the calls a
+        hook shows (plan-secret-mask-v2, 2026-12-01)."""
         full_path = join_directory(state.cwd, path)
         content = (self._read_text_file(full_path) if full_path else None) or ""
         is_text = bool(content) and "\x00" not in content
 
-        if is_text and (not executed_directly or not content.startswith(SHEBANG) or _has_shell_shebang(content)):
+        if full_path and _is_credential_file(full_path, content):
+            raise SecretCodeError(_CREDENTIAL_FILE_MESSAGE)
+        elif is_text and (not executed_directly or not content.startswith(SHEBANG) or _has_shell_shebang(content)):
             entered = state.enter(f"{SCRIPT_ORIGIN_PREFIX}{path}", f"script:{full_path}")
             script_state = _enter_script_shell(entered, content) if executed_directly else entered
             calls = self._expand_text(content, script_state)
@@ -3470,11 +3492,15 @@ class CommandExpander:
 
     def _read_piped_file(self, operand: _Argument, state: _ExpansionState) -> _Argument:
         """A relative file in a folder only the run decides stays unread rather than read from the checking process's
-        own folder (review of the code, 2026-11-30)."""
-        path = join_directory(state.cwd, operand.text)
-        content = None if operand.dynamic or path is None else self._read_text_file(path)
+        own folder (review of the code, 2026-11-30), and a credential file stays unread, marked so that no shell runs it
+        (plan-secret-mask-v2, 2026-12-01)."""
+        path = None if operand.dynamic else join_directory(state.cwd, operand.text)
+        content = None if path is None else self._read_text_file(path)
 
-        return _Argument(content or "", False, not content, "")
+        if path is not None and _is_credential_file(path, content or ""):
+            return _Argument("", False, True, "", hides_credential=True)
+        else:
+            return _Argument(content or "", False, not content, "")
 
     def _find_git_alias(
         self,
@@ -3644,16 +3670,21 @@ class CommandExpander:
         state: _ExpansionState,
         stdin_texts: Sequence[_Argument] = (),
     ) -> CommandCall:
+        argv = [_hide_secret_assignment(argument.text) for argument in arguments]
+        dynamic_words = frozenset(
+            index for index, argument in enumerate(arguments) if argument.dynamic or argv[index] != argument.text
+        )
+
         return CommandCall(
-            argv=[argument.text for argument in arguments],
-            assignments=list(assignments),
+            argv=argv,
+            assignments=[_hide_secret_value(name, value) for name, value in assignments],
             cwd=state.cwd,
             dynamic_name=bool(arguments) and arguments[0].dynamic,
             unknown_arguments=state.unknown_arguments,
             origin=state.origin,
-            stdin_texts=[text.text for text in stdin_texts],
+            stdin_texts=[_hide_secret_assignments(text.text) for text in stdin_texts],
             hides_stdin=any(text.dynamic for text in stdin_texts),
-            dynamic_words=frozenset(index for index, argument in enumerate(arguments) if argument.dynamic),
+            dynamic_words=dynamic_words,
             forwarded_words=frozenset(index for index, argument in enumerate(arguments) if argument.forwarded),
             cwd_candidates=state.cwd_candidates if state.cwd is None else (),
         )
@@ -3920,7 +3951,7 @@ def load_shell_definitions(config_directory: Path) -> ShellDefinitions:
 
         if digest not in seen_digests:
             seen_digests.add(digest)
-            _read_snapshot(content.decode("utf-8", errors="replace").splitlines(), definitions)
+            _read_snapshot(content.decode(_TEXT_ENCODING, errors="replace").splitlines(), definitions)
     return definitions
 
 
@@ -4389,9 +4420,10 @@ def _read_variable(name: str, state: _ExpansionState) -> _Argument | None:
     """A variable as the line sets it, keeping whether its value is known only when the line runs, else as the
     environment does; the shell keeps `PWD` at the folder it is in, and `OLDPWD` is known only when it runs. Once the
     line declares a name reference (`declare -n`), an assignment through it may change any variable, so each is known
-    only when the line runs. `$_` is the last word of the command the shell ran before, as the line sets it; the
-    hook process's own `_` tells nothing of it."""
-    if NAME_REFERENCE_KEY in state.variables:
+    only when the line runs. A secret-looking name is known only when the line runs wherever it is set, so no hook
+    shows its value (plan-secret-mask-v2, 2026-12-01). `$_` is the last word of the command the shell ran before, as
+    the line sets it; the hook process's own `_` tells nothing of it."""
+    if NAME_REFERENCE_KEY in state.variables or is_secret_variable_name(name):
         return None
     elif name == LAST_ARGUMENT_NAME:
         return state.variables.get(LAST_ARGUMENT_NAME)
@@ -4435,7 +4467,63 @@ def read_text_file(path: str) -> str | None:
             data = handle.read(MAX_SCRIPT_BYTES)
     except OSError:
         return None
-    return data.decode("utf-8", errors="replace")
+    return data.decode(_TEXT_ENCODING, errors="replace")
+
+
+def _is_credential_file(path: str, content: str) -> bool:
+    """Whether the secret read guard keeps the file, or the one a link leads to, from the conversation, judged on the
+    text the parser read, so a second read that finds other text cannot decide it (review of plan-secret-mask-v2,
+    2026-12-01)."""
+    head = content.encode(_TEXT_ENCODING)
+
+    return any(
+        find_file_secret(candidate, lambda: head) is not None
+        for candidate in dict.fromkeys([path, os.path.realpath(path)])
+    )
+
+
+def _check_script_word(argument: _Argument) -> None:
+    """A line may not run a secret-looking variable's value as a command or a script, which the hook could follow only
+    by showing the value (review of plan-secret-mask-v2, 2026-12-01)."""
+    if _is_secret_reference(argument):
+        raise SecretCodeError(_SECRET_CODE_MESSAGE)
+
+
+def _check_shell_input(text: _Argument) -> None:
+    """A shell may not be given a credential file to run, which the hook could follow only by showing its values."""
+    if text.hides_credential:
+        raise SecretCodeError(_CREDENTIAL_FILE_MESSAGE)
+
+
+def _is_secret_reference(argument: _Argument) -> bool:
+    """Whether a word known only when the line runs holds a secret-looking variable, whose value the parser never
+    reads."""
+    return argument.dynamic and names_secret_variable(argument.text)
+
+
+def _hide_secret_assignment(text: str) -> str:
+    """A word that sets a secret-looking variable, as `export` or `make` is given one, keeps its name and hides its
+    value (review of plan-secret-mask-v2, 2026-12-01)."""
+    match = ASSIGNMENT_PATTERN.match(text)
+
+    if match is not None and is_secret_variable_name(match.group(1)):
+        return text[: match.end()] + DYNAMIC_PLACEHOLDER
+    else:
+        return text
+
+
+def _hide_secret_assignments(text: str) -> str:
+    """Shell code fed to a shell's input, from a pipe or a here-document, keeps each secret-looking name it sets and
+    hides the value, as a word that sets one does (review of the commit for plan-secret-mask-v2, 2026-12-01)."""
+    spans = list(list_assignment_spans(text))
+    starts = [0, *(span.end for span in spans)]
+    pieces = [piece for start, span in zip(starts, spans) for piece in (text[start : span.start], DYNAMIC_PLACEHOLDER)]
+
+    return "".join([*pieces, text[starts[-1] :]])
+
+
+def _hide_secret_value(name: str, value: str) -> tuple[str, str]:
+    return (name, DYNAMIC_PLACEHOLDER) if is_secret_variable_name(name) else (name, value)
 
 
 def _count_leading_assignments(texts: list[str]) -> int:
@@ -5063,10 +5151,15 @@ def _add_element_value(state: _ExpansionState, array: str, value: str) -> None:
 
 
 def _list_reread_texts(name: str, state: _ExpansionState) -> list[str]:
-    """The texts a variable may hold, with the values the line gives its array's elements."""
-    values = [_read_variable(name, state), state.variables.get(f"{name}{ELEMENT_VALUES_SUFFIX}")]
+    """The texts a variable may hold, with the values the line gives its array's elements. The shell reads them again
+    as math or zsh's `${(e)name}`, running what they hide, so a secret-looking name, whose value the parser never
+    reads, raises as running it as code does (plan-secret-mask-v2 merged with the re-read checks, 2026-12-01)."""
+    if is_secret_variable_name(name):
+        raise SecretCodeError(_SECRET_CODE_MESSAGE)
+    else:
+        values = [_read_variable(name, state), state.variables.get(f"{name}{ELEMENT_VALUES_SUFFIX}")]
 
-    return [text for value in values if value is not None for text in _list_value_texts(value)]
+        return [text for value in values if value is not None for text in _list_value_texts(value)]
 
 
 def _list_value_texts(value: _Argument) -> list[str]:
