@@ -31,9 +31,11 @@ from __future__ import annotations
 import argparse
 import contextlib
 import dataclasses
+import functools
 import io
 import json
 import os
+import re
 import subprocess
 import sys
 import tempfile
@@ -102,6 +104,23 @@ _MAX_ANCESTORS = 12
 _PS_FIELD_COUNT = 7
 _PS_TIMEOUT_SECONDS = 3
 _PS_ENVIRONMENT = {"TZ": "UTC", "LC_ALL": "C"}
+_USES_PROC = sys.platform.startswith("linux")
+_PROC_ROOT = Path("/proc")
+_PROC_STAT_FILE_NAME = "stat"
+_BOOT_ID_PATH = Path("/proc/sys/kernel/random/boot_id")
+_BOOT_TICKS_SCHEME = "linux-boot-ticks"
+_MARK_SEPARATOR = ":"
+_BOOT_ID_PATTERN = "[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}"
+_BOOT_ID_FORM = re.compile(_BOOT_ID_PATTERN)
+_DIGITS_PATTERN = "[0-9]+"
+_DIGITS_FORM = re.compile(_DIGITS_PATTERN)
+_BOOT_TICKS_FORM = re.compile(_MARK_SEPARATOR.join([_BOOT_TICKS_SCHEME, _BOOT_ID_PATTERN, _DIGITS_PATTERN]))
+_PS_START_FORM = re.compile("[A-Z][a-z]{2} [A-Z][a-z]{2} +[0-9]{1,2} [0-9]{2}:[0-9]{2}:[0-9]{2} [0-9]{4}")
+_DECODE_ERRORS = "replace"
+_STAT_COMMAND_OPENING = "("
+_STAT_COMMAND_CLOSING = ")"
+_STAT_PARENT_INDEX = 1
+_STAT_START_INDEX = 19
 _GIT_TIMEOUT_SECONDS = 10
 _ENCODING = "utf-8"
 _EXIT_FAILED = 1
@@ -159,7 +178,10 @@ class AccessKind(Enum):
 
 @dataclass(frozen=True)
 class ProcessMark:
-    """A process and its start time, which tells it apart from a later process given the same id."""
+    """A process and its start, which tells it apart from a later process given the same id: the start time `ps`
+    shows on macOS, and on Linux the boot id and the clock ticks from boot to the start
+    (`linux-boot-ticks:<boot id>:<ticks>`).
+    """
 
     pid: int
     started: str
@@ -250,6 +272,14 @@ class GuardGap:
     what: str
     line: str
     call_id: str | None = None
+
+
+class _MarkForm(Enum):
+    """How a process start was written: by `ps` (macOS, and older Linux marks), as Linux boot ticks, or broken."""
+
+    PS_START = "ps start"
+    BOOT_TICKS = "boot ticks"
+    BROKEN = "broken"
 
 
 @dataclass(frozen=True)
@@ -528,7 +558,7 @@ def is_protected_file(path: Path) -> bool:
 
 
 def read_process_mark(pid: int) -> ProcessMark | None:
-    """The process's mark, or None when it does not run or `ps` cannot tell."""
+    """The process's mark, or None when it does not run or its start cannot be read."""
     try:
         row = _read_process_row(pid)
     except _ProcessLookupError:
@@ -539,8 +569,9 @@ def read_process_mark(pid: int) -> ProcessMark | None:
 
 def refresh_owner_process(worktree: LinkedWorktree, owner: FolderOwner, identity: SessionIdentity) -> None:
     """Record the owner's own Claude Code process once it acts, for a terminal session handed a folder by id alone,
-    whose end could not be told otherwise; only the owner's own call can name its process."""
-    if owner.owner.is_same(identity) and owner.owner.process is None and identity.process is not None:
+    whose end could not be told otherwise, or whose own process was recorded in a form this computer no longer reads;
+    only the owner's own call can name its process."""
+    if owner.owner.is_same(identity) and _is_process_mark_due(owner.owner.process, identity.process):
         _run_locked(worktree, lambda: _store_if_unchanged(worktree, owner, dataclasses.replace(owner, owner=identity)))
 
 
@@ -656,12 +687,38 @@ def _read_offered_lines(worktree: LinkedWorktree) -> set[str]:
 
 
 def _read_process_state(mark: ProcessMark) -> OwnerState:
+    """Whether the marked process still runs; a mark this computer does not read the same way, broken or written in
+    the other form, is unknown whether or not its process id runs, since comparing it could take a running owner for an
+    ended one."""
+    if _read_mark_form(mark.started) == _get_reading_form():
+        return _compare_process_start(mark)
+    else:
+        return OwnerState.UNKNOWN
+
+
+def _compare_process_start(mark: ProcessMark) -> OwnerState:
     try:
         row = _read_process_row(mark.pid)
     except _ProcessLookupError:
         return OwnerState.UNKNOWN
     else:
         return OwnerState.ACTIVE if row is not None and row.started == mark.started else OwnerState.GONE
+
+
+def _read_mark_form(started: str) -> _MarkForm:
+    if _BOOT_TICKS_FORM.fullmatch(started):
+        return _MarkForm.BOOT_TICKS
+    elif _PS_START_FORM.fullmatch(started):
+        return _MarkForm.PS_START
+    else:
+        return _MarkForm.BROKEN
+
+
+def _get_reading_form() -> _MarkForm:
+    if _USES_PROC:
+        return _MarkForm.BOOT_TICKS
+    else:
+        return _MarkForm.PS_START
 
 
 def _append_line(path: Path, line: str) -> None:
@@ -784,7 +841,99 @@ def _read_process_row_or_none(pid: int) -> _ProcessRow | None:
         return None
 
 
+def _is_process_mark_due(stored: ProcessMark | None, current: ProcessMark | None) -> bool:
+    """Whether the owner's own call records its process: none is recorded yet, or the same process is recorded in a
+    form this computer does not read, such as an older Linux mark written by `ps`, or a broken one."""
+    if current is None:
+        return False
+    elif stored is None:
+        return True
+    else:
+        return stored.pid == current.pid and _read_mark_form(stored.started) != _read_mark_form(current.started)
+
+
 def _read_process_row(pid: int) -> _ProcessRow | None:
+    if _USES_PROC:
+        return _read_proc_row(pid)
+    else:
+        return _read_ps_row(pid)
+
+
+def _read_proc_row(pid: int) -> _ProcessRow | None:
+    """A process's parent, start, and program from `/proc/<pid>/stat` (proc(5)), or None when it does not run.
+
+    The start is field 22, the clock ticks from boot to the start, which stays the same while the process lives;
+    `ps lstart` adds the boot time, which Linux recomputes from the clock, so a running owner read as ended once the
+    clock was adjusted (seen on WSL2). Raises _ProcessLookupError when the line or the boot id cannot be read, or the
+    process runs while `/proc` hides it, so a `/proc` that cannot be seen does not read as every process ended.
+    """
+    boot_id = _read_boot_id()
+
+    try:
+        text = (_PROC_ROOT / str(pid) / _PROC_STAT_FILE_NAME).read_text(encoding=_ENCODING, errors=_DECODE_ERRORS)
+    except (FileNotFoundError, ProcessLookupError) as error:
+        if _is_process_gone(pid):
+            return None
+        else:
+            raise _ProcessLookupError(f"process {pid} runs but /proc does not show it") from error
+    except OSError as error:
+        raise _ProcessLookupError(str(error)) from error
+    else:
+        return _parse_proc_stat(pid, text, boot_id)
+
+
+def _parse_proc_stat(pid: int, text: str, boot_id: str) -> _ProcessRow:
+    """The program name sits in parentheses and may hold spaces or parentheses itself, so the fields after it are
+    counted from the last closing one."""
+    head, closing, rest = text.rpartition(_STAT_COMMAND_CLOSING)
+    _, opening, command = head.partition(_STAT_COMMAND_OPENING)
+    fields = rest.split()
+
+    if closing and opening and _is_stat_fields(fields):
+        started = _MARK_SEPARATOR.join([_BOOT_TICKS_SCHEME, boot_id, fields[_STAT_START_INDEX]])
+
+        return _ProcessRow(int(fields[_STAT_PARENT_INDEX]), started, command)
+    else:
+        raise _ProcessLookupError(f"process {pid}: its stat line has no parent or start where proc(5) puts them")
+
+
+@functools.cache
+def _read_boot_id() -> str:
+    """This boot's id (random(4)), which keeps a start counted from boot from matching a process of an earlier boot
+    with the same id and ticks; raises _ProcessLookupError when it cannot be read or is not in the kernel's form."""
+    try:
+        boot_id = _BOOT_ID_PATH.read_text(encoding=_ENCODING).strip()
+    except (OSError, UnicodeDecodeError) as error:
+        raise _ProcessLookupError(f"{_BOOT_ID_PATH}: {error}") from error
+    else:
+        if _BOOT_ID_FORM.fullmatch(boot_id):
+            return boot_id
+        else:
+            raise _ProcessLookupError(f"{_BOOT_ID_PATH} holds no boot id")
+
+
+def _is_process_gone(pid: int) -> bool:
+    """Whether no process has this id, by a signal-0 check that sends nothing (kill(2)): `/proc` mounted with
+    `hidepid=2` shows another user's running process as a missing file, which must not read as an ended owner."""
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return True
+    except OSError:
+        return False
+    else:
+        return False
+
+
+def _is_stat_fields(fields: Sequence[str]) -> bool:
+    return (
+        len(fields) > _STAT_START_INDEX
+        and _DIGITS_FORM.fullmatch(fields[_STAT_PARENT_INDEX]) is not None
+        and _DIGITS_FORM.fullmatch(fields[_STAT_START_INDEX]) is not None
+    )
+
+
+def _read_ps_row(pid: int) -> _ProcessRow | None:
     """A process's parent, start time, and program from `ps`, or None when it does not run.
 
     The start time is read in one fixed time zone and language, since processes that compare marks may run with
@@ -796,7 +945,7 @@ def _read_process_row(pid: int) -> _ProcessRow | None:
             capture_output=True,
             text=True,
             encoding=_ENCODING,
-            errors="replace",
+            errors=_DECODE_ERRORS,
             env={**os.environ, **_PS_ENVIRONMENT},
             timeout=_PS_TIMEOUT_SECONDS,
             check=False,

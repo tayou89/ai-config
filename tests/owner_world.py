@@ -41,6 +41,17 @@ FOLDER_OWNER_COMMAND = f"python3 {FOLDER_OWNER_SCRIPT}"
 SESSION_WRITES_COMMAND = f"python3 {SCRIPTS_DIRECTORY / 'session_writes.py'}"
 NOT_OWNER_EXIT = 12
 GAPS_EXIT = 13
+PS_START = "Thu Jan  1 00:00:00 1970"
+BOOT_ID_FILE = Path("/proc/sys/kernel/random/boot_id")
+
+
+def ended_process_start() -> str:
+    """A start in the form this computer's owner checks read, for a process id that no longer runs: Linux reads boot
+    ticks from /proc, macOS reads `ps`."""
+    if sys.platform.startswith("linux"):
+        return f"linux-boot-ticks:{BOOT_ID_FILE.read_text(encoding=ENCODING).strip()}:1"
+    else:
+        return PS_START
 
 
 @dataclass(frozen=True)
