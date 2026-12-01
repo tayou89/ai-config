@@ -22,6 +22,18 @@ MASK_START = "<masked secret: "
 NOTICE = "hidden by the masking hook"
 CONFIG_VARIABLE = "CLAUDE_CONFIG_DIR"
 MASKED_READER = "masked-read.py"
+_EMPTY_CONFIG = tempfile.TemporaryDirectory()
+_EMPTY_CONFIG_PATCH = mock.patch.dict(os.environ, {CONFIG_VARIABLE: _EMPTY_CONFIG.name})
+
+
+def setUpModule() -> None:
+    """Every test reads an empty settings folder unless it sets its own, so this computer's deny rules change none."""
+    _EMPTY_CONFIG_PATCH.start()
+
+
+def tearDownModule() -> None:
+    _EMPTY_CONFIG_PATCH.stop()
+    _EMPTY_CONFIG.cleanup()
 
 
 class MaskSecretsTest(unittest.TestCase):
@@ -164,7 +176,7 @@ class KnownValuesTest(unittest.TestCase):
     def test_an_unreadable_store_adds_nothing(self) -> None:
         unreadable = mock.patch.object(secret_reads, "CREDENTIAL_STORES", ("/no/such/store.json",))
 
-        with unreadable, mock.patch.dict(os.environ, {}, clear=True):
+        with unreadable, mock.patch.dict(os.environ, {"HOME": "/no/such/home"}, clear=True):
             self.assertEqual(secret_reads.list_known_values(), frozenset())
 
 
@@ -196,6 +208,116 @@ class CredentialStoreTest(unittest.TestCase):
         stores = (f"/{store}" if store.startswith("/") else store for store in secret_reads.CREDENTIAL_STORES)
 
         self.assertEqual(read_rules, {f"{READ_RULE_PREFIX}{store})" for store in stores})
+
+
+class ComputerDenyRuleTest(unittest.TestCase):
+    """A read deny rule in this computer's own settings.json counts as a store, so the shell cannot show what the read
+    tool may not open."""
+
+    def setUp(self) -> None:
+        self._directory = tempfile.TemporaryDirectory()
+        self.folder = os.path.realpath(self._directory.name)
+        self.config = Path(self.folder, "config-home")
+        self.private = Path(self.folder, "app-server")
+        self.reader = self.config / "scripts" / MASKED_READER
+        self.reader.parent.mkdir(parents=True)
+        self.private.mkdir()
+        self.reader.write_text("", encoding=ENCODING)
+        (self.private / "values.txt").write_text("plain words", encoding=ENCODING)
+
+    def tearDown(self) -> None:
+        self._directory.cleanup()
+
+    def write_deny_rules(self, rules: list[object]) -> None:
+        settings = {"permissions": {"deny": rules}}
+
+        (self.config / "settings.json").write_text(json.dumps(settings), encoding=ENCODING)
+
+    def list_reads(self, command: str) -> list[str]:
+        with mock.patch.dict(os.environ, {CONFIG_VARIABLE: str(self.config)}):
+            calls = command_calls.expand_calls("Bash", {"command": command}, self.folder)
+
+            return list(secret_reads.list_secret_reads(calls))
+
+    def test_rules_from_home_or_root_become_stores(self) -> None:
+        self.write_deny_rules(
+            [
+                "Edit(~/.config/app-server/**)",
+                "Read(~/.config/app-server/**)",
+                f"Read(/{self.private}/**)",
+                "Read(./notes.txt)",
+            ]
+        )
+
+        with mock.patch.dict(os.environ, {CONFIG_VARIABLE: str(self.config)}):
+            stores = secret_reads.list_credential_stores()
+
+            self.assertTrue(secret_reads.is_credential_store(str(self.private / "values.txt")))
+        self.assertEqual(
+            stores[len(secret_reads.CREDENTIAL_STORES) :], ("~/.config/app-server/**", f"{self.private}/**")
+        )
+
+    def test_shell_reads_of_a_denied_folder_are_refused(self) -> None:
+        commands = [
+            "cat app-server/values.txt",
+            "head -1 app-server/values.txt",
+            "grep -r word app-server",
+            "grep -r word .",
+            "python3 -c \"print(open('app-server/values.pub').read())\"",
+        ]
+
+        (self.private / "values.pub").write_text("plain words", encoding=ENCODING)
+        self.write_deny_rules([])
+        self.assertEqual(self.list_reads(commands[0]), [])
+        self.write_deny_rules([f"Read(/{self.private}/**)"])
+        for command in commands:
+            with self.subTest(command=command):
+                self.assertTrue(self.list_reads(command))
+        self.assertEqual(self.list_reads("ls app-server"), [])
+
+    def test_rules_read_as_claude_code_reads_them(self) -> None:
+        outside = Path(self.folder, "outside.txt")
+        cases = [
+            ("x/**/*.txt", "x/a.txt", True),
+            ("x/**/*.txt", "x/deep/a.txt", True),
+            ("x/**/*.txt", "x/a.json", False),
+            ("plain", "plain/inner/a.txt", True),
+            ("plain", "plainer/a.txt", False),
+            ("keys/*", "keys/a", True),
+            ("keys/*", "keys/sub/a", False),
+        ]
+
+        outside.write_text("plain words", encoding=ENCODING)
+        (self.private / "link.txt").symlink_to(outside)
+        for rule, path, denied in cases:
+            self.write_deny_rules([f"Read(/{self.private}/{rule})"])
+            with self.subTest(rule=rule, path=path), mock.patch.dict(os.environ, {CONFIG_VARIABLE: str(self.config)}):
+                self.assertEqual(secret_reads.is_denied_here(str(self.private / path)), denied)
+        self.write_deny_rules([f"Read(/{self.private}/**)"])
+        with mock.patch.dict(os.environ, {CONFIG_VARIABLE: str(self.config)}):
+            self.assertTrue(secret_reads.is_denied_here(str(self.private / "link.txt")))
+            self.assertTrue(secret_reads.is_denied_here(self.folder))
+            self.assertFalse(secret_reads.is_denied_here(str(outside)))
+
+    def test_settings_of_the_wrong_shape_raise(self) -> None:
+        wrong = [
+            "{",
+            "[]",
+            '{"permissions": []}',
+            '{"permissions": {"deny": "Read(~/x)"}}',
+            '{"permissions": {"deny": [7]}}',
+        ]
+
+        for text in wrong:
+            (self.config / "settings.json").write_text(text, encoding=ENCODING)
+            with self.subTest(text=text), mock.patch.dict(os.environ, {CONFIG_VARIABLE: str(self.config)}):
+                self.assertRaises(ValueError, secret_reads.list_credential_stores)
+
+    def test_settings_without_deny_rules_add_none(self) -> None:
+        for text in ["{}", '{"permissions": {}}']:
+            (self.config / "settings.json").write_text(text, encoding=ENCODING)
+            with self.subTest(text=text), mock.patch.dict(os.environ, {CONFIG_VARIABLE: str(self.config)}):
+                self.assertEqual(secret_reads.list_credential_stores(), secret_reads.CREDENTIAL_STORES)
 
 
 class SecretFileTest(unittest.TestCase):
