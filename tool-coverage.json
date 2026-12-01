@@ -1,5 +1,5 @@
 {
-  "about": "What each hook check does in each AI tool. A feature is one check; a row is that check through one tool path in one environment. \"applied\" needs a passing test there: for Claude Code a repository test that feeds the hook Claude Code's input (evidence kind suite), and for another tool a result file from a live run that names the environment, check, path, version, system, and date (kind live). \"missing\" says why, and the feature's restrictions for that tool name what limits the risk meanwhile, each with what it limits, what remains, and how it is confirmed; an empty list means nothing limits it yet. The inputs, environment, state, and on_failure fields of each script describe it as read from its code (2026-12-01): tests/test_tool_coverage.py checks that the names they list exist in the code and that on_failure matches the script's failure policy and settings.json, but not that the lists are complete. \"failed run\" is what Claude Code does when a hook exits with an error, crashes, or runs out of time (default: shows the error and goes on). install.py reports this table per installed tool. Plan: claude-plans/plan-any-ai-tool-rules.md in the original checkout (approved 2026-12-01).",
+  "about": "What each hook check does in each AI tool. A feature is one check; a row is that check through one tool path in one environment. \"applied\" needs a passing test there: for Claude Code a repository test that feeds the hook Claude Code's input (evidence kind suite), and for another tool a result file from a live run that names the environment, check, path, version, system, and date and holds a fingerprint of the hook lines and check code it ran (kind live). \"missing\" says why, and the feature's restrictions for that tool name what limits the risk meanwhile, each with what it limits, what remains, and how it is confirmed; an empty list means nothing limits it yet. The inputs, environment, state, and on_failure fields of each script describe it as read from its code (2026-12-01): tests/test_tool_coverage.py checks that the names they list exist in the code and that on_failure matches the script's failure policy and settings.json, but not that the lists are complete. \"failed run\" is what Claude Code does when a hook exits with an error, crashes, or runs out of time (default: shows the error and goes on). install.py reports this table per installed tool. Plan: claude-plans/plan-any-ai-tool-rules.md in the original checkout (approved 2026-12-01).",
   "environments": {
     "claude-code": {
       "tool": "claude",
@@ -28,8 +28,8 @@
       "evidence_kinds": [
         "live"
       ],
-      "tested_as": "live Codex CLI runs recorded in result files",
-      "evidence_scope": "A check counts as applied here only with a passing result file from a live Codex CLI run that names this environment, the check, its path, the Codex version, the system, and the date."
+      "tested_as": "live Codex CLI runs by tests/codex_live_checks.py, recorded in result files",
+      "evidence_scope": "A check counts as applied here only with a passing result file from a live Codex CLI run that names this environment, the check, its path, the Codex version, the system, and the date. In those runs a stand-in model server (tests/codex_model_double.py) makes the tool calls, directly and inside Codex's code tool, so a result shows what Codex and the hooks do with each call, not which calls a real model would make."
     },
     "codex-linux": {
       "tool": "codex",
@@ -608,9 +608,67 @@
         },
         {
           "environment": "codex-macos",
-          "path": "*",
+          "path": "PreToolUse shell commands in the session's folder called directly",
+          "status": "applied",
+          "hooks": [
+            {
+              "event": "PreToolUse",
+              "tools": [
+                "Bash"
+              ]
+            }
+          ],
+          "evidence": {
+            "kind": "live",
+            "result": "tests/live-results/codex-macos.json",
+            "test": "git_commit_refused",
+            "version": "0.163.0",
+            "date": "2026-12-01"
+          }
+        },
+        {
+          "environment": "codex-macos",
+          "path": "PreToolUse shell commands in the session's folder inside the code tool (exec)",
+          "status": "applied",
+          "hooks": [
+            {
+              "event": "PreToolUse",
+              "tools": [
+                "Bash"
+              ]
+            }
+          ],
+          "evidence": {
+            "kind": "live",
+            "result": "tests/live-results/codex-macos.json",
+            "test": "git_commit_refused_in_code_tool",
+            "version": "0.163.0",
+            "date": "2026-12-01"
+          }
+        },
+        {
+          "environment": "codex-macos",
+          "path": "PreToolUse shell commands given another folder (workdir)",
           "status": "missing",
-          "reason": "Not connected to Codex yet; this task connects it once a Codex experiment has confirmed the input the check receives there."
+          "reason": "Codex hands a hook only the command and the session's folder, while it runs the command in the folder the model names (codex-cli 0.163.0, exec_command.rs), so a check that reads paths or the repository judges them in the session's folder: a relative write run in the app's notes folder went through (live check notes_place_shell_other_folder_unchecked, 2026-12-01). The fix needs Codex to hand hooks that folder."
+        },
+        {
+          "environment": "codex-macos",
+          "path": "input typed into a running command (write_stdin)",
+          "status": "missing",
+          "reason": "Codex runs no PreToolUse hook when the model types into a command it started earlier, such as an interactive shell, so a command typed there is judged by no check before it runs; a PostToolUse hook for the first command (Bash) may come once it ends (live check follow_up_input_unchecked, 2026-12-01)."
+        },
+        {
+          "environment": "codex-macos",
+          "path": "PreToolUse connector (MCP) tools",
+          "status": "missing",
+          "reason": "Not in the first group connected to Codex (plan of 2026-12-01): Codex sends connector calls in the shape Claude Code does (experiment 2026-12-01), but no live check covers a terminal or file connector yet."
+        },
+        {
+          "environment": "codex-macos",
+          "path": "a check that runs past its time limit",
+          "status": "missing",
+          "reason": "Codex lets the call through when a hook gives no answer within its time limit (experiment 2026-12-01); the install gives each line the time limit settings.json sets."
         }
       ]
     },
@@ -639,9 +697,67 @@
         },
         {
           "environment": "codex-macos",
-          "path": "*",
+          "path": "PreToolUse shell commands in the session's folder called directly",
+          "status": "applied",
+          "hooks": [
+            {
+              "event": "PreToolUse",
+              "tools": [
+                "Bash"
+              ]
+            }
+          ],
+          "evidence": {
+            "kind": "live",
+            "result": "tests/live-results/codex-macos.json",
+            "test": "questions_refused",
+            "version": "0.163.0",
+            "date": "2026-12-01"
+          }
+        },
+        {
+          "environment": "codex-macos",
+          "path": "PreToolUse shell commands in the session's folder inside the code tool (exec)",
+          "status": "applied",
+          "hooks": [
+            {
+              "event": "PreToolUse",
+              "tools": [
+                "Bash"
+              ]
+            }
+          ],
+          "evidence": {
+            "kind": "live",
+            "result": "tests/live-results/codex-macos.json",
+            "test": "questions_refused_in_code_tool",
+            "version": "0.163.0",
+            "date": "2026-12-01"
+          }
+        },
+        {
+          "environment": "codex-macos",
+          "path": "PreToolUse shell commands given another folder (workdir)",
           "status": "missing",
-          "reason": "Not connected to Codex yet; this task connects it once a Codex experiment has confirmed the input the check receives there."
+          "reason": "Codex hands a hook only the command and the session's folder, while it runs the command in the folder the model names (codex-cli 0.163.0, exec_command.rs), so a check that reads paths or the repository judges them in the session's folder: a relative write run in the app's notes folder went through (live check notes_place_shell_other_folder_unchecked, 2026-12-01). The fix needs Codex to hand hooks that folder."
+        },
+        {
+          "environment": "codex-macos",
+          "path": "input typed into a running command (write_stdin)",
+          "status": "missing",
+          "reason": "Codex runs no PreToolUse hook when the model types into a command it started earlier, such as an interactive shell, so a command typed there is judged by no check before it runs; a PostToolUse hook for the first command (Bash) may come once it ends (live check follow_up_input_unchecked, 2026-12-01)."
+        },
+        {
+          "environment": "codex-macos",
+          "path": "PreToolUse connector (MCP) tools",
+          "status": "missing",
+          "reason": "Not in the first group connected to Codex (plan of 2026-12-01): Codex sends connector calls in the shape Claude Code does (experiment 2026-12-01), but no live check covers a terminal or file connector yet."
+        },
+        {
+          "environment": "codex-macos",
+          "path": "a check that runs past its time limit",
+          "status": "missing",
+          "reason": "Codex lets the call through when a hook gives no answer within its time limit (experiment 2026-12-01); the install gives each line the time limit settings.json sets."
         }
       ]
     },
@@ -701,9 +817,67 @@
         },
         {
           "environment": "codex-macos",
-          "path": "*",
+          "path": "PreToolUse shell commands in the session's folder called directly",
+          "status": "applied",
+          "hooks": [
+            {
+              "event": "PreToolUse",
+              "tools": [
+                "Bash"
+              ]
+            }
+          ],
+          "evidence": {
+            "kind": "live",
+            "result": "tests/live-results/codex-macos.json",
+            "test": "secret_read_refused",
+            "version": "0.163.0",
+            "date": "2026-12-01"
+          }
+        },
+        {
+          "environment": "codex-macos",
+          "path": "PreToolUse shell commands in the session's folder inside the code tool (exec)",
+          "status": "applied",
+          "hooks": [
+            {
+              "event": "PreToolUse",
+              "tools": [
+                "Bash"
+              ]
+            }
+          ],
+          "evidence": {
+            "kind": "live",
+            "result": "tests/live-results/codex-macos.json",
+            "test": "secret_read_refused_in_code_tool",
+            "version": "0.163.0",
+            "date": "2026-12-01"
+          }
+        },
+        {
+          "environment": "codex-macos",
+          "path": "PreToolUse shell commands given another folder (workdir)",
           "status": "missing",
-          "reason": "Not connected to Codex yet; this task connects it once a Codex experiment has confirmed the input the check receives there."
+          "reason": "Codex hands a hook only the command and the session's folder, while it runs the command in the folder the model names (codex-cli 0.163.0, exec_command.rs), so a check that reads paths or the repository judges them in the session's folder: a relative write run in the app's notes folder went through (live check notes_place_shell_other_folder_unchecked, 2026-12-01). The fix needs Codex to hand hooks that folder."
+        },
+        {
+          "environment": "codex-macos",
+          "path": "input typed into a running command (write_stdin)",
+          "status": "missing",
+          "reason": "Codex runs no PreToolUse hook when the model types into a command it started earlier, such as an interactive shell, so a command typed there is judged by no check before it runs; a PostToolUse hook for the first command (Bash) may come once it ends (live check follow_up_input_unchecked, 2026-12-01)."
+        },
+        {
+          "environment": "codex-macos",
+          "path": "PreToolUse connector (MCP) tools",
+          "status": "missing",
+          "reason": "Not in the first group connected to Codex (plan of 2026-12-01): Codex sends connector calls in the shape Claude Code does (experiment 2026-12-01), but no live check covers a terminal or file connector yet."
+        },
+        {
+          "environment": "codex-macos",
+          "path": "a check that runs past its time limit",
+          "status": "missing",
+          "reason": "Codex lets the call through when a hook gives no answer within its time limit (experiment 2026-12-01); the install gives each line the time limit settings.json sets."
         }
       ]
     },
@@ -732,9 +906,147 @@
         },
         {
           "environment": "codex-macos",
-          "path": "*",
+          "path": "PreToolUse shell commands in the session's folder called directly",
+          "status": "applied",
+          "hooks": [
+            {
+              "event": "PreToolUse",
+              "tools": [
+                "Bash"
+              ]
+            }
+          ],
+          "evidence": {
+            "kind": "live",
+            "result": "tests/live-results/codex-macos.json",
+            "test": "mask_mark_shell_write_refused",
+            "version": "0.163.0",
+            "date": "2026-12-01"
+          }
+        },
+        {
+          "environment": "codex-macos",
+          "path": "PreToolUse patch tool called directly",
+          "status": "applied",
+          "hooks": [
+            {
+              "event": "PreToolUse",
+              "tools": [
+                "apply_patch"
+              ]
+            }
+          ],
+          "evidence": {
+            "kind": "live",
+            "result": "tests/live-results/codex-macos.json",
+            "test": "mask_mark_patch_refused",
+            "version": "0.163.0",
+            "date": "2026-12-01"
+          }
+        },
+        {
+          "environment": "codex-macos",
+          "path": "PreToolUse patch lines Codex applies itself (shell tool) in the session's folder called directly",
+          "status": "applied",
+          "hooks": [
+            {
+              "event": "PreToolUse",
+              "tools": [
+                "Bash"
+              ]
+            }
+          ],
+          "evidence": {
+            "kind": "live",
+            "result": "tests/live-results/codex-macos.json",
+            "test": "mask_mark_patch_line_refused",
+            "version": "0.163.0",
+            "date": "2026-12-01"
+          }
+        },
+        {
+          "environment": "codex-macos",
+          "path": "PreToolUse shell commands in the session's folder inside the code tool (exec)",
+          "status": "applied",
+          "hooks": [
+            {
+              "event": "PreToolUse",
+              "tools": [
+                "Bash"
+              ]
+            }
+          ],
+          "evidence": {
+            "kind": "live",
+            "result": "tests/live-results/codex-macos.json",
+            "test": "mask_mark_shell_write_refused_in_code_tool",
+            "version": "0.163.0",
+            "date": "2026-12-01"
+          }
+        },
+        {
+          "environment": "codex-macos",
+          "path": "PreToolUse patch tool inside the code tool (exec)",
+          "status": "applied",
+          "hooks": [
+            {
+              "event": "PreToolUse",
+              "tools": [
+                "apply_patch"
+              ]
+            }
+          ],
+          "evidence": {
+            "kind": "live",
+            "result": "tests/live-results/codex-macos.json",
+            "test": "mask_mark_patch_refused_in_code_tool",
+            "version": "0.163.0",
+            "date": "2026-12-01"
+          }
+        },
+        {
+          "environment": "codex-macos",
+          "path": "PreToolUse patch lines Codex applies itself (shell tool) in the session's folder inside the code tool (exec)",
+          "status": "applied",
+          "hooks": [
+            {
+              "event": "PreToolUse",
+              "tools": [
+                "Bash"
+              ]
+            }
+          ],
+          "evidence": {
+            "kind": "live",
+            "result": "tests/live-results/codex-macos.json",
+            "test": "mask_mark_patch_line_refused_in_code_tool",
+            "version": "0.163.0",
+            "date": "2026-12-01"
+          }
+        },
+        {
+          "environment": "codex-macos",
+          "path": "PreToolUse shell commands given another folder (workdir)",
           "status": "missing",
-          "reason": "Not connected to Codex yet; this task connects it once a Codex experiment has confirmed the input the check receives there."
+          "reason": "Codex hands a hook only the command and the session's folder, while it runs the command in the folder the model names (codex-cli 0.163.0, exec_command.rs), so a check that reads paths or the repository judges them in the session's folder: a relative write run in the app's notes folder went through (live check notes_place_shell_other_folder_unchecked, 2026-12-01). The fix needs Codex to hand hooks that folder."
+        },
+        {
+          "environment": "codex-macos",
+          "path": "input typed into a running command (write_stdin)",
+          "status": "missing",
+          "reason": "Codex runs no PreToolUse hook when the model types into a command it started earlier, such as an interactive shell, so a command typed there is judged by no check before it runs; a PostToolUse hook for the first command (Bash) may come once it ends (live check follow_up_input_unchecked, 2026-12-01)."
+        },
+        {
+          "environment": "codex-macos",
+          "path": "PreToolUse connector (MCP) tools",
+          "status": "missing",
+          "reason": "Not in the first group connected to Codex (plan of 2026-12-01): Codex sends connector calls in the shape Claude Code does (experiment 2026-12-01), but no live check covers a terminal or file connector yet."
+        },
+        {
+          "environment": "codex-macos",
+          "path": "a check that runs past its time limit",
+          "status": "missing",
+          "reason": "Codex lets the call through when a hook gives no answer within its time limit (experiment 2026-12-01); the install gives each line the time limit settings.json sets."
         }
       ]
     },
@@ -761,15 +1073,9 @@
         },
         {
           "environment": "codex-macos",
-          "path": "PostToolUse connector (MCP) tools",
+          "path": "*",
           "status": "missing",
-          "reason": "Not connected yet; Codex's post-tool-use answer can replace a connector tool's result (updatedMCPToolOutput in the codex-cli 0.163.0 output schema, read 2026-12-01), which the Codex experiment is to confirm."
-        },
-        {
-          "environment": "codex-macos",
-          "path": "PostToolUse shell commands and patches",
-          "status": "missing",
-          "reason": "Codex's post-tool-use answer cannot replace a shell command's or a patch's result (codex-cli 0.163.0 output schema, read 2026-12-01), so only the refusal before a read can carry over."
+          "reason": "Not in the first group connected to Codex (plan of 2026-12-01). Codex ignores a post-tool-use answer that replaces a result, connector tools included, but a post-tool-use block replaces what the model receives with the block's reason for shell commands and connector tools alike (experiment 2026-12-01), which a later plan can use; until then only the refusal before a read carries over."
         }
       ]
     },
@@ -797,9 +1103,107 @@
         },
         {
           "environment": "codex-macos",
-          "path": "*",
+          "path": "PreToolUse patch tool called directly",
+          "status": "applied",
+          "hooks": [
+            {
+              "event": "PreToolUse",
+              "tools": [
+                "apply_patch"
+              ]
+            }
+          ],
+          "evidence": {
+            "kind": "live",
+            "result": "tests/live-results/codex-macos.json",
+            "test": "notes_place_patch_refused",
+            "version": "0.163.0",
+            "date": "2026-12-01"
+          }
+        },
+        {
+          "environment": "codex-macos",
+          "path": "PreToolUse shell commands in the session's folder called directly",
+          "status": "applied",
+          "hooks": [
+            {
+              "event": "PreToolUse",
+              "tools": [
+                "Bash"
+              ]
+            }
+          ],
+          "evidence": {
+            "kind": "live",
+            "result": "tests/live-results/codex-macos.json",
+            "test": "notes_place_shell_refused",
+            "version": "0.163.0",
+            "date": "2026-12-01"
+          }
+        },
+        {
+          "environment": "codex-macos",
+          "path": "PreToolUse patch tool inside the code tool (exec)",
+          "status": "applied",
+          "hooks": [
+            {
+              "event": "PreToolUse",
+              "tools": [
+                "apply_patch"
+              ]
+            }
+          ],
+          "evidence": {
+            "kind": "live",
+            "result": "tests/live-results/codex-macos.json",
+            "test": "notes_place_patch_refused_in_code_tool",
+            "version": "0.163.0",
+            "date": "2026-12-01"
+          }
+        },
+        {
+          "environment": "codex-macos",
+          "path": "PreToolUse shell commands in the session's folder inside the code tool (exec)",
+          "status": "applied",
+          "hooks": [
+            {
+              "event": "PreToolUse",
+              "tools": [
+                "Bash"
+              ]
+            }
+          ],
+          "evidence": {
+            "kind": "live",
+            "result": "tests/live-results/codex-macos.json",
+            "test": "notes_place_shell_refused_in_code_tool",
+            "version": "0.163.0",
+            "date": "2026-12-01"
+          }
+        },
+        {
+          "environment": "codex-macos",
+          "path": "PreToolUse shell commands given another folder (workdir)",
           "status": "missing",
-          "reason": "Not connected to Codex yet; this task connects it once a Codex experiment has confirmed the input the check receives there."
+          "reason": "Codex hands a hook only the command and the session's folder, while it runs the command in the folder the model names (codex-cli 0.163.0, exec_command.rs), so a check that reads paths or the repository judges them in the session's folder: a relative write run in the app's notes folder went through (live check notes_place_shell_other_folder_unchecked, 2026-12-01). The fix needs Codex to hand hooks that folder."
+        },
+        {
+          "environment": "codex-macos",
+          "path": "input typed into a running command (write_stdin)",
+          "status": "missing",
+          "reason": "Codex runs no PreToolUse hook when the model types into a command it started earlier, such as an interactive shell, so a command typed there is judged by no check before it runs; a PostToolUse hook for the first command (Bash) may come once it ends (live check follow_up_input_unchecked, 2026-12-01)."
+        },
+        {
+          "environment": "codex-macos",
+          "path": "PreToolUse connector (MCP) tools",
+          "status": "missing",
+          "reason": "Not in the first group connected to Codex (plan of 2026-12-01): Codex sends connector calls in the shape Claude Code does (experiment 2026-12-01), but no live check covers a terminal or file connector yet."
+        },
+        {
+          "environment": "codex-macos",
+          "path": "a check that runs past its time limit",
+          "status": "missing",
+          "reason": "Codex lets the call through when a hook gives no answer within its time limit (experiment 2026-12-01); the install gives each line the time limit settings.json sets."
         }
       ]
     },
@@ -1011,9 +1415,55 @@
         },
         {
           "environment": "codex-macos",
-          "path": "*",
+          "path": "PreToolUse shell commands in the session's folder and the patch tool called directly",
+          "status": "applied",
+          "hooks": [
+            {
+              "event": "PreToolUse"
+            }
+          ],
+          "evidence": {
+            "kind": "live",
+            "result": "tests/live-results/codex-macos.json",
+            "test": "bypass_guard_records",
+            "version": "0.163.0",
+            "date": "2026-12-01"
+          }
+        },
+        {
+          "environment": "codex-macos",
+          "path": "PreToolUse shell commands in the session's folder and the patch tool inside the code tool (exec)",
+          "status": "applied",
+          "hooks": [
+            {
+              "event": "PreToolUse"
+            }
+          ],
+          "evidence": {
+            "kind": "live",
+            "result": "tests/live-results/codex-macos.json",
+            "test": "bypass_guard_records_in_code_tool",
+            "version": "0.163.0",
+            "date": "2026-12-01"
+          }
+        },
+        {
+          "environment": "codex-macos",
+          "path": "PreToolUse shell commands given another folder (workdir)",
           "status": "missing",
-          "reason": "Not connected to Codex yet; this task connects it once a Codex experiment has confirmed the input the check receives there."
+          "reason": "Codex hands a hook only the command and the session's folder, while it runs the command in the folder the model names (codex-cli 0.163.0, exec_command.rs), so a check that reads paths or the repository judges them in the session's folder: a relative write run in the app's notes folder went through (live check notes_place_shell_other_folder_unchecked, 2026-12-01). The fix needs Codex to hand hooks that folder."
+        },
+        {
+          "environment": "codex-macos",
+          "path": "PreToolUse other tools, connector (MCP) tools included",
+          "status": "missing",
+          "reason": "The line runs on every tool, but no live check covers a tool other than the shell and the patch tool yet."
+        },
+        {
+          "environment": "codex-macos",
+          "path": "input typed into a running command (write_stdin)",
+          "status": "missing",
+          "reason": "Codex runs no PreToolUse hook when the model types into a command it started earlier, such as an interactive shell, so a command typed there is judged by no check before it runs; a PostToolUse hook for the first command (Bash) may come once it ends (live check follow_up_input_unchecked, 2026-12-01)."
         }
       ]
     },
@@ -1070,9 +1520,20 @@
         },
         {
           "environment": "codex-macos",
-          "path": "*",
-          "status": "missing",
-          "reason": "Not connected to Codex yet; this task connects it once a Codex experiment has confirmed the input the check receives there."
+          "path": "Stop",
+          "status": "applied",
+          "hooks": [
+            {
+              "event": "Stop"
+            }
+          ],
+          "evidence": {
+            "kind": "live",
+            "result": "tests/live-results/codex-macos.json",
+            "test": "closing_language_continued",
+            "version": "0.163.0",
+            "date": "2026-12-01"
+          }
         }
       ]
     },
@@ -1373,9 +1834,20 @@
         },
         {
           "environment": "codex-macos",
-          "path": "*",
-          "status": "missing",
-          "reason": "Not connected to Codex yet; this task connects it once a Codex experiment has confirmed the input the check receives there."
+          "path": "SessionStart",
+          "status": "applied",
+          "hooks": [
+            {
+              "event": "SessionStart"
+            }
+          ],
+          "evidence": {
+            "kind": "live",
+            "result": "tests/live-results/codex-macos.json",
+            "test": "config_sync_notice",
+            "version": "0.163.0",
+            "date": "2026-12-01"
+          }
         }
       ]
     },
@@ -1401,9 +1873,20 @@
         },
         {
           "environment": "codex-macos",
-          "path": "*",
-          "status": "missing",
-          "reason": "Not connected to Codex yet; this task connects it once a Codex experiment has confirmed the input the check receives there."
+          "path": "SessionStart",
+          "status": "applied",
+          "hooks": [
+            {
+              "event": "SessionStart"
+            }
+          ],
+          "evidence": {
+            "kind": "live",
+            "result": "tests/live-results/codex-macos.json",
+            "test": "project_goal_notice",
+            "version": "0.163.0",
+            "date": "2026-12-01"
+          }
         }
       ]
     },
@@ -1429,9 +1912,20 @@
         },
         {
           "environment": "codex-macos",
-          "path": "*",
-          "status": "missing",
-          "reason": "Not connected to Codex yet; this task connects it once a Codex experiment has confirmed the input the check receives there."
+          "path": "UserPromptSubmit",
+          "status": "applied",
+          "hooks": [
+            {
+              "event": "UserPromptSubmit"
+            }
+          ],
+          "evidence": {
+            "kind": "live",
+            "result": "tests/live-results/codex-macos.json",
+            "test": "bulletin_notice",
+            "version": "0.163.0",
+            "date": "2026-12-01"
+          }
         }
       ]
     },
@@ -1459,9 +1953,55 @@
         },
         {
           "environment": "codex-macos",
-          "path": "*",
+          "path": "PostToolUse patch tool called directly",
+          "status": "applied",
+          "hooks": [
+            {
+              "event": "PostToolUse",
+              "tools": [
+                "apply_patch"
+              ]
+            }
+          ],
+          "evidence": {
+            "kind": "live",
+            "result": "tests/live-results/codex-macos.json",
+            "test": "report_check_notice",
+            "version": "0.163.0",
+            "date": "2026-12-01"
+          }
+        },
+        {
+          "environment": "codex-macos",
+          "path": "PostToolUse patch tool inside the code tool (exec)",
+          "status": "applied",
+          "hooks": [
+            {
+              "event": "PostToolUse",
+              "tools": [
+                "apply_patch"
+              ]
+            }
+          ],
+          "evidence": {
+            "kind": "live",
+            "result": "tests/live-results/codex-macos.json",
+            "test": "report_check_notice_in_code_tool",
+            "version": "0.163.0",
+            "date": "2026-12-01"
+          }
+        },
+        {
+          "environment": "codex-macos",
+          "path": "PostToolUse patch lines Codex applies itself (shell tool)",
           "status": "missing",
-          "reason": "Not connected to Codex yet; this task connects it once a Codex experiment has confirmed the input the check receives there."
+          "reason": "Codex runs no post-tool-use hook for a patch line it applies itself (experiment 2026-12-01), so a report written that way gets no notice."
+        },
+        {
+          "environment": "codex-macos",
+          "path": "PostToolUse shell commands that run the apply_patch program (shell tool)",
+          "status": "missing",
+          "reason": "The install puts the report check's Codex line on the patch tool only, so a report a shell command writes by running Codex's apply_patch program, which Codex reports as a shell command, gets no notice."
         }
       ]
     }

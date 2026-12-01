@@ -315,20 +315,23 @@ def find_commands_but_codex(command: str) -> str | None:
 
 
 def make_applied_coverage(applied: dict[str, list[dict[str, Any]]] = APPLIED_CODEX_HOOKS) -> dict[str, Any]:
-    """The coverage table with the named checks applied in Codex on macOS, as a passing live test would leave them."""
+    """The coverage table with only the named checks applied in Codex on macOS, as a passing live test would leave them,
+    whatever the repository's table applies there now, so these tests keep their meaning as live tests apply more."""
     coverage: dict[str, Any] = json.loads((REPOSITORY_ROOT / install.COVERAGE_FILE).read_text(encoding="utf-8"))
 
     for feature in coverage["features"]:
-        rows = [row for row in feature["rows"] if row["environment"] == CODEX_ENVIRONMENT]
+        others = [row for row in feature["rows"] if row["environment"] != CODEX_ENVIRONMENT]
+        hooks = applied.get(feature["id"])
+        row = {
+            "environment": CODEX_ENVIRONMENT,
+            "path": install.ANY_PATH,
+            "status": install.MISSING_STATUS,
+            "reason": "Not applied in this test.",
+        }
+        tested = {"path": "a tested Codex path", "status": install.APPLIED_STATUS, "hooks": hooks}
+        evidence = {"evidence": {"kind": "live", "version": TESTED_CODEX_VERSION}}
 
-        for row in rows if feature["id"] in applied else []:
-            row.pop("reason", None)
-            row.update(
-                status=install.APPLIED_STATUS,
-                path="a tested Codex path",
-                hooks=applied[feature["id"]],
-                evidence={"kind": "live", "version": TESTED_CODEX_VERSION},
-            )
+        feature["rows"] = [*others, {**row, **tested, **evidence} if hooks else row]
     return coverage
 
 
@@ -784,6 +787,10 @@ class InstallerTest(unittest.TestCase):
         self._directory = tempfile.TemporaryDirectory()
         self._platform = make_test_platform(Path(self._directory.name))
         self._commands = StubCommands(self._platform.codex_home / "config.toml")
+        coverage_patch = mock.patch.object(install, "load_coverage", return_value=make_applied_coverage({}))
+
+        coverage_patch.start()
+        self.addCleanup(coverage_patch.stop)
 
     def tearDown(self):
         self._directory.cleanup()
@@ -1326,10 +1333,10 @@ class CodexHooksInstallTest(unittest.TestCase):
             "PreToolUse": [make_hook_group(ORCA_COMMAND)],
             "Stop": [make_hook_group(ORCA_COMMAND), PASEO_CODEX_GROUP],
         }
-        coverage = mock.patch.object(install, "load_coverage", return_value=make_applied_coverage())
+        coverage_patch = mock.patch.object(install, "load_coverage", return_value=make_applied_coverage())
 
-        coverage.start()
-        self.addCleanup(coverage.stop)
+        coverage_patch.start()
+        self.addCleanup(coverage_patch.stop)
         self.addCleanup(self._directory.cleanup)
         write_codex_hooks(self._platform, self._other_hooks)
         self._config.write_text(

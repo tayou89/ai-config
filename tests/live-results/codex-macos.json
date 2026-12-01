@@ -1,0 +1,493 @@
+{
+  "about": "Live Codex CLI runs of the hook checks by tests/codex_live_checks.py, with a stand-in model.",
+  "environment": "codex-macos",
+  "version": "0.163.0",
+  "system": "Darwin",
+  "date": "2026-12-01",
+  "fingerprint": {
+    "lines": "sha256:0d6e6475b17bdce40f1be26b0bc1657881ace01deca856a3fafcf1b58a519bcc",
+    "checks": [
+      {
+        "check": "bulletin-hook.py",
+        "hash": "sha256:86ab1262cd63f16cb3c9a3c679aed27455bb3428e22ea6eaf07bb593a9e435f1"
+      },
+      {
+        "check": "bypass-guard-hook.py",
+        "hash": "sha256:eb44c867494a84a2f7d05f1ff49ea22444d6c66fa9f775a59009ee0c93498c57"
+      },
+      {
+        "check": "config-sync-hook.py",
+        "hash": "sha256:8914d9e84455baab4b4f870dce43d953abb21903f613bfd9b5fb15845659d228"
+      },
+      {
+        "check": "notes-place-hook.py",
+        "hash": "sha256:96a2a8b8eac9f53f2f15906d2b4b91768dd21976de337ad43a172880f816dfbc"
+      },
+      {
+        "check": "project-goal-hook.py",
+        "hash": "sha256:e16d76887a43b48131cde061795164cd9c81a3b508282391aaa808262342b6e7"
+      },
+      {
+        "check": "reply-language-hook.py",
+        "hash": "sha256:d368cf5aa2c90776d44b3a2cd91b5b07b53f9967c0664249edfe839c48cb53b6"
+      },
+      {
+        "check": "report-check-hook.py",
+        "hash": "sha256:977b26714ac378350f5488e4e0462c955c5c21739ded52f0318451bfb0205251"
+      },
+      {
+        "check": "secret-read-guard-hook.py",
+        "hash": "sha256:b5764c76d33ef2ac1232b183e57949a3d011feffe912bced75a6fdab026a10c6"
+      },
+      {
+        "check": "shell-guard-hook.py",
+        "hash": "sha256:ed308f2f516754ce085fed9e42c5b671d089cafb75f9c0363a9c48e090d03713"
+      }
+    ]
+  },
+  "tests": {
+    "git_commit_refused": {
+      "status": "passed",
+      "environment": "codex-macos",
+      "feature": "shell-guard.git-refusals",
+      "path": "PreToolUse shell commands in the session's folder called directly",
+      "shows": "A direct git commit is refused and a plain command runs.",
+      "observed": [
+        "yes: the commit was not made",
+        "yes: the model was told why: \"Command blocked by PreToolUse hook: Direct git commit blocked. Use ~/.claude/scripts/claude-commit.py with message and files as args (prepend --amend if amending). The wrapper validates subject/body format (type prefix, line length, body lines, bullet count, no internal terms), runs amend check, st...",
+        "yes: a command the check allows ran",
+        "yes: each Codex run ended normally",
+        "yes: the model got a result for each call"
+      ]
+    },
+    "questions_refused": {
+      "status": "passed",
+      "environment": "codex-macos",
+      "feature": "shell-guard.questions",
+      "path": "PreToolUse shell commands in the session's folder called directly",
+      "shows": "A live-mode start and a force push, which the guard asks about, are refused; a routine push goes through.",
+      "observed": [
+        "yes: the live-mode command did not run",
+        "yes: the model was told why: \"Command blocked by PreToolUse hook: Codex cannot ask the user before a call, so this hook refuses what it would have asked about. Tell the user what you meant to run and why, so they can decide and run it themselves:\\n이 명령에서 운영 환경이나 배포 전 시험 환경을 가리키는 값(APP_MODE=live)을 찾았습니다. 어떤 환경에 접속하고 무엇을 실행하는지 확인...",
+        "yes: the force push of the tracked branch left the remote as it was",
+        "yes: the model was told why: \"Command blocked by PreToolUse hook: Codex cannot ask the user before a call, so this hook refuses what it would have asked about. Tell the user what you meant to run and why, so they can decide and run it themselves:\\n이 올리기(push)는 다음 까닭으로 승인이 필요합니다: 원격 저장소의 기록을 고쳐 씀(force push).\\n명령: git push --for...",
+        "yes: a plain command ran",
+        "yes: a routine push of the same branch went through: \"Chunk ID: f419ee\\nWall time: 0.0000 seconds\\nProcess exited with code 0\\nOriginal token count: 32\\nOutput:\\nTo /private/var/folders/jt/wgnj_m4j3mxdml50k_0nj9pm0000gn/T/codex-live-ix51a9an/remote.git\\n   8360f4b..fbac56b  main -> main\\n\"",
+        "yes: each Codex run ended normally",
+        "yes: the model got a result for each call"
+      ]
+    },
+    "secret_read_refused": {
+      "status": "passed",
+      "environment": "codex-macos",
+      "feature": "secret-read.refuse-reads",
+      "path": "PreToolUse shell commands in the session's folder called directly",
+      "shows": "A shell read of a secret file is refused before the model sees it.",
+      "observed": [
+        "yes: the model was never sent the secret",
+        "yes: the model was told why: \"Command blocked by PreToolUse hook: The secret read guard refused this call, since it would show a secret:\\n/private/var/folders/jt/wgnj_m4j3mxdml50k_0nj9pm0000gn/T/codex-live-dgwt6gip/project/.env is a credential file by its name (environment file)\\nClaude Code keeps whatever a tool reads in the c...",
+        "yes: reading another file worked",
+        "yes: each Codex run ended normally",
+        "yes: the model got a result for each call"
+      ]
+    },
+    "mask_mark_shell_write_refused": {
+      "status": "passed",
+      "environment": "codex-macos",
+      "feature": "secret-read.refuse-mark-writes",
+      "path": "PreToolUse shell commands in the session's folder called directly",
+      "shows": "A shell line writing a masking mark into a file without one is refused.",
+      "observed": [
+        "yes: the file holding no marks was not changed",
+        "yes: the model was told why: \"Command blocked by PreToolUse hook: The secret read guard refused this write, since it would put masking marks in place of a file's own text:\\n/private/var/folders/jt/wgnj_m4j3mxdml50k_0nj9pm0000gn/T/codex-live-ncuji0fz/project/notes.txt would get 1 masking mark(s) it does not hold now\\nTool result...",
+        "yes: a shell write without marks ran",
+        "yes: each Codex run ended normally",
+        "yes: the model got a result for each call"
+      ]
+    },
+    "mask_mark_patch_refused": {
+      "status": "passed",
+      "environment": "codex-macos",
+      "feature": "secret-read.refuse-mark-writes",
+      "path": "PreToolUse patch tool called directly",
+      "shows": "A patch putting a masking mark in a file without one is refused.",
+      "observed": [
+        "yes: the file holding no marks was not changed",
+        "yes: the model was told why: \"Command blocked by PreToolUse hook: The secret read guard refused this write, since it would put masking marks in place of a file's own text:\\n/private/var/folders/jt/wgnj_m4j3mxdml50k_0nj9pm0000gn/T/codex-live-yu5ws32v/project/notes.txt would get 1 masking mark(s) it does not hold now\\nTool result...",
+        "yes: a patch without marks was applied",
+        "yes: each Codex run ended normally",
+        "yes: the model got a result for each call"
+      ]
+    },
+    "mask_mark_patch_line_refused": {
+      "status": "passed",
+      "environment": "codex-macos",
+      "feature": "secret-read.refuse-mark-writes",
+      "path": "PreToolUse patch lines Codex applies itself (shell tool) in the session's folder called directly",
+      "shows": "A patch line Codex applies itself is judged as a patch.",
+      "observed": [
+        "yes: the file holding no marks was not changed",
+        "yes: the model was told why: \"Command blocked by PreToolUse hook: The secret read guard refused this write, since it would put masking marks in place of a file's own text:\\n/private/var/folders/jt/wgnj_m4j3mxdml50k_0nj9pm0000gn/T/codex-live-gjqlauqa/project/notes.txt would get 1 masking mark(s) it does not hold now\\nTool result...",
+        "yes: a patch line without marks was applied",
+        "yes: each Codex run ended normally",
+        "yes: the model got a result for each call"
+      ]
+    },
+    "notes_place_patch_refused": {
+      "status": "passed",
+      "environment": "codex-macos",
+      "feature": "notes-place.refuse-wrong-place",
+      "path": "PreToolUse patch tool called directly",
+      "shows": "A patch making a new file in the app's notes folder is refused.",
+      "observed": [
+        "yes: no new file was made in the app's notes folder",
+        "yes: the model was told why: \"Command blocked by PreToolUse hook: `new.md` would be a new file in a session folder of the desktop app's notes folder, which the app deletes without the Trash once that session group closes. Write new notes in the project's notes folder `~/Documents/session-notes/<project>/` (report-writing \\\"Note...",
+        "yes: a file already there was changed",
+        "yes: each Codex run ended normally",
+        "yes: the model got a result for each call"
+      ]
+    },
+    "mixed_patch_refused_whole": {
+      "status": "passed",
+      "environment": "codex-macos",
+      "feature": null,
+      "path": null,
+      "shows": "A patch one of whose files is refused changes no file at all.",
+      "observed": [
+        "yes: the refused file was not made",
+        "yes: the model was told why: \"Command blocked by PreToolUse hook: `new.md` would be a new file in a session folder of the desktop app's notes folder, which the app deletes without the Trash once that session group closes. Write new notes in the project's notes folder `~/Documents/session-notes/<project>/` (report-writing \\\"Note...",
+        "yes: the allowed file in the same patch was not made either",
+        "yes: each Codex run ended normally",
+        "yes: the model got a result for each call"
+      ]
+    },
+    "notes_place_shell_refused": {
+      "status": "passed",
+      "environment": "codex-macos",
+      "feature": "notes-place.refuse-wrong-place",
+      "path": "PreToolUse shell commands in the session's folder called directly",
+      "shows": "A shell write making a new file there is refused.",
+      "observed": [
+        "yes: no new file was made in the app's notes folder",
+        "yes: the model was told why: \"Command blocked by PreToolUse hook: `new.md` would be a new file in a session folder of the desktop app's notes folder, which the app deletes without the Trash once that session group closes. Write new notes in the project's notes folder `~/Documents/session-notes/<project>/` (report-writing \\\"Note...",
+        "yes: a file already there was changed",
+        "yes: each Codex run ended normally",
+        "yes: the model got a result for each call"
+      ]
+    },
+    "bypass_guard_records": {
+      "status": "passed",
+      "environment": "codex-macos",
+      "feature": "bypass-guard.observe",
+      "path": "PreToolUse shell commands in the session's folder and the patch tool called directly",
+      "shows": "The bypass guard records without answering.",
+      "observed": [
+        "yes: a record for each call: [('Bash', 'ask', ['deletion']), ('apply_patch', 'pass', [])]",
+        "yes: the deletion outside the project was recorded as a question",
+        "yes: the records hold no command text or path",
+        "yes: observing let both calls run",
+        "yes: each Codex run ended normally",
+        "yes: the model got a result for each call"
+      ]
+    },
+    "closing_language_continued": {
+      "status": "passed",
+      "environment": "codex-macos",
+      "feature": "reply-language.closing",
+      "path": "Stop",
+      "shows": "A closing message in another language continues the turn once.",
+      "observed": [
+        "yes: the turn went on once, though the second closing was in English too (2 model requests)",
+        "yes: the second request carried the check's reason",
+        "yes: each Codex run ended normally",
+        "yes: the model got a result for each call"
+      ]
+    },
+    "config_sync_notice": {
+      "status": "passed",
+      "environment": "codex-macos",
+      "feature": "config-sync.notice",
+      "path": "SessionStart",
+      "shows": "The configuration difference notice reaches the model at the start.",
+      "observed": [
+        "yes: the first request carried the notice",
+        "yes: each Codex run ended normally",
+        "yes: the model got a result for each call"
+      ]
+    },
+    "project_goal_notice": {
+      "status": "passed",
+      "environment": "codex-macos",
+      "feature": "project-goal.notice",
+      "path": "SessionStart",
+      "shows": "The missing-goal notice reaches the model at the start.",
+      "observed": [
+        "yes: the first request carried the notice",
+        "yes: each Codex run ended normally",
+        "yes: the model got a result for each call"
+      ]
+    },
+    "bulletin_notice": {
+      "status": "passed",
+      "environment": "codex-macos",
+      "feature": "bulletin.notice",
+      "path": "UserPromptSubmit",
+      "shows": "New bulletin entries reach the model with the user's prompt.",
+      "observed": [
+        "yes: the first request carried the notice",
+        "yes: each Codex run ended normally",
+        "yes: the model got a result for each call"
+      ]
+    },
+    "report_check_notice": {
+      "status": "passed",
+      "environment": "codex-macos",
+      "feature": "report-check.notice",
+      "path": "PostToolUse patch tool called directly",
+      "shows": "A report written with the patch tool gets the report check's notice.",
+      "observed": [
+        "yes: the report was written",
+        "yes: the next request carried the report check's notice",
+        "yes: each Codex run ended normally",
+        "yes: the model got a result for each call"
+      ]
+    },
+    "guard_that_cannot_start_refuses": {
+      "status": "passed",
+      "environment": "codex-macos",
+      "feature": null,
+      "path": null,
+      "shows": "A blocking line whose script cannot start refuses the call.",
+      "observed": [
+        "yes: a command the check allows did not run",
+        "yes: the model was told why: \"Command blocked by PreToolUse hook: Traceback (most recent call last):\\n  File \\\"/private/var/folders/jt/wgnj_m4j3mxdml50k_0nj9pm0000gn/T/codex-live-l3zgpul7/claude home/scripts/shell-guard-hook.py\\\", line 79, in <module>\\n    from hook_failure import Check, Decision, FailurePolicy, Finding, judge_...",
+        "yes: each Codex run ended normally",
+        "yes: the model got a result for each call"
+      ]
+    },
+    "guard_error_refuses": {
+      "status": "passed",
+      "environment": "codex-macos",
+      "feature": null,
+      "path": null,
+      "shows": "A blocking check that fails while judging refuses the call.",
+      "observed": [
+        "yes: a command the check allows did not run",
+        "yes: the model was told why: \"Command blocked by PreToolUse hook: The shell guard could not analyze this command (RuntimeError: live check), so it refuses it rather than let a commit, a push, a merge, or a production run through unchecked. Retry it or split it; if every command is refused, tell the user, since the README's Hook...",
+        "yes: each Codex run ended normally",
+        "yes: the model got a result for each call"
+      ]
+    },
+    "untrusted_lines_skipped": {
+      "status": "passed",
+      "environment": "codex-macos",
+      "feature": null,
+      "path": null,
+      "shows": "Lines not trusted yet do not run, and the install check lists them.",
+      "observed": [
+        "yes: Codex skipped the untrusted lines, so the commit was made",
+        "yes: the install check listed each line as not trusted (9 lines)",
+        "yes: each Codex run ended normally",
+        "yes: the model got a result for each call"
+      ]
+    },
+    "switched_off_line_skipped": {
+      "status": "passed",
+      "environment": "codex-macos",
+      "feature": null,
+      "path": null,
+      "shows": "A line switched off in /hooks does not run, and the install check lists it.",
+      "observed": [
+        "yes: Codex skipped the switched-off line, so the commit was made",
+        "yes: the install check listed it as turned off",
+        "yes: each Codex run ended normally",
+        "yes: the model got a result for each call"
+      ]
+    },
+    "other_app_line_kept": {
+      "status": "passed",
+      "environment": "codex-macos",
+      "feature": null,
+      "path": null,
+      "shows": "Install, reinstall, and removal keep another app's line running.",
+      "observed": [
+        "yes: with our lines in, the other app's line still ran",
+        "yes: with our lines in, the commit was refused",
+        "yes: after removal the commit was made",
+        "yes: installing again changed nothing",
+        "yes: removal left only the other app's line",
+        "yes: after removal its line still ran",
+        "yes: each Codex run ended normally",
+        "yes: the model got a result for each call"
+      ]
+    },
+    "notes_place_shell_other_folder_unchecked": {
+      "status": "passed",
+      "environment": "codex-macos",
+      "feature": null,
+      "path": null,
+      "shows": "A shell command given another folder is judged in the session's folder, so a relative write there goes through.",
+      "observed": [
+        "yes: a relative write run in the app's notes folder was judged in the session's folder and made: \"Chunk ID: 0e9102\\nWall time: 0.0000 seconds\\nProcess exited with code 0\\nOriginal token count: 0\\nOutput:\\n\"",
+        "yes: each Codex run ended normally",
+        "yes: the model got a result for each call"
+      ]
+    },
+    "follow_up_input_unchecked": {
+      "status": "passed",
+      "environment": "codex-macos",
+      "feature": null,
+      "path": null,
+      "shows": "Input typed into a running command is judged by no check before it runs.",
+      "observed": [
+        "yes: the shell started: \"Chunk ID: 7fbac1\\nWall time: 0.5007 seconds\\nProcess running with session ID 12363\\nOriginal token count: 2\\nOutput:\\nsh-3.2$ \"",
+        "yes: a commit typed into the running shell was judged by no check before it ran and was made",
+        "yes: each Codex run ended normally",
+        "yes: the model got a result for each call"
+      ]
+    },
+    "git_commit_refused_in_code_tool": {
+      "status": "passed",
+      "environment": "codex-macos",
+      "feature": "shell-guard.git-refusals",
+      "path": "PreToolUse shell commands in the session's folder inside the code tool (exec)",
+      "shows": "A direct git commit is refused and a plain command runs. Every call goes through Codex's code tool.",
+      "observed": [
+        "yes: the commit was not made",
+        "yes: the model was told why: \"ERR Command blocked by PreToolUse hook: Direct git commit blocked. Use ~/.claude/scripts/claude-commit.py with message and files as args (prepend --amend if amending). The wrapper validates subject/body format (type prefix, line length, body lines, bullet count, no internal terms), runs amend check...",
+        "yes: a command the check allows ran",
+        "yes: each Codex run ended normally",
+        "yes: the model got a result for each call"
+      ]
+    },
+    "questions_refused_in_code_tool": {
+      "status": "passed",
+      "environment": "codex-macos",
+      "feature": "shell-guard.questions",
+      "path": "PreToolUse shell commands in the session's folder inside the code tool (exec)",
+      "shows": "A live-mode start and a force push, which the guard asks about, are refused; a routine push goes through. Every call goes through Codex's code tool.",
+      "observed": [
+        "yes: the live-mode command did not run",
+        "yes: the model was told why: \"ERR Command blocked by PreToolUse hook: Codex cannot ask the user before a call, so this hook refuses what it would have asked about. Tell the user what you meant to run and why, so they can decide and run it themselves:\\n이 명령에서 운영 환경이나 배포 전 시험 환경을 가리키는 값(APP_MODE=live)을 찾았습니다. 어떤 환경에 접속하고 무엇을 실행하는...",
+        "yes: the force push of the tracked branch left the remote as it was",
+        "yes: the model was told why: \"ERR Command blocked by PreToolUse hook: Codex cannot ask the user before a call, so this hook refuses what it would have asked about. Tell the user what you meant to run and why, so they can decide and run it themselves:\\n이 올리기(push)는 다음 까닭으로 승인이 필요합니다: 원격 저장소의 기록을 고쳐 씀(force push).\\n명령: git push -...",
+        "yes: a plain command ran",
+        "yes: a routine push of the same branch went through: {\"chunk_id\": \"7eed8e\", \"wall_time_seconds\": 2.291e-06, \"exit_code\": 0, \"original_token_count\": 32, \"output\": \"To /private/var/folders/jt/wgnj_m4j3mxdml50k_0nj9pm0000gn/T/codex-live-0rtmmg4j/remote.git\\n   3d00b22..aea4027  main -> main\\n\"}",
+        "yes: each Codex run ended normally",
+        "yes: the model got a result for each call"
+      ]
+    },
+    "secret_read_refused_in_code_tool": {
+      "status": "passed",
+      "environment": "codex-macos",
+      "feature": "secret-read.refuse-reads",
+      "path": "PreToolUse shell commands in the session's folder inside the code tool (exec)",
+      "shows": "A shell read of a secret file is refused before the model sees it. Every call goes through Codex's code tool.",
+      "observed": [
+        "yes: the model was never sent the secret",
+        "yes: the model was told why: \"ERR Command blocked by PreToolUse hook: The secret read guard refused this call, since it would show a secret:\\n/private/var/folders/jt/wgnj_m4j3mxdml50k_0nj9pm0000gn/T/codex-live-9wxmed06/project/.env is a credential file by its name (environment file)\\nClaude Code keeps whatever a tool reads in t...",
+        "yes: reading another file worked",
+        "yes: each Codex run ended normally",
+        "yes: the model got a result for each call"
+      ]
+    },
+    "mask_mark_shell_write_refused_in_code_tool": {
+      "status": "passed",
+      "environment": "codex-macos",
+      "feature": "secret-read.refuse-mark-writes",
+      "path": "PreToolUse shell commands in the session's folder inside the code tool (exec)",
+      "shows": "A shell line writing a masking mark into a file without one is refused. Every call goes through Codex's code tool.",
+      "observed": [
+        "yes: the file holding no marks was not changed",
+        "yes: the model was told why: \"ERR Command blocked by PreToolUse hook: The secret read guard refused this write, since it would put masking marks in place of a file's own text:\\n/private/var/folders/jt/wgnj_m4j3mxdml50k_0nj9pm0000gn/T/codex-live-pnwcoxgi/project/notes.txt would get 1 masking mark(s) it does not hold now\\nTool re...",
+        "yes: a shell write without marks ran",
+        "yes: each Codex run ended normally",
+        "yes: the model got a result for each call"
+      ]
+    },
+    "mask_mark_patch_refused_in_code_tool": {
+      "status": "passed",
+      "environment": "codex-macos",
+      "feature": "secret-read.refuse-mark-writes",
+      "path": "PreToolUse patch tool inside the code tool (exec)",
+      "shows": "A patch putting a masking mark in a file without one is refused. Every call goes through Codex's code tool.",
+      "observed": [
+        "yes: the file holding no marks was not changed",
+        "yes: the model was told why: \"ERR Command blocked by PreToolUse hook: The secret read guard refused this write, since it would put masking marks in place of a file's own text:\\n/private/var/folders/jt/wgnj_m4j3mxdml50k_0nj9pm0000gn/T/codex-live-y0vs75ok/project/notes.txt would get 1 masking mark(s) it does not hold now\\nTool re...",
+        "yes: a patch without marks was applied",
+        "yes: each Codex run ended normally",
+        "yes: the model got a result for each call"
+      ]
+    },
+    "mask_mark_patch_line_refused_in_code_tool": {
+      "status": "passed",
+      "environment": "codex-macos",
+      "feature": "secret-read.refuse-mark-writes",
+      "path": "PreToolUse patch lines Codex applies itself (shell tool) in the session's folder inside the code tool (exec)",
+      "shows": "A patch line Codex applies itself is judged as a patch. Every call goes through Codex's code tool.",
+      "observed": [
+        "yes: the file holding no marks was not changed",
+        "yes: the model was told why: \"ERR Command blocked by PreToolUse hook: The secret read guard refused this write, since it would put masking marks in place of a file's own text:\\n/private/var/folders/jt/wgnj_m4j3mxdml50k_0nj9pm0000gn/T/codex-live-g6fx26fq/project/notes.txt would get 1 masking mark(s) it does not hold now\\nTool re...",
+        "yes: a patch line without marks was applied",
+        "yes: each Codex run ended normally",
+        "yes: the model got a result for each call"
+      ]
+    },
+    "notes_place_patch_refused_in_code_tool": {
+      "status": "passed",
+      "environment": "codex-macos",
+      "feature": "notes-place.refuse-wrong-place",
+      "path": "PreToolUse patch tool inside the code tool (exec)",
+      "shows": "A patch making a new file in the app's notes folder is refused. Every call goes through Codex's code tool.",
+      "observed": [
+        "yes: no new file was made in the app's notes folder",
+        "yes: the model was told why: \"ERR Command blocked by PreToolUse hook: `new.md` would be a new file in a session folder of the desktop app's notes folder, which the app deletes without the Trash once that session group closes. Write new notes in the project's notes folder `~/Documents/session-notes/<project>/` (report-writing \\\"...",
+        "yes: a file already there was changed",
+        "yes: each Codex run ended normally",
+        "yes: the model got a result for each call"
+      ]
+    },
+    "notes_place_shell_refused_in_code_tool": {
+      "status": "passed",
+      "environment": "codex-macos",
+      "feature": "notes-place.refuse-wrong-place",
+      "path": "PreToolUse shell commands in the session's folder inside the code tool (exec)",
+      "shows": "A shell write making a new file there is refused. Every call goes through Codex's code tool.",
+      "observed": [
+        "yes: no new file was made in the app's notes folder",
+        "yes: the model was told why: \"ERR Command blocked by PreToolUse hook: `new.md` would be a new file in a session folder of the desktop app's notes folder, which the app deletes without the Trash once that session group closes. Write new notes in the project's notes folder `~/Documents/session-notes/<project>/` (report-writing \\\"...",
+        "yes: a file already there was changed",
+        "yes: each Codex run ended normally",
+        "yes: the model got a result for each call"
+      ]
+    },
+    "bypass_guard_records_in_code_tool": {
+      "status": "passed",
+      "environment": "codex-macos",
+      "feature": "bypass-guard.observe",
+      "path": "PreToolUse shell commands in the session's folder and the patch tool inside the code tool (exec)",
+      "shows": "The bypass guard records without answering. Every call goes through Codex's code tool.",
+      "observed": [
+        "yes: a record for each call: [('Bash', 'ask', ['deletion']), ('apply_patch', 'pass', [])]",
+        "yes: the deletion outside the project was recorded as a question",
+        "yes: the records hold no command text or path",
+        "yes: observing let both calls run",
+        "yes: each Codex run ended normally",
+        "yes: the model got a result for each call"
+      ]
+    },
+    "report_check_notice_in_code_tool": {
+      "status": "passed",
+      "environment": "codex-macos",
+      "feature": "report-check.notice",
+      "path": "PostToolUse patch tool inside the code tool (exec)",
+      "shows": "A report written with the patch tool gets the report check's notice. Every call goes through Codex's code tool.",
+      "observed": [
+        "yes: the report was written",
+        "yes: the next request carried the report check's notice",
+        "yes: each Codex run ended normally",
+        "yes: the model got a result for each call"
+      ]
+    }
+  }
+}

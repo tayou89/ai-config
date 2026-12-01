@@ -26,13 +26,14 @@ from types import ModuleType
 from typing import Any, Optional
 from unittest import mock
 
+from codex_live_checks import FINGERPRINT_KEY, LIVE_EVIDENCE, make_fingerprint
+
 REPOSITORY_ROOT = Path(__file__).resolve().parent.parent
 SCRIPTS_DIRECTORY = REPOSITORY_ROOT / "scripts"
 COVERAGE_PATH = REPOSITORY_ROOT / "tool-coverage.json"
 SETTINGS_PATH = REPOSITORY_ROOT / "settings.json"
 SCRIPT_COMMAND = re.compile(r'/scripts/([a-z_-]+\.py)"')
 ACTIONS = frozenset({"block", "ask", "mask", "record", "answer-check", "notice"})
-LIVE_EVIDENCE = "live"
 PASSED = "passed"
 RUN_HOOK_CALL = "run_hook("
 OBSERVED_CHECK = "observed"
@@ -54,6 +55,11 @@ OWN_ERROR_REFUSES = "refuses"
 OWN_ERROR_EXITS = "exits 1"
 OWN_ERROR_PRINTS = "prints it and exits 0"
 OWN_ERROR_SEE_NOTE = "see note"
+STALE_RESULT_MESSAGE = (
+    "{result} was made with other Codex lines or other check code than these, so it no longer shows they work there:"
+    " run `python3 tests/codex_live_checks.py --record` on a computer with that Codex version and commit the result"
+    " with tool-coverage.json"
+)
 ON_FAILURE_PATTERN = re.compile(r"^own error: (.+); failed run: (\w+)$")
 HOOK_INPUT_FIELDS = frozenset(
     {
@@ -330,6 +336,23 @@ class FeaturesTest(unittest.TestCase):
                 self.assertTrue(environment["tested_as"])
                 self.assertTrue(set(environment["evidence_kinds"]) <= {install.SUITE_EVIDENCE, LIVE_EVIDENCE})
                 self.assertTrue(not environment["tested"] or environment["evidence_scope"])
+
+    def test_live_results_were_made_with_the_current_lines_and_checks(self) -> None:
+        coverage = load_coverage()
+        results = {
+            (row["evidence"]["result"], row["environment"])
+            for feature in coverage["features"]
+            for row in feature["rows"]
+            if row["status"] == install.APPLIED_STATUS and row["evidence"]["kind"] == LIVE_EVIDENCE
+        }
+
+        for path, environment in sorted(results):
+            recorded = json.loads((REPOSITORY_ROOT / path).read_text(encoding="utf-8"))[FINGERPRINT_KEY]
+
+            with self.subTest(result=path):
+                self.assertEqual(
+                    recorded, make_fingerprint(coverage, environment), STALE_RESULT_MESSAGE.format(result=path)
+                )
 
     def test_a_missing_check_names_its_restrictions_for_that_tool(self) -> None:
         coverage = load_coverage()
