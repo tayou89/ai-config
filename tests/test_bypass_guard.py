@@ -2092,6 +2092,29 @@ class ReplayFixReviewTest(GuardTestCase):
             self.world.other,
         )
 
+    def test_values_read_again_as_math_are_still_judged(self) -> None:
+        """Bash reads a value again as math in `let`, `$(( ))`, the numbers `[[` compares, `-i` variables, array
+        subscripts, names `[[ -v` tests, and `$_`, running the substitutions in its subscripts, and zsh runs every
+        substitution after `${(e)name}` and `${(Qe)name}` (checked in bash 3.2 and 5.2 and zsh 5.9, 2026-12-01)."""
+        config = self.world.config
+
+        self.check_commands(
+            [
+                (f"x='a[$(touch {config}/rules/probe)]'; : $((x))", DENY),
+                (f"let 'a[$(touch {config}/rules/probe)]=1'", DENY),
+                (f"declare -i x; x='a[$(touch {config}/rules/probe)]'", DENY),
+                (f"x='a[$(touch {config}/rules/probe)]'; [[ $x -eq 0 ]]", DENY),
+                (f"[[ -v 'a[$(touch {config}/rules/probe)]' ]]", DENY),
+                (f": 'b[$(touch {config}/rules/probe)]'; : $((_))", DENY),
+                (f"a['$(touch {config}/rules/probe)']=1", DENY),
+                (f"x='$(touch {config}/rules/probe)'; : ${{(e)x}}", DENY),
+                (f"x='\\$(touch {config}/rules/probe)'; : ${{(Qe)x}}", DENY),
+                (f"n=3; echo $((n+1)) && ls {config}", PASS),
+                (f"x='a[$(touch {config}/rules/probe)]'; echo \"$x\"", PASS),
+            ],
+            self.world.other,
+        )
+
     def test_builtins_that_run_code_from_their_words_do_not_only_read(self) -> None:
         self.check_commands([("readarray -C 'touch ~/.claude/rules/probe; :' < input", ASK)], self.world.other)
         for command, reads in [
