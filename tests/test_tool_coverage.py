@@ -23,7 +23,7 @@ import unittest
 from collections.abc import Callable, Sequence
 from pathlib import Path
 from types import ModuleType
-from typing import Any
+from typing import Any, Optional
 from unittest import mock
 
 REPOSITORY_ROOT = Path(__file__).resolve().parent.parent
@@ -75,7 +75,7 @@ HOOK_INPUT_FIELDS = frozenset(
     }
 )
 
-Runner = Callable[[Sequence[str]], "subprocess.CompletedProcess[str]"]
+Runner = Callable[[Sequence[str], Optional[float]], "subprocess.CompletedProcess[str]"]
 
 
 def load_install() -> ModuleType:
@@ -168,11 +168,11 @@ def map_script_events() -> dict[str, set[str]]:
     return events
 
 
-def answer_version(arguments: Sequence[str]) -> subprocess.CompletedProcess[str]:
+def answer_version(arguments: Sequence[str], timeout: float | None = None) -> subprocess.CompletedProcess[str]:
     return subprocess.CompletedProcess(list(arguments), 0, stdout=f"codex-cli {CODEX_VERSION}\n", stderr="")
 
 
-def fail_version(arguments: Sequence[str]) -> subprocess.CompletedProcess[str]:
+def fail_version(arguments: Sequence[str], timeout: float | None = None) -> subprocess.CompletedProcess[str]:
     raise subprocess.TimeoutExpired(list(arguments), 5)
 
 
@@ -359,12 +359,51 @@ class FeaturesTest(unittest.TestCase):
             with self.subTest(environment=name):
                 self.assertTrue(environment["tested"] or environment.get("reason"))
 
+    def test_rows_applied_outside_claude_code_name_the_hooks_that_run_them(self) -> None:
+        coverage = load_coverage()
+        script_events = map_script_events()
+
+        for feature, row in list_rows():
+            tool = coverage["environments"][row["environment"]]["tool"]
+
+            with self.subTest(feature=feature["id"], environment=row["environment"]):
+                self.assertEqual("hooks" in row, row["status"] == install.APPLIED_STATUS and tool != CLAUDE)
+                for hook in row.get("hooks", []):
+                    self._check_codex_hook(hook, script_events[feature["entry"]])
+
+    def test_settings_json_runs_each_script_once_per_event(self) -> None:
+        matches = [(SCRIPT_COMMAND.search(command), event) for event, command in list_settings_commands()]
+        scripts = [(match.group(1), event) for match, event in matches if match]
+
+        self.assertEqual(len(scripts), len(set(scripts)))
+
+    def test_the_install_finds_the_settings_json_hook_of_each_applied_codex_row(self) -> None:
+        coverage = load_coverage()
+        settings = json.loads(SETTINGS_PATH.read_text(encoding="utf-8"))
+
+        for name in list_tool_environments(coverage, CODEX):
+            with self.subTest(environment=name):
+                hooks = install.make_codex_hooks(settings, coverage, name, install.CLAUDE_HOME_COMMAND_TEXT)
+
+                self.assertTrue(all(install.CODEX_TOOL_ARGUMENTS in hook.command for hook in hooks))
+
     def test_rows_have_a_known_status_and_what_it_needs(self) -> None:
         for feature, row in list_rows():
             with self.subTest(feature=feature["id"], environment=row["environment"]):
                 self.assertIn(row["status"], install.COVERAGE_STATUSES)
                 self.assertTrue(row["path"])
                 self._check_status_fields(feature, row)
+
+    def _check_codex_hook(self, hook: dict[str, Any], events: set[str]) -> None:
+        """A Codex event the script runs on; tools only on tool events, as plain names the matcher lists exactly."""
+        tools = hook.get("tools")
+
+        self.assertLessEqual(set(hook), {"event", "tools"})
+        self.assertIn(hook["event"], events & install.CODEX_HOOK_EVENTS)
+        if tools is not None:
+            self.assertIn(hook["event"], install.CODEX_TOOL_EVENTS)
+            self.assertTrue(tools)
+            self.assertTrue(all(install.CODEX_PLAIN_TOOL_NAME.match(tool) for tool in tools), tools)
 
     def _check_test_ids(self, tests: Sequence[str]) -> None:
         self.assertTrue(tests)

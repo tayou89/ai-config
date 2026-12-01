@@ -274,10 +274,12 @@ _INSTALL_OPTIONS = (
     "--from-upstream",
     "--revision",
     "--checkout",
+    "--remove-codex-hooks",
 )
 _INSTALL_WRITE_OPTION = "--apply"
 _INSTALL_UPSTREAM_OPTION = "--from-upstream"
-_INSTALL_ASKED_OPTIONS = frozenset({"--revision", "--checkout", "--allow-dirty"})
+# Taking our lines out of Codex turns its checks off, so it is asked about even from the reviewed upstream.
+_INSTALL_ASKED_OPTIONS = frozenset({"--revision", "--checkout", "--allow-dirty", "--remove-codex-hooks"})
 _UPSTREAM_INSTALL_PATH = "refs/remotes/origin/HEAD:scripts/install.py"
 _CHECKOUT_RECORD_FILE = "checkout"
 _SHARED_REPOSITORY_MARKERS = ("scripts/install.py", "scripts/hook_failure.py", "shared-rules")

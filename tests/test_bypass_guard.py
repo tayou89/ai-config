@@ -652,6 +652,9 @@ class InstallAndMergeTest(GuardTestCase):
                 (f"{install_command} --apply --from-upstream --rev abc", ASK),
                 (f"{install_command} --apply --from-upstream --checkout .", ASK),
                 (f"{install_command} --apply --from-upstream --allow", ASK),
+                (f"{install_command} --remove-codex-hooks", PASS),
+                (f"{install_command} --apply --from-upstream --remove-codex-hooks", ASK),
+                (f"{install_command} --apply --from-upstream --remove", ASK),
             ],
             shared,
         )

@@ -4,6 +4,7 @@
 Usage:
     install.py [--apply | --check] [--prune] [--allow-dirty] [--first-merge {keep-local,use-repository}]
                [--from-upstream [--revision COMMIT]] [--checkout PATH]
+    install.py --remove-codex-hooks [--apply]
 
 Without --apply nothing is written: the script prints what it would change.
 With --apply it first copies every file it replaces into a backups folder,
@@ -36,11 +37,21 @@ survive and lines the repository removed disappear. When no earlier copy is reco
 installed file differs, --first-merge says whether the differences are this
 computer's own lines (keep-local) or stale lines to replace (use-repository).
 
+Codex's hooks.json gets a line for each check tool-coverage.json marks
+applied in this computer's Codex environment, built from that check's
+settings.json hook. Codex knows a line by its event and position, so ours
+go after the lines other apps added, and the install stops rather than move
+one. It records our lines so the next run, and --remove-codex-hooks, which
+takes only them out and installs nothing else, handle only those. It never
+writes Codex's trust records: you trust each line in Codex's /hooks screen.
+
 With --check it writes nothing and skips the plugin commands, which take
 seconds, and lists what differs in both directions: work in this checkout
 that is not committed, pushed, or pulled, repository changes not installed
-here, and settings and files only this computer has. The session-start hook
-config-sync-hook.py runs it.
+here, settings and files only this computer has, and our Codex lines that
+Codex will not run as tested (untrusted, changed, or turned off lines, an
+untested Codex version, a login shell that gets in the way). The
+session-start hook config-sync-hook.py runs it.
 
 Plugins named in settings.json and codex/settings.json are installed with
 the claude and codex commands. Sign-ins stay manual and are listed at the end.
@@ -69,10 +80,12 @@ import argparse
 import datetime
 import difflib
 import filecmp
+import hashlib
 import json
 import os
 import platform
 import re
+import shlex
 import shutil
 import stat
 import subprocess
@@ -81,12 +94,16 @@ import tempfile
 import time
 from collections import Counter
 from dataclasses import dataclass
+from enum import Enum, auto
 from functools import cached_property
 from pathlib import Path
-from typing import Any, Callable, Dict, FrozenSet, Iterator, List, Mapping, Sequence, Set, Tuple
+from typing import Any, Callable, Dict, FrozenSet, Iterator, List, Mapping, Protocol, Sequence, Set, Tuple
 
 
-Runner = Callable[[Sequence[str]], "subprocess.CompletedProcess[str]"]
+class Runner(Protocol):
+    def __call__(self, arguments: Sequence[str], timeout: float | None = None) -> subprocess.CompletedProcess[str]: ...
+
+
 Executor = Callable[[Sequence[str]], int]
 
 REPOSITORY_ROOT = Path(__file__).resolve().parent.parent
@@ -188,8 +205,94 @@ HOOK_HANDLERS_KEY = "hooks"
 HOOK_COMMAND_KEY = "command"
 HOOK_PREVIEW_CHARACTERS = 80
 CODEX_HOOKS_FILE = "hooks.json"
+CODEX_DESCRIPTION_KEY = "description"
+# The top-level keys Codex 0.163.0 reads in hooks.json (codex-rs/config/src/hook_config.rs `HooksFile`); another one
+# fails the whole file, and Codex then skips every line in it.
+CODEX_HOOKS_FILE_KEYS = frozenset({CODEX_DESCRIPTION_KEY, HOOKS_KEY})
+DEFAULT_CLAUDE_HOME = ".claude"
+# How settings.json hook commands name the Claude folder; a Codex line names it by its path instead when
+# CLAUDE_CONFIG_DIR moves it.
+CLAUDE_HOME_COMMAND_TEXT = "$HOME/.claude"
+DOUBLE_QUOTED_SPECIAL = re.compile(r'(["$`\\])')
 # --check counts these apps' hooks on one line per app, since each adds many; matched by a text their handlers hold.
 APP_HOOK_MARKERS = {"Orca": "/.orca/agent-hooks/", "Paseo": "PASEO_HOOK_CLI"}
+CODEX_TOOL = "codex"
+CODEX_TOOL_ARGUMENTS = "--tool codex"
+CODEX_HOOKS_RECORD = "codex-hooks.json"
+CODEX_RECORD_LINES_KEY = "lines"
+CODEX_RECORD_EVENT_KEY = "event"
+CODEX_RECORD_CHECK_KEY = "check"
+CODEX_RECORD_COMMAND_KEY = "command"
+CODEX_RECORD_FIELDS = (CODEX_RECORD_EVENT_KEY, CODEX_RECORD_CHECK_KEY, CODEX_RECORD_COMMAND_KEY)
+HOOK_TYPE_KEY = "type"
+HOOK_COMMAND_TYPE = "command"
+HOOK_TIMEOUT_KEY = "timeout"
+HOOK_MATCHER_KEY = "matcher"
+HOOK_ON_FAILURE_KEY = "onFailure"
+BLOCKING_ON_FAILURE = "block"
+HOOK_SCRIPT_PATTERN = re.compile(r"/scripts/([A-Za-z0-9_.-]+\.py)\b")
+CODEX_BLOCKING_EXIT = 2
+CODEX_FAILED_CHECK_MESSAGE = "The {check} check could not run, so Codex refuses this call; tell the user."
+LOGIN_SHELL_OPTION = "-lc"
+LOGIN_SHELL_TIMEOUT_SECONDS = 5
+# What a Codex line needs from the login shell it runs in: a check's answer on stdout as printed, a variable set on the
+# command line, and a failed check's reason on stderr with exit 2, each passed on.
+LOGIN_SHELL_PROBE_ANSWER = "ai-config-probe-answer"
+LOGIN_SHELL_PROBE_REASON = "ai-config-probe-reason"
+LOGIN_SHELL_PROBE = f"printf %s {LOGIN_SHELL_PROBE_ANSWER}; AI_CONFIG_SHELL_PROBE=1 false || {{ echo {LOGIN_SHELL_PROBE_REASON} >&2; exit 2; }}"
+DEFAULT_SHELL = "/bin/sh"
+SHELL_VARIABLE = "SHELL"
+CODEX_HOOK_EVENTS = frozenset(
+    {
+        "PreToolUse",
+        "PermissionRequest",
+        "PostToolUse",
+        "SessionStart",
+        "SessionEnd",
+        "SubagentStart",
+        "SubagentStop",
+        "PreCompact",
+        "PostCompact",
+        "UserPromptSubmit",
+        "Stop",
+        "Interrupt",
+    }
+)
+CODEX_TOOL_EVENTS = frozenset({"PreToolUse", "PermissionRequest", "PostToolUse"})
+CODEX_PLAIN_TOOL_NAME = re.compile(r"^[A-Za-z0-9_]+$")
+ANY_MATCHERS = ("", "*")
+# Codex 0.163.0 trusts a hook line by a hash of the line in a normal form (codex-rs/hooks/src/engine/discovery.rs
+# `hook_hash`, events/common.rs `matcher_pattern_for_event`); its app server's hooks/list gave the same hashes.
+CODEX_MATCHERLESS_EVENTS = frozenset({"UserPromptSubmit", "Stop", "Interrupt"})
+CODEX_SHORT_TIMEOUT_EVENTS = frozenset({"SessionEnd", "Interrupt"})
+CODEX_SHORT_TIMEOUT_DEFAULT = 1
+CODEX_SHORT_TIMEOUT_MAXIMUM = 3
+CODEX_TIMEOUT_DEFAULT = 600
+CODEX_TIMEOUT_MINIMUM = 1
+CODEX_CONTEXT_LIMIT_EVENTS = frozenset(
+    {"PreToolUse", "PostToolUse", "SessionStart", "UserPromptSubmit", "SubagentStart"}
+)
+CODEX_CONTEXT_LIMIT_DEFAULT = 2500
+CODEX_ASYNC_KEY = "async"
+CODEX_STATUS_MESSAGE_KEY = "statusMessage"
+CODEX_CONTEXT_LIMIT_KEY = "additionalContextLimit"
+CODEX_EVENT_NAME_KEY = "event_name"
+CODEX_HASH_PREFIX = "sha256:"
+CODEX_ENABLED_KEY = "enabled"
+CODEX_TRUSTED_HASH_KEY = "trusted_hash"
+CODEX_HOOKS_TABLE = "hooks"
+CODEX_STATE_TABLE = "hooks.state"
+CODEX_HOOK_STATE_HEADER = re.compile(
+    r"""^\s*\[\s*hooks\s*\.\s*state\s*\.\s*("(?:[^"\\]|\\.)*"|'[^']*')\s*\]\s*(?:#.*)?$"""
+)
+TOML_ASSIGNMENT = re.compile(r"""^\s*((?:[^=\s"'#\[]|"(?:[^"\\]|\\.)*"|'[^']*'|[ \t])+?)\s*=\s*(.*)$""")
+TOML_SCALAR = re.compile(r"""^("(?:[^"\\]|\\.)*"|'[^']*'|[^\s#"'\[{]+)\s*(?:#.*)?$""")
+TOML_SPACE = re.compile(r"\s+")
+TOML_QUOTES = ('"', "'")
+TOML_BOOLEANS = {"true": True, "false": False}
+# What read_toml_scalar gives for a value it does not follow, such as one over several lines.
+UNREAD_TOML_VALUE = object()
+WORD_START = re.compile(r"(?<!^)(?=[A-Z])")
 ENABLED_PLUGINS_KEY = "enabledPlugins"
 MARKETPLACES_KEY = "extraKnownMarketplaces"
 ENVIRONMENT_KEY = "env"
@@ -204,7 +307,7 @@ FIRST_MERGE_USE_REPOSITORY = "use-repository"
 SYSTEM_MACOS = "Darwin"
 SYSTEM_WINDOWS = "Windows"
 SYSTEM_LINUX = "Linux"
-REQUIRED_COMMANDS = ("claude", "codex", "git", "gh", "node")
+REQUIRED_COMMANDS = ("claude", CODEX_TOOL, "git", "gh", "node")
 HOOK_COMMANDS = ("python3",)
 WINDOWS_HOOK_COMMANDS = ("python3", "bash")
 MACOS_APPLICATIONS_DIRECTORY = Path("/Applications")
@@ -228,7 +331,9 @@ PRUNE_FLAG = "--prune"
 FIRST_MERGE_FLAG = "--first-merge"
 CHECKOUT_FLAG = "--checkout"
 REVISION_FLAG = "--revision"
+REMOVE_CODEX_HOOKS_FLAG = "--remove-codex-hooks"
 PARTIAL_COPY_SUFFIX = ".partial"
+NEW_FILE_MODE = 0o666
 FETCH_HEAD_FILE = "FETCH_HEAD"
 FETCH_INTERVAL_SECONDS = 3600
 PER_COMPUTER_SETTINGS = (
@@ -265,6 +370,7 @@ TOML_QUOTES = ('"', "'")
 TOML_COMMENT = "#"
 CHECKOUT_SECTION = "Repository checkout"
 NOT_INSTALLED_SECTION = "Repository changes not installed here"
+CODEX_HOOKS_SECTION = "Codex check lines that do not run as tested until you act"
 LOCAL_ONLY_SECTION = "Only on this computer (bring into the repository, or list as per-computer in install.py)"
 IN_SYNC_MESSAGE = "This computer matches the repository."
 COVERAGE_FILE = "tool-coverage.json"
@@ -324,6 +430,7 @@ class Platform:
     application_paths: Tuple[Path, ...]
     hook_commands: Tuple[str, ...]
     links_ego_skill: bool
+    login_shell: str = DEFAULT_SHELL
 
 
 @dataclass(frozen=True)
@@ -342,6 +449,7 @@ class Options:
     from_upstream: bool = False
     checkout: Path | None = None
     revision: str = ""
+    remove_codex_hooks: bool = False
 
 
 @dataclass(frozen=True)
@@ -350,6 +458,54 @@ class HookHandler:
 
     event: str
     identity: str
+
+
+@dataclass(frozen=True)
+class CodexHook:
+    """A line of ours in Codex's hooks.json: one check script's settings.json handler on one event, known across
+    installs by that event and the check, whatever command runs it."""
+
+    event: str
+    check: str
+    group: Mapping[str, Any]
+
+    @property
+    def command(self) -> str:
+        return str(self.group[HOOK_HANDLERS_KEY][0][HOOK_COMMAND_KEY])
+
+
+class CodexValue(Enum):
+    """What one field of a Codex hook handler holds, as Codex 0.163.0 reads it (CODEX_HANDLER_FIELDS)."""
+
+    TEXT = auto()
+    OPTIONAL_TEXT = auto()
+    OPTIONAL_COUNT = auto()
+    FLAG = auto()
+    TABLE = auto()
+
+
+# The fields Codex 0.163.0 reads in each type of hook handler (codex-rs/config/src/hook_config.rs
+# `HookHandlerConfig`); a handler of another type, or a field of another kind, fails the whole hooks file.
+CODEX_HANDLER_FIELDS: dict[str, dict[str, CodexValue]] = {
+    HOOK_COMMAND_TYPE: {
+        HOOK_COMMAND_KEY: CodexValue.TEXT,
+        "commandWindows": CodexValue.OPTIONAL_TEXT,
+        "command_windows": CodexValue.OPTIONAL_TEXT,
+        HOOK_TIMEOUT_KEY: CodexValue.OPTIONAL_COUNT,
+        CODEX_ASYNC_KEY: CodexValue.FLAG,
+        CODEX_STATUS_MESSAGE_KEY: CodexValue.OPTIONAL_TEXT,
+        CODEX_CONTEXT_LIMIT_KEY: CodexValue.OPTIONAL_COUNT,
+    },
+    "mcp_tool": {
+        "server": CodexValue.TEXT,
+        "tool": CodexValue.TEXT,
+        "input": CodexValue.TABLE,
+        HOOK_TIMEOUT_KEY: CodexValue.OPTIONAL_COUNT,
+        CODEX_STATUS_MESSAGE_KEY: CodexValue.OPTIONAL_TEXT,
+    },
+    "prompt": {},
+    "agent": {},
+}
 
 
 @dataclass(frozen=True)
@@ -363,8 +519,8 @@ class KeyOwnership:
         return key in self.keys or any(key == table or key.startswith(table + ".") for table in self.tables)
 
 
-def run_command(arguments: Sequence[str]) -> "subprocess.CompletedProcess[str]":
-    return subprocess.run(list(arguments), capture_output=True, text=True, encoding="utf-8")
+def run_command(arguments: Sequence[str], timeout: float | None = None) -> "subprocess.CompletedProcess[str]":
+    return subprocess.run(list(arguments), capture_output=True, text=True, encoding="utf-8", timeout=timeout)
 
 
 def execute_command(arguments: Sequence[str]) -> int:
@@ -413,11 +569,12 @@ def make_platform(
     return Platform(
         system_name=system_name,
         home=home,
-        claude_home=resolve_tool_home(environment, "CLAUDE_CONFIG_DIR", home / ".claude"),
+        claude_home=resolve_tool_home(environment, "CLAUDE_CONFIG_DIR", home / DEFAULT_CLAUDE_HOME),
         codex_home=resolve_tool_home(environment, "CODEX_HOME", home / ".codex"),
         application_paths=application_paths,
         hook_commands=hook_commands,
         links_ego_skill=links_ego_skill,
+        login_shell=environment.get(SHELL_VARIABLE) or DEFAULT_SHELL,
     )
 
 
@@ -546,6 +703,534 @@ def parse_json_object(text: str) -> dict[str, Any]:
         return value if isinstance(value, dict) else {}
     except json.JSONDecodeError:
         return {}
+
+
+def parse_json_value(text: str) -> object:
+    """Text that is not JSON reads as None."""
+    try:
+        return json.loads(text)
+    except json.JSONDecodeError:
+        return None
+
+
+def make_codex_hooks(
+    settings: Mapping[str, Any],
+    coverage: Mapping[str, Any],
+    environment: str,
+    claude_home: str,
+) -> list[CodexHook]:
+    """Our Codex lines, in settings.json order: one for each check script and event that an applied row of
+    `environment` names, running that script's settings.json handler the way Codex needs, from the Claude folder
+    `claude_home` names (make_claude_home_text)."""
+    targets = list_codex_hook_targets(coverage, environment)
+    variables = settings.get(ENVIRONMENT_KEY, {})
+    hooks: dict[tuple[str, str], CodexHook] = {}
+
+    for event, entry in iterate_hook_entries(settings.get(HOOKS_KEY)):
+        group = read_hook_group(entry) or {}
+
+        for handler in group.get(HOOK_HANDLERS_KEY, []):
+            check = find_hook_script(handler)
+            target = (check, event)
+
+            if target in targets and target not in hooks:
+                command = make_codex_command(check, handler, coverage["scripts"][check], variables, claude_home)
+
+                hooks[target] = make_codex_hook(event, check, group, handler, targets[target], command)
+    check_codex_targets_found(targets, hooks)
+    return list(hooks.values())
+
+
+def list_codex_hook_targets(
+    coverage: Mapping[str, Any],
+    environment: str,
+) -> dict[tuple[str, str], tuple[str, ...] | None]:
+    """Each (check script, event) the applied rows of `environment` run, with the tools it matches: the rows' tools
+    together, or None for every tool when a row names none."""
+    entries = {feature["id"]: feature["entry"] for feature in coverage["features"]}
+    targets: dict[tuple[str, str], tuple[str, ...] | None] = {}
+
+    for row in list_coverage_rows(coverage, environment):
+        if row["status"] == APPLIED_STATUS:
+            for hook in row["hooks"]:
+                target = (entries[row["feature"]], hook["event"])
+                tools = hook.get("tools")
+                current = targets.get(target, ())
+
+                targets[target] = None if current is None or tools is None else tuple(sorted({*current, *tools}))
+    return targets
+
+
+def list_codex_tested_versions(coverage: Mapping[str, Any], environment: str) -> set[str]:
+    rows = list_coverage_rows(coverage, environment)
+
+    return {row["evidence"]["version"] for row in rows if row["status"] == APPLIED_STATUS}
+
+
+def find_hook_script(handler: object) -> str:
+    """The scripts/ file a settings.json handler runs, or "" when it runs none."""
+    match = HOOK_SCRIPT_PATTERN.search(read_hook_command(handler) or "")
+
+    return match.group(1) if match else ""
+
+
+def make_codex_hook(
+    event: str,
+    check: str,
+    group: Mapping[str, Any],
+    handler: Mapping[str, Any],
+    tools: tuple[str, ...] | None,
+    command: str,
+) -> CodexHook:
+    codex_handler: dict[str, Any] = {HOOK_TYPE_KEY: HOOK_COMMAND_TYPE, HOOK_COMMAND_KEY: command}
+    matcher = find_codex_matcher(event, group, tools)
+    codex_group: dict[str, Any] = {} if matcher is None else {HOOK_MATCHER_KEY: matcher}
+
+    if HOOK_TIMEOUT_KEY in handler:
+        codex_handler[HOOK_TIMEOUT_KEY] = handler[HOOK_TIMEOUT_KEY]
+    codex_group[HOOK_HANDLERS_KEY] = [codex_handler]
+    return CodexHook(event, check, codex_group)
+
+
+def make_codex_command(
+    check: str,
+    handler: Mapping[str, Any],
+    script: Mapping[str, Any],
+    variables: Mapping[str, Any],
+    claude_home: str,
+) -> str:
+    """The settings.json command answering in Codex's form (--tool codex), with the settings.json `env` values the
+    script reads set on the command line, since Codex has no such setting, and the Claude folder named as
+    `claude_home` gives it. Where Claude Code refuses the call when the
+    check fails to run (onFailure block), a failed run exits 2, which Codex reads as a refusal."""
+    names = [name for name in script["environment"] if name in variables]
+    prefix = "".join(f"{name}={shlex.quote(str(variables[name]))} " for name in names)
+    script_command = str(handler[HOOK_COMMAND_KEY]).replace(CLAUDE_HOME_COMMAND_TEXT, claude_home)
+    command = f"{prefix}{script_command} {CODEX_TOOL_ARGUMENTS}"
+
+    if handler.get(HOOK_ON_FAILURE_KEY) == BLOCKING_ON_FAILURE:
+        message = shlex.quote(CODEX_FAILED_CHECK_MESSAGE.format(check=check))
+
+        return f"{command} || {{ echo {message} >&2; exit {CODEX_BLOCKING_EXIT}; }}"
+    else:
+        return command
+
+
+def make_claude_home_text(platform_paths: Platform) -> str:
+    """How a Codex line names the Claude folder: as settings.json does for the usual one, or by its path, escaped for
+    the double quotes settings.json puts around it, when CLAUDE_CONFIG_DIR moves it, so Codex runs the scripts the
+    install wrote there."""
+    if platform_paths.claude_home == platform_paths.home / DEFAULT_CLAUDE_HOME:
+        return CLAUDE_HOME_COMMAND_TEXT
+    else:
+        return DOUBLE_QUOTED_SPECIAL.sub(r"\\\1", str(platform_paths.claude_home))
+
+
+def find_codex_matcher(event: str, group: Mapping[str, Any], tools: tuple[str, ...] | None) -> str | None:
+    """Codex names tools its own way, so a tool event matches the tools the coverage rows name, as an exact list; other
+    events keep the settings.json matcher, since Codex's session-start sources and the like are Claude Code's."""
+    matcher = group.get(HOOK_MATCHER_KEY)
+
+    if event in CODEX_TOOL_EVENTS:
+        return None if tools is None else "|".join(tools)
+    elif event in CODEX_MATCHERLESS_EVENTS or matcher in ANY_MATCHERS:
+        return None
+    else:
+        return matcher
+
+
+def merge_codex_hooks(
+    path: Path,
+    installed: Mapping[str, list[Any]],
+    desired: Sequence[CodexHook],
+    owned: Mapping[tuple[str, str], str],
+) -> dict[str, list[Any]]:
+    """Our lines replaced where they stand, new ones after every other line of their event, and ours no longer wanted
+    taken out. Codex keeps a line's trust under its place, so a change that would move another line stops instead."""
+    events = dict.fromkeys([*installed, *(hook.event for hook in desired)])
+    merged: dict[str, list[Any]] = {}
+
+    for event in events:
+        groups = installed.get(event, [])
+        wanted = {hook.check: hook.group for hook in desired if hook.event == event}
+
+        check_codex_lines_alone(path, event, groups, owned)
+        event_groups = merge_codex_event(event, groups, wanted, owned)
+
+        check_codex_places_kept(path, event, groups, event_groups, owned)
+        if event_groups or (event in installed and not groups):
+            merged[event] = event_groups
+    return merged
+
+
+def merge_codex_event(
+    event: str,
+    groups: Sequence[Any],
+    wanted: Mapping[str, Mapping[str, Any]],
+    owned: Mapping[tuple[str, str], str],
+) -> list[Any]:
+    merged: list[Any] = []
+    placed: set[str] = set()
+
+    for group in groups:
+        check = find_codex_hook_check(event, group, owned)
+
+        if check is None:
+            merged.append(group)
+        elif check in wanted and check not in placed:
+            merged.append(wanted[check])
+            placed.add(check)
+    return merged + [group for check, group in wanted.items() if check not in placed]
+
+
+def find_codex_hook_check(event: str, group: object, owned: Mapping[tuple[str, str], str]) -> str | None:
+    """The check behind one of our lines (a line of one handler whose command we wrote), or None for any other line."""
+    commands = list_codex_group_commands(group)
+
+    if len(commands) == 1:
+        return owned.get((event, commands[0]))
+    else:
+        return None
+
+
+def list_codex_group_commands(group: object) -> list[str]:
+    """The commands of a hooks.json line's handlers, in order; none for a line of another shape."""
+    handlers = group.get(HOOK_HANDLERS_KEY) if isinstance(group, dict) else None
+
+    return [read_hook_command(handler) or "" for handler in handlers] if isinstance(handlers, list) else []
+
+
+def read_codex_hooks_file(path: Path, text: str | None) -> dict[str, Any]:
+    """Codex's hooks.json as an object whose `hooks` maps each event to a list; a missing or blank file has none.
+    Any other shape stops the merge, since writing over a file the install cannot read would lose other apps' lines."""
+    value = {} if text is None or not text.strip() else parse_json_value(text)
+
+    if isinstance(value, dict) and is_codex_hooks_value(value.get(HOOKS_KEY, {})):
+        return value
+    else:
+        raise InstallError(
+            EXIT_MERGE_CONFLICT,
+            f"{path} is not a hooks file the install can read, so it was not changed; fix or move it, then install again.",
+        )
+
+
+def is_codex_hooks_value(hooks: object) -> bool:
+    return isinstance(hooks, dict) and all(isinstance(groups, list) for groups in hooks.values())
+
+
+def list_codex_hooks_file_problems(value: Mapping[str, Any]) -> list[str]:
+    """Why Codex 0.163.0 would skip every line of this hooks file (config/src/hook_config.rs `HooksFile`,
+    hooks/src/engine/discovery.rs `load_hooks_json`): a top-level key it does not know, or a value of another kind
+    where it reads one. Keys it does not know inside a line, and events it does not know, do not count, since Codex
+    reads past them."""
+    description = value.get(CODEX_DESCRIPTION_KEY)
+    keys = [f"it has the top-level key {key!r}" for key in sorted(set(value) - CODEX_HOOKS_FILE_KEYS)]
+    descriptions = [] if description is None or isinstance(description, str) else ["its description is not text"]
+    lines = [
+        describe_codex_group_problem(event, group)
+        for event, groups in value.get(HOOKS_KEY, {}).items()
+        if event in CODEX_HOOK_EVENTS
+        for group in groups
+    ]
+
+    return [*keys, *descriptions, *(line for line in lines if line)]
+
+
+def describe_codex_group_problem(event: str, group: object) -> str | None:
+    """Why Codex 0.163.0 cannot read one line of `event`, or None when it can."""
+    matcher = group.get(HOOK_MATCHER_KEY) if isinstance(group, dict) else None
+    handlers = group.get(HOOK_HANDLERS_KEY, []) if isinstance(group, dict) else None
+
+    if isinstance(group, dict) and (matcher is None or isinstance(matcher, str)) and isinstance(handlers, list):
+        problems = [describe_codex_handler_problem(event, handler) for handler in handlers]
+
+        return next((problem for problem in problems if problem), None)
+    else:
+        return f"a {event} line is not shaped as Codex reads one"
+
+
+def describe_codex_handler_problem(event: str, handler: object) -> str | None:
+    """Why Codex 0.163.0 cannot read one handler of a line, or None when it can; fields it does not know do not count."""
+    kind = handler.get(HOOK_TYPE_KEY) if isinstance(handler, dict) else None
+    fields = CODEX_HANDLER_FIELDS.get(kind) if isinstance(kind, str) else None
+
+    if isinstance(handler, dict) and fields is not None:
+        wrong = [name for name, value in fields.items() if not is_codex_field(handler, name, value)]
+
+        return f"a {event} handler's {', '.join(wrong)} is not what Codex reads there" if wrong else None
+    else:
+        return f"a {event} handler has no type Codex knows"
+
+
+def is_codex_field(handler: Mapping[str, Any], name: str, kind: CodexValue) -> bool:
+    """Whether Codex reads one field of a handler; a missing one reads as its default, except required text."""
+    if name in handler:
+        return is_codex_value(handler[name], kind)
+    else:
+        return kind is not CodexValue.TEXT
+
+
+def is_codex_value(value: object, kind: CodexValue) -> bool:
+    """Whether Codex 0.163.0 reads `value` as a field of this kind: its counts take no booleans, fractions, or negative
+    numbers, and a table holds no null anywhere, since Codex turns it into TOML."""
+    if kind is CodexValue.TEXT:
+        return isinstance(value, str)
+    elif kind is CodexValue.OPTIONAL_TEXT:
+        return value is None or isinstance(value, str)
+    elif kind is CodexValue.OPTIONAL_COUNT:
+        return value is None or (isinstance(value, int) and not isinstance(value, bool) and value >= 0)
+    elif kind is CodexValue.FLAG:
+        return isinstance(value, bool)
+    else:
+        return isinstance(value, dict) and is_toml_value(value)
+
+
+def is_toml_value(value: object) -> bool:
+    """Whether a JSON value has a TOML form: TOML has no null."""
+    if isinstance(value, dict):
+        return all(is_toml_value(item) for item in value.values())
+    elif isinstance(value, list):
+        return all(is_toml_value(item) for item in value)
+    else:
+        return value is not None
+
+
+def read_codex_hooks_record(path: Path) -> dict[tuple[str, str], str]:
+    """(event, Codex command) -> check for each line the install wrote last time. A damaged record stops the merge,
+    since reading it as empty would leave our lines in hooks.json as if they were another app's."""
+    text = read_text_if_exists(path)
+    record = parse_json_value(text) if text is not None else {CODEX_RECORD_LINES_KEY: []}
+    lines = record.get(CODEX_RECORD_LINES_KEY) if isinstance(record, dict) else None
+
+    if isinstance(lines, list) and all(is_codex_record_line(line) for line in lines):
+        return {
+            (line[CODEX_RECORD_EVENT_KEY], line[CODEX_RECORD_COMMAND_KEY]): line[CODEX_RECORD_CHECK_KEY]
+            for line in lines
+        }
+    else:
+        raise InstallError(
+            EXIT_MERGE_CONFLICT,
+            f"{path} could not be read, so Codex's hooks.json was not changed; move it aside and install again, and any line of ours only it knew then shows in --check as this computer's own.",
+        )
+
+
+def is_codex_record_line(line: object) -> bool:
+    return isinstance(line, dict) and all(isinstance(line.get(field), str) for field in CODEX_RECORD_FIELDS)
+
+
+def make_codex_hooks_record(hooks: Sequence[CodexHook]) -> str:
+    lines = [
+        {
+            CODEX_RECORD_EVENT_KEY: hook.event,
+            CODEX_RECORD_CHECK_KEY: hook.check,
+            CODEX_RECORD_COMMAND_KEY: hook.command,
+        }
+        for hook in hooks
+    ]
+
+    return format_json({CODEX_RECORD_LINES_KEY: lines})
+
+
+def make_codex_hook_key(hooks_path: Path, event: str, group_index: int) -> str:
+    """The name Codex keeps a line's trust under in config.toml: hooks.json's path in the Codex folder with its links
+    resolved, the event, and the line's place."""
+    return f"{hooks_path}:{make_codex_event_label(event)}:{group_index}:0"
+
+
+def make_codex_event_label(event: str) -> str:
+    return WORD_START.sub("_", event).lower()
+
+
+def make_codex_hook_hash(event: str, group: Mapping[str, Any]) -> str:
+    """The hash Codex compares with the trusted_hash it stored when the user trusted this line in /hooks."""
+    handler = normalize_codex_handler(event, group[HOOK_HANDLERS_KEY][0])
+    identity: dict[str, Any] = {CODEX_EVENT_NAME_KEY: make_codex_event_label(event), HOOK_HANDLERS_KEY: [handler]}
+    matcher = None if event in CODEX_MATCHERLESS_EVENTS else group.get(HOOK_MATCHER_KEY)
+
+    if matcher is not None:
+        identity[HOOK_MATCHER_KEY] = matcher
+    text = json.dumps(identity, sort_keys=True, separators=(",", ":"), ensure_ascii=False)
+
+    return CODEX_HASH_PREFIX + hashlib.sha256(text.encode("utf-8")).hexdigest()
+
+
+def normalize_codex_handler(event: str, handler: Mapping[str, Any]) -> dict[str, Any]:
+    """A handler as Codex hashes it: the timeout filled in and kept in range, and defaults left out."""
+    timeout = handler.get(HOOK_TIMEOUT_KEY)
+    status_message = handler.get(CODEX_STATUS_MESSAGE_KEY)
+    context_limit = handler.get(CODEX_CONTEXT_LIMIT_KEY)
+    normalized = {
+        HOOK_TYPE_KEY: HOOK_COMMAND_TYPE,
+        HOOK_COMMAND_KEY: handler[HOOK_COMMAND_KEY],
+        HOOK_TIMEOUT_KEY: normalize_codex_timeout(event, timeout),
+        CODEX_ASYNC_KEY: bool(handler.get(CODEX_ASYNC_KEY, False)),
+    }
+
+    if status_message is not None:
+        normalized[CODEX_STATUS_MESSAGE_KEY] = status_message
+    if context_limit not in (None, CODEX_CONTEXT_LIMIT_DEFAULT) and event in CODEX_CONTEXT_LIMIT_EVENTS:
+        normalized[CODEX_CONTEXT_LIMIT_KEY] = context_limit
+    return normalized
+
+
+def normalize_codex_timeout(event: str, timeout: int | None) -> int:
+    if event in CODEX_SHORT_TIMEOUT_EVENTS:
+        seconds = CODEX_SHORT_TIMEOUT_DEFAULT if timeout is None else timeout
+
+        return min(CODEX_SHORT_TIMEOUT_MAXIMUM, max(CODEX_TIMEOUT_MINIMUM, seconds))
+    else:
+        return max(CODEX_TIMEOUT_MINIMUM, CODEX_TIMEOUT_DEFAULT if timeout is None else timeout)
+
+
+def read_codex_hook_states(text: str) -> dict[str, dict[str, object]] | None:
+    """The [hooks.state."<key>"] tables Codex writes to config.toml when the user trusts or turns off a line, read as
+    Codex 0.163.0 reads them (hooks/src/config_rules.rs): it skips a table holding a value of another kind whole. None
+    when they are written in a form this reader does not follow (an inline table, dotted keys, a value over several
+    lines), since a guess could call an untrusted line trusted."""
+    states: dict[str, dict[str, object]] = {}
+    key: str | None = None
+    table = ""
+    readable = True
+
+    for line in text.splitlines():
+        header = CODEX_HOOK_STATE_HEADER.match(line)
+        other_header = TOML_TABLE_HEADER.match(line) or TOML_ARRAY_TABLE_HEADER.match(line)
+        assignment = TOML_ASSIGNMENT.match(line)
+
+        if header:
+            key = read_toml_key(header.group(1)).strip()
+            states.setdefault(key, {})
+        elif other_header:
+            key = None
+            table = other_header.group(1)
+        elif assignment and key is not None:
+            value = read_toml_scalar(assignment.group(2))
+
+            states[key][read_toml_key(assignment.group(1))] = value
+            readable = readable and value is not UNREAD_TOML_VALUE
+        elif assignment:
+            readable = readable and not is_codex_state_assignment(table, assignment.group(1))
+    if readable:
+        return {name: state for name, state in states.items() if is_codex_hook_state(state)}
+    else:
+        return None
+
+
+def is_codex_hook_state(state: Mapping[str, object]) -> bool:
+    """Whether Codex reads a table as a hook state: it skips one whose enabled is not a boolean or whose trusted_hash
+    is not text."""
+    enabled = state.get(CODEX_ENABLED_KEY, False)
+    trusted_hash = state.get(CODEX_TRUSTED_HASH_KEY, "")
+
+    return isinstance(enabled, bool) and isinstance(trusted_hash, str)
+
+
+def is_codex_state_assignment(table: str, key: str) -> bool:
+    """Whether a key outside the [hooks.state."<key>"] tables still sets hook states, as dotted keys or an inline
+    table do."""
+    path = TOML_SPACE.sub("", f"{table}.{key}" if table else key)
+
+    return path == CODEX_HOOKS_TABLE or path == CODEX_STATE_TABLE or path.startswith(f"{CODEX_STATE_TABLE}.")
+
+
+def read_toml_key(text: str) -> str:
+    """A TOML key as written, without the quotes of a quoted one."""
+    value = read_toml_scalar(text) if text.startswith(TOML_QUOTES) else text
+
+    return value if isinstance(value, str) else ""
+
+
+def read_toml_scalar(text: str) -> object:
+    """A one-line TOML value as a hook state field could take it: a string or a boolean as Python reads it, None for
+    another one-line value such as a number, and UNREAD_TOML_VALUE for one this reader does not follow."""
+    match = TOML_SCALAR.match(text)
+    token = match.group(1) if match else ""
+
+    if token.startswith("'"):
+        return token[1:-1]
+    elif token.startswith('"'):
+        value = parse_json_value(token)
+
+        return value if isinstance(value, str) else UNREAD_TOML_VALUE
+    elif token in TOML_BOOLEANS:
+        return TOML_BOOLEANS[token]
+    elif token:
+        return None
+    else:
+        return UNREAD_TOML_VALUE
+
+
+def list_other_codex_places(event: str, groups: Sequence[Any], owned: Mapping[tuple[str, str], str]) -> list[int]:
+    return [index for index, group in enumerate(groups) if find_codex_hook_check(event, group, owned) is None]
+
+
+def describe_codex_hook_state(hook: CodexHook, state: Mapping[str, object]) -> list[str]:
+    """Codex runs a line only while its trusted hash equals the line's hash and it is not turned off; one sentence for
+    each of those that fails."""
+    label = f"{CODEX_HOOKS_FILE} {hook.event} {hook.check}"
+    trusted_hash = state.get(CODEX_TRUSTED_HASH_KEY)
+    lines = []
+
+    if trusted_hash is None:
+        lines.append(f"{label}: not trusted in Codex yet, so Codex does not run it; trust it in Codex's /hooks screen")
+    elif trusted_hash != make_codex_hook_hash(hook.event, hook.group):
+        lines.append(f"{label}: changed since it was trusted, so Codex does not run it; trust it again in /hooks")
+    if state.get(CODEX_ENABLED_KEY) is False:
+        lines.append(f"{label}: turned off in Codex's /hooks screen, so Codex does not run it")
+    return lines
+
+
+def check_codex_targets_found(
+    targets: Mapping[tuple[str, str], object],
+    hooks: Mapping[tuple[str, str], object],
+) -> None:
+    missing = [f"{script} on {event}" for script, event in targets if (script, event) not in hooks]
+
+    if missing:
+        raise InstallError(
+            EXIT_UNREGISTERED,
+            f"{COVERAGE_FILE} applies {', '.join(missing)} in Codex, but settings.json runs no such hook to install.",
+        )
+
+
+def check_codex_lines_alone(
+    path: Path,
+    event: str,
+    groups: Sequence[Any],
+    owned: Mapping[tuple[str, str], str],
+) -> None:
+    """Stop when one of our commands shares a line of `event` with another handler: the install could neither replace
+    nor take out ours without moving that handler, which Codex would then ask to trust again."""
+    shared = [
+        commands
+        for commands in map(list_codex_group_commands, groups)
+        if len(commands) > 1 and any((event, command) in owned for command in commands)
+    ]
+
+    if shared:
+        raise InstallError(
+            EXIT_MERGE_CONFLICT,
+            f"{path}: another handler shares a {event} line with ours, so the install cannot change ours without moving it, and the file was not changed; take our handler out of that line by hand, then trust what moved in Codex's /hooks.",
+        )
+
+
+def check_codex_places_kept(
+    path: Path,
+    event: str,
+    before: Sequence[Any],
+    after: Sequence[Any],
+    owned: Mapping[tuple[str, str], str],
+) -> None:
+    """Stop when the merge would move another line of `event`, since Codex would then ask to trust it again."""
+    places_before = list_other_codex_places(event, before, owned)
+    places_after = list_other_codex_places(event, after, owned)
+
+    if places_before != places_after:
+        raise InstallError(
+            EXIT_MERGE_CONFLICT,
+            f"{path}: taking out our {event} line would move the lines after it, and Codex would ask to trust them "
+            f"again, so it was not changed; take our line out by hand and trust the moved lines in Codex's /hooks.",
+        )
 
 
 def make_machine_settings(claude_home: Path, mods: Sequence[Mod]) -> dict:
@@ -1102,14 +1787,67 @@ def load_json(path: Path) -> dict:
     return json.loads(path.read_text(encoding="utf-8"))
 
 
+def read_text_if_exists(path: Path) -> str | None:
+    return path.read_text(encoding="utf-8") if path.exists() else None
+
+
+def load_coverage() -> dict[str, Any]:
+    return load_json(REPOSITORY_ROOT / COVERAGE_FILE)
+
+
 def format_json(value: dict) -> str:
     return json.dumps(value, indent=2, ensure_ascii=False) + "\n"
 
 
 def write_text(path: Path, text: str) -> None:
+    """Write into a new file beside the destination, then rename it into place, so a hook or app reading it meanwhile
+    gets the old file or the new one whole."""
+    replace_text(path, text, lambda: True)
+
+
+def write_text_if_unchanged(path: Path, text: str, original: str | None) -> bool:
+    """write_text while the file still holds `original`, compared once the new file is ready, so only a change in the
+    instant before the rename is lost; Codex and the other apps that write hooks.json take no lock to stop that."""
+    return replace_text(path, text, lambda: read_text_if_exists(path) == original)
+
+
+def replace_text(path: Path, text: str, is_current: Callable[[], bool]) -> bool:
+    """Rename a new file holding `text` over `path` when `is_current` agrees just before, keeping the old file's
+    permissions and writing through a link to the file it names. The temporary file is created exclusively, as in
+    copy_into_place."""
     path.parent.mkdir(parents=True, exist_ok=True)
-    with open(path, "w", encoding="utf-8", newline="\n") as file:
-        file.write(text)
+    destination = path.resolve()
+    descriptor, partial_name = tempfile.mkstemp(
+        dir=destination.parent,
+        prefix=f".{destination.name}.",
+        suffix=PARTIAL_COPY_SUFFIX,
+    )
+    partial = Path(partial_name)
+
+    try:
+        with os.fdopen(descriptor, "w", encoding="utf-8", newline="\n") as file:
+            file.write(text)
+        copy_file_mode(destination, partial)
+        current = is_current()
+
+        if current:
+            os.replace(partial, destination)
+        return current
+    finally:
+        if os.path.lexists(partial):
+            partial.unlink()
+
+
+def copy_file_mode(source: Path, destination: Path) -> None:
+    """Give `destination` the permissions of `source`, or those of a new file where `source` does not exist yet, since
+    a temporary file starts readable by its owner alone."""
+    if source.exists():
+        shutil.copymode(source, destination)
+    else:
+        mask = os.umask(0)
+
+        os.umask(mask)
+        os.chmod(destination, NEW_FILE_MODE & ~mask)
 
 
 def is_preserved(relative_path: Path, preserved: Sequence[str]) -> bool:
@@ -1201,6 +1939,7 @@ class Installer:
         self._notes: List[str] = []
         self._conflicts: List[str] = []
         self._local_only: List[str] = []
+        self._codex_attention: list[str] = []
         self._mods = find_mods(REPOSITORY_ROOT)
         self._recorded_checkout = read_checkout_record(platform_paths.claude_home)
         self._checkout = resolve_checkout(options.checkout, self._recorded_checkout, REPOSITORY_ROOT)
@@ -1228,35 +1967,46 @@ class Installer:
         self._find_local_only()
         return {
             NOT_INSTALLED_SECTION: self._changes + [conflict.splitlines()[0] for conflict in self._conflicts],
+            CODEX_HOOKS_SECTION: self._codex_attention,
             LOCAL_ONLY_SECTION: self._local_only,
         }
 
-    def print_summary(self) -> None:
-        heading = "Changed" if self._options.apply else "Would change (dry run; pass --apply to write)"
+    def remove_codex_hooks(self) -> None:
+        """Take only our lines out of Codex's hooks.json, leaving every other part of the setup as it is."""
+        self._install_codex_hooks()
 
-        print(f"{heading}:")
-        for line in self._changes or ["nothing"]:
-            print(f"  - {line}")
-        if self._local_only:
-            print(f"{LOCAL_ONLY_SECTION}:")
-            for line in self._local_only:
-                print(f"  - {line}")
+    def print_summary(self) -> None:
+        self.print_changes()
+        for heading, lines in ((LOCAL_ONLY_SECTION, self._local_only), (CODEX_HOOKS_SECTION, self._codex_attention)):
+            if lines:
+                print(f"{heading}:")
+                for line in lines:
+                    print(f"  - {line}")
         if self._notes:
             print("Notes:")
             for line in self._notes:
                 print(f"  - {line}")
-        if self._options.apply and self._changes:
-            print(f"Backups: {self._find_backup(self._platform.claude_home)} and {self._find_backup(self._platform.codex_home)}")
         print_hook_coverage(self.list_hook_coverage())
         print("Do by hand on a new computer:")
         for line in MANUAL_STEPS:
             print(f"  - {line}")
 
+    def print_changes(self) -> None:
+        heading = "Changed" if self._options.apply else "Would change (dry run; pass --apply to write)"
+
+        print(f"{heading}:")
+        for line in self._changes or ["nothing"]:
+            print(f"  - {line}")
+        if self._options.apply and self._changes:
+            print(
+                f"Backups: {self._find_backup(self._platform.claude_home)} and {self._find_backup(self._platform.codex_home)}"
+            )
+
     def list_hook_coverage(self) -> list[tuple[str, list[str]]]:
         """Each AI tool installed here with its counts line and what it misses; the report only informs, so a table
         it cannot read becomes a line saying so rather than stopping the install or its check."""
         try:
-            coverage = load_json(REPOSITORY_ROOT / COVERAGE_FILE)
+            coverage = load_coverage()
             tools = sorted({entry["tool"] for entry in coverage["environments"].values()})
         except (OSError, ValueError, KeyError, TypeError, AttributeError) as error:
             return [(f"{COVERAGE_UNREADABLE} ({error!r})", [])]
@@ -1348,6 +2098,124 @@ class Installer:
         for skill in sorted(list_entries(CODEX_SOURCE_DIRECTORY / SKILLS_DIRECTORY)):
             self._sync_directory(skill, codex_home / SKILLS_DIRECTORY / skill.name, codex_home, ())
         self._install_codex_config()
+        self._install_codex_hooks()
+
+    def _install_codex_hooks(self) -> None:
+        """Put our lines in Codex's hooks.json, or take them out with --remove-codex-hooks, and list what keeps them
+        from running. Codex is never told to trust them: the user does that in Codex's /hooks screen."""
+        path = self._platform.codex_home / CODEX_HOOKS_FILE
+
+        try:
+            text = read_text_if_exists(path)
+            installed = read_codex_hooks_file(path, text)
+            desired = [] if self._options.remove_codex_hooks else self._codex_hooks
+            hooks = merge_codex_hooks(path, installed.get(HOOKS_KEY, {}), desired, self._owned_codex_hooks)
+            merged = {**installed, HOOKS_KEY: hooks}
+            unchanged = hooks == installed.get(HOOKS_KEY, {})
+
+            if unchanged or self._write_codex_hooks(path, format_json(merged), text):
+                self._record_codex_hooks(desired)
+                self._codex_attention = self._list_codex_attention(merged, desired)
+        except InstallError as error:
+            self._conflicts.append(str(error))
+        except (OSError, UnicodeDecodeError) as error:
+            self._conflicts.append(f"{path} or the files beside it could not be read ({error}), so it was not changed.")
+
+    def _write_codex_hooks(self, path: Path, text: str, original: str | None) -> bool:
+        """Write only while the file still holds what the merge read, compared again just before the new file takes its
+        place, so a line another app wrote meanwhile stays."""
+        self._changes.append(f"write {path}")
+        if self._options.apply:
+            self._back_up(path, self._platform.codex_home)
+            written = write_text_if_unchanged(path, text, original)
+        else:
+            written = read_text_if_exists(path) == original
+        if not written:
+            self._conflicts.append(f"{path} changed while the install merged it, so it was not written; install again.")
+        return written
+
+    def _record_codex_hooks(self, hooks: Sequence[CodexHook]) -> None:
+        """Record the lines written, so the next install or removal knows them however their command changes."""
+        record = self._codex_hooks_record
+        text = make_codex_hooks_record(hooks)
+        current = read_text_if_exists(record)
+
+        if self._options.apply and current != text:
+            write_text(record, text)
+
+    def _list_codex_attention(self, value: Mapping[str, Any], desired: Sequence[CodexHook]) -> list[str]:
+        """What keeps our lines from running as tested: a hooks file Codex skips, trust, switched-off lines, another
+        Codex version, or a login shell that gets in the way of the answers."""
+        if desired:
+            problems = list_codex_hooks_file_problems(value)
+
+            return [
+                *(
+                    f"{CODEX_HOOKS_FILE}: Codex skips every line in it, ours included, because {problem}; fix that part by hand, since the install changes only its own lines"
+                    for problem in problems
+                ),
+                *self._list_codex_trust_problems(value[HOOKS_KEY], desired),
+                *self._list_codex_version_problems(),
+                *self._list_login_shell_problems(),
+            ]
+        else:
+            return []
+
+    def _list_codex_trust_problems(self, hooks: Mapping[str, list[Any]], desired: Sequence[CodexHook]) -> list[str]:
+        codex_home = self._platform.codex_home
+        states = read_codex_hook_states(read_text_if_exists(codex_home / CODEX_CONFIG_FILE) or "")
+        hooks_path = codex_home.resolve() / CODEX_HOOKS_FILE
+
+        if states is not None:
+            return [
+                line
+                for hook in desired
+                for line in describe_codex_hook_state(
+                    hook,
+                    states.get(make_codex_hook_key(hooks_path, hook.event, hooks[hook.event].index(hook.group)), {}),
+                )
+            ]
+        else:
+            return [
+                f"{CODEX_CONFIG_FILE} keeps its hooks.state trust records in a form the install does not read, so it cannot tell whether Codex runs our lines; check them in Codex's /hooks screen"
+            ]
+
+    def _list_codex_version_problems(self) -> list[str]:
+        tested = list_codex_tested_versions(load_coverage(), self._codex_environment or "")
+        installed = read_tool_version(self._run, CODEX_TOOL)
+        tested_text = ", ".join(sorted(tested))
+
+        if tested == {installed}:
+            return []
+        elif installed == UNKNOWN_VERSION:
+            return [f"Codex's version could not be read, and its lines were tested with Codex {tested_text}"]
+        else:
+            return [
+                f"Codex {installed} is installed, but its lines were tested with Codex {tested_text}; test them again"
+            ]
+
+    def _list_login_shell_problems(self) -> list[str]:
+        """Codex runs each line through `$SHELL -lc`: the shell must hand back a check's answer on stdout as printed,
+        its reason on stderr, and exit 2, or a failed check would let the call through and an answer would not read as
+        one. A shell that has not answered within a few seconds counts as one that gets in the way, since a check
+        waiting on it lets calls through when Codex's time limit ends it."""
+        shell = self._platform.login_shell
+
+        try:
+            result = self._run([shell, LOGIN_SHELL_OPTION, LOGIN_SHELL_PROBE], timeout=LOGIN_SHELL_TIMEOUT_SECONDS)
+            works = (
+                result.returncode == CODEX_BLOCKING_EXIT
+                and result.stdout == LOGIN_SHELL_PROBE_ANSWER
+                and LOGIN_SHELL_PROBE_REASON in result.stderr
+            )
+        except (OSError, subprocess.SubprocessError):
+            works = False
+        if works:
+            return []
+        else:
+            return [
+                f"{shell}, started as a login shell, prints text of its own, drops a check's answer or reason, hides a failed check's exit code, or is slow to start, so Codex check lines may let calls through"
+            ]
 
     def _install_settings(self) -> None:
         claude_home = self._platform.claude_home
@@ -1372,7 +2240,7 @@ class Installer:
     def _install_codex_config(self) -> None:
         try:
             path = self._platform.codex_home / CODEX_CONFIG_FILE
-            current = path.read_text(encoding="utf-8") if path.exists() else ""
+            current = read_text_if_exists(path) or ""
             updated = set_toml_values(current, load_json(CODEX_SETTINGS_PATH)["config"])
 
             if updated != current:
@@ -1470,20 +2338,20 @@ class Installer:
             self._notes.append("Skipped Claude plugins because `claude` is missing.")
 
     def _install_codex_plugins(self) -> None:
-        if self._which("codex"):
+        if self._which(CODEX_TOOL):
             codex_settings = load_json(CODEX_SETTINGS_PATH)
             config_path = self._platform.codex_home / CODEX_CONFIG_FILE
-            config = config_path.read_text(encoding="utf-8") if config_path.exists() else ""
+            config = read_text_if_exists(config_path) or ""
             statuses = self._read_codex_plugin_statuses()
             missing = [plugin for plugin in codex_settings["plugins"] if statuses.get(plugin) != CODEX_INSTALLED_STATUS]
 
             for name, source in codex_settings["marketplaces"].items():
                 if not self._has_codex_marketplace(config, name):
-                    self._run_action(["codex", "plugin", "marketplace", "add", source])
+                    self._run_action([CODEX_TOOL, "plugin", "marketplace", "add", source])
             if missing:
-                self._run_action(["codex", "plugin", "marketplace", "upgrade"])
+                self._run_action([CODEX_TOOL, "plugin", "marketplace", "upgrade"])
             for plugin in missing:
-                self._run_action(["codex", "plugin", "add", plugin])
+                self._run_action([CODEX_TOOL, "plugin", "add", plugin])
         else:
             self._notes.append("Skipped Codex plugins because `codex` is missing.")
 
@@ -1518,10 +2386,15 @@ class Installer:
         settings = self._platform.claude_home / SETTINGS_FILE
         codex_hooks = self._platform.codex_home / CODEX_HOOKS_FILE
         installed = load_json(settings) if settings.exists() else {}
-        codex_text = codex_hooks.read_text(encoding="utf-8") if codex_hooks.exists() else ""
 
+        try:
+            codex_text = read_text_if_exists(codex_hooks) or ""
+            codex_owned = {HookHandler(event, command) for event, command in self._owned_codex_hooks}
+        except (OSError, UnicodeDecodeError, InstallError):
+            # The Codex hook merge already lists this file, its record, or our lines as ones it cannot read or make.
+            codex_text, codex_owned = "", set()
         self._report_kept_hooks(settings, installed.get(HOOKS_KEY), self._owned_hooks)
-        self._report_kept_hooks(codex_hooks, parse_json_object(codex_text).get(HOOKS_KEY), set())
+        self._report_kept_hooks(codex_hooks, parse_json_object(codex_text).get(HOOKS_KEY), codex_owned)
 
     def _report_kept_hooks(self, path: Path, hooks: object, owned: set[HookHandler]) -> None:
         """List kept hooks as local-only: one line per app in APP_HOOK_MARKERS, and one per hook no such app wrote."""
@@ -1610,6 +2483,49 @@ class Installer:
         else:
             return current | self._read_committed_hooks()
 
+    @cached_property
+    def _codex_environment(self) -> str | None:
+        """The tested Codex environment of this system, or None where Codex is not installed."""
+        if self._which(CODEX_TOOL):
+            return find_coverage_environment(load_coverage(), CODEX_TOOL, self._platform.system_name)
+        else:
+            return None
+
+    @cached_property
+    def _codex_hooks(self) -> list[CodexHook]:
+        """Our Codex lines here: none where Codex is missing or no environment in the coverage table covers it."""
+        if self._codex_environment is None:
+            return []
+        else:
+            settings = load_json(REPOSITORY_ROOT / SETTINGS_FILE)
+            claude_home = make_claude_home_text(self._platform)
+
+            return make_codex_hooks(settings, load_coverage(), self._codex_environment, claude_home)
+
+    @cached_property
+    def _owned_codex_hooks(self) -> dict[tuple[str, str], str]:
+        """(event, Codex command) -> check, for the lines the last install recorded and the ones this one writes; every
+        other line in hooks.json is another app's or the user's."""
+        recorded = read_codex_hooks_record(self._codex_hooks_record)
+        current = {(hook.event, hook.command): hook.check for hook in self._list_known_codex_hooks()}
+
+        return {**recorded, **current}
+
+    def _list_known_codex_hooks(self) -> list[CodexHook]:
+        """Our Codex lines as the repository makes them now. A removal goes on without them when the repository can no
+        longer make them, since it must also work from the record alone after a change broke them."""
+        try:
+            return self._codex_hooks
+        except InstallError:
+            if self._options.remove_codex_hooks:
+                return []
+            else:
+                raise
+
+    @property
+    def _codex_hooks_record(self) -> Path:
+        return self._platform.codex_home / STATE_DIRECTORY / CODEX_HOOKS_RECORD
+
     def _read_committed_hooks(self) -> set[HookHandler]:
         """Every hook a committed settings.json held, since earlier installs replaced the list with one of those."""
         repository = str(REPOSITORY_ROOT)
@@ -1626,7 +2542,7 @@ class Installer:
         return json.loads(run_required(self._run, arguments) or "[]")
 
     def _read_codex_plugin_statuses(self) -> Dict[str, str]:
-        result = self._run(["codex", "plugin", "list"])
+        result = self._run([CODEX_TOOL, "plugin", "list"])
         statuses = {}
 
         for line in result.stdout.splitlines():
@@ -1714,6 +2630,11 @@ def parse_options(arguments: Sequence[str]) -> Options:
         help="with --from-upstream, install this commit of origin's default branch instead of its tip, such as the merge before a broken one",
     )
     parser.add_argument(
+        REMOVE_CODEX_HOOKS_FLAG,
+        action="store_true",
+        help="only take the lines this install added out of Codex's hooks.json (with --apply; default: only show them)",
+    )
+    parser.add_argument(
         CHECKOUT_FLAG,
         type=parse_checkout,
         help="the working checkout to record for the session-start check and to set core.hooksPath in (default: the recorded one while it has scripts/install.py, else this one)",
@@ -1730,6 +2651,7 @@ def parse_options(arguments: Sequence[str]) -> Options:
         from_upstream=parsed.from_upstream,
         checkout=parsed.checkout,
         revision=parsed.revision,
+        remove_codex_hooks=parsed.remove_codex_hooks,
     )
 
 
@@ -1751,6 +2673,10 @@ def check_mode_options(parser: argparse.ArgumentParser, parsed: argparse.Namespa
         )
     elif parsed.revision and not parsed.from_upstream:
         parser.error("--revision names a commit of origin's default branch, so it needs --from-upstream")
+    elif parsed.remove_codex_hooks and (parsed.check or parsed.from_upstream):
+        parser.error(
+            f"{REMOVE_CODEX_HOOKS_FLAG} only changes this computer's hooks.json, so it takes neither --check nor --from-upstream",
+        )
 
 
 def run_from_upstream(
@@ -1794,6 +2720,16 @@ def run_install(platform_paths: Platform, options: Options) -> int:
     return 0
 
 
+def run_codex_hook_removal(platform_paths: Platform, options: Options) -> int:
+    """Take our lines out of Codex's hooks.json alone; no repository file is installed, so its state does not matter."""
+    installer = Installer(platform_paths, options, run_command, shutil.which)
+
+    installer.remove_codex_hooks()
+    installer.print_changes()
+    installer.check_conflicts()
+    return 0
+
+
 def run_check(platform_paths: Platform, options: Options) -> int:
     check_registered_entries(REPOSITORY_ROOT)
     checkout = find_checkout_differences(run_command, REPOSITORY_ROOT, time.time())
@@ -1825,6 +2761,8 @@ def main(arguments: Sequence[str]) -> int:
             return run_check(platform_paths, options)
         elif options.from_upstream:
             return run_from_upstream(REPOSITORY_ROOT, platform_paths, options, run_command, execute_command)
+        elif options.remove_codex_hooks:
+            return run_codex_hook_removal(platform_paths, options)
         else:
             return run_install(platform_paths, options)
     except InstallError as error:
