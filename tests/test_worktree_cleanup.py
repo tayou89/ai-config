@@ -5,8 +5,10 @@ from __future__ import annotations
 
 import contextlib
 import errno
+import hashlib
 import io
 import json
+import os
 import shutil
 import subprocess
 import sys
@@ -77,6 +79,11 @@ SETTINGS = '{"permissions": {"allow": []}}\n'
 CHECK_ORDER = ("list_process_problems", "list_orca_problems", "list_integration_problems", "list_file_problems", "remove")
 LS_FILES = "ls-files"
 FAILED_GIT = 128
+GENERATED_FILE = "app/.env"
+GENERATED_EXCLUDES = f"{DEFAULT_EXCLUDES}.env\ndraft.txt.link\n"
+GENERATED_RECORD = "disposable-files.sha256"
+GENERATED_TEXT = "DATABASE_PORT=5433\nPROVIDER_KEY=\n"
+LINKED_GENERATED_FILE = "draft.txt.link"
 
 
 class _UnreadableEntry:
@@ -483,14 +490,32 @@ class RegenerableMatchingTest(unittest.TestCase):
             top.unlink()
 
 
-class IncludedCopyTest(unittest.TestCase):
-    """Claude Code and Orca copy the ignored files .worktreeinclude names from the original checkout into each worktree."""
+class _KeptFileTest(unittest.TestCase):
+    """A task worktree whose ignored files the tests vouch for or leave unproven."""
+
+    EXCLUDES = DEFAULT_EXCLUDES
 
     def setUp(self) -> None:
-        self.cleanup_world = CleanupWorld(PULL_REQUEST_POLICY, INCLUDED_EXCLUDES)
+        self.cleanup_world = CleanupWorld(PULL_REQUEST_POLICY, self.EXCLUDES)
         self.world = self.cleanup_world.world
         self.addCleanup(self.world.close)
         self.worktree, _ = self.cleanup_world.make_task(0, "task-a")
+
+    def _assert_kept(self, words: str) -> None:
+        result = self.cleanup_world.cleanup(self.worktree, "--abandoned")
+
+        self.assertEqual(result.returncode, EXIT_NOT_READY)
+        self.assertIn(words, result.stderr)
+        self.assertTrue(self.worktree.exists())
+
+
+class IncludedCopyTest(_KeptFileTest):
+    """Claude Code and Orca copy the ignored files .worktreeinclude names from the original checkout into each worktree."""
+
+    EXCLUDES = INCLUDED_EXCLUDES
+
+    def setUp(self) -> None:
+        super().setUp()
         self.world.write(self.world.original, WORKTREE_INCLUDE, f"{INCLUDED_FILE}\n")
 
     def test_a_copy_equal_to_the_original_file_does_not_block(self) -> None:
@@ -566,12 +591,140 @@ class IncludedCopyTest(unittest.TestCase):
 
         return next((problem for problem in problems if problem.startswith(cleanup.KEPT_PROBLEM)), "")
 
-    def _assert_kept(self, words: str) -> None:
+
+class GeneratedFileTest(_KeptFileTest):
+    """A program that makes a file it cannot make again byte for byte, such as an app's .env with fresh passwords,
+    lists its hash as disposable in the worktree's Git folder."""
+
+    EXCLUDES = GENERATED_EXCLUDES
+
+    def test_a_recorded_file_still_unchanged_does_not_block(self) -> None:
+        self._make_recorded(GENERATED_FILE, GENERATED_TEXT)
         result = self.cleanup_world.cleanup(self.worktree, "--abandoned")
 
-        self.assertEqual(result.returncode, EXIT_NOT_READY)
-        self.assertIn(words, result.stderr)
-        self.assertTrue(self.worktree.exists())
+        self.assertEqual(result.returncode, EXIT_DONE, result.stderr)
+        self.assertFalse(self.worktree.exists())
+
+    def test_a_file_made_again_matches_any_hash_recorded_for_its_path(self) -> None:
+        self._record(GENERATED_FILE, "DATABASE_PORT=5434\n")
+        self._make_recorded(GENERATED_FILE, GENERATED_TEXT)
+        self._record(GENERATED_FILE, "DATABASE_PORT=5435\n")
+        result = self.cleanup_world.cleanup(self.worktree, "--abandoned")
+
+        self.assertEqual(result.returncode, EXIT_DONE, result.stderr)
+
+    def test_a_recorded_file_edited_since_keeps_the_worktree(self) -> None:
+        self._make_recorded(GENERATED_FILE, GENERATED_TEXT)
+        self.world.write(self.worktree, GENERATED_FILE, GENERATED_TEXT.replace("KEY=", "KEY=pasted"))
+        self._assert_kept(GENERATED_FILE)
+
+    def test_an_unrecorded_file_keeps_the_worktree(self) -> None:
+        self.world.write(self.worktree, GENERATED_FILE, GENERATED_TEXT)
+        self._assert_kept(GENERATED_FILE)
+
+    def test_a_record_for_another_path_keeps_the_worktree(self) -> None:
+        self.world.write(self.worktree, GENERATED_FILE, GENERATED_TEXT)
+        self._record("other/.env", GENERATED_TEXT)
+        self._assert_kept(GENERATED_FILE)
+
+    def test_a_record_in_the_original_checkouts_git_folder_vouches_for_nothing(self) -> None:
+        self.world.write(self.worktree, GENERATED_FILE, GENERATED_TEXT)
+        _append_record_line(self.world.original / ".git" / GENERATED_RECORD, GENERATED_FILE, GENERATED_TEXT)
+        self._assert_kept(GENERATED_FILE)
+
+    def test_a_recorded_file_reached_through_a_link_keeps_the_worktree(self) -> None:
+        target = self.world.root / "outside.env"
+
+        self.world.write(self.world.root, target.name, GENERATED_TEXT)
+        (self.worktree / LINKED_GENERATED_FILE).symlink_to(target)
+        self._record(LINKED_GENERATED_FILE, GENERATED_TEXT)
+        self._assert_kept(LINKED_GENERATED_FILE)
+
+    def test_a_recorded_file_that_cannot_be_read_keeps_the_worktree(self) -> None:
+        self._make_recorded(GENERATED_FILE, GENERATED_TEXT)
+        (self.worktree / GENERATED_FILE).chmod(0)
+        self.addCleanup((self.worktree / GENERATED_FILE).chmod, 0o600)
+        self._assert_kept(GENERATED_FILE)
+
+    def test_a_recorded_file_git_does_not_ignore_keeps_the_worktree(self) -> None:
+        self._make_recorded("draft.txt", GENERATED_TEXT)
+        self._assert_kept("untracked")
+
+    def test_record_lines_in_another_shape_vouch_for_nothing(self) -> None:
+        cleanup = load_script("worktree-cleanup")
+        digest = _hash_text(GENERATED_TEXT)
+        lines = (
+            f"{digest}  {GENERATED_FILE}\r",
+            f"{digest.upper()}  {GENERATED_FILE}",
+            f"{digest} {GENERATED_FILE}",
+            f"\\{digest}  {GENERATED_FILE}",
+        )
+
+        self.world.write(self.worktree, GENERATED_FILE, GENERATED_TEXT)
+        for line in lines:
+            with self.subTest(line):
+                self._record_path().write_text(f"{line}\n", encoding="utf-8")
+                problems = cleanup.list_file_problems(self.worktree, self.world.original, ())
+
+                self.assertTrue(any(GENERATED_FILE in problem for problem in problems))
+
+    def test_a_record_that_is_not_an_ordinary_file_with_one_name_stops_the_cleanup(self) -> None:
+        shared = self.world.original / ".git" / GENERATED_RECORD
+        records = {
+            "a folder": Path.mkdir,
+            "a pipe": os.mkfifo,
+            "a link to another record": lambda path: path.symlink_to(shared),
+            "a second name of another record": lambda path: os.link(shared, path),
+        }
+
+        self._make_recorded(GENERATED_FILE, GENERATED_TEXT)
+        _append_record_line(shared, GENERATED_FILE, GENERATED_TEXT)
+        for name, make in records.items():
+            with self.subTest(name):
+                self._remove_record()
+                make(self._record_path())
+                result = self.cleanup_world.cleanup(self.worktree, "--abandoned")
+
+                self.assertEqual(result.returncode, EXIT_COMMAND_FAILED, result.stderr)
+                self.assertTrue(self.worktree.exists())
+
+    def test_git_location_variables_stop_the_cleanup_before_any_judgement(self) -> None:
+        cleanup = load_script("worktree-cleanup")
+
+        self._make_recorded(GENERATED_FILE, GENERATED_TEXT)
+        for name in cleanup.REPOSITORY_VARIABLES:
+            variables = {name: str(self.world.original / ".git")}
+
+            with self.subTest(name), mock.patch.dict(os.environ, variables), contextlib.redirect_stderr(io.StringIO()):
+                self.assertEqual(cleanup.main([str(self.worktree), "--abandoned"]), EXIT_NOT_READY)
+                self.assertTrue(self.worktree.exists())
+
+    def _remove_record(self) -> None:
+        record = self._record_path()
+
+        if record.is_dir() and not record.is_symlink():
+            record.rmdir()
+        elif record.exists() or record.is_symlink():
+            record.unlink()
+
+    def _make_recorded(self, name: str, text: str) -> None:
+        self.world.write(self.worktree, name, text)
+        self._record(name, text)
+
+    def _record(self, name: str, text: str) -> None:
+        _append_record_line(self._record_path(), name, text)
+
+    def _record_path(self) -> Path:
+        return Path(self.world.git(self.worktree, "rev-parse", "--absolute-git-dir")) / GENERATED_RECORD
+
+
+def _append_record_line(record: Path, name: str, text: str) -> None:
+    with record.open("a", encoding="utf-8") as opened:
+        opened.write(f"{_hash_text(text)}  {name}\n")
+
+
+def _hash_text(text: str) -> str:
+    return hashlib.sha256(text.encode("utf-8")).hexdigest()
 
 
 class CleanupPatternTest(unittest.TestCase):
