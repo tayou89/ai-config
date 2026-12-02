@@ -154,7 +154,7 @@ UNREAD_CODE_CASES: dict[str, tuple[str, bool, bool]] = {
     ),
     "a write whose name ends in a run part": ('echo x > "$D/$X"; ./known.sh', True, False),
     "removing files the run names": ("rm -f *.log; ./known.sh", False, False),
-    "moving files away": ('mv "$D"/* "$TMPDIR/elsewhere/"; ./known.sh', False, False),
+    "moving files away": ('mv "$D"/* /tmp/elsewhere/; ./known.sh', False, False),
     "moving into a folder named first": ("mv -t sub bad.sh; ./sub/bad.sh", True, False),
     "a copy into a folder named in a group of letters": ("cp -tsub bad/known.sh; ./sub/known.sh", True, False),
     "a copy into a folder named last": ("cp bad/known.sh sub; ./sub/known.sh", True, False),
