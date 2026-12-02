@@ -14,12 +14,14 @@ sed's `-l` takes a value. The macOS cases were checked against /usr/bin/sed on
 
 from __future__ import annotations
 
+import dataclasses
 import json
 import os
 import shlex
 import subprocess
 import sys
 import tempfile
+import types
 import unittest
 from pathlib import Path
 from unittest import mock
@@ -49,6 +51,7 @@ from shell_command import (  # noqa: E402
     GitCommand,
     SecretCodeError,
     ShellDefinitions,
+    _ExpansionState,
     _Lexer,
     expand_shell_command,
     list_gh_command_readings,
@@ -79,6 +82,7 @@ SCRIPT_FILES = {
     "hb/.bashrc": b"git commit -m blocked\n",
     "hp/.bash_profile": b"git commit -m blocked\n",
     "hs/.profile": b"git commit -m blocked\n",
+    "reader.sh": b"sh\n",
 }
 PROGRAM_MODE = 0o755
 UNREAD_CODE_CASES: dict[str, tuple[str, bool, bool]] = {
@@ -181,6 +185,181 @@ UNREAD_CODE_CASES: dict[str, tuple[str, bool, bool]] = {
     ),
     "exec in a child process stays there": ("bash -c 'exec <bad.sh'; sh", False, False),
     "a copy past the reading limit": ("cat half.sh half.sh | sh", True, False),
+    "a pipe into a subshell gives it the input": ("printf 'git commit -m x\\n' | ( sh )", False, True),
+    "a subshell's redirection gives it the input": ("( sh ) <bad.sh", False, True),
+    "a group's redirection gives it the input": ("{ sh; } <bad.sh", False, True),
+    "a pipe into a group reaches a later command in it": ("printf 'git commit -m x\\n' | { true; sh; }", False, True),
+    "eval passes its input on": ("printf 'git commit -m x\\n' | eval sh", False, True),
+    "a definition's redirection gives the body the input": ("f() { sh; } <bad.sh; f", False, True),
+    "a call's redirection gives the body the input": ("f() { sh; }; f <bad.sh", False, True),
+    "a sourced file gets the input of the source command": (". ./reader.sh <bad.sh", False, True),
+    "a loop's redirection gives the body the input, which a round may leave part of": (
+        "for i in 1; do sh; done <bad.sh",
+        True,
+        True,
+    ),
+    "an if's redirection gives the body the input": ("if true; then sh; fi <bad.sh", False, True),
+    "an alias's eval reads the input it names": ("alias zz='eval sh <bad.sh'\nzz", False, True),
+    "exec in one branch leaves the input unknown": ("exec <bad.sh; if false; then exec <known.sh; fi; sh", True, False),
+    "exec in a subshell stays there": ("exec <bad.sh; ( exec <known.sh ); sh", False, True),
+    "exec in a redirected group ends with it": ("exec <bad.sh; { exec <known.sh; } <known.sh; sh", False, True),
+    "a subshell's output piped on is unknown": ("( printf 'git commit -m x\\n' ) | sh", True, False),
+    "a write in two parts is read whole": ("printf 'git com' > f; printf 'mit -m x' >> f; sh f", False, True),
+    "a later overwrite may fail and leave the old text": (
+        "printf 'git commit -m x' > f; printf 'echo hi' > f; sh f",
+        False,
+        True,
+    ),
+    "a command that may run no time leaves the old text": (
+        "printf 'git commit -m x\\n' > f; find /dev/null -name none -exec sh -c \"printf 'echo hi' > f\" \\;; sh f",
+        False,
+        True,
+    ),
+    "the texts a file may hold are each read from the same state": (
+        "export c=commit; if false; then printf 'c=status' > f; else printf 'git $c' > f; fi; sh <f",
+        False,
+        True,
+    ),
+    "a body that is not a brace group is unread where it is defined": (
+        "printf 'git commit -m x\\n' > f; g() ( printf 'echo hi\\n' > f ); sh f",
+        True,
+        True,
+    ),
+    "a write over the start of a file leaves it unknown": (
+        "printf '\u00e9\\ngit commit -m x\\n' > f; printf xx 1<>f; sh f",
+        True,
+        False,
+    ),
+    "writes that may run at once leave the file unknown": (
+        "printf 'mit -m x\\n' >>f & printf 'git com' >f; wait; sh f",
+        True,
+        False,
+    ),
+    "writes in one pipe leave the file unknown": ("printf 'mit -m x\\n' >>f | printf 'git com' >f; sh f", True, False),
+    "a copy into a folder may come before a read in it": ("sh sub/f & cp -R payload sub", True, False),
+    "a command that reads part of the input leaves the rest unknown": (
+        "printf '#git commit -m x\\n' | { IFS= read -r -n 1 prefix; sh; }",
+        True,
+        False,
+    ),
+    "a command that reads no input leaves it whole": ("printf 'git commit -m x\\n' | { echo hi; sh; }", False, True),
+    "a builtin tried for a function keeps the function's input": (
+        "printf 'git commit -m x\\n' | bash -c 'exec() { :; }; exec </dev/null; sh'",
+        True,
+        False,
+    ),
+    "a copy of a file a later write may overtake runs nothing": (
+        "cat known.sh > copy.txt & printf 'echo hi\\n' > known.sh",
+        False,
+        False,
+    ),
+    "a copy a later write may overtake is unknown when run": (
+        "cat known.sh > c & printf 'git commit -m x\\n' > known.sh; sh c",
+        True,
+        False,
+    ),
+    "a file piped on that a later write may overtake runs unread code": (
+        "cat known.sh | sh & printf 'git commit -m x\\n' > known.sh",
+        True,
+        False,
+    ),
+    "an append in a branch keeps both texts": (
+        "printf 'git com' > f; if true; then printf 'mit -m x' >> f; fi; sh f",
+        False,
+        True,
+    ),
+    "an append in a loop leaves the file unknown": (
+        "printf 'echo a' > f; for i in 1 2; do printf x >> f; done; sh f",
+        True,
+        False,
+    ),
+    "a write in either branch is either text": (
+        "if true; then printf 'git commit -m x' > h; else printf 'echo hi' > h; fi; sh h",
+        False,
+        True,
+    ),
+    "a write in a subshell stays on disk": ("( printf 'git commit -m x' > k ); sh k", False, True),
+    "tee writes what it reads": ("printf 'git commit -m x' | tee g; sh g", False, True),
+    "tee -a adds to what the line wrote": (
+        "printf 'echo ok\\n' > g; printf 'git commit -m x' | tee -a g; sh g",
+        False,
+        True,
+    ),
+    "tee --app adds to what the line wrote": (
+        "printf 'git commit -m x\\n' > g; printf 'echo ok\\n' | tee --app g; sh g",
+        False,
+        True,
+    ),
+    "an append of no input keeps the file": ("printf 'git commit -m x\\n' > g; cat >> g; sh < g", False, True),
+    "a background subshell may write after a later write": (
+        "( printf 'git commit -m x\\n' > g ) & printf 'echo ok\\n' > g; sh g",
+        True,
+        False,
+    ),
+    "a background group may write after a later write": (
+        "{ printf 'git commit -m x\\n' > g; } & printf 'echo ok\\n' > g; sh g",
+        True,
+        False,
+    ),
+    "a background command may write after a later write": (
+        "printf 'git commit -m x\\n' > g & printf 'echo ok\\n' > g; sh g",
+        True,
+        False,
+    ),
+    "the first part of a background pipe may write after a later write": (
+        "printf 'git commit -m x\\n' > g | true & printf 'echo ok\\n' > g; sh g",
+        True,
+        False,
+    ),
+    "a coprocess may write after a later write": (
+        "coproc { printf 'git commit -m x\\n' > g; }; printf 'echo ok\\n' > g; sh g",
+        True,
+        False,
+    ),
+    "a trap may write after a later write": (
+        "trap \"printf 'git commit -m x\\n' > g\" USR1; printf 'echo ok\\n' > g; kill -USR1 $$; sh g",
+        True,
+        False,
+    ),
+    "a subshell piped on may write before the next part reads": (
+        "( printf 'git commit -m x\\n' > g ) | sh g",
+        False,
+        True,
+    ),
+    "xargs may append many times": (
+        "printf 'echo ok\\n' > g; echo a | xargs sh -c \"printf 'echo b\\n' >> g\"; sh g",
+        True,
+        False,
+    ),
+    "find -exec may append many times": (
+        "printf 'echo ok\\n' > g; find . -name x -exec sh -c \"printf 'echo b\\n' >> g\" \\;; sh g",
+        True,
+        False,
+    ),
+    "exec in a background group stays there": ("exec <bad.sh; { exec <known.sh; } & sh", False, True),
+    "exec in the background stays there": ("exec <bad.sh; exec <known.sh & sh", False, True),
+    "a call to a body read where it stands runs unread code": ("f() ( sh ); f <bad.sh", True, False),
+    "a call to an if body read where it stands runs unread code": ("f() if true; then sh; fi; f <bad.sh", True, False),
+    "a background read may come after a later write": (
+        "sh known.sh & printf 'git commit -m x\\n' > known.sh",
+        True,
+        False,
+    ),
+    "a read in a pipe may come after a later part's write": (
+        "sh known.sh | printf 'git commit -m x\\n' > known.sh",
+        True,
+        False,
+    ),
+    "a read in a pipe ends before a write after the pipe": (
+        "sh known.sh | cat; printf 'git commit -m x\\n' > known.sh",
+        False,
+        False,
+    ),
+    "a read comes before a later background write": (
+        "sh known.sh; printf 'git commit -m x\\n' > known.sh &",
+        False,
+        False,
+    ),
 }
 
 WRITTEN_FILE_CASES: dict[str, tuple[str, list[str]]] = {
@@ -998,6 +1177,26 @@ class WrapperTest(unittest.TestCase):
         self.assertEqual([call.argv for call in wrapped], [["node", "app.js"]])
 
 
+class SplitStateTest(unittest.TestCase):
+    """A path the line may take instead, such as a builtin tried in place of a function of the same name, reads a
+    copy of the shell that shares no container a command changes, so a field added later cannot leak between the
+    paths (review of the code, 2026-12-02)."""
+
+    def test_a_split_copy_shares_no_changing_container(self) -> None:
+        environment: types.MappingProxyType[str, str] = types.MappingProxyType({})
+        state = _ExpansionState(WORK_DIRECTORY, {}, {}, frozenset(), 0, "", False, environment, local_names=set())
+        copy = state.split_off()
+        unchanging = (str, int, tuple, frozenset, types.MappingProxyType, type(None))
+        shared = [
+            item.name
+            for item in dataclasses.fields(state)
+            if not isinstance(getattr(state, item.name), unchanging)
+            and getattr(state, item.name) is getattr(copy, item.name)
+        ]
+
+        self.assertEqual(shared, [])
+
+
 class PositionalParameterTest(unittest.TestCase):
     """A function, a script, `source` with words, `sh -c`, and git and gh shell aliases get the words of their call as
     `$1`, `$2`, and `"$@"`, so the commands inside them show those words instead of words known only when the
@@ -1160,10 +1359,14 @@ class PositionalParameterTest(unittest.TestCase):
         )
 
     def test_a_body_with_a_here_document_after_it_keeps_the_word_reading(self) -> None:
-        """The here-document's lines follow the definition's line, so they are not commands of the body."""
+        """The here-document's lines follow the definition's line, so they are not commands of the body, which is
+        read where it stands, so the definition is code the hook cannot read (review of the code, 2026-12-02)."""
         calls = expand_shell_command("f() { cat <<EOF; }\nhi\nEOF\nf", WORK_DIRECTORY, NO_CONFIG_DIRECTORY)
 
-        self.assertEqual([call.argv for call in calls], [["f"], ["cat"], ["f"]])
+        self.assertEqual(
+            [(call.argv, call.runs_unread_code) for call in calls],
+            [(["f"], True), (["cat"], False), (["f"], False)],
+        )
 
     def test_an_alias_that_ends_in_a_definition_still_defines_it(self) -> None:
         definitions = ShellDefinitions({"x": 'f() { git push "$1"; }'}, {})
