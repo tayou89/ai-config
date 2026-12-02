@@ -45,7 +45,6 @@ try:
         expand_command,
         is_known_app_launcher,
         list_remote_texts,
-        read_command,
         read_remote_command,
         read_runner_words,
         read_ssh_host,
@@ -68,6 +67,7 @@ try:
         is_short_option,
         is_unplaced_path,
         join_cwd,
+        join_folder,
         list_operands,
         names_action,
         normalize_interpreter,
@@ -86,6 +86,7 @@ try:
         judge_checks,
         run_hook,
     )
+    from patch_files import PATCH_TOOL, PatchFile, PatchFileKind, read_patch
     from secret_files import (
         is_secret_variable_name,
         names_secret_variable,
@@ -111,6 +112,7 @@ try:
         parse_git_command,
         read_embedded_tool,
     )
+    from tool_calls import read_command
     from workflow_rerun import RerunCallJudgment, describe_refusal, judge_rerun_calls
 except Exception as error:
     IMPORT_ERROR: Exception | None = error
@@ -275,10 +277,12 @@ _INSTALL_OPTIONS = (
     "--from-upstream",
     "--revision",
     "--checkout",
+    "--remove-codex-hooks",
 )
 _INSTALL_WRITE_OPTION = "--apply"
 _INSTALL_UPSTREAM_OPTION = "--from-upstream"
-_INSTALL_ASKED_OPTIONS = frozenset({"--revision", "--checkout", "--allow-dirty"})
+# Taking our lines out of Codex turns its checks off, so it is asked about even from the reviewed upstream.
+_INSTALL_ASKED_OPTIONS = frozenset({"--revision", "--checkout", "--allow-dirty", "--remove-codex-hooks"})
 _UPSTREAM_INSTALL_PATH = "refs/remotes/origin/HEAD:scripts/install.py"
 _CHECKOUT_RECORD_FILE = "checkout"
 _SHARED_REPOSITORY_MARKERS = ("scripts/install.py", "scripts/hook_failure.py", "shared-rules")
@@ -664,6 +668,7 @@ _PASSED_TOOLS = frozenset(
         "Write",
         "Edit",
         "NotebookEdit",
+        "apply_patch",
         "Glob",
         "Grep",
         "Agent",
@@ -1485,6 +1490,7 @@ _SAFETY_SCRIPTS = frozenset(
         "integration_lock",
         "masked-read",
         "own_lines",
+        "patch_files",
         "path_listing",
         "pr-merge",
         "secret_files",
@@ -1500,6 +1506,7 @@ _SAFETY_SCRIPTS = frozenset(
         "shell_command",
         "skill_gate_records",
         "tool_calls",
+        "tool_protocol",
         "workflow_policy",
         "workflow_rerun",
         "worktree-cleanup",
@@ -1765,9 +1772,10 @@ def make_output(hook_input: dict[str, Any]) -> dict[str, Any] | None:
     _read_uncommitted_text.cache_clear()
     tool_name = str(hook_input[TOOL_NAME_KEY])
     tool_input: dict[str, Any] = hook_input[TOOL_INPUT_KEY]
-    cwd = hook_input.get(_CWD_KEY)
-    calls = expand_calls(tool_name, tool_input, cwd if isinstance(cwd, str) else None)
-    targets = _list_targets(tool_name, tool_input, calls)
+    cwd_value = hook_input.get(_CWD_KEY)
+    cwd = cwd_value if isinstance(cwd_value, str) else None
+    calls = expand_calls(tool_name, tool_input, cwd)
+    targets = _list_targets(tool_name, tool_input, calls, cwd)
     named_checks = _list_checks(hook_input, calls, targets)
     output = judge_checks([check for _, check in named_checks])
     mode = str(hook_input.get(_MODE_KEY, _MISSING_MODE))
@@ -1813,9 +1821,11 @@ def _read_mode(text: str) -> str:
         return _MISSING_MODE
 
 
-def _list_targets(tool_name: str, tool_input: dict[str, Any], calls: Sequence[CommandCall]) -> _Targets:
+def _list_targets(
+    tool_name: str, tool_input: dict[str, Any], calls: Sequence[CommandCall], cwd: str | None
+) -> _Targets:
     written = [
-        *_list_file_tool_targets(tool_name, tool_input),
+        *(path for path, _ in _list_file_tool_writes(tool_name, tool_input, cwd)),
         *(path for call in calls for path in _list_written_targets(call)),
     ]
     possible = [path for call in calls for path in _list_possible_targets(call)]
@@ -1832,18 +1842,22 @@ def _list_checks(
     tool_name = str(hook_input[TOOL_NAME_KEY])
     tool_input: dict[str, Any] = hook_input[TOOL_INPUT_KEY]
     session_id = str(hook_input.get(_SESSION_KEY, ""))
-    cwd = hook_input.get(_CWD_KEY)
-    command = read_command(tool_input)
+    cwd_value = hook_input.get(_CWD_KEY)
+    cwd = cwd_value if isinstance(cwd_value, str) else None
+    command = "" if tool_name == PATCH_TOOL else read_command(tool_input)
     findings = {
         "config": (
-            functools.partial(_find_config_change, targets, calls, command, cwd if isinstance(cwd, str) else None),
+            functools.partial(_find_config_change, targets, calls, command, cwd),
             Decision.DENY,
         ),
         "asked-path": (functools.partial(_find_asked_path, targets.written, targets.possible, calls), Decision.ASK),
         "settings-command": (functools.partial(_find_settings_command, calls), Decision.ASK),
         "orca": (functools.partial(_find_orca_change, calls), Decision.ASK),
-        "project-settings": (functools.partial(_find_project_settings, tool_name, tool_input), Decision.DENY),
-        "deletion": (functools.partial(_find_deletion, calls, session_id), Decision.ASK),
+        "project-settings": (
+            functools.partial(_find_project_settings, tool_name, tool_input, cwd),
+            Decision.DENY,
+        ),
+        "deletion": (functools.partial(_find_deletion, tool_name, tool_input, calls, session_id, cwd), Decision.ASK),
         "process": (functools.partial(_find_process_stop, calls), Decision.ASK),
         "program": (functools.partial(_find_unreadable_program, calls), Decision.ASK),
         "install": (functools.partial(_find_install_or_merge, calls), Decision.ASK),
@@ -1852,9 +1866,7 @@ def _list_checks(
         "agent": (functools.partial(_find_agent_launch, calls), Decision.ASK),
         "tool": (functools.partial(_find_tool_risk, tool_name, tool_input), Decision.ASK),
         "secret": (
-            functools.partial(
-                _find_secret_use, tool_name, tool_input, calls, command, cwd if isinstance(cwd, str) else None
-            ),
+            functools.partial(_find_secret_use, tool_name, tool_input, calls, command, cwd),
             Decision.ASK,
         ),
         "send": (functools.partial(_find_outward_send, calls, command), Decision.ASK),
@@ -1894,11 +1906,31 @@ def _list_assigned_names(call: CommandCall) -> list[str]:
     return [*(name for name, _ in call.assignments), *exported]
 
 
-def _list_file_tool_targets(tool_name: str, tool_input: dict[str, Any]) -> list[str]:
+def _list_file_tool_writes(tool_name: str, tool_input: dict[str, Any], cwd: str | None) -> list[tuple[str, str]]:
+    """Each file a file tool writes, resolved, with the text it puts there: a patch's files with their added lines. A
+    patch's text is not a command line, so the checks that read one get none."""
     if tool_name in _FILE_WRITE_TOOLS:
-        return [_resolve(str(tool_input[key])) for key in _PATH_KEYS if isinstance(tool_input.get(key), str)]
+        content = " ".join(str(tool_input.get(key, "")) for key in _CONTENT_KEYS)
+
+        return [(_resolve(str(tool_input[key])), content) for key in _PATH_KEYS if isinstance(tool_input.get(key), str)]
+    elif tool_name == PATCH_TOOL:
+        return [
+            (_resolve(join_folder(cwd, path)), " ".join(patch_file.added_lines))
+            for patch_file in _list_tool_patch_files(tool_name, tool_input)
+            for path in patch_file.list_paths()
+        ]
     else:
         return []
+
+
+def _list_tool_patch_files(tool_name: str, tool_input: dict[str, Any]) -> tuple[PatchFile, ...]:
+    return _read_patch_text(read_command(tool_input)) if tool_name == PATCH_TOOL else ()
+
+
+@functools.lru_cache(maxsize=1)
+def _read_patch_text(text: str) -> tuple[PatchFile, ...]:
+    """The written files, the deletions, and the secret files all come from one patch, so it is read once."""
+    return tuple(read_patch(text))
 
 
 def _find_config_change(
@@ -2458,24 +2490,59 @@ def _find_existing_folder(path: str) -> str:
     return folder
 
 
-def _find_project_settings(tool_name: str, tool_input: dict[str, Any]) -> list[Finding]:
+def _find_project_settings(tool_name: str, tool_input: dict[str, Any], cwd: str | None) -> list[Finding]:
     targets = [
-        path for path in _list_file_tool_targets(tool_name, tool_input) if _PROJECT_SETTINGS_PATTERN.search(path)
+        path
+        for path, content in _list_file_tool_writes(tool_name, tool_input, cwd)
+        if _PROJECT_SETTINGS_PATTERN.search(path) and any(word in content for word in _HOOK_DISABLING_WORDS)
     ]
-    content = " ".join(str(tool_input.get(key, "")) for key in _CONTENT_KEYS)
-    disables = any(word in content for word in _HOOK_DISABLING_WORDS)
 
-    return [Finding(Decision.DENY, _PROJECT_SETTINGS_REASON.format(target=target)) for target in targets if disables]
+    return [Finding(Decision.DENY, _PROJECT_SETTINGS_REASON.format(target=target)) for target in targets]
 
 
-def _find_deletion(calls: Sequence[CommandCall], session_id: str) -> list[Finding]:
+def _find_deletion(
+    tool_name: str,
+    tool_input: dict[str, Any],
+    calls: Sequence[CommandCall],
+    session_id: str,
+    cwd: str | None,
+) -> list[Finding]:
+    """Deleting commands, and the files a patch deletes, from the patch tool or an `apply_patch` program."""
     exempt_roots = _list_exempt_roots(session_id)
+    patch_deletions = _list_patch_deletions(tool_name, tool_input, calls, cwd)
 
     return [
-        Finding(Decision.ASK, _DELETION_REASON.format(command=_describe(call)))
-        for call in calls
-        if _is_deletion(call) and not _deletes_only_under(call, exempt_roots)
+        *(
+            Finding(Decision.ASK, _DELETION_REASON.format(command=_describe(call)))
+            for call in calls
+            if _is_deletion(call) and not _deletes_only_under(call, exempt_roots)
+        ),
+        *(
+            Finding(Decision.ASK, _DELETION_REASON.format(command=f"{PATCH_TOOL} {path}"))
+            for path in patch_deletions
+            if not _is_inside_any(path, exempt_roots)
+        ),
     ]
+
+
+def _list_patch_deletions(
+    tool_name: str, tool_input: dict[str, Any], calls: Sequence[CommandCall], cwd: str | None
+) -> list[str]:
+    tool_deletions = [
+        _resolve(join_folder(cwd, path))
+        for patch_file in _list_tool_patch_files(tool_name, tool_input)
+        if patch_file.kind == PatchFileKind.DELETE
+        for path in patch_file.list_paths()
+    ]
+    call_deletions = [
+        _resolve(join_cwd(call, path))
+        for call in calls
+        for patch_file in call.read_patch_files()
+        if patch_file.kind == PatchFileKind.DELETE
+        for path in patch_file.list_paths()
+    ]
+
+    return [*tool_deletions, *call_deletions]
 
 
 def _is_deletion(call: CommandCall) -> bool:
@@ -2704,7 +2771,7 @@ def _deletes_only_under(call: CommandCall, roots: Sequence[str]) -> bool:
     return (
         is_readable
         and bool(resolved)
-        and all(any(path.startswith(root + os.sep) for root in roots) for path in resolved)
+        and all(_is_inside_any(path, roots) for path in resolved)
     )
 
 
@@ -3514,7 +3581,7 @@ def _classify_target(path: str, exempt_roots: Sequence[str]) -> str:
         return "above-installed"
     elif _is_under_any(path, _list_asked_roots()):
         return "asked"
-    elif any(path.startswith(root + os.sep) for root in exempt_roots):
+    elif _is_inside_any(path, exempt_roots):
         return "scratch"
     elif _is_under_any(path, [_resolve(_HOME_PREFIX)]):
         return "home"
@@ -3563,7 +3630,12 @@ def _find_secret_use(
     naming a secret-looking variable; a command that sees only a file's name, such as `ls`, passes, and so does
     Glob, which lists names (plan v3)."""
     tool_paths = [
-        str(tool_input[key]) for key in _SECRET_TOOL_KEYS.get(tool_name, ()) if isinstance(tool_input.get(key), str)
+        *(str(tool_input[key]) for key in _SECRET_TOOL_KEYS.get(tool_name, ()) if isinstance(tool_input.get(key), str)),
+        *(
+            join_folder(cwd, path)
+            for patch_file in _list_tool_patch_files(tool_name, tool_input)
+            for path in patch_file.list_paths()
+        ),
     ]
     texts = [
         *(f"{tool_name} {path}" for path in tool_paths if is_secret_file(path, cwd, True)),
@@ -4396,6 +4468,11 @@ def _resolve(path: str) -> str:
 
 def _has_pair(argv: Sequence[str], pair: tuple[str, str]) -> bool:
     return any(tuple(argv[index : index + 2]) == pair for index in range(len(argv))) or f"{pair[0]}={pair[1]}" in argv
+
+
+def _is_inside_any(path: str, roots: Sequence[str]) -> bool:
+    """Below one of the folders, never the folder itself."""
+    return any(path.startswith(root + os.sep) for root in roots)
 
 
 def _is_under_any(path: str, roots: Sequence[str]) -> bool:

@@ -18,6 +18,11 @@ error with the hook's `FailurePolicy`:
   on failure: it exits 1, so the call goes ahead with a hook error notice
   instead of an error nobody sees.
 
+`run_hook` reads the input and writes the answer, the answer to an error
+included, through the protocol of the AI tool that the hook's command names
+(`tool_protocol.py`), so a check judges the same input whichever tool runs it;
+an error answer the protocol cannot write leaves the failure to the exit code.
+
 A hook with several independent checks runs them through `judge_checks`, so
 a check that fails gives its own answer and keeps the others' findings, and
 a denial outranks a question; a step all checks rely on, such as reading the
@@ -36,6 +41,8 @@ from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 from enum import Enum
 from typing import Any
+
+from tool_protocol import CLAUDE_CODE_PROTOCOL, ToolProtocol, print_answer, select_protocol
 
 TOOL_NAME_KEY = "tool_name"
 TOOL_INPUT_KEY = "tool_input"
@@ -105,16 +112,15 @@ def run_hook(
     whether to check the call at all.
     """
     hook_input: dict[str, Any] | None = None
+    protocol: ToolProtocol = CLAUDE_CODE_PROTOCOL
 
     try:
-        hook_input = _read_hook_input(hook_input_text)
-        output = make_output(hook_input)
-
-        if output:
-            print(json.dumps(output))
+        protocol = select_protocol(sys.argv[1:])
+        hook_input = _read_hook_input(protocol, hook_input_text)
+        print_answer(protocol, hook_input[_EVENT_KEY], make_output(hook_input))
         return _EXIT_SUCCESS
     except Exception as error:
-        return _answer_error(policy, hook_input, error)
+        return _answer_error(policy, hook_input, error, protocol)
 
 
 def judge_checks(checks: Sequence[Check]) -> dict[str, Any] | None:
@@ -140,8 +146,8 @@ def make_decision(decision: Decision, reasons: Sequence[str]) -> dict[str, Any]:
     return {OUTPUT_KEY: payload}
 
 
-def _read_hook_input(text: str | None) -> dict[str, Any]:
-    hook_input = json.load(sys.stdin) if text is None else json.loads(text)
+def _read_hook_input(protocol: ToolProtocol, text: str | None) -> dict[str, Any]:
+    hook_input = protocol.read_input(sys.stdin.read() if text is None else text)
 
     if isinstance(hook_input, dict) and _is_hook_input(hook_input):
         return hook_input
@@ -156,15 +162,53 @@ def _run_check(check: Check) -> list[Finding]:
         return [Finding(check.on_error, check.reason.format(error=_describe_error(error)))]
 
 
-def _answer_error(policy: FailurePolicy, hook_input: dict[str, Any] | None, error: Exception) -> int:
-    description = _describe_error(error) if policy.quotes_error else type(error).__name__
+def _answer_error(
+    policy: FailurePolicy,
+    hook_input: dict[str, Any] | None,
+    error: Exception,
+    protocol: ToolProtocol,
+) -> int:
+    description = _describe_error_for_policy(policy, error)
 
     print(f"{policy.hook_name}: {description}", file=sys.stderr)
-    if policy.on_error is not None and _is_tool_call(hook_input):
-        print(json.dumps(make_decision(policy.on_error, [policy.reason.format(error=description)])))
+    answer = _make_error_answer(policy, hook_input, description, protocol)
+
+    if answer:
+        print(json.dumps(answer))
         return _EXIT_SUCCESS
     else:
         return _EXIT_FAILED
+
+
+def _make_error_answer(
+    policy: FailurePolicy,
+    hook_input: dict[str, Any] | None,
+    description: str,
+    protocol: ToolProtocol,
+) -> dict[str, Any] | None:
+    """A blocking policy's decision on a tool call, already in the tool's form, so it is printed as it is; a protocol
+    that gives no answer to it, or cannot write one, leaves the failure to the exit code, so the call is never let
+    through unseen."""
+    if policy.on_error is not None and hook_input is not None and _is_tool_call(hook_input):
+        decision = make_decision(policy.on_error, [policy.reason.format(error=description)])
+
+        return _write_error_answer(policy, protocol, decision)
+    else:
+        return None
+
+
+def _write_error_answer(
+    policy: FailurePolicy, protocol: ToolProtocol, decision: dict[str, Any]
+) -> dict[str, Any] | None:
+    try:
+        return protocol.write_output(PRE_TOOL_USE, decision)
+    except Exception as error:
+        print(f"{policy.hook_name}: {_describe_error_for_policy(policy, error)}", file=sys.stderr)
+        return None
+
+
+def _describe_error_for_policy(policy: FailurePolicy, error: Exception) -> str:
+    return _describe_error(error) if policy.quotes_error else type(error).__name__
 
 
 def _describe_error(error: Exception) -> str:
@@ -180,5 +224,5 @@ def _is_hook_input(hook_input: dict[str, Any]) -> bool:
     return isinstance(event, str) and bool(event) and (event != PRE_TOOL_USE or has_tool)
 
 
-def _is_tool_call(hook_input: dict[str, Any] | None) -> bool:
-    return hook_input is not None and hook_input.get(_EVENT_KEY) == PRE_TOOL_USE
+def _is_tool_call(hook_input: dict[str, Any]) -> bool:
+    return hook_input.get(_EVENT_KEY) == PRE_TOOL_USE

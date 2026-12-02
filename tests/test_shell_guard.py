@@ -24,6 +24,7 @@ import sys
 import tempfile
 import time
 import unittest
+from collections.abc import Sequence
 from dataclasses import dataclass, replace
 from enum import Enum
 from pathlib import Path
@@ -179,6 +180,10 @@ SESSION_WRITES_SCRIPT = SCRIPTS_DIRECTORY / "session_writes.py"
 RECORD_FORMAT = 2
 OWN_LINES_MODULE = SCRIPTS_DIRECTORY / "own_lines.py"
 OWN_SESSION = "session-own"
+CONTEXT_COMMAND_PATCH = "*** Begin Patch\n*** Update File: a.txt\n@@\n git commit -m scripted\n-a\n+b\n*** End Patch\n"
+CODEX_COMMIT_LINE = "git commit -m scripted"
+CODEX_TOOL_ARGUMENTS = ("--tool", "codex")
+CODEX_INPUT_FIELDS = {"turn_id": "turn-1", "model": "gpt-6-astra", "permission_mode": "default", "tool_use_id": "call-1"}
 OTHER_SESSION = "session-other"
 LOG_FILE = "log.md"
 OTHER_FILE = "notes.md"
@@ -841,8 +846,31 @@ class GuardFixture:
 
         if program_folder is not None:
             environment["PATH"] = os.pathsep.join([str(program_folder), environment.get("PATH", "")])
+        return self._run_hook_script((), payload, environment, cwd)
+
+    def run_codex_hook(self, case: GuardCase) -> tuple[str, str]:
+        """Run the hook on a case the way Codex 0.163.0 runs it: with `--tool codex` and the input Codex gives."""
+        cwd = str(self.locations[case.location])
+        payload = {
+            **CODEX_INPUT_FIELDS,
+            "session_id": OWN_SESSION,
+            "hook_event_name": PRE_TOOL_USE,
+            "tool_name": case.tool,
+            "tool_input": {"command": case.command},
+            "cwd": cwd,
+        }
+
+        return self._run_hook_script(CODEX_TOOL_ARGUMENTS, payload, self.environment(), cwd)
+
+    def _run_hook_script(
+        self,
+        arguments: Sequence[str],
+        payload: dict[str, Any],
+        environment: dict[str, str],
+        cwd: str,
+    ) -> tuple[str, str]:
         result = subprocess.run(
-            [sys.executable, str(HOOK_SCRIPT)],
+            [sys.executable, str(HOOK_SCRIPT), *arguments],
             input=json.dumps(payload),
             env=environment,
             cwd=cwd,
@@ -990,6 +1018,17 @@ class ShellGuardHookTest(unittest.TestCase):
 
         self.assertEqual(decision, ASK, reason)
         self.assertIn("asks before each push", reason)
+
+    def test_a_line_codex_applies_as_a_patch_is_not_read_as_commands(self) -> None:
+        """Codex applies a whole-line `apply_patch` here-document itself, and its protocol hands the line on as the
+        patch tool, whose text holds no command to run; the same command written plainly is still refused."""
+        patch_line = f"apply_patch <<'EOF'\n{CONTEXT_COMMAND_PATCH}EOF\n"
+
+        for command, expected in [(patch_line, PASS), (CODEX_COMMIT_LINE, DENY)]:
+            with self.subTest(command=command):
+                decision, reason = self.fixture.run_codex_hook(GuardCase("codex patch", command, expected))
+
+                self.assertEqual(decision, expected, reason)
 
     def test_wrapper_refuses_staged_credential_file(self) -> None:
         location = self.fixture.locations["secrets"]

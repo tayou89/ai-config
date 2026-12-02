@@ -1,0 +1,2009 @@
+{
+  "about": "What each hook check does in each AI tool. A feature is one check; a row is that check through one tool path in one environment. \"applied\" needs a passing test there: for Claude Code a repository test that feeds the hook Claude Code's input (evidence kind suite), and for another tool a result file from a live run that names the environment, check, path, version, system, and date and holds a fingerprint of the hook lines and check code it ran (kind live). \"missing\" says why, and the feature's restrictions for that tool name what limits the risk meanwhile, each with what it limits, what remains, and how it is confirmed; an empty list means nothing limits it yet. The inputs, environment, state, and on_failure fields of each script describe it as read from its code (2026-12-01): tests/test_tool_coverage.py checks that the names they list exist in the code and that on_failure matches the script's failure policy and settings.json, but not that the lists are complete. \"failed run\" is what Claude Code does when a hook exits with an error, crashes, or runs out of time (default: shows the error and goes on). install.py reports this table per installed tool. Plan: claude-plans/plan-any-ai-tool-rules.md in the original checkout (approved 2026-12-01).",
+  "environments": {
+    "claude-code": {
+      "tool": "claude",
+      "name": "Claude Code",
+      "systems": [
+        "Darwin",
+        "Linux"
+      ],
+      "launch": "desktop app, terminal, and Orca",
+      "tested": true,
+      "evidence_kinds": [
+        "suite",
+        "live"
+      ],
+      "tested_as": "repository tests feeding each hook Claude Code's input, on macOS and Linux",
+      "evidence_scope": "The suite tests run each hook script with the input Claude Code sends and check its answer, on macOS and Linux at every pull request (.github/workflows/checks.yml); they do not run Claude Code itself. Claude Code running these hooks from settings.json and acting on their answers was seen live in the desktop app on macOS (the folder guard's refusals, 2026-11-26, plan-guard-fail-closed) and in an Orca terminal session on macOS with Claude Code 2.1.333 (the skill gate's refusal and the reply-language and bulletin notices, 2026-12-01, this task). The installed version is reported, not tested by itself."
+    },
+    "codex-macos": {
+      "tool": "codex",
+      "name": "Codex CLI",
+      "systems": [
+        "Darwin"
+      ],
+      "launch": "terminal and Orca",
+      "tested": true,
+      "evidence_kinds": [
+        "live"
+      ],
+      "tested_as": "live Codex CLI runs by tests/codex_live_checks.py, recorded in result files",
+      "evidence_scope": "A check counts as applied here only with a passing result file from a live Codex CLI run that names this environment, the check, its path, the Codex version, the system, and the date. In those runs a stand-in model server (tests/codex_model_double.py) makes the tool calls, directly and inside Codex's code tool, so a result shows what Codex and the hooks do with each call, not which calls a real model would make."
+    },
+    "codex-linux": {
+      "tool": "codex",
+      "name": "Codex CLI",
+      "systems": [
+        "Linux"
+      ],
+      "launch": "terminal",
+      "tested": false,
+      "reason": "Not tested on Linux yet; the install adds no Codex hooks there until the same live tests pass there (plan of 2026-12-01).",
+      "evidence_kinds": [
+        "live"
+      ],
+      "tested_as": "not tested yet"
+    }
+  },
+  "restrictions": {
+    "codex-review-read-only": {
+      "tools": [
+        "codex"
+      ],
+      "summary": "Reviews started through skills/outside-review/run-review.py run Codex in its read-only sandbox.",
+      "limits": "file changes, commits, and pushes made during those reviews",
+      "remains": "reading any file, secrets included; and everything a Codex session started by hand does, since the user's decision that Codex runs only reviews (2026-11-23) is a rule Claude sessions follow, not a limit inside Codex",
+      "check": {
+        "kind": "suite",
+        "tests": [
+          "tests/test_outside_review_run.py::CommandTest.test_command_is_read_only_on_the_strongest_model"
+        ]
+      }
+    },
+    "ai-config-commit-check": {
+      "tools": [
+        "*"
+      ],
+      "summary": "Git runs this repository's commit check (tests, rule checks, and live-looking secrets on added lines) on every commit in its checkouts, whoever commits, since install.py points core.hooksPath at .githooks.",
+      "limits": "commits to this repository that fail its checks or add a live-looking secret",
+      "remains": "commits in other repositories, and a commit made with --no-verify",
+      "check": {
+        "kind": "suite",
+        "tests": [
+          "tests/test_check_commit.py::CheckCommitTest.test_failing_content_stops_the_commit",
+          "tests/test_check_commit.py::CheckCommitTest.test_added_token_stops_the_commit",
+          "tests/test_install.py::InstallerTest.test_points_hooks_path_at_commit_check"
+        ]
+      }
+    },
+    "ai-config-main-rules": {
+      "tools": [
+        "*"
+      ],
+      "summary": "GitHub's rules for this repository's main branch take changes only through a pull request whose required check passed, and refuse deleting or force-pushing it.",
+      "limits": "pushes straight to this repository's main branch, and merges whose required check did not pass",
+      "remains": "other repositories, and the pr-merge.py condition that the head holds the current base, which these rules do not require",
+      "check": {
+        "kind": "observed",
+        "how": "gh api repos/tayou89/ai-config/rules/branches/main",
+        "date": "2026-12-01"
+      }
+    }
+  },
+  "inline_entries": [
+    {
+      "match": "'pull', '--ff-only'",
+      "event": "SessionStart",
+      "summary": "Pulls ~/.claude when it is itself a checkout; configuration sync, not a check."
+    },
+    {
+      "match": "compaction-instructions.txt",
+      "event": "PreCompact",
+      "summary": "Adds the compaction instructions; not a check."
+    }
+  ],
+  "scripts": {
+    "shell-guard-hook.py": {
+      "entry": "run_hook",
+      "events": [
+        "PreToolUse"
+      ],
+      "inputs": [
+        "tool_name",
+        "tool_input.command",
+        "tool_input.cwd",
+        "tool_input.tab_id",
+        "cwd",
+        "session_id"
+      ],
+      "environment": [
+        "CLAUDE_CONFIG_DIR",
+        "HOME",
+        "XDG_CONFIG_HOME"
+      ],
+      "state": "Reads Git settings and workflow records, session write records, and session lineage; keeps the contents a --include-unrecorded dialog lists.",
+      "on_failure": {
+        "PreToolUse": "own error: refuses; failed run: block"
+      }
+    },
+    "secret-read-guard-hook.py": {
+      "entry": "run_hook",
+      "events": [
+        "PostToolUse",
+        "PreSkillShellCommand",
+        "PreToolUse"
+      ],
+      "inputs": [
+        "hook_event_name",
+        "tool_name",
+        "tool_input",
+        "cwd",
+        "tool_response"
+      ],
+      "environment": [],
+      "state": "Reads the credential store list and, to mask results, the known secret values; writes nothing.",
+      "on_failure": {
+        "PostToolUse": "own error: exits 1; failed run: default",
+        "PreSkillShellCommand": "own error: exits 1; failed run: block",
+        "PreToolUse": "own error: refuses; failed run: block"
+      },
+      "environment_note": "Reads the values of every variable whose name looks secret, to mask them in results; they stay in memory.",
+      "on_failure_note": "On PostToolUse a masking error hides every text field of the result instead of letting it through."
+    },
+    "worktree-guard-hook.py": {
+      "entry": "run_hook",
+      "events": [
+        "PostToolUse",
+        "PreToolUse",
+        "SessionStart"
+      ],
+      "inputs": [
+        "hook_event_name",
+        "tool_name",
+        "tool_input",
+        "cwd",
+        "session_id",
+        "tool_use_id",
+        "tool_response"
+      ],
+      "environment": [
+        "CLAUDE_CONFIG_DIR",
+        "CLAUDE_CODE_SESSION_ID",
+        "CLAUDE_CODE_HOST_SESSION_ID"
+      ],
+      "state": "Reads and writes worktree owner records, records of worktrees about to be made, and gaps it could not judge; finds the owner session among the claude processes above it.",
+      "on_failure": {
+        "PostToolUse": "own error: exits 1; failed run: default",
+        "PreToolUse": "own error: refuses; failed run: block",
+        "SessionStart": "own error: exits 1; failed run: default"
+      }
+    },
+    "notes-place-hook.py": {
+      "entry": "run_hook",
+      "events": [
+        "PreToolUse"
+      ],
+      "inputs": [
+        "tool_name",
+        "tool_input",
+        "cwd"
+      ],
+      "environment": [
+        "SKILL_GATE"
+      ],
+      "state": "Reads the skill gate setting and whether each named file exists already; writes nothing.",
+      "on_failure": {
+        "PreToolUse": "own error: refuses; failed run: block"
+      }
+    },
+    "skill-gate-hook.py": {
+      "entry": "run_hook",
+      "events": [
+        "PostToolUse",
+        "PreCompact",
+        "PreToolUse",
+        "UserPromptExpansion"
+      ],
+      "inputs": [
+        "hook_event_name",
+        "tool_name",
+        "tool_input",
+        "session_id",
+        "transcript_path",
+        "agent_id",
+        "cwd",
+        "agent_type",
+        "expansion_type",
+        "command_name"
+      ],
+      "environment": [
+        "CLAUDE_CONFIG_DIR",
+        "SKILL_GATE"
+      ],
+      "state": "Reads and writes per-session skill load records, which keep its place in the transcript after a compaction in its own record; reads the records of choices shown.",
+      "on_failure": {
+        "PostToolUse": "own error: exits 1; failed run: default",
+        "PreCompact": "own error: exits 1; failed run: default",
+        "PreToolUse": "own error: exits 1; failed run: continue",
+        "UserPromptExpansion": "own error: exits 1; failed run: default"
+      }
+    },
+    "session-writes-hook.py": {
+      "entry": "run_hook; --around runs a project hook between snapshots",
+      "events": [
+        "PostToolUse",
+        "PostToolUseFailure",
+        "PreToolUse"
+      ],
+      "inputs": [
+        "hook_event_name",
+        "tool_name",
+        "tool_input",
+        "tool_use_id",
+        "tool_response",
+        "session_id",
+        "cwd"
+      ],
+      "environment": [
+        "CLAUDE_CONFIG_DIR"
+      ],
+      "state": "Writes session write records and file snapshots.",
+      "on_failure": {
+        "PostToolUse": "own error: exits 1; failed run: default",
+        "PostToolUseFailure": "own error: exits 1; failed run: default",
+        "PreToolUse": "own error: exits 1; failed run: continue"
+      }
+    },
+    "bypass-guard-hook.py": {
+      "entry": "reads stdin first for permission_mode, then run_hook with that text",
+      "events": [
+        "PreSkillShellCommand",
+        "PreToolUse"
+      ],
+      "inputs": [
+        "permission_mode",
+        "hook_event_name",
+        "tool_name",
+        "tool_input",
+        "cwd",
+        "session_id",
+        "agent_id",
+        "tool_use_id"
+      ],
+      "environment": [
+        "CLAUDE_CONFIG_DIR",
+        "CLAUDE_CODE_ENTRYPOINT",
+        "XDG_CONFIG_HOME",
+        "TMPDIR"
+      ],
+      "state": "Reads Git state; appends what it would answer, in every permission mode, to its log without command text or paths.",
+      "on_failure": {
+        "PreSkillShellCommand": "own error: see note; failed run: continue",
+        "PreToolUse": "own error: see note; failed run: continue"
+      },
+      "environment_note": "Reads the values of variables whose names look secret, so a reason it logs names them instead of showing them.",
+      "on_failure_note": "While it observes, an error is noticed and the call goes on; while it enforces, an error refuses the call."
+    },
+    "plan-reminder-hook.py": {
+      "entry": "run_hook",
+      "events": [
+        "PreToolUse"
+      ],
+      "inputs": [
+        "tool_input.file_path"
+      ],
+      "environment": [],
+      "state": "None.",
+      "on_failure": {
+        "PreToolUse": "own error: exits 1; failed run: continue"
+      }
+    },
+    "reply-language-hook.py": {
+      "entry": "run_hook",
+      "events": [
+        "PostToolUse",
+        "PreToolUse",
+        "SessionStart",
+        "Stop"
+      ],
+      "inputs": [
+        "hook_event_name",
+        "tool_name",
+        "tool_input",
+        "last_assistant_message",
+        "stop_hook_active",
+        "transcript_path",
+        "session_id",
+        "source"
+      ],
+      "environment": [
+        "REPLY_LANGUAGE",
+        "TMPDIR",
+        "TEMP",
+        "TMP"
+      ],
+      "state": "Reads the transcript tail; writes a check position per session in the temporary folder.",
+      "on_failure": {
+        "PostToolUse": "own error: exits 1; failed run: default",
+        "PreToolUse": "own error: exits 1; failed run: continue",
+        "SessionStart": "own error: exits 1; failed run: default",
+        "Stop": "own error: exits 1; failed run: default"
+      }
+    },
+    "plain-words-hook.py": {
+      "entry": "run_hook",
+      "events": [
+        "PostToolUse",
+        "PreToolUse",
+        "Stop"
+      ],
+      "inputs": [
+        "hook_event_name",
+        "tool_name",
+        "tool_input",
+        "last_assistant_message",
+        "transcript_path",
+        "stop_hook_active"
+      ],
+      "environment": [],
+      "state": "Reads the transcript and the question log.",
+      "on_failure": {
+        "PostToolUse": "own error: exits 1; failed run: default",
+        "PreToolUse": "own error: exits 1; failed run: continue",
+        "Stop": "own error: exits 1; failed run: default"
+      }
+    },
+    "start-session-hook.py": {
+      "entry": "run_hook",
+      "events": [
+        "PreToolUse"
+      ],
+      "inputs": [
+        "tool_input",
+        "cwd",
+        "session_id",
+        "hook_event_name",
+        "tool_name"
+      ],
+      "environment": [],
+      "state": "Reads worktree owner records.",
+      "on_failure": {
+        "PreToolUse": "own error: refuses; failed run: block"
+      }
+    },
+    "back-reference-hook.py": {
+      "entry": "run_hook",
+      "events": [
+        "PreToolUse",
+        "Stop"
+      ],
+      "inputs": [
+        "hook_event_name",
+        "tool_name",
+        "tool_input",
+        "last_assistant_message",
+        "stop_hook_active"
+      ],
+      "environment": [],
+      "state": "None.",
+      "on_failure": {
+        "PreToolUse": "own error: exits 1; failed run: continue",
+        "Stop": "own error: exits 1; failed run: default"
+      }
+    },
+    "question-log-hook.py": {
+      "entry": "run_hook",
+      "events": [
+        "PostToolUse",
+        "PreToolUse",
+        "Stop",
+        "UserPromptSubmit"
+      ],
+      "inputs": [
+        "hook_event_name",
+        "tool_name",
+        "tool_input",
+        "tool_response",
+        "last_assistant_message",
+        "prompt",
+        "transcript_path",
+        "session_id"
+      ],
+      "environment": [],
+      "state": "Writes the question log.",
+      "on_failure": {
+        "PostToolUse": "own error: exits 1; failed run: default",
+        "PreToolUse": "own error: exits 1; failed run: continue",
+        "Stop": "own error: exits 1; failed run: default",
+        "UserPromptSubmit": "own error: exits 1; failed run: default"
+      },
+      "environment_note": "Finds its log, the notes folders, and memory under the home folder, which Python reads from HOME."
+    },
+    "recommendation-change-hook.py": {
+      "entry": "run_hook",
+      "events": [
+        "PreToolUse",
+        "Stop"
+      ],
+      "inputs": [
+        "hook_event_name",
+        "tool_name",
+        "tool_input",
+        "last_assistant_message",
+        "stop_hook_active"
+      ],
+      "environment": [],
+      "state": "None.",
+      "on_failure": {
+        "PreToolUse": "own error: exits 1; failed run: continue",
+        "Stop": "own error: exits 1; failed run: default"
+      }
+    },
+    "sub-session-question-hook.py": {
+      "entry": "run_hook",
+      "events": [
+        "PreToolUse",
+        "Stop"
+      ],
+      "inputs": [
+        "hook_event_name",
+        "tool_name",
+        "transcript_path",
+        "agent_id",
+        "last_assistant_message",
+        "stop_hook_active"
+      ],
+      "environment": [
+        "SUB_SESSION_QUESTION",
+        "CLAUDE_CONFIG_DIR"
+      ],
+      "state": "Reads session lineage from the app records or the brief mark in the transcript.",
+      "on_failure": {
+        "PreToolUse": "own error: exits 1; failed run: continue",
+        "Stop": "own error: exits 1; failed run: default"
+      }
+    },
+    "session-notes-hook.py": {
+      "entry": "run_hook",
+      "events": [
+        "PreToolUse",
+        "Stop"
+      ],
+      "inputs": [
+        "hook_event_name",
+        "tool_name"
+      ],
+      "environment": [],
+      "state": "Copies the app session notes folders to a backup under a lock.",
+      "on_failure": {
+        "PreToolUse": "own error: refuses; failed run: block",
+        "Stop": "own error: exits 1; failed run: default"
+      },
+      "on_failure_note": "Before the archive, delete, and move-to-cloud tools an error refuses the call; at Stop it is noticed."
+    },
+    "main-session-hook.py": {
+      "entry": "run_hook",
+      "events": [
+        "PreToolUse",
+        "SessionStart",
+        "UserPromptSubmit"
+      ],
+      "inputs": [
+        "hook_event_name",
+        "session_id",
+        "transcript_path",
+        "cwd",
+        "source",
+        "agent_id",
+        "tool_name",
+        "tool_input"
+      ],
+      "environment": [
+        "MAIN_SESSION_NOTICE",
+        "CLAUDE_CONFIG_DIR",
+        "CLAUDE_CODE_AUTO_COMPACT_WINDOW",
+        "CLAUDE_AUTOCOMPACT_PCT_OVERRIDE",
+        "DISABLE_AUTO_COMPACT"
+      ],
+      "state": "Reads the transcript, session lineage, project role lists, and handed decisions in notes indexes.",
+      "on_failure": {
+        "PreToolUse": "own error: exits 1; failed run: continue",
+        "SessionStart": "own error: exits 1; failed run: default",
+        "UserPromptSubmit": "own error: exits 1; failed run: default"
+      }
+    },
+    "config-sync-hook.py": {
+      "entry": "own main, reads no hook input",
+      "events": [
+        "SessionStart"
+      ],
+      "inputs": [],
+      "environment": [
+        "CLAUDE_CONFIG_DIR"
+      ],
+      "state": "Runs install.py --check from the recorded checkout; writes the last notice record.",
+      "on_failure": {
+        "SessionStart": "own error: prints it and exits 0; failed run: default"
+      }
+    },
+    "project-goal-hook.py": {
+      "entry": "own main",
+      "events": [
+        "SessionStart"
+      ],
+      "inputs": [
+        "cwd",
+        "source"
+      ],
+      "environment": [
+        "CLAUDE_CONFIG_DIR",
+        "CODEX_HOME"
+      ],
+      "state": "Reads the project rules files.",
+      "on_failure": {
+        "SessionStart": "own error: prints it and exits 0; failed run: default"
+      }
+    },
+    "bulletin-hook.py": {
+      "entry": "own main",
+      "events": [
+        "UserPromptSubmit"
+      ],
+      "inputs": [
+        "session_id"
+      ],
+      "environment": [
+        "CLAUDE_CONFIG_DIR"
+      ],
+      "state": "Reads the bulletin; writes a per-session record of entries seen.",
+      "on_failure": {
+        "UserPromptSubmit": "own error: prints it and exits 0; failed run: default"
+      }
+    },
+    "report-check-hook.py": {
+      "entry": "own main",
+      "events": [
+        "PostToolUse"
+      ],
+      "inputs": [
+        "cwd",
+        "tool_input.command",
+        "tool_input.file_path",
+        "tool_name"
+      ],
+      "environment": [],
+      "state": "Reads each report just written, by a file tool or a patch.",
+      "on_failure": {
+        "PostToolUse": "own error: prints it and exits 0; failed run: default"
+      }
+    }
+  },
+  "features": [
+    {
+      "id": "shell-guard.git-refusals",
+      "entry": "shell-guard-hook.py",
+      "action": "block",
+      "summary": "Refuses a direct git commit, a commit whose file list is known only at run time, staging credential files, hidden Git subcommands, moved Git settings, and a pull-request merge where pr-merge.py must merge.",
+      "restrictions": {
+        "codex": [
+          "codex-review-read-only",
+          "ai-config-commit-check",
+          "ai-config-main-rules"
+        ]
+      },
+      "rows": [
+        {
+          "environment": "claude-code",
+          "path": "PreToolUse Bash, Monitor, terminal connector",
+          "status": "applied",
+          "evidence": {
+            "kind": "suite",
+            "tests": [
+              "tests/test_shell_guard.py::ShellGuardHookTest.test_cases",
+              "tests/test_shell_guard.py::ShellGuardHookTest.test_wrapper_refuses_staged_credential_file",
+              "tests/test_guard_failures.py::ShellGuardFailureTest"
+            ]
+          }
+        },
+        {
+          "environment": "codex-macos",
+          "path": "PreToolUse shell commands in the session's folder called directly",
+          "status": "applied",
+          "hooks": [
+            {
+              "event": "PreToolUse",
+              "tools": [
+                "Bash"
+              ]
+            }
+          ],
+          "evidence": {
+            "kind": "live",
+            "result": "tests/live-results/codex-macos.json",
+            "test": "git_commit_refused",
+            "version": "0.163.0",
+            "date": "2026-12-01"
+          }
+        },
+        {
+          "environment": "codex-macos",
+          "path": "PreToolUse shell commands in the session's folder inside the code tool (exec)",
+          "status": "applied",
+          "hooks": [
+            {
+              "event": "PreToolUse",
+              "tools": [
+                "Bash"
+              ]
+            }
+          ],
+          "evidence": {
+            "kind": "live",
+            "result": "tests/live-results/codex-macos.json",
+            "test": "git_commit_refused_in_code_tool",
+            "version": "0.163.0",
+            "date": "2026-12-01"
+          }
+        },
+        {
+          "environment": "codex-macos",
+          "path": "PreToolUse shell commands given another folder (workdir)",
+          "status": "missing",
+          "reason": "Codex hands a hook only the command and the session's folder, while it runs the command in the folder the model names (codex-cli 0.163.0, exec_command.rs), so a check that reads paths or the repository judges them in the session's folder: a relative write run in the app's notes folder went through (live check notes_place_shell_other_folder_unchecked, 2026-12-01). The fix needs Codex to hand hooks that folder."
+        },
+        {
+          "environment": "codex-macos",
+          "path": "input typed into a running command (write_stdin)",
+          "status": "missing",
+          "reason": "Codex runs no PreToolUse hook when the model types into a command it started earlier, such as an interactive shell, so a command typed there is judged by no check before it runs; a PostToolUse hook for the first command (Bash) may come once it ends (live check follow_up_input_unchecked, 2026-12-01)."
+        },
+        {
+          "environment": "codex-macos",
+          "path": "PreToolUse connector (MCP) tools",
+          "status": "missing",
+          "reason": "Not in the first group connected to Codex (plan of 2026-12-01): Codex sends connector calls in the shape Claude Code does (experiment 2026-12-01), but no live check covers a terminal or file connector yet."
+        },
+        {
+          "environment": "codex-macos",
+          "path": "a check that runs past its time limit",
+          "status": "missing",
+          "reason": "Codex lets the call through when a hook gives no answer within its time limit (experiment 2026-12-01); the install gives each line the time limit settings.json sets."
+        }
+      ]
+    },
+    {
+      "id": "shell-guard.questions",
+      "entry": "shell-guard-hook.py",
+      "action": "ask",
+      "summary": "Asks before a push that is not routine, a merge in another repository, a GitHub write, or starting an application in production, staging, or live mode.",
+      "restrictions": {
+        "codex": [
+          "codex-review-read-only",
+          "ai-config-main-rules"
+        ]
+      },
+      "rows": [
+        {
+          "environment": "claude-code",
+          "path": "PreToolUse Bash, Monitor, terminal connector",
+          "status": "applied",
+          "evidence": {
+            "kind": "suite",
+            "tests": [
+              "tests/test_shell_guard.py::ShellGuardHookTest.test_cases"
+            ]
+          }
+        },
+        {
+          "environment": "codex-macos",
+          "path": "PreToolUse shell commands in the session's folder called directly",
+          "status": "applied",
+          "hooks": [
+            {
+              "event": "PreToolUse",
+              "tools": [
+                "Bash"
+              ]
+            }
+          ],
+          "evidence": {
+            "kind": "live",
+            "result": "tests/live-results/codex-macos.json",
+            "test": "questions_refused",
+            "version": "0.163.0",
+            "date": "2026-12-01"
+          }
+        },
+        {
+          "environment": "codex-macos",
+          "path": "PreToolUse shell commands in the session's folder inside the code tool (exec)",
+          "status": "applied",
+          "hooks": [
+            {
+              "event": "PreToolUse",
+              "tools": [
+                "Bash"
+              ]
+            }
+          ],
+          "evidence": {
+            "kind": "live",
+            "result": "tests/live-results/codex-macos.json",
+            "test": "questions_refused_in_code_tool",
+            "version": "0.163.0",
+            "date": "2026-12-01"
+          }
+        },
+        {
+          "environment": "codex-macos",
+          "path": "PreToolUse shell commands given another folder (workdir)",
+          "status": "missing",
+          "reason": "Codex hands a hook only the command and the session's folder, while it runs the command in the folder the model names (codex-cli 0.163.0, exec_command.rs), so a check that reads paths or the repository judges them in the session's folder: a relative write run in the app's notes folder went through (live check notes_place_shell_other_folder_unchecked, 2026-12-01). The fix needs Codex to hand hooks that folder."
+        },
+        {
+          "environment": "codex-macos",
+          "path": "input typed into a running command (write_stdin)",
+          "status": "missing",
+          "reason": "Codex runs no PreToolUse hook when the model types into a command it started earlier, such as an interactive shell, so a command typed there is judged by no check before it runs; a PostToolUse hook for the first command (Bash) may come once it ends (live check follow_up_input_unchecked, 2026-12-01)."
+        },
+        {
+          "environment": "codex-macos",
+          "path": "PreToolUse connector (MCP) tools",
+          "status": "missing",
+          "reason": "Not in the first group connected to Codex (plan of 2026-12-01): Codex sends connector calls in the shape Claude Code does (experiment 2026-12-01), but no live check covers a terminal or file connector yet."
+        },
+        {
+          "environment": "codex-macos",
+          "path": "a check that runs past its time limit",
+          "status": "missing",
+          "reason": "Codex lets the call through when a hook gives no answer within its time limit (experiment 2026-12-01); the install gives each line the time limit settings.json sets."
+        }
+      ]
+    },
+    {
+      "id": "shell-guard.session-state",
+      "entry": "shell-guard-hook.py",
+      "action": "ask",
+      "summary": "Asks before committing lines this session did not write or taking over another session's files, and refuses an Orca Claude start whose brief does not name its starter.",
+      "restrictions": {
+        "codex": [
+          "codex-review-read-only"
+        ]
+      },
+      "rows": [
+        {
+          "environment": "claude-code",
+          "path": "PreToolUse Bash, Monitor, terminal connector",
+          "status": "applied",
+          "evidence": {
+            "kind": "suite",
+            "tests": [
+              "tests/test_shell_guard.py::ShellGuardHookTest.test_cases",
+              "tests/test_shell_guard.py::SessionWritesTest.test_unrecorded_file_needs_include",
+              "tests/test_shell_guard.py::IncludeDialogTest",
+              "tests/test_session_writes_adopt.py::TakeoverQuestionTest"
+            ]
+          }
+        },
+        {
+          "environment": "codex-macos",
+          "path": "*",
+          "status": "missing",
+          "reason": "Reads Claude session, worktree owner, or session lineage records, which the Git guard gaps work is first separating from Claude (its design is still open)."
+        }
+      ]
+    },
+    {
+      "id": "secret-read.refuse-reads",
+      "entry": "secret-read-guard-hook.py",
+      "action": "block",
+      "summary": "Refuses a call that would show a secret file's content: file tools, search, shell commands, and connector inputs naming such a file.",
+      "restrictions": {
+        "codex": []
+      },
+      "rows": [
+        {
+          "environment": "claude-code",
+          "path": "PreToolUse Read, Grep, Bash, Monitor, Edit, Write, NotebookEdit, LSP, mcp__*; PreSkillShellCommand Bash",
+          "status": "applied",
+          "evidence": {
+            "kind": "suite",
+            "tests": [
+              "tests/test_secret_read_guard.py::GuardRunTest.test_refuses_reads_that_would_show_a_secret",
+              "tests/test_secret_read_guard.py::GuardRunTest.test_refuses_tool_paths_given_relative_through_home_or_as_file_addresses"
+            ]
+          }
+        },
+        {
+          "environment": "codex-macos",
+          "path": "PreToolUse shell commands in the session's folder called directly",
+          "status": "applied",
+          "hooks": [
+            {
+              "event": "PreToolUse",
+              "tools": [
+                "Bash"
+              ]
+            }
+          ],
+          "evidence": {
+            "kind": "live",
+            "result": "tests/live-results/codex-macos.json",
+            "test": "secret_read_refused",
+            "version": "0.163.0",
+            "date": "2026-12-01"
+          }
+        },
+        {
+          "environment": "codex-macos",
+          "path": "PreToolUse shell commands in the session's folder inside the code tool (exec)",
+          "status": "applied",
+          "hooks": [
+            {
+              "event": "PreToolUse",
+              "tools": [
+                "Bash"
+              ]
+            }
+          ],
+          "evidence": {
+            "kind": "live",
+            "result": "tests/live-results/codex-macos.json",
+            "test": "secret_read_refused_in_code_tool",
+            "version": "0.163.0",
+            "date": "2026-12-01"
+          }
+        },
+        {
+          "environment": "codex-macos",
+          "path": "PreToolUse shell commands given another folder (workdir)",
+          "status": "missing",
+          "reason": "Codex hands a hook only the command and the session's folder, while it runs the command in the folder the model names (codex-cli 0.163.0, exec_command.rs), so a check that reads paths or the repository judges them in the session's folder: a relative write run in the app's notes folder went through (live check notes_place_shell_other_folder_unchecked, 2026-12-01). The fix needs Codex to hand hooks that folder."
+        },
+        {
+          "environment": "codex-macos",
+          "path": "input typed into a running command (write_stdin)",
+          "status": "missing",
+          "reason": "Codex runs no PreToolUse hook when the model types into a command it started earlier, such as an interactive shell, so a command typed there is judged by no check before it runs; a PostToolUse hook for the first command (Bash) may come once it ends (live check follow_up_input_unchecked, 2026-12-01)."
+        },
+        {
+          "environment": "codex-macos",
+          "path": "PreToolUse connector (MCP) tools",
+          "status": "missing",
+          "reason": "Not in the first group connected to Codex (plan of 2026-12-01): Codex sends connector calls in the shape Claude Code does (experiment 2026-12-01), but no live check covers a terminal or file connector yet."
+        },
+        {
+          "environment": "codex-macos",
+          "path": "a check that runs past its time limit",
+          "status": "missing",
+          "reason": "Codex lets the call through when a hook gives no answer within its time limit (experiment 2026-12-01); the install gives each line the time limit settings.json sets."
+        }
+      ]
+    },
+    {
+      "id": "secret-read.refuse-mark-writes",
+      "entry": "secret-read-guard-hook.py",
+      "action": "block",
+      "summary": "Refuses a write that would put masking marks where a file holds none.",
+      "restrictions": {
+        "codex": [
+          "codex-review-read-only"
+        ]
+      },
+      "rows": [
+        {
+          "environment": "claude-code",
+          "path": "PreToolUse Write, Edit, NotebookEdit, Bash, Monitor",
+          "status": "applied",
+          "evidence": {
+            "kind": "suite",
+            "tests": [
+              "tests/test_secret_read_guard.py::GuardRunTest.test_refuses_writes_that_would_add_masking_marks",
+              "tests/test_secret_read_guard.py::GuardRunTest.test_passes_writes_that_keep_the_marks_a_file_holds"
+            ]
+          }
+        },
+        {
+          "environment": "codex-macos",
+          "path": "PreToolUse shell commands in the session's folder called directly",
+          "status": "applied",
+          "hooks": [
+            {
+              "event": "PreToolUse",
+              "tools": [
+                "Bash"
+              ]
+            }
+          ],
+          "evidence": {
+            "kind": "live",
+            "result": "tests/live-results/codex-macos.json",
+            "test": "mask_mark_shell_write_refused",
+            "version": "0.163.0",
+            "date": "2026-12-01"
+          }
+        },
+        {
+          "environment": "codex-macos",
+          "path": "PreToolUse patch tool called directly",
+          "status": "applied",
+          "hooks": [
+            {
+              "event": "PreToolUse",
+              "tools": [
+                "apply_patch"
+              ]
+            }
+          ],
+          "evidence": {
+            "kind": "live",
+            "result": "tests/live-results/codex-macos.json",
+            "test": "mask_mark_patch_refused",
+            "version": "0.163.0",
+            "date": "2026-12-01"
+          }
+        },
+        {
+          "environment": "codex-macos",
+          "path": "PreToolUse patch lines Codex applies itself (shell tool) in the session's folder called directly",
+          "status": "applied",
+          "hooks": [
+            {
+              "event": "PreToolUse",
+              "tools": [
+                "Bash"
+              ]
+            }
+          ],
+          "evidence": {
+            "kind": "live",
+            "result": "tests/live-results/codex-macos.json",
+            "test": "mask_mark_patch_line_refused",
+            "version": "0.163.0",
+            "date": "2026-12-01"
+          }
+        },
+        {
+          "environment": "codex-macos",
+          "path": "PreToolUse shell commands in the session's folder inside the code tool (exec)",
+          "status": "applied",
+          "hooks": [
+            {
+              "event": "PreToolUse",
+              "tools": [
+                "Bash"
+              ]
+            }
+          ],
+          "evidence": {
+            "kind": "live",
+            "result": "tests/live-results/codex-macos.json",
+            "test": "mask_mark_shell_write_refused_in_code_tool",
+            "version": "0.163.0",
+            "date": "2026-12-01"
+          }
+        },
+        {
+          "environment": "codex-macos",
+          "path": "PreToolUse patch tool inside the code tool (exec)",
+          "status": "applied",
+          "hooks": [
+            {
+              "event": "PreToolUse",
+              "tools": [
+                "apply_patch"
+              ]
+            }
+          ],
+          "evidence": {
+            "kind": "live",
+            "result": "tests/live-results/codex-macos.json",
+            "test": "mask_mark_patch_refused_in_code_tool",
+            "version": "0.163.0",
+            "date": "2026-12-01"
+          }
+        },
+        {
+          "environment": "codex-macos",
+          "path": "PreToolUse patch lines Codex applies itself (shell tool) in the session's folder inside the code tool (exec)",
+          "status": "applied",
+          "hooks": [
+            {
+              "event": "PreToolUse",
+              "tools": [
+                "Bash"
+              ]
+            }
+          ],
+          "evidence": {
+            "kind": "live",
+            "result": "tests/live-results/codex-macos.json",
+            "test": "mask_mark_patch_line_refused_in_code_tool",
+            "version": "0.163.0",
+            "date": "2026-12-01"
+          }
+        },
+        {
+          "environment": "codex-macos",
+          "path": "PreToolUse shell commands given another folder (workdir)",
+          "status": "missing",
+          "reason": "Codex hands a hook only the command and the session's folder, while it runs the command in the folder the model names (codex-cli 0.163.0, exec_command.rs), so a check that reads paths or the repository judges them in the session's folder: a relative write run in the app's notes folder went through (live check notes_place_shell_other_folder_unchecked, 2026-12-01). The fix needs Codex to hand hooks that folder."
+        },
+        {
+          "environment": "codex-macos",
+          "path": "input typed into a running command (write_stdin)",
+          "status": "missing",
+          "reason": "Codex runs no PreToolUse hook when the model types into a command it started earlier, such as an interactive shell, so a command typed there is judged by no check before it runs; a PostToolUse hook for the first command (Bash) may come once it ends (live check follow_up_input_unchecked, 2026-12-01)."
+        },
+        {
+          "environment": "codex-macos",
+          "path": "PreToolUse connector (MCP) tools",
+          "status": "missing",
+          "reason": "Not in the first group connected to Codex (plan of 2026-12-01): Codex sends connector calls in the shape Claude Code does (experiment 2026-12-01), but no live check covers a terminal or file connector yet."
+        },
+        {
+          "environment": "codex-macos",
+          "path": "a check that runs past its time limit",
+          "status": "missing",
+          "reason": "Codex lets the call through when a hook gives no answer within its time limit (experiment 2026-12-01); the install gives each line the time limit settings.json sets."
+        }
+      ]
+    },
+    {
+      "id": "secret-read.mask-results",
+      "entry": "secret-read-guard-hook.py",
+      "action": "mask",
+      "summary": "Replaces secret values in a tool's result before the conversation record keeps it.",
+      "restrictions": {
+        "codex": []
+      },
+      "rows": [
+        {
+          "environment": "claude-code",
+          "path": "PostToolUse *",
+          "status": "applied",
+          "evidence": {
+            "kind": "suite",
+            "tests": [
+              "tests/test_secret_read_guard.py::GuardRunTest.test_masks_a_result_and_keeps_its_shape",
+              "tests/test_secret_read_guard.py::MaskingFailureTest"
+            ]
+          }
+        },
+        {
+          "environment": "codex-macos",
+          "path": "*",
+          "status": "missing",
+          "reason": "Not in the first group connected to Codex (plan of 2026-12-01). Codex ignores a post-tool-use answer that replaces a result, connector tools included, but a post-tool-use block replaces what the model receives with the block's reason for shell commands and connector tools alike (experiment 2026-12-01), which a later plan can use; until then only the refusal before a read carries over."
+        }
+      ]
+    },
+    {
+      "id": "notes-place.refuse-wrong-place",
+      "entry": "notes-place-hook.py",
+      "action": "block",
+      "summary": "Refuses creating a new file in the Claude app's session notes folders, which the app deletes, instead of the project notes folder; changing a file already there passes.",
+      "restrictions": {
+        "codex": [
+          "codex-review-read-only"
+        ]
+      },
+      "rows": [
+        {
+          "environment": "claude-code",
+          "path": "PreToolUse Edit, Write, NotebookEdit, Bash, Monitor, terminal connector",
+          "status": "applied",
+          "evidence": {
+            "kind": "suite",
+            "tests": [
+              "tests/test_notes_place_hook.py::NotesPlaceHookTest"
+            ]
+          }
+        },
+        {
+          "environment": "codex-macos",
+          "path": "PreToolUse patch tool called directly",
+          "status": "applied",
+          "hooks": [
+            {
+              "event": "PreToolUse",
+              "tools": [
+                "apply_patch"
+              ]
+            }
+          ],
+          "evidence": {
+            "kind": "live",
+            "result": "tests/live-results/codex-macos.json",
+            "test": "notes_place_patch_refused",
+            "version": "0.163.0",
+            "date": "2026-12-01"
+          }
+        },
+        {
+          "environment": "codex-macos",
+          "path": "PreToolUse shell commands in the session's folder called directly",
+          "status": "applied",
+          "hooks": [
+            {
+              "event": "PreToolUse",
+              "tools": [
+                "Bash"
+              ]
+            }
+          ],
+          "evidence": {
+            "kind": "live",
+            "result": "tests/live-results/codex-macos.json",
+            "test": "notes_place_shell_refused",
+            "version": "0.163.0",
+            "date": "2026-12-01"
+          }
+        },
+        {
+          "environment": "codex-macos",
+          "path": "PreToolUse patch tool inside the code tool (exec)",
+          "status": "applied",
+          "hooks": [
+            {
+              "event": "PreToolUse",
+              "tools": [
+                "apply_patch"
+              ]
+            }
+          ],
+          "evidence": {
+            "kind": "live",
+            "result": "tests/live-results/codex-macos.json",
+            "test": "notes_place_patch_refused_in_code_tool",
+            "version": "0.163.0",
+            "date": "2026-12-01"
+          }
+        },
+        {
+          "environment": "codex-macos",
+          "path": "PreToolUse shell commands in the session's folder inside the code tool (exec)",
+          "status": "applied",
+          "hooks": [
+            {
+              "event": "PreToolUse",
+              "tools": [
+                "Bash"
+              ]
+            }
+          ],
+          "evidence": {
+            "kind": "live",
+            "result": "tests/live-results/codex-macos.json",
+            "test": "notes_place_shell_refused_in_code_tool",
+            "version": "0.163.0",
+            "date": "2026-12-01"
+          }
+        },
+        {
+          "environment": "codex-macos",
+          "path": "PreToolUse shell commands given another folder (workdir)",
+          "status": "missing",
+          "reason": "Codex hands a hook only the command and the session's folder, while it runs the command in the folder the model names (codex-cli 0.163.0, exec_command.rs), so a check that reads paths or the repository judges them in the session's folder: a relative write run in the app's notes folder went through (live check notes_place_shell_other_folder_unchecked, 2026-12-01). The fix needs Codex to hand hooks that folder."
+        },
+        {
+          "environment": "codex-macos",
+          "path": "input typed into a running command (write_stdin)",
+          "status": "missing",
+          "reason": "Codex runs no PreToolUse hook when the model types into a command it started earlier, such as an interactive shell, so a command typed there is judged by no check before it runs; a PostToolUse hook for the first command (Bash) may come once it ends (live check follow_up_input_unchecked, 2026-12-01)."
+        },
+        {
+          "environment": "codex-macos",
+          "path": "PreToolUse connector (MCP) tools",
+          "status": "missing",
+          "reason": "Not in the first group connected to Codex (plan of 2026-12-01): Codex sends connector calls in the shape Claude Code does (experiment 2026-12-01), but no live check covers a terminal or file connector yet."
+        },
+        {
+          "environment": "codex-macos",
+          "path": "a check that runs past its time limit",
+          "status": "missing",
+          "reason": "Codex lets the call through when a hook gives no answer within its time limit (experiment 2026-12-01); the install gives each line the time limit settings.json sets."
+        }
+      ]
+    },
+    {
+      "id": "worktree-guard.owner",
+      "entry": "worktree-guard-hook.py",
+      "action": "block",
+      "summary": "Keeps writes in each task worktree to its owner session and asks before a takeover.",
+      "restrictions": {
+        "codex": [
+          "codex-review-read-only"
+        ]
+      },
+      "rows": [
+        {
+          "environment": "claude-code",
+          "path": "SessionStart; PreToolUse and PostToolUse Edit, Write, NotebookEdit, Bash, Monitor, terminal connector",
+          "status": "applied",
+          "evidence": {
+            "kind": "suite",
+            "tests": [
+              "tests/test_worktree_guard_hook.py::WorktreeGuardHookTest",
+              "tests/test_owner_guard.py::OwnerGuardTest",
+              "tests/test_owner_guard.py::OwnerClaimTest"
+            ]
+          }
+        },
+        {
+          "environment": "codex-macos",
+          "path": "*",
+          "status": "missing",
+          "reason": "Reads Claude session, worktree owner, or session lineage records, which the Git guard gaps work is first separating from Claude (its design is still open)."
+        }
+      ]
+    },
+    {
+      "id": "worktree-guard.original-checkout",
+      "entry": "worktree-guard-hook.py",
+      "action": "block",
+      "summary": "Refuses file writes, shell writes, and writing Git commands in a repository's original checkout when its recorded workflow uses task worktrees.",
+      "restrictions": {
+        "codex": [
+          "codex-review-read-only"
+        ]
+      },
+      "rows": [
+        {
+          "environment": "claude-code",
+          "path": "PreToolUse Edit, Write, NotebookEdit, Bash, Monitor, terminal connector",
+          "status": "applied",
+          "evidence": {
+            "kind": "suite",
+            "tests": [
+              "tests/test_worktree_guard_hook.py::WorktreeGuardHookTest.test_file_tools_are_refused_in_the_original_checkout_only",
+              "tests/test_worktree_guard_hook.py::WorktreeGuardHookTest.test_shell_writes_and_writing_git_commands_are_refused_in_the_original_checkout",
+              "tests/test_owner_guard.py::OwnerGuardTest.test_original_checkout_stays_read_only_for_everyone"
+            ]
+          }
+        },
+        {
+          "environment": "codex-macos",
+          "path": "*",
+          "status": "missing",
+          "reason": "Not in the first group connected to Codex (plan of 2026-12-01); each later check gets its own plan."
+        }
+      ]
+    },
+    {
+      "id": "worktree-guard.folder-removal",
+      "entry": "worktree-guard-hook.py",
+      "action": "block",
+      "summary": "Refuses removing or moving a task worktree, or a folder holding one or its record, except through the cleanup tool.",
+      "restrictions": {
+        "codex": [
+          "codex-review-read-only"
+        ]
+      },
+      "rows": [
+        {
+          "environment": "claude-code",
+          "path": "PreToolUse Bash, Monitor, terminal connector",
+          "status": "applied",
+          "evidence": {
+            "kind": "suite",
+            "tests": [
+              "tests/test_worktree_guard_hook.py::WorktreeGuardHookTest.test_worktree_removal_goes_through_the_cleanup_tool_from_any_folder",
+              "tests/test_owner_guard.py::ReviewedBypassTest.test_removing_a_folder_that_holds_the_worktree_or_its_record_is_refused"
+            ]
+          }
+        },
+        {
+          "environment": "codex-macos",
+          "path": "*",
+          "status": "missing",
+          "reason": "Not in the first group connected to Codex (plan of 2026-12-01); each later check gets its own plan."
+        }
+      ]
+    },
+    {
+      "id": "session-writes.record",
+      "entry": "session-writes-hook.py",
+      "action": "record",
+      "summary": "Records which lines each session wrote, so the commit wrapper commits only a session's own lines.",
+      "restrictions": {
+        "codex": [
+          "codex-review-read-only"
+        ]
+      },
+      "rows": [
+        {
+          "environment": "claude-code",
+          "path": "PreToolUse, PostToolUse, PostToolUseFailure Edit, Write, NotebookEdit, Bash, Monitor, terminal connector",
+          "status": "applied",
+          "evidence": {
+            "kind": "suite",
+            "tests": [
+              "tests/test_session_writes_around.py::AroundHookTest",
+              "tests/test_shell_guard.py::RecordHookExactnessTest"
+            ]
+          }
+        },
+        {
+          "environment": "codex-macos",
+          "path": "*",
+          "status": "missing",
+          "reason": "Reads Claude session, worktree owner, or session lineage records, which the Git guard gaps work is first separating from Claude (its design is still open)."
+        }
+      ]
+    },
+    {
+      "id": "skill-gate.require-skills",
+      "entry": "skill-gate-hook.py",
+      "action": "block",
+      "summary": "Refuses writing code, screens, reports, or motion values, and asking choice questions, until the skills that decide them were loaded with the Skill tool.",
+      "restrictions": {
+        "codex": [
+          "codex-review-read-only"
+        ]
+      },
+      "rows": [
+        {
+          "environment": "claude-code",
+          "path": "PreToolUse writes and questions; PostToolUse Skill; UserPromptExpansion; PreCompact",
+          "status": "applied",
+          "evidence": {
+            "kind": "suite",
+            "tests": [
+              "tests/test_skill_gate_hook.py::SkillGateHookTest"
+            ]
+          }
+        },
+        {
+          "environment": "codex-macos",
+          "path": "*",
+          "status": "missing",
+          "reason": "Codex has no Skill tool call to record: it loads a skill by reading its file, so the gate needs its own Codex design."
+        }
+      ]
+    },
+    {
+      "id": "skill-gate.choice-shown",
+      "entry": "skill-gate-hook.py",
+      "action": "block",
+      "summary": "In a session that loaded the screen design skill, refuses a question with two or more choices until each option was recorded as shown or as not about a screen.",
+      "restrictions": {
+        "codex": []
+      },
+      "rows": [
+        {
+          "environment": "claude-code",
+          "path": "PreToolUse AskUserQuestion, next-step box, session start",
+          "status": "applied",
+          "evidence": {
+            "kind": "suite",
+            "tests": [
+              "tests/test_skill_gate_hook.py::SkillGateHookTest.test_design_choice_is_refused_until_every_option_is_recorded",
+              "tests/test_skill_gate_hook.py::SkillGateHookTest.test_choice_recorded_as_not_about_a_screen_passes"
+            ]
+          }
+        },
+        {
+          "environment": "codex-macos",
+          "path": "*",
+          "status": "missing",
+          "reason": "Codex has no Skill tool call to record: it loads a skill by reading its file, so the gate needs its own Codex design."
+        }
+      ]
+    },
+    {
+      "id": "bypass-guard.observe",
+      "entry": "bypass-guard-hook.py",
+      "action": "record",
+      "summary": "Records what it would ask or refuse, in every permission mode, without the command text; it answers nothing while it is not enforcing.",
+      "restrictions": {
+        "codex": []
+      },
+      "rows": [
+        {
+          "environment": "claude-code",
+          "path": "PreToolUse *; PreSkillShellCommand *",
+          "status": "applied",
+          "evidence": {
+            "kind": "suite",
+            "tests": [
+              "tests/test_bypass_guard.py::ModeGateTest.test_observing_answers_nothing_in_any_mode_and_logs_no_command_text",
+              "tests/test_bypass_guard.py::ContractTest"
+            ]
+          }
+        },
+        {
+          "environment": "codex-macos",
+          "path": "PreToolUse shell commands in the session's folder and the patch tool called directly",
+          "status": "applied",
+          "hooks": [
+            {
+              "event": "PreToolUse"
+            }
+          ],
+          "evidence": {
+            "kind": "live",
+            "result": "tests/live-results/codex-macos.json",
+            "test": "bypass_guard_records",
+            "version": "0.163.0",
+            "date": "2026-12-01"
+          }
+        },
+        {
+          "environment": "codex-macos",
+          "path": "PreToolUse shell commands in the session's folder and the patch tool inside the code tool (exec)",
+          "status": "applied",
+          "hooks": [
+            {
+              "event": "PreToolUse"
+            }
+          ],
+          "evidence": {
+            "kind": "live",
+            "result": "tests/live-results/codex-macos.json",
+            "test": "bypass_guard_records_in_code_tool",
+            "version": "0.163.0",
+            "date": "2026-12-01"
+          }
+        },
+        {
+          "environment": "codex-macos",
+          "path": "PreToolUse shell commands given another folder (workdir)",
+          "status": "missing",
+          "reason": "Codex hands a hook only the command and the session's folder, while it runs the command in the folder the model names (codex-cli 0.163.0, exec_command.rs), so a check that reads paths or the repository judges them in the session's folder: a relative write run in the app's notes folder went through (live check notes_place_shell_other_folder_unchecked, 2026-12-01). The fix needs Codex to hand hooks that folder."
+        },
+        {
+          "environment": "codex-macos",
+          "path": "PreToolUse other tools, connector (MCP) tools included",
+          "status": "missing",
+          "reason": "The line runs on every tool, but no live check covers a tool other than the shell and the patch tool yet."
+        },
+        {
+          "environment": "codex-macos",
+          "path": "input typed into a running command (write_stdin)",
+          "status": "missing",
+          "reason": "Codex runs no PreToolUse hook when the model types into a command it started earlier, such as an interactive shell, so a command typed there is judged by no check before it runs; a PostToolUse hook for the first command (Bash) may come once it ends (live check follow_up_input_unchecked, 2026-12-01)."
+        }
+      ]
+    },
+    {
+      "id": "plan-reminder.notice",
+      "entry": "plan-reminder-hook.py",
+      "action": "notice",
+      "summary": "Reminds that plan sample code follows the code rules before a plan in claude-plans/ is written.",
+      "restrictions": {
+        "codex": [
+          "codex-review-read-only"
+        ]
+      },
+      "rows": [
+        {
+          "environment": "claude-code",
+          "path": "PreToolUse Edit, Write",
+          "status": "applied",
+          "evidence": {
+            "kind": "suite",
+            "tests": [
+              "tests/test_plan_reminder_hook.py::PlanReminderHookTest"
+            ]
+          }
+        },
+        {
+          "environment": "codex-macos",
+          "path": "*",
+          "status": "missing",
+          "reason": "Not in the first group connected to Codex (plan of 2026-12-01); each later check gets its own plan."
+        }
+      ]
+    },
+    {
+      "id": "reply-language.closing",
+      "entry": "reply-language-hook.py",
+      "action": "answer-check",
+      "summary": "Continues the turn once when the closing message is not in the reply language.",
+      "restrictions": {
+        "codex": []
+      },
+      "rows": [
+        {
+          "environment": "claude-code",
+          "path": "Stop",
+          "status": "applied",
+          "evidence": {
+            "kind": "suite",
+            "tests": [
+              "tests/test_reply_language.py::ReplyLanguageHookTest.test_continues_english_closing_once",
+              "tests/test_reply_language.py::ReplyLanguageHookTest.test_does_not_continue_twice"
+            ]
+          }
+        },
+        {
+          "environment": "codex-macos",
+          "path": "Stop",
+          "status": "applied",
+          "hooks": [
+            {
+              "event": "Stop"
+            }
+          ],
+          "evidence": {
+            "kind": "live",
+            "result": "tests/live-results/codex-macos.json",
+            "test": "closing_language_continued",
+            "version": "0.163.0",
+            "date": "2026-12-01"
+          }
+        }
+      ]
+    },
+    {
+      "id": "reply-language.fields",
+      "entry": "reply-language-hook.py",
+      "action": "block",
+      "summary": "Refuses app fields the user reads (task list, next-step box, question dialog, caption, session title) in another language.",
+      "rows": [
+        {
+          "environment": "claude-code",
+          "path": "PreToolUse app interface tools",
+          "status": "applied",
+          "evidence": {
+            "kind": "suite",
+            "tests": [
+              "tests/test_reply_language.py::ReplyLanguageHookTest.test_denies_english_task_list_item",
+              "tests/test_reply_language.py::ReplyLanguageHookTest.test_denies_english_question_option",
+              "tests/test_reply_language.py::ReplyLanguageHookTest.test_denies_english_caption_and_title"
+            ]
+          }
+        },
+        {
+          "environment": "codex-macos",
+          "path": "*",
+          "status": "not-applicable",
+          "reason": "The task list, next-step box, question dialog, file caption, and session title tools exist only in the Claude desktop app."
+        }
+      ]
+    },
+    {
+      "id": "reply-language.reminders",
+      "entry": "reply-language-hook.py",
+      "action": "notice",
+      "summary": "Reminds the model when prose between tool calls was in another language, and after a compaction.",
+      "restrictions": {
+        "codex": []
+      },
+      "rows": [
+        {
+          "environment": "claude-code",
+          "path": "PostToolUse *; SessionStart compact",
+          "status": "applied",
+          "evidence": {
+            "kind": "suite",
+            "tests": [
+              "tests/test_reply_language.py::ReplyLanguageHookTest.test_reminds_once_after_english_prose",
+              "tests/test_reply_language.py::ReplyLanguageHookTest.test_reminds_after_summary_in_session_half_language"
+            ]
+          }
+        },
+        {
+          "environment": "codex-macos",
+          "path": "*",
+          "status": "missing",
+          "reason": "Reads the Claude conversation transcript; reading another tool's transcript waits on a decision about how far hooks may read transcripts (still open)."
+        }
+      ]
+    },
+    {
+      "id": "plain-words.checks",
+      "entry": "plain-words-hook.py",
+      "action": "answer-check",
+      "summary": "Checks plain words in decision questions and continues a closing message that asks a decision without the past-answers search.",
+      "restrictions": {
+        "codex": []
+      },
+      "rows": [
+        {
+          "environment": "claude-code",
+          "path": "PreToolUse app interface tools; PostToolUse shell; Stop",
+          "status": "applied",
+          "evidence": {
+            "kind": "suite",
+            "tests": [
+              "tests/test_plain_words_hook.py::PlainWordsHookTest"
+            ]
+          }
+        },
+        {
+          "environment": "codex-macos",
+          "path": "*",
+          "status": "missing",
+          "reason": "Reads the Claude conversation transcript; reading another tool's transcript waits on a decision about how far hooks may read transcripts (still open)."
+        }
+      ]
+    },
+    {
+      "id": "start-session.notice",
+      "entry": "start-session-hook.py",
+      "action": "notice",
+      "summary": "Before a desktop-app session starts, tells the starter where the new session may only read and how loaded the computer is; it refuses the start only when it cannot finish this check.",
+      "rows": [
+        {
+          "environment": "claude-code",
+          "path": "PreToolUse mcp__ccd_session__start_session",
+          "status": "applied",
+          "evidence": {
+            "kind": "suite",
+            "tests": [
+              "tests/test_start_session_hook.py::StartSessionHookTest",
+              "tests/test_start_session_owner.py::StartSessionOwnerTest"
+            ]
+          }
+        },
+        {
+          "environment": "codex-macos",
+          "path": "*",
+          "status": "not-applicable",
+          "reason": "Starting a session with mcp__ccd_session__start_session exists only in the Claude desktop app."
+        }
+      ]
+    },
+    {
+      "id": "back-reference.closing",
+      "entry": "back-reference-hook.py",
+      "action": "answer-check",
+      "summary": "Sends back a question that points elsewhere in the chat instead of showing it.",
+      "restrictions": {
+        "codex": []
+      },
+      "rows": [
+        {
+          "environment": "claude-code",
+          "path": "PreToolUse next-step box and question dialog; Stop",
+          "status": "applied",
+          "evidence": {
+            "kind": "suite",
+            "tests": [
+              "tests/test_back_reference_hook.py::BackReferenceHookTest"
+            ]
+          }
+        },
+        {
+          "environment": "codex-macos",
+          "path": "*",
+          "status": "missing",
+          "reason": "Not in the first group connected to Codex (plan of 2026-12-01); each later check gets its own plan."
+        }
+      ]
+    },
+    {
+      "id": "question-log.record",
+      "entry": "question-log-hook.py",
+      "action": "record",
+      "summary": "Records questions asked and their answers for the past-answers search.",
+      "restrictions": {
+        "codex": []
+      },
+      "rows": [
+        {
+          "environment": "claude-code",
+          "path": "PreToolUse and PostToolUse question tools; Stop; UserPromptSubmit",
+          "status": "applied",
+          "evidence": {
+            "kind": "suite",
+            "tests": [
+              "tests/test_question_log.py::QuestionLogTest"
+            ]
+          }
+        },
+        {
+          "environment": "codex-macos",
+          "path": "*",
+          "status": "missing",
+          "reason": "Reads the Claude conversation transcript; reading another tool's transcript waits on a decision about how far hooks may read transcripts (still open)."
+        }
+      ]
+    },
+    {
+      "id": "recommendation-change.closing",
+      "entry": "recommendation-change-hook.py",
+      "action": "answer-check",
+      "summary": "Continues a closing message that changes a recommendation without saying when its evidence appeared.",
+      "restrictions": {
+        "codex": []
+      },
+      "rows": [
+        {
+          "environment": "claude-code",
+          "path": "PreToolUse next-step box; Stop",
+          "status": "applied",
+          "evidence": {
+            "kind": "suite",
+            "tests": [
+              "tests/test_recommendation_change_hook.py::RecommendationChangeHookTest"
+            ]
+          }
+        },
+        {
+          "environment": "codex-macos",
+          "path": "*",
+          "status": "missing",
+          "reason": "Not in the first group connected to Codex (plan of 2026-12-01); each later check gets its own plan."
+        }
+      ]
+    },
+    {
+      "id": "sub-session-question.check",
+      "entry": "sub-session-question-hook.py",
+      "action": "answer-check",
+      "summary": "In a session another session started, sends back a question dialog and continues /clear or /compact advice.",
+      "restrictions": {
+        "codex": []
+      },
+      "rows": [
+        {
+          "environment": "claude-code",
+          "path": "PreToolUse AskUserQuestion; Stop",
+          "status": "applied",
+          "evidence": {
+            "kind": "suite",
+            "tests": [
+              "tests/test_sub_session_question_hook.py::SubSessionQuestionHookTest"
+            ]
+          }
+        },
+        {
+          "environment": "codex-macos",
+          "path": "*",
+          "status": "missing",
+          "reason": "Reads Claude session, worktree owner, or session lineage records, which the Git guard gaps work is first separating from Claude (its design is still open)."
+        }
+      ]
+    },
+    {
+      "id": "session-notes.copy",
+      "entry": "session-notes-hook.py",
+      "action": "record",
+      "summary": "Copies the Claude app's session notes folders before the app can delete them.",
+      "rows": [
+        {
+          "environment": "claude-code",
+          "path": "PreToolUse session archive tools; Stop",
+          "status": "applied",
+          "evidence": {
+            "kind": "suite",
+            "tests": [
+              "tests/test_session_notes_hook.py::SessionNotesHookTest"
+            ]
+          }
+        },
+        {
+          "environment": "codex-macos",
+          "path": "*",
+          "status": "not-applicable",
+          "reason": "The session notes folders and the session archive tools exist only in the Claude desktop app."
+        }
+      ]
+    },
+    {
+      "id": "main-session.notice",
+      "entry": "main-session-hook.py",
+      "action": "notice",
+      "summary": "Tells a main or role session its role, its context size, and decisions handed on.",
+      "restrictions": {
+        "codex": []
+      },
+      "rows": [
+        {
+          "environment": "claude-code",
+          "path": "SessionStart compact; PreToolUse writes; UserPromptSubmit",
+          "status": "applied",
+          "evidence": {
+            "kind": "suite",
+            "tests": [
+              "tests/test_main_session_hook.py::MainSessionHookTest"
+            ]
+          }
+        },
+        {
+          "environment": "codex-macos",
+          "path": "*",
+          "status": "missing",
+          "reason": "Reads session lineage records and the Claude conversation transcript, so it waits on both the separation of session records from Claude (Git guard gaps work) and the decision on how far hooks may read transcripts (both still open)."
+        }
+      ]
+    },
+    {
+      "id": "config-sync.notice",
+      "entry": "config-sync-hook.py",
+      "action": "notice",
+      "summary": "Tells a new session when this computer and the shared configuration differ.",
+      "restrictions": {
+        "codex": []
+      },
+      "rows": [
+        {
+          "environment": "claude-code",
+          "path": "SessionStart",
+          "status": "applied",
+          "evidence": {
+            "kind": "suite",
+            "tests": [
+              "tests/test_config_sync_hook.py::ConfigSyncHookTest"
+            ]
+          }
+        },
+        {
+          "environment": "codex-macos",
+          "path": "SessionStart",
+          "status": "applied",
+          "hooks": [
+            {
+              "event": "SessionStart"
+            }
+          ],
+          "evidence": {
+            "kind": "live",
+            "result": "tests/live-results/codex-macos.json",
+            "test": "config_sync_notice",
+            "version": "0.163.0",
+            "date": "2026-12-01"
+          }
+        }
+      ]
+    },
+    {
+      "id": "project-goal.notice",
+      "entry": "project-goal-hook.py",
+      "action": "notice",
+      "summary": "Reminds a new session when its project rules record no goal.",
+      "restrictions": {
+        "codex": []
+      },
+      "rows": [
+        {
+          "environment": "claude-code",
+          "path": "SessionStart",
+          "status": "applied",
+          "evidence": {
+            "kind": "suite",
+            "tests": [
+              "tests/test_project_goal_hook.py::ProjectGoalHookTest"
+            ]
+          }
+        },
+        {
+          "environment": "codex-macos",
+          "path": "SessionStart",
+          "status": "applied",
+          "hooks": [
+            {
+              "event": "SessionStart"
+            }
+          ],
+          "evidence": {
+            "kind": "live",
+            "result": "tests/live-results/codex-macos.json",
+            "test": "project_goal_notice",
+            "version": "0.163.0",
+            "date": "2026-12-01"
+          }
+        }
+      ]
+    },
+    {
+      "id": "bulletin.notice",
+      "entry": "bulletin-hook.py",
+      "action": "notice",
+      "summary": "Shows each session the new lines of the shared session bulletin once.",
+      "restrictions": {
+        "codex": []
+      },
+      "rows": [
+        {
+          "environment": "claude-code",
+          "path": "UserPromptSubmit",
+          "status": "applied",
+          "evidence": {
+            "kind": "suite",
+            "tests": [
+              "tests/test_bulletin_hook.py::BulletinHookTest"
+            ]
+          }
+        },
+        {
+          "environment": "codex-macos",
+          "path": "UserPromptSubmit",
+          "status": "applied",
+          "hooks": [
+            {
+              "event": "UserPromptSubmit"
+            }
+          ],
+          "evidence": {
+            "kind": "live",
+            "result": "tests/live-results/codex-macos.json",
+            "test": "bulletin_notice",
+            "version": "0.163.0",
+            "date": "2026-12-01"
+          }
+        }
+      ]
+    },
+    {
+      "id": "report-check.notice",
+      "entry": "report-check-hook.py",
+      "action": "notice",
+      "summary": "Notices a report's shape problems right after it is written to a notes folder.",
+      "restrictions": {
+        "codex": [
+          "codex-review-read-only"
+        ]
+      },
+      "rows": [
+        {
+          "environment": "claude-code",
+          "path": "PostToolUse Edit, Write",
+          "status": "applied",
+          "evidence": {
+            "kind": "suite",
+            "tests": [
+              "tests/test_report_check.py::ReportCheckHookTest"
+            ]
+          }
+        },
+        {
+          "environment": "codex-macos",
+          "path": "PostToolUse patch tool called directly",
+          "status": "applied",
+          "hooks": [
+            {
+              "event": "PostToolUse",
+              "tools": [
+                "apply_patch"
+              ]
+            }
+          ],
+          "evidence": {
+            "kind": "live",
+            "result": "tests/live-results/codex-macos.json",
+            "test": "report_check_notice",
+            "version": "0.163.0",
+            "date": "2026-12-01"
+          }
+        },
+        {
+          "environment": "codex-macos",
+          "path": "PostToolUse patch tool inside the code tool (exec)",
+          "status": "applied",
+          "hooks": [
+            {
+              "event": "PostToolUse",
+              "tools": [
+                "apply_patch"
+              ]
+            }
+          ],
+          "evidence": {
+            "kind": "live",
+            "result": "tests/live-results/codex-macos.json",
+            "test": "report_check_notice_in_code_tool",
+            "version": "0.163.0",
+            "date": "2026-12-01"
+          }
+        },
+        {
+          "environment": "codex-macos",
+          "path": "PostToolUse patch lines Codex applies itself (shell tool)",
+          "status": "missing",
+          "reason": "Codex runs no post-tool-use hook for a patch line it applies itself (experiment 2026-12-01), so a report written that way gets no notice."
+        },
+        {
+          "environment": "codex-macos",
+          "path": "PostToolUse shell commands that run the apply_patch program (shell tool)",
+          "status": "missing",
+          "reason": "The install puts the report check's Codex line on the patch tool only, so a report a shell command writes by running Codex's apply_patch program, which Codex reports as a shell command, gets no notice."
+        }
+      ]
+    }
+  ]
+}

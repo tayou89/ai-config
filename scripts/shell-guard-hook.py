@@ -120,6 +120,7 @@ from shell_command import (
     parse_git_command,
     read_gh_alias,
 )
+from tool_calls import SHELL_TOOLS
 from workflow_policy import (
     GitReadError,
     WorkflowMode,
@@ -557,13 +558,16 @@ def make_output(payload: dict[str, Any]) -> dict[str, Any] | None:
 
 
 def read_tool_command(payload: dict) -> tuple[str, str | None]:
+    """The command a shell tool runs; any other tool runs none, such as the patch tool a Codex shell line it applies
+    itself becomes (tool_protocol), whose patch text would otherwise read as commands."""
+    tool_name = payload.get("tool_name")
     tool_input = payload.get("tool_input") or {}
-    command = tool_input.get("command")
+    command = tool_input.get("command") if tool_name in SHELL_TOOLS else None
     cwd = payload.get("cwd")
 
-    if payload.get("tool_name") == TERMINAL_TOOL and tool_input.get("tab_id"):
+    if tool_name == TERMINAL_TOOL and tool_input.get("tab_id"):
         cwd = None
-    elif payload.get("tool_name") == TERMINAL_TOOL and tool_input.get("cwd"):
+    elif tool_name == TERMINAL_TOOL and tool_input.get("cwd"):
         cwd = join_directory(cwd, tool_input["cwd"])
     return (command if isinstance(command, str) else ""), cwd
 

@@ -21,6 +21,8 @@ HOOK_SCRIPT = REPOSITORY_ROOT / "scripts" / "config-sync-hook.py"
 REPORT = "Only on this computer:\n  - settings.json: extraKnownMarketplaces.added-here"
 DIFFERENCES_FOUND = 7
 DAY_SECONDS = 24 * 60 * 60
+SESSION_START = {"hook_event_name": "SessionStart", "source": "startup"}
+NOTICE_TAG = "[CONFIG SYNC]"
 STAND_IN_SCRIPT = """import sys
 print({report!r})
 sys.exit({code})
@@ -102,23 +104,53 @@ class ConfigSyncHookTest(unittest.TestCase):
 
         self.assertEqual(self._run_hook(), "")
 
+    def test_any_hook_input_gets_the_same_notice(self) -> None:
+        """The check reads no hook input, so a start that sends none, or input it could not read, still gets it."""
+        record = self._claude_home / ".ai-config-install" / "last-notice.json"
+
+        self._write_stand_in(DIFFERENCES_FOUND)
+        for stdin in ("", "not json", "[]", json.dumps(SESSION_START)):
+            with self.subTest(stdin=stdin):
+                record.unlink(missing_ok=True)
+                result = self._run(stdin)
+
+                self.assertEqual((result.returncode, result.stderr), (0, ""))
+                self.assertIn(NOTICE_TAG, json.loads(result.stdout)["hookSpecificOutput"]["additionalContext"])
+
+    def test_a_notice_whose_record_cannot_be_written_is_still_shown(self) -> None:
+        """The notice is printed before it is recorded, so a record that fails cannot mark an unshown notice shown."""
+        (self._claude_home / ".ai-config-install" / "last-notice.json").mkdir()
+        self._write_stand_in(DIFFERENCES_FOUND)
+        result = self._run(json.dumps(SESSION_START))
+
+        self.assertEqual(result.returncode, 0)
+        self.assertIn(NOTICE_TAG, json.loads(result.stdout)["hookSpecificOutput"]["additionalContext"])
+        self.assertIn("config-sync-hook: ", result.stderr)
+
     def _write_stand_in(self, code: int, report: str = REPORT) -> None:
         script = STAND_IN_SCRIPT.format(report=report, code=code)
 
         (self._checkout / "scripts" / "install.py").write_text(script, encoding="utf-8")
 
     def _run_hook(self) -> str:
+        result = self._run(None)
+
+        result.check_returncode()
+        return result.stdout.strip()
+
+    def _run(self, stdin: str | None) -> subprocess.CompletedProcess[str]:
+        """Run the hook with `stdin` as its input, or with the test's own input for None."""
         environment = {**os.environ, "CLAUDE_CONFIG_DIR": str(self._claude_home)}
-        result = subprocess.run(
+
+        return subprocess.run(
             [sys.executable, str(HOOK_SCRIPT)],
+            input=stdin,
             capture_output=True,
             text=True,
             encoding="utf-8",
             env=environment,
-            check=True,
+            check=False,
         )
-
-        return result.stdout.strip()
 
 
 if __name__ == "__main__":

@@ -41,7 +41,7 @@ from shell_command import (
     read_text_file,
 )
 from skill_gate_records import get_config_directory
-from tool_calls import COMMAND_KEY, SHELL_TOOLS
+from tool_calls import SHELL_TOOLS, read_command
 
 _WINDOWS_PROGRAM_SUFFIX = ".exe"
 PORT_SEPARATOR = ":"
@@ -210,10 +210,6 @@ _CODE_SOURCE_OPTIONS = frozenset({"-c", "-e", "-E", "-m", "-p", "-r", "--eval", 
 URL_PATTERN = re.compile(r"https?://[^\s\"'<>\x60)\]]+", re.IGNORECASE)
 
 
-def read_command(tool_input: dict[str, Any]) -> str:
-    return str(tool_input.get(COMMAND_KEY, ""))
-
-
 def expand_calls(tool_name: str, tool_input: dict[str, Any], cwd: str | None) -> list[CommandCall]:
     if tool_name in SHELL_TOOLS:
         return _add_inner_calls(expand_command(read_command(tool_input), cwd))
@@ -325,10 +321,16 @@ def _list_inner_calls(call: CommandCall) -> list[CommandCall]:
 
 
 def _give_input(inner: CommandCall, outer: CommandCall) -> CommandCall:
+    """The texts the outer call gets reach the command it starts, with what is known about them, so a check that needs
+    the exact text sees when they are only close to what the command reads (review of the code, 2026-12-01). A file
+    the outer call's input comes from stays the outer call's own: the shell opens it in the outer call's folder, and
+    listing it again on the inner call would place it in the inner one's and report it twice, so it only makes the
+    inner call's texts approximate."""
     return dataclasses.replace(
         inner,
         stdin_texts=[*outer.stdin_texts, *inner.stdin_texts],
         hides_stdin=inner.hides_stdin or outer.hides_stdin,
+        approximates_stdin=inner.approximates_stdin or outer.approximates_stdin or bool(outer.input_files),
     )
 
 
