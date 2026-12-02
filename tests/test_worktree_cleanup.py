@@ -74,6 +74,7 @@ LINKED_FOLDER = "shared"
 NESTED_NAME = "data.json"
 INCLUDED_EXCLUDES = f"{DEFAULT_EXCLUDES}{INCLUDED_FILE}\n{LINKED_FOLDER}/\n{NESTED_NAME}\n"
 SETTINGS = '{"permissions": {"allow": []}}\n'
+CHECK_ORDER = ("list_process_problems", "list_orca_problems", "list_integration_problems", "list_file_problems", "remove")
 LS_FILES = "ls-files"
 FAILED_GIT = 128
 
@@ -504,26 +505,22 @@ class IncludedCopyTest(unittest.TestCase):
     def test_a_copy_changed_in_the_worktree_keeps_it(self) -> None:
         self.world.write(self.world.original, INCLUDED_FILE, SETTINGS)
         self.world.write(self.worktree, INCLUDED_FILE, SETTINGS.replace("[]", '["Bash(ls)"]'))
-
         self._assert_kept(INCLUDED_FILE)
 
     def test_an_included_file_the_original_lacks_keeps_the_worktree(self) -> None:
         self.world.write(self.worktree, INCLUDED_FILE, SETTINGS)
-
         self._assert_kept(INCLUDED_FILE)
 
     def test_an_equal_file_the_include_list_does_not_name_keeps_the_worktree(self) -> None:
         self.world.write(self.world.original, WORKTREE_INCLUDE, "other.json\n")
         self.world.write(self.world.original, INCLUDED_FILE, SETTINGS)
         self.world.write(self.worktree, INCLUDED_FILE, SETTINGS)
-
         self._assert_kept(INCLUDED_FILE)
 
     def test_an_included_file_git_does_not_ignore_keeps_the_worktree(self) -> None:
         self.world.write(self.world.original, WORKTREE_INCLUDE, "draft.txt\n")
         self.world.write(self.world.original, "draft.txt", SETTINGS)
         self.world.write(self.worktree, "draft.txt", SETTINGS)
-
         self._assert_kept("untracked")
 
     def test_an_original_reached_through_a_link_into_the_worktree_keeps_it(self) -> None:
@@ -532,20 +529,42 @@ class IncludedCopyTest(unittest.TestCase):
         self.world.write(self.world.original, WORKTREE_INCLUDE, f"{name}\n")
         self.world.write(self.worktree, name, SETTINGS)
         (self.world.original / LINKED_FOLDER).symlink_to(self.worktree / LINKED_FOLDER, target_is_directory=True)
-
         self._assert_kept(name)
 
     def test_an_original_inside_the_worktree_vouches_for_nothing(self) -> None:
-        nested = self.worktree.relative_to(self.world.original) / NESTED_NAME
+        nested = self.worktree.relative_to(self.world.original)
+
+        self.assertIn(str(nested / NESTED_NAME), self._find_kept_copy(nested))
+
+    def test_an_original_inside_the_worktree_in_other_letter_case_vouches_for_nothing(self) -> None:
+        nested = Path(str(self.worktree.relative_to(self.world.original)).upper())
+
+        if (self.world.original / nested).is_dir():
+            self.assertIn(str(nested / NESTED_NAME), self._find_kept_copy(nested))
+        else:
+            self.skipTest("this file system tells letter case apart")
+
+    def test_files_are_compared_after_the_slower_checks_just_before_the_removal(self) -> None:
+        cleanup = load_script("worktree-cleanup")
+        calls = mock.Mock()
+
+        with contextlib.ExitStack() as stack:
+            for name in CHECK_ORDER:
+                getattr(calls, name).return_value = []
+                stack.enter_context(mock.patch.object(cleanup, name, getattr(calls, name)))
+            exit_code = cleanup.main([str(self.worktree)])
+        self.assertEqual(exit_code, EXIT_DONE)
+        self.assertEqual([call[0] for call in calls.mock_calls], list(CHECK_ORDER))
+
+    def _find_kept_copy(self, nested: Path) -> str:
         cleanup = load_script("worktree-cleanup")
 
         self.world.write(self.world.original, WORKTREE_INCLUDE, f"{NESTED_NAME}\n")
         self.world.write(self.worktree, NESTED_NAME, SETTINGS)
-        self.world.write(self.worktree, str(nested), SETTINGS)
+        self.world.write(self.worktree, str(nested / NESTED_NAME), SETTINGS)
         problems = cleanup.list_file_problems(self.worktree, self.world.original, ())
-        kept = next((problem for problem in problems if problem.startswith(cleanup.KEPT_PROBLEM)), "")
 
-        self.assertIn(str(nested), kept)
+        return next((problem for problem in problems if problem.startswith(cleanup.KEPT_PROBLEM)), "")
 
     def _assert_kept(self, words: str) -> None:
         result = self.cleanup_world.cleanup(self.worktree, "--abandoned")

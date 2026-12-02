@@ -53,6 +53,7 @@ from __future__ import annotations
 
 import argparse
 import filecmp
+import itertools
 import os
 import stat
 import sys
@@ -122,12 +123,13 @@ def main(arguments: Sequence[str]) -> int:
         policy = read_cleanup_policy(original)
         branch = read_current_branch(worktree)
         tip = git(worktree, "rev-parse", "HEAD")
+        # The file check runs last, so its comparison of copies with the original checkout sits just before removal.
         problems = [
             *list_branch_problems(branch),
-            *list_file_problems(worktree, original, policy.cleanup_ignored),
             *list_process_problems(worktree),
             *list_orca_problems(worktree),
             *([] if options.abandoned else list_integration_problems(worktree, original, policy, branch, tip)),
+            *list_file_problems(worktree, original, policy.cleanup_ignored),
         ]
 
         if problems:
@@ -346,7 +348,8 @@ def _list_included_copies(worktree: Path, original: Path, ignored: Sequence[byte
     Claude Code and Orca copy the ignored files it names from the original checkout into each new worktree
     (code.claude.com/docs/en/worktrees and Orca's worktree creation, read 2026-12-02), so an unchanged copy holds
     nothing the original lacks. Git matches the patterns with the .gitignore grammar; whatever it matches still has
-    to equal the original's file, so a copy that changed, or whose original is gone, keeps the worktree.
+    to equal the original's file, so a copy that changed, or whose original is gone, keeps the worktree. A write
+    after the comparison, which runs just before the removal, is not seen.
     """
     include_file = original / WORKTREE_INCLUDE_FILE
 
@@ -364,16 +367,25 @@ def _is_original_copy(worktree: Path, original: Path, path: bytes) -> bool:
     worktree, which Claude Code nests in the original checkout: otherwise the file compared against could be one
     the removal deletes too."""
     name = os.fsdecode(path)
+    source = original / name
 
     try:
         return (
-            not (original / name).is_relative_to(worktree)
-            and _is_unlinked_file(worktree, name)
+            _is_unlinked_file(worktree, name)
             and _is_unlinked_file(original, name)
-            and filecmp.cmp(worktree / name, original / name, shallow=False)
+            and _is_outside_folder(source, original, worktree)
+            and filecmp.cmp(worktree / name, source, shallow=False)
         )
     except (OSError, RuntimeError):
         return False
+
+
+def _is_outside_folder(path: Path, root: Path, folder: Path) -> bool:
+    """Folders are compared as files, not as text: a case-insensitive file system reaches the worktree through a
+    path whose letter case differs from its name."""
+    parents = itertools.takewhile(lambda parent: parent != root, path.parents)
+
+    return not any(parent.samefile(folder) for parent in parents)
 
 
 def _is_unlinked_file(root: Path, name: str) -> bool:
