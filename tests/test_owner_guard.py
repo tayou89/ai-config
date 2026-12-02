@@ -10,6 +10,7 @@ it holds uncommitted changes.
 from __future__ import annotations
 
 import json
+import os
 import shlex
 import subprocess
 import unittest
@@ -561,6 +562,75 @@ class ReviewedBypassTest(unittest.TestCase):
         for command, cwd in commands:
             with self.subTest(command=command):
                 self.assertEqual(self.world.bash(OTHER, command, cwd), DENY)
+
+    def test_calls_after_a_cd_the_guard_cannot_follow_are_judged_where_it_may_go(self) -> None:
+        """After a `cd` the guard cannot follow, a call runs where that `cd` may go: under the literal part of its
+        target, or for one that starts unknown, the folder it ran in. Another session's writes there are refused as
+        for a folder the command names, the owner's pass, and a guess never claims a folder."""
+        relative = os.path.relpath(self.worktree, self.world.root)
+        unowned = self.world.add_worktree("task-c")
+        unowned_command = f'cd {os.path.relpath(unowned, self.world.root)} && cd "$(pwd)" && touch a'
+        commands = [
+            f'cd {relative} && cd "$(pwd)" && echo x > notes.txt',
+            f'cd {relative} && cd "$(pwd)" && make',
+            f'cd {relative} && cd "$(pwd)" && git reset --hard',
+            f'cd "{relative}/$D" && touch a',
+            f'cd "$D"; touch {relative}/a',
+        ]
+
+        for command in commands:
+            with self.subTest(command=command):
+                self.assertEqual(self.world.bash(OTHER, command, self.world.root), DENY)
+                self.assertEqual(self.world.bash(OWNER, command, self.world.root), PASS)
+        self.assertEqual(self.world.bash(OTHER, unowned_command, self.world.root), PASS)
+        self.assertIsNone(self.world.read_owner(unowned))
+
+    def test_a_guessed_folder_follows_the_line_after_it(self) -> None:
+        """A relative `cd`, a subshell, or another arm of an `if` after a `cd` the guard cannot follow moves, keeps,
+        or adds to the folders the line most likely runs in."""
+        relative = os.path.relpath(self.worktree, self.world.root)
+        commands = [
+            f'cd "$(pwd)"; cd {relative}; touch a',
+            f'cd "$(pwd)"; cd {relative}; make',
+            f'cd {relative}; cd "$(pwd)"; (cd /tmp; true); touch a',
+            f'if true; then cd {relative}; cd "$(pwd)"; else cd /tmp; fi; touch a',
+        ]
+
+        for command in commands:
+            with self.subTest(command=command):
+                self.assertEqual(self.world.bash(OTHER, command, self.world.root), DENY)
+                self.assertEqual(self.world.bash(OWNER, command, self.world.root), PASS)
+
+    def test_an_owner_change_in_a_folder_the_line_hides_is_refused(self) -> None:
+        """A change of owner needs the exact folder, so it is refused where the line hides it, also in a terminal tab
+        that may have moved, but not where the command names the folder by its absolute path."""
+        other = self.world.add_worktree_as(OTHER, "task-b")
+        unowned = shlex.quote(str(self.world.add_worktree("task-c")))
+        take = f"{FOLDER_OWNER_COMMAND} take --from {OWNER.app}"
+        adopt = f"{SESSION_WRITES_COMMAND} adopt --from {OWNER.app} README.md"
+        tab = {"command": f"{take} .", "tab_id": "2"}
+        claim = {"command": f'cd "$D"; {FOLDER_OWNER_COMMAND} claim {unowned}'}
+
+        for command in [f'cd "$(pwd)/../task-a"; {take}', f'cd "$(pwd)/../task-a"; {adopt}']:
+            with self.subTest(command=command):
+                self.assertEqual(self.world.bash(OTHER, command, other), DENY)
+        self.assertEqual(self.world.decide(OTHER, "mcp__terminal__run_in_terminal", tab, self.worktree), DENY)
+        self.assertNotIn(
+            "hides the folder it runs in", self.world.run_guard(OTHER, "Bash", claim, self.world.root).stdout
+        )
+        self.assertEqual(self.world.read_owner_cli(self.worktree), OWNER.cli)
+
+    def test_a_guess_adds_no_second_question(self) -> None:
+        """A guess may refuse but never asks, so a command naming a folder by its absolute path asks once, as it does
+        without the `cd` before it."""
+        left = self.world.add_worktree("task-c")
+
+        self.world.write(left, "dirty.txt", "x")
+        plain = self.world.run_guard(OTHER, "Bash", {"command": f"touch {left}/a"}, self.world.root)
+        guessed = self.world.run_guard(OTHER, "Bash", {"command": f'cd "$(pwd)"; touch {left}/a'}, self.world.root)
+
+        self.assertEqual(json.loads(plain.stdout)["hookSpecificOutput"]["permissionDecision"], ASK)
+        self.assertEqual(json.loads(guessed.stdout), json.loads(plain.stdout))
 
     def test_removing_a_folder_that_holds_the_worktree_or_its_record_is_refused(self) -> None:
         worktrees = shlex.quote(str(self.world.original / ".claude" / "worktrees"))

@@ -33,13 +33,13 @@ class WorktreeGuardHookTest(unittest.TestCase):
         (self.original / ".git" / "info").mkdir(exist_ok=True)
         (self.original / ".git" / "info" / "exclude").write_text("claude-plans/\n", encoding="utf-8")
 
-    def run_hook(self, tool_name: str, tool_input: dict[str, str], cwd: Path) -> str:
+    def run_hook(self, tool_name: str, tool_input: dict[str, str], cwd: Path | None) -> str:
         payload = {
             "hook_event_name": "PreToolUse",
             "session_id": SESSION_ID,
             "tool_name": tool_name,
             "tool_input": tool_input,
-            "cwd": str(cwd),
+            "cwd": str(cwd) if cwd is not None else None,
         }
         environment = {**self.world.environment, "CLAUDE_CONFIG_DIR": str(self.config_directory)}
         result = subprocess.run(
@@ -148,6 +148,22 @@ class WorktreeGuardHookTest(unittest.TestCase):
             with self.subTest(command=command):
                 self.assertEqual(self.bash(command, self.original), expected)
 
+    def test_a_terminal_tab_is_guessed_to_be_in_the_session_folder(self) -> None:
+        """An existing tab may have moved, so its command is judged as a guess in the session's folder, and a call that
+        may write with no folder to guess is refused."""
+        tab = {"command": "echo x > README.md", "tab_id": "2"}
+
+        self.assertEqual(self.run_hook("mcp__terminal__run_in_terminal", tab, self.original), DENY)
+        self.assertEqual(self.run_hook("mcp__terminal__run_in_terminal", tab, self.worktree), PASS)
+        self.assertEqual(self.run_hook("Bash", {"command": "echo x > a"}, None), DENY)
+        self.assertEqual(self.run_hook("Bash", {"command": "cat a"}, None), PASS)
+
+    def test_a_relative_file_path_in_a_call_without_a_folder_is_refused(self) -> None:
+        """Such a path cannot be placed, and the hook's own folder may be another session's, so it is not judged
+        there."""
+        self.assertEqual(self.run_hook("Write", {"file_path": "notes.txt"}, None), DENY)
+        self.assertEqual(self.run_hook("Write", {"file_path": str(self.worktree / "notes.txt")}, None), PASS)
+
     def test_a_hidden_write_is_judged_by_where_that_call_may_write(self) -> None:
         """Only the call that hides its file counts: the literal folder before the hidden part, or the folder the call
         runs in, after a `cd` the guard cannot follow the folder that `cd` may go to."""
@@ -170,6 +186,9 @@ class WorktreeGuardHookTest(unittest.TestCase):
             ('F=/tmp/a; for F in README.md; do echo x > "$F"; done', self.original, DENY),
             ('F=/tmp/a; read F; echo x > "$F"', self.original, DENY),
             ('cd "$(pwd)"; echo x > README.md', self.original, DENY),
+            ('cd "$(pwd)"; git reset --hard', self.original, DENY),
+            ('cd "$(pwd)"; python3 ~/.claude/scripts/claude-commit.py "Fix: x" README.md', self.original, DENY),
+            ('cd "$(git rev-parse --show-toplevel)" && git reset --hard', self.worktree, PASS),
             ('cd "$(git rev-parse --show-toplevel)" && echo x > README.md', self.original, DENY),
             ("bash -c 'echo | cd /tmp; echo x > README.md'", self.original, DENY),
             (f'cd "$(mktemp -d)" && git clone {self.original} repo', self.original, PASS),
@@ -187,6 +206,18 @@ class WorktreeGuardHookTest(unittest.TestCase):
             (f"if true; then cd {self.original}; fi; bash -c 'cd /tmp; true' > README.md", self.worktree, DENY),
             (f"f() {{ bash -c 'cd /tmp; true'; }}; if true; then cd {self.original}; fi; f > README.md", self.worktree, DENY),
             ('echo x > "$F"', self.worktree, PASS),
+            ('cd "$(pwd)"; echo x > claude-plans/a.md', self.original, DENY),
+            ('cd "claude-plans/$D"; echo x > a.md', self.original, PASS),
+            ("cd docs; cd -; echo x > README.md", self.original, DENY),
+            ("cd /tmp; cd -; echo x > README.md", self.original, DENY),
+            ('for d in */; do cd "$d"; ls; cd ..; done', self.worktree, PASS),
+            (f'git -C "{self.original}/$D" reset --hard', self.worktree, DENY),
+            (f'env -C "{self.original}/$D" touch a', self.worktree, DENY),
+            ('git -C "$X" reset --hard', self.original, DENY),
+            ('git -C "$X" status', self.original, PASS),
+            ('env -C "$X" git reset --hard', self.original, DENY),
+            ('D=$(mktemp -d); cd "$D"; git init -q; echo x > a', self.original, PASS),
+            ('for d in */; do (cd "$d" && python3 ~/.claude/scripts/folder_owner.py show); done', self.original, PASS),
         ]
 
         for command, cwd, expected in cases:
