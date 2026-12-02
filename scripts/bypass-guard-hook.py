@@ -26,6 +26,7 @@ import sys
 import time
 from collections import Counter
 from collections.abc import Iterable, Sequence
+from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, NamedTuple
 
@@ -76,6 +77,7 @@ try:
         read_program,
     )
     from hook_failure import (
+        DECISION_KEY,
         OUTPUT_KEY,
         TOOL_INPUT_KEY,
         TOOL_NAME_KEY,
@@ -113,6 +115,7 @@ try:
         read_embedded_tool,
     )
     from tool_calls import read_command
+    from workflow_policy import GitReadError, list_filter_off_options
     from workflow_rerun import RerunCallJudgment, describe_refusal, judge_rerun_calls
 except Exception as error:
     IMPORT_ERROR: Exception | None = error
@@ -130,7 +133,6 @@ _CWD_KEY = "cwd"
 _BYPASS_MODE = "bypassPermissions"
 _OTHER_MODES = frozenset({"default", "plan", "acceptEdits", "auto", "dontAsk"})
 _MISSING_MODE = "missing"
-_DECISION_KEY = "permissionDecision"
 _REASON_KEY = "permissionDecisionReason"
 _PASS_DECISION = "pass"
 _CODE_TOOL = "REPL"
@@ -1768,7 +1770,24 @@ def _observe(hook_input: dict[str, Any]) -> dict[str, Any] | None:
         raise
 
 
+@dataclass(frozen=True)
+class Judgment:
+    """The answer and its log line. Judging writes nothing, so a test or a replay that judges a call leaves the log as
+    it was; the hook writes the line (decision 2026-12-01)."""
+
+    output: dict[str, Any] | None
+    record: dict[str, Any] | None
+
+
 def make_output(hook_input: dict[str, Any]) -> dict[str, Any] | None:
+    judgment = judge(hook_input)
+
+    if judgment.record is not None:
+        _append_log(judgment.record)
+    return judgment.output
+
+
+def judge(hook_input: dict[str, Any]) -> Judgment:
     _read_uncommitted_text.cache_clear()
     tool_name = str(hook_input[TOOL_NAME_KEY])
     tool_input: dict[str, Any] = hook_input[TOOL_INPUT_KEY]
@@ -1785,10 +1804,9 @@ def make_output(hook_input: dict[str, Any]) -> dict[str, Any] | None:
         output[OUTPUT_KEY][_REASON_KEY] = _mask_secret_values(output[OUTPUT_KEY][_REASON_KEY])
     if output and mode != _BYPASS_MODE:
         output[OUTPUT_KEY][_REASON_KEY] += _MODE_NOTE.format(mode=mode)
-    if output and is_skill_command and output[OUTPUT_KEY][_DECISION_KEY] == Decision.ASK.value:
+    if output and is_skill_command and output[OUTPUT_KEY][DECISION_KEY] == Decision.ASK.value:
         output[OUTPUT_KEY][_REASON_KEY] += _SKILL_COMMAND_NOTE
-    _record_decision(hook_input, output, named_checks, calls, targets)
-    return output
+    return Judgment(output, _make_record(hook_input, output, named_checks, calls, targets))
 
 
 def _mask_secret_values(text: str) -> str:
@@ -3514,17 +3532,18 @@ def _is_reading_outside_tool(tool_name: str) -> bool:
     return len(parts) == _TOOL_NAME_PARTS and words[0] in _READ_VERBS and not _CHANGING_WORDS.intersection(words[1:])
 
 
-def _record_decision(
+def _make_record(
     hook_input: dict[str, Any],
     output: dict[str, Any] | None,
     named_checks: Sequence[tuple[str, Check]],
     calls: Sequence[CommandCall],
     targets: _Targets,
-) -> None:
-    """Log the decision, the checks that found something and those that failed, the programs called, and the kind of
-    place each target is, never the command text or paths, so the log holds no secrets."""
+) -> dict[str, Any] | None:
+    """The log line for the decision: the checks that found something and those that failed, the programs called, and
+    the kind of place each target is, never the command text or paths, so the log holds no secrets. None when nothing
+    is logged, a pass while enforcing, or when the line cannot be made."""
     try:
-        decision = output[OUTPUT_KEY][_DECISION_KEY] if output else _PASS_DECISION
+        decision = output[OUTPUT_KEY][DECISION_KEY] if output else _PASS_DECISION
         results = {name: _read_check_result(check) for name, check in named_checks}
         exempt_roots = _list_exempt_roots(str(hook_input.get(_SESSION_KEY, "")))
         record = {
@@ -3544,11 +3563,11 @@ def _record_decision(
             "hidden": sum(1 for call in calls if any(map(is_hidden, [*call.argv, *call.write_targets]))),
             "inner": _calls_inner_tools(hook_input),
         }
-
-        if not _ENFORCING or decision != _PASS_DECISION:
-            _append_log(record)
     except Exception as error:
         print(f"{_HOOK_NAME}: could not record the decision: {error}", file=sys.stderr)
+        return None
+    else:
+        return record if not _ENFORCING or decision != _PASS_DECISION else None
 
 
 def _calls_inner_tools(hook_input: dict[str, Any]) -> bool | None:
@@ -3615,7 +3634,7 @@ def _append_log(record: dict[str, Any]) -> None:
         path.parent.mkdir(parents=True, exist_ok=True)
         with path.open("a", encoding=_ENCODING) as log:
             log.write(line + _LINE_BREAK)
-    except OSError as error:
+    except Exception as error:
         print(f"{_HOOK_NAME}: could not write the log: {error}", file=sys.stderr)
 
 
@@ -4158,10 +4177,25 @@ def _read_text_start(path: str) -> str:
 @functools.cache
 def _read_uncommitted_text(path: str) -> str:
     """A script's text unless Git holds it unchanged: an untracked, ignored, or changed file, or one outside a
-    repository, is read; the checks of one decision share each read, and each decision starts afresh."""
-    status = _run_git(os.path.dirname(path), ["status", "--porcelain", "--ignored", "--", os.path.basename(path)], {})
+    repository, is read; the checks of one decision share each read, and each decision starts afresh. Git reads it
+    with every filter program off, since the guard only judges, and a file whose filters Git cannot list is read
+    (review of the code, 2026-12-02)."""
+    folder = os.path.dirname(path)
+    filters_off = _list_filter_off_options(folder)
+    status = (
+        _run_git(folder, [*filters_off, "status", "--porcelain", "--ignored", "--", os.path.basename(path)], {})
+        if filters_off is not None
+        else None
+    )
 
     return "" if status == "" else _read_text_start(path)
+
+
+def _list_filter_off_options(folder: str) -> list[str] | None:
+    try:
+        return list_filter_off_options(["git", "-C", folder, *_GIT_SAFE_OPTIONS])
+    except GitReadError:
+        return None
 
 
 def _find_disk_erase(calls: Sequence[CommandCall]) -> list[Finding]:

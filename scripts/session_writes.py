@@ -50,7 +50,7 @@ import re
 import subprocess
 import sys
 import time
-from collections.abc import Callable, Iterable, Sequence
+from collections.abc import Callable, Iterable, Mapping, Sequence
 from dataclasses import asdict, dataclass, fields, replace
 from datetime import datetime
 from enum import Enum
@@ -70,7 +70,7 @@ from own_lines import (
 from path_listing import list_matching_paths
 from session_lineage import CLI_SESSION_VARIABLE, find_session_record, read_cli_session_id
 from shell_command import GH_CONFIG_VARIABLES, CommandCall, GitCommand, expand_shell_command, parse_git_command
-from workflow_policy import GitReadError, has_git_location_variable
+from workflow_policy import GitReadError, has_git_location_variable, list_filter_drivers
 from workflow_policy import find_repository_root as find_marked_repository
 
 _CONFIG_DIRECTORY_VARIABLE = "CLAUDE_CONFIG_DIR"
@@ -756,17 +756,16 @@ def is_line_tracked(root: str, path: str) -> bool:
         return True
 
 
-def list_unproven_lines(session_id: str, root: str, path: str, blob: str | None) -> list[str]:
-    """The changes in a stored content of the file that this session's record does not show as its own.
+def list_unproven_lines(session_id: str, root: str, path: str, working_text: str) -> list[str]:
+    """The changes in a content of the file that this session's record does not show as its own.
 
     They come as `+ text` and `- text`, and are what --include-unrecorded
     commits beyond the session's own lines; every change counts when the
-    session recorded no write to the file. `blob` is the content the shell
-    guard's dialog shows, None for a file that is gone. Raises
+    session recorded no write to the file. `working_text` is the content the
+    shell guard's dialog shows, empty for a file that is gone. Raises
     SessionWritesError when the record cannot be read back.
     """
     base = _read_blob(root, _read_committed_blob(root, _HEAD_REVISION, path))
-    working_text = _read_blob(root, blob)
     history = load_file_history(session_id, root, path, working_text)
     own = build_own_content(base, history).text if history is not None else base
 
@@ -804,6 +803,35 @@ def add_include_offer(
 
     _append_include_entry(session_id, _OFFERS_FILE, root, offered)
     return offered
+
+
+def read_include_contents(root: str, paths: Sequence[str]) -> dict[str, bytes | None]:
+    """The files' contents as the shell guard's dialog shows them, None for a file that is gone, read without writing
+    anything; a file that cannot be read raises SessionWritesError (decision 2026-12-01)."""
+    try:
+        return {path: Path(root, path).read_bytes() if Path(root, path).is_file() else None for path in paths}
+    except OSError as error:
+        raise SessionWritesError(f"cannot read {error.filename} in {root}: {error.strerror}") from error
+
+
+def name_include_contents(root: str, contents: Mapping[str, bytes | None]) -> dict[str, str | None]:
+    """The Git objects these contents make, as the commit wrapper stores the same files, worked out without storing
+    them. A file whose attributes name a filter raises SessionWritesError, since its program, such as Git LFS's, may
+    write while the guard only judges (review of the plan, 2026-12-01)."""
+    _check_no_filter_programs(root, [path for path, content in contents.items() if content is not None])
+    return {path: _name_content(root, path, content) for path, content in contents.items()}
+
+
+def store_include_contents(root: str, contents: Mapping[str, bytes | None]) -> dict[str, str | None]:
+    """Keep these contents as Git objects, None for a file that is gone, so the shell guard's dialog and the commit
+    wrapper read the very contents the guard judged, not the files read again; raises SessionWritesError when one
+    cannot be stored."""
+    return {path: _store_content(root, path, content) for path, content in contents.items()}
+
+
+def read_content_text(content: bytes | None) -> str:
+    """A content the shell guard read, as text, empty for a file that is gone."""
+    return decode_content(content) if content is not None else ""
 
 
 def approve_include(
@@ -2064,6 +2092,40 @@ def _parse_status_paths(output: str) -> list[str]:
         if len(entry) > 3:
             paths.append(entry[3:])
     return paths
+
+
+def _name_content(root: str, path: str, content: bytes | None) -> str | None:
+    return _run_hash_object(root, ["hash-object", "--stdin", f"--path={path}"], content)
+
+
+def _store_content(root: str, path: str, content: bytes | None) -> str | None:
+    return _run_hash_object(root, ["hash-object", "-w", "--stdin", f"--path={path}"], content)
+
+
+def _run_hash_object(root: str, arguments: list[str], content: bytes | None) -> str | None:
+    """The object Git makes of a content as it would make it of the file at the path, None for a file that is gone."""
+    return decode_content(_run_git(root, *arguments, input_bytes=content)).strip() if content is not None else None
+
+
+def _check_no_filter_programs(root: str, paths: Sequence[str]) -> None:
+    """`git check-attr` and `git config` read the attributes and the settings without running anything. A file
+    counts as filtered when its attribute names a filter the settings give a program, since `git check-attr` shows
+    `set`, `unset`, and `unspecified` alike for a filter of that name and for no filter at all (review of the code,
+    2026-12-02)."""
+    output = decode_content(_run_git(root, "check-attr", "-z", "filter", "--", *paths)) if paths else ""
+    fields = output.split("\0")
+    drivers = _list_filter_drivers(root) if paths else frozenset()
+    filtered = [fields[index] for index in range(0, len(fields) - 2, 3) if fields[index + 2] in drivers]
+
+    if filtered:
+        raise SessionWritesError(f"{', '.join(filtered)} in {root}: a filter program would run to read the contents")
+
+
+def _list_filter_drivers(root: str) -> frozenset[str]:
+    try:
+        return list_filter_drivers(["git", "-C", root])
+    except GitReadError as error:
+        raise SessionWritesError(str(error)) from error
 
 
 def _store_files(root: str, paths: Sequence[str]) -> dict[str, str | None]:

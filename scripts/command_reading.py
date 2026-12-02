@@ -410,7 +410,9 @@ def is_uncertain_call(call: CommandCall) -> bool:
     may_write = bool(call.write_targets) or not is_reading_call(call)
     moves_git = any(name in _GIT_LOCATION_VARIABLES for name, _ in call.assignments)
 
-    return may_write and (call.hides_words or call.unknown_arguments or call.cwd is None or moves_git)
+    hides_place = call.hides_words or call.unknown_arguments or call.runs_unread_code or call.cwd is None
+
+    return may_write and (hides_place or moves_git)
 
 
 def _is_program_running_variable(name: str) -> bool:

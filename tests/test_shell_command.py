@@ -17,6 +17,7 @@ from __future__ import annotations
 import json
 import os
 import shlex
+import subprocess
 import sys
 import tempfile
 import unittest
@@ -40,9 +41,11 @@ if str(SCRIPTS_DIRECTORY) not in sys.path:
 
 from shell_command import (  # noqa: E402
     DYNAMIC_PLACEHOLDER,
+    MAX_SCRIPT_BYTES,
     CommandExpander,
     ExpansionLimitError,
     GhAliasReadError,
+    GitAliasLookupError,
     GitCommand,
     SecretCodeError,
     ShellDefinitions,
@@ -51,6 +54,7 @@ from shell_command import (  # noqa: E402
     list_gh_command_readings,
     parse_git_command,
     read_gh_alias,
+    read_git_alias,
 )
 
 OTHER_WORK_DIRECTORY = "/home/someone"
@@ -59,6 +63,125 @@ NESTING_READ_LIMIT = 2 * NESTING_DEPTH
 VALUE_CHAIN_LENGTH = 10
 TEMP_FOLDER = os.environ.get("TMPDIR", "/tmp").rstrip("/")
 GH_ALIAS_LIST_TEXT = "co: pr checkout\nml: |-\n    pr\n    merge\nq: 'pr view'\n"
+
+SCRIPT_FILES = {
+    "known.sh": b"echo safe\n",
+    "bad.sh": b"git commit -m blocked\n",
+    "outer.sh": b'#!/bin/sh\neval "$X"\n',
+    "binary.sh": b"echo \0 safe\n",
+    "half.sh": b"echo safe\n" * 15000,
+    "sub/known.sh": b"echo safe\n",
+    "bad/known.sh": b"git commit -m blocked\n",
+    "zd/.zshenv": b"echo safe\n",
+    "zd/.zshrc": b"git commit -m blocked\n",
+    "zd/.zprofile": b"git commit -m blocked\n",
+    "zf/.zshenv": b"git commit -m blocked\n",
+    "hb/.bashrc": b"git commit -m blocked\n",
+    "hp/.bash_profile": b"git commit -m blocked\n",
+    "hs/.profile": b"git commit -m blocked\n",
+}
+PROGRAM_MODE = 0o755
+UNREAD_CODE_CASES: dict[str, tuple[str, bool, bool]] = {
+    "eval of a variable": ('eval "$X"', True, False),
+    "eval of fixed text": ("eval 'git commit -m x'", False, True),
+    "sh -c with a variable": ('sh -c "$X"', True, False),
+    "a script that is read": ("sh known.sh", False, False),
+    "a script that does not exist": ("sh missing.sh", True, False),
+    "a script that is not text": ("sh binary.sh", True, False),
+    "a script copied over on the same line": ("cp bad.sh known.sh && sh known.sh", True, False),
+    "a script after a patch the hook cannot read": ("apply_patch < patch.txt; sh known.sh", True, False),
+    "a script after a patch the hook reads": ("apply_patch <<'EOF'\n*** Begin Patch\n*** Add File: other.sh\n+x\n*** End Patch\nEOF\nsh known.sh", False, False),
+    "a script written on the same line": ("printf 'git commit -m x\\n' > known.sh; sh known.sh", False, True),
+    "the empty input the tool gives": ("sh", False, False),
+    "input from /dev/null": ("sh </dev/null", False, False),
+    "the last input redirection wins": ("sh <bad.sh <known.sh", False, False),
+    "another descriptor is not the input": ("sh 3<bad.sh <known.sh", False, False),
+    "input moved through a descriptor": ("exec 3<bad.sh; sh 0<&3", True, False),
+    "a script piped in": ("cat bad.sh | sh", False, True),
+    "a missing script piped in": ("cat missing.sh | sh", True, False),
+    "printf with a format": ("printf '%s\\n' 'git commit -m x' | sh", False, True),
+    "printf with an escape": ("printf '\\147it commit -m x\\n' | sh", True, False),
+    "a heredoc with a variable": ("sh <<EOF\n$X\nEOF", True, False),
+    "a quoted heredoc": ("sh <<'EOF'\ngit commit -m x\nEOF", False, True),
+    "find replacing a word": ("find . -exec sh -c {} \\;", True, False),
+    "xargs replacing a word": ("printf x | xargs -I{} sh -c '{}'", True, False),
+    "+n turning execution back on": ("bash +n -c 'git commit -m x'", False, True),
+    "an interactive shell ignoring -n": ("bash -in -c 'git commit -m x'", False, True),
+    "a BASH_ENV startup file": ("BASH_ENV=bad.sh bash -c true", False, True),
+    "an --rcfile startup file": ("bash --rcfile bad.sh -ic true", False, True),
+    "an ENV startup file": ("ENV=bad.sh sh -ic true", False, True),
+    "ENV is not read by a bash that is not interactive": ("ENV=bad.sh bash -c true", False, False),
+    "ENV is read by an interactive bash in POSIX mode": ("ENV=bad.sh bash --posix -ic true", False, True),
+    "BASH_ENV is not read by zsh": ("BASH_ENV=bad.sh zsh -c true", False, False),
+    "BASH_ENV is not read by sh": ("BASH_ENV=bad.sh sh -c true", False, False),
+    "BASH_ENV is not read by an interactive bash": ("BASH_ENV=bad.sh bash -ic true", False, False),
+    "BASH_ENV is read by a login bash": ("BASH_ENV=bad.sh bash -lc true", False, True),
+    "zsh -c reads only .zshenv": ("ZDOTDIR=zd zsh -c true", False, False),
+    "an interactive zsh reads .zshrc": ("ZDOTDIR=zd zsh -ic true", False, True),
+    "a login zsh reads .zprofile": ("ZDOTDIR=zd zsh --login -c true", False, True),
+    "zsh -f reads no startup file": ("ZDOTDIR=zf zsh -f -c true", False, False),
+    "zsh -o NO_RCS reads no startup file": ("ZDOTDIR=zf zsh -o NO_RCS -c true", False, False),
+    "zsh +f reads startup files again": ("ZDOTDIR=zf zsh -f +f -c true", False, True),
+    "zsh reads ZDOTDIR rather than HOME": ("HOME=zf ZDOTDIR=zd zsh -c true", False, False),
+    "zsh reads HOME without ZDOTDIR": ("HOME=zf zsh -c true", False, True),
+    "a bash that is not interactive reads no .bashrc": ("HOME=hb bash -c true", False, False),
+    "an interactive bash reads .bashrc in the HOME the line sets": ("HOME=hb bash -ic true", False, True),
+    "--norc skips .bashrc": ("HOME=hb bash --norc -ic true", False, False),
+    "a login bash reads .bash_profile": ("HOME=hp bash -lc true", False, True),
+    "--noprofile skips .bash_profile": ("HOME=hp bash --noprofile -lc true", False, False),
+    "a login sh reads .profile": ("HOME=hs sh -lc true", False, True),
+    "an interactive sh reads no .profile": ("HOME=hs sh -ic true", False, False),
+    "source after -- reads the file": ("source -- bad.sh", False, True),
+    "source after -- reads a known file whole": ("source -- known.sh", False, False),
+    "a script that evals a variable": ("bash outer.sh", True, False),
+    "a sourced script that evals a variable": ("source outer.sh", True, False),
+    "a script run directly that evals a variable": ("./outer.sh", True, False),
+    "-n reads code without running it": ("bash -n -c 'git commit -m x'", False, False),
+    "-o noexec reads a script without running it": ("bash -o noexec bad.sh", False, False),
+    "-n on a script only the run names": ('bash -n "$X"', False, False),
+    "a trap with a variable": ('trap "$X" EXIT', True, False),
+    "a trap with fixed text": ("trap 'git commit -m x' EXIT", False, True),
+    "a substitution inside arithmetic": ("echo $(( $(git commit -m x) + 1 ))", False, True),
+    "a substitution inside an arithmetic command": ("(( $(git commit -m x) ))", False, True),
+    "array values are not a command": ("F=(git commit -m x)", False, False),
+    "a substitution in array values": ("F=($(git commit -m x))", False, True),
+    "math reading an array value runs what it hides": ("F=('a[$(git commit -m x)]'); echo $((F[0]))", False, True),
+    "a write the run names with another ending": ('echo hi > "$D/out-$X.log"; ./known.sh', False, False),
+    "a write the run names with the script's ending": (
+        "printf 'git commit -m x' > \"$D/known.sh\"; ./known.sh",
+        True,
+        False,
+    ),
+    "a write whose name ends in a run part": ('echo x > "$D/$X"; ./known.sh', True, False),
+    "removing files the run names": ("rm -f *.log; ./known.sh", False, False),
+    "moving files away": ('mv "$D"/* /tmp/elsewhere/; ./known.sh', False, False),
+    "moving into a folder named first": ("mv -t sub bad.sh; ./sub/bad.sh", True, False),
+    "a copy into a folder named in a group of letters": ("cp -tsub bad/known.sh; ./sub/known.sh", True, False),
+    "a copy into a folder named last": ("cp bad/known.sh sub; ./sub/known.sh", True, False),
+    "a copy into a folder only the run names": ('cp bad/known.sh "$D/sub"; ./sub/known.sh', True, False),
+    "a suffix option's value is not a folder": ("cp -S t known.sh copy.sh; ./sub/known.sh", False, False),
+    "rsync keeping times names no folder": ('rsync --remove-source-files -t "$D/" sub; ./known.sh', False, False),
+    "an option only the run knows after -n": ("bash -n \"$X\" -c 'git commit -m x'", True, False),
+    "an option name only the run knows after -n": ("bash -n +o \"$X\" -c 'git commit -m x'", False, True),
+    "-n runs no startup file": ("BASH_ENV=bad.sh bash -n -c true", False, False),
+    "-n on a script whose name starts with known text": (
+        "for f in a b; do bash -n ./$f && echo ok; done",
+        False,
+        False,
+    ),
+    "a trap whose text starts with a dash": ("trap -- '-x; git commit -m x' EXIT", False, True),
+    "a trap that only lists": ("trap -p 'git commit -m x' EXIT", False, False),
+    "exec gives later commands its input": ("exec <bad.sh; sh", False, True),
+    "exec in a function gives its shell the input": ("f() { exec <bad.sh; }; f; sh", False, True),
+    "exec of another descriptor": ("exec 3<bad.sh; sh", False, False),
+    "a child process keeps the input its pipe gives": (
+        "exec <known.sh; printf 'git commit -m x' | bash -c sh",
+        False,
+        True,
+    ),
+    "exec in a child process stays there": ("bash -c 'exec <bad.sh'; sh", False, False),
+    "a copy past the reading limit": ("cat half.sh half.sh | sh", True, False),
+}
 
 WRITTEN_FILE_CASES: dict[str, tuple[str, list[str]]] = {
     "sed without -i": ("sed 's/A/B/' f", []),
@@ -404,7 +527,10 @@ VALUE_REREAD_CASES: dict[str, tuple[str, list[str]]] = {
     "an arithmetic command in a group": ("x='a[$(git y)]'; { ((x)); }", ["git"]),
     "an arithmetic command after !": ("x='a[$(git y)]'; ! ((x))", ["git"]),
     "an arithmetic command after time": ("x='a[$(git y)]'; time ((x))", ["git"]),
-    "a counting loop reads its math": ("x='a[$(git y)]'; for ((i=x; i<0; i++)); do :; done", ["git", "for", ":"]),
+    "a counting loop reads its math, again once its counter changes": (
+        "x='a[$(git y)]'; for ((i=x; i<0; i++)); do :; done",
+        ["git", "for", ":", "git", "for", ":"],
+    ),
     "a -i declaration reads its value as math": ("declare -i x='a[$(git y)]'", ["git", "declare"]),
     "a later assignment to a -i variable is read as math": ("declare -i x; x='a[$(git y)]'", ["declare", "git"]),
     "appending to a -i variable is read as math": ("declare -i x=1; x+='a[$(git y)]'", ["declare", "git"]),
@@ -457,10 +583,10 @@ VALUE_REREAD_CASES: dict[str, tuple[str, list[str]]] = {
     "a length is read as math": ("x='a[$(git y)]'; s=abc; : ${s:0:x}", ["git", ":"]),
     "an indirect name reads its subscript": ("x='a[$(git y)]'; : ${!x}", ["git", ":"]),
     "an indirect name with a default reads its subscript": ("x='a[$(git y)]'; : ${!x:-z}", ["git", ":"]),
-    "a list offset is read as math": ("x='a[$(git y)]'; arr=(zero one); : ${arr[@]:x}", ["zero", "git", ":"]),
+    "a list offset is read as math": ("x='a[$(git y)]'; arr=(zero one); : ${arr[@]:x}", ["git", ":"]),
     "a subscript inside a subscript is read as math": (
         "x='a[$(git y)]'; arr=(0 1); : ${arr[arr[0]+x]}",
-        ["0", "git", ":"],
+        ["git", ":"],
     ),
     "a word list offset is read as math": ("x='a[$(git y)]'; set -- 1 2; : ${@:x}", ["set", "git", ":"]),
     "a joined word list offset is read as math": ("x='a[$(git y)]'; set -- 1 2; : ${*:x}", ["set", "git", ":"]),
@@ -647,6 +773,24 @@ class ConditionalExpressionTest(unittest.TestCase):
 
 
 class MathAndParameterReadingTest(unittest.TestCase):
+    def test_math_that_sets_a_name_leaves_its_value_unknown(self) -> None:
+        """Math gives the names it sets numbers the hook does not work out, so their later values are known only when
+        the line runs, while comparing leaves them as they were (review of the plan, 2026-12-01)."""
+        for command, is_known in [
+            ('x=1; ((x=2)); echo "$x"', False),
+            ('x=1; let x++; echo "$x"', False),
+            ('x=1; : $((x+=1)); echo "$x"', False),
+            ('x=1; (( y = x ? x-- : 0 )); echo "$x"', False),
+            ('x=1; a=(1); ((a[0]=2, x<<=1)); echo "$x"', False),
+            ('x=1; ((x==2 || x<=0 || x!=1)); echo "$x"', True),
+            ('x=1; : $(( $(x=5; echo 1) )); echo "$x"', True),
+        ]:
+            with self.subTest(command=command):
+                calls = expand_shell_command(command, None, NO_CONFIG_DIRECTORY)
+                echo = next(call for call in calls if call.argv[:1] == ["echo"])
+
+                self.assertEqual(echo.argv[1] == "1", is_known, echo.argv)
+
     def test_arithmetic_runs_its_substitutions(self) -> None:
         """Bash and zsh run command substitutions anywhere in `$(( ))`, `(( ))`, and `$[ ]`, inside quotes too, read
         a `((` whose parentheses do not close as `))` as a subshell or a command substitution, and end math by
@@ -772,6 +916,20 @@ class GitOptionTest(unittest.TestCase):
             parse_git_command(["git", "-C", "", "zz"], WORK_DIRECTORY),
             GitCommand("zz", [], [], {}, WORK_DIRECTORY, 3),
         )
+
+    def test_an_alias_in_settings_git_cannot_read_is_known_only_when_the_line_runs(self) -> None:
+        """Git that fails to read its settings could still have the alias once they are fixed, so the word stays
+        unknown rather than no alias (review of plan v3, 2026-12-02)."""
+        settings = {"GIT_CONFIG_GLOBAL": os.devnull, "GIT_CONFIG_NOSYSTEM": "1"}
+
+        with tempfile.TemporaryDirectory() as folder, mock.patch.dict(os.environ, settings):
+            subprocess.run(["git", "init", "-q", folder], capture_output=True, check=True)
+            with open(os.path.join(folder, ".git", "config"), "a", encoding="utf-8") as config:
+                config.write("[alias\n")
+            with self.assertRaises(GitAliasLookupError):
+                read_git_alias(folder, "zz")
+            calls = expand_shell_command("git zz -m x", folder, NO_CONFIG_DIRECTORY)
+        self.assertTrue(calls[0].is_dynamic_word(1))
 
 
 class GhAliasReadingTest(unittest.TestCase):
@@ -1043,6 +1201,10 @@ class CredentialFileTest(unittest.TestCase):
                 "cat .env | sh",
                 "cat settings-link | bash -s",
                 ". ./review.token",
+                "sh < .env",
+                "bash -s < settings-link",
+                "BASH_ENV=.env bash -c true",
+                "bash --rcfile .env -ic true",
             ]:
                 with self.subTest(command=command):
                     with self.assertRaises(SecretCodeError) as raised:
@@ -1050,6 +1212,16 @@ class CredentialFileTest(unittest.TestCase):
                     self.assertNotIn(CREDENTIAL_VALUE, str(raised.exception))
                     self.assertNotIn(".env", str(raised.exception))
                     self.assertNotIn("settings-link", str(raised.exception))
+
+    def test_cat_keeps_a_credential_file_marked_when_its_output_is_unknown(self) -> None:
+        """cat keeps no text past the reading limit or after an option that changes it, yet judges every file it reads,
+        so a credential file among them still stops the shell it feeds (replay of the bypass guard, 2026-12-01)."""
+        with tempfile.TemporaryDirectory() as folder:
+            Path(folder, ".env").write_text(f"CODE={CREDENTIAL_VALUE}\n", encoding="utf-8")
+            Path(folder, "long.txt").write_text("x\n" * MAX_SCRIPT_BYTES, encoding="utf-8")
+            for command in ["cat long.txt .env | sh", "cat -v .env | sh"]:
+                with self.subTest(command=command), self.assertRaises(SecretCodeError):
+                    expand_shell_command(command, folder, NO_CONFIG_DIRECTORY, {})
 
     def test_a_file_this_computer_denies_reading_counts_as_a_credential_file(self) -> None:
         """The parser judges a file as the secret read guard does, so a file under a read deny rule of this computer's
@@ -1150,6 +1322,32 @@ class CredentialFileTest(unittest.TestCase):
         plain = expand_shell_command('rm -rf "/tmp/$PLAIN"', WORK_DIRECTORY, NO_CONFIG_DIRECTORY, environment)
 
         self.assertEqual([call.argv for call in plain], [["rm", "-rf", "/tmp/plain"]])
+
+
+class UnreadCodeTest(unittest.TestCase):
+    """Code a shell runs is read, or marked unread when it is only known when it runs, so a guard can refuse it
+    instead of reading it as safe (decision 2026-12-01)."""
+
+    def setUp(self) -> None:
+        directory = tempfile.TemporaryDirectory()
+        self.folder = Path(directory.name)
+
+        self.addCleanup(directory.cleanup)
+        for name, content in SCRIPT_FILES.items():
+            (self.folder / name).parent.mkdir(exist_ok=True)
+            (self.folder / name).write_bytes(content)
+        (self.folder / "outer.sh").chmod(PROGRAM_MODE)
+
+    def test_code_a_shell_runs_is_read_or_marked_unread(self) -> None:
+        for name, (command, is_unread, shows_commit) in UNREAD_CODE_CASES.items():
+            with self.subTest(name, command=command):
+                calls = expand_shell_command(command, str(self.folder), NO_CONFIG_DIRECTORY)
+                found = (
+                    any(call.runs_unread_code for call in calls),
+                    any(call.argv[:2] == ["git", "commit"] for call in calls),
+                )
+
+                self.assertEqual(found, (is_unread, shows_commit))
 
 
 def _read_nothing(name: str) -> str | None:

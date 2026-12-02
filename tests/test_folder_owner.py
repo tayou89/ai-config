@@ -371,6 +371,17 @@ class FolderOwnerTest(unittest.TestCase):
         self.world.write(self.worktree_path, "new.txt", "x\n")
         self.assertTrue(folder_owner.has_uncommitted_changes(self.worktree))
 
+    def test_uncommitted_changes_are_read_without_running_a_filter_program(self) -> None:
+        """`git status` runs a filter on a file whose saved timestamps no longer match, and the guards read this while
+        they only judge (review of the code, 2026-12-02)."""
+        marker = self.world.root / "filter-ran"
+
+        self.world.git(self.worktree_path, "config", "filter.probe.clean", f"touch {marker}; cat")
+        self.world.write(self.worktree_path, ".gitattributes", "README.md filter=probe\n")
+        os.utime(self.worktree_path / "README.md", (1, 1))
+        self.assertTrue(folder_owner.has_uncommitted_changes(self.worktree))
+        self.assertFalse(marker.exists())
+
     def test_owner_file_names_are_protected(self) -> None:
         owner_file = self.world.owner_file(self.worktree_path)
 

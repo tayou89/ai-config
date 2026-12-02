@@ -59,7 +59,12 @@ from session_lineage import (
     read_session_title,
     read_worktree_path,
 )
-from workflow_policy import GIT_DIRECTORY_NAME, GitReadError, find_repository_root
+from workflow_policy import (
+    GIT_DIRECTORY_NAME,
+    GitReadError,
+    find_repository_root,
+    list_filter_off_options,
+)
 
 OWNER_FILE_NAME = "claude-owner.json"
 LOCK_FILE_NAME = "claude-owner.lock"
@@ -472,8 +477,19 @@ def is_app_worktree(worktree: LinkedWorktree, identity: SessionIdentity) -> bool
 
 def has_uncommitted_changes(worktree: LinkedWorktree) -> bool:
     """Tracked changes or untracked files not ignored. Raises GitReadError when Git cannot tell, so taking the folder is
-    refused rather than asked about without knowing what it holds (user decision, 2026-11-24)."""
-    command = ["git", "-C", str(worktree.root), "status", "--porcelain"]
+    refused rather than asked about without knowing what it holds (user decision, 2026-11-24). The guards ask it while
+    they judge, so it neither refreshes the index, as a plain `git status` does, nor starts a file monitor or a filter
+    program (reviews of the plan and the code, 2026-12-01 and 2026-12-02)."""
+    location = ["git", "-C", str(worktree.root)]
+    command = [
+        *location,
+        "-c",
+        "core.fsmonitor=false",
+        "--no-optional-locks",
+        *list_filter_off_options(location),
+        "status",
+        "--porcelain",
+    ]
 
     try:
         result = subprocess.run(

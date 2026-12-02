@@ -58,6 +58,14 @@ BLOB_FAILURE = subprocess.CompletedProcess([], 128, stdout=b"", stderr=b"fatal")
 RESTORE_FROM_HEAD = ("--source=HEAD", "--staged", "--worktree")
 
 
+def has_object(repository: Path, name: str | None) -> bool:
+    result = subprocess.run(
+        ["git", "-C", str(repository), "cat-file", "-e", str(name)], capture_output=True, check=False
+    )
+
+    return result.returncode == 0
+
+
 def run_git(folder: Path, *arguments: str) -> None:
     """Git with the test's own identity and none of this computer's settings."""
     inherited = {name: value for name, value in os.environ.items() if not name.startswith("GIT_")}
@@ -388,11 +396,91 @@ class ShellGuardFailureTest(unittest.TestCase):
         self.assertIn(".env", from_option.reason)
         self.assertEqual(outside_any_repository.decision, PASS)
 
-    def test_unrecorded_lines_whose_dialog_cannot_be_kept_are_refused(self) -> None:
-        output = self.decide_with("add_include_offer", INCLUDE_COMMAND)
+    def test_unrecorded_lines_whose_dialog_cannot_be_listed_are_refused(self) -> None:
+        output = self.decide_with("name_include_contents", INCLUDE_COMMAND)
 
         self.assertEqual(output["permissionDecision"], DENY)
         self.assertIn("unrecorded lines check", output["permissionDecisionReason"])
+
+    def test_judging_an_include_writes_no_dialog_record_until_the_hook_keeps_it(self) -> None:
+        """A test or a replay judges a call without leaving a dialog the commit wrapper would accept; the hook keeps
+        it once the answer is to ask (decision 2026-12-01)."""
+        environment = {"CLAUDE_CONFIG_DIR": str(self.guard.config_directory)}
+
+        with mock.patch.dict(os.environ, environment):
+            offers = session_writes.get_record_directory() / SESSION_ID / "offered-includes.jsonl"
+            judgment = shell_guard.judge(INCLUDE_COMMAND, str(self.original), SESSION_ID)
+            was_written = offers.exists()
+            output = shell_guard.store_offers(judgment, SESSION_ID)
+
+            self.assertTrue(offers.exists())
+        self.assertFalse(was_written)
+        self.assertTrue(judgment.offers)
+        self.assertEqual(output["hookSpecificOutput"]["permissionDecision"], ASK)
+
+    def test_judging_an_include_stores_no_object_until_the_hook_keeps_it(self) -> None:
+        """Judging names the contents without storing them, so a refused call or a replay leaves the repository's
+        objects as they were, and the hook stores the very contents it judged once it asks (review of the plan,
+        2026-12-01)."""
+        environment = {"CLAUDE_CONFIG_DIR": str(self.guard.config_directory)}
+
+        (self.original / "README.md").write_text("a line no record shows\n", encoding="utf-8")
+        with mock.patch.dict(os.environ, environment):
+            judgment = shell_guard.judge(INCLUDE_COMMAND, str(self.original), SESSION_ID)
+            blob = judgment.offers[0].blobs["README.md"]
+            was_stored = has_object(self.original, blob)
+
+            (self.original / "README.md").write_text("a later change\n", encoding="utf-8")
+            shell_guard.store_offers(judgment, SESSION_ID)
+        self.assertFalse(was_stored)
+        self.assertTrue(has_object(self.original, blob))
+
+    def test_an_include_of_a_file_a_filter_program_reads_is_refused(self) -> None:
+        """A filter program, such as Git LFS's, may write while the guard only judges, so the guard does not run it
+        to show the contents and refuses the call (review of the plan, 2026-12-01), whatever the filter is named:
+        `git check-attr` shows a filter named `set`, `unset`, or `unspecified` as it shows no filter (review of the
+        code, 2026-12-02)."""
+        (self.original / "README.md").write_text("a line no record shows\n", encoding="utf-8")
+        for name in ["probe", "set", "unset", "unspecified"]:
+            with self.subTest(filter=name):
+                marker = self.original.parent / f"filter-{name}-ran"
+                configure = ["git", "-C", str(self.original), "config", f"filter.{name}.clean", f"touch {marker}; cat"]
+
+                (self.original / ".gitattributes").write_text(f"README.md filter={name}\n", encoding="utf-8")
+                subprocess.run(configure, check=True)
+                with mock.patch.dict(os.environ, {"CLAUDE_CONFIG_DIR": str(self.guard.config_directory)}):
+                    output = shell_guard.decide(INCLUDE_COMMAND, str(self.original), SESSION_ID)
+                self.assertIsNotNone(output)
+                self.assertEqual(output["hookSpecificOutput"]["permissionDecision"], DENY)
+                self.assertFalse(marker.exists())
+
+    def test_an_include_git_would_store_otherwise_than_judged_is_refused(self) -> None:
+        """Git converts the contents again as it stores them, so attributes changed between judging and asking would
+        keep other contents than the dialog shows (review of the code, 2026-12-02)."""
+        environment = {"CLAUDE_CONFIG_DIR": str(self.guard.config_directory)}
+
+        (self.original / ".gitattributes").write_text("README.md -text\n", encoding="utf-8")
+        (self.original / "README.md").write_bytes(b"a line no record shows\r\n")
+        with mock.patch.dict(os.environ, environment):
+            judgment = shell_guard.judge(INCLUDE_COMMAND, str(self.original), SESSION_ID)
+            (self.original / ".gitattributes").write_text("README.md text\n", encoding="utf-8")
+            output = shell_guard.store_offers(judgment, SESSION_ID)
+        self.assertEqual(judgment.output["hookSpecificOutput"]["permissionDecision"], ASK)
+        self.assertEqual(output["hookSpecificOutput"]["permissionDecision"], DENY)
+        self.assertIn("than the guard judged", output["hookSpecificOutput"]["permissionDecisionReason"])
+
+    def test_a_dialog_record_that_cannot_be_written_refuses_the_call(self) -> None:
+        environment = {"CLAUDE_CONFIG_DIR": str(self.guard.config_directory)}
+        failure = session_writes.SessionWritesError("the record folder is full")
+
+        with (
+            mock.patch.dict(os.environ, environment),
+            mock.patch.object(shell_guard, "add_include_offer", side_effect=failure),
+        ):
+            judgment = shell_guard.judge(INCLUDE_COMMAND, str(self.original), SESSION_ID)
+            output = shell_guard.store_offers(judgment, SESSION_ID)
+        self.assertEqual(output["hookSpecificOutput"]["permissionDecision"], DENY)
+        self.assertIn("the record folder is full", output["hookSpecificOutput"]["permissionDecisionReason"])
 
     def test_unrecorded_lines_of_a_call_from_an_unknown_session_are_refused(self) -> None:
         payload = self.guard.make_payload("Bash", {"command": INCLUDE_COMMAND}, self.original)
@@ -801,6 +889,32 @@ class GitReadTest(unittest.TestCase):
 
         self.addCleanup(directory.cleanup)
         self.root = Path(os.path.realpath(directory.name))
+
+    def test_judging_a_git_add_runs_no_filter_program_or_file_monitor(self) -> None:
+        """`git status` runs a filter on a file whose saved timestamps no longer match, and a file monitor the line
+        names, so the guard turns both off, the line's own settings included, while it lists what the add stages
+        (review of the code, 2026-12-02)."""
+        repository = self.root / "repository"
+        marker = self.root / "program-ran"
+        program = shlex.quote(f"touch {marker}; cat")
+        commands = [
+            "git add README.md",
+            f"git -c core.fsmonitor={program} add README.md",
+            f"git -c filter.line.clean={program} add notes.txt",
+        ]
+
+        run_git(self.root, "init", "-q", str(repository))
+        (repository / "README.md").write_text("seed\n", encoding=ENCODING)
+        (repository / "notes.txt").write_text("seed\n", encoding=ENCODING)
+        run_git(repository, "add", "README.md", "notes.txt")
+        run_git(repository, "config", "filter.probe.clean", f"touch {marker}; cat")
+        (repository / ".gitattributes").write_text("README.md filter=probe\nnotes.txt filter=line\n", encoding=ENCODING)
+        for command in commands:
+            with self.subTest(command=command):
+                os.utime(repository / "README.md", (1, 1))
+                os.utime(repository / "notes.txt", (1, 1))
+                shell_guard.decide(command, str(repository), None)
+                self.assertFalse(marker.exists())
 
     def test_git_that_cannot_find_the_repository_folder_raises_an_error_the_tools_stop_on(self) -> None:
         (self.root / ".git").mkdir()

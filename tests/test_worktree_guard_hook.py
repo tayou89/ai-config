@@ -4,12 +4,14 @@
 from __future__ import annotations
 
 import json
+import os
 import subprocess
 import sys
 import unittest
 from pathlib import Path
+from unittest import mock
 
-from workflow_world import BASE, SCRIPTS_DIRECTORY, WorkflowWorld
+from workflow_world import BASE, SCRIPTS_DIRECTORY, WorkflowWorld, load_script
 
 HOOK_SCRIPT = SCRIPTS_DIRECTORY / "worktree-guard-hook.py"
 SHELL_GUARD_SCRIPT = SCRIPTS_DIRECTORY / "shell-guard-hook.py"
@@ -72,6 +74,35 @@ class WorktreeGuardHookTest(unittest.TestCase):
             with self.subTest(tool=tool, path=str(path)):
                 key = "notebook_path" if tool == "NotebookEdit" else "file_path"
                 self.assertEqual(self.run_hook(tool, {key: str(path)}, self.original), expected)
+
+    def test_judging_a_call_writes_no_record(self) -> None:
+        """A test or a replay judges a call without claiming a folder or noting a gap, and Git reads the folder's status
+        without refreshing its index or running a filter program; the hook claims the folder once it lets the call
+        through (decision 2026-12-01; review of the code, 2026-12-02)."""
+        guard = load_script("worktree-guard-hook")
+        tool_input = {"file_path": str(self.worktree / "new.txt"), "content": "x"}
+        marker = self.world.root.parent / f"{self.world.root.name}-filter-ran"
+        payload = {
+            "hook_event_name": "PreToolUse",
+            "session_id": SESSION_ID,
+            "tool_name": "Write",
+            "tool_input": tool_input,
+            "cwd": str(self.worktree),
+        }
+        environment = {**self.world.environment, "CLAUDE_CONFIG_DIR": str(self.config_directory)}
+
+        self.addCleanup(marker.unlink, missing_ok=True)
+        self.world.git(self.worktree, "config", "filter.probe.clean", f"touch {marker}; cat")
+        (self.original / ".git" / "info" / "attributes").write_text("README.md filter=probe\n", encoding="utf-8")
+        os.utime(self.worktree / "README.md", (1, 1))
+        before = read_record_times(self.world.root)
+        with mock.patch.dict(os.environ, environment):
+            verdict = guard.judge_before_call(payload, guard._make_identity_reader(payload))
+        self.assertTrue(verdict.claims)
+        self.assertEqual(read_record_times(self.world.root), before)
+        self.assertFalse(marker.exists())
+        self.assertEqual(self.run_hook("Write", tool_input, self.worktree), PASS)
+        self.assertNotEqual(read_record_times(self.world.root), before)
 
     def test_shell_writes_and_writing_git_commands_are_refused_in_the_original_checkout(self) -> None:
         cases = [
@@ -203,6 +234,11 @@ class WorktreeGuardHookTest(unittest.TestCase):
         )
 
         self.assertEqual(json.loads(result.stdout)["hookSpecificOutput"]["permissionDecision"], DENY)
+
+
+def read_record_times(root: Path) -> dict[str, int]:
+    """Every file under the root with its change time, Git's index included."""
+    return {str(path.relative_to(root)): path.stat().st_mtime_ns for path in root.rglob("*") if path.is_file()}
 
 
 if __name__ == "__main__":

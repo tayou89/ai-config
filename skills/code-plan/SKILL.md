@@ -132,7 +132,7 @@ Before requesting plan approval, audit every diff block line-by-line against eve
 
 ## 7. Request Approval
 
-Show plan summary and wait for **explicit approval**, given in this session or relayed as `session-management` "Working alongside other sessions" describes. No implementation code before approval. The plan lists the decisions left to the user, each rule change as one plain line, the prerequisite designs, and the `collaboration-core` "Tools and permissions" asks it needs; its approval covers the rest and those designs, and approval already given for the same plan stays valid (decision 2026-11-30).
+Show plan summary and wait for **explicit approval**, given in this session or relayed as `session-management` "Working alongside other sessions" describes. No implementation code before approval. A plan whose changes all only narrow access, as `rule-writing` "Changing the shared configuration" describes, needs no approval: carry it out and report it; in a plan that mixes them with other changes, only those others wait (decision 2026-12-01). The plan lists the decisions left to the user, each rule change as one plain line, the prerequisite designs, and the `collaboration-core` "Tools and permissions" asks it needs; its approval covers the rest and those designs, and approval already given for the same plan stays valid (decision 2026-11-30).
 In a project whose rules adopt `milestone-delivery`, an approved milestone plan is the approval for the implementation steps inside it, under that skill's conditions.
 
 ## 8. After Approval

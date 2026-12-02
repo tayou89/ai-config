@@ -79,7 +79,17 @@ from typing import Any
 
 from commit_arguments import CommitArguments, CommitArgumentsError, parse_commit_arguments
 from folder_owner import find_linked_worktree
-from hook_failure import Check, Decision, FailurePolicy, Finding, judge_checks, make_decision, run_hook
+from hook_failure import (
+    DECISION_KEY,
+    OUTPUT_KEY,
+    Check,
+    Decision,
+    FailurePolicy,
+    Finding,
+    judge_checks,
+    make_decision,
+    run_hook,
+)
 from secret_files import get_credential_reason, read_file_head
 from session_lineage import (
     find_brief_mark,
@@ -91,11 +101,17 @@ from session_lineage import (
 )
 from session_writes import (
     INDEX_VARIABLE,
+    SessionWritesError,
     add_include_offer,
     find_repository_paths,
     is_include_approved,
     list_unproven_lines,
+    name_include_contents,
+    read_blob_text,
+    read_content_text,
+    read_include_contents,
     read_index_blobs,
+    store_include_contents,
 )
 from shell_command import (
     GH_BUILTIN_COMMANDS,
@@ -126,6 +142,7 @@ from workflow_policy import (
     WorkflowMode,
     find_repository_root,
     has_git_location_variable,
+    list_filter_off_options,
     read_checkout_policy,
     read_original_checkout,
 )
@@ -174,6 +191,10 @@ INCLUDE_UNRECORDED_REASON = (
 )
 INCLUDE_OFFER_UNKNOWN = "the dialog cannot keep what this call would commit of {paths}, since its session, repository, or index is not known before it runs"
 INCLUDE_LINES_MORE = "  … 그 밖에 {count}줄"
+STORED_CONTENT_CHANGED = (
+    "Git now makes other contents of {paths} than the guard judged, since their attributes or filter settings changed "
+    "meanwhile; run the command again"
+)
 PUSH_REASON = "이 올리기(push)는 다음 까닭으로 승인이 필요합니다: {risks}.\n명령: {command}{korean_origin}"
 PRODUCTION_REASON = (
     "이 명령에서 운영 환경이나 배포 전 시험 환경을 가리키는 값({trigger})을 찾았습니다. 어떤 환경에 접속하고 무엇을 실행하는지 확인한 뒤 승인해 주세요.\n명령: {command}{korean_origin}"
@@ -244,6 +265,10 @@ MOVED_CONFIG_SUBCOMMAND_REASON = (
 HIDDEN_SUBCOMMAND_REASON = (
     "This git command's subcommand, or an option before it, is known only when it runs, so it could commit or push "
     "past the checks: {command}{origin}. Write the subcommand and its options out."
+)
+UNREAD_CODE_REASON = (
+    "This command runs shell code the guard cannot read before it runs, so it could commit or push past the checks: "
+    "{command}{origin}. Write the commands out, or save the code to a file in one call and run that file in the next."
 )
 LOW_LEVEL_PUSH_REASON = (
     "이 명령은 git push가 아닌 Git 명령으로 커밋을 원격 저장소에 보낼 수 있어서 올리기 검사를 거치지 않습니다. git push로 하면 검사를 거칩니다. 실행해도 되면 승인해 주세요.\n명령: {command}{korean_origin}"
@@ -398,6 +423,7 @@ WHOLE_TREE_PATHSPEC = ":/"
 PATHSPEC_MAGIC_PREFIX = ":"
 OPTION_END = "--"
 STATUS_TIMEOUT_SECONDS = 10
+NO_FILE_MONITOR_OPTIONS = ("-c", "core.fsmonitor=false")
 GIT_LOCATION_OPTIONS = ("--git-dir", "--work-tree")
 NO_CURRENT_BRANCH_EXIT_CODES = frozenset({1})
 UNTRACKED_STATUS = "??"
@@ -525,15 +551,28 @@ COMPOSE_OPTIONS_WITH_ARGUMENT = frozenset({
 
 @dataclass(frozen=True)
 class IncludeOffer:
-    """The contents a --include-unrecorded dialog shows: `paths` in the repository at `root`, in the command's order."""
+    """The contents a --include-unrecorded dialog shows: `paths` in the repository at `root`, in the command's order,
+    as the Git objects they make, and `contents` as the guard read the files a call stages, which the hook stores
+    only once it asks; None for an index's objects, which Git keeps already (decision 2026-12-01)."""
 
     root: str
     paths: list[str]
     blobs: dict[str, str | None]
+    contents: dict[str, bytes | None] | None
 
 
 class IncludeOfferError(Exception):
     """The --include-unrecorded dialog cannot keep or list what the commit would take, so the call is refused."""
+
+
+@dataclass(frozen=True)
+class Judgment:
+    """The answer and the contents each --include-unrecorded dialog in it shows. Judging writes no record, so a test or
+    a replay that judges a command leaves every session's records as they were; the hook keeps the contents once it
+    asks (decision 2026-12-01)."""
+
+    output: dict[str, Any] | None
+    offers: list[IncludeOffer]
 
 
 @dataclass
@@ -554,7 +593,39 @@ def make_output(payload: dict[str, Any]) -> dict[str, Any] | None:
     command, cwd = read_tool_command(payload)
     session_id = payload.get(SESSION_KEY) or None
 
-    return decide(command, cwd, session_id) if command else None
+    return store_offers(judge(command, cwd, session_id), session_id) if command and session_id else decide(command, cwd)
+
+
+def store_offers(judgment: Judgment, session_id: str) -> dict[str, Any] | None:
+    """Keep what each --include-unrecorded dialog shows once the answer is to ask, as the commit wrapper commits only
+    that; when it cannot be kept, refuse, since the wrapper would refuse the approved call anyway."""
+    output = judgment.output
+    is_asking = output is not None and output[OUTPUT_KEY][DECISION_KEY] == Decision.ASK.value
+
+    try:
+        for offer in judgment.offers if is_asking else []:
+            add_include_offer(session_id, offer.root, offer.paths, store_offer(offer))
+    except SessionWritesError as error:
+        return make_decision(Decision.DENY, [make_git_failure_reason("unrecorded lines").format(error=error)])
+    else:
+        return output
+
+
+def store_offer(offer: IncludeOffer) -> dict[str, str | None]:
+    """The objects of what the dialog shows, stored from the very contents the guard judged rather than read again,
+    since a file may change meanwhile (review of the plan, 2026-12-01). Git converts the contents again as it stores
+    them, so objects other than the judged ones raise SessionWritesError (review of the code, 2026-12-02)."""
+    stored = offer.blobs if offer.contents is None else store_include_contents(offer.root, offer.contents)
+
+    check_stored_as_judged(offer, stored)
+    return stored
+
+
+def check_stored_as_judged(offer: IncludeOffer, stored: dict[str, str | None]) -> None:
+    changed = [path for path in offer.paths if stored.get(path) != offer.blobs.get(path)]
+
+    if changed:
+        raise SessionWritesError(STORED_CONTENT_CHANGED.format(paths=", ".join(changed)))
 
 
 def read_tool_command(payload: dict) -> tuple[str, str | None]:
@@ -573,23 +644,31 @@ def read_tool_command(payload: dict) -> tuple[str, str | None]:
 
 
 def decide(command: str, cwd: str | None, session_id: str | None = None) -> dict[str, Any] | None:
+    return judge(command, cwd, session_id).output if command else None
+
+
+def judge(command: str, cwd: str | None, session_id: str | None) -> Judgment:
     """An error before the checks, such as a command too deep to follow, raises to the failure policy, except a line
     that runs a credential file or a secret-looking variable's value as code, which is refused with its own reason,
     since the guard works as meant there (plan-secret-mask-v2, 2026-12-01)."""
     try:
-        return _judge_calls(command, expand_command(command, cwd), session_id)
+        calls = expand_command(command, cwd)
     except SecretCodeError as error:
-        return make_decision(Decision.DENY, [str(error)])
+        return Judgment(make_decision(Decision.DENY, [str(error)]), [])
+    else:
+        return _judge_calls(command, calls, session_id)
 
 
-def _judge_calls(command: str, calls: list[CommandCall], session_id: str | None) -> dict[str, Any] | None:
+def _judge_calls(command: str, calls: list[CommandCall], session_id: str | None) -> Judgment:
     """Run each check on its own, so a check that fails gives its own answer and keeps the others' findings."""
+    offers: list[IncludeOffer] = []
     git_commands = find_git_commands(calls)
     merge_calls = [call for call in calls if is_pull_request_merge(call)]
     git_environment = find_git_environment_names(calls)
     checks = [
         make_git_check("commit", Decision.DENY, functools.partial(find_commit_reasons, git_commands)),
         make_git_check("hidden subcommand", Decision.DENY, functools.partial(find_hidden_subcommand_reasons, calls)),
+        make_git_check("unread code", Decision.DENY, functools.partial(find_unread_code_reasons, calls)),
         make_git_check(
             "moved settings",
             Decision.DENY,
@@ -604,7 +683,7 @@ def _judge_calls(command: str, calls: list[CommandCall], session_id: str | None)
         make_git_check(
             "unrecorded lines",
             Decision.ASK,
-            functools.partial(find_unrecorded_include_reasons, calls, session_id),
+            functools.partial(find_unrecorded_include_reasons, calls, session_id, offers),
         ),
         make_git_check("file takeover", Decision.ASK, functools.partial(find_adoption_reasons, calls)),
         Check(
@@ -628,7 +707,7 @@ def _judge_calls(command: str, calls: list[CommandCall], session_id: str | None)
         ),
     ]
 
-    return judge_checks(checks)
+    return Judgment(judge_checks(checks), offers)
 
 
 def make_git_check(name: str, decision: Decision, find_reasons: Callable[[], list[str]]) -> Check:
@@ -699,6 +778,12 @@ def find_commit_reasons(git_commands: list[tuple[CommandCall, GitCommand]]) -> l
     has_commit = any(git_command.subcommand == COMMIT_SUBCOMMAND for _, git_command in git_commands)
 
     return [COMMIT_REASON] if has_commit else []
+
+
+def find_unread_code_reasons(calls: list[CommandCall]) -> list[str]:
+    """Refuse shell code the hook cannot read before it runs, as from a variable, a pipe whose text it cannot work out,
+    or a file the line changes in ways it cannot follow, since that code could commit or push past every check."""
+    return [describe_call(UNREAD_CODE_REASON, call) for call in calls if call.runs_unread_code]
 
 
 def find_hidden_subcommand_reasons(calls: list[CommandCall]) -> list[str]:
@@ -1106,7 +1191,9 @@ def list_add_candidates(
 
 def run_status(git_command: GitCommand, pathspecs: list[str], add_arguments: AddArguments) -> tuple[str, list[str]]:
     """The files a `git add` would stage; outside a repository there are none, since the add itself fails there. A Git
-    location named by an option or inherited from the environment counts as a repository, as Git reads it so."""
+    location named by an option or inherited from the environment counts as a repository, as Git reads it so. The
+    guard only judges, so Git lists them with the file monitor and every filter program off, the line's own settings
+    included (review of the code, 2026-12-02)."""
     work_dir = git_command.work_dir or ""
     base = make_git_base(git_command, work_dir)
     ignored = ["--ignored=matching"] if add_arguments.includes_ignored else []
@@ -1114,7 +1201,8 @@ def run_status(git_command: GitCommand, pathspecs: list[str], add_arguments: Add
     names_location = has_git_location_option(git_command) or has_git_location_variable()
     is_repository = find_repository_root(Path(work_dir)) is not None or names_location
     root = run_git_output([*base, "rev-parse", "--show-toplevel"]).strip() if is_repository else ""
-    output = run_git_output([*base, *status]) if root else ""
+    programs_off = [*NO_FILE_MONITOR_OPTIONS, *list_filter_off_options(base)] if root else []
+    output = run_git_output([*base, *programs_off, *status]) if root else ""
 
     return root, parse_status_paths(output, add_arguments)
 
@@ -1179,7 +1267,11 @@ def find_commit_wrapper_credentials(call: CommandCall) -> list[str]:
     return describe_credentials(find_commit_wrapper_files(call.argv), call.cwd)
 
 
-def find_unrecorded_include_reasons(calls: list[CommandCall], session_id: str | None) -> list[str]:
+def find_unrecorded_include_reasons(
+    calls: list[CommandCall],
+    session_id: str | None,
+    offers: list[IncludeOffer],
+) -> list[str]:
     reasons: list[str] = []
 
     for call in calls:
@@ -1187,24 +1279,31 @@ def find_unrecorded_include_reasons(calls: list[CommandCall], session_id: str | 
         included = arguments.included_paths if arguments is not None and not is_task_worktree_call(call) else ()
 
         if arguments is not None and included:
-            reasons.extend(find_include_reasons(call, arguments, session_id))
+            reasons.extend(find_include_reasons(call, arguments, session_id, offers))
     return reasons
 
 
-def find_include_reasons(call: CommandCall, arguments: CommitArguments, session_id: str | None) -> list[str]:
+def find_include_reasons(
+    call: CommandCall,
+    arguments: CommitArguments,
+    session_id: str | None,
+    offers: list[IncludeOffer],
+) -> list[str]:
     """Ask before committing lines the write record cannot show as this session's, unless the user approved these
-    very contents already; a dialog that cannot keep or list them raises, so the call is refused."""
+    very contents already, adding the contents the dialog shows to `offers`; a dialog that cannot list them raises,
+    so the call is refused."""
     if session_id is not None:
-        offer = offer_include(call, arguments, session_id)
+        offer = offer_include(call, arguments)
         is_approved = is_include_approved(session_id, offer.root, offer.blobs)
 
+        offers.extend([] if is_approved else [offer])
         return [] if is_approved else [make_include_reason(call, arguments.included_paths, offer, session_id)]
     else:
         raise make_include_offer_error(arguments.included_paths)
 
 
-def offer_include(call: CommandCall, arguments: CommitArguments, session_id: str) -> IncludeOffer:
-    """Keep the files' contents as the dialog will show them, which the commit wrapper then commits exactly.
+def offer_include(call: CommandCall, arguments: CommitArguments) -> IncludeOffer:
+    """The files' contents as the dialog will show them, which the commit wrapper then commits exactly.
 
     With --no-stage they are the contents of the index the call commits. A
     call outside a repository, or one that names an index whose place is
@@ -1219,7 +1318,7 @@ def offer_include(call: CommandCall, arguments: CommitArguments, session_id: str
     is_index_known = not index_values or index_file is not None
 
     if scope is not None and is_index_known:
-        return add_offer(session_id, *scope, arguments.no_stage, index_file)
+        return make_offer(*scope, arguments.no_stage, index_file)
     else:
         raise make_include_offer_error(included)
 
@@ -1233,17 +1332,16 @@ def list_index_values(call: CommandCall) -> list[str]:
     return [value for name, value in list_call_assignments(call) if name == INDEX_VARIABLE]
 
 
-def add_offer(
-    session_id: str,
-    root: str,
-    paths: list[str],
-    from_index: bool,
-    index_file: str | None,
-) -> IncludeOffer:
-    """Keep the dialog's contents; a file or an index that cannot be read or stored raises SessionWritesError."""
-    index_blobs = read_index_blobs(root, paths, index_file) if from_index else None
+def make_offer(root: str, paths: list[str], from_index: bool, index_file: str | None) -> IncludeOffer:
+    """The dialog's contents: the objects of the index the call commits, which Git keeps already, or the files read
+    now and named without storing them, so judging writes nothing; a file or an index that cannot be read raises
+    SessionWritesError."""
+    if from_index:
+        return IncludeOffer(root, paths, read_index_blobs(root, paths, index_file), None)
+    else:
+        contents = read_include_contents(root, paths)
 
-    return IncludeOffer(root, paths, add_include_offer(session_id, root, paths, index_blobs))
+        return IncludeOffer(root, paths, name_include_contents(root, contents), contents)
 
 
 def make_include_reason(call: CommandCall, paths: Sequence[str], offer: IncludeOffer, session_id: str) -> str:
@@ -1256,12 +1354,19 @@ def describe_unproven_lines(offer: IncludeOffer, index: int, path: str, session_
     """The lines --include-unrecorded adds for one file as the dialog shows them; a record that cannot be read
     raises, since a dialog that cannot list them would ask about lines the user cannot see."""
     repository_path = offer.paths[index]
-    lines = list_unproven_lines(session_id, offer.root, repository_path, offer.blobs[repository_path])
+    lines = list_unproven_lines(session_id, offer.root, repository_path, read_offer_text(offer, repository_path))
     shown = [f"  {shorten_line(line)}" for line in lines[:MAX_SHOWN_INCLUDE_LINES]]
     hidden = len(lines) - MAX_SHOWN_INCLUDE_LINES
     more = [INCLUDE_LINES_MORE.format(count=hidden)] if hidden > 0 else []
 
     return "\n".join([f"{path}:", *shown, *more])
+
+
+def read_offer_text(offer: IncludeOffer, path: str) -> str:
+    if offer.contents is not None:
+        return read_content_text(offer.contents[path])
+    else:
+        return read_blob_text(offer.root, offer.blobs[path]) or ""
 
 
 def shorten_line(line: str) -> str:
