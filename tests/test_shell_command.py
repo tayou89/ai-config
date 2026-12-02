@@ -1363,6 +1363,38 @@ class PositionalParameterTest(unittest.TestCase):
 
         self.assertEqual([call.cwd for call in calls if call.argv == ["touch", "a"]], [None])
 
+    def test_a_cd_the_line_hides_leaves_a_guess(self) -> None:
+        """After a `cd` to a word known only when the line runs, the folder is unknown and guessed to be the one the
+        word's literal part names, or the one the shell was in, which later `cd`s, subshells, branches, and `-C`
+        carry; a known folder, `cd -`, and a loop whose guesses keep moving leave none."""
+        cases = [
+            ('cd "$X"; touch a', [WORK_DIRECTORY]),
+            ('cd "sub/$X"; touch a', [f"{WORK_DIRECTORY}/sub"]),
+            ('cd "/etc/$X"; touch a', ["/etc"]),
+            ("cd sub; cd -; touch a", []),
+            ('cd "$X"; cd sub; touch a', [f"{WORK_DIRECTORY}/sub"]),
+            ('cd "$X"; (cd /etc); touch a', [WORK_DIRECTORY]),
+            ('if true; then cd "$X"; else cd /etc; fi; touch a', ["/etc", WORK_DIRECTORY]),
+            ('env -C "$X" touch a', [WORK_DIRECTORY]),
+            ('env -C "/etc/$X" touch a', ["/etc"]),
+        ]
+
+        for command, guesses in cases:
+            with self.subTest(command=command):
+                calls = expand_shell_command(command, WORK_DIRECTORY, NO_CONFIG_DIRECTORY)
+                touch = next(call for call in calls if call.argv == ["touch", "a"])
+
+                self.assertEqual((touch.cwd, sorted(touch.cwd_guesses)), (None, guesses))
+        moved = expand_shell_command('cd "$X"; cd /etc; touch a', WORK_DIRECTORY, NO_CONFIG_DIRECTORY)
+        tab = expand_shell_command("touch a", None, NO_CONFIG_DIRECTORY, cwd_guess=WORK_DIRECTORY)
+        looped = expand_shell_command('for d in *; do cd "$d"; cd ..; done; touch a', "/a/b/c/d", NO_CONFIG_DIRECTORY)
+
+        self.assertEqual(
+            [(call.cwd, call.cwd_guesses) for call in moved if call.argv == ["touch", "a"]], [("/etc", ())]
+        )
+        self.assertEqual([call.cwd_guesses for call in tab], [(WORK_DIRECTORY,)])
+        self.assertEqual([call.cwd_guesses for call in looped if call.argv == ["touch", "a"]], [()])
+
     def test_a_function_moves_the_line_to_the_folder_it_enters(self) -> None:
         """A function, `eval`, and a function run through `noglob` run in the calling shell, so a `cd` inside them moves
         the commands after them."""

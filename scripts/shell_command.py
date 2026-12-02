@@ -1019,6 +1019,10 @@ class CommandCall:
     `cwd_candidates` holds, while the expander reads the line, the folders
     a call may run in when the path the line takes decides it; the calls
     the expander returns have each of those folders as `cwd` instead.
+    `cwd_guesses` holds, for a call whose folder the line hides, as after a
+    `cd` to a word known only when the line runs, the folders it most likely
+    runs in: the one that `cd`'s literal part names, or the one it ran in; a
+    guess, which a check may refuse on but never take as the folder.
     `runs_unread_code` marks a shell, `eval`, or `source` call that runs code the hook
     could not read whole before the line runs: text known only then, or a
     file it cannot read, cut short, or a file the line may change first.
@@ -1041,6 +1045,7 @@ class CommandCall:
     rereads_text: bool = False
     forwarded_words: frozenset[int] = frozenset()
     cwd_candidates: tuple[str, ...] = ()
+    cwd_guesses: tuple[str, ...] = ()
 
     @property
     def writes_file(self) -> bool:
@@ -1188,6 +1193,7 @@ class GitCommand:
     config_values: dict[str, str]
     work_dir: str | None
     subcommand_index: int
+    work_dir_text: str = ""
 
 
 @dataclass
@@ -1604,6 +1610,7 @@ class _ExpansionState:
     last_part_in_subshell: bool = False
     sets_last_word: bool = True
     cwd_candidates: tuple[str, ...] = ()
+    cwd_guesses: tuple[str, ...] = ()
     stdin: tuple[_Argument, ...] = ()
     shell_input: _ShellInput = field(default_factory=_ShellInput)
     files: dict[str, _FileContents] = field(default_factory=dict)
@@ -1613,13 +1620,37 @@ class _ExpansionState:
         """Move to the folder, or the folders, another state of the same shell reached."""
         self.cwd = other.cwd
         self.cwd_candidates = other.cwd_candidates
+        self.cwd_guesses = other.cwd_guesses
 
     def move_into(self, path: str) -> None:
-        """`cd` to a path the line gives from each folder the shell may be in."""
+        """`cd` to a path the line gives from each folder the shell may be in, or from each folder it guesses."""
         moved = list(dict.fromkeys(join_directory(folder, path) for folder in _list_folders(self) or [None]))
         known = tuple(folder for folder in moved if folder is not None)
+        guessed = [join_directory(folder, path) for folder in self.cwd_guesses]
 
         self.cwd, self.cwd_candidates = (moved[0], ()) if len(moved) == 1 else (None, known)
+        self.cwd_guesses = () if _list_folders(self) else tuple(dict.fromkeys(folder for folder in guessed if folder))
+
+    def move_out_of_sight(self, target: str) -> None:
+        """`cd` to a word known only when the line runs: the shell may then be anywhere, most likely where
+        `guess_folders` says."""
+        guesses = self.guess_folders(target)
+
+        self.cwd, self.cwd_candidates, self.cwd_guesses = None, (), guesses
+
+    def forget_folder(self) -> None:
+        """`cd -`: the folder before is not kept, so the shell may be anywhere, with nothing to guess."""
+        self.cwd, self.cwd_candidates, self.cwd_guesses = None, (), ()
+
+    def guess_folders(self, target: str) -> tuple[str, ...]:
+        """Where a move to `target`, a path known only when the line runs, most likely goes: the folder its literal
+        part names or, for a path that starts unknown, such as `"$(git rev-parse --show-toplevel)"`, the folder the
+        shell is in now; more than MAX_FOLDER_CANDIDATES guesses leave none."""
+        folders = _list_guessed_folders(self)
+        guesses = [find_literal_folder(target, folder) for folder in folders or [None]]
+        known = tuple(dict.fromkeys(folder for folder in guesses if folder))
+
+        return known if len(known) <= MAX_FOLDER_CANDIDATES else ()
 
     def enter(self, origin: str, name: str) -> _ExpansionState:
         if self.depth >= MAX_EXPANSION_DEPTH:
@@ -1693,6 +1724,7 @@ class _ExpansionState:
             dict(self.aliases),
             dict(self.files),
             self.shell_input.texts,
+            self.cwd_guesses,
         )
 
     def restore(self, snapshot: _ShellSnapshot) -> None:
@@ -1700,6 +1732,7 @@ class _ExpansionState:
         words."""
         self.cwd = snapshot.cwd
         self.cwd_candidates = snapshot.cwd_candidates
+        self.cwd_guesses = snapshot.cwd_guesses
         self.variables.clear()
         self.variables.update(snapshot.variables)
         self.functions.clear()
@@ -1797,7 +1830,8 @@ class _ExpansionState:
 class _ShellSnapshot:
     """What commands change in the shell they run in, put back when a subshell ends and joined where the shell may
     take different paths, such as the arms of an `if` or the rounds of a loop; `cwd_candidates` holds the folders
-    the shell may be in when those paths leave it in different ones, `aliases` each definition an alias may have,
+    the shell may be in when those paths leave it in different ones, `cwd_guesses` those it most likely is in when
+    a path hides its folder, `aliases` each definition an alias may have,
     None standing for none, `files` what the files the line wrote may hold, and `shell_input` the input `exec <` gave
     the shell."""
 
@@ -1809,6 +1843,7 @@ class _ShellSnapshot:
     aliases: dict[str, tuple[str | None, ...]] = field(default_factory=dict)
     files: dict[str, _FileContents] = field(default_factory=dict)
     shell_input: tuple[_Argument, ...] | None = None
+    cwd_guesses: tuple[str, ...] = ()
 
     def join(self, other: _ShellSnapshot) -> _ShellSnapshot:
         """A value both states agree on stays, any other is known only when the line runs, a function or an alias
@@ -1822,7 +1857,7 @@ class _ShellSnapshot:
             for name in function_names
         }
         positional = self.positional.copy() if self.positional == other.positional else _PositionalParameters()
-        cwd, candidates = _join_folders(self, other)
+        cwd, candidates, guesses = _join_folders(self, other)
         shell_input = self.shell_input if self.shell_input == other.shell_input else (_make_unknown_text(),)
 
         return _ShellSnapshot(
@@ -1834,6 +1869,7 @@ class _ShellSnapshot:
             _join_aliases(self, other),
             _join_files(self.files, other.files),
             shell_input,
+            guesses,
         )
 
     def drop_last_word(self) -> _ShellSnapshot:
@@ -1844,8 +1880,8 @@ class _ShellSnapshot:
     def overlay(self, before: _ShellSnapshot, after: _ShellSnapshot) -> _ShellSnapshot:
         """This state with what another path of the shell changed, going from `before` to `after`, in place of its own
         values, so a join with it leaves the values that path changed known only when the line runs."""
-        moved = (after.cwd, after.cwd_candidates) != (before.cwd, before.cwd_candidates)
-        cwd, candidates = (after.cwd, after.cwd_candidates) if moved else (self.cwd, self.cwd_candidates)
+        moved = _read_folders(after) != _read_folders(before)
+        cwd, candidates, guesses = _read_folders(after if moved else self)
         variables = _overlay_changes(self.variables, before.variables, after.variables)
         functions = _overlay_changes(self.functions, before.functions, after.functions)
         aliases = _overlay_changes(self.aliases, before.aliases, after.aliases)
@@ -1853,7 +1889,7 @@ class _ShellSnapshot:
         shell_input = after.shell_input if after.shell_input != before.shell_input else self.shell_input
 
         return _ShellSnapshot(
-            cwd, variables, functions, self.positional.copy(), candidates, aliases, files, shell_input
+            cwd, variables, functions, self.positional.copy(), candidates, aliases, files, shell_input, guesses
         )
 
 
@@ -3075,11 +3111,19 @@ class CommandExpander:
         self._handlers.update({name: self._expand_git for name in GIT_EXECUTABLES})
         self._handlers.update({name: self._expand_gh for name in GH_EXECUTABLES})
 
-    def expand(self, text: str, cwd: str | None, environment: Mapping[str, str] | None = None) -> list[CommandCall]:
+    def expand(
+        self,
+        text: str,
+        cwd: str | None,
+        environment: Mapping[str, str] | None = None,
+        cwd_guess: str | None = None,
+    ) -> list[CommandCall]:
         """The calls a line may run, reading variables the line does not set from `environment`, the process's own
-        when none is given, so a caller can leave out values it must not show."""
+        when none is given, so a caller can leave out values it must not show; `cwd_guess` is the folder a line whose
+        folder is unknown most likely starts in, such as a terminal tab's last known one."""
         state = _ExpansionState(
             cwd=cwd,
+            cwd_guesses=(cwd_guess,) if cwd is None and cwd_guess else (),
             variables={},
             aliases={name: (value,) for name, value in self._definitions.aliases.items()},
             active_names=frozenset(),
@@ -3462,7 +3506,9 @@ class CommandExpander:
         """Read a part again from the join of its starting state and every state it reached, until that join stops
         changing; the part then leaves the last join, which holds every state it may leave. `$_` changes with nearly
         every command, so each reading starts with it known only when the line runs, a change to it alone reads the
-        part no further, and the part leaves it as any value it reached, such as a loop condition's last word."""
+        part no further, and the part leaves it as any value it reached, such as a loop condition's last word. Folder
+        guesses that still change after the second reading are dropped, so a loop such as `cd "$d"; ...; cd ..`,
+        whose guesses climb a folder with each reading, stops with none to guess."""
         calls: list[CommandCall] = []
         joined = state.take_snapshot()
 
@@ -3477,6 +3523,8 @@ class CommandExpander:
                 if following.drop_last_word() == joined.drop_last_word():
                     state.restore(following)
                     return calls
+                elif round_number > 0 and following.cwd_guesses != joined.cwd_guesses:
+                    joined = dataclasses.replace(following, cwd_guesses=())
                 else:
                     joined = following
             raise ExpansionLimitError(
@@ -4114,6 +4162,7 @@ class CommandExpander:
         options_with_argument = WRAPPER_OPTIONS_WITH_ARGUMENT[name]
         end = _find_options_end(arguments, options_with_argument)
         work_dir = state.cwd
+        work_dir_text = ""
         lookup_only = False
         program_names: list[tuple[str, str]] = []
 
@@ -4123,6 +4172,7 @@ class CommandExpander:
             lookup_only = lookup_only or (name == "command" and option in COMMAND_LOOKUP_OPTIONS)
             if option in WRAPPER_DIRECTORY_OPTIONS and name == "sudo":
                 work_dir = _option_directory(arguments, index, inline_value, work_dir)
+                work_dir_text = os.path.join(work_dir_text, inline_value or _text_at(arguments, index + 1))
             if name == EXEC_NAME and option == EXEC_PROGRAM_NAME_OPTION and index + 1 < end:
                 program_names = [(PROGRAM_NAME_VARIABLE, arguments[index + 1].text)]
         rest = arguments[_skip_option_end(arguments, end):]
@@ -4132,7 +4182,8 @@ class CommandExpander:
         if lookup_only or not rest:
             return []
         else:
-            child = dataclasses.replace(state, cwd=work_dir)
+            guesses = () if work_dir else state.guess_folders(work_dir_text)
+            child = dataclasses.replace(state, cwd=work_dir, cwd_guesses=guesses)
             finds_functions = name in FUNCTION_WRAPPERS
             calls = self._expand_arguments(rest, [*assignments, *program_names], stdin_texts, child, finds_functions)
 
@@ -4161,6 +4212,7 @@ class CommandExpander:
     ) -> list[CommandCall]:
         end = _find_options_end(arguments, ENV_ALL_OPTIONS_WITH_ARGUMENT, ENV_IGNORE_ENVIRONMENT)
         work_dir = state.cwd
+        work_dir_text = ""
         split_text = ""
         split_dynamic = False
 
@@ -4170,6 +4222,7 @@ class CommandExpander:
 
             if option in ENV_DIRECTORY_OPTIONS:
                 work_dir = _option_directory(arguments, index, inline_value, work_dir)
+                work_dir_text = os.path.join(work_dir_text, inline_value or _text_at(arguments, index + 1))
             elif option in ENV_SPLIT_OPTIONS:
                 source = index if inline_value else index + 1
                 split_text = inline_value or _text_at(arguments, index + 1)
@@ -4182,7 +4235,13 @@ class CommandExpander:
         count = _count_leading_assignments([word.text for word in words])
         given = [*assignments, *(_split_assignment(word.text) for word in words[:count])]
         variables = {**state.variables, **state.command_variables, **dict(map(_split_assigned_argument, words[:count]))}
-        child = dataclasses.replace(state, cwd=work_dir, variables=variables, command_variables={})
+        child = dataclasses.replace(
+            state,
+            cwd=work_dir,
+            cwd_guesses=() if work_dir else state.guess_folders(work_dir_text),
+            variables=variables,
+            command_variables={},
+        )
 
         if words[count:]:
             return self._expand_arguments(words[count:], given, stdin_texts, child, False)
@@ -4622,9 +4681,11 @@ class CommandExpander:
         call = self._make_call(arguments, assignments, state)
 
         if not targets:
-            state.cwd, state.cwd_candidates = str(Path.home()), ()
-        elif targets[0].dynamic or targets[0].text == CD_PREVIOUS_DIRECTORY:
-            state.cwd, state.cwd_candidates = None, ()
+            state.move_into(str(Path.home()))
+        elif targets[0].text == CD_PREVIOUS_DIRECTORY:
+            state.forget_folder()
+        elif targets[0].dynamic:
+            state.move_out_of_sight(targets[0].text)
         else:
             state.move_into(targets[0].text)
         return [call]
@@ -4770,7 +4831,11 @@ class CommandExpander:
 
     def _expand_git_nested(self, git_command: GitCommand, state: _ExpansionState) -> list[CommandCall]:
         arguments = git_command.arguments
-        child = dataclasses.replace(state, cwd=git_command.work_dir)
+        child = dataclasses.replace(
+            state,
+            cwd=git_command.work_dir,
+            cwd_guesses=() if git_command.work_dir else state.guess_folders(git_command.work_dir_text),
+        )
 
         if git_command.subcommand == "submodule" and "foreach" in arguments:
             command_words = arguments[arguments.index("foreach") + 1:]
@@ -5324,6 +5389,7 @@ class CommandExpander:
             dynamic_words=dynamic_words,
             forwarded_words=frozenset(index for index, argument in enumerate(arguments) if argument.forwarded),
             cwd_candidates=state.cwd_candidates if state.cwd is None else (),
+            cwd_guesses=() if _list_folders(state) else state.cwd_guesses,
         )
 
     def _check_expansion_budget(self) -> None:
@@ -5470,6 +5536,7 @@ def _parse_git_options(argv: list[str], cwd: str | None) -> GitCommand | None:
     """An empty `-C` keeps the folder Git runs in, as git(1) documents (Git-side review, 2026-12-01)."""
     index = 1
     work_dir = cwd
+    work_dir_text = ""
     global_options: list[str] = []
     config_values: dict[str, str] = {}
 
@@ -5479,6 +5546,7 @@ def _parse_git_options(argv: list[str], cwd: str | None) -> GitCommand | None:
 
         if option == "-C":
             work_dir = join_directory(work_dir, value) if value else work_dir
+            work_dir_text = os.path.join(work_dir_text, value)
             index += 2
         elif option == "-c":
             key, _, config_value = value.partition("=")
@@ -5492,7 +5560,7 @@ def _parse_git_options(argv: list[str], cwd: str | None) -> GitCommand | None:
             global_options.append(option)
             index += 1
     if index < len(argv):
-        return GitCommand(argv[index], argv[index + 1:], global_options, config_values, work_dir, index)
+        return GitCommand(argv[index], argv[index + 1 :], global_options, config_values, work_dir, index, work_dir_text)
     else:
         return None
 
@@ -5503,13 +5571,15 @@ def expand_shell_command(
     config_directory: Path,
     environment: Mapping[str, str] | None = None,
     read_file: Callable[[str], str | None] | None = None,
+    cwd_guess: str | None = None,
 ) -> list[CommandCall]:
     """The calls a command line may run, with the user's shell aliases and functions and git aliases followed, reading
-    each script it runs with `read_file` (`read_text_file` when none is given)."""
+    each script it runs with `read_file` (`read_text_file` when none is given), and with `cwd_guess` as the folder a
+    line whose folder is unknown most likely starts in."""
     definitions = load_shell_definitions(config_directory)
     expander = CommandExpander(definitions, read_git_alias, read_gh_alias, read_file or read_text_file)
 
-    return expander.expand(command, cwd, environment)
+    return expander.expand(command, cwd, environment, cwd_guess)
 
 
 def _list_either_sed_file_indices(arguments: list[str]) -> list[int]:
@@ -6152,6 +6222,20 @@ def _read_variable(name: str, state: _ExpansionState) -> _Argument | None:
         return _make_configured_argument(state.environment.get(name))
 
 
+def find_literal_folder(path: str, folder: str | None) -> str | None:
+    """The folder that the literal part of a path, before its first part known only when the line runs, names: from
+    `folder` for a relative path, and None when that folder is unknown."""
+    literal = os.path.expanduser(path.split(UNKNOWN_TEXT_START, 1)[0])
+    parent = literal.rpartition(os.sep)[0]
+
+    if os.path.isabs(literal):
+        return parent or os.sep
+    elif folder is not None:
+        return os.path.normpath(os.path.join(folder, parent)) if parent else folder
+    else:
+        return None
+
+
 def join_directory(base: str | None, path: str) -> str | None:
     expanded = os.path.expanduser(path)
 
@@ -6687,18 +6771,31 @@ def _list_folders(state: _ShellSnapshot | _ExpansionState) -> tuple[str, ...]:
     return (state.cwd,) if state.cwd is not None else state.cwd_candidates
 
 
-def _join_folders(first: _ShellSnapshot, second: _ShellSnapshot) -> tuple[str | None, tuple[str, ...]]:
+def _list_guessed_folders(state: _ShellSnapshot | _ExpansionState) -> tuple[str, ...]:
+    """The folders the shell may be in, or else those it most likely is in."""
+    return _list_folders(state) or state.cwd_guesses
+
+
+def _read_folders(state: _ShellSnapshot) -> tuple[str | None, tuple[str, ...], tuple[str, ...]]:
+    return state.cwd, state.cwd_candidates, state.cwd_guesses
+
+
+def _join_folders(first: _ShellSnapshot, second: _ShellSnapshot) -> tuple[str | None, tuple[str, ...], tuple[str, ...]]:
     """The folders either state may be in, one folder when they agree; a state whose folder is unknown, or more than
-    MAX_FOLDER_CANDIDATES folders, leave it unknown."""
+    MAX_FOLDER_CANDIDATES folders, leave it unknown, guessed to be any folder either state may be in or guesses; a
+    state with nothing to guess, or more than MAX_FOLDER_CANDIDATES guesses, leave none."""
     sides = [_list_folders(first), _list_folders(second)]
     folders = tuple(dict.fromkeys(folder for side in sides for folder in side))
+    guessed = [_list_guessed_folders(first), _list_guessed_folders(second)]
+    guesses = tuple(dict.fromkeys(folder for side in guessed for folder in side))
+    is_guessed = all(guessed) and len(guesses) <= MAX_FOLDER_CANDIDATES
 
     if not all(sides) or len(folders) > MAX_FOLDER_CANDIDATES:
-        return None, ()
+        return None, (), guesses if is_guessed else ()
     elif len(folders) == 1:
-        return folders[0], ()
+        return folders[0], (), ()
     else:
-        return None, folders
+        return None, folders, ()
 
 
 def _place_in_each_folder(call: CommandCall) -> list[CommandCall]:
