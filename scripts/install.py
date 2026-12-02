@@ -2,7 +2,7 @@
 """install.py — install or refresh the Claude Code and Codex setup from this repository.
 
 Usage:
-    install.py [--apply | --check] [--prune] [--allow-dirty] [--first-merge {keep-local,use-repository}]
+    install.py [--apply | --check[=json]] [--prune] [--allow-dirty] [--first-merge {keep-local,use-repository}]
                [--from-upstream [--revision COMMIT]] [--checkout PATH]
     install.py --remove-codex-hooks [--apply]
 
@@ -51,7 +51,11 @@ that is not committed, pushed, or pulled, repository changes not installed
 here, settings and files only this computer has, and our Codex lines that
 Codex will not run as tested (untrusted, changed, or turned off lines, an
 untested Codex version, a login shell that gets in the way). The
-session-start hook config-sync-hook.py runs it.
+session-start hook config-sync-hook.py runs it. Its text, with the hook
+counts per AI tool after it, is for people and may change; programs that
+judge the result, such as the laptop's settings-install job, read
+--check=json instead: {"differences": [{"kind": ..., "text": ...}]}, one entry
+per difference, with the kinds DifferenceKind lists, and the same exit code.
 
 Plugins named in settings.json and codex/settings.json are installed with
 the claude and codex commands. Sign-ins stay manual and are listed at the end.
@@ -402,6 +406,12 @@ NOT_INSTALLED_SECTION = "Repository changes not installed here"
 CODEX_HOOKS_SECTION = "Codex check lines that do not run as tested until you act"
 LOCAL_ONLY_SECTION = "Only on this computer (bring into the repository, or list as per-computer in install.py)"
 IN_SYNC_MESSAGE = "This computer matches the repository."
+CHECK_TEXT = "text"
+CHECK_JSON = "json"
+CHECK_FORMATS = (CHECK_TEXT, CHECK_JSON)
+DIFFERENCES_KEY = "differences"
+KIND_KEY = "kind"
+TEXT_KEY = "text"
 COVERAGE_FILE = "tool-coverage.json"
 COVERAGE_HEADING = f"Hook checks per AI tool ({COVERAGE_FILE}; applied means a test passed in that tool)"
 COVERAGE_UNREADABLE = f"{COVERAGE_FILE} could not be read, so these counts are unknown"
@@ -481,6 +491,37 @@ class Options:
     checkout: Path | None = None
     revision: str = ""
     remove_codex_hooks: bool = False
+    json_output: bool = False
+
+
+class DifferenceKind(str, Enum):
+    """What --check=json calls each difference; programs judge by these names, so renaming one breaks them."""
+
+    UNCOMMITTED = "uncommitted"
+    UNPUSHED = "unpushed"
+    UNPULLED = "unpulled"
+    NO_UPSTREAM = "no-upstream"
+    NOT_INSTALLED = "not-installed"
+    CODEX_HOOKS = "codex-hooks"
+    LOCAL_ONLY = "local-only"
+
+
+@dataclass(frozen=True)
+class Difference:
+    kind: DifferenceKind
+    text: str
+
+
+KIND_HEADINGS: Dict[DifferenceKind, str] = {
+    DifferenceKind.UNCOMMITTED: CHECKOUT_SECTION,
+    DifferenceKind.UNPUSHED: CHECKOUT_SECTION,
+    DifferenceKind.UNPULLED: CHECKOUT_SECTION,
+    DifferenceKind.NO_UPSTREAM: CHECKOUT_SECTION,
+    DifferenceKind.NOT_INSTALLED: NOT_INSTALLED_SECTION,
+    DifferenceKind.CODEX_HOOKS: CODEX_HOOKS_SECTION,
+    DifferenceKind.LOCAL_ONLY: LOCAL_ONLY_SECTION,
+}
+INSTALLER_KINDS = (DifferenceKind.NOT_INSTALLED, DifferenceKind.CODEX_HOOKS, DifferenceKind.LOCAL_ONLY)
 
 
 @dataclass(frozen=True)
@@ -1700,7 +1741,7 @@ def find_base_copy(root: Path, destination: Path) -> Path:
     return root / STATE_DIRECTORY / BASE_DIRECTORY / destination.name
 
 
-def find_checkout_differences(run: Runner, repository_root: Path, now: float) -> List[str]:
+def find_checkout_differences(run: Runner, repository_root: Path, now: float) -> List[Difference]:
     """List work in the checkout that is not committed, pushed, or pulled, fetching at most once an hour."""
     repository = str(repository_root)
 
@@ -1716,30 +1757,32 @@ def fetch_if_stale(run: Runner, repository: str, now: float) -> None:
         run(["git", "-C", repository, "fetch", "--quiet"])
 
 
-def list_uncommitted_work(run: Runner, repository: str) -> List[str]:
+def list_uncommitted_work(run: Runner, repository: str) -> List[Difference]:
     changed = run(["git", "-C", repository, "status", "--porcelain"]).stdout.splitlines()
 
     if changed:
-        return [f"{repository} has uncommitted changes"]
+        return [Difference(DifferenceKind.UNCOMMITTED, f"{repository} has uncommitted changes")]
     else:
         return []
 
 
-def list_unsynchronized_commits(run: Runner, repository: str) -> List[str]:
+def list_unsynchronized_commits(run: Runner, repository: str) -> List[Difference]:
     result = run(["git", "-C", repository, "rev-list", "--left-right", "--count", "HEAD...@{upstream}"])
     counts = result.stdout.split()
 
     if result.returncode != 0 or len(counts) != 2:
-        return [f"{repository} has no upstream branch to compare with"]
+        return [Difference(DifferenceKind.NO_UPSTREAM, f"{repository} has no upstream branch to compare with")]
     else:
         ahead, behind = (int(count) for count in counts)
-        messages = []
+        differences = []
 
         if ahead:
-            messages.append(f"{ahead} commits in {repository} are not pushed")
+            differences.append(Difference(DifferenceKind.UNPUSHED, f"{ahead} commits in {repository} are not pushed"))
         if behind:
-            messages.append(f"{behind} commits on the remote are not pulled into {repository}")
-        return messages
+            differences.append(
+                Difference(DifferenceKind.UNPULLED, f"{behind} commits on the remote are not pulled into {repository}"),
+            )
+        return differences
 
 
 def read_checkout_record(claude_home: Path) -> Path | None:
@@ -2927,8 +2970,10 @@ def parse_options(arguments: Sequence[str]) -> Options:
     mode.add_argument(APPLY_FLAG, action="store_true", help="write the changes (default: only show them)")
     mode.add_argument(
         "--check",
-        action="store_true",
-        help="list differences in both directions quickly, write nothing, and exit 7 when there are any",
+        nargs="?",
+        const=CHECK_TEXT,
+        choices=CHECK_FORMATS,
+        help="list differences in both directions quickly, write nothing, and exit 7 when there are any; --check=json prints them as JSON for programs instead of the report for people",
     )
     parser.add_argument(
         PRUNE_FLAG,
@@ -2969,11 +3014,12 @@ def parse_options(arguments: Sequence[str]) -> Options:
         prune=parsed.prune,
         allow_dirty=parsed.allow_dirty,
         first_merge=parsed.first_merge or "",
-        check=parsed.check,
+        check=parsed.check is not None,
         from_upstream=parsed.from_upstream,
         checkout=parsed.checkout,
         revision=parsed.revision,
         remove_codex_hooks=parsed.remove_codex_hooks,
+        json_output=parsed.check == CHECK_JSON,
     )
 
 
@@ -3056,12 +3102,32 @@ def run_check(platform_paths: Platform, options: Options) -> int:
     check_registered_entries(REPOSITORY_ROOT)
     checkout = find_checkout_differences(run_command, REPOSITORY_ROOT, time.time())
     installer = Installer(platform_paths, options, run_command, shutil.which)
-    sections = {CHECKOUT_SECTION: checkout, **installer.check()}
-    found = {heading: lines for heading, lines in sections.items() if lines}
+    differences = [*checkout, *list_installer_differences(installer.check())]
 
-    print_check_report(found)
-    print_hook_coverage([(summary, []) for summary, _ in installer.list_hook_coverage()])
-    return EXIT_DIFFERENCES_FOUND if found else 0
+    if options.json_output:
+        print_check_json(differences)
+    else:
+        print_check_report(group_differences(differences))
+        print_hook_coverage([(summary, []) for summary, _ in installer.list_hook_coverage()])
+    return EXIT_DIFFERENCES_FOUND if differences else 0
+
+
+def list_installer_differences(sections: Mapping[str, Sequence[str]]) -> List[Difference]:
+    return [Difference(kind, line) for kind in INSTALLER_KINDS for line in sections[KIND_HEADINGS[kind]]]
+
+
+def group_differences(differences: Sequence[Difference]) -> Dict[str, List[str]]:
+    sections: Dict[str, List[str]] = {}
+
+    for difference in differences:
+        sections.setdefault(KIND_HEADINGS[difference.kind], []).append(difference.text)
+    return sections
+
+
+def print_check_json(differences: Sequence[Difference]) -> None:
+    entries = [{KIND_KEY: difference.kind.value, TEXT_KEY: difference.text} for difference in differences]
+
+    print(json.dumps({DIFFERENCES_KEY: entries}, ensure_ascii=False))
 
 
 def print_check_report(sections: Mapping[str, Sequence[str]]) -> None:
