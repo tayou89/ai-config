@@ -9,6 +9,8 @@ need no network.
 
 from __future__ import annotations
 
+import ast
+import dataclasses
 import importlib.util
 import io
 import json
@@ -20,9 +22,10 @@ import subprocess
 import sys
 import tempfile
 import unittest
+from collections.abc import Callable
 from contextlib import redirect_stderr, redirect_stdout
 from pathlib import Path, PurePosixPath, PureWindowsPath
-from typing import List, Sequence
+from typing import Any, List, Sequence
 from unittest import mock
 
 
@@ -49,6 +52,95 @@ PASEO_COMMAND = 'if [ -n "$PASEO_TERMINAL_ID" ]; then "${PASEO_HOOK_CLI:-paseo}"
 LOCAL_HOOK_COMMAND = "echo hook added on this computer"
 DROPPED_HOOK_COMMAND = 'python3 "$HOME/.claude/scripts/retired-hook.py"'
 OLD_COMMIT = "0123abc"
+TESTED_CODEX_VERSION = "0.163.0"
+CODEX_ENVIRONMENT = "codex-macos"
+OLD_CODEX_COMMAND = 'python3 "$HOME/.claude/scripts/reply-language-hook.py" --tool codex --older-form'
+LATE_COMMAND = "echo a line another app wrote meanwhile"
+CLAUDE_HOME_TEXT = "$HOME/.claude"
+PASEO_CODEX_GROUP = {
+    "matcher": "",
+    "hooks": [
+        {
+            "type": "command",
+            "command": 'if [ -n "$PASEO_TERMINAL_ID" ]; then "${PASEO_HOOK_CLI:-paseo}" hooks codex Stop; fi',
+            "commandWindows": "paseo hooks codex Stop",
+        }
+    ],
+}
+APPLIED_CODEX_HOOKS: dict[str, list[dict[str, Any]]] = {
+    "shell-guard.git-refusals": [{"event": "PreToolUse", "tools": ["Bash"]}],
+    "bypass-guard.observe": [{"event": "PreToolUse"}],
+    "notes-place.refuse-wrong-place": [{"event": "PreToolUse", "tools": ["apply_patch", "Bash"]}],
+    "reply-language.closing": [{"event": "Stop"}],
+}
+# Codex 0.163.0's app server (hooks/list) gave these hashes for these lines on 2026-12-01, in an isolated CODEX_HOME.
+CODEX_HASH_VECTORS = [
+    (
+        "PreToolUse",
+        {
+            "matcher": "Bash|apply_patch",
+            "hooks": [
+                {"type": "command", "command": 'python3 "$HOME/.claude/scripts/a.py" --tool codex', "timeout": 30}
+            ],
+        },
+        "sha256:3c750294412d88a29e898522617c12d34504d83f93a70dc19f7e1de62773a3d4",
+    ),
+    (
+        "PreToolUse",
+        {
+            "hooks": [
+                {
+                    "type": "command",
+                    "command": "python3 /x/b.py --tool codex || { echo 'The b.py check could not run, so Codex refuses this call; tell the user.' >&2; exit 2; }",
+                }
+            ]
+        },
+        "sha256:1d6d47096ab2707bfb9a9b9ac4656f22ff862de78dfe44f313d9b261d4c924c0",
+    ),
+    (
+        "PostToolUse",
+        {"matcher": "^Bash$", "hooks": [{"type": "command", "command": "python3 /x/g.py", "timeout": 5}]},
+        "sha256:ed4113e6a1af5a1b43391b5d65532a49cb51110eff5539bea7b35f0c737d5fe9",
+    ),
+    (
+        "SessionStart",
+        {
+            "hooks": [
+                {
+                    "type": "command",
+                    "command": "python3 /x/d.py",
+                    "timeout": 10,
+                    "statusMessage": "checking",
+                    "additionalContextLimit": 2500,
+                }
+            ]
+        },
+        "sha256:ea11a28be16fb7a8bb74f51ab8199818848d945e4b78a7cfe9b02c32d7075ca5",
+    ),
+    (
+        "SessionStart",
+        {
+            "matcher": "startup",
+            "hooks": [
+                {"type": "command", "command": 'python3 /x/e.py "한글 \\"따옴표\\""', "additionalContextLimit": 3000}
+            ],
+        },
+        "sha256:dbe3dd7031c737b985d16b615fdf584a0ac6a725a48bfedb3f15402a914a264f",
+    ),
+    (
+        "UserPromptSubmit",
+        {"hooks": [{"type": "command", "command": "python3 /x/f.py", "timeout": 10, "async": False}]},
+        "sha256:646ce6949b9ef596ba444890c544512ac1b9ed7fa943d1f5194598b6e5657a31",
+    ),
+    (
+        "Stop",
+        {
+            "matcher": "",
+            "hooks": [{"type": "command", "command": "REPLY_LANGUAGE=ko python3 /x/c.py --tool codex", "timeout": 10}],
+        },
+        "sha256:70ba53460482272eb049154bf2436ffced8bd0d1e6efaa9a7183cda7fba2f372",
+    ),
+]
 SPECIFICATION = importlib.util.spec_from_file_location("install", INSTALL_SCRIPT)
 install = importlib.util.module_from_spec(SPECIFICATION)
 sys.modules[SPECIFICATION.name] = install
@@ -68,6 +160,11 @@ class StubCommands:
         plugins = [plugin for plugin, enabled in repository_settings.get("enabledPlugins", {}).items() if enabled]
 
         self.calls: List[List[str]] = []
+        self.codex_version = TESTED_CODEX_VERSION
+        self.shell_exit: int | None = install.CODEX_BLOCKING_EXIT
+        self.shell_output = install.LOGIN_SHELL_PROBE_ANSWER
+        self.shell_errors = f"{install.LOGIN_SHELL_PROBE_REASON}\n"
+        self.shell_timeout: float | None = None
         self.git_config: dict = {}
         self.excludes_file: str | None = None
         self.unignored: set = set()
@@ -77,7 +174,7 @@ class StubCommands:
         self._plugins = [{"id": plugin, "scope": "user"} for plugin in plugins]
         self._codex_plugins = "\n".join(f"{plugin}  installed, enabled  1.0" for plugin in codex_settings["plugins"])
 
-    def run(self, arguments: Sequence[str]) -> "subprocess.CompletedProcess[str]":
+    def run(self, arguments: Sequence[str], timeout: float | None = None) -> "subprocess.CompletedProcess[str]":
         command = list(arguments)
 
         self.calls.append(command)
@@ -87,6 +184,10 @@ class StubCommands:
             return self._answer(json.dumps(self._plugins))
         elif command[:3] == ["codex", "plugin", "list"]:
             return self._answer(self._codex_plugins)
+        elif command == ["codex", install.VERSION_OPTION]:
+            return self._answer(f"codex-cli {self.codex_version}")
+        elif command[1:] == [install.LOGIN_SHELL_OPTION, install.LOGIN_SHELL_PROBE]:
+            return self._answer_login_shell(command, timeout)
         elif command[:4] == ["codex", "plugin", "marketplace", "add"]:
             self._record_codex_marketplace(command[4])
             return self._answer("")
@@ -122,9 +223,25 @@ class StubCommands:
     def _answer(self, stdout: str) -> "subprocess.CompletedProcess[str]":
         return subprocess.CompletedProcess([], 0, stdout=stdout, stderr="")
 
+    def _answer_login_shell(self, command: list[str], timeout: float | None) -> subprocess.CompletedProcess[str]:
+        """A shell_exit of None stands for a login shell that never answers."""
+        self.shell_timeout = timeout
+        if self.shell_exit is None:
+            raise subprocess.TimeoutExpired(command, timeout or 0)
+        else:
+            return subprocess.CompletedProcess([], self.shell_exit, stdout=self.shell_output, stderr=self.shell_errors)
+
 
 def find_any_command(command: str) -> str:
     return f"/usr/bin/{command}"
+
+
+def list_check_sections(platform: Any, commands: StubCommands) -> dict[str, Any]:
+    """What --check would list, by section, with every command answered by `commands`."""
+    options = install.Options(apply=False, prune=False, allow_dirty=True, first_merge="", check=True)
+    sections: dict[str, Any] = install.Installer(platform, options, commands.run, find_any_command).check()
+
+    return sections
 
 
 def list_shebang_scripts(root: Path) -> List[Path]:
@@ -212,6 +329,52 @@ def read_repository_settings() -> dict:
 
 def read_repository_hooks() -> dict:
     return read_repository_settings()["hooks"]
+
+
+def find_commands_but_codex(command: str) -> str | None:
+    return None if command == "codex" else find_any_command(command)
+
+
+def make_applied_coverage(applied: dict[str, list[dict[str, Any]]] = APPLIED_CODEX_HOOKS) -> dict[str, Any]:
+    """The coverage table with only the named checks applied in Codex on macOS, as a passing live test would leave them,
+    whatever the repository's table applies there now, so these tests keep their meaning as live tests apply more."""
+    coverage: dict[str, Any] = json.loads((REPOSITORY_ROOT / install.COVERAGE_FILE).read_text(encoding="utf-8"))
+
+    for feature in coverage["features"]:
+        others = [row for row in feature["rows"] if row["environment"] != CODEX_ENVIRONMENT]
+        hooks = applied.get(feature["id"])
+        row = {
+            "environment": CODEX_ENVIRONMENT,
+            "path": install.ANY_PATH,
+            "status": install.MISSING_STATUS,
+            "reason": "Not applied in this test.",
+        }
+        tested = {"path": "a tested Codex path", "status": install.APPLIED_STATUS, "hooks": hooks}
+        evidence = {"evidence": {"kind": "live", "version": TESTED_CODEX_VERSION}}
+
+        feature["rows"] = [*others, {**row, **tested, **evidence} if hooks else row]
+    return coverage
+
+
+def write_codex_hooks(platform: Any, hooks: dict[str, Any]) -> None:
+    path = platform.codex_home / "hooks.json"
+
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(json.dumps({"hooks": hooks}, indent=2), encoding="utf-8")
+
+
+def read_codex_hooks(platform: Any) -> dict[str, Any]:
+    hooks: dict[str, Any] = json.loads((platform.codex_home / "hooks.json").read_text(encoding="utf-8"))["hooks"]
+
+    return hooks
+
+
+def make_trust_table(platform: Any, event: str, index: int, group: dict[str, Any] | None, enabled: bool = True) -> str:
+    """The table Codex writes to config.toml for a line the user trusted (group) or only switched on or off (None)."""
+    key = install.make_codex_hook_key(platform.codex_home.resolve() / "hooks.json", event, index)
+    trusted = "" if group is None else f'trusted_hash = "{install.make_codex_hook_hash(event, group)}"\n'
+
+    return f'\n[hooks.state."{key}"]\nenabled = {str(enabled).lower()}\n{trusted}'
 
 
 class DetectPlatformTest(unittest.TestCase):
@@ -729,7 +892,7 @@ class CheckoutDifferencesTest(unittest.TestCase):
         self.assertEqual(len(install.find_checkout_differences(self._make_runner(answers, 128), Path("/repo"), 0.0)), 1)
 
     def _make_runner(self, answers: dict, rev_list_code: int):
-        def run(arguments: Sequence[str]) -> subprocess.CompletedProcess[str]:
+        def run(arguments: Sequence[str], timeout: float | None = None) -> subprocess.CompletedProcess[str]:
             command = arguments[3] if len(arguments) > 3 else ""
             code = rev_list_code if command == "rev-list" else 0
 
@@ -759,6 +922,30 @@ class RegistrationTest(unittest.TestCase):
                 (root / "scripts" / cache).mkdir(parents=True)
             install.check_registered_entries(root)
 
+    def test_each_script_is_installed_after_the_scripts_it_imports(self) -> None:
+        order = list(install.RUNTIME_SCRIPTS)
+        late = [
+            f"{script} imports {imported}"
+            for script in order
+            for imported in list_imported_scripts(REPOSITORY_ROOT / "scripts" / script, set(order))
+            if order.index(imported) > order.index(script)
+        ]
+
+        self.assertEqual(late, [])
+
+
+def list_imported_scripts(script: Path, scripts: set[str]) -> list[str]:
+    """The scripts among `scripts` that a Python script imports from beside it by an import statement; a script
+    loaded by its path, as a hyphenated name must be, is not seen, and none in scripts/ loads another so."""
+    if script.suffix == ".py":
+        tree = ast.parse(script.read_text(encoding="utf-8"))
+        modules = [alias.name for node in ast.walk(tree) if isinstance(node, ast.Import) for alias in node.names]
+        modules += [node.module for node in ast.walk(tree) if isinstance(node, ast.ImportFrom) and node.module]
+
+        return [f"{module}.py" for module in modules if f"{module}.py" in scripts]
+    else:
+        return []
+
 
 class ScriptModeTest(unittest.TestCase):
     def test_every_script_with_a_shebang_is_executable(self):
@@ -786,11 +973,67 @@ class CopyIntoPlaceTest(unittest.TestCase):
             self.assertEqual([path.name for path in destination.parent.iterdir()], ["hook.py"])
 
 
+class WriteTextTest(unittest.TestCase):
+    def test_writing_keeps_a_link_and_the_file_permissions(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            target = Path(directory) / "target.json"
+            link = Path(directory) / "link.json"
+
+            target.write_text("old\n", encoding="utf-8")
+            target.chmod(0o640)
+            link.symlink_to(target)
+            install.write_text(link, "new\n")
+            self.assertTrue(link.is_symlink())
+            self.assertEqual(target.read_text(encoding="utf-8"), "new\n")
+            self.assertEqual(stat.S_IMODE(target.stat().st_mode), 0o640)
+            self.assertEqual(sorted(path.name for path in Path(directory).iterdir()), ["link.json", "target.json"])
+
+    def test_a_new_file_gets_the_usual_permissions(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "folder" / "new.json"
+            mask = os.umask(0)
+
+            os.umask(mask)
+            install.write_text(path, "new\n")
+            self.assertEqual(stat.S_IMODE(path.stat().st_mode), 0o666 & ~mask)
+
+    def test_a_file_changed_before_the_rename_keeps_the_change(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "hooks.json"
+
+            path.write_text("changed\n", encoding="utf-8")
+            self.assertFalse(install.write_text_if_unchanged(path, "ours\n", "read\n"))
+            self.assertEqual(path.read_text(encoding="utf-8"), "changed\n")
+            self.assertEqual([entry.name for entry in Path(directory).iterdir()], ["hooks.json"])
+
+
+class LoginShellProbeTest(unittest.TestCase):
+    """The probe as a real shell runs it, behind a startup that may get in the way."""
+
+    def test_a_startup_that_prints_or_drops_an_answer_or_a_reason_fails_it(self) -> None:
+        options = install.Options(apply=False, prune=False, allow_dirty=True, first_merge="")
+        cases = {"": True, "exec >/dev/null": False, "exec 2>/dev/null": False, "echo Welcome back": False}
+
+        for startup, works in cases.items():
+            with self.subTest(startup=startup), tempfile.TemporaryDirectory() as directory:
+                shell = Path(directory) / "shell"
+                platform = dataclasses.replace(make_test_platform(Path(directory)), login_shell=str(shell))
+                installer = install.Installer(platform, options, install.run_command, find_any_command)
+
+                shell.write_text(f'#!/bin/sh\n{startup}\nexec /bin/sh -c "$2"\n', encoding="utf-8")
+                shell.chmod(0o755)
+                self.assertEqual(installer._list_login_shell_problems() == [], works)
+
+
 class InstallerTest(unittest.TestCase):
     def setUp(self):
         self._directory = tempfile.TemporaryDirectory()
         self._platform = make_test_platform(Path(self._directory.name))
         self._commands = StubCommands(self._platform.codex_home / "config.toml")
+        coverage_patch = mock.patch.object(install, "load_coverage", return_value=make_applied_coverage({}))
+
+        coverage_patch.start()
+        self.addCleanup(coverage_patch.stop)
 
     def tearDown(self):
         self._directory.cleanup()
@@ -984,7 +1227,10 @@ class InstallerTest(unittest.TestCase):
         self._run_installer(apply=True)
         sections = self._check()
 
-        self.assertEqual(sections, {install.NOT_INSTALLED_SECTION: [], install.LOCAL_ONLY_SECTION: []})
+        self.assertEqual(
+            sections,
+            {install.NOT_INSTALLED_SECTION: [], install.CODEX_HOOKS_SECTION: [], install.LOCAL_ONLY_SECTION: []},
+        )
 
     def test_execute_bits_alone_are_reported_and_set(self):
         self._run_installer(apply=True)
@@ -1017,7 +1263,10 @@ class InstallerTest(unittest.TestCase):
         self.assertEqual(record.read_text(encoding="utf-8"), f"{checkout}\n")
         self.assertIn(["git", "-C", str(checkout), "config", "core.hooksPath", ".githooks"], self._commands.calls)
         self.assertTrue(any("Kept the recorded checkout" in note for note in installer._notes))
-        self.assertEqual(self._check(), {install.NOT_INSTALLED_SECTION: [], install.LOCAL_ONLY_SECTION: []})
+        self.assertEqual(
+            self._check(),
+            {install.NOT_INSTALLED_SECTION: [], install.CODEX_HOOKS_SECTION: [], install.LOCAL_ONLY_SECTION: []},
+        )
 
     def test_dry_run_from_another_copy_lists_no_record_change(self):
         checkout = make_checkout(Path(self._directory.name), "checkout")
@@ -1101,6 +1350,7 @@ class InstallerTest(unittest.TestCase):
             self._check(),
             {
                 install.NOT_INSTALLED_SECTION: [],
+                install.CODEX_HOOKS_SECTION: [],
                 install.LOCAL_ONLY_SECTION: [
                     f"{settings}: hooks Orca added (2), kept by the install",
                     f"{settings}: hooks Paseo added (1), kept by the install",
@@ -1129,7 +1379,10 @@ class InstallerTest(unittest.TestCase):
         self.assertEqual(deny[-1], LOCAL_DENY_RULE)
         self.assertEqual(deny[:-1], read_repository_settings()["permissions"]["deny"])
         self.assertFalse(any("settings.json" in change for change in second._changes))
-        self.assertEqual(self._check(), {install.NOT_INSTALLED_SECTION: [], install.LOCAL_ONLY_SECTION: []})
+        self.assertEqual(
+            self._check(),
+            {install.NOT_INSTALLED_SECTION: [], install.CODEX_HOOKS_SECTION: [], install.LOCAL_ONLY_SECTION: []},
+        )
 
     def test_recorded_deny_rules_the_repository_dropped_are_removed(self):
         self._run_installer(apply=True)
@@ -1189,7 +1442,10 @@ class InstallerTest(unittest.TestCase):
         self._run_installer(apply=True)
         self.assertNotEqual(edited_hooks, repository_hooks)
         self.assertEqual(read_settings(self._platform)["hooks"], repository_hooks)
-        self.assertEqual(self._check(), {install.NOT_INSTALLED_SECTION: [], install.LOCAL_ONLY_SECTION: []})
+        self.assertEqual(
+            self._check(),
+            {install.NOT_INSTALLED_SECTION: [], install.CODEX_HOOKS_SECTION: [], install.LOCAL_ONLY_SECTION: []},
+        )
 
     def test_a_damaged_record_reads_the_history_instead(self):
         record = find_settings_record(self._platform)
@@ -1254,7 +1510,10 @@ class InstallerTest(unittest.TestCase):
         self._run_installer(apply=True)
 
         self.assertNotIn(VAULT_VARIABLE, read_settings(self._platform)["env"])
-        self.assertEqual(self._check(), {install.NOT_INSTALLED_SECTION: [], install.LOCAL_ONLY_SECTION: []})
+        self.assertEqual(
+            self._check(),
+            {install.NOT_INSTALLED_SECTION: [], install.CODEX_HOOKS_SECTION: [], install.LOCAL_ONLY_SECTION: []},
+        )
 
     def test_two_computers_keep_their_own_vault_folders(self):
         repository = json.loads((REPOSITORY_ROOT / "settings.json").read_text(encoding="utf-8"))
@@ -1281,11 +1540,8 @@ class InstallerTest(unittest.TestCase):
         self.assertFalse(any(SCHEDULED_TASKS_DIRECTORY in change for change in installer._changes))
         self.assertNotIn(SCHEDULED_TASKS_DIRECTORY, local_only)
 
-    def _check(self) -> dict:
-        options = install.Options(apply=False, prune=False, allow_dirty=True, first_merge="", check=True)
-        installer = install.Installer(self._platform, options, self._commands.run, find_any_command)
-
-        return installer.check()
+    def _check(self) -> dict[str, Any]:
+        return list_check_sections(self._platform, self._commands)
 
     def _run_installer(
         self,
@@ -1303,6 +1559,500 @@ class InstallerTest(unittest.TestCase):
         )
 
         return run_installer_on(self._platform, self._commands, options)
+
+
+class CodexHookHashTest(unittest.TestCase):
+    def test_hash_is_the_one_codex_gives(self) -> None:
+        for event, group, expected in CODEX_HASH_VECTORS:
+            with self.subTest(event=event, group=group):
+                self.assertEqual(install.make_codex_hook_hash(event, group), expected)
+
+    def test_key_names_the_file_event_and_place(self) -> None:
+        key = install.make_codex_hook_key(Path("/h/.codex/hooks.json"), "PreToolUse", 2)
+
+        self.assertEqual(key, "/h/.codex/hooks.json:pre_tool_use:2:0")
+
+    def test_states_are_read_as_codex_writes_them(self) -> None:
+        text = (
+            'model = "x"\n[hooks.state."/h/hooks.json:stop:0:0"]\nenabled = false\n\n'
+            '[hooks.state."/h/hooks.json:pre_tool_use:1:0"]\nenabled = true\ntrusted_hash = "sha256:ab"\n'
+            "[other]\nenabled = false\n"
+        )
+
+        self.assertEqual(
+            install.read_codex_hook_states(text),
+            {
+                "/h/hooks.json:stop:0:0": {"enabled": False},
+                "/h/hooks.json:pre_tool_use:1:0": {"enabled": True, "trusted_hash": "sha256:ab"},
+            },
+        )
+
+    def test_states_codex_skips_are_left_out(self) -> None:
+        for table in ['enabled = "false"\ntrusted_hash = "sha256:ab"', "enabled = 0", "trusted_hash = 5"]:
+            with self.subTest(table=table):
+                self.assertEqual(install.read_codex_hook_states(f'[hooks.state."k"]\n{table}\n'), {})
+
+    def test_single_quoted_states_are_read(self) -> None:
+        text = "[ hooks.state.' k ' ]\ntrusted_hash = 'sha256:ab'  # trusted in /hooks\n"
+
+        self.assertEqual(install.read_codex_hook_states(text), {"k": {"trusted_hash": "sha256:ab"}})
+
+    def test_states_in_another_form_are_not_guessed(self) -> None:
+        texts = [
+            'model = "x"\nhooks.state."k".trusted_hash = "sha256:ab"\n',
+            '[hooks]\nstate = { "k" = { trusted_hash = "sha256:ab" } }\n',
+            '[hooks.state]\n"k" = { trusted_hash = "sha256:ab" }\n',
+            '[hooks.state."k"]\ntrusted_hash = """sha256:ab"""\n',
+        ]
+
+        for text in texts:
+            with self.subTest(text=text):
+                self.assertIsNone(install.read_codex_hook_states(text))
+
+
+class CodexLinesTest(unittest.TestCase):
+    def setUp(self) -> None:
+        self._settings = json.loads((REPOSITORY_ROOT / "settings.json").read_text(encoding="utf-8"))
+
+    def test_lines_run_the_settings_hooks_the_codex_way(self) -> None:
+        hooks = install.make_codex_hooks(self._settings, make_applied_coverage(), CODEX_ENVIRONMENT, CLAUDE_HOME_TEXT)
+        variables = self._settings["env"]
+        shell_guard = 'python3 "$HOME/.claude/scripts/shell-guard-hook.py" --tool codex'
+        refusal = "The shell-guard-hook.py check could not run, so Codex refuses this call; tell the user."
+        reply_language = 'python3 "$HOME/.claude/scripts/reply-language-hook.py" --tool codex'
+
+        self.assertEqual(
+            [(hook.event, hook.check) for hook in hooks],
+            [
+                ("PreToolUse", "shell-guard-hook.py"),
+                ("PreToolUse", "bypass-guard-hook.py"),
+                ("PreToolUse", "notes-place-hook.py"),
+                ("Stop", "reply-language-hook.py"),
+            ],
+        )
+        self.assertEqual(
+            hooks[0].group,
+            {
+                "matcher": "Bash",
+                "hooks": [
+                    {
+                        "type": "command",
+                        "command": f"{shell_guard} || {{ echo '{refusal}' >&2; exit 2; }}",
+                        "timeout": 30,
+                    }
+                ],
+            },
+        )
+        self.assertNotIn("matcher", hooks[1].group)
+        self.assertEqual(hooks[2].group["matcher"], "Bash|apply_patch")
+        self.assertTrue(hooks[2].command.startswith(f"SKILL_GATE={variables['SKILL_GATE']} python3 "))
+        self.assertEqual(
+            hooks[3].group,
+            {
+                "hooks": [
+                    {
+                        "type": "command",
+                        "command": f"REPLY_LANGUAGE={variables['REPLY_LANGUAGE']} {reply_language}",
+                        "timeout": 10,
+                    }
+                ]
+            },
+        )
+
+    def test_session_start_keeps_its_source_matcher(self) -> None:
+        coverage = make_applied_coverage({"reply-language.reminders": [{"event": "SessionStart"}]})
+        hooks = install.make_codex_hooks(self._settings, coverage, CODEX_ENVIRONMENT, CLAUDE_HOME_TEXT)
+
+        self.assertEqual([(hook.event, hook.group.get("matcher")) for hook in hooks], [("SessionStart", "compact")])
+
+    def test_an_applied_check_settings_json_does_not_run_stops_the_install(self) -> None:
+        coverage = make_applied_coverage(
+            {"shell-guard.git-refusals": [{"event": "PermissionRequest", "tools": ["Bash"]}]}
+        )
+
+        with self.assertRaises(install.InstallError):
+            install.make_codex_hooks(self._settings, coverage, CODEX_ENVIRONMENT, CLAUDE_HOME_TEXT)
+
+    def test_untested_environment_gets_no_lines(self) -> None:
+        coverage = make_applied_coverage()
+
+        self.assertEqual(install.make_codex_hooks(self._settings, coverage, "codex-linux", CLAUDE_HOME_TEXT), [])
+
+    def test_a_moved_claude_folder_is_named_by_its_path_inside_the_double_quotes(self) -> None:
+        home = Path("/Users/someone")
+        platform = install.detect_platform({"HOME": str(home), "CLAUDE_CONFIG_DIR": '/tmp/a "b" $c'}, "Darwin")
+        usual = install.detect_platform({"HOME": str(home)}, "Darwin")
+
+        self.assertEqual(install.make_claude_home_text(usual), CLAUDE_HOME_TEXT)
+        self.assertEqual(install.make_claude_home_text(platform), '/tmp/a \\"b\\" \\$c')
+
+
+class CodexHooksInstallTest(unittest.TestCase):
+    """Our Codex lines next to other apps' lines and their trust, as Codex 0.163.0 keeps them."""
+
+    def setUp(self) -> None:
+        self._directory = tempfile.TemporaryDirectory()
+        self._platform = make_test_platform(Path(self._directory.name))
+        self._commands = StubCommands(self._platform.codex_home / "config.toml")
+        self._config = self._platform.codex_home / "config.toml"
+        self._hooks_file = self._platform.codex_home / "hooks.json"
+        self._other_hooks = {
+            "PreToolUse": [make_hook_group(ORCA_COMMAND)],
+            "Stop": [make_hook_group(ORCA_COMMAND), PASEO_CODEX_GROUP],
+        }
+        coverage_patch = mock.patch.object(install, "load_coverage", return_value=make_applied_coverage())
+
+        coverage_patch.start()
+        self.addCleanup(coverage_patch.stop)
+        self.addCleanup(self._directory.cleanup)
+        write_codex_hooks(self._platform, self._other_hooks)
+        self._config.write_text(
+            make_trust_table(self._platform, "PreToolUse", 0, self._other_hooks["PreToolUse"][0])
+            + make_trust_table(self._platform, "Stop", 0, self._other_hooks["Stop"][0], enabled=False),
+            encoding="utf-8",
+        )
+        self._other_states = self._read_states()
+        self._ours = install.make_codex_hooks(
+            json.loads((REPOSITORY_ROOT / "settings.json").read_text(encoding="utf-8")),
+            make_applied_coverage(),
+            CODEX_ENVIRONMENT,
+            CLAUDE_HOME_TEXT,
+        )
+
+    def test_lines_follow_other_apps_and_leave_their_trust_alone(self) -> None:
+        self._run()
+        second = self._run()
+        hooks = read_codex_hooks(self._platform)
+
+        self.assertEqual(hooks["PreToolUse"], [*self._other_hooks["PreToolUse"], *self._our_groups("PreToolUse")])
+        self.assertEqual(hooks["Stop"], [*self._other_hooks["Stop"], *self._our_groups("Stop")])
+        self.assertEqual(self._read_states(), self._other_states)
+        self.assertFalse(any("hooks.json" in change for change in second._changes))
+
+    def test_dry_run_writes_neither_lines_nor_record(self) -> None:
+        installer = self._run(apply=False)
+
+        self.assertEqual(read_codex_hooks(self._platform), self._other_hooks)
+        self.assertIn(f"write {self._hooks_file}", installer._changes)
+        self.assertFalse(self._find_record().exists())
+
+    def test_changed_line_is_replaced_where_it_stands(self) -> None:
+        record = {"lines": [{"event": "Stop", "check": "reply-language-hook.py", "command": OLD_CODEX_COMMAND}]}
+
+        write_codex_hooks(self._platform, {"Stop": [make_hook_group(OLD_CODEX_COMMAND), make_hook_group(ORCA_COMMAND)]})
+        self._find_record().parent.mkdir(parents=True, exist_ok=True)
+        self._find_record().write_text(json.dumps(record), encoding="utf-8")
+        self._run()
+        self.assertEqual(
+            read_codex_hooks(self._platform)["Stop"], [*self._our_groups("Stop"), make_hook_group(ORCA_COMMAND)]
+        )
+
+    def test_removal_takes_out_only_our_lines(self) -> None:
+        self._run()
+        dry_run = self._run(apply=False, remove=True)
+
+        self.assertIn(f"write {self._hooks_file}", dry_run._changes)
+        self.assertNotEqual(read_codex_hooks(self._platform), self._other_hooks)
+        self._run(remove=True)
+        self.assertEqual(read_codex_hooks(self._platform), self._other_hooks)
+        self.assertEqual(json.loads(self._find_record().read_text(encoding="utf-8")), {"lines": []})
+        self.assertEqual(self._read_states(), self._other_states)
+
+    def test_removal_that_would_move_another_line_stops(self) -> None:
+        self._run()
+        hooks = read_codex_hooks(self._platform)
+
+        hooks["Stop"] = [hooks["Stop"][-1], *hooks["Stop"][:-1]]
+        write_codex_hooks(self._platform, hooks)
+        text = self._hooks_file.read_text(encoding="utf-8")
+        installer = self._run(remove=True)
+
+        with self.assertRaises(install.InstallError):
+            installer.check_conflicts()
+        self.assertEqual(self._hooks_file.read_text(encoding="utf-8"), text)
+
+    def test_check_lists_what_keeps_our_lines_from_running(self) -> None:
+        self._run()
+        shell_guard, bypass_guard, notes_place, reply_language = self._ours
+        tables = [
+            make_trust_table(self._platform, "PreToolUse", 1, shell_guard.group),
+            make_trust_table(self._platform, "PreToolUse", 2, None) + 'trusted_hash = "sha256:00"\n',
+            make_trust_table(self._platform, "PreToolUse", 3, notes_place.group, enabled=False),
+        ]
+
+        self._config.write_text(self._config.read_text(encoding="utf-8") + "".join(tables), encoding="utf-8")
+        lines = self._check()[install.CODEX_HOOKS_SECTION]
+
+        self.assertEqual(len(lines), 3, lines)
+        self.assertTrue(
+            lines[0].startswith(f"hooks.json PreToolUse {bypass_guard.check}: changed since it was trusted")
+        )
+        self.assertTrue(lines[1].startswith(f"hooks.json PreToolUse {notes_place.check}: turned off"))
+        self.assertTrue(lines[2].startswith(f"hooks.json Stop {reply_language.check}: not trusted in Codex yet"))
+
+    def test_check_is_clean_once_every_line_is_trusted(self) -> None:
+        self._run()
+        self._trust_our_lines()
+        sections = self._check()
+
+        self.assertEqual(sections[install.NOT_INSTALLED_SECTION], [])
+        self.assertEqual(sections[install.CODEX_HOOKS_SECTION], [])
+        self.assertEqual(
+            sections[install.LOCAL_ONLY_SECTION],
+            [
+                f"{self._hooks_file}: hooks Orca added (2), kept by the install",
+                f"{self._hooks_file}: hooks Paseo added (1), kept by the install",
+            ],
+        )
+
+    def test_check_lists_another_codex_version_and_a_login_shell_that_prints(self) -> None:
+        self._run()
+        self._trust_our_lines()
+        self._commands.codex_version = "0.164.0"
+        self._commands.shell_output = f"Welcome back\n{install.LOGIN_SHELL_PROBE_ANSWER}"
+        lines = self._check()[install.CODEX_HOOKS_SECTION]
+
+        self.assertEqual(len(lines), 2, lines)
+        self.assertIn("Codex 0.164.0 is installed", lines[0])
+        self.assertIn("/bin/sh, started as a login shell, prints text", lines[1])
+
+    def test_check_lists_a_login_shell_that_drops_an_answer_or_a_reason(self) -> None:
+        self._run()
+        self._trust_our_lines()
+
+        for output, errors in [("", install.LOGIN_SHELL_PROBE_REASON), (install.LOGIN_SHELL_PROBE_ANSWER, "")]:
+            with self.subTest(output=output, errors=errors):
+                self._commands.shell_output = output
+                self._commands.shell_errors = errors
+                lines = self._check()[install.CODEX_HOOKS_SECTION]
+
+                self.assertEqual(len(lines), 1, lines)
+                self.assertIn("drops a check's answer or reason", lines[0])
+
+    def test_check_lists_an_unread_codex_version_and_a_login_shell_that_never_answers(self) -> None:
+        self._run()
+        self._trust_our_lines()
+        self._commands.codex_version = ""
+        self._commands.shell_exit = None
+        lines = self._check()[install.CODEX_HOOKS_SECTION]
+
+        self.assertEqual(len(lines), 2, lines)
+        self.assertIn("Codex's version could not be read", lines[0])
+        self.assertIn("is slow to start", lines[1])
+        self.assertEqual(self._commands.shell_timeout, install.LOGIN_SHELL_TIMEOUT_SECONDS)
+
+    def test_linux_takes_our_lines_out(self) -> None:
+        self._run()
+        self._run(platform=dataclasses.replace(self._platform, system_name="Linux"))
+        self.assertEqual(read_codex_hooks(self._platform), self._other_hooks)
+
+    def test_no_lines_where_codex_is_missing(self) -> None:
+        self._run(which=find_commands_but_codex)
+        self.assertEqual(read_codex_hooks(self._platform), self._other_hooks)
+
+    def test_blank_hooks_file_reads_as_one_without_lines(self) -> None:
+        self._hooks_file.write_text("\n", encoding="utf-8")
+        installer = self._run()
+
+        installer.check_conflicts()
+        self.assertEqual(read_codex_hooks(self._platform)["Stop"], self._our_groups("Stop"))
+
+    def test_unreadable_hooks_file_is_left_alone(self) -> None:
+        for content in [b"{", "{}".encode("utf-16")]:
+            with self.subTest(content=content):
+                self._hooks_file.write_bytes(content)
+                installer = self._run()
+
+                with self.assertRaises(install.InstallError):
+                    installer.check_conflicts()
+                self.assertEqual(self._hooks_file.read_bytes(), content)
+
+    def test_line_another_app_writes_at_the_last_moment_stays(self) -> None:
+        copy_mode = install.copy_file_mode
+
+        def write_late_line(source: Path, destination: Path) -> None:
+            if source == self._hooks_file.resolve():
+                hooks = read_codex_hooks(self._platform)
+
+                hooks["Stop"].append(make_hook_group(LATE_COMMAND))
+                write_codex_hooks(self._platform, hooks)
+            copy_mode(source, destination)
+
+        with mock.patch.object(install, "copy_file_mode", write_late_line):
+            installer = self._run()
+        with self.assertRaises(install.InstallError):
+            installer.check_conflicts()
+        self.assertEqual(
+            read_codex_hooks(self._platform)["Stop"], [*self._other_hooks["Stop"], make_hook_group(LATE_COMMAND)]
+        )
+        self.assertFalse(self._find_record().exists())
+
+    def test_lines_run_the_scripts_in_a_moved_claude_folder(self) -> None:
+        claude_home = Path(self._directory.name) / 'moved "claude" $folder'
+        script = claude_home / "scripts" / "reply-language-hook.py"
+        environment = {**os.environ, "HOME": str(Path(self._directory.name) / "elsewhere")}
+
+        self._run(platform=dataclasses.replace(self._platform, claude_home=claude_home))
+        script.write_text('import sys\nprint("ran", *sys.argv[1:])\n', encoding="utf-8")
+        command = read_codex_hooks(self._platform)["Stop"][-1]["hooks"][0]["command"]
+        result = subprocess.run(
+            ["/bin/sh", "-c", command], capture_output=True, text=True, env=environment, check=False
+        )
+
+        self.assertEqual(result.stdout, "ran --tool codex\n", result.stderr)
+
+    def test_check_lists_a_hooks_file_codex_skips(self) -> None:
+        self._run()
+        self._trust_our_lines()
+        text = self._hooks_file.read_text(encoding="utf-8")
+        changes: list[tuple[str, Callable[[dict[str, Any]], None]]] = [
+            ("top-level key 'version'", lambda value: value.update(version=1)),
+            (
+                "PreToolUse handler has no type",
+                lambda value: value["hooks"]["PreToolUse"][0]["hooks"][0].update(type="x"),
+            ),
+            (
+                "PreToolUse handler's timeout",
+                lambda value: value["hooks"]["PreToolUse"][0]["hooks"][0].update(timeout="9"),
+            ),
+            ("Stop line is not shaped", lambda value: value["hooks"]["Stop"][0].update(matcher=5)),
+        ]
+
+        for expected, change in changes:
+            with self.subTest(expected=expected):
+                value = json.loads(text)
+
+                change(value)
+                self._hooks_file.write_text(json.dumps(value), encoding="utf-8")
+                lines = self._check()[install.CODEX_HOOKS_SECTION]
+
+                self.assertEqual(len(lines), 1, lines)
+                self.assertIn(expected, lines[0])
+
+    def test_check_reads_trust_as_codex_does(self) -> None:
+        self._run()
+        others = self._config.read_text(encoding="utf-8")
+        ours = self._make_our_trust_tables()
+        single_quoted = "\n".join(
+            line.replace('"', "'") if line.startswith(("[hooks.state", "trusted_hash")) else line
+            for line in ours.splitlines()
+        )
+        cases = [
+            ("text in place of a boolean", others + ours.replace("enabled = true", 'enabled = "true"'), 4),
+            ("a number in place of a boolean", others + ours.replace("enabled = true", "enabled = 1"), 4),
+            ("single quotes", others + single_quoted + "\n", 0),
+            ("dotted keys", f'hooks.state."x".trusted_hash = "sha256:00"\n{others}{ours}', 1),
+        ]
+
+        for name, text, count in cases:
+            with self.subTest(name=name):
+                self._config.write_text(text, encoding="utf-8")
+                lines = self._check()[install.CODEX_HOOKS_SECTION]
+
+                self.assertEqual(len(lines), count, lines)
+                self.assertTrue(
+                    all("not trusted in Codex yet" in line or "config.toml keeps" in line for line in lines)
+                )
+
+    def test_line_sharing_its_place_with_another_handler_stops_install_and_removal(self) -> None:
+        self._run()
+        hooks = read_codex_hooks(self._platform)
+        record = self._find_record().read_text(encoding="utf-8")
+
+        hooks["Stop"][-1]["hooks"].append({"type": "command", "command": LATE_COMMAND})
+        write_codex_hooks(self._platform, hooks)
+        text = self._hooks_file.read_text(encoding="utf-8")
+
+        for remove in [False, True]:
+            with self.subTest(remove=remove):
+                installer = self._run(remove=remove)
+
+                with self.assertRaises(install.InstallError):
+                    installer.check_conflicts()
+                self.assertEqual(self._hooks_file.read_text(encoding="utf-8"), text)
+                self.assertEqual(self._find_record().read_text(encoding="utf-8"), record)
+
+    def test_damaged_record_stops_install_and_removal(self) -> None:
+        self._run()
+        text = self._hooks_file.read_text(encoding="utf-8")
+
+        for damaged in ["{", "[]", '{"lines": [{"event": "Stop"}]}']:
+            for remove in [False, True]:
+                with self.subTest(damaged=damaged, remove=remove):
+                    self._find_record().write_text(damaged, encoding="utf-8")
+                    installer = self._run(remove=remove)
+
+                    with self.assertRaises(install.InstallError):
+                        installer.check_conflicts()
+                    self.assertEqual(self._hooks_file.read_text(encoding="utf-8"), text)
+
+    def test_removal_works_from_the_record_when_the_repository_cannot_make_the_lines(self) -> None:
+        broken = make_applied_coverage(
+            {"shell-guard.git-refusals": [{"event": "PermissionRequest", "tools": ["Bash"]}]}
+        )
+
+        self._run()
+        with mock.patch.object(install, "load_coverage", return_value=broken):
+            installer = self._run(remove=True)
+        installer.check_conflicts()
+        self.assertEqual(read_codex_hooks(self._platform), self._other_hooks)
+
+    def test_file_changed_during_the_merge_is_not_written(self) -> None:
+        options = install.Options(apply=True, prune=False, allow_dirty=True, first_merge="")
+        installer = install.Installer(self._platform, options, self._commands.run, find_any_command)
+        text = self._hooks_file.read_text(encoding="utf-8")
+
+        self.assertFalse(installer._write_codex_hooks(self._hooks_file, "{}", "what the merge read"))
+        self.assertEqual(self._hooks_file.read_text(encoding="utf-8"), text)
+        self.assertTrue(installer._conflicts)
+
+    def _our_groups(self, event: str) -> list[Any]:
+        return [hook.group for hook in self._ours if hook.event == event]
+
+    def _trust_our_lines(self) -> None:
+        self._config.write_text(
+            self._config.read_text(encoding="utf-8") + self._make_our_trust_tables(), encoding="utf-8"
+        )
+
+    def _make_our_trust_tables(self) -> str:
+        hooks = read_codex_hooks(self._platform)
+        tables = [
+            make_trust_table(self._platform, hook.event, hooks[hook.event].index(hook.group), hook.group)
+            for hook in self._ours
+        ]
+
+        return "".join(tables)
+
+    def _read_states(self) -> dict[str, Any]:
+        states = install.read_codex_hook_states(self._config.read_text(encoding="utf-8"))
+
+        self.assertIsNotNone(states)
+        return dict(states or {})
+
+    def _find_record(self) -> Path:
+        record: Path = self._platform.codex_home / install.STATE_DIRECTORY / install.CODEX_HOOKS_RECORD
+
+        return record
+
+    def _check(self) -> dict[str, Any]:
+        return list_check_sections(self._platform, self._commands)
+
+    def _run(
+        self,
+        apply: bool = True,
+        remove: bool = False,
+        platform: Any = None,
+        which: Callable[[str], str | None] = find_any_command,
+    ) -> Any:
+        options = install.Options(apply=apply, prune=False, allow_dirty=True, first_merge="", remove_codex_hooks=remove)
+        installer = install.Installer(platform or self._platform, options, self._commands.run, which)
+
+        with redirect_stdout(io.StringIO()):
+            if remove:
+                installer.remove_codex_hooks()
+            else:
+                installer.install()
+        return installer
 
 
 class ParseOptionsTest(unittest.TestCase):
@@ -1329,6 +2079,11 @@ class ParseOptionsTest(unittest.TestCase):
     def test_revision_needs_from_upstream(self):
         self._assert_refused(["--revision", "origin/main~1"])
         self.assertEqual(install.parse_options(["--from-upstream", "--revision", "abc"]).revision, "abc")
+
+    def test_codex_hook_removal_changes_only_this_computer(self) -> None:
+        self.assertTrue(install.parse_options(["--remove-codex-hooks", "--apply"]).remove_codex_hooks)
+        self._assert_refused(["--remove-codex-hooks", "--check"])
+        self._assert_refused(["--remove-codex-hooks", "--from-upstream"])
 
     def _assert_refused(self, arguments: list[str]) -> None:
         with redirect_stderr(io.StringIO()), self.assertRaises(SystemExit):

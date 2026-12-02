@@ -20,6 +20,7 @@ import subprocess
 import sys
 import tempfile
 import unittest
+from collections.abc import Sequence
 from pathlib import Path
 from types import ModuleType
 from typing import Any
@@ -113,12 +114,14 @@ def load_script(name: str) -> ModuleType:
 hook_failure = load_script("hook_failure.py")
 
 
-def run_in_process(make_output: Any, policy: Any, stdin: str) -> tuple[int, str, str]:
+def run_in_process(make_output: Any, policy: Any, stdin: str, arguments: Sequence[str] = ()) -> tuple[int, str, str]:
+    """Run as a hook command with `arguments` after the script name, never the test runner's own arguments."""
     stdout = io.StringIO()
     stderr = io.StringIO()
 
     with (
         mock.patch("sys.stdin", io.StringIO(stdin)),
+        mock.patch("sys.argv", ["test-hook", *arguments]),
         contextlib.redirect_stdout(stdout),
         contextlib.redirect_stderr(stderr),
     ):
@@ -180,6 +183,40 @@ class RunHookTest(unittest.TestCase):
 
         self.assertEqual((code, stdout), (1, ""))
         self.assertEqual(stderr, "test-hook: RuntimeError: broken on purpose\n")
+
+    def test_an_unknown_tool_name_leaves_the_failure_to_the_exit_code(self) -> None:
+        arguments = ["--tool", "other-tool"]
+        code, stdout, stderr = run_in_process(
+            lambda hook_input: None, self.deny_policy, json.dumps(TOOL_CALL), arguments
+        )
+
+        self.assertEqual((code, stdout), (1, ""))
+        self.assertIn("other-tool", stderr)
+
+    def test_an_error_answer_the_protocol_cannot_give_exits_1(self) -> None:
+        # A side_effect list raises an exception it holds and returns any other value.
+        cases = ((RuntimeError("cannot write"), "test-hook: RuntimeError: cannot write\n"), (None, ""))
+
+        for write_result, conversion_error in cases:
+            with self.subTest(write_result=write_result):
+                protocol = mock.Mock(read_input=json.loads, write_output=mock.Mock(side_effect=[write_result]))
+
+                with mock.patch.object(hook_failure, "select_protocol", return_value=protocol):
+                    code, stdout, stderr = run_in_process(raise_error, self.deny_policy, json.dumps(TOOL_CALL))
+
+                self.assertEqual((code, stdout), (1, ""))
+                self.assertEqual(stderr, "test-hook: RuntimeError: broken on purpose\n" + conversion_error)
+
+    def test_the_answer_goes_through_the_protocol_for_the_input_event(self) -> None:
+        answer = {"hookSpecificOutput": {"hookEventName": PRE_TOOL_USE, "permissionDecision": "ask"}}
+        written = {"hookSpecificOutput": {"hookEventName": PRE_TOOL_USE, "permissionDecision": "deny"}}
+        protocol = mock.Mock(read_input=json.loads, write_output=mock.Mock(return_value=written))
+
+        with mock.patch.object(hook_failure, "select_protocol", return_value=protocol):
+            code, stdout, _ = run_in_process(lambda hook_input: answer, self.deny_policy, json.dumps(TOOL_CALL))
+
+        protocol.write_output.assert_called_once_with(PRE_TOOL_USE, answer)
+        self.assertEqual((code, json.loads(stdout)), (0, written))
 
 
 class JudgeChecksTest(unittest.TestCase):
