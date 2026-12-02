@@ -21,7 +21,7 @@ import json
 import os
 import re
 import subprocess
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from enum import Enum
 from pathlib import Path
@@ -59,6 +59,29 @@ _CONFIG_VALUE_SEPARATOR = "="
 _CONFIG_NOT_FOUND = 1
 _KEY_SEPARATOR = "."
 _KEY_END = "\n"
+_LINE_END = "\n"
+_NO_FILE_MONITOR_OPTIONS = (_CONFIG_OPTION, "core.fsmonitor=false")
+_SUBMODULE_MODE = "160000"
+_INDEX_FIELD_SEPARATOR = " "
+_INDEX_PATH_SEPARATOR = "\t"
+_WHOLE_FOLDER_PATHSPEC = "."
+_SUBMODULE_CLEARED_VARIABLES = frozenset(
+    {
+        "GIT_ALTERNATE_OBJECT_DIRECTORIES",
+        "GIT_COMMON_DIR",
+        "GIT_CONFIG",
+        "GIT_DIR",
+        "GIT_GRAFT_FILE",
+        "GIT_IMPLICIT_WORK_TREE",
+        "GIT_INDEX_FILE",
+        "GIT_NO_REPLACE_OBJECTS",
+        "GIT_OBJECT_DIRECTORY",
+        "GIT_PREFIX",
+        "GIT_REPLACE_REF_BASE",
+        "GIT_SHALLOW_FILE",
+        "GIT_WORK_TREE",
+    },
+)
 
 
 class WorkflowMode(str, Enum):
@@ -218,12 +241,12 @@ def check_cleanup_patterns(patterns: Sequence[str], source: str) -> None:
         )
 
 
-def list_filter_drivers(git_command: Sequence[str]) -> frozenset[str]:
+def list_filter_drivers(git_command: Sequence[str], environment: Mapping[str, str] | None = None) -> frozenset[str]:
     """The filters the settings give a program that runs on a working-tree file, which `git status`, `git add`, and
     `git hash-object --path` start for a file the attributes name, listed without running any; `git_command` starts
-    Git as the caller does, such as `git -C <folder>` with a line's global options. Raises GitReadError when Git
-    cannot answer."""
-    result = _run_git_command([*git_command, "config", "-z", "--get-regexp", _FILTER_SETTING_PATTERN])
+    Git as the caller does, such as `git -C <folder>` with a line's global options, in `environment`, the
+    caller's own when None. Raises GitReadError when Git cannot answer."""
+    result = _run_git_command([*git_command, "config", "-z", "--get-regexp", _FILTER_SETTING_PATTERN], environment)
 
     if result is not None and result.returncode in (0, _CONFIG_NOT_FOUND):
         keys = [entry.split(_KEY_END, 1)[0] for entry in result.stdout.split(_NULL_CHARACTER) if entry]
@@ -235,10 +258,12 @@ def list_filter_drivers(git_command: Sequence[str]) -> frozenset[str]:
 def list_filter_off_options(git_command: Sequence[str]) -> list[str]:
     """Options that give every filter the settings name an empty command, for a guard that only judges, since
     `git status` runs a filter on a file whose saved timestamps no longer match and neither `core.fsmonitor=false`
-    nor `--no-optional-locks` stops it (checked with Git 2.54, 2026-12-02). A submodule's own filters stay on, since
-    its settings are its own. Raises GitReadError when Git cannot list the filters, or when a filter's name holds `=`
-    and so cannot be named in an option."""
-    drivers = sorted(list_filter_drivers(git_command))
+    nor `--no-optional-locks` stops it (checked with Git 2.54, 2026-12-02). The filters each checked-out submodule's
+    settings name, nested ones included, are turned off too: `git status` runs them in the submodule's own Git, which
+    takes the `-c` settings of the Git that started it (checked with Git 2.54, 2026-12-02). Raises GitReadError when
+    Git cannot list the filters or the submodules, or when a filter's name holds `=` and so cannot be named in an
+    option."""
+    drivers = sorted(_list_nested_filter_drivers(git_command, set(), None))
 
     _check_settable_filter_names(drivers)
     return [
@@ -247,6 +272,64 @@ def list_filter_off_options(git_command: Sequence[str]) -> list[str]:
         for setting in _FILTER_OFF_SETTINGS
         for option in (_CONFIG_OPTION, f"{_FILTER_SECTION}{driver}.{setting}")
     ]
+
+
+def _list_nested_filter_drivers(
+    git_command: Sequence[str],
+    visited: set[str],
+    environment: Mapping[str, str] | None,
+) -> set[str]:
+    """The filters of the repository `git_command` reads and of each checked-out submodule below it. A submodule is
+    read with the caller's options and its own Git folder, as the Git that `git status` starts there reads it, which
+    drops the variables that name the caller's repository, such as `GIT_INDEX_FILE`, and keeps the settings the
+    caller passes on (`sanitize_repo_env` in Git 2.54's run-command.c, read in the review of the code, 2026-12-02)."""
+    drivers = set(list_filter_drivers(git_command, environment))
+    submodule_environment = {
+        name: value for name, value in os.environ.items() if name not in _SUBMODULE_CLEARED_VARIABLES
+    }
+
+    for folder in _list_checked_out_submodules(git_command, environment):
+        if os.path.realpath(folder) not in visited:
+            visited.add(os.path.realpath(folder))
+            submodule_command = [
+                *git_command,
+                "-C",
+                folder,
+                f"--git-dir={os.path.join(folder, GIT_DIRECTORY_NAME)}",
+                f"--work-tree={folder}",
+            ]
+
+            drivers.update(_list_nested_filter_drivers(submodule_command, visited, submodule_environment))
+    return drivers
+
+
+def _list_checked_out_submodules(git_command: Sequence[str], environment: Mapping[str, str] | None) -> list[str]:
+    """The folders of the submodules the index names whose folder holds a Git folder or link, the ones `git status`
+    looks into. The index is read with the file monitor off, which reading it may otherwise start, and through a
+    plain path rather than `:/`, which a line's `--literal-pathspecs` would turn into a file name."""
+    location = _run_git_command([*git_command, "rev-parse", "--show-toplevel", "--show-cdup"], environment)
+    lines = location.stdout.split(_LINE_END) if location is not None and location.returncode == 0 else []
+
+    if len(lines) >= 2:
+        top, up = lines[0], lines[1] or _WHOLE_FOLDER_PATHSPEC
+        index = _run_git_command(
+            [*git_command, *_NO_FILE_MONITOR_OPTIONS, "ls-files", "--stage", "-z", "--full-name", "--", up],
+            environment,
+        )
+
+        if index is not None and index.returncode == 0:
+            paths = {
+                entry.split(_INDEX_PATH_SEPARATOR, 1)[1]
+                for entry in index.stdout.split(_NULL_CHARACTER)
+                if entry.split(_INDEX_FIELD_SEPARATOR, 1)[0] == _SUBMODULE_MODE
+            }
+            folders = [os.path.join(top, path) for path in sorted(paths)]
+
+            return [folder for folder in folders if os.path.lexists(os.path.join(folder, GIT_DIRECTORY_NAME))]
+        else:
+            raise GitReadError(f"git could not list the submodules: {_describe_git_failure(index)}")
+    else:
+        raise GitReadError(f"git could not find the top of the working tree: {_describe_git_failure(location)}")
 
 
 def _check_settable_filter_names(drivers: Sequence[str]) -> None:
@@ -260,7 +343,10 @@ def _run_git(root: Path, arguments: list[str]) -> subprocess.CompletedProcess[st
     return _run_git_command(["git", "-C", str(root), *arguments])
 
 
-def _run_git_command(command: list[str]) -> subprocess.CompletedProcess[str] | None:
+def _run_git_command(
+    command: list[str],
+    environment: Mapping[str, str] | None = None,
+) -> subprocess.CompletedProcess[str] | None:
     try:
         return subprocess.run(
             command,
@@ -269,6 +355,7 @@ def _run_git_command(command: list[str]) -> subprocess.CompletedProcess[str] | N
             encoding=_ENCODING,
             timeout=_GIT_TIMEOUT_SECONDS,
             check=False,
+            env=None if environment is None else dict(environment),
         )
     except (OSError, subprocess.TimeoutExpired):
         return None
