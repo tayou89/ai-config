@@ -8,10 +8,12 @@ Cleanup is its own step after the merge, so a cleanup that fails never
 repeats a merge, and it removes nothing it cannot show is kept elsewhere
 (user decision, 2026-11-13). It refuses while the worktree holds
 uncommitted or untracked files, ignored files that .agent-workflow.json's
-cleanupIgnored does not list as regenerable and no cache directory tag marks
+cleanupIgnored does not list as regenerable, no cache directory tag marks
 as a cache (an ignored CACHEDIR.TAG that is an ordinary file starting with
 the Cache Directory Tagging Specification's signature, as ruff, mypy, and
-pytest write; bford.info/cachedir, read 2026-11-30), a folder holding its own Git
+pytest write; bford.info/cachedir, read 2026-11-30), and the original
+checkout's .worktreeinclude does not name as a copy still equal to the
+original's file at the same path, a folder holding its own Git
 repository, whose commits may exist nowhere else, or a process whose working
 folder is inside it other than the calling session and what that session
 started, and in the Orca terminal whose ORCA_WORKTREE_ID names it, since
@@ -50,6 +52,7 @@ Exit codes:
 from __future__ import annotations
 
 import argparse
+import filecmp
 import os
 import stat
 import sys
@@ -100,10 +103,11 @@ DISPLAY_ERRORS = "backslashreplace"
 STATUS_ARGUMENTS = ("status", "--porcelain", "--ignored", "--untracked-files=all", "-z")
 VOUCHED_ARGUMENTS = ("-c", "core.ignorecase=false", "ls-files", "--others", "--ignored", "-z")
 REPOSITORY_PROBLEM = "folders holding their own Git repository, whose commits may exist nowhere else"
-KEPT_PROBLEM = "ignored files that cleanupIgnored does not list as regenerable and no CACHEDIR.TAG marks as a cache (its patterns are read from the repository root; write **/<name> for any depth)"
+KEPT_PROBLEM = "ignored files that cleanupIgnored does not list as regenerable, no CACHEDIR.TAG marks as a cache, and the original checkout's .worktreeinclude does not name as a copy still equal to its file (cleanupIgnored patterns are read from the repository root; write **/<name> for any depth)"
 MAX_SHOWN_PATHS = 5
 CACHE_TAG_FILE = b"CACHEDIR.TAG"
 CACHE_TAG_SIGNATURE = b"Signature: 8a477f597d28d172789f06886806bc55"
+WORKTREE_INCLUDE_FILE = ".worktreeinclude"
 PULL_REQUEST_FIELDS = "number,url,headRefOid"
 ORCA_WORKTREE_VARIABLE = "ORCA_WORKTREE_ID"
 ORCA_FOLDER_SEPARATOR = "::"
@@ -120,7 +124,7 @@ def main(arguments: Sequence[str]) -> int:
         tip = git(worktree, "rev-parse", "HEAD")
         problems = [
             *list_branch_problems(branch),
-            *list_file_problems(worktree, policy.cleanup_ignored),
+            *list_file_problems(worktree, original, policy.cleanup_ignored),
             *list_process_problems(worktree),
             *list_orca_problems(worktree),
             *([] if options.abandoned else list_integration_problems(worktree, original, policy, branch, tip)),
@@ -186,12 +190,12 @@ def list_branch_problems(branch: str) -> list[str]:
         return ["the worktree has no branch checked out, so nothing shows where its commits are kept"]
 
 
-def list_file_problems(worktree: Path, patterns: Sequence[str]) -> list[str]:
+def list_file_problems(worktree: Path, original: Path, patterns: Sequence[str]) -> list[str]:
     entries = parse_status_entries(_read_git_output(worktree, *STATUS_ARGUMENTS))
     ignored = [path for status, path in entries if status == IGNORED_STATUS]
     unsaved = [path for status, path in entries if status != IGNORED_STATUS]
     repositories = _list_nested_repositories(worktree)
-    vouched = _list_vouched_paths(worktree, patterns)
+    vouched = _list_vouched_paths(worktree, patterns) | _list_included_copies(worktree, original, ignored)
     skipped_folders = [*repositories, *_list_tagged_caches(worktree, ignored)]
     kept = [path for path in ignored if not _is_vouched(path, vouched) and not _is_inside_any(path, skipped_folders)]
     problems = []
@@ -334,6 +338,49 @@ def _list_vouched_paths(worktree: Path, patterns: Sequence[str]) -> set[bytes]:
         return set(output.split(ENTRY_SEPARATOR)) - {b""}
     else:
         return set()
+
+
+def _list_included_copies(worktree: Path, original: Path, ignored: Sequence[bytes]) -> set[bytes]:
+    """Ignored files the original checkout's .worktreeinclude names that still equal its file at the same path.
+
+    Claude Code and Orca copy the ignored files it names from the original checkout into each new worktree
+    (code.claude.com/docs/en/worktrees and Orca's worktree creation, read 2026-12-02), so an unchanged copy holds
+    nothing the original lacks. Git matches the patterns with the .gitignore grammar; whatever it matches still has
+    to equal the original's file, so a copy that changed, or whose original is gone, keeps the worktree.
+    """
+    include_file = original / WORKTREE_INCLUDE_FILE
+
+    if include_file.is_file():
+        output = _read_git_output(worktree, *VOUCHED_ARGUMENTS, f"--exclude-from={include_file}")
+        included = set(output.split(ENTRY_SEPARATOR)) & set(ignored)
+
+        return {path for path in included if _is_original_copy(worktree, original, path)}
+    else:
+        return set()
+
+
+def _is_original_copy(worktree: Path, original: Path, path: bytes) -> bool:
+    """Both are ordinary files reached without a link and equal byte for byte, and the original's lies outside the
+    worktree, which Claude Code nests in the original checkout: otherwise the file compared against could be one
+    the removal deletes too."""
+    name = os.fsdecode(path)
+
+    try:
+        return (
+            not (original / name).is_relative_to(worktree)
+            and _is_unlinked_file(worktree, name)
+            and _is_unlinked_file(original, name)
+            and filecmp.cmp(worktree / name, original / name, shallow=False)
+        )
+    except (OSError, RuntimeError):
+        return False
+
+
+def _is_unlinked_file(root: Path, name: str) -> bool:
+    """Path.resolve raises RuntimeError on a link loop before Python 3.13."""
+    path = root / name
+
+    return path.resolve(strict=True) == root.resolve() / name and stat.S_ISREG(path.lstat().st_mode)
 
 
 def _list_tagged_caches(worktree: Path, ignored: Sequence[bytes]) -> list[bytes]:

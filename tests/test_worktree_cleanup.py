@@ -68,6 +68,12 @@ INNER_REPOSITORIES = ("build/dependency", "build/backup.git", "lib", "vendor/lin
 REFUSED_PATTERNS = ("!x", "#x", "x ", "x\t", "x\\\\ ", "x\\", "x\0", "**", "/", "*/**", "[a-z]*/**", "**/[!a]*")
 ACCEPTED_PATTERNS = ("\\#x", "\\!x", "x\\ ", "x\\\\", "\\*", "app/build/", "app/[a-z]*", "**/node_modules")
 EXIT_COMMAND_FAILED = 4
+WORKTREE_INCLUDE = ".worktreeinclude"
+INCLUDED_FILE = ".claude/settings.local.json"
+LINKED_FOLDER = "shared"
+NESTED_NAME = "data.json"
+INCLUDED_EXCLUDES = f"{DEFAULT_EXCLUDES}{INCLUDED_FILE}\n{LINKED_FOLDER}/\n{NESTED_NAME}\n"
+SETTINGS = '{"permissions": {"allow": []}}\n'
 LS_FILES = "ls-files"
 FAILED_GIT = 128
 
@@ -463,7 +469,7 @@ class RegenerableMatchingTest(unittest.TestCase):
             return self._run_binary_command(arguments, cwd)
 
     def _find_problem(self, words: str, patterns: Sequence[str] = MATCHING_PATTERNS) -> str:
-        problems = self.cleanup.list_file_problems(self.worktree, patterns)
+        problems = self.cleanup.list_file_problems(self.worktree, self.world.original, patterns)
 
         return next((problem for problem in problems if problem.startswith(words)), "")
 
@@ -474,6 +480,79 @@ class RegenerableMatchingTest(unittest.TestCase):
             shutil.rmtree(top)
         else:
             top.unlink()
+
+
+class IncludedCopyTest(unittest.TestCase):
+    """Claude Code and Orca copy the ignored files .worktreeinclude names from the original checkout into each worktree."""
+
+    def setUp(self) -> None:
+        self.cleanup_world = CleanupWorld(PULL_REQUEST_POLICY, INCLUDED_EXCLUDES)
+        self.world = self.cleanup_world.world
+        self.addCleanup(self.world.close)
+        self.worktree, _ = self.cleanup_world.make_task(0, "task-a")
+        self.world.write(self.world.original, WORKTREE_INCLUDE, f"{INCLUDED_FILE}\n")
+
+    def test_a_copy_equal_to_the_original_file_does_not_block(self) -> None:
+        self.world.write(self.world.original, INCLUDED_FILE, SETTINGS)
+        self.world.write(self.worktree, INCLUDED_FILE, SETTINGS)
+        result = self.cleanup_world.cleanup(self.worktree, "--abandoned")
+
+        self.assertEqual(result.returncode, EXIT_DONE, result.stderr)
+        self.assertFalse(self.worktree.exists())
+        self.assertEqual((self.world.original / INCLUDED_FILE).read_text(encoding="utf-8"), SETTINGS)
+
+    def test_a_copy_changed_in_the_worktree_keeps_it(self) -> None:
+        self.world.write(self.world.original, INCLUDED_FILE, SETTINGS)
+        self.world.write(self.worktree, INCLUDED_FILE, SETTINGS.replace("[]", '["Bash(ls)"]'))
+
+        self._assert_kept(INCLUDED_FILE)
+
+    def test_an_included_file_the_original_lacks_keeps_the_worktree(self) -> None:
+        self.world.write(self.worktree, INCLUDED_FILE, SETTINGS)
+
+        self._assert_kept(INCLUDED_FILE)
+
+    def test_an_equal_file_the_include_list_does_not_name_keeps_the_worktree(self) -> None:
+        self.world.write(self.world.original, WORKTREE_INCLUDE, "other.json\n")
+        self.world.write(self.world.original, INCLUDED_FILE, SETTINGS)
+        self.world.write(self.worktree, INCLUDED_FILE, SETTINGS)
+
+        self._assert_kept(INCLUDED_FILE)
+
+    def test_an_included_file_git_does_not_ignore_keeps_the_worktree(self) -> None:
+        self.world.write(self.world.original, WORKTREE_INCLUDE, "draft.txt\n")
+        self.world.write(self.world.original, "draft.txt", SETTINGS)
+        self.world.write(self.worktree, "draft.txt", SETTINGS)
+
+        self._assert_kept("untracked")
+
+    def test_an_original_reached_through_a_link_into_the_worktree_keeps_it(self) -> None:
+        name = f"{LINKED_FOLDER}/settings.json"
+
+        self.world.write(self.world.original, WORKTREE_INCLUDE, f"{name}\n")
+        self.world.write(self.worktree, name, SETTINGS)
+        (self.world.original / LINKED_FOLDER).symlink_to(self.worktree / LINKED_FOLDER, target_is_directory=True)
+
+        self._assert_kept(name)
+
+    def test_an_original_inside_the_worktree_vouches_for_nothing(self) -> None:
+        nested = self.worktree.relative_to(self.world.original) / NESTED_NAME
+        cleanup = load_script("worktree-cleanup")
+
+        self.world.write(self.world.original, WORKTREE_INCLUDE, f"{NESTED_NAME}\n")
+        self.world.write(self.worktree, NESTED_NAME, SETTINGS)
+        self.world.write(self.worktree, str(nested), SETTINGS)
+        problems = cleanup.list_file_problems(self.worktree, self.world.original, ())
+        kept = next((problem for problem in problems if problem.startswith(cleanup.KEPT_PROBLEM)), "")
+
+        self.assertIn(str(nested), kept)
+
+    def _assert_kept(self, words: str) -> None:
+        result = self.cleanup_world.cleanup(self.worktree, "--abandoned")
+
+        self.assertEqual(result.returncode, EXIT_NOT_READY)
+        self.assertIn(words, result.stderr)
+        self.assertTrue(self.worktree.exists())
 
 
 class CleanupPatternTest(unittest.TestCase):
