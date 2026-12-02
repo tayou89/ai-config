@@ -11,10 +11,12 @@ uncommitted or untracked files, ignored files that .agent-workflow.json's
 cleanupIgnored does not list as regenerable, no cache directory tag marks
 as a cache (an ignored CACHEDIR.TAG that is an ordinary file starting with
 the Cache Directory Tagging Specification's signature, as ruff, mypy, and
-pytest write; bford.info/cachedir, read 2026-11-30), and the original
+pytest write; bford.info/cachedir, read 2026-11-30), the original
 checkout's .worktreeinclude does not name as a copy still equal to the
-original's file at the same path, a folder holding its own Git
-repository, whose commits may exist nowhere else, or a process whose working
+original's file at the same path, and no program that made them listed as
+disposable and still unchanged (disposable-files.sha256 below), a folder
+holding its own Git repository, whose commits may exist nowhere else, or a
+process whose working
 folder is inside it other than the calling session and what that session
 started, and in the Orca terminal whose ORCA_WORKTREE_ID names it, since
 that session would lose its folder mid-task; the session that started it
@@ -42,6 +44,23 @@ leading `!` or `#`, an unescaped trailing space or tab, a lone trailing
 backslash, a null character, and patterns that name no file (only
 wildcards, character ranges, and slashes) are refused.
 
+A program that makes an ignored file in a worktree which it cannot make
+again byte for byte, but whose loss costs nothing once the worktree goes
+(an app's .env with this worktree's own ports and fresh passwords), lists
+it as disposable: it appends `<sha256>  <path from the worktree's top>`,
+sha256sum's line in lowercase with no escapes, to disposable-files.sha256 in
+the worktree's own Git folder (the one `git rev-parse --absolute-git-dir`
+names), which Git removes with the worktree, hashing the bytes it wrote
+rather than reading the file back. The file then
+counts as disposable while it is an ordinary file reached without a symbolic
+link whose bytes still hash to a value listed for its path, so content a
+person changed keeps the worktree, unless it equals content the program
+once listed. The hash is no backup and proves only that the bytes are the
+program's own. The record has to be an ordinary file with one name, opened
+without following a link, and cleanup refuses to run while GIT_DIR,
+GIT_WORK_TREE, GIT_COMMON_DIR, or GIT_INDEX_FILE would point Git at another
+repository or index. A write after the comparison is not seen.
+
 Exit codes:
     0  removed
     2  not removed: something in it is not preserved; the reasons are printed
@@ -53,8 +72,11 @@ from __future__ import annotations
 
 import argparse
 import filecmp
+import functools
+import hashlib
 import itertools
 import os
+import re
 import stat
 import sys
 from collections.abc import Sequence
@@ -80,6 +102,7 @@ from integration_commands import (
     run_binary_command,
 )
 from workflow_policy import (
+    GIT_LOCATION_VARIABLES,
     NO_ORIGINAL_CHECKOUT_MESSAGE,
     POLICY_FILE,
     PolicyError,
@@ -104,11 +127,19 @@ DISPLAY_ERRORS = "backslashreplace"
 STATUS_ARGUMENTS = ("status", "--porcelain", "--ignored", "--untracked-files=all", "-z")
 VOUCHED_ARGUMENTS = ("-c", "core.ignorecase=false", "ls-files", "--others", "--ignored", "-z")
 REPOSITORY_PROBLEM = "folders holding their own Git repository, whose commits may exist nowhere else"
-KEPT_PROBLEM = "ignored files that cleanupIgnored does not list as regenerable, no CACHEDIR.TAG marks as a cache, and the original checkout's .worktreeinclude does not name as a copy still equal to its file (cleanupIgnored patterns are read from the repository root; write **/<name> for any depth)"
+KEPT_PROBLEM = "ignored files that cleanupIgnored does not list as regenerable, no CACHEDIR.TAG marks as a cache, the original checkout's .worktreeinclude does not name as a copy still equal to its file, and the program that made them did not list as disposable and unchanged in disposable-files.sha256 in the worktree's Git folder (cleanupIgnored patterns are read from the repository root; write **/<name> for any depth)"
 MAX_SHOWN_PATHS = 5
 CACHE_TAG_FILE = b"CACHEDIR.TAG"
 CACHE_TAG_SIGNATURE = b"Signature: 8a477f597d28d172789f06886806bc55"
 WORKTREE_INCLUDE_FILE = ".worktreeinclude"
+DISPOSABLE_RECORD_FILE = "disposable-files.sha256"
+GIT_FOLDER_QUERY = ("rev-parse", "--absolute-git-dir")
+DISPOSABLE_RECORD_LINE = re.compile(rb"([0-9a-f]{64}) [ *](.+)")
+RECORD_OPEN_FLAGS = os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK
+REPOSITORY_VARIABLES = (*GIT_LOCATION_VARIABLES, "GIT_COMMON_DIR", "GIT_INDEX_FILE")
+LINE_END = b"\n"
+RECORD_NAME = "the list of disposable files"
+HASH_BLOCK_SIZE = 1 << 20
 PULL_REQUEST_FIELDS = "number,url,headRefOid"
 ORCA_WORKTREE_VARIABLE = "ORCA_WORKTREE_ID"
 ORCA_FOLDER_SEPARATOR = "::"
@@ -118,6 +149,7 @@ def main(arguments: Sequence[str]) -> int:
     options = parse_options(arguments)
 
     try:
+        check_repository_environment()
         worktree = Path(options.worktree).resolve()
         original = find_original_checkout(worktree)
         policy = read_cleanup_policy(original)
@@ -197,7 +229,11 @@ def list_file_problems(worktree: Path, original: Path, patterns: Sequence[str]) 
     ignored = [path for status, path in entries if status == IGNORED_STATUS]
     unsaved = [path for status, path in entries if status != IGNORED_STATUS]
     repositories = _list_nested_repositories(worktree)
-    vouched = _list_vouched_paths(worktree, patterns) | _list_included_copies(worktree, original, ignored)
+    vouched = (
+        _list_vouched_paths(worktree, patterns)
+        | _list_included_copies(worktree, original, ignored)
+        | _list_disposable_files(worktree, ignored)
+    )
     skipped_folders = [*repositories, *_list_tagged_caches(worktree, ignored)]
     kept = [path for path in ignored if not _is_vouched(path, vouched) and not _is_inside_any(path, skipped_folders)]
     problems = []
@@ -289,6 +325,18 @@ def remove_remote_branch(original: Path, branch: str, tip: str) -> None:
         print(f"The worktree and the local branch are removed, but {branch} on {REMOTE} is not ({error}).")
 
 
+def check_repository_environment() -> None:
+    """Git reads these before `-C`, so its answers about the worktree would come from another repository or index.
+
+    Two more than has_git_location_variable names, since another index or common folder changes the status and
+    branches this tool judges.
+    """
+    names = [name for name in REPOSITORY_VARIABLES if name in os.environ]
+
+    if names:
+        raise NotReadyError([f"the environment points Git at another repository or index ({', '.join(names)})"])
+
+
 def check_linked_worktree(worktree: Path) -> None:
     if find_repository_root(worktree) != worktree:
         raise NotReadyError([f"{worktree} is not the top folder of a Git worktree"])
@@ -378,6 +426,71 @@ def _is_original_copy(worktree: Path, original: Path, path: bytes) -> bool:
         )
     except (OSError, RuntimeError):
         return False
+
+
+def _list_disposable_files(worktree: Path, ignored: Sequence[bytes]) -> set[bytes]:
+    """Ignored files whose bytes still hash to a value the program that made them listed for their path.
+
+    The list's path is joined here rather than asked of `git rev-parse --git-path`, whose absolute form follows a link
+    in the list's place to wherever it points.
+    """
+    git_folder = Path(os.fsdecode(_read_git_output(worktree, *GIT_FOLDER_QUERY).rstrip(LINE_END)))
+    record = git_folder / DISPOSABLE_RECORD_FILE
+    fingerprints = _read_fingerprints(record)
+
+    return {path for path in ignored if _is_unchanged_output(worktree, path, fingerprints.get(path, set()))}
+
+
+def _read_fingerprints(record: Path) -> dict[bytes, set[str]]:
+    """Listed hashes by path; a line in another shape, such as one sha256sum escapes, vouches for nothing."""
+    lines = _read_record(record).split(LINE_END)
+    fingerprints: dict[bytes, set[str]] = {}
+
+    for match in filter(None, map(DISPOSABLE_RECORD_LINE.fullmatch, lines)):
+        fingerprints.setdefault(match[2], set()).add(match[1].decode(ENCODING))
+    return fingerprints
+
+
+def _read_record(record: Path) -> bytes:
+    """Opened without following a link and without waiting on a pipe, and read only as an ordinary file with one
+    name, so a record shared with another Git folder vouches for nothing here."""
+    try:
+        with open(record, "rb", opener=_open_record) as opened:
+            _check_single_name_file(opened.fileno(), record)
+            return opened.read()
+    except FileNotFoundError:
+        return b""
+    except OSError as error:
+        raise CommandError(f"could not read {RECORD_NAME} {record}: {error}") from error
+
+
+def _check_single_name_file(descriptor: int, record: Path) -> None:
+    details = os.fstat(descriptor)
+
+    if not stat.S_ISREG(details.st_mode) or details.st_nlink != 1:
+        raise CommandError(f"{RECORD_NAME} {record} is not an ordinary file with one name")
+
+
+def _open_record(path: str, flags: int) -> int:
+    return os.open(path, flags | RECORD_OPEN_FLAGS)
+
+
+def _is_unchanged_output(worktree: Path, path: bytes, fingerprints: set[str]) -> bool:
+    name = os.fsdecode(path)
+
+    try:
+        return bool(fingerprints) and _is_unlinked_file(worktree, name) and _hash_file(worktree / name) in fingerprints
+    except (OSError, RuntimeError):
+        return False
+
+
+def _hash_file(path: Path) -> str:
+    digest = hashlib.sha256()
+
+    with path.open("rb") as opened:
+        for block in iter(functools.partial(opened.read, HASH_BLOCK_SIZE), b""):
+            digest.update(block)
+    return digest.hexdigest()
 
 
 def _is_outside_folder(path: Path, root: Path, folder: Path) -> bool:
