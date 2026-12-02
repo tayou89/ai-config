@@ -879,7 +879,10 @@ class CheckoutDifferencesTest(unittest.TestCase):
         answers = {"status": " M CLAUDE.md\n", "rev-list": "2\t1\n"}
         differences = install.find_checkout_differences(self._make_runner(answers, 0), Path("/repo"), 0.0)
 
-        self.assertEqual(len(differences), 3)
+        self.assertEqual(
+            [difference.kind for difference in differences],
+            [install.DifferenceKind.UNCOMMITTED, install.DifferenceKind.UNPUSHED, install.DifferenceKind.UNPULLED],
+        )
 
     def test_clean_checkout_has_no_differences(self):
         answers = {"status": "", "rev-list": "0\t0\n"}
@@ -889,7 +892,9 @@ class CheckoutDifferencesTest(unittest.TestCase):
     def test_missing_upstream_is_reported(self):
         answers = {"status": "", "rev-list": ""}
 
-        self.assertEqual(len(install.find_checkout_differences(self._make_runner(answers, 128), Path("/repo"), 0.0)), 1)
+        differences = install.find_checkout_differences(self._make_runner(answers, 128), Path("/repo"), 0.0)
+
+        self.assertEqual([difference.kind for difference in differences], [install.DifferenceKind.NO_UPSTREAM])
 
     def _make_runner(self, answers: dict, rev_list_code: int):
         def run(arguments: Sequence[str], timeout: float | None = None) -> subprocess.CompletedProcess[str]:
@@ -899,6 +904,81 @@ class CheckoutDifferencesTest(unittest.TestCase):
             return subprocess.CompletedProcess([], code, stdout=answers.get(command, ""), stderr="")
 
         return run
+
+
+class CheckJsonTest(unittest.TestCase):
+    """--check=json is what programs judge by, such as the laptop's settings-install job (2026-12-02 rollback)."""
+
+    SECTIONS = {
+        install.NOT_INSTALLED_SECTION: ["copy scripts/a.py -> /home/x/.claude/scripts/a.py"],
+        install.CODEX_HOOKS_SECTION: ["untrusted line"],
+        install.LOCAL_ONLY_SECTION: ["/home/x/.claude/settings.json: env.X"],
+    }
+    CHECKOUT = [install.Difference(install.DifferenceKind.UNPULLED, "1 commits on the remote are not pulled into /r")]
+
+    def test_json_names_each_difference_by_kind(self):
+        differences = [*self.CHECKOUT, *install.list_installer_differences(self.SECTIONS)]
+        output = io.StringIO()
+
+        with redirect_stdout(output):
+            install.print_check_json(differences)
+        self.assertEqual(
+            json.loads(output.getvalue()),
+            {
+                "differences": [
+                    {"kind": "unpulled", "text": "1 commits on the remote are not pulled into /r"},
+                    {"kind": "not-installed", "text": "copy scripts/a.py -> /home/x/.claude/scripts/a.py"},
+                    {"kind": "codex-hooks", "text": "untrusted line"},
+                    {"kind": "local-only", "text": "/home/x/.claude/settings.json: env.X"},
+                ],
+            },
+        )
+
+    def test_json_leaves_out_the_hook_counts_for_people(self):
+        output = io.StringIO()
+
+        with redirect_stdout(output):
+            install.print_check_json([])
+        self.assertEqual(json.loads(output.getvalue()), {"differences": []})
+        self.assertNotIn(install.COVERAGE_HEADING, output.getvalue())
+
+    def test_report_for_people_keeps_its_sections_in_order(self):
+        differences = [*self.CHECKOUT, *install.list_installer_differences(self.SECTIONS)]
+
+        self.assertEqual(
+            list(install.group_differences(differences)),
+            [
+                install.CHECKOUT_SECTION,
+                install.NOT_INSTALLED_SECTION,
+                install.CODEX_HOOKS_SECTION,
+                install.LOCAL_ONLY_SECTION,
+            ],
+        )
+
+    def test_kind_names_stay_as_programs_read_them(self):
+        self.assertEqual(
+            {kind.value for kind in install.DifferenceKind},
+            {"uncommitted", "unpushed", "unpulled", "no-upstream", "not-installed", "codex-hooks", "local-only"},
+        )
+
+    def test_every_kind_has_a_section_for_people(self):
+        self.assertEqual(set(install.KIND_HEADINGS), set(install.DifferenceKind))
+
+    def test_check_alone_keeps_the_report_for_people(self):
+        options = install.parse_options(["--check"])
+
+        self.assertTrue(options.check)
+        self.assertFalse(options.json_output)
+
+    def test_check_takes_json(self):
+        options = install.parse_options(["--check=json"])
+
+        self.assertTrue(options.check)
+        self.assertTrue(options.json_output)
+
+    def test_check_refuses_an_unknown_format(self):
+        with redirect_stderr(io.StringIO()), self.assertRaises(SystemExit):
+            install.parse_options(["--check=yaml"])
 
 
 class RegistrationTest(unittest.TestCase):
