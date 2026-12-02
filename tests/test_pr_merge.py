@@ -11,6 +11,7 @@ import subprocess
 import tempfile
 import time
 import unittest
+from collections.abc import Sequence
 from pathlib import Path
 from typing import Any
 from unittest import mock
@@ -25,13 +26,15 @@ EXIT_MERGED = 0
 EXIT_NOT_READY = 2
 EXIT_NO_POLICY = 3
 EXIT_COMMAND_FAILED = 4
-RUNNING_CHECK = {**PASSED_CHECK, "status": "IN_PROGRESS", "conclusion": None}
-PENDING_STATUS = {"__typename": "StatusContext", "context": "checks", "state": "PENDING"}
+RUNNING_CHECK = {**PASSED_CHECK, "status": "in_progress", "conclusion": None}
 FAST_WAIT = ["--wait", "--poll-seconds", "0.05"]
 SHORT_WAIT = ["--wait-minutes", "0.05"]
 MERGEABLE = "MERGEABLE"
 CONFLICTING = "CONFLICTING"
 UNKNOWN = "UNKNOWN"
+CLEAN = "CLEAN"
+UNSTABLE = "UNSTABLE"
+BLOCKED = "BLOCKED"
 MAX_CONFLICT_VIEWS = 4
 UPDATE_BRANCH_CALL = ["api", "repos/{owner}/{repo}/pulls/1/update-branch", "--method", "PUT"]
 UPDATE_BRANCH_SUFFIX = "/update-branch"
@@ -45,39 +48,75 @@ UNACQUIRED_ANNOTATION = {
     "annotation_level": "failure",
     "message": "The job was not acquired by Runner of type hosted even after multiple attempts",
 }
-UNACQUIRED_JOB = {
-    "id": JOB_ID,
-    "run_id": RUN_ID,
-    "run_attempt": 1,
-    "runner_id": 0,
-    "steps": [],
-    "check_run_url": f"https://api.github.com/repos/owner/repo/check-runs/{JOB_ID}",
-}
-CANCELLED_CHECK_RUN = {
-    "id": JOB_ID,
-    "name": "checks",
-    "status": "completed",
-    "conclusion": "cancelled",
-    "app": {"slug": "github-actions"},
-}
-
-
-def job_url(run: int, job: int) -> str:
-    return f"https://github.com/owner/repo/actions/runs/{run}/job/{job}"
+CHECK_RECORD_WORDS = ("check-runs", "check-suites", "annotations")
+HEAD_COMMIT = "head"
 
 
 def make_check(**values: Any) -> dict[str, Any]:
     return {**PASSED_CHECK, **values}
 
 
-CANCELLED_CHECK = make_check(conclusion="CANCELLED", detailsUrl=job_url(RUN_ID, JOB_ID))
-RERUN_RUNNING = make_check(status="IN_PROGRESS", conclusion=None, detailsUrl=job_url(RUN_ID, NEW_JOB_ID))
-RERUN_PASSED = make_check(detailsUrl=job_url(RUN_ID, NEW_JOB_ID))
+def make_unacquired_job(job_id: int, run_id: int) -> dict[str, Any]:
+    """A job GitHub cancelled before any runner took it, as listed on 2026-12-01 (job 141958063627)."""
+    return make_check(
+        id=job_id,
+        run_id=run_id,
+        conclusion="cancelled",
+        runner_id=0,
+        steps=[],
+        check_run_url=f"https://api.github.com/repos/owner/repo/check-runs/{job_id}",
+    )
 
 
-def make_pull_request(checks: list[dict[str, Any]], state: str, mergeable: str = MERGEABLE) -> Any:
+CANCELLED_CHECK = make_unacquired_job(JOB_ID, RUN_ID)
+RERUN_RUNNING = make_check(id=NEW_JOB_ID, run_id=RUN_ID, status="in_progress", conclusion=None)
+RERUN_PASSED = make_check(id=NEW_JOB_ID, run_id=RUN_ID)
+
+
+def make_pull_request(
+    checks: list[dict[str, Any]],
+    state: str,
+    mergeable: str = MERGEABLE,
+    merge_state: str = CLEAN,
+    head: str = HEAD_COMMIT,
+    runs: Sequence[dict[str, Any]] = (),
+) -> Any:
     """A pr-merge.PullRequest; the script is loaded at run time, so its type is not known statically."""
-    return pr_merge.PullRequest(1, "url", state, False, mergeable, BASE, "task-a", "head", tuple(checks), None)
+    return pr_merge.PullRequest(
+        1, "url", state, False, mergeable, merge_state, BASE, "task-a", head, tuple(checks), tuple(runs), None
+    )
+
+
+def list_check_record_calls(world: WorkflowWorld) -> list[list[str]]:
+    """Calls to GitHub's check records, which a fine-grained key cannot make."""
+    return [
+        call
+        for call in world.list_gh_calls()
+        if (call[0] == "api" and any(word in call[1] for word in CHECK_RECORD_WORDS))
+        or "statusCheckRollup" in ",".join(call)
+    ]
+
+
+def check_no_check_record_calls(test: unittest.TestCase, world: WorkflowWorld) -> None:
+    test.assertEqual(list_check_record_calls(world), [])
+
+
+def check_only_annotation_calls(test: unittest.TestCase, world: WorkflowWorld) -> None:
+    test.assertEqual([call for call in list_check_record_calls(world) if "annotations" not in call[1]], [])
+
+
+def make_run(run_id: int, **values: Any) -> dict[str, Any]:
+    return {"id": run_id, "name": "checks", "head_sha": HEAD_COMMIT, "run_attempt": 1, "status": "completed", **values}
+
+
+def make_job(job_id: int, **values: Any) -> dict[str, Any]:
+    """A job as GitHub's job listing gives it, in run 1 on the head."""
+    return {"id": job_id, "run_id": 1, "run_attempt": 1, "name": "checks", "head_sha": HEAD_COMMIT, **values}
+
+
+def read_own_run(head: str) -> str:
+    """The run the double gives a head's jobs that a test leaves without one."""
+    return str(int(head[:8], 16))
 
 
 def open_task(world: WorkflowWorld, number: int, branch: str, name: str) -> tuple[Path, str]:
@@ -100,11 +139,11 @@ class CheckEvaluationTest(unittest.TestCase):
 
     def test_cancelled_skipped_neutral_failed_and_pending_checks_are_not_passes(self) -> None:
         cases = {
-            "cancelled": make_check(conclusion="CANCELLED"),
-            "skipped": make_check(conclusion="SKIPPED"),
-            "neutral": make_check(conclusion="NEUTRAL"),
-            "failure": make_check(conclusion="FAILURE"),
-            "in_progress": make_check(status="IN_PROGRESS", conclusion=None),
+            "cancelled": make_check(conclusion="cancelled"),
+            "skipped": make_check(conclusion="skipped"),
+            "neutral": make_check(conclusion="neutral"),
+            "failure": make_check(conclusion="failure"),
+            "in_progress": make_check(status="in_progress", conclusion=None),
         }
 
         for word, entry in cases.items():
@@ -114,12 +153,47 @@ class CheckEvaluationTest(unittest.TestCase):
                 self.assertEqual(len(problems), 1)
                 self.assertIn(word, problems[0])
 
-    def test_status_context_counts_by_state(self) -> None:
-        passed = {"__typename": "StatusContext", "context": "checks", "state": "SUCCESS"}
-        pending = {"__typename": "StatusContext", "context": "checks", "state": "PENDING"}
+    def test_merge_state_refuses_what_github_actions_does_not_show(self) -> None:
+        lint_failed = make_check(name="lint", conclusion="failure")
+        lint_skipped = make_check(name="lint", conclusion="skipped")
+        cases: dict[str, tuple[list[dict[str, Any]], str, str | None]] = {
+            "clean": ([PASSED_CHECK], CLEAN, None),
+            "has hooks": ([PASSED_CHECK], "HAS_HOOKS", None),
+            "outside actions": ([PASSED_CHECK, lint_skipped], UNSTABLE, "outside GitHub Actions"),
+            "another job failed": ([PASSED_CHECK, lint_failed], UNSTABLE, "'lint' is failure"),
+            "blocked": ([PASSED_CHECK], BLOCKED, "blocked by the repository's rules"),
+            "not worked out": ([PASSED_CHECK], UNKNOWN, "run this again in a minute"),
+            "dirty": ([PASSED_CHECK], "DIRTY", "merge state as dirty"),
+            "behind": ([PASSED_CHECK], "BEHIND", "behind the base"),
+            "empty": ([PASSED_CHECK], "", "merge state as empty"),
+            "unknown value": ([PASSED_CHECK], "SOMETHING_NEW", "merge state as something_new"),
+        }
 
-        self.assertEqual(pr_merge.list_check_problems([passed], ["checks"]), [])
-        self.assertIn("pending", pr_merge.list_check_problems([pending], ["checks"])[0])
+        for word, (checks, merge_state, refusal) in cases.items():
+            with self.subTest(word):
+                problems = pr_merge.list_merge_state_problems(
+                    make_pull_request(checks, "OPEN", merge_state=merge_state)
+                )
+
+                if refusal is None:
+                    self.assertEqual(problems, [])
+                else:
+                    self.assertEqual(len(problems), 1)
+                    self.assertIn(refusal, problems[0])
+
+    def test_only_a_refused_key_is_blamed_for_an_unread_note(self) -> None:
+        cases = {
+            "refused": ("gh api failed: Resource not accessible by personal access token (HTTP 403)", True),
+            "connection": ("gh api failed: connection reset", False),
+        }
+
+        for word, (message, blamed) in cases.items():
+            failure = pr_merge.CommandError(message)
+
+            with self.subTest(word), mock.patch.object(pr_merge, "read_json", side_effect=failure):
+                with self.assertRaises(pr_merge.CommandError) as raised:
+                    pr_merge.read_annotations(JOB_ID)
+                self.assertEqual("fine-grained GitHub key" in str(raised.exception), blamed)
 
     def test_other_checks_do_not_stand_in_for_a_required_one(self) -> None:
         other = make_check(name="lint")
@@ -127,22 +201,28 @@ class CheckEvaluationTest(unittest.TestCase):
         self.assertIn("has not run", pr_merge.list_check_problems([other], ["checks"])[0])
 
     def test_waits_only_while_a_required_check_has_not_started_or_finished(self) -> None:
-        cases: dict[str, tuple[list[dict[str, Any]], str, str, bool]] = {
-            "not started": ([], "OPEN", MERGEABLE, True),
-            "running": ([RUNNING_CHECK], "OPEN", MERGEABLE, True),
-            "status pending": ([PENDING_STATUS], "OPEN", MERGEABLE, True),
-            "passed": ([PASSED_CHECK], "OPEN", MERGEABLE, False),
-            "failed": ([make_check(conclusion="FAILURE")], "OPEN", MERGEABLE, False),
-            "only another check": ([make_check(name="lint")], "OPEN", MERGEABLE, True),
-            "merged": ([RUNNING_CHECK], "MERGED", MERGEABLE, False),
-            "not started, conflict check unfinished": ([], "OPEN", UNKNOWN, True),
-            "not started, conflicting": ([], "OPEN", CONFLICTING, False),
-            "running, conflicting": ([RUNNING_CHECK], "OPEN", CONFLICTING, False),
+        lint_running = make_check(name="lint", status="in_progress", conclusion=None)
+        lint_failed = make_check(name="lint", conclusion="failure")
+        cases: dict[str, tuple[list[dict[str, Any]], str, str, str, bool]] = {
+            "not started": ([], "OPEN", MERGEABLE, CLEAN, True),
+            "running": ([RUNNING_CHECK], "OPEN", MERGEABLE, UNSTABLE, True),
+            "passed": ([PASSED_CHECK], "OPEN", MERGEABLE, CLEAN, False),
+            "failed": ([make_check(conclusion="failure")], "OPEN", MERGEABLE, UNSTABLE, False),
+            "only another check": ([make_check(name="lint")], "OPEN", MERGEABLE, CLEAN, True),
+            "merged": ([RUNNING_CHECK], "MERGED", MERGEABLE, UNSTABLE, False),
+            "not started, conflict check unfinished": ([], "OPEN", UNKNOWN, UNKNOWN, True),
+            "not started, conflicting": ([], "OPEN", CONFLICTING, "DIRTY", False),
+            "running, conflicting": ([RUNNING_CHECK], "OPEN", CONFLICTING, "DIRTY", False),
+            "passed, state not worked out": ([PASSED_CHECK], "OPEN", MERGEABLE, UNKNOWN, True),
+            "passed, state blocked": ([PASSED_CHECK], "OPEN", MERGEABLE, BLOCKED, True),
+            "passed, unstable from outside": ([PASSED_CHECK], "OPEN", MERGEABLE, UNSTABLE, True),
+            "passed, another job running": ([PASSED_CHECK, lint_running], "OPEN", MERGEABLE, UNSTABLE, True),
+            "passed, another job failed": ([PASSED_CHECK, lint_failed], "OPEN", MERGEABLE, UNSTABLE, False),
         }
 
-        for word, (checks, state, mergeable, waits) in cases.items():
+        for word, (checks, state, mergeable, merge_state, waits) in cases.items():
             with self.subTest(word):
-                pull_request = make_pull_request(checks, state, mergeable)
+                pull_request = make_pull_request(checks, state, mergeable, merge_state)
 
                 self.assertEqual(pr_merge.is_waiting_for_checks(pull_request, ["checks"]), waits)
 
@@ -151,6 +231,7 @@ class MergeTest(unittest.TestCase):
     def setUp(self) -> None:
         self.world = WorkflowWorld(POLICY)
         self.addCleanup(self.world.close)
+        self.addCleanup(check_no_check_record_calls, self, self.world)
 
     def make_task(self, number: int, branch: str, name: str) -> tuple[Path, str]:
         return open_task(self.world, number, branch, name)
@@ -188,11 +269,247 @@ class MergeTest(unittest.TestCase):
 
     def test_refuses_when_the_required_check_was_skipped(self) -> None:
         worktree, head = self.make_task(1, "task-a", "a.txt")
-        self.world.set_checks(head, [make_check(conclusion="SKIPPED")])
+        self.world.set_checks(head, [make_check(conclusion="skipped")])
         result = self.merge(worktree)
 
         self.assertEqual(result.returncode, EXIT_NOT_READY)
         self.assertIn("skipped", result.stderr)
+
+    def test_reads_the_checks_without_githubs_check_records(self) -> None:
+        worktree, _ = self.make_task(1, "task-a", "a.txt")
+        result = self.merge(worktree)
+
+        self.assertEqual(result.returncode, EXIT_MERGED, result.stderr)
+        check_no_check_record_calls(self, self.world)
+
+    def test_refuses_a_failed_check_from_outside_github_actions(self) -> None:
+        """A same-named check another app reports does not count, and its failure still stops the merge."""
+        worktree, head = self.make_task(1, "task-a", "a.txt")
+        self.world.update_state(foreignChecks={head: [{"name": "checks", "state": "failure"}]})
+        result = self.merge(worktree)
+
+        self.assertEqual(result.returncode, EXIT_NOT_READY)
+        self.assertIn("outside GitHub Actions", result.stderr)
+        self.assertEqual(self.world.remote_tip(), self.world.git(self.world.original, "rev-parse", "HEAD"))
+
+    def test_a_same_named_pass_from_outside_github_actions_does_not_stand_in(self) -> None:
+        worktree, head = self.make_task(1, "task-a", "a.txt")
+        self.world.set_checks(head, [])
+        self.world.update_state(foreignChecks={head: [{"name": "checks", "state": "success"}]})
+        result = self.merge(worktree)
+
+        self.assertEqual(result.returncode, EXIT_NOT_READY)
+        self.assertIn("as a GitHub Actions job", result.stderr)
+
+    def test_stops_when_this_computer_cannot_read_github_actions(self) -> None:
+        worktree, _ = self.make_task(1, "task-a", "a.txt")
+        self.world.update_state(actionsReadable=False)
+        result = self.merge(worktree)
+
+        self.assertEqual(result.returncode, EXIT_COMMAND_FAILED)
+        self.assertIn("needs read access to Actions", result.stderr)
+        self.assertEqual([call for call in self.world.list_gh_calls() if call[:2] == ["pr", "merge"]], [])
+        self.assertEqual(self.world.remote_tip(), self.world.git(self.world.original, "rev-parse", "HEAD"))
+
+    def test_a_partial_or_odd_actions_listing_is_not_trusted(self) -> None:
+        run = make_run(1)
+        job = make_job(2)
+        moving = {
+            "count above the entries": [
+                {"total_count": 2, "workflow_runs": [run]},
+                {"total_count": 2, "workflow_runs": []},
+            ],
+            "one entry twice": [{"total_count": 2, "workflow_runs": [run, run]}],
+            "job ahead of its run": [
+                {"total_count": 1, "workflow_runs": [run]},
+                {"total_count": 1, "jobs": [{**job, "run_attempt": 2}]},
+            ],
+        }
+        odd = {
+            "no list": [{"total_count": 1, "workflow_runs": None}],
+            "not an object": [{"total_count": 1, "workflow_runs": [run]}, {"total_count": 2, "jobs": [job, None]}],
+            "other head": [
+                {"total_count": 1, "workflow_runs": [{**run, "head_sha": "other"}]},
+                {"total_count": 1, "jobs": [job]},
+            ],
+            "no attempt": [
+                {"total_count": 1, "workflow_runs": [run]},
+                {"total_count": 1, "jobs": [{**job, "run_attempt": None}]},
+            ],
+            "run without status": [
+                {"total_count": 1, "workflow_runs": [{**run, "status": None}]},
+                {"total_count": 0, "jobs": []},
+            ],
+            "run id not a number": [
+                {"total_count": 1, "workflow_runs": [run]},
+                {"total_count": 1, "jobs": [{**job, "run_id": []}]},
+            ],
+        }
+
+        for word, answer in [
+            *((word, answer * pr_merge.LISTING_READS) for word, answer in moving.items()),
+            *odd.items(),
+        ]:
+            with self.subTest(word), mock.patch.object(pr_merge, "read_json", side_effect=answer) as read_json:
+                with self.assertRaises(pr_merge.CommandError) as raised:
+                    pr_merge.read_head_records(HEAD_COMMIT)
+                self.assertNotIn("needs read access to Actions", str(raised.exception))
+                self.assertEqual(read_json.call_count, len(answer))
+
+    def test_a_listing_that_moves_once_is_read_again(self) -> None:
+        run = make_run(1)
+        job = make_job(2)
+        answers = [
+            {"total_count": 2, "workflow_runs": [run]},
+            {"total_count": 2, "workflow_runs": []},
+            {"total_count": 1, "workflow_runs": [run]},
+            {"total_count": 1, "jobs": [job]},
+        ]
+
+        with mock.patch.object(pr_merge, "read_json", side_effect=answers):
+            records = pr_merge.read_head_records(HEAD_COMMIT)
+        self.assertEqual((records.runs, records.jobs), ((run,), (job,)))
+
+    def test_reads_every_page_of_a_listing(self) -> None:
+        jobs = [make_job(index, name=f"job {index}") for index in range(101)]
+        answers = [
+            {"total_count": 1, "workflow_runs": [make_run(1)]},
+            {"total_count": 101, "jobs": jobs[:100]},
+            {"total_count": 101, "jobs": jobs[100:]},
+        ]
+
+        with mock.patch.object(pr_merge, "read_json", side_effect=answers) as read_json:
+            records = pr_merge.read_head_records(HEAD_COMMIT)
+        self.assertEqual(len(records.jobs), 101)
+        self.assertTrue(read_json.call_args_list[-1].args[0][-1].endswith("&page=2"))
+
+    def test_refuses_a_run_search_longer_than_github_shows(self) -> None:
+        answers = [{"total_count": pr_merge.SEARCH_LIMIT, "workflow_runs": [make_run(1)]}]
+
+        with mock.patch.object(pr_merge, "read_json", side_effect=answers), self.assertRaises(pr_merge.CommandError) as raised:
+            pr_merge.read_head_records(HEAD_COMMIT)
+        self.assertIn("at most", str(raised.exception))
+
+    def test_reads_a_job_listing_past_the_search_limit(self) -> None:
+        """Only GitHub's search for runs stops at its limit; a run's job listing pages on."""
+        jobs = [make_job(index, name=f"job {index}") for index in range(pr_merge.SEARCH_LIMIT + 1)]
+        pages = [jobs[start : start + pr_merge.PAGE_SIZE] for start in range(0, len(jobs), pr_merge.PAGE_SIZE)]
+        answers = [
+            {"total_count": 1, "workflow_runs": [make_run(1)]},
+            *({"total_count": len(jobs), "jobs": page} for page in pages),
+        ]
+
+        with mock.patch.object(pr_merge, "read_json", side_effect=answers):
+            records = pr_merge.read_head_records(HEAD_COMMIT)
+        self.assertEqual(len(records.jobs), len(jobs))
+
+    def test_runs_hide_what_their_jobs_do_not_show(self) -> None:
+        settled = make_run(7, conclusion="success")
+        rerunning = make_run(7, run_attempt=2, conclusion="success")
+        job = make_check(run_id=7, run_attempt=1)
+        cases: dict[str, tuple[list[dict[str, Any]], list[dict[str, Any]], str | None, bool]] = {
+            "settled": ([settled], [job], None, False),
+            "still going": ([make_run(7, status="in_progress")], [job], "has not finished", True),
+            "queued without jobs": ([settled, make_run(8, status="queued")], [job], "has not finished", True),
+            "new attempt not listed": ([rerunning], [job], "attempt 2", True),
+            "failed before any job": (
+                [settled, make_run(8, conclusion="startup_failure")],
+                [job],
+                "ended startup_failure before any job ran",
+                False,
+            ),
+        }
+
+        for word, (runs, checks, refusal, waits) in cases.items():
+            with self.subTest(word):
+                pull_request = make_pull_request(checks, "OPEN", runs=runs)
+                problems = pr_merge.list_run_problems(pull_request)
+
+                self.assertEqual(pr_merge.is_waiting_for_checks(pull_request, ["checks"]), waits)
+                if refusal is None:
+                    self.assertEqual(problems, [])
+                else:
+                    self.assertTrue(any(refusal in problem for problem in problems), problems)
+
+    def test_does_not_wait_on_a_merge_state_a_run_that_failed_before_any_job_explains(self) -> None:
+        runs = [make_run(7, conclusion="success"), make_run(8, conclusion="startup_failure")]
+        pull_request = make_pull_request([make_check(run_id=7, run_attempt=1)], "OPEN", merge_state=UNSTABLE, runs=runs)
+
+        self.assertFalse(pr_merge.is_waiting_for_checks(pull_request, ["checks"]))
+        self.assertIn("before any job ran", pr_merge.list_head_problems(pull_request, ["checks"])[0])
+
+    def test_refuses_a_run_still_going_beside_a_passed_check(self) -> None:
+        worktree, head = self.make_task(1, "task-a", "a.txt")
+        self.world.update_state(extraRuns={head: [{"id": 900, "name": "deploy preview", "status": "queued"}]})
+        result = self.merge(worktree)
+
+        self.assertEqual(result.returncode, EXIT_NOT_READY)
+        self.assertIn("'deploy preview' on its head has not finished", result.stderr)
+
+    def test_a_re_run_in_progress_does_not_pass_on_its_earlier_success(self) -> None:
+        worktree, head = self.make_task(1, "task-a", "a.txt")
+        self.world.update_state(runSequences={read_own_run(head): [{"run_attempt": 2}]})
+        result = self.merge(worktree)
+
+        self.assertEqual(result.returncode, EXIT_NOT_READY)
+        self.assertIn("has not finished attempt 2", result.stderr)
+
+    def test_merges_after_reading_every_page_and_a_listing_that_moved(self) -> None:
+        worktree, head = self.make_task(1, "task-a", "a.txt")
+        checks = [PASSED_CHECK, make_check(name="lint"), make_check(name="docs")]
+        self.world.update_state(checks={head: checks}, pageSize=1, runCountSequence=[2, 1])
+        result = self.merge(worktree)
+        job_reads = [call for call in self.world.list_gh_calls() if call[0] == "api" and "/jobs?" in call[1]]
+
+        self.assertEqual(result.returncode, EXIT_MERGED, result.stderr)
+        self.assertTrue(any(call[1].endswith("&page=3") for call in job_reads))
+
+    def test_a_listing_that_keeps_moving_stops_without_a_merge(self) -> None:
+        worktree, _ = self.make_task(1, "task-a", "a.txt")
+        self.world.update_state(runCountSequence=[2])
+        result = self.merge(worktree)
+
+        self.assertEqual(result.returncode, EXIT_COMMAND_FAILED)
+        self.assertIn("changed while it was read", result.stderr)
+        self.assertNotIn("needs read access to Actions", result.stderr)
+        self.assertEqual([call for call in self.world.list_gh_calls() if call[:2] == ["pr", "merge"]], [])
+
+    def test_a_same_named_skip_from_outside_github_actions_is_not_seen(self) -> None:
+        """The accepted limit: GitHub's merge state counts a skipped or neutral check as passing, and a fine-grained
+        key cannot read the check itself."""
+        worktree, head = self.make_task(1, "task-a", "a.txt")
+        self.world.update_state(foreignChecks={head: [{"name": "checks", "state": "skipped"}]})
+        result = self.merge(worktree)
+
+        self.assertEqual(result.returncode, EXIT_MERGED, result.stderr)
+
+    def test_counts_each_run_by_its_latest_attempt(self) -> None:
+        """A new attempt lists every job of its run again, those not re-run included (run 46661530983)."""
+        first = make_check(id=1, run_id=7, run_attempt=1, conclusion="cancelled")
+        second = make_check(id=3, run_id=7, run_attempt=2)
+        copied = make_check(id=4, run_id=7, run_attempt=2, name="checks-linux")
+        other_run = make_check(id=2, run_id=8, run_attempt=1, conclusion="failure")
+
+        latest = pr_merge.select_latest_attempts([second, other_run, first, copied])
+
+        self.assertEqual(sorted(job["id"] for job in latest), [2, 3, 4])
+
+    def test_a_skipped_job_beside_a_same_named_pass_in_one_attempt_is_not_a_pass(self) -> None:
+        skipped = make_check(id=1, run_id=7, run_attempt=1, conclusion="skipped")
+        passed = make_check(id=2, run_id=7, run_attempt=1)
+        latest = pr_merge.select_latest_attempts([skipped, passed])
+
+        self.assertEqual(len(latest), 2)
+        self.assertIn("skipped", pr_merge.list_check_problems(latest, ["checks"])[0])
+
+    def test_refuses_a_skipped_job_beside_a_same_named_pass_in_one_run(self) -> None:
+        worktree, head = self.make_task(1, "task-a", "a.txt")
+        self.world.set_checks(head, [make_check(conclusion="skipped"), PASSED_CHECK])
+        result = self.merge(worktree)
+
+        self.assertEqual(result.returncode, EXIT_NOT_READY)
+        self.assertIn("skipped", result.stderr)
+        self.assertEqual([call for call in self.world.list_gh_calls() if call[:2] == ["pr", "merge"]], [])
 
     def test_refuses_a_draft_and_a_conflicting_pull_request(self) -> None:
         worktree, _ = self.make_task(1, "task-a", "a.txt")
@@ -365,6 +682,7 @@ class WaitTest(unittest.TestCase):
     def setUp(self) -> None:
         self.world = WorkflowWorld(POLICY)
         self.addCleanup(self.world.close)
+        self.addCleanup(check_no_check_record_calls, self, self.world)
 
     def make_task(self, number: int, branch: str, name: str) -> tuple[Path, str]:
         return open_task(self.world, number, branch, name)
@@ -402,9 +720,21 @@ class WaitTest(unittest.TestCase):
         self.assertEqual(len(self.list_calls(["pr", "merge"])), 1)
         self.assertTrue((self.world.original / "a.txt").exists())
 
+    def test_waits_for_a_run_with_no_job_yet_and_then_merges(self) -> None:
+        worktree, head = self.make_task(1, "task-a", "a.txt")
+        finished = {"status": "completed", "conclusion": "success"}
+        self.world.update_state(
+            extraRuns={head: [{"id": 900, "name": "deploy preview"}]},
+            runSequences={"900": [{"status": "queued"}, {"status": "in_progress"}, finished]},
+        )
+        result = self.wait_and_merge(worktree)
+
+        self.assertEqual(result.returncode, EXIT_MERGED, result.stderr)
+        self.assertEqual(len(self.list_calls(["pr", "merge"])), 1)
+
     def test_stops_waiting_on_a_failed_check_without_merging(self) -> None:
         worktree, head = self.make_task(1, "task-a", "a.txt")
-        self.set_check_sequence(head, [*[[RUNNING_CHECK]] * 4, [make_check(conclusion="FAILURE")]])
+        self.set_check_sequence(head, [*[[RUNNING_CHECK]] * 4, [make_check(conclusion="failure")]])
         result = self.wait_and_merge(worktree)
 
         self.assertEqual(result.returncode, EXIT_NOT_READY)
@@ -413,7 +743,7 @@ class WaitTest(unittest.TestCase):
 
     def test_leaves_a_moved_base_out_of_a_head_whose_checks_failed(self) -> None:
         worktree, head = self.make_task(1, "task-a", "a.txt")
-        self.world.set_checks(head, [make_check(conclusion="FAILURE")])
+        self.world.set_checks(head, [make_check(conclusion="failure")])
         self.world.push_base_commit("other.txt", "other\n")
         result = self.wait_and_merge(worktree)
 
@@ -428,6 +758,22 @@ class WaitTest(unittest.TestCase):
 
         self.assertEqual(result.returncode, EXIT_NOT_READY)
         self.assertIn("in_progress", result.stderr)
+        self.assertEqual(self.list_calls(["pr", "merge"]), [])
+
+    def test_waits_for_githubs_merge_state_after_the_checks_pass(self) -> None:
+        worktree, _ = self.make_task(1, "task-a", "a.txt")
+        self.world.update_state(mergeStateSequences={"1": [UNSTABLE, BLOCKED, UNKNOWN, CLEAN]})
+        result = self.wait_and_merge(worktree)
+
+        self.assertEqual(result.returncode, EXIT_MERGED, result.stderr)
+
+    def test_a_check_outside_github_actions_that_never_passes_ends_with_the_wait(self) -> None:
+        worktree, head = self.make_task(1, "task-a", "a.txt")
+        self.world.update_state(foreignChecks={head: [{"name": "deploy", "state": "pending"}]})
+        result = self.wait_and_merge(worktree, *SHORT_WAIT)
+
+        self.assertEqual(result.returncode, EXIT_NOT_READY)
+        self.assertIn("outside GitHub Actions", result.stderr)
         self.assertEqual(self.list_calls(["pr", "merge"]), [])
 
     def test_brings_in_a_moved_base_on_github_then_merges_and_cleanup_finds_it(self) -> None:
@@ -449,6 +795,19 @@ class WaitTest(unittest.TestCase):
         self.assertTrue((self.world.original / "other.txt").exists())
         self.assertEqual(cleanup.returncode, EXIT_MERGED, cleanup.stderr)
         self.assertFalse(worktree.exists())
+
+    def test_leaves_a_head_github_reports_behind_to_the_session(self) -> None:
+        """While the head is behind, GitHub's merge state says nothing about checks from outside GitHub Actions, so
+        the base is not brought in on that state."""
+        worktree, _ = self.make_task(1, "task-a", "a.txt")
+        self.world.push_base_commit("other.txt", "other\n")
+        self.world.update_state(mergeStateSequences={"1": ["BEHIND"]})
+        result = self.wait_and_merge(worktree)
+
+        self.assertEqual(result.returncode, EXIT_NOT_READY)
+        self.assertIn("behind the base", result.stderr)
+        self.assertEqual(self.list_calls(UPDATE_BRANCH_CALL), [])
+        self.assertEqual(self.list_calls(["pr", "merge"]), [])
 
     def test_automatic_deletion_leaves_the_task_branch_at_the_merged_head_and_older_branches_swept(self) -> None:
         old_worktree, old_head = open_task(self.world, 2, "task-old", "old.txt")
@@ -576,8 +935,10 @@ class RerunTest(unittest.TestCase):
     def setUp(self) -> None:
         self.world = WorkflowWorld(POLICY)
         self.addCleanup(self.world.close)
+        self.addCleanup(check_only_annotation_calls, self, self.world)
         self.push_workflow()
         self.worktree, self.head = open_task(self.world, 1, "task-a", "a.txt")
+        self.world.update_state(checksReadable=True)
         self.record_cancelled_run(self.head)
 
     def push_workflow(self) -> None:
@@ -591,13 +952,19 @@ class RerunTest(unittest.TestCase):
 
     def record_cancelled_run(self, head: str, **job: Any) -> None:
         """GitHub's records of a check cancelled before any runner took it, as on 2026-12-01 (job 141958063627)."""
-        self.world.set_checks(head, [CANCELLED_CHECK])
+        self.world.set_checks(head, [{**CANCELLED_CHECK, **job}])
         self.world.update_state(
-            checkRuns={head: [{**CANCELLED_CHECK_RUN}]},
-            jobs={str(JOB_ID): {**UNACQUIRED_JOB, **job}},
             annotations={str(JOB_ID): [UNACQUIRED_ANNOTATION]},
-            runs={str(RUN_ID): {"id": RUN_ID, "run_attempt": 1, "head_sha": head, "path": CHECKS_WORKFLOW, "event": "pull_request"}},
-            afterRerun={"jobId": NEW_JOB_ID, "rollup": [[RERUN_RUNNING], [RERUN_RUNNING], [RERUN_PASSED]]},
+            runs={
+                str(RUN_ID): {
+                    "id": RUN_ID,
+                    "run_attempt": 1,
+                    "head_sha": head,
+                    "path": CHECKS_WORKFLOW,
+                    "event": "pull_request",
+                }
+            },
+            afterRerun={"jobs": [[RERUN_RUNNING], [RERUN_RUNNING], [RERUN_PASSED]]},
         )
 
     def wait_and_merge(self, *arguments: str) -> Any:
@@ -621,7 +988,7 @@ class RerunTest(unittest.TestCase):
         self.assertTrue((self.world.original / "a.txt").exists())
 
     def test_a_check_cancelled_again_is_not_rerun_twice(self) -> None:
-        self.world.update_state(afterRerun={"jobId": NEW_JOB_ID, "rollup": [[RERUN_RUNNING], [{**RERUN_PASSED, "conclusion": "CANCELLED"}]]})
+        self.world.update_state(afterRerun={"jobs": [[RERUN_RUNNING], [{**RERUN_PASSED, "conclusion": "cancelled"}]]})
         result = self.wait_and_merge()
 
         self.assertEqual(result.returncode, EXIT_NOT_READY, result.stderr)
@@ -638,9 +1005,17 @@ class RerunTest(unittest.TestCase):
                 self.record_cancelled_run(self.head, **job)
                 self.assert_not_rerun(self.wait_and_merge(), "a runner took it")
 
-    def test_a_job_record_github_cannot_give_is_left_to_the_session(self) -> None:
-        self.world.update_state(jobs={})
-        self.assert_not_rerun(self.wait_and_merge(), "could not read")
+    def test_a_job_record_without_its_steps_is_left_to_the_session(self) -> None:
+        self.record_cancelled_run(self.head, steps=None)
+        self.assert_not_rerun(self.wait_and_merge(), "does not show whether it ran a step")
+
+    def test_a_job_record_that_does_not_match_the_check_is_left_to_the_session(self) -> None:
+        self.record_cancelled_run(self.head, check_run_url="https://api.github.com/repos/owner/repo/check-runs/1")
+        self.assert_not_rerun(self.wait_and_merge(), "does not match the check")
+
+    def test_a_key_that_cannot_read_githubs_note_is_left_to_the_session(self) -> None:
+        self.world.update_state(checksReadable=False)
+        self.assert_not_rerun(self.wait_and_merge(), "a fine-grained GitHub key cannot read GitHub's note")
 
     def test_a_workflow_the_judgment_refuses_is_left_to_the_session(self) -> None:
         state = self.world.load_state()
@@ -702,12 +1077,9 @@ class RerunTest(unittest.TestCase):
         self.world.set_checks(self.head, [PASSED_CHECK])
         self.world.push_base_commit("other.txt", "other\n")
         self.world.update_state(
-            afterUpdateChecks=[[make_check(conclusion="CANCELLED", detailsUrl=job_url(RUN_ID + 1, JOB_ID + 1))]],
+            afterUpdateChecks=[[make_unacquired_job(JOB_ID + 1, RUN_ID + 1)]],
             afterUpdateCancel={"runId": RUN_ID + 1, "jobId": JOB_ID + 1},
-            afterRerun={
-                "jobId": NEW_JOB_ID,
-                "rollup": [[make_check(detailsUrl=job_url(RUN_ID + 1, NEW_JOB_ID))]],
-            },
+            afterRerun={"jobs": [[make_check(id=NEW_JOB_ID, run_id=RUN_ID + 1)]]},
         )
         result = self.wait_and_merge()
         reruns = [call for call in self.world.list_gh_calls() if call[:1] == ["api"] and call[1].endswith("/rerun")]
@@ -723,7 +1095,7 @@ class RerunTest(unittest.TestCase):
         self.assertEqual(len(self.list_reruns()), 1)
 
     def test_a_new_attempt_that_never_shows_ends_with_the_wait(self) -> None:
-        self.world.update_state(afterRerun={"jobId": NEW_JOB_ID, "rollup": [[CANCELLED_CHECK]]})
+        self.world.update_state(afterRerun={"jobs": [[CANCELLED_CHECK]]})
         result = self.wait_and_merge("--wait-minutes", "0.1")
 
         self.assertEqual(result.returncode, EXIT_NOT_READY, result.stderr)
@@ -731,23 +1103,8 @@ class RerunTest(unittest.TestCase):
         self.assertIn("not confirmed", result.stdout)
 
     def test_two_same_name_runs_on_the_head_are_not_rerun(self) -> None:
-        state = self.world.load_state()
-
-        state["checkRuns"][self.head].append({**CANCELLED_CHECK_RUN, "id": JOB_ID + 5})
-        self.world.save_state(state)
+        self.world.update_state(earlierJobs={self.head: [{**CANCELLED_CHECK, "id": JOB_ID - 5}]})
         self.assert_not_rerun(self.wait_and_merge(), "2 runs on this commit")
-
-    def test_a_partial_or_odd_check_run_list_is_not_trusted(self) -> None:
-        answers = [
-            {"total_count": 2, "check_runs": [CANCELLED_CHECK_RUN]},
-            {"total_count": 2, "check_runs": [CANCELLED_CHECK_RUN, None]},
-            {"total_count": 1, "check_runs": None},
-        ]
-
-        for answer in answers:
-            with self.subTest(answer), mock.patch.object(pr_merge, "read_json", return_value=answer):
-                with self.assertRaises(pr_merge.CommandError):
-                    pr_merge.read_check_runs(self.head, "checks")
 
     def test_odd_annotations_are_not_trusted(self) -> None:
         with mock.patch.object(pr_merge, "read_json", return_value={"message": UNACQUIRED_ANNOTATION["message"]}):
@@ -762,14 +1119,20 @@ class RerunTest(unittest.TestCase):
             self.assertFalse(pr_merge.send_rerun(self.worktree, self.head, check, ended))
         run.assert_not_called()
 
-    def test_passed_checks_read_nothing_more(self) -> None:
+    def test_passed_checks_read_nothing_for_a_rerun(self) -> None:
         self.world.set_checks(self.head, [PASSED_CHECK])
         result = self.wait_and_merge()
-        actions_calls = [call for call in self.world.list_gh_calls() if call[0] == "api" and "/actions/" in call[1]]
-        check_run_calls = [call for call in self.world.list_gh_calls() if call[0] == "api" and "check-runs" in call[1]]
+        rerun_words = ("actions/jobs/", f"actions/runs/{RUN_ID}", "actions/runners", "contents/")
+        rerun_calls = [
+            call
+            for call in self.world.list_gh_calls()
+            if call[0] == "api"
+            and any(word in call[1] for word in rerun_words)
+            and not call[1].endswith("per_page=100")
+        ]
 
         self.assertEqual(result.returncode, EXIT_MERGED, result.stderr)
-        self.assertEqual(actions_calls + check_run_calls, [])
+        self.assertEqual(rerun_calls + list_check_record_calls(self.world), [])
 
     def test_two_waiting_merges_of_one_pull_request_ask_once(self) -> None:
         processes = [self.world.start_script("pr-merge", FAST_WAIT, self.worktree) for _ in range(2)]
@@ -788,11 +1151,11 @@ class RerunTest(unittest.TestCase):
             with integration_lock.hold_integration_lock(self.world.original / ".git", 1, lambda: None):
                 finished = pr_merge.wait_for_checks_in_lock(self.worktree, 1, limit)
         self.assertEqual(len(self.list_reruns()), 1)
-        self.assertEqual(finished.checks[0]["conclusion"], "SUCCESS")
+        self.assertEqual(finished.checks[0]["conclusion"], "success")
 
 
 class AttemptStateTest(unittest.TestCase):
-    """How the wait after a re-run reads the summary GitHub shows the merge step."""
+    """How the wait after a re-run reads the head's GitHub Actions jobs."""
 
     def setUp(self) -> None:
         self.check = pr_merge.CancelledCheck(name="checks", job_id=JOB_ID, run_id=RUN_ID)
@@ -803,13 +1166,13 @@ class AttemptStateTest(unittest.TestCase):
             return pr_merge.read_attempt_state(self.waiting, [self.check])[1]
 
     def test_outcomes(self) -> None:
-        moved = pr_merge.PullRequest(1, "url", "OPEN", False, MERGEABLE, BASE, "task-a", "other", (RERUN_RUNNING,), None)
+        moved = make_pull_request([RERUN_RUNNING], "OPEN", head="other")
         cases = {
             "new attempt": (make_pull_request([RERUN_RUNNING], "OPEN"), pr_merge.AttemptWait.NEW_ATTEMPT),
             "same job": (make_pull_request([CANCELLED_CHECK], "OPEN"), None),
-            "empty summary": (make_pull_request([], "OPEN"), None),
+            "no jobs": (make_pull_request([], "OPEN"), None),
             "two entries": (make_pull_request([RERUN_RUNNING, CANCELLED_CHECK], "OPEN"), None),
-            "another run": (make_pull_request([make_check(detailsUrl=job_url(RUN_ID + 1, NEW_JOB_ID))], "OPEN"), None),
+            "another run": (make_pull_request([make_check(id=NEW_JOB_ID, run_id=RUN_ID + 1)], "OPEN"), None),
             "closed": (make_pull_request([RERUN_RUNNING], "CLOSED"), pr_merge.AttemptWait.CLOSED),
             "head moved": (moved, pr_merge.AttemptWait.HEAD_MOVED),
         }
@@ -820,7 +1183,7 @@ class AttemptStateTest(unittest.TestCase):
 
     def test_every_rerun_check_must_show_its_new_attempt(self) -> None:
         other = pr_merge.CancelledCheck(name="lint", job_id=JOB_ID + 2, run_id=RUN_ID)
-        lint_old = make_check(name="lint", conclusion="CANCELLED", detailsUrl=job_url(RUN_ID, JOB_ID + 2))
+        lint_old = make_check(name="lint", id=JOB_ID + 2, run_id=RUN_ID, conclusion="cancelled")
         current = make_pull_request([RERUN_RUNNING, lint_old], "OPEN")
 
         with mock.patch.object(pr_merge, "view_pull_request", return_value=current):

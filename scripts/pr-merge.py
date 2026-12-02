@@ -20,6 +20,24 @@ the lock and then finds the base moved, so two changes never land untested
 together. A missing, pending, cancelled, skipped, or neutral check is not a
 pass.
 
+It reads the checks from GitHub Actions' records of the workflow runs on the
+head, which a fine-grained key reads with Actions access while GitHub's
+check records stay closed to it (GitHub's documented limit, read
+2026-12-01): a required check counts only as a GitHub Actions job of that
+name, among every job of each run's latest attempt, and every such job
+must have succeeded. It reads every page of those records, and reads them
+again while they change under the reading. A run still going, or one whose
+newest attempt GitHub has not listed jobs for yet, is waited for, and a run
+that ended badly before any job ran is refused. Checks and statuses from
+outside GitHub Actions cannot be read that way, so it also refuses a pull
+request whose merge state GitHub reports as having a check or status that
+has not passed, as blocked by the repository's rules, as behind the base,
+which says nothing about those checks, or as not worked out yet; --wait
+waits for that state while no finished job or run explains it. GitHub's
+merge state counts a skipped or neutral check as passing, so another app's
+check of a required name that ends that way goes unseen; the user accepted
+that case (decision, 2026-12-02).
+
 The lock covers the sessions that share this clone. A merge on GitHub's
 website or from another computer between the check and the merge is not
 stopped; the script then warns that the merge landed on a base it did not
@@ -55,13 +73,15 @@ While --wait waits, a required check GitHub cancelled because no hosted runner
 took it is re-run once (user decision, 2026-12-01): only when it is the one run
 of that name on the head, its job never got a runner or ran a step, GitHub's
 annotation says no hosted runner acquired it, and its run is on its first
-attempt. Inside the integration lock it reads those again, has
-workflow_rerun.py judge the workflows as they are then, and records the request
-in the shared Git folder (pr-merge-reruns.json) before sending it, so the
-sessions sharing this clone ask once per head and check, and a request whose
-answer is lost is not sent again; another clone or computer is held back only
-by GitHub's own records of the new attempt. Any other cancelled or failed check is left
-for the merge step to report, as before.
+attempt; a key that cannot read that annotation, as a fine-grained key
+cannot, leaves the check to the session. Inside the integration lock it
+reads those again, has workflow_rerun.py judge the workflows as they are
+then, and records the request in the shared Git folder (pr-merge-reruns.json)
+before sending it, so the sessions sharing this clone ask once per head and
+check, and a request whose answer is lost is not sent again; another clone
+or computer is held back only by GitHub's own records of the new attempt.
+Any other cancelled or failed check is left for the merge step to report,
+as before.
 
 Exit codes:
     0  merged, or already merged and now finished
@@ -76,16 +96,14 @@ from __future__ import annotations
 import argparse
 import json
 import os
-import re
 import sys
 import time
 from collections.abc import Sequence
 from contextlib import AbstractContextManager, nullcontext
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from enum import Enum
 from pathlib import Path
 from typing import Any
-from urllib.parse import quote
 
 from integration_commands import (
     BRANCH_REF_PREFIX,
@@ -124,20 +142,25 @@ from workflow_policy import (
 from workflow_rerun import judge_rerun
 
 PULL_REQUEST_FIELDS = (
-    "number,url,state,isDraft,mergeable,baseRefName,headRefName,headRefOid,statusCheckRollup,mergeCommit"
+    "number,url,state,isDraft,mergeable,mergeStateStatus,baseRefName,headRefName,headRefOid,mergeCommit"
 )
 OPEN_STATE = "OPEN"
 MERGED_STATE = "MERGED"
 CONFLICTING = "CONFLICTING"
 UNKNOWN_MERGEABLE = "UNKNOWN"
-COMPLETED_STATUS = "COMPLETED"
-SUCCESS = "SUCCESS"
-CHECK_RUN_TYPE = "CheckRun"
+COMPLETED_STATUS = "completed"
+SUCCESS = "success"
+GITHUB_PASSING_CONCLUSIONS = (SUCCESS, "skipped", "neutral")
+PASSING_MERGE_STATES = ("CLEAN", "HAS_HOOKS")
+BEHIND_MERGE_STATE = "BEHIND"
+UNSTABLE_MERGE_STATE = "UNSTABLE"
+BLOCKED_MERGE_STATE = "BLOCKED"
+UNKNOWN_MERGE_STATE = "UNKNOWN"
+SETTLING_MERGE_STATES = (UNSTABLE_MERGE_STATE, BLOCKED_MERGE_STATE, UNKNOWN_MERGE_STATE)
 GATE_PATHS = (POLICY_FILE, ".github/workflows/", ".githooks/", "scripts/check-commit.py")
 CONFIRM_ATTEMPTS = 6
 CONFIRM_DELAY_SECONDS = 2.0
 MERGEABLE = "MERGEABLE"
-PENDING_STATES = ("PENDING", "EXPECTED")
 UPDATE_BRANCH_PATH = "repos/{{owner}}/{{repo}}/pulls/{number}/update-branch"
 REPOSITORY_PATH = "repos/{owner}/{repo}"
 AUTO_DELETE_FIELD = ".delete_branch_on_merge"
@@ -147,19 +170,34 @@ SWEEP_LOCK_WAIT_SECONDS = 60.0
 DEFAULT_WAIT_MINUTES = 60.0
 DEFAULT_POLL_SECONDS = 30.0
 SECONDS_PER_MINUTE = 60.0
-CANCELLED_CONCLUSION = "CANCELLED"
-CHECK_RUNS_PATH = "repos/{{owner}}/{{repo}}/commits/{head}/check-runs?check_name={name}&filter=all&per_page=100"
-JOB_PATH = "repos/{{owner}}/{{repo}}/actions/jobs/{job}"
+CANCELLED_CONCLUSION = "cancelled"
+HEAD_RUNS_PATH = "repos/{{owner}}/{{repo}}/actions/runs?head_sha={head}"
+RUN_JOBS_PATH = "repos/{{owner}}/{{repo}}/actions/runs/{run}/jobs?filter=all"
+FIRST_PAGE = 1
+PAGE_SIZE = 100
+SEARCH_LIMIT = 1000
+LISTING_READS = 3
+KEY_REFUSED = "HTTP 403"
+ACTIONS_ACCESS_HINT = "; a fine-grained GitHub key needs read access to Actions for this"
+ANNOTATIONS_ACCESS_HINT = "; a fine-grained GitHub key cannot read GitHub's note on why it was cancelled, so this computer leaves the check to the session"
+SHORT_COMMIT_LENGTH = 12
 RUN_PATH = "repos/{{owner}}/{{repo}}/actions/runs/{run}"
 ANNOTATIONS_PATH = "repos/{{owner}}/{{repo}}/check-runs/{job}/annotations?per_page=100"
 RERUN_PATH = "repos/{{owner}}/{{repo}}/actions/jobs/{job}/rerun"
-ACTIONS_APP = "github-actions"
-CANCELLED_RUN_CONCLUSION = "cancelled"
+WORKFLOW_RUNS_FIELD = "workflow_runs"
+JOBS_FIELD = "jobs"
+TOTAL_COUNT_FIELD = "total_count"
+HEAD_SHA_FIELD = "head_sha"
+ID_FIELD = "id"
+NAME_FIELD = "name"
+STATUS_FIELD = "status"
+CONCLUSION_FIELD = "conclusion"
+ATTEMPT_FIELD = "run_attempt"
+OUTSIDE_ACTIONS = "no GitHub Actions job shows it, so it comes from outside GitHub Actions, which this script cannot read, or GitHub's records have not caught up yet; see the pull request's checks on GitHub"
 FAILURE_LEVEL = "failure"
 UNACQUIRED_MESSAGE = "was not acquired by Runner of type hosted"
 NO_RUNNER = 0
 FIRST_ATTEMPT = 1
-JOB_URL = re.compile(r"/actions/runs/(\d+)/job/(\d+)$")
 RERUN_JUDGMENT_SECONDS = 60.0
 RERUN_LOCK_WAIT_SECONDS = 300.0
 RERUN_RECORD_FILE = "pr-merge-reruns.json"
@@ -194,15 +232,20 @@ class WaitLimit:
 
 @dataclass(frozen=True)
 class PullRequest:
+    """A pull request as GitHub shows it; while it is open, runs holds the GitHub Actions runs on its head and checks
+    the latest attempt of each of their jobs, and both hold nothing once it is closed or merged."""
+
     number: int
     url: str
     state: str
     is_draft: bool
     mergeable: str
+    merge_state: str
     base: str
     head_branch: str
     head_commit: str
     checks: tuple[dict[str, Any], ...]
+    runs: tuple[dict[str, Any], ...]
     merge_commit: str | None
 
 
@@ -227,6 +270,27 @@ class RerunRefusedError(Exception):
     def __init__(self, problems: Sequence[str]):
         super().__init__("; ".join(problems))
         self.problems = list(problems)
+
+
+class ListingChangedError(CommandError):
+    """GitHub's listing moved while it was read, so reading it again may give a whole one."""
+
+
+@dataclass(frozen=True)
+class HeadRecords:
+    """The head's GitHub Actions runs and every attempt of their jobs, read as one listing."""
+
+    runs: tuple[dict[str, Any], ...]
+    jobs: tuple[dict[str, Any], ...]
+
+
+@dataclass(frozen=True)
+class ListingSource:
+    """A GitHub listing and the words a message calls it by."""
+
+    path: str
+    field: str
+    label: str
 
 
 class AttemptWait(str, Enum):
@@ -256,7 +320,7 @@ def main(arguments: Sequence[str]) -> int:
 
             update_original_checkout(root, result.pull_request.base, result.merge_commit)
             update_task_branch(root, result.pull_request)
-        print(f"Merged {result.pull_request.url} into {result.pull_request.base} as {result.merge_commit[:12]}.")
+        print(f"Merged {result.pull_request.url} into {result.pull_request.base} as {shorten_commit(result.merge_commit)}.")
         report_head_branch(result.pull_request)
         run_branch_sweep(root)
         print("Remove the worktree with worktree-cleanup.py once nothing in it is still needed.")
@@ -325,9 +389,20 @@ def read_lock_wait_seconds(options: MergeOptions, limit: WaitLimit) -> float:
 
 
 def view_pull_request(selector: str | None) -> PullRequest:
+    """The pull request with its head's GitHub Actions runs and jobs, read only while it is open, so finishing a
+    merged one needs no Actions access."""
     selection = [selector] if selector else []
-    data = read_json(["gh", "pr", "view", *selection, "--json", PULL_REQUEST_FIELDS])
+    pull_request = parse_pull_request(read_json(["gh", "pr", "view", *selection, "--json", PULL_REQUEST_FIELDS]))
 
+    if pull_request.state == OPEN_STATE:
+        records = read_head_records(pull_request.head_commit)
+
+        return replace(pull_request, runs=records.runs, checks=select_latest_attempts(records.jobs))
+    else:
+        return pull_request
+
+
+def parse_pull_request(data: Any) -> PullRequest:
     try:
         merge_commit = data.get("mergeCommit") or {}
 
@@ -337,14 +412,155 @@ def view_pull_request(selector: str | None) -> PullRequest:
             state=str(data["state"]),
             is_draft=bool(data["isDraft"]),
             mergeable=str(data["mergeable"]),
+            merge_state=str(data["mergeStateStatus"]),
             base=str(data["baseRefName"]),
             head_branch=str(data["headRefName"]),
             head_commit=str(data["headRefOid"]),
-            checks=tuple(data.get("statusCheckRollup") or ()),
+            checks=(),
+            runs=(),
             merge_commit=merge_commit.get("oid"),
         )
     except (AttributeError, KeyError, TypeError, ValueError) as error:
         raise CommandError(f"`gh pr view` answered without the fields this script reads: {error}") from error
+
+
+def read_head_records(head: str) -> HeadRecords:
+    """Every GitHub Actions run on the head and every attempt of its jobs.
+
+    A fine-grained key reads these with Actions access, while GitHub's check records stay
+    closed to it (GitHub's documented limit, read 2026-12-01). A partial or odd answer is an
+    error, never fewer checks, and only a refusal is put down to the key.
+    """
+    try:
+        return read_whole_records(head, LISTING_READS)
+    except CommandError as error:
+        hint = describe_key_refusal(error, ACTIONS_ACCESS_HINT)
+
+        raise CommandError(
+            f"could not read GitHub Actions' records of the checks on {shorten_commit(head)} ({error}){hint}"
+        ) from error
+
+
+def describe_key_refusal(error: CommandError, hint: str) -> str:
+    """The hint only when GitHub refused this computer's key, since other failures say nothing about what it may
+    read."""
+    return hint if KEY_REFUSED in str(error) else ""
+
+
+def read_whole_records(head: str, reads_left: int) -> HeadRecords:
+    """The runs and their jobs, read again while GitHub's listings move under the reading, since GitHub promises no
+    single moment across them."""
+    try:
+        runs = read_search_listing(make_runs_source(head))
+        jobs = [job for run in runs for job in read_listing(make_jobs_source(run[ID_FIELD]))]
+
+        check_head_records(runs, jobs, head)
+        return HeadRecords(runs=tuple(runs), jobs=tuple(jobs))
+    except ListingChangedError:
+        if reads_left > 1:
+            return read_whole_records(head, reads_left - 1)
+        else:
+            raise
+
+
+def make_runs_source(head: str) -> ListingSource:
+    return ListingSource(HEAD_RUNS_PATH.format(head=head), WORKFLOW_RUNS_FIELD, f"workflow runs on {shorten_commit(head)}")
+
+
+def make_jobs_source(run_id: int) -> ListingSource:
+    return ListingSource(RUN_JOBS_PATH.format(run=run_id), JOBS_FIELD, f"jobs of workflow run {run_id}")
+
+
+def read_search_listing(source: ListingSource) -> list[dict[str, Any]]:
+    """Every page of a GitHub search, which shows at most SEARCH_LIMIT results, so a longer one is refused; a run's
+    job listing is no search and has no such limit."""
+    first = read_listing_page(source, FIRST_PAGE)
+
+    check_search_limit(first[TOTAL_COUNT_FIELD], source)
+    return complete_listing(source, first)
+
+
+def read_listing(source: ListingSource) -> list[dict[str, Any]]:
+    return complete_listing(source, read_listing_page(source, FIRST_PAGE))
+
+
+def complete_listing(source: ListingSource, first: dict[str, Any]) -> list[dict[str, Any]]:
+    """Every page from the first one on, read page by page since gh 2.45 has no --slurp.
+
+    A count that moves between pages, or an entry listed twice or missed, means the listing
+    changed while it was read.
+    """
+    total = first[TOTAL_COUNT_FIELD]
+    pages = read_later_pages(source, [first], total)
+    entries = [entry for page in pages for entry in page[source.field]]
+    identifiers = {entry[ID_FIELD] for entry in entries}
+
+    if any(page[TOTAL_COUNT_FIELD] != total for page in pages) or len(entries) != total or len(identifiers) != total:
+        raise ListingChangedError(f"GitHub's list of {source.label} changed while it was read")
+    else:
+        return entries
+
+
+def read_later_pages(source: ListingSource, pages: list[dict[str, Any]], total: int) -> list[dict[str, Any]]:
+    """The pages after those read, stopping by the count rather than by a page's size, since a page may hold fewer
+    entries than asked for, or at an empty page."""
+    if sum(len(page[source.field]) for page in pages) >= total or not pages[-1][source.field]:
+        return pages
+    else:
+        return read_later_pages(source, [*pages, read_listing_page(source, len(pages) + 1)], total)
+
+
+def read_listing_page(source: ListingSource, page: int) -> dict[str, Any]:
+    data = read_json(["gh", "api", f"{source.path}&per_page={PAGE_SIZE}&page={page}"])
+
+    if is_listing_page(data, source.field):
+        return dict(data)
+    else:
+        raise CommandError(f"GitHub answered page {page} of the {source.label} without a count and a list of them")
+
+
+def check_search_limit(total: int, source: ListingSource) -> None:
+    if total >= SEARCH_LIMIT:
+        raise CommandError(f"GitHub's search shows at most {SEARCH_LIMIT} results, so it cannot list all {total} {source.label}")
+
+
+def check_records_on_head(
+    runs: Sequence[dict[str, Any]],
+    jobs: Sequence[dict[str, Any]],
+    head: str,
+    attempts: dict[int, Any],
+) -> None:
+    records = [*(is_run_record(run, head) for run in runs), *(is_job_record(job, head, attempts) for job in jobs)]
+
+    if not all(records):
+        raise CommandError(f"GitHub listed a workflow run or job that is not one on {shorten_commit(head)}")
+
+
+def check_jobs_within_runs(jobs: Sequence[dict[str, Any]], head: str, attempts: dict[int, Any]) -> None:
+    if any(job[ATTEMPT_FIELD] > attempts[job[RUN_ID_FIELD]] for job in jobs):
+        raise ListingChangedError(f"GitHub listed a job ahead of its workflow run on {shorten_commit(head)}")
+
+
+def check_head_records(runs: Sequence[dict[str, Any]], jobs: Sequence[dict[str, Any]], head: str) -> None:
+    """Every run and job is one on the head, and no job is from a later attempt than its run's listing shows."""
+    attempts = {run[ID_FIELD]: run.get(ATTEMPT_FIELD) for run in runs}
+
+    check_records_on_head(runs, jobs, head, attempts)
+    check_jobs_within_runs(jobs, head, attempts)
+
+
+def select_latest_attempts(jobs: Sequence[dict[str, Any]]) -> tuple[dict[str, Any], ...]:
+    """Every job of each run's latest attempt, as GitHub counts them.
+
+    A new attempt lists every job of the run again, those not re-run included (run 46661530983,
+    read 2026-12-02), so the whole latest attempt stands in for the earlier ones, and two jobs
+    of one name in it both count; a name does not say which earlier job a job replaces.
+    """
+    latest: dict[int, int] = {}
+
+    for job in jobs:
+        latest[job[RUN_ID_FIELD]] = max(job[ATTEMPT_FIELD], latest.get(job[RUN_ID_FIELD], FIRST_ATTEMPT))
+    return tuple(job for job in jobs if job[ATTEMPT_FIELD] == latest[job[RUN_ID_FIELD]])
 
 
 def read_base_policy(root: Path, base: str) -> WorkflowPolicy:
@@ -398,10 +614,65 @@ def list_merge_problems(pull_request: PullRequest, policy: WorkflowPolicy, base_
     if state_problems:
         return state_problems
     else:
+        return [*list_base_problems(pull_request, base_tip), *list_head_problems(pull_request, policy.required_checks)]
+
+
+def list_head_problems(pull_request: PullRequest, required: Sequence[str]) -> list[str]:
+    """The head's required checks and runs, and once they pass, GitHub's merge state for what GitHub Actions does not
+    show."""
+    problems = [*list_check_problems(pull_request.checks, required), *list_run_problems(pull_request)]
+
+    return problems or list_merge_state_problems(pull_request)
+
+
+def list_run_problems(pull_request: PullRequest) -> list[str]:
+    """What the jobs alone hide: a run still going, an attempt whose jobs GitHub has not listed yet, or a run that
+    ended badly before any job ran."""
+    return [problem for run in pull_request.runs for problem in list_single_run_problems(run, pull_request.checks)]
+
+
+def list_single_run_problems(run: dict[str, Any], checks: Sequence[dict[str, Any]]) -> list[str]:
+    jobs = select_run_jobs(run, checks)
+    name = run.get(NAME_FIELD)
+
+    if is_run_ended_before_jobs(run, jobs):
+        return [f"the GitHub Actions run {name!r} ended {run.get(CONCLUSION_FIELD)} before any job ran"]
+    elif is_run_settled(run, jobs):
+        return []
+    else:
+        return [f"the GitHub Actions run {name!r} on its head has not finished attempt {run[ATTEMPT_FIELD]}"]
+
+
+def select_run_jobs(run: dict[str, Any], checks: Sequence[dict[str, Any]]) -> list[dict[str, Any]]:
+    return [job for job in checks if job[RUN_ID_FIELD] == run[ID_FIELD]]
+
+
+def list_merge_state_problems(pull_request: PullRequest) -> list[str]:
+    """GitHub's merge state also counts the checks and statuses from outside GitHub Actions this script cannot read."""
+    if pull_request.merge_state in PASSING_MERGE_STATES:
+        return []
+    elif pull_request.merge_state == UNSTABLE_MERGE_STATE:
+        return [f"GitHub reports a check or status on its head that has not passed: {describe_unpassed(pull_request)}"]
+    elif pull_request.merge_state == BLOCKED_MERGE_STATE:
+        return ["GitHub reports the merge as blocked by the repository's rules, such as a required check or review"]
+    elif pull_request.merge_state == BEHIND_MERGE_STATE:
         return [
-            *list_base_problems(pull_request, base_tip),
-            *list_check_problems(pull_request.checks, policy.required_checks),
+            "GitHub reports the head as behind the base, and while it is GitHub does not say whether the checks from outside GitHub Actions passed; bring the base into the head and run this again"
         ]
+    elif pull_request.merge_state == UNKNOWN_MERGE_STATE:
+        return ["GitHub has not finished working out whether everything on its head passed; run this again in a minute"]
+    else:
+        return [f"GitHub reports its merge state as {pull_request.merge_state.lower() or 'empty'}"]
+
+
+def describe_unpassed(pull_request: PullRequest) -> str:
+    unpassed = [
+        f"{read_check_name(entry)!r} is {describe_check(entry)}"
+        for entry in pull_request.checks
+        if not is_github_passing(entry)
+    ]
+
+    return ", ".join(unpassed) if unpassed else OUTSIDE_ACTIONS
 
 
 def list_state_problems(pull_request: PullRequest) -> list[str]:
@@ -499,9 +770,7 @@ def rerun_unacquired_checks(
 
 def list_cancelled_names(pull_request: PullRequest, required: Sequence[str]) -> list[str]:
     names = [
-        read_check_name(entry)
-        for entry in pull_request.checks
-        if entry.get("__typename") == CHECK_RUN_TYPE and entry.get("conclusion") == CANCELLED_CONCLUSION
+        read_check_name(entry) for entry in pull_request.checks if entry.get(CONCLUSION_FIELD) == CANCELLED_CONCLUSION
     ]
 
     return [name for name in required if name in names]
@@ -522,38 +791,29 @@ def find_unacquired_check(pull_request: PullRequest, name: str) -> CancelledChec
 
 
 def read_unacquired_check(head: str, name: str) -> CancelledCheck:
-    check_runs = read_check_runs(head, name)
+    jobs = read_named_jobs(head, name)
 
-    check_refusal(list_unacquired_problems(check_runs))
-    job_id = int(check_runs[0]["id"])
-    job = read_json(["gh", "api", JOB_PATH.format(job=job_id)])
+    check_refusal(list_unacquired_problems(jobs))
+    job_id = int(jobs[0][ID_FIELD])
 
-    check_refusal(list_job_problems(job, job_id))
+    check_refusal(list_job_problems(jobs[0], job_id))
     check_refusal(list_annotation_problems(job_id))
-    run_id = int(job[RUN_ID_FIELD])
+    run_id = int(jobs[0][RUN_ID_FIELD])
 
     check_refusal(list_attempt_problems(run_id))
     return CancelledCheck(name=name, job_id=job_id, run_id=run_id)
 
 
-def read_check_runs(head: str, name: str) -> list[dict[str, Any]]:
-    """Every run of this check on the head, across attempts and workflow runs; a partial or odd list is an error."""
-    data = read_json(["gh", "api", CHECK_RUNS_PATH.format(head=head, name=quote(name, safe=""))])
-    check_runs = data.get("check_runs") if isinstance(data, dict) else None
-
-    if isinstance(check_runs, list) and is_list_of_objects(check_runs) and data.get("total_count") == len(check_runs):
-        return check_runs
-    else:
-        raise CommandError(f"GitHub did not list every run of {name!r} on {head[:12]}")
+def read_named_jobs(head: str, name: str) -> list[dict[str, Any]]:
+    """Every attempt of this check on the head, across workflow runs."""
+    return [job for job in read_head_records(head).jobs if read_check_name(job) == name]
 
 
-def list_unacquired_problems(check_runs: Sequence[dict[str, Any]]) -> list[str]:
-    if len(check_runs) != 1:
-        return [f"it has {len(check_runs)} runs on this commit, so a run or re-run already exists"]
-    elif (check_runs[0].get("app") or {}).get("slug") != ACTIONS_APP:
-        return ["it is not a GitHub Actions check"]
-    elif check_runs[0].get("conclusion") != CANCELLED_RUN_CONCLUSION:
-        return [f"its run ended {check_runs[0].get('conclusion')}, not cancelled"]
+def list_unacquired_problems(jobs: Sequence[dict[str, Any]]) -> list[str]:
+    if len(jobs) != 1:
+        return [f"it has {len(jobs)} runs on this commit, so a run or re-run already exists"]
+    elif jobs[0].get(CONCLUSION_FIELD) != CANCELLED_CONCLUSION:
+        return [f"its run ended {jobs[0].get(CONCLUSION_FIELD)}, not cancelled"]
     else:
         return []
 
@@ -565,14 +825,16 @@ def list_job_problems(job: dict[str, Any], job_id: int) -> list[str]:
 
     if not url.endswith(f"/check-runs/{job_id}") or not isinstance(job.get(RUN_ID_FIELD), int):
         return ["GitHub's job record does not match the check"]
-    elif runner not in (None, NO_RUNNER) or not isinstance(steps, list) or steps:
+    elif not isinstance(steps, list):
+        return ["GitHub's job record does not show whether it ran a step"]
+    elif runner not in (None, NO_RUNNER) or steps:
         return ["a runner took it, so it was cancelled for another reason"]
     else:
         return []
 
 
 def list_annotation_problems(job_id: int) -> list[str]:
-    annotations = read_json(["gh", "api", ANNOTATIONS_PATH.format(job=job_id)])
+    annotations = read_annotations(job_id)
 
     if not is_list_of_objects(annotations):
         raise CommandError("GitHub's annotations are not a list of notes")
@@ -580,6 +842,14 @@ def list_annotation_problems(job_id: int) -> list[str]:
         return []
     else:
         return ["GitHub did not note that no hosted runner took it"]
+
+
+def read_annotations(job_id: int) -> Any:
+    """GitHub's notes on the job, part of its check records, which only a key that reads those can read."""
+    try:
+        return read_json(["gh", "api", ANNOTATIONS_PATH.format(job=job_id)])
+    except CommandError as error:
+        raise CommandError(f"{error}{describe_key_refusal(error, ANNOTATIONS_ACCESS_HINT)}") from error
 
 
 def is_unacquired_annotation(entry: dict[str, Any]) -> bool:
@@ -672,7 +942,7 @@ def list_check_problems_again(head: str, check: CancelledCheck, asked: Sequence[
     if make_rerun_key(head, check.name) in asked:
         return ["this clone already asked GitHub to re-run it on this commit"]
     else:
-        return [*list_unacquired_problems(read_check_runs(head, check.name)), *list_attempt_problems(check.run_id)]
+        return [*list_unacquired_problems(read_named_jobs(head, check.name)), *list_attempt_problems(check.run_id)]
 
 
 def send_rerun(root: Path, head: str, check: CancelledCheck, limit: WaitLimit) -> bool:
@@ -748,7 +1018,7 @@ def wait_for_new_attempts(
     rerun: Sequence[CancelledCheck],
     limit: WaitLimit,
 ) -> tuple[AttemptWait, PullRequest]:
-    """GitHub answers the re-run before the summary the merge step reads shows it; wait until it shows every one."""
+    """GitHub answers the re-run before its job records show the new attempt; wait until they show every one."""
     current = pull_request
     outcome: AttemptWait | None = None
 
@@ -778,16 +1048,10 @@ def read_attempt_state(
 
 
 def has_new_attempt(pull_request: PullRequest, check: CancelledCheck) -> bool:
-    """The summary shows this check once, as another job of the same workflow run."""
-    urls = [str(entry.get("detailsUrl") or "") for entry in pull_request.checks if read_check_name(entry) == check.name]
-    matches = [JOB_URL.search(url) for url in urls]
+    """The head shows this check once, as another job of the same workflow run."""
+    entries = [entry for entry in pull_request.checks if read_check_name(entry) == check.name]
 
-    return (
-        len(matches) == 1
-        and matches[0] is not None
-        and int(matches[0].group(1)) == check.run_id
-        and int(matches[0].group(2)) != check.job_id
-    )
+    return len(entries) == 1 and entries[0][RUN_ID_FIELD] == check.run_id and entries[0][ID_FIELD] != check.job_id
 
 
 def bring_in_base(root: Path, pull_request: PullRequest, limit: WaitLimit) -> PullRequest:
@@ -809,13 +1073,14 @@ def bring_in_base(root: Path, pull_request: PullRequest, limit: WaitLimit) -> Pu
 
 
 def wait_for_mergeable(pull_request: PullRequest, limit: WaitLimit) -> PullRequest:
-    """GitHub works out whether an open pull request merges cleanly after its base moves; wait for that answer.
+    """GitHub works out whether an open pull request merges cleanly, and its merge state, after its base moves; wait
+    for both answers.
 
     GitHub answers UNKNOWN for a merged pull request every time, so only an open one is waited for.
     """
     current = pull_request
 
-    while current.state == OPEN_STATE and current.mergeable == UNKNOWN_MERGEABLE and limit.has_time_left():
+    while current.state == OPEN_STATE and is_merge_unknown(current) and limit.has_time_left():
         time.sleep(limit.poll_seconds)
         current = view_pull_request(str(current.number))
     return current
@@ -858,7 +1123,9 @@ def list_check_problems(checks: Sequence[dict[str, Any]], required: Sequence[str
                 f"the required check {name!r} is {describe_check(entry)}" for entry in entries if not is_passed(entry)
             )
         else:
-            problems.append(f"the required check {name!r} has not run on the pull request's latest commit")
+            problems.append(
+                f"the required check {name!r} has not run on the pull request's latest commit as a GitHub Actions job; checks from elsewhere are not read"
+            )
     return problems
 
 
@@ -915,19 +1182,18 @@ def is_remote_branch_present(branch: str) -> bool:
 
 
 def read_check_name(entry: dict[str, Any]) -> str:
-    if entry.get("__typename") == CHECK_RUN_TYPE:
-        return str(entry.get("name") or "")
-    else:
-        return str(entry.get("context") or "")
+    return str(entry.get(NAME_FIELD) or "")
+
+
+def shorten_commit(commit: str) -> str:
+    return commit[:SHORT_COMMIT_LENGTH]
 
 
 def describe_check(entry: dict[str, Any]) -> str:
-    if entry.get("__typename") == CHECK_RUN_TYPE and entry.get("status") == COMPLETED_STATUS:
-        return str(entry.get("conclusion") or "finished without a result").lower()
-    elif entry.get("__typename") == CHECK_RUN_TYPE:
-        return str(entry.get("status") or "not started").lower()
+    if is_finished(entry):
+        return str(entry.get(CONCLUSION_FIELD) or "finished without a result")
     else:
-        return str(entry.get("state") or "not reported").lower()
+        return str(entry.get(STATUS_FIELD) or "not started")
 
 
 def confirm_merge(root: Path, pull_request: PullRequest) -> str:
@@ -944,7 +1210,7 @@ def confirm_merge(root: Path, pull_request: PullRequest) -> str:
             time.sleep(CONFIRM_DELAY_SECONDS)
         raise CommandError(
             f"GitHub reports {pull_request.url} as merged, but {pull_request.base} on {REMOTE} does not contain "
-            f"{merge_commit[:12]} yet; run this again to finish",
+            f"{shorten_commit(merge_commit)} yet; run this again to finish",
         )
 
 
@@ -969,7 +1235,7 @@ def warn_if_base_moved(root: Path, merge_commit: str, checked_base: str) -> None
 
         if parent != checked_base:
             print(
-                f"Warning: the merge landed on {parent[:12]}, not on the checked base {checked_base[:12]}; "
+                f"Warning: the merge landed on {shorten_commit(parent)}, not on the checked base {shorten_commit(checked_base)}; "
                 "another merge happened outside this computer's sessions, so run the checks on the base now.",
             )
     except CommandError as error:
@@ -987,7 +1253,7 @@ def update_original_checkout(root: Path, base: str, merge_commit: str) -> None:
             print(f"Left {original} as it is: it is not a clean checkout of {base}.")
         else:
             git(original, "merge", "--ff-only", "--quiet", merge_commit)
-            print(f"Fast-forwarded {original} to {merge_commit[:12]}.")
+            print(f"Fast-forwarded {original} to {shorten_commit(merge_commit)}.")
     except CommandError as error:
         print(f"Could not update the original checkout ({error}); the merge itself is done.")
 
@@ -1013,34 +1279,105 @@ def check_refusal(problems: Sequence[str]) -> None:
         raise RerunRefusedError(problems)
 
 
+def is_listing_page(data: Any, field: str) -> bool:
+    return (
+        isinstance(data, dict)
+        and isinstance(data.get(TOTAL_COUNT_FIELD), int)
+        and is_list_of_objects(data.get(field))
+        and all(isinstance(entry.get(ID_FIELD), int) for entry in data[field])
+    )
+
+
+def is_run_record(run: dict[str, Any], head: str) -> bool:
+    return (
+        run.get(HEAD_SHA_FIELD) == head
+        and isinstance(run.get(ATTEMPT_FIELD), int)
+        and isinstance(run.get(STATUS_FIELD), str)
+    )
+
+
+def is_job_record(job: dict[str, Any], head: str, attempts: dict[int, Any]) -> bool:
+    return (
+        isinstance(job.get(RUN_ID_FIELD), int)
+        and job[RUN_ID_FIELD] in attempts
+        and job.get(HEAD_SHA_FIELD) == head
+        and isinstance(job.get(ID_FIELD), int)
+        and isinstance(job.get(ATTEMPT_FIELD), int)
+        and isinstance(job.get(NAME_FIELD), str)
+    )
+
+
 def is_passed(entry: dict[str, Any]) -> bool:
-    if entry.get("__typename") == CHECK_RUN_TYPE:
-        return entry.get("status") == COMPLETED_STATUS and entry.get("conclusion") == SUCCESS
-    else:
-        return entry.get("state") == SUCCESS
+    return is_finished(entry) and entry.get(CONCLUSION_FIELD) == SUCCESS
+
+
+def is_github_passing(entry: dict[str, Any]) -> bool:
+    """A job GitHub's merge state counts as passing, which a skipped or neutral one is; the gate itself is stricter."""
+    return is_finished(entry) and entry.get(CONCLUSION_FIELD) in GITHUB_PASSING_CONCLUSIONS
 
 
 def is_finished(entry: dict[str, Any]) -> bool:
-    if entry.get("__typename") == CHECK_RUN_TYPE:
-        return entry.get("status") == COMPLETED_STATUS
-    else:
-        return entry.get("state") not in PENDING_STATES
+    return entry.get(STATUS_FIELD) == COMPLETED_STATUS
+
+
+def is_merge_unknown(pull_request: PullRequest) -> bool:
+    return pull_request.mergeable == UNKNOWN_MERGEABLE or pull_request.merge_state == UNKNOWN_MERGE_STATE
 
 
 def is_waiting_for_checks(pull_request: PullRequest, required: Sequence[str]) -> bool:
-    """An open pull request without conflicts whose required checks have not all started and finished on its head.
+    """An open pull request without conflicts whose required checks have not all started and finished on its head,
+    or whose merge state is not clean while no finished job explains it.
 
     GitHub starts no pull_request workflow on a head that conflicts with its base, so a check
-    that has not started there never will; the merge step then reports the conflict.
+    that has not started there never will; the merge step then reports the conflict. GitHub
+    works out the merge state after the jobs finish, and a check from outside GitHub Actions
+    may still run, so such a state is waited out until a finished job explains it or the wait ends.
     """
-    entries = [entry for entry in pull_request.checks if read_check_name(entry) in required]
-    started = {read_check_name(entry) for entry in entries}
-
     return (
         pull_request.state == OPEN_STATE
         and pull_request.mergeable != CONFLICTING
-        and (not set(required) <= started or not all(is_finished(entry) for entry in entries))
+        and (
+            is_waiting_for_required_checks(pull_request, required)
+            or is_waiting_for_runs(pull_request)
+            or is_waiting_for_merge_state(pull_request)
+        )
     )
+
+
+def is_waiting_for_required_checks(pull_request: PullRequest, required: Sequence[str]) -> bool:
+    entries = [entry for entry in pull_request.checks if read_check_name(entry) in required]
+    started = {read_check_name(entry) for entry in entries}
+
+    return not set(required) <= started or not all(is_finished(entry) for entry in entries)
+
+
+def is_waiting_for_runs(pull_request: PullRequest) -> bool:
+    return not all(is_run_settled(run, select_run_jobs(run, pull_request.checks)) for run in pull_request.runs)
+
+
+def is_run_settled(run: dict[str, Any], jobs: Sequence[dict[str, Any]]) -> bool:
+    """A finished run whose latest attempt GitHub already lists jobs for, or one that ran no job."""
+    attempts = [job[ATTEMPT_FIELD] for job in jobs]
+
+    return is_finished(run) and (not attempts or max(attempts) >= run[ATTEMPT_FIELD])
+
+
+def is_run_ended_before_jobs(run: dict[str, Any], jobs: Sequence[dict[str, Any]]) -> bool:
+    """A finished run that ran no job and did not pass, such as one GitHub could not start."""
+    return is_finished(run) and not jobs and not is_github_passing(run)
+
+
+def is_waiting_for_merge_state(pull_request: PullRequest) -> bool:
+    """A merge state GitHub may still change, while no finished job or run already explains it."""
+    return (
+        pull_request.merge_state in SETTLING_MERGE_STATES
+        and all(is_github_passing(entry) or not is_finished(entry) for entry in pull_request.checks)
+        and not has_run_ended_before_jobs(pull_request)
+    )
+
+
+def has_run_ended_before_jobs(pull_request: PullRequest) -> bool:
+    return any(is_run_ended_before_jobs(run, select_run_jobs(run, pull_request.checks)) for run in pull_request.runs)
 
 
 def is_ready_to_bring_in_base(pull_request: PullRequest, required: Sequence[str], limit: WaitLimit) -> bool:
@@ -1053,7 +1390,7 @@ def is_ready_to_bring_in_base(pull_request: PullRequest, required: Sequence[str]
         pull_request.state == OPEN_STATE
         and pull_request.mergeable == MERGEABLE
         and limit.has_time_left()
-        and not list_check_problems(pull_request.checks, required)
+        and not list_head_problems(pull_request, required)
         and count_missing_base_commits(pull_request, read_remote_branch_tip(pull_request.base)) > 0
     )
 
