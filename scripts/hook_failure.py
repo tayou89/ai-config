@@ -41,6 +41,7 @@ TOOL_NAME_KEY = "tool_name"
 TOOL_INPUT_KEY = "tool_input"
 PRE_TOOL_USE = "PreToolUse"
 OUTPUT_KEY = "hookSpecificOutput"
+DECISION_KEY = "permissionDecision"
 _EXIT_SUCCESS = 0
 _EXIT_FAILED = 1
 _EVENT_KEY = "hook_event_name"
@@ -133,7 +134,7 @@ def judge_checks(checks: Sequence[Check]) -> dict[str, Any] | None:
 def make_decision(decision: Decision, reasons: Sequence[str]) -> dict[str, Any]:
     payload = {
         "hookEventName": PRE_TOOL_USE,
-        "permissionDecision": decision.value,
+        DECISION_KEY: decision.value,
         "permissionDecisionReason": _REASON_SEPARATOR.join(dict.fromkeys(reasons)),
     }
 

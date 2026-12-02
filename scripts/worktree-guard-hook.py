@@ -88,6 +88,7 @@ from folder_owner import (
     AccessKind,
     ClaimMethod,
     FolderAccess,
+    FolderOwner,
     GuardGap,
     LinkedWorktree,
     OwnerState,
@@ -110,11 +111,13 @@ from folder_owner import (
     settle_call_gaps,
     take_folder,
 )
-from hook_failure import Decision, FailurePolicy, run_hook
+from hook_failure import DECISION_KEY, OUTPUT_KEY, Decision, FailurePolicy, run_hook
 from path_listing import list_matching_paths
 from session_lineage import CLI_SESSION_VARIABLE, HOST_SESSION_VARIABLE
 from shell_command import (
     CD_NAMES,
+    DESTINATION_WRITERS,
+    EVERY_OPERAND_WRITERS,
     IN_PLACE_EDITORS,
     OPTION_PREFIX,
     TEE_PROGRAM,
@@ -156,8 +159,6 @@ _TOOL_RESPONSE_KEY = "tool_response"
 _CWD_KEY = "cwd"
 _TAB_KEY = "tab_id"
 _TOOL_USE_KEY = "tool_use_id"
-_HOOK_OUTPUT_KEY = "hookSpecificOutput"
-_DECISION_KEY = "permissionDecision"
 _SESSION_ARGUMENT = "session"
 _SCRIPTS_DIRECTORY = Path(__file__).resolve().parent
 _ENCODING = "utf-8"
@@ -197,8 +198,6 @@ _WORKTREE_RECORD_PATTERN = "worktrees/*/gitdir"
 _OWNER_RECORD_PATTERNS = ("claude-owner*", "*/claude-owner*", "*/*/claude-owner*")
 _WILDCARD_CHARACTERS = "*?["
 _REMOVING_PROGRAMS = frozenset({"rm", "rmdir", "unlink", "mv"})
-_RSYNC_PROGRAM = "rsync"
-_RSYNC_REMOVE_OPTION = "--remove-source-files"
 _WORKTREE_ADD_ACTION = "add"
 _WORKTREE_ADD_OPTIONS_WITH_VALUE = frozenset({"-b", "-B", "--reason"})
 _UNGUARDED_WORKTREE_ACTIONS = frozenset({"remove", "move"})
@@ -206,8 +205,6 @@ _COMMIT_WRAPPER_NAME = "claude-commit.py"
 _FOLDER_OWNER_NAME = "folder_owner.py"
 _ADOPT_COMMAND = "adopt"
 _READING_OWNER_COMMANDS = frozenset({SHOW_COMMAND, HAND_OVER_COMMAND})
-_EVERY_OPERAND_WRITERS = frozenset({"rm", "rmdir", "unlink", "mv", "touch", "mkdir", "truncate"})
-_DESTINATION_WRITERS = frozenset({"cp", "ln", "install", "rsync"})
 _ABSOLUTE_PATH_PATTERN = re.compile(r"""(?:^|(?<=[\s'"=(:]))((?:/|~/)[^\s'"<>|;&()`$]+)""")
 _HOME_PREFIX = "~"
 _GIT_TIMEOUT_SECONDS = 5
@@ -301,6 +298,8 @@ class _Verdict:
     ask: list[str]
     claims: list[_FolderUse]
     pending: list[_FolderUse] = field(default_factory=list)
+    refreshes: list[tuple[LinkedWorktree, FolderOwner, SessionIdentity]] = field(default_factory=list)
+    offered_gaps: list[tuple[LinkedWorktree, list[GuardGap]]] = field(default_factory=list)
 
 
 _NO_VERDICT = _Verdict([], [], [])
@@ -328,23 +327,29 @@ def decide(payload: dict[str, Any]) -> dict[str, Any] | None:
 
 
 def _decide_before_call(payload: dict[str, Any]) -> dict[str, Any] | None:
+    identity = _make_identity_reader(payload)
+    decision = _settle_verdict(judge_before_call(payload, identity), identity, _read_tool_use_id(payload))
+    is_refused = decision is not None and decision[OUTPUT_KEY][DECISION_KEY] == _DENY
+
+    if _read_tool_name(payload) in _SHELL_TOOLS and not is_refused:
+        _note_folders_to_add(payload)
+    return decision
+
+
+def judge_before_call(payload: dict[str, Any], identity: _IdentityReader) -> _Verdict:
+    """What the call may do, writing no record, so a test or a replay that judges a call leaves every folder's owner
+    and gap records as they were; settling the verdict writes them (decision 2026-12-01)."""
     tool_name = _read_tool_name(payload)
     tool_input = _read_tool_input(payload)
     cwd = _read_call_folder(payload)
     file_path = tool_input.get(_FILE_PATH_KEYS.get(tool_name, ""))
-    identity = _make_identity_reader(payload)
 
     if isinstance(file_path, str) and file_path:
-        verdict = _judge_file_tool(_join(cwd, file_path), f"{tool_name} {os.path.basename(file_path)}", identity)
+        return _judge_file_tool(_join(cwd, file_path), f"{tool_name} {os.path.basename(file_path)}", identity)
     elif tool_name in _SHELL_TOOLS:
-        verdict = _judge_command(str(tool_input.get(_COMMAND_KEY) or ""), cwd, identity)
+        return _judge_command(str(tool_input.get(_COMMAND_KEY) or ""), cwd, identity)
     else:
-        verdict = _NO_VERDICT
-    decision = _settle_verdict(verdict, identity, _read_tool_use_id(payload))
-
-    if tool_name in _SHELL_TOOLS and (decision is None or decision[_HOOK_OUTPUT_KEY][_DECISION_KEY] != _DENY):
-        _note_folders_to_add(payload)
-    return decision
+        return _NO_VERDICT
 
 
 def _settle_verdict(verdict: _Verdict, identity: _IdentityReader, call_id: str | None) -> dict[str, Any] | None:
@@ -352,6 +357,8 @@ def _settle_verdict(verdict: _Verdict, identity: _IdentityReader, call_id: str |
     and the claim: another session's claim refuses, and new uncommitted changes ask first. Before asking, the call is
     noted as a pending gap in every folder it takes that is not claimed yet, the ones it asks about and the ones it
     would have claimed without asking, which its step after the call settles."""
+    for worktree, owner, caller in verdict.refreshes:
+        refresh_owner_process(worktree, owner, caller)
     current = identity() if verdict.claims and not verdict.deny and not verdict.ask else None
     claims = [_claim_before_call(use, current) for use in verdict.claims] if current is not None else []
     claimed = _merge_verdicts(claims)
@@ -360,6 +367,8 @@ def _settle_verdict(verdict: _Verdict, identity: _IdentityReader, call_id: str |
     if verdict.deny or claimed.deny:
         return _make_decision(_DENY, [*verdict.deny, *claimed.deny])
     elif verdict.ask or claimed.ask:
+        for worktree, gaps in verdict.offered_gaps:
+            offer_gaps(worktree, gaps)
         _add_pending_gaps([*verdict.pending, *unclaimed, *claimed.pending], identity, call_id)
         return _make_decision(_ASK, [*verdict.ask, *claimed.ask])
     else:
@@ -553,14 +562,16 @@ def _judge_uses(uses: list[_FolderUse], identity: _IdentityReader) -> _Verdict:
             *(_make_guessed_write_question(use, access, current) for use, access in guessed_asking),
         ]
 
-        for use, access in accesses:
-            if access.kind == AccessKind.OWN and access.owner is not None:
-                refresh_owner_process(use.worktree, access.owner, current)
         return _Verdict(
             [_make_others_reason(use, access, current) for use, access in accesses if access.kind == AccessKind.OTHERS],
             questions,
             [use for use, access in takeable if access.kind in (AccessKind.CLAIM, AccessKind.TAKE)],
             [use for use, access in accesses if access.kind.is_asking],
+            [
+                (use.worktree, access.owner, current)
+                for use, access in accesses
+                if access.kind == AccessKind.OWN and access.owner is not None
+            ],
         )
     else:
         return _NO_VERDICT
@@ -599,8 +610,7 @@ def _judge_gap_acceptance(call: CommandCall) -> _Verdict:
     gaps = list_asked_gaps(worktree, read_gaps(worktree)) if worktree is not None else []
 
     if worktree is not None and gaps:
-        offer_gaps(worktree, gaps)
-        return _Verdict([], [_make_gaps_question(worktree, gaps)], [])
+        return _Verdict([], [_make_gaps_question(worktree, gaps)], [], offered_gaps=[(worktree, gaps)])
     else:
         return _NO_VERDICT
 
@@ -758,21 +768,7 @@ def _list_folder_reasons(folder: str, what: str) -> list[str]:
 
 
 def _list_written_paths(call: CommandCall) -> list[str]:
-    return [path for path in [*call.list_written_files(), *_list_file_command_targets(call)] if path]
-
-
-def _list_file_command_targets(call: CommandCall) -> list[str]:
-    """What file commands change: every operand of `rm` or `touch`, the destination of `cp` or `ln`, and every
-    operand of an rsync that removes its sources."""
-    program = _read_call_program(call)
-    operands = [argument for argument in call.argv[1:] if not argument.startswith(OPTION_PREFIX)]
-
-    if program in _EVERY_OPERAND_WRITERS or _is_removing_rsync(call):
-        return operands
-    elif program in _DESTINATION_WRITERS and operands:
-        return [operands[-1]]
-    else:
-        return []
+    return call.list_changed_files()
 
 
 def _list_worktree_removal_reasons(folder: str, what: str) -> list[str]:
@@ -923,6 +919,8 @@ def _merge_verdicts(verdicts: list[_Verdict]) -> _Verdict:
         [question for verdict in verdicts for question in verdict.ask],
         [use for verdict in verdicts for use in verdict.claims],
         [use for verdict in verdicts for use in verdict.pending],
+        [refresh for verdict in verdicts for refresh in verdict.refreshes],
+        [offered for verdict in verdicts for offered in verdict.offered_gaps],
     )
 
 
@@ -945,9 +943,9 @@ def _is_worktree_workflow(root: Path) -> bool:
 
 def _make_decision(decision: str, reasons: list[str]) -> dict[str, Any]:
     return {
-        _HOOK_OUTPUT_KEY: {
+        OUTPUT_KEY: {
             "hookEventName": _PRE_TOOL_USE,
-            _DECISION_KEY: decision,
+            DECISION_KEY: decision,
             "permissionDecisionReason": "\n".join(dict.fromkeys(reasons)),
         },
     }
@@ -1031,7 +1029,7 @@ def _list_removed_owner_records(call: CommandCall) -> list[Path]:
 
 def _list_removed_folders(call: CommandCall) -> list[Path]:
     program = _read_call_program(call)
-    removes = program in _REMOVING_PROGRAMS or _is_removing_rsync(call)
+    removes = program in _REMOVING_PROGRAMS or call.removes_rsync_sources()
     folders = _list_written_absolute_paths(call) if removes else []
 
     return [folder for folder in folders if os.path.isdir(folder)]
@@ -1187,13 +1185,7 @@ def _is_file_command(call: CommandCall) -> bool:
     program = _read_call_program(call)
     is_in_place = program in IN_PLACE_EDITORS and bool(call.list_written_files())
 
-    return program in _EVERY_OPERAND_WRITERS or program in _DESTINATION_WRITERS or program == TEE_PROGRAM or is_in_place
-
-
-def _is_removing_rsync(call: CommandCall) -> bool:
-    program = _read_call_program(call)
-
-    return program == _RSYNC_PROGRAM and _RSYNC_REMOVE_OPTION in call.argv[1:]
+    return program in EVERY_OPERAND_WRITERS or program in DESTINATION_WRITERS or program == TEE_PROGRAM or is_in_place
 
 
 def _sets_session_identity(call: CommandCall) -> bool:

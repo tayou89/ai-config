@@ -291,6 +291,25 @@ CASES = [
     GuardCase("commit", "git log --grep 'git commit'", PASS),
     GuardCase("commit", 'echo "git commit -m x"', PASS),
     GuardCase("commit", "command -v git", PASS),
+    GuardCase("unread code", 'eval "$X"', DENY),
+    GuardCase("unread code", 'sh -c "$X"', DENY),
+    GuardCase("unread code", "printf '\\147it commit -m x\\n' | sh", DENY),
+    GuardCase("unread code", "bash +n -c 'git commit -m x'", DENY),
+    GuardCase("unread code", "BASH_ENV=commit.sh bash -c true", DENY),
+    GuardCase("unread code", "bash outer.sh", DENY),
+    GuardCase("unread code", "sh known.sh", PASS),
+    GuardCase("unread code", "cat known.sh | sh", PASS),
+    GuardCase("unread code", "sh </dev/null", PASS),
+    GuardCase("unread code", "bash -c 'echo ok'", PASS),
+    GuardCase("unread code", 'trap "$X" EXIT', DENY),
+    GuardCase("unread code", "(( $(git commit -m x) ))", DENY),
+    GuardCase("unread code", "F=(commit -m x); git $F", DENY),
+    GuardCase("unread code", "bash -n known.sh", PASS),
+    GuardCase("unread code", 'echo hi > "$D/out-$X.log"; ./known.sh', PASS),
+    GuardCase("alias elsewhere", "git --git-dir={secrets}/.git zz", DENY),
+    GuardCase("alias elsewhere", "GIT_DIR={secrets}/.git git zz", DENY),
+    GuardCase("alias elsewhere", "git -c include.path={secrets}/config zz", DENY),
+    GuardCase("alias elsewhere", "git config alias.zz commit; git zz -m x", DENY),
     GuardCase("credential", "git add .env", DENY, "secrets"),
     GuardCase("credential", "ga .env", DENY, "secrets"),
     GuardCase("credential", "git add -f .env.local", DENY, "secrets"),
@@ -695,6 +714,11 @@ CASES = [
     GuardCase("moved settings", "git -c include.path=/tmp/other zz", DENY),
     GuardCase("moved settings", "git --config-env=alias.zz=ZZ zz", DENY),
     GuardCase("moved settings", "printf '[alias]\\n zz = commit\\n' >> ~/.gitconfig && git zz -m x", DENY),
+    GuardCase("moved settings", "printf '[alias]\\n zz = commit\\n' >> .git/config && git zz -m x", DENY),
+    GuardCase("moved settings", "git config --remove-section alias && git zz -m x", DENY),
+    GuardCase("moved settings", "git config include.path ../other && git zz -m x", DENY),
+    GuardCase("moved settings", "git config -e && git zz -m x", DENY),
+    GuardCase("moved settings", "git config user.name x && git status", PASS),
     GuardCase("moved settings", "HOME=/tmp/other git status", PASS),
     GuardCase("function words", 'f() { git "$1"; }; f status', PASS),
     GuardCase("function words", 'f() { git log "$@"; }; f --oneline -3', PASS),
@@ -784,6 +808,8 @@ class GuardFixture:
         (self.locations["plain"] / "commit.sh").chmod(0o755)
         (self.locations["plain"] / "launcher.sh").write_text(LAUNCHER_SCRIPT_TEXT)
         (self.locations["plain"] / "launcher.sh").chmod(0o755)
+        (self.locations["plain"] / "known.sh").write_text("echo safe\n")
+        (self.locations["plain"] / "outer.sh").write_text('#!/bin/sh\neval "$X"\n')
 
     def create_push_repository(self, location: Path) -> None:
         self.run_git(location, "remote", "add", "origin", str(self.root / "remote.git"))
@@ -3728,8 +3754,9 @@ WRITE_TARGET_CASES = (
 STDIN_TEXT_CASES = (
     ("python3 - <<'EOF'\nimport os\nEOF", ["python3", "-"], ["import os"]),
     ("timeout 60 python3 <<EOF\nx = 1\nEOF", ["python3"], ["x = 1"]),
+    ('python3 <<EOF\nprint("a \\" b")\nEOF', ["python3"], ['print("a \\" b")']),
     ("env A=1 nohup python3 - <<< 'print(1)'", ["python3", "-"], ["print(1)"]),
-    ("echo 'print(1)' | python3", ["python3"], ["print(1)"]),
+    ("echo 'print(1)' | python3", ["python3"], ["print(1)\n"]),
     ("python3 tool.py", ["python3", "tool.py"], []),
 )
 

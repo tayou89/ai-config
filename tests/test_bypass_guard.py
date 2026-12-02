@@ -433,6 +433,64 @@ class SkillCommandTest(GuardTestCase):
         self.assertIn('python3 "$HOME/.claude/scripts/bypass-guard-hook.py"', commands)
 
 
+class JudgmentRecordTest(GuardTestCase):
+    def make_asked_input(self) -> dict[str, Any]:
+        return {
+            "hook_event_name": "PreToolUse",
+            "session_id": SESSION_ID,
+            "permission_mode": BYPASS,
+            "tool_name": "Bash",
+            "tool_input": {"command": 'rm -rf "$FOLDER/skills"'},
+            "cwd": str(self.world.root),
+        }
+
+    def test_judging_a_call_writes_no_log_line(self) -> None:
+        """A test or a replay judges a call without adding to the decision log; the hook writes the line (decision
+        2026-12-01)."""
+        hook_input = self.make_asked_input()
+        failure = AssertionError("judging wrote the log")
+        records: list[dict[str, Any]] = []
+
+        with mock.patch.object(guard, "_append_log", side_effect=failure):
+            judgment = guard.judge(hook_input)
+        with mock.patch.object(guard, "_append_log", records.append):
+            output = guard.make_output(hook_input)
+        self.assertEqual(judgment.output[OUTPUT_KEY][DECISION_KEY], ASK)
+        self.assertEqual(output, judgment.output)
+        self.assertEqual([record["event"] for record in records], ["PreToolUse"])
+
+    def test_a_log_line_that_cannot_be_made_leaves_the_decision_as_judged(self) -> None:
+        """The log only records, so a line it cannot make is reported and skipped (review of the code, 2026-12-02)."""
+        records: list[dict[str, Any]] = []
+        failure = RuntimeError("the inner tools cannot be read")
+        breaks_record = mock.patch.object(guard, "_calls_inner_tools", side_effect=failure)
+        keeps_log = mock.patch.object(guard, "_append_log", records.append)
+
+        with breaks_record, keeps_log, contextlib.redirect_stderr(io.StringIO()) as errors:
+            output = guard.make_output(self.make_asked_input())
+        self.assertEqual(output[OUTPUT_KEY][DECISION_KEY] if output else None, ASK)
+        self.assertEqual(records, [])
+        self.assertIn("could not record the decision", errors.getvalue())
+
+    def test_reading_whether_git_holds_a_script_runs_no_filter_program(self) -> None:
+        """`git status` runs a filter on a file whose saved timestamps no longer match, and the guard only judges
+        (review of the code, 2026-12-02)."""
+        repository = self.world.root / "filtered"
+        script = repository / "run.sh"
+        marker = self.world.root / "filter-ran"
+
+        repository.mkdir()
+        self.world.git(repository, "init", "-q")
+        script.write_text("echo safe\n", encoding=ENCODING)
+        self.world.git(repository, "add", "run.sh")
+        self.world.git(repository, "config", "filter.probe.clean", f"touch {marker}; cat")
+        (repository / ".gitattributes").write_text("run.sh filter=probe\n", encoding=ENCODING)
+        os.utime(script, (1, 1))
+        guard._read_uncommitted_text.cache_clear()
+        guard._read_uncommitted_text(str(script))
+        self.assertFalse(marker.exists())
+
+
 class InstalledSettingsTest(GuardTestCase):
     def test_file_tools_are_refused_inside_installed_settings_only(self) -> None:
         config = self.world.config

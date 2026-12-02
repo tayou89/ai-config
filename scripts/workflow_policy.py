@@ -51,6 +51,14 @@ _PATTERN_SYNTAX = "*?/"
 _ESCAPED_CHARACTER = re.compile(r"\\(.)", re.DOTALL)
 _CHARACTER_RANGE = re.compile(r"\[!?\]?[^\]]*\]")
 _LITERAL_STAND_IN = "x"
+_FILTER_SECTION = "filter."
+_FILTER_SETTING_PATTERN = r"^filter\..*\.(clean|process)$"
+_FILTER_OFF_SETTINGS = ("clean=", "process=", "required=false")
+_CONFIG_OPTION = "-c"
+_CONFIG_VALUE_SEPARATOR = "="
+_CONFIG_NOT_FOUND = 1
+_KEY_SEPARATOR = "."
+_KEY_END = "\n"
 
 
 class WorkflowMode(str, Enum):
@@ -210,10 +218,52 @@ def check_cleanup_patterns(patterns: Sequence[str], source: str) -> None:
         )
 
 
+def list_filter_drivers(git_command: Sequence[str]) -> frozenset[str]:
+    """The filters the settings give a program that runs on a working-tree file, which `git status`, `git add`, and
+    `git hash-object --path` start for a file the attributes name, listed without running any; `git_command` starts
+    Git as the caller does, such as `git -C <folder>` with a line's global options. Raises GitReadError when Git
+    cannot answer."""
+    result = _run_git_command([*git_command, "config", "-z", "--get-regexp", _FILTER_SETTING_PATTERN])
+
+    if result is not None and result.returncode in (0, _CONFIG_NOT_FOUND):
+        keys = [entry.split(_KEY_END, 1)[0] for entry in result.stdout.split(_NULL_CHARACTER) if entry]
+        return frozenset(key[len(_FILTER_SECTION) : key.rindex(_KEY_SEPARATOR)] for key in keys)
+    else:
+        raise GitReadError(f"git could not list the filter programs: {_describe_git_failure(result)}")
+
+
+def list_filter_off_options(git_command: Sequence[str]) -> list[str]:
+    """Options that give every filter the settings name an empty command, for a guard that only judges, since
+    `git status` runs a filter on a file whose saved timestamps no longer match and neither `core.fsmonitor=false`
+    nor `--no-optional-locks` stops it (checked with Git 2.54, 2026-12-02). A submodule's own filters stay on, since
+    its settings are its own. Raises GitReadError when Git cannot list the filters, or when a filter's name holds `=`
+    and so cannot be named in an option."""
+    drivers = sorted(list_filter_drivers(git_command))
+
+    _check_settable_filter_names(drivers)
+    return [
+        option
+        for driver in drivers
+        for setting in _FILTER_OFF_SETTINGS
+        for option in (_CONFIG_OPTION, f"{_FILTER_SECTION}{driver}.{setting}")
+    ]
+
+
+def _check_settable_filter_names(drivers: Sequence[str]) -> None:
+    unsettable = [driver for driver in drivers if _CONFIG_VALUE_SEPARATOR in driver]
+
+    if unsettable:
+        raise GitReadError(f"a filter named {', '.join(unsettable)} cannot be turned off for a read")
+
+
 def _run_git(root: Path, arguments: list[str]) -> subprocess.CompletedProcess[str] | None:
+    return _run_git_command(["git", "-C", str(root), *arguments])
+
+
+def _run_git_command(command: list[str]) -> subprocess.CompletedProcess[str] | None:
     try:
         return subprocess.run(
-            ["git", "-C", str(root), *arguments],
+            command,
             capture_output=True,
             text=True,
             encoding=_ENCODING,
