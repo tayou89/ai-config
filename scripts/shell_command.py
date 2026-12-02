@@ -11,6 +11,7 @@ silently when the expansion grows too deep.
 
 from __future__ import annotations
 
+import contextlib
 import dataclasses
 import functools
 import hashlib
@@ -19,8 +20,9 @@ import json
 import os
 import re
 import shlex
+import shutil
 import subprocess
-from collections.abc import Mapping, Sequence
+from collections.abc import Iterable, Iterator, Mapping, Sequence
 from dataclasses import dataclass, field
 from enum import Enum
 from pathlib import Path
@@ -48,7 +50,30 @@ ELEMENT_MARK = "\x06"
 EMPTY_LIST_MARK = "\x07"
 OPEN_COUNT_MARK = "\x08"
 FORWARDED_MARK = "\x0e"
+MARK_CHARACTERS = (
+    VARIABLE_MARK,
+    UNKNOWN_MARK,
+    TEMP_FILE_MARK,
+    SPLIT_VARIABLE_MARK,
+    FIELD_BREAK,
+    DYNAMIC_PART_MARK,
+    ELEMENT_MARK,
+    EMPTY_LIST_MARK,
+    OPEN_COUNT_MARK,
+    FORWARDED_MARK,
+)
 DYNAMIC_PLACEHOLDER = "${...}"
+ANY_MESSAGE_PATTERN = re.compile(b"")
+ZSH_SYNTAX_ERROR_PATTERN = re.compile(rb"parse error|unmatched |closing brace expected")
+SYNTAX_CHECKERS = (
+    ("bash", ("--norc", "--noprofile", "-n"), ANY_MESSAGE_PATTERN),
+    ("zsh", ("-f", "-n"), ZSH_SYNTAX_ERROR_PATTERN),
+)
+SYNTAX_CHECK_SECONDS = 2
+SYNTAX_CHECK_CACHE_SIZE = 256
+MAX_SYNTAX_CHECKS = 64
+MARK_CHARACTER_PATTERN = re.compile(f"[{re.escape(''.join(MARK_CHARACTERS))}]")
+MARK_STAND_IN = "x"
 UNKNOWN_TEXT_START = "$"
 COMMAND_SUBSTITUTION_OPEN = "$("
 BACKTICK = "`"
@@ -82,16 +107,33 @@ SNAPSHOT_DIRECTORY_NAME = "shell-snapshots"
 SNAPSHOT_FILE_PATTERN = "snapshot-*.sh"
 SNAPSHOT_LIMIT = 5
 _SUBSHELL_NUMBERS = itertools.count(1)
+_NESTING_NUMBERS = itertools.count(1)
 WORD_BREAK_CHARACTERS = frozenset(" \t\n;&|()")
 OPERATORS = (";;&", ";;", ";&", "&&", "||", "|&", "|", "&", ";")
 PIPE_OPERATORS = frozenset({"|", "|&"})
 REDIRECTION_PATTERN = re.compile(r"&>>|&>|\d*(?:<<<|<<-|<<|<>|<&|>&|>>|>\||<|>)")
 HEREDOC_OPERATORS = frozenset({"<<", "<<-"})
-FILE_WRITE_OPERATORS = frozenset({">", ">>", ">|", "&>", "&>>", "<>", ">&"})
-FILE_READ_OPERATORS = frozenset({"<", "<>"})
+FILE_OVERWRITE_OPERATOR = ">"
+FILE_APPEND_OPERATOR = ">>"
+FILE_CLOBBER_OPERATOR = ">|"
+OUTPUTS_OVERWRITE_OPERATOR = "&>"
+OUTPUTS_APPEND_OPERATOR = "&>>"
+OUTPUT_COPY_OPERATOR = ">&"
+READ_WRITE_OPERATOR = "<>"
+FILE_READ_OPERATOR = "<"
+FILE_REPLACING_OPERATORS = frozenset(
+    {FILE_OVERWRITE_OPERATOR, FILE_CLOBBER_OPERATOR, OUTPUTS_OVERWRITE_OPERATOR, OUTPUT_COPY_OPERATOR}
+)
+FILE_APPEND_OPERATORS = frozenset({FILE_APPEND_OPERATOR, OUTPUTS_APPEND_OPERATOR})
+FILE_WRITE_OPERATORS = FILE_REPLACING_OPERATORS | FILE_APPEND_OPERATORS | {READ_WRITE_OPERATOR}
+FILE_READ_OPERATORS = frozenset({FILE_READ_OPERATOR, READ_WRITE_OPERATOR})
+STANDARD_OUTPUT_DESCRIPTOR = "1"
+READ_WRITE_OUTPUT_DESCRIPTORS = frozenset({STANDARD_OUTPUT_DESCRIPTOR})
+TEE_APPEND_OPTION = "--append"
+TEE_APPEND_LETTER = "a"
 INPUT_DUPLICATION_OPERATOR = "<&"
 STANDARD_INPUT_DESCRIPTORS = frozenset({"", "0"})
-STANDARD_OUTPUT_DESCRIPTORS = frozenset({"", "1"})
+STANDARD_OUTPUT_DESCRIPTORS = frozenset({"", STANDARD_OUTPUT_DESCRIPTOR})
 CLOSED_DESCRIPTOR_TARGET = "-"
 NULL_DEVICE = "/dev/null"
 DEVICE_FOLDER = "/dev/"
@@ -128,6 +170,7 @@ POSITIONAL_ARRAY_NAME = "argv"
 POSITIONAL_ASSIGNMENT_PATTERN = re.compile(r"^(?:argv(?:\[[^\]]*\])?|[0-9]+)\+?=")
 FUNCTION_HEADER_PATTERN = re.compile(r"\([ \t]*\)")
 MAX_REPEATED_ROUNDS = 8
+MAX_FILE_CONTENTS = 16
 IF_WORD = "if"
 THEN_WORD = "then"
 ELIF_WORD = "elif"
@@ -316,7 +359,8 @@ GIT_BUILTIN_COMMANDS = frozenset({
 GIT_ALIAS_PREFIX = "git-alias:"
 GIT_SUBMODULE_FOREACH_OPTIONS = frozenset({"--recursive", "-q", "--quiet"})
 GIT_REBASE_EXEC_OPTIONS = frozenset({"-x", "--exec"})
-RESERVED_LEADING_WORDS = frozenset({"if", "then", "elif", "else", "while", "until", "do", "!", "{", "coproc"})
+COPROCESS_WORD = "coproc"
+RESERVED_LEADING_WORDS = frozenset({"if", "then", "elif", "else", "while", "until", "do", "!", "{", COPROCESS_WORD})
 RESERVED_CLOSING_WORDS = frozenset({"fi", "done", "esac", "}", "]]"})
 FUNCTION_KEYWORDS = frozenset({"function"})
 COMMAND_START_WORDS = RESERVED_LEADING_WORDS | RESERVED_CLOSING_WORDS
@@ -390,8 +434,128 @@ SOURCE_NAMES = frozenset({"source", "."})
 ALIAS_BUILTIN = "alias"
 PIPE_TEXT_COMMANDS = frozenset({"echo", "printf"})
 PIPE_FILE_COMMANDS = frozenset({"cat"})
+TEXT_COPYING_PROGRAMS = frozenset({"cat", "tee"})
+INPUT_KEEPING_NAMES = frozenset(
+    {
+        ":",
+        "[",
+        "alias",
+        "break",
+        "case",
+        "cd",
+        "chmod",
+        "continue",
+        "declare",
+        "echo",
+        "exit",
+        "export",
+        "false",
+        "float",
+        "for",
+        "hash",
+        "integer",
+        "local",
+        "mkdir",
+        "popd",
+        "print",
+        "printf",
+        "pushd",
+        "pwd",
+        "readonly",
+        "return",
+        "rm",
+        "set",
+        "shift",
+        "sleep",
+        "test",
+        "touch",
+        "trap",
+        "true",
+        "type",
+        "typeset",
+        "umask",
+        "unalias",
+        "unset",
+        "wait",
+    },
+)
 ECHO_PROGRAM = "echo"
 PRINTF_PROGRAM = "printf"
+SEARCH_PATH_VARIABLE = "PATH"
+SEARCH_PATH_ARRAY = "path"
+SEARCH_PATH_SEPARATOR = ":"
+PATH_SEPARATOR = "/"
+HASH_ENTRY_SEPARATOR = "="
+CURRENT_FOLDER_ENTRY = "."
+HASH_NAME = "hash"
+ALIAS_VALUE_SEPARATOR = "="
+HASHED_PROGRAM_PREFIX = f"{VARIABLE_MARK}hashed:"
+HASHED_ANY_PROGRAM = f"{HASHED_PROGRAM_PREFIX}{UNKNOWN_MARK}"
+HASH_PATH_LETTER = "p"
+GRAMMAR_OPTION_COMMANDS = frozenset({"setopt", "unsetopt", "emulate", "shopt"})
+SET_OPTION_PATTERN = re.compile(r"[-+][A-Za-z]*o")
+RUNNING_SHELL_OPTIONS = frozenset(
+    {"errexit", "nounset", "pipefail", "xtrace", "verbose", "noclobber", "allexport", "monitor", "notify", "hashall"}
+)
+UNKNOWN_ALIAS = UNKNOWN_MARK
+SHELL_BUILTIN_NAMES = frozenset(
+    {
+        ".",
+        ":",
+        "[",
+        "alias",
+        "bg",
+        "break",
+        "builtin",
+        "cd",
+        "command",
+        "continue",
+        "declare",
+        "dirs",
+        "disown",
+        "echo",
+        "enable",
+        "eval",
+        "exec",
+        "exit",
+        "export",
+        "false",
+        "fc",
+        "fg",
+        "for",
+        "getopts",
+        "hash",
+        "history",
+        "jobs",
+        "kill",
+        "let",
+        "local",
+        "logout",
+        "popd",
+        "printf",
+        "pushd",
+        "pwd",
+        "read",
+        "readonly",
+        "return",
+        "select",
+        "set",
+        "shift",
+        "source",
+        "suspend",
+        "test",
+        "times",
+        "trap",
+        "true",
+        "type",
+        "typeset",
+        "ulimit",
+        "umask",
+        "unalias",
+        "unset",
+        "wait",
+    },
+)
 ECHO_OPTION_PATTERN = re.compile(r"-[neE]+")
 ECHO_NO_NEWLINE_LETTER = "n"
 PRINTF_PIECE_PATTERN = re.compile(r"%%|%s|\\[nt\\'\"]|[^%\\]+")
@@ -406,6 +570,12 @@ BASH_ENV_VARIABLE = "BASH_ENV"
 POSIX_ENV_VARIABLE = "ENV"
 HOME_VARIABLE = "HOME"
 ZDOTDIR_VARIABLE = "ZDOTDIR"
+FISH_NAME = "fish"
+FISH_INIT_LETTER = "C"
+FISH_LONG_INIT_OPTION = "--init-command"
+FISH_NO_CONFIG_LETTER = "N"
+FISH_LONG_NO_CONFIG_OPTION = "--no-config"
+FISH_CONFIG_VARIABLES = ("XDG_CONFIG_HOME", "XDG_DATA_HOME", "XDG_DATA_DIRS", "HOME")
 ZSH_ENV_FILES = (".zshenv",)
 ZSH_INTERACTIVE_FILES = (".zshrc",)
 ZSH_LOGIN_FILES = (".zprofile", ".zlogin")
@@ -485,6 +655,12 @@ GIT_SETTINGS_OPTIONS = ("--git-dir", "--config-env")
 GIT_SETTINGS_VARIABLES = frozenset({"GIT_DIR", "GIT_COMMON_DIR", "HOME", "XDG_CONFIG_HOME"})
 GIT_CONFIG_VARIABLE_PREFIX = "GIT_CONFIG"
 GIT_CONFIG_FILE_SUFFIXES = ("/.gitconfig", "/.git/config", "/git/config", "/config.worktree")
+GIT_SETTINGS_ORIGIN_PREFIX = "file:"
+GIT_INCLUDE_KEY_PATTERN = re.compile(r"include(?:if\..+)?\.path")
+GIT_FOLDER_OPTION = "--absolute-git-dir"
+GIT_TOP_FOLDER_OPTION = "--show-toplevel"
+GIT_FOLDER_FILE = ".git"
+GIT_COMMON_FOLDER_FILE = "commondir"
 _GIT_CONFIG_OPTIONS_WITH_VALUE = frozenset({"-f", "--file", "--blob", "--type", "--default", "--comment", "--value"})
 _GIT_CONFIG_SUBCOMMANDS = frozenset({"get", "list", "set", "unset", "edit", "rename-section", "remove-section"})
 _GIT_CONFIG_READING_ACTIONS = frozenset({
@@ -782,7 +958,9 @@ class SimpleCommand:
     puts a compound command it opens or closes in a subshell, and `in_background` a command `&` ends. `math_texts`
     holds the math its `$(( ))`, `(( ))`, and `${ }` read, whose names the shell reads as math in turn when the
     command runs, and `reexpanded_names` the names whose values zsh's `${(e)name}` expands again. `array_values` holds
-    the values each `name=(...)` gives an array."""
+    the values each `name=(...)` gives an array, and whether `+=` adds them to those it has, and `subshell_inputs` the
+    commands around each `( )` it runs in: the part of a pipe before the `(`, and the command holding the
+    redirections after the `)`, which `closes_subshell` marks."""
 
     words: list[Word] = field(default_factory=list)
     heredocs: list[Word] = field(default_factory=list)
@@ -801,7 +979,13 @@ class SimpleCommand:
     math_texts: list[str] = field(default_factory=list)
     reexpanded_names: list[str] = field(default_factory=list)
     in_background: bool = False
-    array_values: list[tuple[str, list[Word]]] = field(default_factory=list)
+    array_values: list[tuple[str, list[Word], bool]] = field(default_factory=list)
+    closes_subshell: bool = False
+    subshell_inputs: dict[int, tuple[SimpleCommand | None, SimpleCommand]] = field(
+        default_factory=dict,
+        compare=False,
+        repr=False,
+    )
 
     def has_content(self) -> bool:
         return bool(self.words or self.heredocs or self.here_strings or self.redirections)
@@ -1046,8 +1230,142 @@ class _CodeSource(str, Enum):
 
 @dataclass
 class _CodeText:
-    text: str
+    """The code a file may hold when the line runs it, one text for each content the line may leave in it."""
+
+    texts: tuple[str, ...]
     source: _CodeSource
+
+
+@dataclass(frozen=True)
+class _FileContents:
+    """What a file the line writes may hold when a later command reads it: each text the line may leave in it, with
+    `keeps_disk` when it may still hold what it holds now, and None for `texts` when the hook cannot know one of them,
+    as for a write of text known only when the line runs or an append the shell may repeat."""
+
+    texts: tuple[str, ...] | None
+    keeps_disk: bool = False
+
+    def join(self, other: _FileContents) -> _FileContents:
+        """Either content, since the shell may take either path; past `MAX_FILE_CONTENTS` the hook stops counting
+        them and the file holds text it cannot know."""
+        if self.texts is None or other.texts is None:
+            return UNKNOWN_FILE_CONTENTS
+        else:
+            return _make_file_contents([*self.texts, *other.texts], self.keeps_disk or other.keeps_disk)
+
+
+UNKNOWN_FILE_CONTENTS = _FileContents(None)
+UNWRITTEN_FILE_CONTENTS = _FileContents((), keeps_disk=True)
+
+
+@dataclass(frozen=True)
+class _FileWrite:
+    """A command's write to a file: each text it may write, None when the hook cannot know one, by the redirection
+    operator that says how, and `in_background` when a background job makes it, which may come after any later
+    command of the line."""
+
+    texts: list[str] | None
+    operator: str
+    in_background: bool
+
+
+@dataclass(frozen=True)
+class _SearchHit:
+    """The file a search path finds for a name, and whether the line chose it, so the shell runs a script the line
+    controls in place of a program the computer has."""
+
+    path: _Argument
+    chosen_by_line: bool
+
+
+@dataclass
+class _ConcurrentRead:
+    """A file read that may come after later writes of the line: `any_time` for one in a background job, which may
+    come after any of them, else after those in the pipes `pipes` numbers, with the command that reads, marked as
+    running code the hook cannot know, or None for a command that only copies the text into the files `targets`
+    holds."""
+
+    any_time: bool
+    pipes: frozenset[int]
+    marker: CommandCall | None
+    targets: list[str] = field(default_factory=list)
+
+
+@dataclass(frozen=True)
+class _CommandStdin:
+    """What a command reads as its input, each text one input it may get: `own` the input it gives itself, None for
+    none, and `texts` that, else its shell's."""
+
+    own: list[_Argument] | None
+    texts: list[_Argument]
+
+
+def _make_file_contents(texts: Sequence[str], keeps_disk: bool = False) -> _FileContents:
+    unique = tuple(dict.fromkeys(texts))
+    count = len(unique) + (1 if keeps_disk else 0)
+
+    return _FileContents(unique, keeps_disk) if count <= MAX_FILE_CONTENTS else UNKNOWN_FILE_CONTENTS
+
+
+def _join_files(first: dict[str, _FileContents], second: dict[str, _FileContents]) -> dict[str, _FileContents]:
+    """What each file may hold after either of two paths, one that has not written a file leaving what it holds now."""
+    keys = [*first, *(key for key in second if key not in first)]
+    joined = {
+        key: first.get(key, UNWRITTEN_FILE_CONTENTS).join(second.get(key, UNWRITTEN_FILE_CONTENTS)) for key in keys
+    }
+
+    return {key: contents for key, contents in joined.items() if contents != UNWRITTEN_FILE_CONTENTS}
+
+
+def _list_file_texts(contents: _FileContents, disk: _CodeText) -> list[str] | None:
+    """Each text a file may hold, an empty one standing for a missing file, or None when the hook cannot know one;
+    `disk` is what it holds now, read only when `contents` keeps it."""
+    if contents.texts is None or (contents.keeps_disk and disk.source not in READ_STARTUP_SOURCES):
+        return None
+    elif contents.keeps_disk:
+        return [*contents.texts, *(disk.texts or ("",))]
+    else:
+        return list(contents.texts)
+
+
+def _extend_file_contents(current: list[str] | None, texts: list[str], repeats: bool) -> _FileContents:
+    """An append adds to each text a file may hold, the count of appends being known only when the line runs where the
+    shell may repeat them, as in a loop."""
+    if current is None or repeats:
+        return UNKNOWN_FILE_CONTENTS
+    else:
+        return _make_file_contents([content + text for content in current for text in texts])
+
+
+def _is_at_or_below(path: str, folder: str) -> bool:
+    return path == folder or path.startswith(folder + os.sep)
+
+
+def _copies_text_to_files(command: SimpleCommand, arguments: list[_Argument]) -> bool:
+    """Whether a command only copies what it reads to files or the screen, as `cat` and `tee` do when no pipe takes
+    their output, so a read it makes runs no code."""
+    name = arguments[0] if arguments else None
+    is_copier = name is not None and not name.dynamic and os.path.basename(name.text) in TEXT_COPYING_PROGRAMS
+
+    return is_copier and not command.feeds_pipe
+
+
+def _keeps_input(command: SimpleCommand, arguments: list[_Argument]) -> bool:
+    """Whether a command reads none of the input it gets: one that runs nothing past its reserved words and
+    assignments, or a program such as `echo` or `cd`, with no word a substitution, which may read it, fills in."""
+    words = arguments[_count_reserved_words(command.words) :]
+    rest = words[_count_leading_assignments([word.unquoted_prefix for word in words]) :]
+    is_keeping = not rest or os.path.basename(rest[0].text) in INPUT_KEEPING_NAMES
+
+    return is_keeping and not any(word.dynamic for word in words)
+
+
+def _find_file_contents(files: dict[str, _FileContents], key: str) -> _FileContents:
+    """What the line may have left in a file, nothing known when a write the hook cannot follow reached it or a folder
+    above it."""
+    folders = [path for path, contents in files.items() if contents.texts is None and key.startswith(path + os.sep)]
+
+    return UNKNOWN_FILE_CONTENTS if folders else files.get(key, UNWRITTEN_FILE_CONTENTS)
 
 
 EXPANDED_SOURCES = frozenset({_CodeSource.COMPLETE})
@@ -1063,6 +1381,7 @@ class _FunctionDefinition:
     name: str
     body: str
     redirections: list[_FileRedirection] = field(default_factory=list)
+    heredocs: list[Word] = field(default_factory=list)
 
 
 @dataclass
@@ -1214,6 +1533,7 @@ class _ShellStartup:
     no_rcs: bool = False
     no_rc: bool = False
     no_profile: bool = False
+    no_config: bool = False
     named: list[_Argument] = field(default_factory=list)
 
     def read_option(self, option: str, named: str, value: list[_Argument]) -> None:
@@ -1226,6 +1546,7 @@ class _ShellStartup:
         self.interactive = sets if INTERACTIVE_LETTER in letters else self.interactive
         self.login = sets if LOGIN_LETTER in letters else self.login
         self.no_rcs = sets if ZSH_NO_RCS_LETTER in letters else self.no_rcs
+        self.no_config = self.no_config or FISH_NO_CONFIG_LETTER in letters or option == FISH_LONG_NO_CONFIG_OPTION
         self.named.extend(value if option in SHELL_OPTIONS_WITH_ARGUMENT else [])
         if NAMED_OPTION_LETTER in letters:
             self._set_named_option(_normalize_option_name(named), sets)
@@ -1285,6 +1606,8 @@ class _ExpansionState:
     cwd_candidates: tuple[str, ...] = ()
     stdin: tuple[_Argument, ...] = ()
     shell_input: _ShellInput = field(default_factory=_ShellInput)
+    files: dict[str, _FileContents] = field(default_factory=dict)
+    command_input: tuple[_Argument, ...] | None = None
 
     def take_folder(self, other: _ExpansionState) -> None:
         """Move to the folder, or the folders, another state of the same shell reached."""
@@ -1318,12 +1641,14 @@ class _ExpansionState:
         sets_last_word: bool = False,
     ) -> _ExpansionState:
         """Enter a program another process runs, such as `sh -c`, whose variables and aliases do not come back;
+        the programs `hash` named stay with the shell that named them;
         `last_part_in_subshell` says its shell runs the last part of a pipe in a subshell, as bash and sh do, and
         `sets_last_word` that it sets `$_` after each command, as bash and zsh do and the `sh` of Debian and
         Ubuntu, dash, does not: there `$_` keeps the value the process started with (checked in dash 0.5.12,
         2026-12-01)."""
         child = self.enter(origin, name)
-        variables = {**self.variables, **self.command_variables, LAST_ARGUMENT_NAME: _make_hidden_argument()}
+        given = {**self.variables, **self.command_variables, LAST_ARGUMENT_NAME: _make_hidden_argument()}
+        variables = {key: value for key, value in given.items() if not key.startswith(HASHED_PROGRAM_PREFIX)}
 
         return dataclasses.replace(
             child,
@@ -1336,6 +1661,7 @@ class _ExpansionState:
             last_part_in_subshell=last_part_in_subshell,
             sets_last_word=sets_last_word,
             shell_input=_ShellInput(),
+            command_input=None,
         )
 
     def assign(self, name: str, value: _Argument) -> None:
@@ -1365,6 +1691,8 @@ class _ExpansionState:
             self.positional.copy(),
             self.cwd_candidates,
             dict(self.aliases),
+            dict(self.files),
+            self.shell_input.texts,
         )
 
     def restore(self, snapshot: _ShellSnapshot) -> None:
@@ -1380,6 +1708,81 @@ class _ExpansionState:
         self.aliases.update(snapshot.aliases)
         self.positional.words = snapshot.positional.copy().words
         self.positional.open_tail = snapshot.positional.open_tail
+        self.files.clear()
+        self.files.update(snapshot.files)
+        self.shell_input.texts = snapshot.shell_input
+
+    def leave_subshell(self, entry: _ShellSnapshot) -> None:
+        """Get back the state a subshell started with, except the files it wrote, which stay written."""
+        self.restore(dataclasses.replace(entry, files=dict(self.files)))
+
+    def split_off(self) -> _ExpansionState:
+        """A copy of this shell for a path the line may take instead, such as a builtin in place of a function of the
+        same name, which copies every container a command changes, so that path changes nothing here (review of the
+        code, 2026-12-02)."""
+        return dataclasses.replace(
+            self,
+            variables=dict(self.variables),
+            aliases=dict(self.aliases),
+            command_variables=dict(self.command_variables),
+            functions=dict(self.functions),
+            positional=self.positional.copy(),
+            local_names=None if self.local_names is None else set(self.local_names),
+            files=dict(self.files),
+            shell_input=_ShellInput(self.shell_input.texts),
+        )
+
+    def take_input(self, texts: Sequence[_Argument]) -> tuple[tuple[_Argument, ...], _ShellInput]:
+        """Read `texts` as the input while a command or compound command with an input of its own runs, which an
+        `exec <` in it changes only until it ends (checked in bash 3.2, zsh 5.9, and dash, 2026-12-02); returns the
+        input the shell had, for `give_back_input`."""
+        outer = (self.stdin, self.shell_input)
+
+        self.stdin, self.shell_input = tuple(texts), _ShellInput()
+        return outer
+
+    def give_back_input(self, outer: tuple[tuple[_Argument, ...], _ShellInput]) -> None:
+        self.stdin, self.shell_input = outer
+
+    def with_input(self, texts: Sequence[_Argument] | None) -> _ExpansionState:
+        """The same shell reading `texts` as its input, as `take_input` describes, or this state for None."""
+        if texts is None:
+            return self
+        else:
+            return dataclasses.replace(self, stdin=tuple(texts), shell_input=_ShellInput())
+
+    @contextlib.contextmanager
+    def keep_command_input(self, texts: tuple[_Argument, ...] | None) -> Iterator[None]:
+        """Let eval, a function, or a sourced file the current command runs read `texts` as the input the command
+        gives itself, until the command ends."""
+        outer = self.command_input
+
+        self.command_input = texts
+        try:
+            yield
+        finally:
+            self.command_input = outer
+
+    def read_input(self) -> tuple[_Argument, ...]:
+        """The input a command of this shell reads when it gives itself none."""
+        return self.shell_input.texts if self.shell_input.texts is not None else self.stdin
+
+    def mark_input_read(self) -> None:
+        """A command that may read part of the shell's input leaves the rest known only when the line runs, as
+        `read -n 1` leaves the rest for the next command (checked in bash 3.2 in the review of the code, 2026-12-02);
+        an empty input stays empty."""
+        has_text = any(text.text or text.dynamic for text in self.read_input())
+        unknown = (_make_unknown_text(),)
+
+        if has_text:
+            self._replace_input(unknown)
+
+    def _replace_input(self, texts: tuple[_Argument, ...]) -> None:
+        """Change the input the next command of this shell reads, which `exec <` gave it or it started with."""
+        if self.shell_input.texts is not None:
+            self.shell_input.texts = texts
+        else:
+            self.stdin = texts
 
     def mark_last_word_unsure(self, *values: _Argument | None) -> None:
         """Make `$_` known only when the line runs, as any of the given values or the one it had."""
@@ -1394,8 +1797,9 @@ class _ExpansionState:
 class _ShellSnapshot:
     """What commands change in the shell they run in, put back when a subshell ends and joined where the shell may
     take different paths, such as the arms of an `if` or the rounds of a loop; `cwd_candidates` holds the folders
-    the shell may be in when those paths leave it in different ones, and `aliases` each definition an alias may have,
-    None standing for none."""
+    the shell may be in when those paths leave it in different ones, `aliases` each definition an alias may have,
+    None standing for none, `files` what the files the line wrote may hold, and `shell_input` the input `exec <` gave
+    the shell."""
 
     cwd: str | None
     variables: dict[str, _Argument]
@@ -1403,10 +1807,13 @@ class _ShellSnapshot:
     positional: _PositionalParameters
     cwd_candidates: tuple[str, ...] = ()
     aliases: dict[str, tuple[str | None, ...]] = field(default_factory=dict)
+    files: dict[str, _FileContents] = field(default_factory=dict)
+    shell_input: tuple[_Argument, ...] | None = None
 
     def join(self, other: _ShellSnapshot) -> _ShellSnapshot:
-        """A value both states agree on stays, any other is known only when the line runs, and a function or an alias
-        keeps every body either state gives it."""
+        """A value both states agree on stays, any other is known only when the line runs, a function or an alias
+        keeps every body either state gives it, and a file every content; an input both states do not share is known
+        only when the line runs."""
         names = [*self.variables, *(name for name in other.variables if name not in self.variables)]
         function_names = [*self.functions, *(name for name in other.functions if name not in self.functions)]
         variables = {name: _join_values(self.variables.get(name), other.variables.get(name)) for name in names}
@@ -1416,8 +1823,18 @@ class _ShellSnapshot:
         }
         positional = self.positional.copy() if self.positional == other.positional else _PositionalParameters()
         cwd, candidates = _join_folders(self, other)
+        shell_input = self.shell_input if self.shell_input == other.shell_input else (_make_unknown_text(),)
 
-        return _ShellSnapshot(cwd, variables, functions, positional, candidates, _join_aliases(self, other))
+        return _ShellSnapshot(
+            cwd,
+            variables,
+            functions,
+            positional,
+            candidates,
+            _join_aliases(self, other),
+            _join_files(self.files, other.files),
+            shell_input,
+        )
 
     def drop_last_word(self) -> _ShellSnapshot:
         variables = {name: value for name, value in self.variables.items() if name != LAST_ARGUMENT_NAME}
@@ -1432,8 +1849,12 @@ class _ShellSnapshot:
         variables = _overlay_changes(self.variables, before.variables, after.variables)
         functions = _overlay_changes(self.functions, before.functions, after.functions)
         aliases = _overlay_changes(self.aliases, before.aliases, after.aliases)
+        files = _overlay_changes(self.files, before.files, after.files)
+        shell_input = after.shell_input if after.shell_input != before.shell_input else self.shell_input
 
-        return _ShellSnapshot(cwd, variables, functions, self.positional.copy(), candidates, aliases)
+        return _ShellSnapshot(
+            cwd, variables, functions, self.positional.copy(), candidates, aliases, files, shell_input
+        )
 
 
 @dataclass
@@ -1447,6 +1868,18 @@ class _PendingTrap:
 
 
 @dataclass
+class _CompoundEnds:
+    """The commands holding a compound command's first and last reserved words: the pipe before the first, and the
+    input redirection after the last, give the whole compound command its input."""
+
+    opener: SimpleCommand
+    closer: SimpleCommand
+
+
+NO_COMPOUND_ENDS = _CompoundEnds(SimpleCommand(), SimpleCommand())
+
+
+@dataclass
 class _Loop:
     """`while`, `until`, `for`, or `select`: `head` is the condition or the word list read before each round, and
     `level` the subshells the loop runs in."""
@@ -1454,6 +1887,7 @@ class _Loop:
     head: list[_Node]
     body: list[_Node]
     level: tuple[int, ...]
+    ends: _CompoundEnds
 
 
 @dataclass
@@ -1463,6 +1897,7 @@ class _Branches:
     arms: list[tuple[list[_Node], list[_Node]]]
     otherwise: list[_Node] | None
     level: tuple[int, ...]
+    ends: _CompoundEnds
 
 
 @dataclass
@@ -1473,15 +1908,19 @@ class _Case:
     head: list[_Node]
     arms: list[list[_Node]]
     level: tuple[int, ...]
+    ends: _CompoundEnds
 
 
 @dataclass
 class _Group:
     """A `{ }` group, or a compound command that is a part of a pipe, which with `in_subshell` runs in a subshell, so
-    the state its commands leave is put back after it."""
+    the state its commands leave is put back after it; the second has no reserved words of its own, so its `ends`
+    are `NO_COMPOUND_ENDS`."""
 
     body: list[_Node]
     in_subshell: bool
+    level: tuple[int, ...]
+    ends: _CompoundEnds
 
 
 @dataclass
@@ -1563,7 +2002,9 @@ class _StructureReader:
         body = self._read_list(DONE_STOPS)
         closer = self._expect(DONE_WORD)
 
-        return _place_in_pipe(_Loop([*head, *condition], body, opener.subshells), opener, closer)
+        loop = _Loop([*head, *condition], body, opener.subshells, _CompoundEnds(opener, closer))
+
+        return _place_in_pipe(loop, opener, closer)
 
     def _read_branches(self, opener: SimpleCommand) -> _Node:
         arms: list[tuple[list[_Node], list[_Node]]] = []
@@ -1581,7 +2022,9 @@ class _StructureReader:
         else:
             otherwise = None
             closer = ending.command
-        return _place_in_pipe(_Branches(arms, otherwise, opener.subshells), opener, closer)
+        branches = _Branches(arms, otherwise, opener.subshells, _CompoundEnds(opener, closer))
+
+        return _place_in_pipe(branches, opener, closer)
 
     def _read_case(self, opener: SimpleCommand) -> _Node:
         head: list[_Node] = [self._take_command()]
@@ -1591,13 +2034,17 @@ class _StructureReader:
         while ending.word == ARM_END:
             arms.append(self._read_list(CASE_STOPS))
             ending = self._take_token()
-        return _place_in_pipe(_Case(head, arms, opener.subshells), opener, ending.command)
+        case = _Case(head, arms, opener.subshells, _CompoundEnds(opener, ending.command))
+
+        return _place_in_pipe(case, opener, ending.command)
 
     def _read_group(self, opener: SimpleCommand) -> _Group:
         body = self._read_list(GROUP_STOPS)
         closer = self._expect(GROUP_CLOSE)
 
-        return _Group(body, opener.ends_pipe_apart or closer.feeds_pipe)
+        in_subshell = opener.ends_pipe_apart or closer.feeds_pipe
+
+        return _Group(body, in_subshell, opener.subshells, _CompoundEnds(opener, closer))
 
     def _take_command(self) -> SimpleCommand:
         token = self._tokens[self._index] if self._index < len(self._tokens) else None
@@ -1626,25 +2073,49 @@ class _StructureReader:
 
 @dataclass
 class _SubshellTracker:
-    """The subshells the commands read so far run in, each with the state it started with."""
+    """The subshells the commands read so far run in, each with the state it started with, and the input the shell
+    had before each one that reads an input of its own."""
 
     current: tuple[int, ...] = ()
     entered: dict[int, _ShellSnapshot] = field(default_factory=dict)
+    outer_inputs: dict[int, tuple[tuple[_Argument, ...], _ShellInput]] = field(default_factory=dict)
 
-    def move(self, following: tuple[int, ...], state: _ExpansionState) -> None:
-        """Leave the subshells the next command does not run in, getting their starting state back, then enter the
-        ones it does. After a subshell bash keeps `$_` from before it while zsh empties it (checked in bash 3.2 and
-        zsh 5.9, 2026-12-01), so it is known only when the line runs."""
+    def move(
+        self,
+        following: tuple[int, ...],
+        state: _ExpansionState,
+        read_input: Callable[[int], list[_Argument] | None] | None = None,
+    ) -> None:
+        """Leave the subshells the next command does not run in, getting their starting state back but for the files
+        they wrote, then enter the ones it does, each reading the input `read_input` finds for it. After a subshell
+        bash keeps `$_` from before it while zsh empties it (checked in bash 3.2 and zsh 5.9, 2026-12-01), so it is
+        known only when the line runs."""
         for number in reversed([number for number in self.current if number not in following]):
             inside = state.variables.get(LAST_ARGUMENT_NAME)
 
-            state.restore(self.entered.pop(number))
+            state.leave_subshell(self.entered.pop(number))
+            if number in self.outer_inputs:
+                state.give_back_input(self.outer_inputs.pop(number))
             state.mark_last_word_unsure(inside)
-        if any(number not in self.entered for number in following):
+        entering = [number for number in following if number not in self.entered]
+
+        if entering:
             snapshot = state.take_snapshot()
 
-            self.entered.update({number: snapshot for number in following if number not in self.entered})
+            self.entered.update({number: snapshot for number in entering})
+        for number in entering:
+            texts = read_input(number) if read_input is not None else None
+
+            if texts is not None:
+                self.outer_inputs[number] = state.take_input(texts)
         self.current = following
+
+    def leave_inner(self, level: tuple[int, ...], state: _ExpansionState) -> None:
+        """Leave the subshells entered inside a compound command that runs in `level`, entering none."""
+        self.move(tuple(number for number in self.current if number in level), state)
+
+    def copy(self) -> _SubshellTracker:
+        return _SubshellTracker(self.current, dict(self.entered), dict(self.outer_inputs))
 
 
 class _Lexer:
@@ -1743,8 +2214,7 @@ class _Lexer:
         elif character == "(":
             self._index += 1
             self._finish(current)
-            self._parse_subshell()
-            return SimpleCommand()
+            return self._read_subshell_list(current.piped_from)
         elif character == ")":
             self._index += 1
             self._finish(current)
@@ -1909,6 +2379,7 @@ class _Lexer:
             command.ends_pipe_apart = ends_pipe
             if command.function_definition:
                 command.function_definition.redirections = command.redirections
+                command.function_definition.heredocs = command.heredocs
             self._split_reserved_words(command)
             self._commands.append(command)
 
@@ -1988,11 +2459,9 @@ class _Lexer:
     def _is_at_function_header(self, current: SimpleCommand) -> bool:
         """`name()` before a body that is not a `{ }` group, as `name() ( body )`, which this reading does not keep
         as a definition."""
-        rest = current.words[_count_reserved_words(current.words) :]
-        names = [word for word in rest if word.text not in FUNCTION_KEYWORDS]
-        is_name = len(names) == 1 and not names[0].quoted and "=" not in names[0].text
+        name = _find_function_name(current.words)
 
-        return is_name and bool(FUNCTION_HEADER_PATTERN.match(self._text, self._index))
+        return name is not None and bool(FUNCTION_HEADER_PATTERN.match(self._text, self._index))
 
     def _is_at_reserved_brace(self, current: SimpleCommand, brace: str) -> bool:
         """`{` and `}` are reserved words only where a command starts, which is also right after another reserved
@@ -2003,18 +2472,33 @@ class _Lexer:
 
         return starts_command and is_word and self._text.startswith(brace, self._index)
 
-    def _parse_subshell(self) -> None:
-        """Read a subshell, whose commands keep the values they read again, apart from those read around it."""
+    def _parse_subshell(self) -> int:
+        """Read a subshell, whose commands keep the values they read again, apart from those read around it; returns
+        its number."""
         outer_math = self._math_texts
         outer_names = self._reexpanded_names
+        number = self._take_subshell_number()
 
         self._math_texts = []
         self._reexpanded_names = []
-        self._subshells.append(self._take_subshell_number())
+        self._subshells.append(number)
         self._parse_sequence(")")
         self._subshells.pop()
         self._math_texts = outer_math
         self._reexpanded_names = outer_names
+        return number
+
+    def _read_subshell_list(self, piped_from: SimpleCommand | None) -> SimpleCommand:
+        """Read `( list )`, whose commands read the input the redirections after its `)` give, else the pipe before
+        it; those redirections go to the command returned, which the reading of the line goes on filling."""
+        start = len(self._commands)
+        number = self._parse_subshell()
+        following = SimpleCommand(closes_subshell=True)
+
+        for command in self._commands[start:]:
+            if number in command.subshells:
+                command.subshell_inputs[number] = (piped_from, following)
+        return following
 
     def _add_subshell_commands(self, commands: list[SimpleCommand]) -> None:
         """Commands a substitution runs, each in a subshell of its own inside the current ones."""
@@ -2046,7 +2530,7 @@ class _Lexer:
             self._commands[-1].ends_case_arm = True
         if operator in CASE_ARM_ENDS:
             self._pattern_due = self._open_cases > 0
-        if is_pipe and (current.words or current.function_definition):
+        if is_pipe and (current.words or current.function_definition or current.closes_subshell):
             following.piped_from = current
             current.subshells = (*current.subshells, self._take_subshell_number())
             current.feeds_pipe = True
@@ -2469,8 +2953,8 @@ class _Lexer:
                 values.append(self._read_word())
         self._index += 1
         name = current.words[-1]
-        current.words[-1] = dataclasses.replace(name, text=f"{name.text}{UNKNOWN_MARK}")
-        current.array_values.append((name.text.rstrip("+="), values))
+        current.words[-1] = dataclasses.replace(name, text=f"{name.text}{UNKNOWN_MARK}{OPEN_COUNT_MARK}")
+        current.array_values.append((name.text.rstrip("+="), values, name.text.endswith("+=")))
 
     def _skip_comment(self) -> None:
         end = self._text.find("\n", self._index)
@@ -2494,6 +2978,32 @@ class _Lexer:
             return False
 
 
+class _Nesting:
+    """The parts of one kind the expander is reading inside of, such as parts the shell may repeat, each numbered
+    apart from every other part."""
+
+    def __init__(self) -> None:
+        self._entered: list[int] = []
+
+    @contextlib.contextmanager
+    def enter(self, applies: bool = True) -> Iterator[None]:
+        """Count one more such part while the block runs, or none when the part is not of the kind."""
+        depth = len(self._entered)
+
+        if applies:
+            self._entered.append(next(_NESTING_NUMBERS))
+        try:
+            yield
+        finally:
+            del self._entered[depth:]
+
+    def is_inside(self) -> bool:
+        return bool(self._entered)
+
+    def list_entered(self) -> frozenset[int]:
+        return frozenset(self._entered)
+
+
 class CommandExpander:
     """Turn a command line into CommandCall entries, one per simple command it may run."""
 
@@ -2503,15 +3013,29 @@ class CommandExpander:
         read_git_alias: GitAliasReader,
         read_gh_alias: GhAliasReader,
         read_text_file: TextFileReader,
+        list_git_settings: Callable[[str], Sequence[str] | None] | None = None,
     ) -> None:
         self._definitions = definitions
         self._read_git_alias = read_git_alias
         self._read_gh_alias = read_gh_alias
         self._read_text_file = read_text_file
+        self._list_git_settings = list_git_settings or _list_git_settings_files
+        self._git_settings_files: dict[str, Sequence[str] | None] = {}
+        self._syntax_checks = 0
+        self._grammar_changed = False
         self._changed_git_aliases: set[str] = set()
         self._hides_all_git_aliases = False
-        self._line_files: dict[str, list[str] | None] = {}
         self._unknown_write_endings: list[str] = []
+        self._overridden_pipes: set[int] = set()
+        self._repeats = _Nesting()
+        self._pipes = _Nesting()
+        self._background_jobs = _Nesting()
+        self._background_writes: set[str] = set()
+        self._pipe_writes: dict[int, set[str]] = {}
+        self._concurrent_reads: dict[str, list[_ConcurrentRead]] = {}
+        self._command_reads: dict[int, list[_ConcurrentRead]] = {}
+        self._late_read_markers: dict[int, CommandCall] = {}
+        self._running_commands: list[tuple[SimpleCommand, list[_Argument], _ExpansionState]] = []
         self._gh_aliases: dict[str, _Argument] = {}
         self._uncalled_functions: dict[int, tuple[_FunctionDefinition, _ExpansionState]] = {}
         self._pending_traps: list[_PendingTrap] = []
@@ -2538,6 +3062,7 @@ class CommandExpander:
             "watch": self._expand_watch,
             EVAL_NAME: self._expand_eval,
             ALIAS_BUILTIN: self._expand_alias_definition,
+            HASH_NAME: self._expand_hash,
         }
         self._handlers.update({name: self._expand_loop_exit for name in LOOP_EXIT_NAMES})
         self._handlers[RETURN_NAME] = self._expand_return
@@ -2568,8 +3093,17 @@ class CommandExpander:
         self._uncalled_functions = {}
         self._changed_git_aliases = set()
         self._hides_all_git_aliases = False
-        self._line_files = {}
         self._unknown_write_endings = []
+        self._git_settings_files = {}
+        self._syntax_checks = 0
+        self._grammar_changed = False
+        self._overridden_pipes = set()
+        self._background_writes = set()
+        self._pipe_writes = {}
+        self._concurrent_reads = {}
+        self._command_reads = {}
+        self._late_read_markers = {}
+        self._running_commands = []
         self._pending_traps = []
         self._seen_traps = {}
         self._read_definitions = {}
@@ -2580,6 +3114,7 @@ class CommandExpander:
         while self._pending_traps or self._uncalled_functions:
             calls.extend(self._expand_pending_traps())
             calls.extend(self._expand_uncalled_functions())
+        calls.extend(self._late_read_markers.values())
         return [placed for call in calls for placed in _place_in_each_folder(call)]
 
     def _expand_pending_traps(self) -> list[CommandCall]:
@@ -2615,8 +3150,48 @@ class CommandExpander:
     def _expand_text(self, text: str, state: _ExpansionState) -> list[CommandCall]:
         """Expand each command in the order, and as often, as the shell may run it; leaving a subshell restores the
         state its commands started with. A line bash reads otherwise than zsh runs the commands of either reading, as
-        the arms of a `case`."""
+        the arms of a `case`. A text either shell rejects runs none of the line it stops at, while bash runs the
+        lines before it, and the rest of an `eval` or `source` caller, or a trap, may run after it, so the text
+        leaves the state any of its pipes may leave, in either reading (plan-parser-gaps, 2026-12-02; review of the
+        code, 2026-12-03)."""
         commands, bash_commands = _read_both_ways(text, state.last_part_in_subshell)
+
+        if self._is_rejected(text):
+            return self._expand_each_stoppable([commands, *([bash_commands] if bash_commands else [])], state)
+        else:
+            return self._expand_readings(commands, bash_commands, state)
+
+    def _is_rejected(self, text: str) -> bool:
+        """Whether a shell rejects the text, or may: the shells check it with their default grammar, which an alias or
+        a grammar option the line set before changes, and past `MAX_SYNTAX_CHECKS` texts in a line, each of which
+        starts two shells, the hook stops asking; either way the text counts as rejected, which reads it in order and
+        only widens what it may leave (review of the code, 2026-12-03)."""
+        self._syntax_checks += 1
+
+        return self._syntax_checks > MAX_SYNTAX_CHECKS or self._grammar_changed or _is_rejected_by_shells(text)
+
+    def _expand_each_stoppable(
+        self,
+        readings: list[list[SimpleCommand]],
+        state: _ExpansionState,
+    ) -> list[CommandCall]:
+        """Each reading of a rejected text, as commands that may stop before any pipe, each from the state the text
+        starts in, keeping the input a compound command's redirection gives; the text leaves the state any reading
+        leaves."""
+        start = state.take_snapshot()
+        calls = self._expand_stoppable(_read_structure(readings[0]), state)
+        ends = state.take_snapshot()
+
+        for reading in readings[1:]:
+            state.restore(start)
+            calls.extend(self._expand_stoppable(_read_structure(reading), state))
+            ends = ends.join(state.take_snapshot())
+        state.restore(ends)
+        return calls
+
+    def _expand_function_body(self, body: str, state: _ExpansionState) -> list[CommandCall]:
+        """A body the shell read with the text that defines it, so its syntax was checked there."""
+        commands, bash_commands = _read_both_ways(body, state.last_part_in_subshell)
 
         return self._expand_readings(commands, bash_commands, state)
 
@@ -2626,41 +3201,143 @@ class CommandExpander:
         bash_commands: list[SimpleCommand],
         state: _ExpansionState,
     ) -> list[CommandCall]:
-        tracker = _SubshellTracker()
         nodes: list[_Node] = (
-            [_Case([], [_read_structure(commands), _read_structure(bash_commands)], ())]
+            [_Case([], [_read_structure(commands), _read_structure(bash_commands)], (), NO_COMPOUND_ENDS)]
             if bash_commands
             else _read_structure(commands)
         )
+
+        return self._expand_structure(nodes, state)
+
+    def _expand_structure(self, nodes: list[_Node], state: _ExpansionState) -> list[CommandCall]:
+        tracker = _SubshellTracker()
         calls = self._expand_nodes(nodes, state, tracker)
 
         tracker.move((), state)
         return calls
 
-    def _expand_nodes(self, nodes: list[_Node], state: _ExpansionState, tracker: _SubshellTracker) -> list[CommandCall]:
+    def _expand_stoppable(self, nodes: list[_Node], state: _ExpansionState) -> list[CommandCall]:
+        """Commands read in order that may stop before any pipe, leaving the state the text started with or the one
+        any of its pipes left."""
+        tracker = _SubshellTracker()
+        stops = state.take_snapshot()
         calls: list[CommandCall] = []
 
-        for node in nodes:
-            calls.extend(self._expand_node(node, state, tracker))
+        for pipe in _group_pipes(nodes):
+            calls.extend(self._expand_nodes(list(pipe), state, tracker))
+            stops = stops.join(state.take_snapshot())
+        tracker.move((), state)
+        state.restore(stops.join(state.take_snapshot()))
         return calls
+
+    def _expand_nodes(self, nodes: list[_Node], state: _ExpansionState, tracker: _SubshellTracker) -> list[CommandCall]:
+        """The parts of a pipe run at the same time, each beside the others, and a pipe `&` ends or `coproc` starts, or
+        one in a `( )` `&` ends, is a background job, which may read and write its files after any later command of
+        the line."""
+        calls: list[CommandCall] = []
+
+        for pipe in _group_pipes(nodes):
+            in_job = any(_is_sent_to_background(part) or _runs_in_background_subshell(part) for part in pipe)
+
+            with self._background_jobs.enter(in_job), self._pipes.enter(len(pipe) > 1):
+                for node in pipe:
+                    calls.extend(self._expand_job_part(node, state, tracker))
+        return calls
+
+    def _expand_job_part(self, node: _Node, state: _ExpansionState, tracker: _SubshellTracker) -> list[CommandCall]:
+        """A command `&` ends or `coproc` starts runs in a subshell of its own, so the state it leaves is put back
+        after it."""
+        if _is_sent_to_background(node):
+            return self._expand_in_subshell(functools.partial(self._expand_node, node, state), state, tracker)
+        else:
+            return self._expand_node(node, state, tracker)
 
     def _expand_node(self, node: _Node, state: _ExpansionState, tracker: _SubshellTracker) -> list[CommandCall]:
         if isinstance(node, SimpleCommand):
-            tracker.move(node.subshells, state)
+            tracker.move(node.subshells, state, functools.partial(self._read_subshell_input, node, state))
             calls = self._expand_command(node, state)
 
             self._keep_trap_states(state)
             return calls
-        elif isinstance(node, _Loop):
+        elif isinstance(node, _AndOr):
+            return self._expand_and_or(node, state, tracker)
+        else:
+            return self._expand_compound(node, state, tracker)
+
+    def _expand_compound(
+        self,
+        node: _Loop | _Branches | _Case | _Group,
+        state: _ExpansionState,
+        tracker: _SubshellTracker,
+    ) -> list[CommandCall]:
+        """A compound command reads as its input the input redirection after its last reserved word, else the pipe
+        before its first."""
+        texts = self._read_list_input(node.ends.opener.piped_from, node.ends.closer, state)
+
+        if texts is not None:
+            return self._expand_compound_with_input(node, texts, state, tracker)
+        else:
+            return self._expand_compound_body(node, state, tracker)
+
+    def _expand_compound_with_input(
+        self,
+        node: _Loop | _Branches | _Case | _Group,
+        texts: list[_Argument],
+        state: _ExpansionState,
+        tracker: _SubshellTracker,
+    ) -> list[CommandCall]:
+        """The compound command's first command then reads its input no more than the others do, and an `exec <` in
+        it lasts until it ends."""
+        outer = state.take_input(texts)
+
+        self._overridden_pipes.add(id(node.ends.opener))
+        try:
+            calls = self._expand_compound_body(node, state, tracker)
+
+            tracker.leave_inner(node.level, state)
+            return calls
+        finally:
+            self._overridden_pipes.discard(id(node.ends.opener))
+            state.give_back_input(outer)
+
+    def _expand_compound_body(
+        self,
+        node: _Loop | _Branches | _Case | _Group,
+        state: _ExpansionState,
+        tracker: _SubshellTracker,
+    ) -> list[CommandCall]:
+        if isinstance(node, _Loop):
             return self._expand_loop(node, state, tracker)
         elif isinstance(node, _Branches):
             return self._expand_branches(node, state, tracker)
         elif isinstance(node, _Case):
             return self._expand_case(node, state, tracker)
-        elif isinstance(node, _AndOr):
-            return self._expand_and_or(node, state, tracker)
         else:
             return self._expand_group(node, state, tracker)
+
+    def _read_subshell_input(
+        self, command: SimpleCommand, state: _ExpansionState, number: int
+    ) -> list[_Argument] | None:
+        piped_from, redirected_by = command.subshell_inputs.get(number, (None, None))
+
+        return self._read_list_input(piped_from, redirected_by, state)
+
+    def _read_list_input(
+        self,
+        piped_from: SimpleCommand | None,
+        redirected_by: SimpleCommand | None,
+        state: _ExpansionState,
+    ) -> list[_Argument] | None:
+        """The input commands run together read: the input redirection after them, else the pipe before them, else
+        None for the shell's own."""
+        redirected = self._read_redirected_input(redirected_by, state) if redirected_by is not None else None
+
+        if redirected is not None:
+            return redirected
+        elif piped_from is not None:
+            return self._read_command_output(piped_from, state)
+        else:
+            return None
 
     def _expand_and_or(self, and_or: _AndOr, state: _ExpansionState, tracker: _SubshellTracker) -> list[CommandCall]:
         """Whether a command succeeds is known only when it runs, so each part after `&&` runs from the states in which
@@ -2709,15 +3386,27 @@ class CommandExpander:
         """A group in a subshell gets back the state it started with, its commands tracking their own subshells
         apart from the ones around it."""
         if group.in_subshell:
-            entry = state.take_snapshot()
-            calls = self._expand_nodes(group.body, state, _SubshellTracker(tracker.current, dict(tracker.entered)))
-            inside = state.variables.get(LAST_ARGUMENT_NAME)
-
-            state.restore(entry)
-            state.mark_last_word_unsure(inside)
-            return calls
+            return self._expand_in_subshell(functools.partial(self._expand_nodes, group.body, state), state, tracker)
         else:
             return self._expand_nodes(group.body, state, tracker)
+
+    def _expand_in_subshell(
+        self,
+        expand: Callable[[_SubshellTracker], list[CommandCall]],
+        state: _ExpansionState,
+        tracker: _SubshellTracker,
+    ) -> list[CommandCall]:
+        """Read commands that run in a subshell: they track their own subshells apart from the ones around them, and
+        the state they leave is put back but for the files they wrote."""
+        entry = state.take_snapshot()
+        inner = tracker.copy()
+        calls = expand(inner)
+        inside = state.variables.get(LAST_ARGUMENT_NAME)
+
+        inner.leave_inner(tracker.current, state)
+        state.leave_subshell(entry)
+        state.mark_last_word_unsure(inside)
+        return calls
 
     def _expand_branches(
         self,
@@ -2777,50 +3466,85 @@ class CommandExpander:
         calls: list[CommandCall] = []
         joined = state.take_snapshot()
 
-        for round_number in range(MAX_REPEATED_ROUNDS):
-            state.restore(joined)
-            state.mark_last_word_unsure()
-            round_calls, reached = read_round()
-            following = functools.reduce(_ShellSnapshot.join, reached, joined)
+        with self._repeats.enter():
+            for round_number in range(MAX_REPEATED_ROUNDS):
+                state.restore(joined)
+                state.mark_last_word_unsure()
+                round_calls, reached = read_round()
+                following = functools.reduce(_ShellSnapshot.join, reached, joined)
 
-            calls.extend(round_calls if round_number == 0 else _mark_reread(round_calls))
-            if following.drop_last_word() == joined.drop_last_word():
-                state.restore(following)
-                return calls
-            else:
-                joined = following
-        raise ExpansionLimitError(f"state still changing after {MAX_REPEATED_ROUNDS} readings of a loop or recursion")
+                calls.extend(round_calls if round_number == 0 else _mark_reread(round_calls))
+                if following.drop_last_word() == joined.drop_last_word():
+                    state.restore(following)
+                    return calls
+                else:
+                    joined = following
+            raise ExpansionLimitError(
+                f"state still changing after {MAX_REPEATED_ROUNDS} readings of a loop or recursion"
+            )
 
     def _expand_command(self, command: SimpleCommand, state: _ExpansionState) -> list[CommandCall]:
-        """A function whose body is not a `{ }` group, as `name() ( body )`, is read where it stands, so `$1` there
-        and after it is known only when the line runs."""
-        if command.forgets_positional:
-            state.positional.forget()
-        if command.function_definition is None:
-            return self._expand_simple_command(command, state)
-        else:
+        if command.function_definition is not None:
             return self._define_function(command.function_definition, state)
+        elif command.forgets_positional:
+            return self._define_standing_function(command, state)
+        else:
+            return self._expand_simple_command(command, state)
+
+    def _define_standing_function(self, command: SimpleCommand, state: _ExpansionState) -> list[CommandCall]:
+        """`name()` before a body that is not a `{ }` group defines the function and runs nothing, but the hook
+        reads such a body where it stands, as if it ran there, so the definition is code it cannot read, and `$1`
+        there and after it is known only when the line runs; none of the 23,627 commands of the week before 2026-12-02
+        wrote one (review of the code, 2026-12-02)."""
+        arguments = [self._resolve_word(word, state) for word in command.words]
+
+        state.positional.forget()
+        state.mark_last_word_unsure()
+        return [_mark_unread(self._make_call(arguments, [], state), True)]
 
     def _define_function(self, definition: _FunctionDefinition, state: _ExpansionState) -> list[CommandCall]:
         """A definition runs nothing itself; its body runs at each call, or once at the end of the line when nothing
         calls it. bash keeps `$_` past it while zsh empties it (checked in bash 3.2 and zsh 5.9, 2026-12-01)."""
         state.functions[definition.name] = (definition,)
         state.mark_last_word_unsure()
-        self._uncalled_functions[id(definition)] = (definition, _forget_positional(state))
+        self._uncalled_functions[id(definition)] = (
+            definition,
+            dataclasses.replace(_forget_positional(state), command_input=None),
+        )
         return []
 
     def _expand_simple_command(self, command: SimpleCommand, state: _ExpansionState) -> list[CommandCall]:
+        """A file read while the command's words and input are read counts as read by the command."""
+        arguments = [argument for word in command.words for argument in self._resolve_fields(word, state)]
+
+        self._running_commands.append((command, arguments, state))
+        try:
+            return self._run_simple_command(command, arguments, state)
+        finally:
+            self._running_commands.pop()
+
+    def _run_simple_command(
+        self,
+        command: SimpleCommand,
+        arguments: list[_Argument],
+        state: _ExpansionState,
+    ) -> list[CommandCall]:
         """Resolve the redirection targets before the command runs, as the shell does, so a `cd` or an assignment in
         the command does not reach them."""
-        arguments = [argument for word in command.words for argument in self._resolve_fields(word, state)]
         reread_calls = self._expand_value_reads(command, state)
-        stdin_texts = self._collect_stdin_texts(command, state)
+        stdin = self._read_stdin(command, state)
         targets = self._resolve_write_targets(command.redirections, state)
         sources = self._resolve_input_files(command, state)
         cwd = state.cwd
-        calls = [_add_input_files(call, sources, cwd) for call in self._expand_arguments(arguments, [], stdin_texts, state)]
+        received = state.read_input()
 
-        self._keep_array_values(command, state)
+        with state.keep_command_input(None if stdin.own is None else tuple(stdin.own)):
+            expanded = self._expand_arguments(arguments, [], stdin.texts, state)
+        calls = [_add_input_files(call, sources, cwd) for call in expanded]
+
+        if stdin.own is None and state.read_input() == received and not _keeps_input(command, arguments):
+            state.mark_input_read()
+        array_calls = self._keep_array_values(command, state)
         if command.piped_from is not None or command.in_background or (command.has_content() and not arguments):
             state.mark_last_word_unsure()
         placed = (
@@ -2830,38 +3554,118 @@ class CommandExpander:
         )
 
         self._record_line_writes(command, placed, state)
-        return [*reread_calls, *placed]
+        return [*reread_calls, *array_calls, *placed]
 
     def _record_line_writes(self, command: SimpleCommand, calls: list[CommandCall], state: _ExpansionState) -> None:
         """Keep what the command writes, so a file the line runs later is read as the line leaves it: the output a
         redirection of standard output receives, the input `tee` copies, and nothing known for the files other
-        commands change, or for any file at all once the line writes one only the run names."""
+        commands change, or for any file at all once the line writes one only the run names; `tee` with no input
+        writes an empty file. A file a command copies a file's text into is kept with each read of that file that a
+        later write may overtake."""
         writes = [redirection for redirection in command.redirections if redirection.operator in FILE_WRITE_OPERATORS]
-        output = self._read_command_output(command, state) if writes else _make_unknown_text()
+        outputs = self._read_command_output(command, state) if writes else [_make_unknown_text()]
+        is_known = not any(output.dynamic for output in outputs)
+        in_background = self._background_jobs.is_inside() or command.in_background
+        reads = self._command_reads.pop(id(command), [])
+        copies: list[str | None] = []
 
         for redirection in writes:
             target = self._resolve_word(redirection.target, state)
-            is_output = redirection.descriptor in STANDARD_OUTPUT_DESCRIPTORS and not output.dynamic
+            receives_output = redirection.descriptor in _list_output_descriptors(redirection.operator)
+            texts = [output.text for output in outputs] if is_known and receives_output else None
+            write = _FileWrite(texts, redirection.operator, in_background)
 
             if _is_file_write(redirection.operator, target.text):
-                self._note_line_write(target, state.cwd, output.text if is_output else None)
+                key = self._note_line_write(target, state.cwd, write, state)
+
+                copies.extend([key] if receives_output else [])
         for call in calls:
-            is_tee = call.read_program_name() == TEE_PROGRAM
-            copied = None if call.hides_stdin or not is_tee else "".join(call.stdin_texts)
+            program = call.read_program_name()
+            is_tee = program == TEE_PROGRAM and not self._is_redefined_program(program, state)
+            copied = None if call.hides_stdin or not is_tee else (list(call.stdin_texts) or [""])
+            operator = FILE_APPEND_OPERATOR if is_tee and _appends_tee(call) else FILE_OVERWRITE_OPERATOR
+            copy = _FileWrite(copied, operator, in_background)
 
             for target in _list_line_changed_targets(call):
-                self._note_line_write(target, call.cwd, copied)
+                copies.append(self._note_line_write(target, call.cwd, copy, state))
+        for read in reads:
+            read.targets.extend(key for key in copies if key is not None)
 
-    def _note_line_write(self, target: _Argument, cwd: str | None, content: str | None) -> None:
+    def _note_line_write(
+        self,
+        target: _Argument,
+        cwd: str | None,
+        write: _FileWrite,
+        state: _ExpansionState,
+    ) -> str | None:
+        """A write may not happen, as when the file is read-only, `set -C` keeps it, or the command runs no time at
+        all, so the file may still hold what it held before (checked in bash 3.2, zsh 5.9, and dash, 2026-12-02); two
+        writes that may run at the same time, one of them in a background job or both in one pipe, may mix their
+        texts, leaving text the hook cannot know (review of the code, 2026-12-02). Returns the file's key, None for a
+        file only the run names."""
         path = None if target.dynamic else join_directory(cwd, target.text)
-        key = os.path.realpath(path) if path is not None else ""
-        written = self._line_files.get(key, [])
 
         if path is None:
             self._unknown_write_endings.append(_read_known_ending(target.text))
+            self._mark_overtaken_reads(None, state)
+            return None
         else:
-            self._line_files[key] = None if content is None or written is None else [*written, content]
+            key = os.path.realpath(path)
+            before = state.files.get(key, UNWRITTEN_FILE_CONTENTS)
+            pipe_writes = [self._pipe_writes.setdefault(number, set()) for number in self._pipes.list_entered()]
+            overlaps = key in self._background_writes or any(key in written for written in pipe_writes)
+            after = UNKNOWN_FILE_CONTENTS if overlaps else self._write_file_contents(key, before, write)
+
+            state.files[key] = before.join(after)
+            for written in pipe_writes:
+                written.add(key)
+            if write.in_background:
+                self._background_writes.add(key)
+            self._mark_overtaken_reads(key, state)
             self._hides_all_git_aliases = self._hides_all_git_aliases or key.endswith(GIT_CONFIG_FILE_SUFFIXES)
+            return key
+
+    def _mark_overtaken_reads(self, key: str | None, state: _ExpansionState) -> None:
+        """A command that read a file, or a file in a folder this write reaches, in a background job, or in a part of a
+        pipe the write is a part of too, may read it after this write, which the hook did not show it: one that runs or
+        sends on what it read runs code the hook cannot know, and one that copies it into files leaves text the hook
+        cannot know there (review of the code, 2026-12-02); a write only the run names may reach any file
+        `_may_hold_unknown_write` names."""
+        pipes = self._pipes.list_entered()
+
+        for read_key, reads in self._concurrent_reads.items():
+            reaches = _is_at_or_below(read_key, key) if key is not None else self._may_hold_unknown_write(read_key)
+            overtaken = [read for read in reads if reaches and (read.any_time or read.pipes & pipes)]
+
+            for read in overtaken:
+                self._late_read_markers.update([(id(read), read.marker)] if read.marker is not None else [])
+                state.files.update((target, UNKNOWN_FILE_CONTENTS) for target in read.targets)
+
+    def _note_concurrent_read(self, key: str, runs_code: bool) -> None:
+        """Keep a read of a file that may come after a later write of the line, with the command that makes it, told
+        apart when it only copies the text into files, as `cat file >copy` does (review of the code, 2026-12-02)."""
+        if self._running_commands and (self._background_jobs.is_inside() or self._pipes.is_inside()):
+            command, arguments, state = self._running_commands[-1]
+            copies = not runs_code and _copies_text_to_files(command, arguments)
+            marker = None if copies else _mark_unread(self._make_call(arguments, [], state), True)
+            read = _ConcurrentRead(self._background_jobs.is_inside(), self._pipes.list_entered(), marker)
+
+            self._concurrent_reads.setdefault(key, []).append(read)
+            self._command_reads.setdefault(id(command), []).append(read)
+
+    def _write_file_contents(self, key: str, before: _FileContents, write: _FileWrite) -> _FileContents:
+        """What the file holds once the write is done: text the hook cannot know, or `<>`, which writes over the
+        start of the file a number of bytes the hook does not count, leaves text it cannot know (review of the code,
+        2026-12-02)."""
+        if write.texts is None or write.operator == READ_WRITE_OPERATOR:
+            return UNKNOWN_FILE_CONTENTS
+        elif write.operator in FILE_REPLACING_OPERATORS:
+            return _make_file_contents(write.texts)
+        else:
+            disk = self._read_disk_code(key) if before.keeps_disk else _CodeText((), _CodeSource.MISSING)
+            current = _list_file_texts(before, disk)
+
+            return _extend_file_contents(current, write.texts, self._repeats.is_inside())
 
     def _resolve_write_targets(self, redirections: list[_FileRedirection], state: _ExpansionState) -> list[_Argument]:
         resolved = [
@@ -2986,10 +3790,13 @@ class CommandExpander:
         finds_functions: bool,
     ) -> list[CommandCall]:
         """A command that is not an alias: a function, a builtin or program the hook reads, a script, or another
-        program."""
+        program. A file `hash` or a search path the line changed names is read along with the program, as `hash -r`,
+        a new search path, `command -p`, or a program another one starts, such as `env`, finds the program
+        instead (review of the code, 2026-12-03)."""
         name = arguments[0]
         base = read_embedded_tool(name.text, assignments) or os.path.basename(name.text)
-        handler = self._handlers.get(base)
+        moved = self._find_moved_program(name, state)
+        self._grammar_changed = self._grammar_changed or _changes_grammar(base, arguments)
 
         if POSITIONAL_ASSIGNMENT_PATTERN.match(name.unquoted_prefix):
             state.positional.forget()
@@ -2998,18 +3805,72 @@ class CommandExpander:
             return self._expand_function(arguments, assignments, stdin_texts, state)
         elif finds_functions and self._is_recursive_call(name, state):
             return self._expand_recursive_call(arguments, assignments, stdin_texts, state)
-        elif handler and not name.dynamic:
-            return handler(arguments, assignments, stdin_texts, state)
-        elif "/" in name.text and not name.dynamic:
-            script_words = _list_words_after(arguments, 1)
-            entered = state.enter_process(name.text, f"run:{name.text}").bind_positional(script_words)
-            script_state = dataclasses.replace(entered, stdin=tuple(stdin_texts))
-            script_calls, source = self._expand_script_file(name, script_state, True)
-            call = self._make_call(arguments, assignments, state, stdin_texts)
+        elif moved is not None:
+            script_calls = self._expand_script_program(moved, arguments, assignments, stdin_texts, state)
 
-            return [*script_calls, _mark_unread(call, source in UNREAD_DIRECT_SOURCES)]
+            return [*script_calls, *self._expand_named_program(base, arguments, assignments, stdin_texts, state)]
+        else:
+            return self._expand_named_program(base, arguments, assignments, stdin_texts, state)
+
+    def _expand_named_program(
+        self,
+        base: str,
+        arguments: list[_Argument],
+        assignments: list[tuple[str, str]],
+        stdin_texts: list[_Argument],
+        state: _ExpansionState,
+    ) -> list[CommandCall]:
+        """A builtin or program the hook reads, a script named by its path, or another program."""
+        name = arguments[0]
+        handler = self._handlers.get(base)
+
+        if handler and not name.dynamic:
+            return handler(arguments, assignments, stdin_texts, state)
+        elif PATH_SEPARATOR in name.text and not name.dynamic:
+            return self._expand_script_program(name, arguments, assignments, stdin_texts, state)
         else:
             return [self._make_call(arguments, assignments, state, stdin_texts)]
+
+    def _expand_script_program(
+        self,
+        script: _Argument,
+        arguments: list[_Argument],
+        assignments: list[tuple[str, str]],
+        stdin_texts: list[_Argument],
+        state: _ExpansionState,
+    ) -> list[CommandCall]:
+        """A file run as a program, read as the script it is."""
+        script_words = _list_words_after(arguments, 1)
+        entered = state.enter_process(script.text, f"run:{script.text}").bind_positional(script_words)
+        script_state = dataclasses.replace(entered, stdin=tuple(stdin_texts))
+        script_calls, source = self._expand_script_file(script, script_state, True)
+        call = self._make_call(arguments, assignments, state, stdin_texts)
+
+        return [*script_calls, _mark_unread(call, source in UNREAD_DIRECT_SOURCES)]
+
+    def _expand_hash(
+        self,
+        arguments: list[_Argument],
+        assignments: list[tuple[str, str]],
+        stdin_texts: list[_Argument],
+        state: _ExpansionState,
+    ) -> list[CommandCall]:
+        """`hash -p file name` in bash, its options read as getopt reads `dlp:rt`, and `hash name=file` in zsh make the
+        shell run that file for the name; a name only the run knows may be any program (review of the code,
+        2026-12-03)."""
+        call = self._make_call(arguments, assignments, state, stdin_texts)
+        path, operands = _read_hash_words(arguments[1:])
+
+        for operand in operands:
+            name, separator, entry = operand.text.partition(HASH_ENTRY_SEPARATOR)
+
+            if DYNAMIC_PLACEHOLDER in name and (path is not None or not separator or operand.dynamic):
+                state.variables[HASHED_ANY_PROGRAM] = _make_unknown_text()
+            elif path is not None:
+                state.variables[f"{HASHED_PROGRAM_PREFIX}{operand.text}"] = path
+            elif separator:
+                state.variables[f"{HASHED_PROGRAM_PREFIX}{name}"] = dataclasses.replace(operand, text=entry)
+        return [call]
 
     def _expand_alias(
         self,
@@ -3019,7 +3880,8 @@ class CommandExpander:
         state: _ExpansionState,
     ) -> list[CommandCall]:
         """Each definition the alias may have runs from the state the alias starts in, None standing for the name run
-        as a command, and the alias leaves the state any of them leaves."""
+        as a command and `UNKNOWN_ALIAS` for text only the run knows, which runs code the hook cannot know
+        (plan-parser-gaps 3, 2026-12-02), and the alias leaves the state any of them leaves."""
         name = arguments[0].text
         child = state.enter(f"alias {name}", name)
         start = child.take_snapshot()
@@ -3030,6 +3892,8 @@ class CommandExpander:
             child.restore(start)
             if definition is None:
                 calls.extend(self._expand_arguments(arguments, assignments, stdin_texts, child))
+            elif definition == UNKNOWN_ALIAS:
+                calls.append(_mark_unread(self._make_call(arguments, assignments, child, stdin_texts), True))
             else:
                 calls.extend(self._expand_alias_text(definition, arguments, assignments, stdin_texts, child))
             reached.append(child.take_snapshot())
@@ -3076,10 +3940,13 @@ class CommandExpander:
         for command in commands[:-1]:
             calls.extend(self._expand_command(command, child))
         last_words = [argument for word in last.words for argument in self._resolve_fields(word, child)]
-        last_stdin = self._collect_stdin_texts(last, child) + stdin_texts
+        last_input = self._read_stdin(last, child)
+        last_stdin = last_input.texts + stdin_texts
+        command_input = tuple(last_stdin) if last_input.own is not None else child.command_input
 
         calls.extend(self._expand_value_reads(last, child))
-        calls.extend(self._expand_arguments([*last_words, *arguments[1:]], assignments, last_stdin, child))
+        with child.keep_command_input(command_input):
+            calls.extend(self._expand_arguments([*last_words, *arguments[1:]], assignments, last_stdin, child))
         return calls
 
     def _expand_function(
@@ -3095,14 +3962,7 @@ class CommandExpander:
         name = arguments[0].text
         words = _list_words_after(arguments, 1)
         entry = state.take_snapshot()
-        same_name_command = dataclasses.replace(
-            state,
-            active_names=state.active_names | {name},
-            variables=dict(state.variables),
-            functions=dict(state.functions),
-            aliases=dict(state.aliases),
-            positional=state.positional.copy(),
-        )
+        same_name_command = dataclasses.replace(state.split_off(), active_names=state.active_names | {name})
         same_name_calls = self._expand_named(arguments, assignments, stdin_texts, same_name_command)
         body_calls = self._run_function(name, state, lambda child: child.bind_positional(words))
         reached = state.take_snapshot()
@@ -3141,15 +4001,29 @@ class CommandExpander:
         body starts, bash keeps `$_` while zsh sets it to the call's last word (checked in bash 3.2 and zsh 5.9,
         2026-12-01), which the shell sets again once the call returns."""
         state.mark_last_word_unsure()
+        return self._expand_alternatives(
+            state.functions[name],
+            state,
+            lambda definition: self._run_definition(definition, state, bind),
+        )
+
+    def _expand_alternatives(
+        self,
+        alternatives: Sequence[_Value],
+        state: _ExpansionState,
+        expand: Callable[[_Value], list[CommandCall]],
+    ) -> list[CommandCall]:
+        """Read each body a function may have, or each text a file may hold, from the same state, leaving any state
+        one of them may leave."""
         entry = state.take_snapshot()
         calls: list[CommandCall] = []
         reached: list[_ShellSnapshot] = []
 
-        for definition in state.functions[name]:
+        for alternative in alternatives:
             state.restore(entry)
-            calls.extend(self._run_definition(definition, state, bind))
+            calls.extend(expand(alternative))
             reached.append(state.take_snapshot())
-        state.restore(functools.reduce(_ShellSnapshot.join, reached))
+        state.restore(functools.reduce(_ShellSnapshot.join, reached) if reached else entry)
         return calls
 
     def _run_definition(
@@ -3165,12 +4039,16 @@ class CommandExpander:
         before = dict(state.variables)
         entered = bind(state.enter(f"function {definition.name}", definition.name))
         running = entered.running_functions | {definition.name}
-        child = dataclasses.replace(entered, local_names=local_names, running_functions=running, command_variables={})
+        replaced = dataclasses.replace(
+            entered, local_names=local_names, running_functions=running, command_variables={}
+        )
+        defined_input = self._read_redirected_input(definition, replaced)
+        child = replaced.with_input(defined_input if defined_input is not None else state.command_input)
         targets = self._resolve_write_targets(definition.redirections, child)
 
         for name, value in state.command_variables.items():
             state.assign(name, value)
-        calls = self._read_returning(lambda: self._expand_text(definition.body, child), child)
+        calls = self._read_returning(lambda: self._expand_function_body(definition.body, child), child)
 
         if id(definition) in self._read_definitions:
             calls = _mark_reread(calls)
@@ -3320,16 +4198,19 @@ class CommandExpander:
     ) -> list[CommandCall]:
         """A loop or a reading builtin sets variables to values known only when the line runs, so a value an earlier
         assignment gave them no longer holds: `C=status; for C in commit; do git $C; done` commits. bash reads each
-        value it gives a variable declared with `-i` as math (checked in bash 3.2 and 5.2, 2026-12-01)."""
+        value it gives a variable declared with `-i` as math (checked in bash 3.2 and 5.2, 2026-12-01). A readonly name
+        keeps its value, which the builtin cannot change, so a name that has one may still hold it (review of the
+        code, 2026-12-03)."""
         call = self._make_call(arguments, assignments, state, stdin_texts)
         words = [argument.text for argument in arguments]
         names = _list_read_variables(words)
         reads_math = any(state.reads_math(name) for name in names)
         values = _list_read_values(words, stdin_texts) if reads_math else []
+        given = _read_given_value(arguments)
         reread_calls = self._expand_math(values, state, set())
 
         for name in names:
-            state.assign(name, _make_hidden_argument())
+            state.assign(name, _keep_earlier_value(_read_variable(name, state), given))
         if POSITIONAL_ARRAY_NAME in names:
             state.positional.forget()
         return [*reread_calls, call]
@@ -3341,13 +4222,16 @@ class CommandExpander:
         stdin_texts: list[_Argument],
         state: _ExpansionState,
     ) -> list[CommandCall]:
+        """xargs runs the command once for each group of words it reads, a count known only when it runs."""
         end = _find_options_end(arguments, XARGS_OPTIONS_WITH_ARGUMENT)
         child = dataclasses.replace(state, unknown_arguments=True)
         default_command = [_Argument(XARGS_DEFAULT_COMMAND, False, False, XARGS_DEFAULT_COMMAND)]
         replacement = _read_xargs_replacement(arguments[1:end])
         rest = _mark_replaced_words(arguments[_skip_option_end(arguments, end) :], replacement) or default_command
 
-        return self._expand_arguments(rest, assignments, [], child, False)
+        with self._repeats.enter():
+            calls = self._expand_arguments(rest, assignments, [], child, False)
+        return calls
 
     def _expand_find(
         self,
@@ -3356,6 +4240,7 @@ class CommandExpander:
         stdin_texts: list[_Argument],
         state: _ExpansionState,
     ) -> list[CommandCall]:
+        """`-exec` and its kin run their command once for each file found."""
         calls = [self._make_call(arguments, assignments, state)]
         child = dataclasses.replace(state, unknown_arguments=True)
         index = 1
@@ -3370,7 +4255,8 @@ class CommandExpander:
                 end = terminators[0] if terminators else len(arguments)
                 command = _mark_replaced_words(arguments[index + 1 : end], FIND_REPLACEMENT)
 
-                calls.extend(self._expand_arguments(command, [], [], child, False))
+                with self._repeats.enter():
+                    calls.extend(self._expand_arguments(command, [], [], child, False))
                 index = end
             index += 1
         return calls
@@ -3382,16 +4268,18 @@ class CommandExpander:
         stdin_texts: list[_Argument],
         state: _ExpansionState,
     ) -> list[CommandCall]:
+        """watch runs its command again and again until it is stopped."""
         end = _find_options_end(arguments, WATCH_OPTIONS_WITH_ARGUMENT)
         exec_mode = any(argument.text in WATCH_EXEC_OPTIONS for argument in arguments[1:end])
         rest = arguments[_skip_option_end(arguments, end):]
 
-        if exec_mode:
-            return self._expand_arguments(rest, assignments, [], state, False)
-        else:
-            text = " ".join(argument.text for argument in rest)
-
-            return self._expand_text(text, state.enter_process("watch", "watch"))
+        with self._repeats.enter():
+            if exec_mode:
+                calls = self._expand_arguments(rest, assignments, [], state, False)
+            else:
+                text = " ".join(argument.text for argument in rest)
+                calls = self._expand_text(text, state.enter_process("watch", "watch"))
+        return calls
 
     def _expand_shell(
         self,
@@ -3460,9 +4348,27 @@ class CommandExpander:
 
             for text in stdin_texts:
                 _check_shell_input(text)
-            code_calls = [found for text in stdin_texts for found in self._expand_text(text.text, stdin_state)]
+            code_calls = self._expand_alternatives(
+                stdin_texts,
+                stdin_state,
+                lambda text: self._expand_text(text.text, stdin_state),
+            )
             is_unread = any(text.dynamic for text in stdin_texts) or (state.unknown_arguments and not stdin_mode)
-        return [_mark_unread(call, is_unread or startup_unread), *startup_calls, *code_calls]
+        init_calls, init_unread = self._expand_fish_init(arguments, child) if name == FISH_NAME else ([], False)
+        return [
+            _mark_unread(call, is_unread or startup_unread or init_unread),
+            *startup_calls,
+            *init_calls,
+            *code_calls,
+        ]
+
+    def _expand_fish_init(self, arguments: list[_Argument], state: _ExpansionState) -> tuple[list[CommandCall], bool]:
+        """fish runs each `-C` or `--init-command` text after its startup files and before its code, reading options
+        among its other words until `--` (fish 4.9.3 documentation, plan-parser-gaps 13, 2026-12-02)."""
+        texts = _list_fish_init_texts(arguments)
+        calls = [call for text in texts for call in self._expand_text(text.text, state)]
+
+        return calls, any(text.dynamic for text in texts)
 
     def _expand_startup_files(
         self,
@@ -3474,19 +4380,17 @@ class CommandExpander:
         user's own startup files stay out, as part of the computer rather than of the line. A missing file runs
         nothing; one the hook cannot read whole marks the shell."""
         files = _list_startup_files(name, startup, {**state.variables, **state.command_variables})
-        codes = [(operand, self._read_code_text(operand, state)) for operand in files]
+        codes = [(operand, self._read_code_text(operand, state, True)) for operand in files]
+        calls: list[CommandCall] = []
 
         for _, code in codes:
             _check_code_source(code)
-        calls = [
-            found
-            for operand, code in codes
-            if code.source in EXPANDED_SOURCES
-            for found in self._expand_text(
-                code.text, state.enter(f"{STARTUP_ORIGIN_PREFIX}{operand.text}", f"startup:{operand.text}")
-            )
-        ]
+        for operand, code in codes:
+            startup_state = state.enter(f"{STARTUP_ORIGIN_PREFIX}{operand.text}", f"startup:{operand.text}")
+            texts = code.texts if code.source in EXPANDED_SOURCES else ()
+            expand = functools.partial(self._expand_text, state=startup_state)
 
+            calls.extend(self._expand_alternatives(texts, startup_state, expand))
         return calls, any(code.source not in READ_STARTUP_SOURCES for _, code in codes)
 
     def _expand_eval(
@@ -3497,7 +4401,7 @@ class CommandExpander:
         state: _ExpansionState,
     ) -> list[CommandCall]:
         text = " ".join(argument.text for argument in arguments[1:])
-        child = state.enter(EVAL_NAME, f"eval:{state.depth}")
+        child = state.enter(EVAL_NAME, f"eval:{state.depth}").with_input(state.command_input)
         calls = self._expand_text(text, child)
         is_unread = any(argument.dynamic for argument in arguments[1:])
         marker = [_mark_unread(self._make_call(arguments, assignments, state), True)] if is_unread else []
@@ -3518,17 +4422,33 @@ class CommandExpander:
         place = 2 if len(arguments) > 2 and arguments[1].text == OPTION_END and not arguments[1].dynamic else 1
         script_state = (
             state.bind_positional(_list_words_after(arguments, place + 1)) if len(arguments) > place + 1 else state
-        )
+        ).with_input(state.command_input)
 
         if len(arguments) > place:
             _check_script_word(arguments[place])
-            read_file = functools.partial(self._expand_script_file, arguments[place], script_state, False)
-            file_calls, source = self._read_returning(read_file, script_state)
-            is_unread = source != _CodeSource.COMPLETE
+            file_calls, is_unread = self._expand_source_files(arguments[place], script_state)
         else:
             file_calls, is_unread = [], False
         state.take_folder(script_state)
         return [_mark_unread(call, is_unread), *file_calls]
+
+    def _expand_source_files(self, operand: _Argument, state: _ExpansionState) -> tuple[list[CommandCall], bool]:
+        """Each file `source` may read, from the state it starts in, leaving the state any of them leaves, and whether
+        one of them holds code the hook cannot read."""
+        start = state.take_snapshot()
+        calls: list[CommandCall] = []
+        reached: list[_ShellSnapshot] = []
+        is_unread = False
+
+        for file in self._list_source_files(operand, state):
+            state.restore(start)
+            read_file = functools.partial(self._expand_script_file, file, state, False)
+            file_calls, source = self._read_returning(read_file, state)
+            calls.extend(file_calls)
+            is_unread = is_unread or source != _CodeSource.COMPLETE
+            reached.append(state.take_snapshot())
+        state.restore(functools.reduce(_ShellSnapshot.join, reached))
+        return calls, is_unread
 
     def _expand_positional_change(
         self,
@@ -3592,12 +4512,14 @@ class CommandExpander:
             return [call]
 
     def _expand_trap_action(self, text: str, state: _ExpansionState) -> list[CommandCall]:
-        """A trap runs in the shell it was set in, with words known only when the line runs; the line goes on from
-        the state it may leave or the one before it."""
+        """A trap runs in the shell it was set in, with words known only when the line runs, when a signal comes, which
+        may be after any later command, as a background job's writes may be; the line goes on from the state it may
+        leave or the one before it."""
         entry = state.take_snapshot()
         child = _forget_positional(state.enter(TRAP_NAME, f"trap:{state.depth}"))
-        calls = self._expand_text(text, child)
 
+        with self._background_jobs.enter():
+            calls = self._expand_text(text, child)
         state.take_folder(child)
         state.restore(entry.join(state.take_snapshot()))
         return calls
@@ -3665,14 +4587,23 @@ class CommandExpander:
     ) -> list[CommandCall]:
         """A definition takes effect from the next line the shell reads, so a call later on the same line still runs
         what the name ran before (checked in bash 3.2 and zsh 5.9, 2026-12-01); the alias keeps that reading beside
-        the new one."""
-        calls = [self._make_call(arguments, assignments, state)]
+        the new one, and may change how the shell reads later text. A word whose name only the run knows may define
+        any alias, which runs code the hook cannot know (review of the code, 2026-12-03)."""
+        call = self._make_call(arguments, assignments, state)
+        hides_name = any(
+            argument.dynamic and DYNAMIC_PLACEHOLDER in argument.text.partition(ALIAS_VALUE_SEPARATOR)[0]
+            for argument in arguments[1:]
+        )
+        calls = [_mark_unread(call, hides_name)]
 
+        self._grammar_changed = True
         for argument in arguments[1:]:
-            name, separator, value = argument.text.partition("=")
+            name, separator, value = argument.text.partition(ALIAS_VALUE_SEPARATOR)
 
             if separator and not _is_option(argument.text):
-                state.aliases[name] = tuple(dict.fromkeys([*state.aliases.get(name, (None,)), value]))
+                definition = UNKNOWN_ALIAS if argument.dynamic else value
+
+                state.aliases[name] = tuple(dict.fromkeys([*state.aliases.get(name, (None,)), definition]))
                 calls.extend(self._expand_text(value, state.enter(f"alias {name}", f"alias-definition:{name}")))
         return calls
 
@@ -3875,44 +4806,66 @@ class CommandExpander:
         another program makes it that program's file; a sourced one, or one a shell is given, runs in that shell. Says
         how much of the code the line shows, so the caller marks a run of code it cannot read. A credential file is not
         followed, since its values would reach the calls a hook shows (plan-secret-mask-v2, 2026-12-01)."""
-        code = self._read_code_text(operand, state)
+        code = self._read_code_text(operand, state, True)
         full_path = join_directory(state.cwd, operand.text)
-        is_other_program = executed_directly and code.text.startswith(SHEBANG) and not _has_shell_shebang(code.text)
+        shell_texts = [
+            text
+            for text in code.texts
+            if not (executed_directly and text.startswith(SHEBANG) and not _has_shell_shebang(text))
+        ]
+
+        def expand_shell_text(text: str) -> list[CommandCall]:
+            entered = state.enter(f"{SCRIPT_ORIGIN_PREFIX}{operand.text}", f"script:{full_path}")
+            script_state = _enter_script_shell(entered, text) if executed_directly else entered
+            calls = self._expand_text(text, script_state)
+
+            state.take_folder(script_state)
+            return calls
 
         if code.source == _CodeSource.CREDENTIAL:
             raise SecretCodeError(_CREDENTIAL_FILE_MESSAGE)
-        elif code.source in EXPANDED_SOURCES and is_other_program:
-            return [], _CodeSource.PROGRAM
         elif code.source in EXPANDED_SOURCES:
-            entered = state.enter(f"{SCRIPT_ORIGIN_PREFIX}{operand.text}", f"script:{full_path}")
-            script_state = _enter_script_shell(entered, code.text) if executed_directly else entered
-            calls = self._expand_text(code.text, script_state)
+            source = _CodeSource.COMPLETE if shell_texts else _CodeSource.PROGRAM
 
-            state.take_folder(script_state)
-            return calls, _CodeSource.COMPLETE
+            return self._expand_alternatives(shell_texts, state, expand_shell_text), source
         else:
             return [], code.source
 
-    def _collect_stdin_texts(self, command: SimpleCommand, state: _ExpansionState) -> list[_Argument]:
-        """What the program reads as its input: the last redirection of descriptor 0, since each replaces the one before
-        it, else what a pipe sends, else the input `exec` gave its shell, else the input of the process it runs in,
-        which is empty for the line itself, as the tools give a command none (review of the plan, 2026-12-01)."""
+    def _read_stdin(self, command: SimpleCommand, state: _ExpansionState) -> _CommandStdin:
+        own_input = self._read_own_input(command, state)
+        texts = own_input if own_input is not None else self._read_inherited_input(state)
+
+        return _CommandStdin(own_input, texts)
+
+    def _read_own_input(self, command: SimpleCommand, state: _ExpansionState) -> list[_Argument] | None:
+        """The input a command gives itself: the last redirection of descriptor 0, since each replaces the one before
+        it, else what a pipe sends, unless the pipe feeds a compound command the command opens, which then reads it
+        for all its commands; None for neither."""
         redirected = self._read_redirected_input(command, state)
 
         if redirected is not None:
-            return [redirected]
-        elif command.piped_from:
-            return [self._read_command_output(command.piped_from, state)]
-        elif state.shell_input.texts is not None:
-            return list(state.shell_input.texts)
+            return redirected
+        elif command.piped_from is not None and id(command) not in self._overridden_pipes:
+            return self._read_command_output(command.piped_from, state)
         else:
-            return list(state.stdin)
+            return None
 
-    def _read_redirected_input(self, command: SimpleCommand, state: _ExpansionState) -> _Argument | None:
-        bodies = iter(command.heredocs)
+    def _read_inherited_input(self, state: _ExpansionState) -> list[_Argument]:
+        """The input of the shell a command runs in: the one `exec` gave it, else the input of the process or the
+        compound command it runs in, which is empty for the line itself, as the tools give a command none (review of
+        the plan, 2026-12-01)."""
+        return list(state.read_input())
+
+    def _read_redirected_input(
+        self,
+        owner: SimpleCommand | _FunctionDefinition,
+        state: _ExpansionState,
+    ) -> list[_Argument] | None:
+        """The input the redirections of a command, or of a function definition, give it, None for none."""
+        bodies = iter(owner.heredocs)
         inputs = [
             (redirection, next(bodies, None) if redirection.operator in HEREDOC_OPERATORS else None)
-            for redirection in command.redirections
+            for redirection in owner.redirections
             if redirection.operator in STANDARD_INPUT_OPERATORS
         ]
         standard = [
@@ -3926,17 +4879,17 @@ class CommandExpander:
         redirection: _FileRedirection,
         body: Word | None,
         state: _ExpansionState,
-    ) -> _Argument:
-        """A here-document or here-string as the shell expands it, a file as the line leaves it, nothing from a closed
-        descriptor, and text known only when the line runs from any other descriptor."""
+    ) -> list[_Argument]:
+        """A here-document or here-string as the shell expands it, each text a file may hold as the line leaves it,
+        nothing from a closed descriptor, and text known only when the line runs from any other descriptor."""
         if redirection.operator in HEREDOC_OPERATORS:
-            return self._resolve_heredoc(body, state) if body is not None else _make_unknown_text()
+            return [self._resolve_heredoc(body, state) if body is not None else _make_unknown_text()]
         elif redirection.operator == HERE_STRING_OPERATOR:
-            return self._resolve_word(redirection.target, state)
+            return [self._resolve_word(redirection.target, state)]
         elif redirection.operator == INPUT_DUPLICATION_OPERATOR and redirection.target.text == CLOSED_DESCRIPTOR_TARGET:
-            return _make_literal_text("")
+            return [_make_literal_text("")]
         elif redirection.operator == INPUT_DUPLICATION_OPERATOR:
-            return _make_unknown_text()
+            return [_make_unknown_text()]
         else:
             return self._read_code_file(self._resolve_word(redirection.target, state), state)
 
@@ -3952,36 +4905,46 @@ class CommandExpander:
 
             return dataclasses.replace(resolved, approximate=approximates)
 
-    def _read_command_output(self, command: SimpleCommand, state: _ExpansionState) -> _Argument:
-        """What echo, printf, or cat prints, the text being known only when the line runs for an output the hook
-        cannot work out: an escape or format it does not follow, a file it cannot read whole, or any other program's
-        output (review of the plan, 2026-12-01). echo and printf output and a file's text count as only close to what
-        a program reading them gets, as `CommandCall.approximates_stdin` describes."""
-        arguments = [self._resolve_word(word, state) for word in command.words]
+    def _read_command_output(self, command: SimpleCommand, state: _ExpansionState) -> list[_Argument]:
+        """Each text echo, printf, or cat may print, the text being known only when the line runs for an output the
+        hook cannot work out: an escape or format it does not follow, a file it cannot read whole, or any other
+        program's output (review of the plan, 2026-12-01). echo and printf output and a file's text count as only close
+        to what a program reading them gets, as `CommandCall.approximates_stdin` describes. The program follows the
+        reserved words, `coproc` among them, which in zsh runs the whole pipe it starts, so the next part still reads
+        this output (checked in zsh 5.9, 2026-12-02)."""
+        words = command.words[_count_reserved_words(command.words) :]
+        arguments = [self._resolve_word(word, state) for word in words]
         name = os.path.basename(arguments[0].text) if arguments else ""
 
-        if name == ECHO_PROGRAM:
-            return dataclasses.replace(_read_echo_output(arguments[1:]), approximate=True)
+        if arguments and self._is_redefined_program(arguments[0].text, state):
+            return [_make_unknown_text()]
+        elif name == ECHO_PROGRAM:
+            return [dataclasses.replace(_read_echo_output(arguments[1:]), approximate=True)]
         elif name == PRINTF_PROGRAM:
-            return dataclasses.replace(_read_printf_output(arguments[1:]), approximate=True)
+            return [dataclasses.replace(_read_printf_output(arguments[1:]), approximate=True)]
         elif name in PIPE_FILE_COMMANDS:
             return self._read_cat_output(command, arguments[1:], state)
         else:
-            return _make_unknown_text()
+            return [_make_unknown_text()]
 
-    def _read_cat_output(self, command: SimpleCommand, arguments: list[_Argument], state: _ExpansionState) -> _Argument:
+    def _read_cat_output(
+        self,
+        command: SimpleCommand,
+        arguments: list[_Argument],
+        state: _ExpansionState,
+    ) -> list[_Argument]:
         """cat copies its files, or its input with none or for `-`; an option other than unbuffered or squeezing blank
         lines changes the text in ways the hook does not follow, and so does a copy past the reading limit."""
         options = [argument for argument in arguments if _is_option(argument.text) and argument.text != OPTION_END]
         operands = [argument for argument in arguments if argument not in options and argument.text != OPTION_END]
-        texts, hides_credential = self._read_cat_texts(command, operands, state)
+        outputs, hides_credential = self._read_cat_texts(command, operands, state)
 
-        if any(option.dynamic or option.text not in CAT_PLAIN_OPTIONS for option in options) or texts is None:
-            return _Argument("", False, True, "", hides_credential=hides_credential)
+        if any(option.dynamic or option.text not in CAT_PLAIN_OPTIONS for option in options) or outputs is None:
+            return [_Argument("", False, True, "", hides_credential=hides_credential)]
         elif operands:
-            return _join_texts(texts)
+            return outputs
         else:
-            return _join_texts(self._collect_stdin_texts(command, state))
+            return self._read_stdin(command, state).texts or [_make_literal_text("")]
 
     def _read_cat_texts(
         self,
@@ -3989,58 +4952,74 @@ class CommandExpander:
         operands: list[_Argument],
         state: _ExpansionState,
     ) -> tuple[list[_Argument] | None, bool]:
-        """The texts cat copies, read in turn until they pass the reading limit, None past it: the hook cannot read
-        that much as code anyway, and keeping it all cost hundreds of megabytes on a cat of many transcripts (replay,
-        2026-12-01). Each file is still judged on its own, keeping no text past the limit, so whether any of them is a
-        credential file stays known however the output reads (replay of the bypass guard, 2026-12-01)."""
-        texts: list[_Argument] = []
+        """Each text cat may print, its files read in turn until they pass the reading limit, None past it or past
+        `MAX_FILE_CONTENTS` texts: the hook cannot read that much as code anyway, and keeping it all cost hundreds of
+        megabytes on a cat of many transcripts (replay, 2026-12-01). Each file is still judged on its own, keeping no
+        text past the limit, so whether any of them is a credential file stays known however the output reads (replay
+        of the bypass guard, 2026-12-01)."""
+        choices: list[list[_Argument]] = []
         size = 0
         hides_credential = False
 
         for operand in operands:
-            text = (
-                _join_texts(self._collect_stdin_texts(command, state))
+            texts = (
+                self._read_stdin(command, state).texts
                 if operand.text == STANDARD_INPUT_OPERAND
                 else self._read_code_file(operand, state)
-            )
+            ) or [_make_literal_text("")]
 
-            hides_credential = hides_credential or text.hides_credential
+            hides_credential = hides_credential or any(text.hides_credential for text in texts)
             if size < MAX_SCRIPT_BYTES:
-                texts.append(text)
-                size += len(text.text)
-        return (texts if size < MAX_SCRIPT_BYTES else None), hides_credential
+                choices.append(texts)
+                size += max(len(text.text) for text in texts)
+        outputs = [
+            _join_texts(combination)
+            for combination in itertools.islice(itertools.product(*choices), MAX_FILE_CONTENTS + 1)
+        ]
 
-    def _read_code_file(self, operand: _Argument, state: _ExpansionState) -> _Argument:
-        """A file's text as input; a credential file's stays unread, marked so that no shell runs it
+        return (outputs if size < MAX_SCRIPT_BYTES and len(outputs) <= MAX_FILE_CONTENTS else None), hides_credential
+
+    def _read_code_file(self, operand: _Argument, state: _ExpansionState) -> list[_Argument]:
+        """Each text a file may hold as input; a credential file's stays unread, marked so that no shell runs it
         (plan-secret-mask-v2, 2026-12-01)."""
-        code = self._read_code_text(operand, state)
+        code = self._read_code_text(operand, state, False)
+        is_unknown = code.source != _CodeSource.COMPLETE
 
         if code.source == _CodeSource.CREDENTIAL:
-            return _Argument("", False, True, "", hides_credential=True)
+            return [_Argument("", False, True, "", hides_credential=True)]
         else:
-            return _Argument(code.text, False, code.source != _CodeSource.COMPLETE, "", approximate=True)
+            return [_Argument(text, False, is_unknown, "", approximate=True) for text in code.texts or ("",)]
 
-    def _read_code_text(self, operand: _Argument, state: _ExpansionState) -> _CodeText:
-        """A file's text as the line leaves it when the line runs it: what the line wrote to it joined to what it holds
-        now, since a write may sit behind a test; nothing known when the line wrote it with text the hook cannot know,
-        wrote a file only the run names, or the path depends on the run (review of the plan, 2026-12-01); a credential
-        file stays one whatever the line wrote to it."""
+    def _read_code_text(self, operand: _Argument, state: _ExpansionState, runs_code: bool) -> _CodeText:
+        """Each text a file may hold when the line runs it, as the commands before leave it, a write that may sit
+        behind a test leaving what it held before too; nothing known when the line wrote it with text the hook cannot
+        know, wrote a file only the run names, or the path depends on the run (review of the plan, 2026-12-01); a
+        credential file stays one whatever the line wrote to it. `runs_code` is false for a file read as input,
+        whose reader decides whether it runs it."""
         path = None if operand.dynamic else join_directory(state.cwd, operand.text)
-        written = self._find_line_texts(os.path.realpath(path)) if path is not None else None
-        disk = self._read_disk_code(path) if path is not None else _CodeText("", _CodeSource.UNKNOWN)
 
+        if path is None:
+            return _CodeText((), _CodeSource.UNKNOWN)
+        else:
+            return self._read_code_path(path, state, runs_code)
+
+    def _read_code_path(self, path: str, state: _ExpansionState, runs_code: bool) -> _CodeText:
+        disk = self._read_disk_code(path)
+        key = os.path.realpath(path)
+        contents = _find_file_contents(state.files, key)
+        texts = _list_file_texts(contents, disk)
+
+        self._note_concurrent_read(key, runs_code)
         if disk.source == _CodeSource.CREDENTIAL:
             return disk
-        elif path is None or written is None or self._may_hold_unknown_write(path):
-            return _CodeText("", _CodeSource.UNKNOWN)
-        elif written and disk.source == _CodeSource.MISSING:
-            return _CodeText(LINE_BREAK.join(written), _CodeSource.COMPLETE)
-        elif written and disk.source == _CodeSource.COMPLETE:
-            return _CodeText(LINE_BREAK.join([*written, disk.text]), _CodeSource.COMPLETE)
-        elif written:
-            return _CodeText("", _CodeSource.UNKNOWN)
-        else:
+        elif self._may_hold_unknown_write(path):
+            return _CodeText((), _CodeSource.UNKNOWN)
+        elif contents == UNWRITTEN_FILE_CONTENTS:
             return disk
+        elif texts is None:
+            return _CodeText((), _CodeSource.UNKNOWN)
+        else:
+            return _CodeText(tuple(texts), _CodeSource.COMPLETE)
 
     def _may_hold_unknown_write(self, path: str) -> bool:
         """Whether a write to a file only the run names may have reached this one: any file once such a write's name
@@ -4050,17 +5029,6 @@ class CommandExpander:
         names = {*_list_path_names(path), *_list_path_names(os.path.realpath(path))}
 
         return any(name.endswith(ending) for ending in self._unknown_write_endings for name in names)
-
-    def _find_line_texts(self, key: str) -> list[str] | None:
-        """What the line wrote to a file so far, empty when it wrote nothing there, None when a write the hook cannot
-        follow reached it, the file or a folder above it."""
-        folders = [
-            path
-            for path, texts in self._line_files.items()
-            if texts is None and (key == path or key.startswith(path + os.sep))
-        ]
-
-        return None if folders else self._line_files.get(key, [])
 
     def _read_disk_code(self, path: str) -> _CodeText:
         """A file's text now: a credential file by the secret read guard's judgment of its place, name, and the text
@@ -4074,17 +5042,17 @@ class CommandExpander:
         content = None if is_device or is_special else self._read_text_file(path)
 
         if content is None and (is_device or is_special or os.path.isfile(path)):
-            return _CodeText("", _CodeSource.UNKNOWN)
+            return _CodeText((), _CodeSource.UNKNOWN)
         elif _is_credential_file(path, content or ""):
-            return _CodeText("", _CodeSource.CREDENTIAL)
+            return _CodeText((), _CodeSource.CREDENTIAL)
         elif content is None:
-            return _CodeText("", _CodeSource.MISSING)
+            return _CodeText((), _CodeSource.MISSING)
         elif NULL_CHARACTER in content:
-            return _CodeText("", _CodeSource.PROGRAM)
+            return _CodeText((), _CodeSource.PROGRAM)
         elif len(content.encode(TEXT_ENCODING, errors=REPLACE_ERRORS)) >= MAX_SCRIPT_BYTES:
-            return _CodeText(content, _CodeSource.CUT_SHORT)
+            return _CodeText((content,), _CodeSource.CUT_SHORT)
         else:
-            return _CodeText(content, _CodeSource.COMPLETE)
+            return _CodeText((content,), _CodeSource.COMPLETE)
 
     def _find_git_alias(
         self,
@@ -4111,6 +5079,7 @@ class CommandExpander:
             or name.lower() in self._changed_git_aliases
             or git_command.work_dir is None
             or _moves_git_settings(git_command, state)
+            or self._writes_git_settings(git_command.work_dir, state)
         ):
             return _make_hidden_argument()
         else:
@@ -4123,12 +5092,49 @@ class CommandExpander:
         except GitAliasLookupError:
             return _make_hidden_argument()
 
-    def _keep_array_values(self, command: SimpleCommand, state: _ExpansionState) -> None:
+    def _writes_git_settings(self, work_dir: str, state: _ExpansionState) -> bool:
+        """Whether the line wrote a file Git reads the folder's settings from, so an alias there is known only when
+        the line runs (plan-parser-gaps 7, 2026-12-02); Git lists those files once per folder, once the line wrote or
+        runs Git in a pipe or a background job, which may read them after a later write (review of the code,
+        2026-12-03), and files it cannot list count as written."""
+        writes = bool(self._unknown_write_endings) or any(
+            contents != UNWRITTEN_FILE_CONTENTS for contents in state.files.values()
+        )
+        runs_beside = self._background_jobs.is_inside() or self._pipes.is_inside()
+
+        if writes or runs_beside:
+            files = self._read_git_settings_files(work_dir)
+
+            for path in files or []:
+                self._note_concurrent_read(os.path.realpath(path), True)
+            return files is None or any(self._is_line_written(path, state) for path in files)
+        else:
+            return False
+
+    def _read_git_settings_files(self, work_dir: str) -> Sequence[str] | None:
+        if work_dir not in self._git_settings_files:
+            self._git_settings_files[work_dir] = self._list_git_settings(work_dir)
+        return self._git_settings_files[work_dir]
+
+    def _keep_array_values(self, command: SimpleCommand, state: _ExpansionState) -> list[CommandCall]:
         """Keep the values `name=(...)` gives, as math that reads an element runs the substitutions its value hides,
-        as with `a[0]=...` (review of the plan, 2026-12-01)."""
-        for array, words in command.array_values:
-            for word in words:
-                _add_element_value(state, array, self._resolve_word(word, state).text)
+        as with `a[0]=...` (review of the plan, 2026-12-01); bash reads each value it gives an array declared with
+        `-i` as math as it assigns it (plan-parser-gaps 9, 2026-12-02)."""
+        calls: list[CommandCall] = []
+
+        for array, words, appends in command.array_values:
+            values = [self._resolve_word(word, state) for word in words]
+            own = state.variables.get(array)
+
+            if state.reads_math(array):
+                texts = _list_all_value_texts(values)
+
+                calls.extend(self._expand_math(texts, state, set()))
+            for value in values:
+                _add_element_value(state, array, value)
+            if own is not None and not appends:
+                state.variables[array] = _give_word_texts(own, values)
+        return calls
 
     def _expand_value_reads(self, command: SimpleCommand, state: _ExpansionState) -> list[CommandCall]:
         """The commands a command's own math and zsh's `${(e)name}` run as it reads them. The shell ran the
@@ -4187,7 +5193,8 @@ class CommandExpander:
 
     def _assign_variable(self, name: str, value: _Argument, state: _ExpansionState) -> list[CommandCall]:
         """Assign a value, which bash reads as math first when the variable holds `-i` (checked in bash 3.2,
-        2026-12-01)."""
+        2026-12-01). The value of `name=(...)` stands for the array's words, which `_keep_array_values` reads one by
+        one."""
         number_texts = _list_value_texts(value) if state.reads_math(name) else []
         calls = self._expand_math(number_texts, state, set())
 
@@ -4199,12 +5206,36 @@ class CommandExpander:
         subscript and reads it as math, reads a value given to an array declared with `-i` as math too, and keeps
         the value, which later math reads through the array's name (checked in bash 3.2 and 5.2, 2026-12-01)."""
         calls: list[CommandCall] = []
+        given = dict(state.command_variables)
 
-        for array, subscript, value in _list_element_assignments([argument.text for argument in arguments]):
-            number_texts = [value] if state.reads_math(array) else []
+        for argument in itertools.takewhile(_is_leading_assignment, arguments):
+            element = _split_element_assignment(argument.text)
 
-            calls.extend(self._expand_math([f"{array}[{subscript}]", *number_texts], state, set()))
-            _add_element_value(state, array, value)
+            if element is None:
+                name, value = _split_assigned_argument(argument)
+                given[name] = value
+            else:
+                calls.extend(self._expand_element_assignment(element, given, state))
+        return calls
+
+    def _expand_element_assignment(
+        self,
+        element: tuple[str, str, str],
+        given: dict[str, _Argument],
+        state: _ExpansionState,
+    ) -> list[CommandCall]:
+        """One element assignment, whose subscript reads the values the words before it gave, as `x=... a[x]=1` does
+        (plan-parser-gaps 10, 2026-12-02)."""
+        array, subscript, text = element
+        value = _Argument(text, False, DYNAMIC_PLACEHOLDER in text, text)
+        reads_math = state.reads_math(array)
+        read = [given[name] for name in _list_math_names(subscript) if name in given]
+        number_texts = _list_value_texts(value) if reads_math else []
+        read_texts = _list_all_value_texts(read)
+        held_texts = _list_reread_texts(array, state)
+        calls = self._expand_math([f"{array}[{subscript}]", *number_texts, *read_texts, *held_texts], state, {array})
+
+        _add_element_value(state, array, value)
         return calls
 
     def _expand_rerun_substitutions(self, text: str, state: _ExpansionState) -> list[CommandCall]:
@@ -4214,7 +5245,7 @@ class CommandExpander:
         entry = state.take_snapshot()
         calls = self._expand_readings(commands, bash_commands, state.enter(REREAD_ORIGIN, f"reread:{state.depth}"))
 
-        state.restore(entry)
+        state.leave_subshell(entry)
         return calls
 
     def _resolve_word(self, word: Word, state: _ExpansionState) -> _Argument:
@@ -4316,6 +5347,84 @@ class CommandExpander:
         is_running = name.text in state.functions and name.text in state.running_functions
 
         return not name.dynamic and is_running and name.text not in state.recursed
+
+    def _is_redefined_program(self, name: str, state: _ExpansionState) -> bool:
+        """Whether the shell may run something other than the program of the name, whose output the hook works out: a
+        function or alias of the name, or, for a name that is neither a builtin nor a reserved word in both bash and
+        zsh, which then look it up nowhere, a file a search path or `hash` the line changes may find first
+        (plan-parser-gaps 2, 2026-12-02; the shared names checked in bash 3.2 and zsh 5.9, 2026-12-03)."""
+        is_alias = any(definition is not None for definition in state.aliases.get(name, ()))
+        is_function = name in state.functions
+        is_hashed = f"{HASHED_PROGRAM_PREFIX}{name}" in state.variables or HASHED_ANY_PROGRAM in state.variables
+        is_moved = (
+            PATH_SEPARATOR not in name
+            and name not in SHELL_BUILTIN_NAMES
+            and (_changes_search_path(state) or is_hashed)
+        )
+
+        return is_alias or is_function or is_moved
+
+    def _find_moved_program(self, name: _Argument, state: _ExpansionState) -> _Argument | None:
+        """The file the shell runs for a program name when the line chose it: one `hash` gave the name, or the first
+        one a search path the line changed finds in a relative folder or the line wrote; None for a builtin, a path, or
+        a program the computer has where the search path finds it (plan-parser-gaps 6, 2026-12-02)."""
+        hashed = state.variables.get(f"{HASHED_PROGRAM_PREFIX}{name.text}") or state.variables.get(HASHED_ANY_PROGRAM)
+        is_lookup = not name.dynamic and PATH_SEPARATOR not in name.text and name.text not in SHELL_BUILTIN_NAMES
+
+        if not is_lookup:
+            return None
+        elif hashed is not None:
+            return hashed
+        elif _changes_search_path(state):
+            hit = self._find_search_path_hit(name.text, state)
+
+            return hit.path if hit is not None and hit.chosen_by_line else None
+        else:
+            return None
+
+    def _find_search_path_hit(self, name: str, state: _ExpansionState) -> _SearchHit | None:
+        """The first file of the name the search path finds, counting the files the line writes, and whether the line
+        chose it: one in a relative folder, such as the empty entry or `.`, or one the line wrote. A search path only
+        the run knows, as a changed zsh `path` array gives, finds a file only the run knows."""
+        search_path = state.command_variables.get(SEARCH_PATH_VARIABLE) or _read_variable(SEARCH_PATH_VARIABLE, state)
+        changes_array = SEARCH_PATH_ARRAY in state.variables or SEARCH_PATH_ARRAY in state.command_variables
+
+        if search_path is None:
+            return None
+        elif search_path.dynamic or changes_array:
+            return _SearchHit(_make_unknown_text(), True)
+        else:
+            return self._find_folder_hit(name, search_path.text.split(SEARCH_PATH_SEPARATOR), state)
+
+    def _find_folder_hit(self, name: str, entries: list[str], state: _ExpansionState) -> _SearchHit | None:
+        for entry in entries:
+            folder = join_directory(state.cwd, entry or CURRENT_FOLDER_ENTRY)
+            path = os.path.join(folder, name) if folder is not None else None
+            written = path is not None and self._is_line_written(path, state)
+
+            if path is None:
+                return _SearchHit(_make_unknown_text(), True)
+            elif written or (os.path.exists(path) and not os.path.isdir(path)):
+                return _SearchHit(_make_literal_argument(path), written or not os.path.isabs(entry))
+        return None
+
+    def _is_line_written(self, path: str, state: _ExpansionState) -> bool:
+        key = os.path.realpath(path)
+
+        return _find_file_contents(state.files, key) != UNWRITTEN_FILE_CONTENTS or self._may_hold_unknown_write(path)
+
+    def _list_source_files(self, operand: _Argument, state: _ExpansionState) -> list[_Argument]:
+        """The files `source name` may read: for a name with no `/`, bash reads the first file its search path finds,
+        else the one in the current folder, zsh's `source` the current folder's first, and dash and zsh's `.` only
+        the search path's, so the hook reads each that is there (checked in bash 3.2, zsh 5.9, and dash,
+        2026-12-02)."""
+        local = join_directory(state.cwd, operand.text)
+        is_present = local is not None and (self._is_line_written(local, state) or os.path.isfile(local))
+        is_named = not operand.dynamic and PATH_SEPARATOR not in operand.text
+        hit = self._find_search_path_hit(operand.text, state) if is_named else None
+        files = [*([hit.path] if hit is not None else []), *([operand] if is_present else [])]
+
+        return files or [operand]
 
 
 def read_embedded_tool(program: str, assignments: Sequence[tuple[str, str]]) -> str:
@@ -5062,7 +6171,7 @@ def read_git_alias(work_dir: str | None, name: str) -> str | None:
 
     try:
         result = subprocess.run(command, capture_output=True, text=True, timeout=GIT_TIMEOUT_SECONDS, check=False)
-    except (OSError, subprocess.SubprocessError) as error:
+    except (OSError, subprocess.SubprocessError, UnicodeDecodeError) as error:
         raise GitAliasLookupError(name) from error
     if result.returncode == GIT_CONFIG_FOUND:
         return result.stdout.strip() or None
@@ -5074,6 +6183,65 @@ def read_git_alias(work_dir: str | None, name: str) -> str | None:
 
 class GitAliasLookupError(Exception):
     """Git could not say whether the alias exists, as when it fails or the settings cannot be read."""
+
+
+def _list_git_settings_files(work_dir: str) -> list[str] | None:
+    """The files Git reads settings from in a folder: those `git config --list --show-origin` names, the files their
+    `include.path` and `includeIf.*.path` entries name, which Git reads once they exist, and the repository's `.git`
+    file and `commondir`, which choose a linked worktree's settings (plan-parser-gaps 7, 2026-12-02); None when Git
+    cannot list them. Git names the repository's files from its top folder, or from the Git folder of a bare
+    repository, whatever folder it runs in (review of the code, 2026-12-03)."""
+    listing = _read_git_output(["git", "-C", work_dir, "config", "--list", "--show-origin", "-z"])
+    git_folder = _read_git_folder(work_dir, GIT_FOLDER_OPTION)
+    top_folder = _read_git_folder(work_dir, GIT_TOP_FOLDER_OPTION)
+    layout_files = [
+        *([os.path.join(top_folder, GIT_FOLDER_FILE)] if top_folder else []),
+        *([os.path.join(git_folder, GIT_COMMON_FOLDER_FILE)] if git_folder else []),
+    ]
+    origin_folder = top_folder or git_folder or work_dir
+    origin_files = _list_origin_files(listing, origin_folder) if listing is not None else []
+
+    return None if listing is None else list(dict.fromkeys([*origin_files, *layout_files]))
+
+
+def _read_git_folder(work_dir: str, option: str) -> str | None:
+    output = _read_git_output(["git", "-C", work_dir, "rev-parse", option])
+    folder = output.strip() if output is not None else ""
+
+    return folder or None
+
+
+def _list_origin_files(listing: str, work_dir: str) -> list[str]:
+    """The settings files a `git config --list --show-origin -z` listing names, each from the folder Git names them
+    from, and the files their include entries name, from the including file's folder."""
+    fields = listing.split("\0")
+    files: list[str] = []
+
+    for origin, entry in zip(fields[0::2], fields[1::2]):
+        key, _, value = entry.partition("\n")
+        path = os.path.join(work_dir, origin[len(GIT_SETTINGS_ORIGIN_PREFIX) :])
+
+        if origin.startswith(GIT_SETTINGS_ORIGIN_PREFIX):
+            files.append(path)
+        if origin.startswith(GIT_SETTINGS_ORIGIN_PREFIX) and GIT_INCLUDE_KEY_PATTERN.fullmatch(key):
+            files.append(os.path.join(os.path.dirname(path), os.path.expanduser(value)))
+    return files
+
+
+def _read_git_output(command: list[str]) -> str | None:
+    try:
+        result = subprocess.run(
+            command,
+            capture_output=True,
+            text=True,
+            errors="surrogateescape",
+            timeout=GIT_TIMEOUT_SECONDS,
+            check=False,
+        )
+    except (OSError, subprocess.SubprocessError):
+        return None
+    else:
+        return result.stdout if result.returncode == 0 else None
 
 
 def _mark_unread(call: CommandCall, is_unread: bool) -> CommandCall:
@@ -5132,6 +6300,8 @@ def _list_startup_files(name: str, startup: _ShellStartup, variables: dict[str, 
     if name == ZSH_NAME:
         folders = [variables[ZDOTDIR_VARIABLE]] if ZDOTDIR_VARIABLE in variables else home
         return _list_zsh_startup_files(startup, folders)
+    elif name == FISH_NAME:
+        return [*_list_posix_startup_files(startup, home, variables), *_list_fish_config(startup, variables)]
     elif name == BASH_NAME:
         return _list_bash_startup_files(startup, home, variables)
     else:
@@ -5180,6 +6350,41 @@ def _list_posix_startup_files(
     profile_names = POSIX_PROFILE_FILES if startup.login else ()
 
     return [*environment_files, *(_join_argument(folder, file_name) for folder in home for file_name in profile_names)]
+
+
+def _list_fish_config(startup: _ShellStartup, variables: dict[str, _Argument]) -> list[_Argument]:
+    """fish reads `config.fish` and the `conf.d` folders under the folders `XDG_CONFIG_HOME`, `XDG_DATA_HOME`,
+    `XDG_DATA_DIRS`, and `HOME` name unless `-N`, so a folder the line sets runs files only the run knows (fish
+    4.9.3 documentation, plan-parser-gaps 13, 2026-12-02); the sh `ENV` check stays, refusing more."""
+    sets_folder = any(name in variables for name in FISH_CONFIG_VARIABLES)
+
+    return [_make_hidden_argument()] if sets_folder and not startup.no_config else []
+
+
+def _list_fish_init_texts(arguments: list[_Argument]) -> list[_Argument]:
+    """The texts `-C` and `--init-command` give fish, as the next word, after `=`, or joined to the letter."""
+    words = list(itertools.takewhile(lambda argument: argument.text != OPTION_END, arguments[1:]))
+    texts: list[_Argument] = []
+
+    for index, argument in enumerate(words):
+        name, separator, value = argument.text.partition(_OPTION_VALUE_SEPARATOR)
+        is_short = argument.text.startswith(OPTION_PREFIX) and not argument.text.startswith(OPTION_END)
+        letters = argument.text[1:] if is_short else ""
+        attached = letters[letters.find(FISH_INIT_LETTER) + 1 :] if FISH_INIT_LETTER in letters else ""
+        following = words[index + 1 : index + 2]
+
+        if _is_fish_init_option(name):
+            texts.extend([dataclasses.replace(argument, text=value)] if separator else following)
+        elif FISH_INIT_LETTER in letters:
+            texts.extend([dataclasses.replace(argument, text=attached)] if attached else following)
+    return texts
+
+
+def _is_fish_init_option(name: str) -> bool:
+    """fish's option reader, a port of GNU getopt, takes the start of a long option for the whole when no other
+    option starts so, so `--init` gives an init command; a start other options share, which fish refuses, counts
+    too (not run, as neither computer has fish, 2026-12-03)."""
+    return len(name) > len(OPTION_END) and FISH_LONG_INIT_OPTION.startswith(name)
 
 
 def _list_variable_file(variables: dict[str, _Argument], name: str, is_read: bool) -> list[_Argument]:
@@ -5292,7 +6497,7 @@ def _read_known_ending(text: str) -> str:
     """The end of a path only the run names after its last part the run fills in, within its last name: whatever
     the run fills in, the file's name ends with it; empty when the path ends in such a part or a slash."""
     ends = [match.end() for match in UNKNOWN_PART_PATTERN.finditer(text)]
-    ending = text[ends[-1] :].rpartition("/")[2] if ends else ""
+    ending = text[ends[-1] :].rpartition(PATH_SEPARATOR)[2] if ends else ""
 
     return "" if ending in CURRENT_FOLDER_NAMES else ending
 
@@ -5525,6 +6730,15 @@ def _merge_definitions(
     return (*first, *(definition for definition in second if definition not in first))
 
 
+def _find_function_name(words: list[Word]) -> Word | None:
+    """The name `name()` or `function name()` defines, after any reserved words, or None for words that are not
+    such a header."""
+    rest = words[_count_reserved_words(words) :]
+    names = [word for word in rest if word.text not in FUNCTION_KEYWORDS]
+
+    return names[0] if len(names) == 1 and not names[0].quoted and "=" not in names[0].text else None
+
+
 def _count_reserved_words(words: list[Word]) -> int:
     """How many words at the start of a command are reserved words, such as `then` or `do`."""
     return len(list(itertools.takewhile(lambda word: not word.quoted and word.text in COMMAND_START_WORDS, words)))
@@ -5569,7 +6783,64 @@ def _add_to_list(nodes: list[_Node], token: _StructureToken, node: _Node) -> Non
 
 def _place_in_pipe(node: _Node, opener: SimpleCommand, closer: SimpleCommand) -> _Node:
     """A compound command before `|`, or after it in bash and sh, runs in a subshell of its own."""
-    return _Group([node], True) if opener.ends_pipe_apart or closer.feeds_pipe else node
+    return (
+        _Group([node], True, opener.subshells, NO_COMPOUND_ENDS)
+        if opener.ends_pipe_apart or closer.feeds_pipe
+        else node
+    )
+
+
+def _group_pipes(nodes: list[_Node]) -> list[list[_Node]]:
+    """The parts of each pipe among the nodes, a node alone when it is no part of one. A node in a `( )` that is a
+    part of a pipe counts as a part of it, which may take in a command before it in the `( )`, so the hook then
+    reads that command as running beside the others too."""
+    pipes: list[list[_Node]] = []
+
+    for index, node in enumerate(nodes):
+        if index > 0 and _feeds_pipe(nodes[index - 1]):
+            pipes[-1].append(node)
+        else:
+            pipes.append([node])
+    return pipes
+
+
+def _is_sent_to_background(node: _Node) -> bool:
+    """Whether `&` ends the node or `coproc` starts it, either of which runs it in a subshell of its own in the
+    background; `coproc` before a list of `&&` and `||` takes only its first command."""
+    if isinstance(node, SimpleCommand):
+        return node.in_background or _starts_coprocess(node)
+    elif isinstance(node, _AndOr):
+        return _find_last_command(node).in_background
+    else:
+        return _find_last_command(node).in_background or _starts_coprocess(node.ends.opener)
+
+
+def _feeds_pipe(node: _Node) -> bool:
+    """Whether the node, or a `( )` it runs in, is a part before `|`."""
+    last = _find_last_command(node)
+
+    return last.feeds_pipe or any(closer.feeds_pipe for _, closer in last.subshell_inputs.values())
+
+
+def _find_last_command(node: _Node) -> SimpleCommand:
+    """The command holding the operator after a node: its last reserved word, or its last command."""
+    if isinstance(node, SimpleCommand):
+        return node
+    elif isinstance(node, _AndOr):
+        return _find_last_command(node.rest[-1][1][-1])
+    elif isinstance(node, _Group) and node.ends is NO_COMPOUND_ENDS:
+        return _find_last_command(node.body[-1])
+    else:
+        return node.ends.closer
+
+
+def _starts_coprocess(command: SimpleCommand) -> bool:
+    return any(word.text == COPROCESS_WORD for word in command.words[: _count_reserved_words(command.words)])
+
+
+def _runs_in_background_subshell(node: _Node) -> bool:
+    """Whether the node runs in a `( )` that `&` ends."""
+    return any(closer.in_background for _, closer in _find_last_command(node).subshell_inputs.values())
 
 
 def _start_after_line_break(previous: SimpleCommand) -> SimpleCommand:
@@ -5589,7 +6860,53 @@ def _read_structure(commands: list[SimpleCommand]) -> list[_Node]:
     try:
         return _StructureReader(commands).read()
     except _StructureError:
-        return [_Case([], [[command] for command in commands], ())]
+        return _read_in_any_order(commands)
+
+
+def _read_in_any_order(commands: list[SimpleCommand]) -> list[_Node]:
+    """Commands that may each run, in any order, any number of times."""
+    return [_Case([], [[command] for command in commands], (), NO_COMPOUND_ENDS)]
+
+
+@functools.lru_cache(maxsize=SYNTAX_CHECK_CACHE_SIZE)
+def _is_rejected_by_shells(text: str) -> bool:
+    """Whether bash or zsh, the shells the hook reads a text as, finds a syntax error in it with `-n`, which reads
+    the text and runs none of it, startup files included (checked in bash 3.2 and zsh 5.9, 2026-12-01). zsh `-n`
+    also reports some errors of expansion, such as a bad substitution or a builtin it lacks, so only its syntax error
+    messages count (zsh 5.9, 2026-12-02). A shell this computer lacks is left out, one that does not answer in time
+    counts as rejecting, and marks for parts only the run knows stand as a plain letter, since zsh rejects the
+    `${...}` they show as."""
+    data = MARK_CHARACTER_PATTERN.sub(MARK_STAND_IN, text).encode("utf-8", "surrogateescape")
+    checkers = [(path, options, pattern) for name, options, pattern in SYNTAX_CHECKERS if (path := shutil.which(name))]
+
+    return any(_finds_syntax_error([path, *options], data, pattern) for path, options, pattern in checkers)
+
+
+def _finds_syntax_error(command: list[str], data: bytes, pattern: re.Pattern[bytes]) -> bool:
+    """Whether a shell's `-n` reports a syntax error; one that cannot start counts as reporting one, and leaving the
+    block closes its pipes and waits for it."""
+    try:
+        with subprocess.Popen(
+            command,
+            stdin=subprocess.PIPE,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.PIPE,
+            env={},
+        ) as process:
+            return _read_syntax_check(process, data, pattern)
+    except OSError:
+        return True
+
+
+def _read_syntax_check(process: subprocess.Popen[bytes], data: bytes, pattern: re.Pattern[bytes]) -> bool:
+    """A shell that does not answer in time is stopped and counts as reporting an error."""
+    try:
+        _, errors = process.communicate(data, timeout=SYNTAX_CHECK_SECONDS)
+    except subprocess.TimeoutExpired:
+        process.kill()
+        return True
+    else:
+        return process.returncode != 0 and pattern.search(errors) is not None
 
 
 def _read_both_ways(
@@ -5677,6 +6994,7 @@ def _mark_hidden_field(field: str) -> str:
 
 
 def _make_resolved_argument(text: str, quoted: bool, unquoted_prefix: str) -> _Argument:
+    """A word as the shell gives it, known only when the line runs where a part of it is."""
     dynamic = DYNAMIC_PART_MARK in text or UNKNOWN_MARK in text
     marks = (DYNAMIC_PART_MARK, ELEMENT_MARK, EMPTY_LIST_MARK, OPEN_COUNT_MARK, FORWARDED_MARK)
     shown = _remove_marks(text, marks).replace(UNKNOWN_MARK, DYNAMIC_PLACEHOLDER)
@@ -5784,6 +7102,23 @@ def _text_value_at(values: list[str], index: int) -> str:
 
 def _is_option(text: str) -> bool:
     return text.startswith("-") and len(text) > 1
+
+
+def _appends_tee(call: CommandCall) -> bool:
+    """Whether `tee` adds to its files rather than replacing them, as `-a` and `--append` make it do; GNU tee takes
+    any start of `--append` past the dashes, as `--app`, no other option of it starting with `a`."""
+    options = itertools.takewhile(lambda word: word != OPTION_END, call.argv[1:])
+
+    return any(
+        (len(word) > len(LONG_OPTION_PREFIX) and TEE_APPEND_OPTION.startswith(word))
+        or (_is_option(word) and not word.startswith(LONG_OPTION_PREFIX) and TEE_APPEND_LETTER in word)
+        for word in options
+    )
+
+
+def _list_output_descriptors(operator: str) -> frozenset[str]:
+    """The descriptors whose redirection takes a command's standard output: `<>` with none opens standard input."""
+    return READ_WRITE_OUTPUT_DESCRIPTORS if operator == READ_WRITE_OPERATOR else STANDARD_OUTPUT_DESCRIPTORS
 
 
 def _is_short_option(text: str) -> bool:
@@ -5968,13 +7303,6 @@ def _find_closing_bracket(text: str, start: int, opening: str, closing: str) -> 
     return index
 
 
-def _list_element_assignments(texts: list[str]) -> list[tuple[str, str, str]]:
-    """The array, subscript, and value of each leading word that assigns an array element, as `a[x]=1`."""
-    elements = [_split_element_assignment(text) for text in texts]
-
-    return [element for element in itertools.takewhile(_is_present, elements) if element is not None]
-
-
 def _split_element_assignment(text: str) -> tuple[str, str, str] | None:
     closing = _find_subscript_close(text)
     operator = ELEMENT_ASSIGNMENT_OPERATOR_PATTERN.match(text, closing + 1) if closing is not None else None
@@ -5998,15 +7326,84 @@ def _find_subscript_close(text: str) -> int | None:
         return None
 
 
-def _is_present(value: object) -> bool:
-    return value is not None
-
-
-def _add_element_value(state: _ExpansionState, array: str, value: str) -> None:
+def _add_element_value(state: _ExpansionState, array: str, value: _Argument) -> None:
     """Keep each value the line gives an array's elements, under a key no variable name takes."""
     key = f"{array}{ELEMENT_VALUES_SUFFIX}"
 
-    state.variables[key] = _make_unsure_argument(state.variables.get(key), _make_literal_argument(value))
+    state.variables[key] = _make_unsure_argument(state.variables.get(key), value)
+
+
+def _is_leading_assignment(argument: _Argument) -> bool:
+    is_element = _split_element_assignment(argument.text) is not None
+
+    return bool(ASSIGNMENT_PATTERN.match(argument.unquoted_prefix)) or is_element
+
+
+def _read_given_value(arguments: list[_Argument]) -> _Argument:
+    """The value a loop or a reading builtin gives its variables: known only when the line runs, with a loop's known
+    words after `in` as the texts it may have, or the output of `printf -v name` when the hook can work it out."""
+    words = [argument.text for argument in arguments]
+    name = os.path.basename(words[0]) if words else ""
+
+    if name in LOOP_KEYWORDS and IN_WORD in words[2:3]:
+        items = arguments[3:]
+        texts = tuple(sorted({item.text for item in items if not item.dynamic}))
+
+        return dataclasses.replace(_make_hidden_argument(), reread_texts=texts)
+    elif name == PRINTF_NAME and words[1:2] == [VARIABLE_OPTION] and len(arguments) > 3:
+        return _read_printf_value(arguments[3:])
+    else:
+        return _make_hidden_argument()
+
+
+def _read_hash_words(words: list[_Argument]) -> tuple[_Argument | None, list[_Argument]]:
+    """The file `hash -p` gives, joined to its letter or in the next word, and the names after the options."""
+    path = None
+    index = 0
+
+    while index < len(words) and _is_option(words[index].text) and words[index].text != OPTION_END:
+        letters = words[index].text[1:]
+        at = letters.find(HASH_PATH_LETTER)
+
+        if at >= 0 and letters[at + 1 :]:
+            path = dataclasses.replace(words[index], text=letters[at + 1 :])
+        elif at >= 0 and index + 1 < len(words):
+            index += 1
+            path = words[index]
+        index += 1
+    if index < len(words) and words[index].text == OPTION_END:
+        index += 1
+    return path, words[index:]
+
+
+def _changes_grammar(base: str, arguments: list[_Argument]) -> bool:
+    """Whether a builtin may change how the shell reads later text, as zsh's `ignore_close_braces` or bash's
+    `extglob` do: `setopt`, `unsetopt`, `emulate`, `shopt`, and `set -o` with an option other than those that
+    only change how commands run."""
+    words = [argument.text for argument in arguments[1:]]
+    named = [words[index + 1] for index, option in enumerate(words[:-1]) if SET_OPTION_PATTERN.fullmatch(option)]
+
+    sets_grammar = base == SET_NAME and any(name not in RUNNING_SHELL_OPTIONS for name in named)
+
+    return base in GRAMMAR_OPTION_COMMANDS or sets_grammar
+
+
+def _keep_earlier_value(earlier: _Argument | None, given: _Argument) -> _Argument:
+    return given if earlier is None else _make_unsure_argument(earlier, given)
+
+
+def _read_printf_value(arguments: list[_Argument]) -> _Argument:
+    """The value `printf -v name` gives: its output when the hook can work it out, and otherwise a value only the run
+    knows."""
+    output = _read_printf_output(arguments)
+
+    return _make_hidden_argument() if output.dynamic else _make_literal_argument(output.text)
+
+
+def _changes_search_path(state: _ExpansionState) -> bool:
+    names = (SEARCH_PATH_VARIABLE, SEARCH_PATH_ARRAY)
+
+    return any(name in state.variables or name in state.command_variables for name in names)
 
 
 def _list_reread_texts(name: str, state: _ExpansionState) -> list[str]:
@@ -6028,11 +7425,21 @@ def _list_value_texts(value: _Argument) -> list[str]:
     return [*own, *value.reread_texts]
 
 
+def _list_all_value_texts(values: Iterable[_Argument]) -> list[str]:
+    return [text for value in values for text in _list_value_texts(value)]
+
+
 def _make_unsure_argument(*values: _Argument | None) -> _Argument:
     """A value known only when the line runs, which may have the texts of any of the given values."""
-    texts = {text for value in values if value is not None for text in _list_value_texts(value)}
+    texts = set(_list_all_value_texts(value for value in values if value is not None))
 
     return dataclasses.replace(_make_hidden_argument(), reread_texts=tuple(sorted(texts)))
+
+
+def _give_word_texts(own: _Argument, values: list[_Argument]) -> _Argument:
+    """The value `name=(...)` gives the name itself, known only when the line runs, as `$name` reads the first word
+    in bash and all of them in zsh, so its texts are those of the words."""
+    return dataclasses.replace(own, reread_texts=_make_unsure_argument(*values).reread_texts)
 
 
 def _record_last_word(arguments: list[_Argument], state: _ExpansionState) -> None:

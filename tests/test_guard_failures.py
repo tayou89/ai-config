@@ -13,6 +13,7 @@ import io
 import json
 import os
 import shlex
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -64,6 +65,12 @@ def has_object(repository: Path, name: str | None) -> bool:
     )
 
     return result.returncode == 0
+
+
+def decide_with_environment(variables: dict[str, str], command: str, folder: Path) -> dict[str, Any] | None:
+    """The shell guard's decision on a line, run with these variables set."""
+    with mock.patch.dict(os.environ, variables):
+        return shell_guard.decide(command, str(folder), None)
 
 
 def run_git(folder: Path, *arguments: str) -> None:
@@ -915,6 +922,43 @@ class GitReadTest(unittest.TestCase):
                 os.utime(repository / "notes.txt", (1, 1))
                 shell_guard.decide(command, str(repository), None)
                 self.assertFalse(marker.exists())
+
+    def test_judging_a_git_add_runs_no_filter_program_of_a_submodule(self) -> None:
+        """`git status` looks into each checked-out submodule, nested ones too, and runs the filters their own settings
+        name there; the guard's options reach that Git too (plan for the parser gaps, 2026-12-02), also when the
+        caller's `GIT_INDEX_FILE` names an index of its own, which Git does not pass on to a submodule (review of the
+        code, 2026-12-02). A plain status run first shows that the setup runs the filter at each depth, and the guard
+        lets the add run in each case."""
+        top = self.root / "top"
+        own_index = self.root / "own-index"
+        folders = [top / "sub", top / "sub" / "deep"]
+        markers = [self.root / "upper-ran", self.root / "lower-ran"]
+        runs = [
+            functools.partial(run_git, top, "status", "--porcelain"),
+            functools.partial(shell_guard.decide, "git add .", str(top), None),
+            functools.partial(decide_with_environment, {"GIT_INDEX_FILE": str(own_index)}, "git add .", top),
+        ]
+        ran = []
+        decisions = []
+
+        run_git(self.root, "init", "-q", str(top))
+        for parent, folder, name, marker in zip([top, *folders], folders, ["upper", "lower"], markers):
+            run_git(self.root, "init", "-q", str(folder))
+            (folder / "notes.txt").write_text("seed\n", encoding=ENCODING)
+            (folder / ".gitattributes").write_text(f"notes.txt filter={name}\n", encoding=ENCODING)
+            run_git(folder, "add", "notes.txt")
+            run_git(folder, "config", f"filter.{name}.clean", f"touch {marker}; cat")
+            run_git(parent, "update-index", "--add", "--cacheinfo", f"160000,{SUBMODULE_COMMIT},{folder.name}")
+        shutil.copyfile(top / ".git" / "index", own_index)
+        for seconds, run in enumerate(runs, start=1):
+            for marker in markers:
+                marker.unlink(missing_ok=True)
+            for folder in folders:
+                os.utime(folder / "notes.txt", (seconds, seconds))
+            decisions.append(run())
+            ran.append([marker.exists() for marker in markers])
+        self.assertEqual(ran, [[True, True], [False, False], [False, False]])
+        self.assertEqual(decisions[1:], [None, None])
 
     def test_git_that_cannot_find_the_repository_folder_raises_an_error_the_tools_stop_on(self) -> None:
         (self.root / ".git").mkdir()
