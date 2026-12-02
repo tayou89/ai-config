@@ -82,6 +82,19 @@ class NotesPlaceHookTest(unittest.TestCase):
             with self.subTest(command=command):
                 self.assertIn(NEW_FILE_TEXT, self._read_reason(self._decide("Bash", {"command": command}, cwd=cwd)))
 
+    def test_patches_that_make_new_files_in_app_session_folders_are_refused(self) -> None:
+        folder = self._notes / "local_1"
+        patch = "*** Begin Patch\n*** Add File: r.md\n+text\n*** End Patch"
+        cases = (
+            ("apply_patch", {"command": patch}, str(folder)),
+            ("Bash", {"command": f"apply_patch <<'EOF'\n{patch}\nEOF"}, str(folder)),
+            ("Bash", {"command": f"cd '{folder}' && apply_patch <<'EOF'\n{patch}\nEOF"}, str(self._home)),
+        )
+
+        for tool_name, tool_input, cwd in cases:
+            with self.subTest(tool=tool_name, tool_input=tool_input):
+                self.assertIn(NEW_FILE_TEXT, self._read_reason(self._decide(tool_name, tool_input, cwd=cwd)))
+
     def test_writes_that_move_folder_inside_the_command_are_judged_where_they_land(self) -> None:
         folder = self._notes / "local_1"
         cases = (

@@ -18,7 +18,9 @@ import subprocess
 import sys
 import time
 from pathlib import Path
-from typing import NamedTuple
+from typing import Any, NamedTuple
+
+from tool_protocol import ToolProtocol, print_answer, select_protocol
 
 
 class _Notice(NamedTuple):
@@ -55,21 +57,26 @@ _FAILURE_HEADING = (
 
 def main() -> int:
     try:
-        _add_notice(Path(os.path.expanduser(os.environ.get(_CONFIG_DIRECTORY_VARIABLE) or _DEFAULT_CONFIG_DIRECTORY)))
+        protocol = select_protocol(sys.argv[1:])
+        config_directory = Path(
+            os.path.expanduser(os.environ.get(_CONFIG_DIRECTORY_VARIABLE) or _DEFAULT_CONFIG_DIRECTORY)
+        )
+
+        _add_notice(protocol, config_directory)
     except Exception as error:
         # The check is advisory: a failure must not delay or break the session it runs for.
         print(f"config-sync-hook: {error}", file=sys.stderr)
     return 0
 
 
-def _add_notice(config_directory: Path) -> None:
+def _add_notice(protocol: ToolProtocol, config_directory: Path) -> None:
     record = config_directory / _STATE_DIRECTORY / _NOTICE_RECORD
     notice = _run_check(config_directory)
     digest = hashlib.sha256(f"{notice.heading}\n{notice.report}".encode()).hexdigest() if notice else ""
     now = time.time()
 
     if notice and _is_new_report(record, digest, now):
-        print(json.dumps(_make_hook_output(notice)))
+        print_answer(protocol, _HOOK_EVENT, _make_hook_output(notice))
         _record_notice(record, digest, now)
 
 
@@ -128,7 +135,7 @@ def _find_checkout(config_directory: Path) -> Path | None:
         return None
 
 
-def _make_hook_output(notice: _Notice) -> dict:
+def _make_hook_output(notice: _Notice) -> dict[str, Any]:
     context = f"{notice.heading}\n{notice.report[:_REPORT_LIMIT]}"
 
     return {"hookSpecificOutput": {"hookEventName": _HOOK_EVENT, "additionalContext": context}}
@@ -139,7 +146,7 @@ def _record_notice(record: Path, digest: str, now: float) -> None:
     record.write_text(json.dumps({_DIGEST_KEY: digest, _SHOWN_AT_KEY: now}), encoding="utf-8")
 
 
-def _read_notice_record(record: Path) -> dict:
+def _read_notice_record(record: Path) -> dict[str, Any]:
     """An unreadable record counts as none, so a half-written file cannot silence the notice for good."""
     try:
         previous = json.loads(record.read_text(encoding="utf-8"))

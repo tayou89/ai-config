@@ -89,6 +89,8 @@ UNREAD_CODE_CASES: dict[str, tuple[str, bool, bool]] = {
     "a script that does not exist": ("sh missing.sh", True, False),
     "a script that is not text": ("sh binary.sh", True, False),
     "a script copied over on the same line": ("cp bad.sh known.sh && sh known.sh", True, False),
+    "a script after a patch the hook cannot read": ("apply_patch < patch.txt; sh known.sh", True, False),
+    "a script after a patch the hook reads": ("apply_patch <<'EOF'\n*** Begin Patch\n*** Add File: other.sh\n+x\n*** End Patch\nEOF\nsh known.sh", False, False),
     "a script written on the same line": ("printf 'git commit -m x\\n' > known.sh; sh known.sh", False, True),
     "the empty input the tool gives": ("sh", False, False),
     "input from /dev/null": ("sh </dev/null", False, False),

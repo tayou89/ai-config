@@ -75,6 +75,9 @@ DECISION_KEY = "permissionDecision"
 REASON_KEY = "permissionDecisionReason"
 SKILL_COMMAND_EVENT = "PreSkillShellCommand"
 PYTHON_SUFFIX = ".py"
+PATCH_SETTINGS = "*** Begin Patch\n*** Add File: {path}\n+{line}\n*** End Patch"
+PATCH_DELETE = "*** Begin Patch\n*** Delete File: {path}\n*** End Patch"
+HOOKS_OFF = '{{"disableAllHooks": true}}'
 SIBLING_PATH_METHOD = "with_name"
 SAFETY_ENTRY_SCRIPTS = {
     "shell-guard-hook",
@@ -624,7 +627,17 @@ class AskedPathTest(GuardTestCase):
                 ("Edit", {"file_path": str(local_settings), "new_string": '"defaultMode": "bypassPermissions"'}, DENY),
                 ("Write", {"file_path": str(settings), "content": '{"hooks": {}}'}, DENY),
                 ("Write", {"file_path": str(settings), "content": '{"env": {}}'}, ASK),
-            ]
+                ("apply_patch", {"command": PATCH_SETTINGS.format(path=".claude/settings.json", line=HOOKS_OFF)}, DENY),
+                ("apply_patch", {"command": PATCH_SETTINGS.format(path="other.json", line=HOOKS_OFF)}, PASS),
+                (
+                    "Bash",
+                    {
+                        "command": f"apply_patch <<'EOF'\n{PATCH_SETTINGS.format(path='.claude/settings.json', line=HOOKS_OFF)}\nEOF"
+                    },
+                    ASK,
+                ),
+            ],
+            self.world.other,
         )
 
 
@@ -652,8 +665,31 @@ class DeletionTest(GuardTestCase):
                 ("find . -name a -delete", ASK),
                 ("rsync -a --delete a/ b/", ASK),
                 ("unlink a.txt", ASK),
+                (f"apply_patch <<'EOF'\n{PATCH_DELETE.format(path='a.txt')}\nEOF", ASK),
+                (f"apply_patch <<'EOF'\n{PATCH_DELETE.format(path=self.world.session_scratch / 'a')}\nEOF", PASS),
             ],
             self.world.other,
+        )
+
+    def test_a_patch_that_deletes_outside_this_session_s_temporary_folders_is_asked_about(self) -> None:
+        self.check_tools(
+            [
+                ("apply_patch", {"command": PATCH_DELETE.format(path="a.txt")}, ASK),
+                ("apply_patch", {"command": PATCH_DELETE.format(path=self.world.session_scratch / "a")}, PASS),
+                ("apply_patch", {"command": "*** Begin Patch\n*** Add File: a.txt\n+x\n*** End Patch"}, PASS),
+            ],
+            self.world.other,
+        )
+
+    def test_a_patch_in_a_folder_only_the_run_decides_is_not_placed_in_the_session_s_folder(self) -> None:
+        """After `cd "$UNSET"` the patch's relative paths may land anywhere, not in the temporary folder the call
+        starts in (review of the code, 2026-12-01)."""
+        self.check_commands(
+            [
+                (f"apply_patch '{PATCH_DELETE.format(path='a')}'", PASS),
+                (f"cd \"$UNSET_FOLDER\"; apply_patch '{PATCH_DELETE.format(path='a')}'", ASK),
+            ],
+            self.world.session_scratch,
         )
 
 
@@ -675,6 +711,9 @@ class InstallAndMergeTest(GuardTestCase):
                 (f"{install_command} --apply --from-upstream --rev abc", ASK),
                 (f"{install_command} --apply --from-upstream --checkout .", ASK),
                 (f"{install_command} --apply --from-upstream --allow", ASK),
+                (f"{install_command} --remove-codex-hooks", PASS),
+                (f"{install_command} --apply --from-upstream --remove-codex-hooks", ASK),
+                (f"{install_command} --apply --from-upstream --remove", ASK),
             ],
             shared,
         )
@@ -1267,6 +1306,8 @@ class SecretTest(GuardTestCase):
                 ("Write", {"file_path": str(project / ".env.local"), "content": "x"}, ASK),
                 ("Grep", {"pattern": "TOKEN", "path": str(project / ".env")}, ASK),
                 ("Glob", {"pattern": "**/.env"}, PASS),
+                ("apply_patch", {"command": "*** Begin Patch\n*** Add File: .env.local\n+x\n*** End Patch"}, ASK),
+                ("apply_patch", {"command": "*** Begin Patch\n*** Add File: .env.example\n+x\n*** End Patch"}, PASS),
             ],
             project,
         )

@@ -23,10 +23,11 @@ masking error hides every text field instead. No hook can replace a failed call'
 it was, also for a call made inside a Code Mode script (checked 2026-12-01), and a hook that cannot start lets the
 call through, so the settings also refuse reading the Orca connection files directly.
 
-It also refuses a write that would put masking marks a file does not hold now (Write, Edit, NotebookEdit, and shell
-lines that write `echo` or `printf` words or a program's fed text to a file): inside a Code Mode script the masked
-result is the value the script gets, so a script that rewrote a file it had read saved a regular expression as a mark
-(2026-12-01). Edit, and edit() in a script, work on the file itself and change its other lines safely.
+It also refuses a write that would put masking marks a file does not hold now (Write, Edit, NotebookEdit, Codex's
+apply_patch, and shell lines that write `echo` or `printf` words, a program's fed text, or a patch to a file): inside
+a Code Mode script the masked result is the value the script gets, so a script that rewrote a file it had read saved a
+regular expression as a mark (2026-12-01). Edit, and edit() in a script, work on the file itself and change its other
+lines safely. A patch shows nothing of the files it changes, so it gets no read refusal.
 
 A shell line that runs a credential file or a secret-looking variable's value as code is refused with the shared
 parser's own fixed reason, which names neither the file nor the value and points to the program's own option for
@@ -42,10 +43,11 @@ import os
 import re
 import sys
 from collections import Counter
-from collections.abc import Iterator
+from collections.abc import Iterable, Iterator
 from typing import Any
 
 from command_calls import expand_calls
+from command_reading import join_cwd, join_folder
 from hook_failure import (
     OUTPUT_KEY,
     TOOL_INPUT_KEY,
@@ -55,6 +57,7 @@ from hook_failure import (
     make_decision,
     run_hook,
 )
+from patch_files import PATCH_TOOL, PatchFile, PatchFileKind
 from secret_reads import (
     list_certain_secrets,
     list_known_values,
@@ -69,7 +72,7 @@ from secret_text import (
     split_key,
 )
 from shell_command import PIPE_TEXT_COMMANDS, CommandCall, SecretCodeError
-from tool_calls import FILE_PATH_KEYS, SHELL_TOOLS
+from tool_calls import FILE_PATH_KEYS, SHELL_TOOLS, read_tool_patch
 
 _HOOK_NAME = "secret-read-guard-hook"
 _EVENT_KEY = "hook_event_name"
@@ -202,7 +205,9 @@ def _list_mark_writes(tool_name: str, tool_input: dict[str, Any], cwd: str | Non
     masking replaced, and inside a Code Mode script the masked result is the value the script gets, so a script that
     rewrote a file it had read saved a regular expression as a mark (2026-12-01)."""
     if tool_name in SHELL_TOOLS:
-        return [line for call in expand_calls(tool_name, tool_input, cwd) for line in _describe_shell_marks(call, cwd)]
+        return [line for call in expand_calls(tool_name, tool_input, cwd) for line in _describe_shell_marks(call)]
+    elif tool_name == PATCH_TOOL:
+        return _describe_patch_marks(read_tool_patch(tool_input), cwd)
     elif tool_name in _NEW_TEXT_KEYS:
         return _describe_tool_marks(tool_name, tool_input, cwd)
     else:
@@ -213,7 +218,9 @@ def _describe_tool_marks(tool_name: str, tool_input: dict[str, Any], cwd: str | 
     """The replaced text is read only when the new text holds a mark."""
     path = str(tool_input.get(FILE_PATH_KEYS[tool_name]) or "")
     marks = Counter(_MARK_PATTERN.findall(str(tool_input.get(_NEW_TEXT_KEYS[tool_name]) or "")))
-    replaced = Counter(_MARK_PATTERN.findall(_read_replaced_text(tool_name, tool_input, path, cwd))) if marks else marks
+    replaced = (
+        Counter(_MARK_PATTERN.findall(_read_replaced_text(tool_name, tool_input, path, cwd))) if marks else Counter()
+    )
     count = sum((marks - replaced).values())
 
     return [_describe_mark_write(path, count)] if count else []
@@ -227,16 +234,55 @@ def _read_replaced_text(tool_name: str, tool_input: dict[str, Any], path: str, c
         return _read_current_text(path, cwd)
 
 
-def _describe_shell_marks(call: CommandCall, cwd: str | None) -> list[str]:
+def _describe_shell_marks(call: CommandCall) -> list[str]:
+    patch_files = call.read_patch_files()
+
+    if patch_files:
+        return _describe_patch_marks(patch_files, call.cwd)
+    else:
+        return _describe_line_text_marks(call)
+
+
+def _describe_line_text_marks(call: CommandCall) -> list[str]:
     """The text a call writes from its own line: `echo` and `printf` words, and text fed to the program's input; other
     programs' words are patterns or code, such as a search for the marks, and pass."""
     program = os.path.basename(call.argv[0]) if call.argv else ""
     texts = [*(call.argv[1:] if program in PIPE_TEXT_COMMANDS else []), *call.stdin_texts]
     count = sum(len(_MARK_PATTERN.findall(text)) for text in texts)
-    folder = call.cwd or cwd or ""
-    paths = [os.path.join(folder, os.path.expanduser(path)) for path in call.list_written_files()]
+    paths = [join_cwd(call, path) for path in call.list_written_files()]
 
     return [_describe_mark_write(path, count) for path in paths] if count else []
+
+
+def _describe_patch_marks(patch_files: list[PatchFile], folder: str | None) -> list[str]:
+    """A patch's added lines against the text they replace: an update's removed and context lines, or the whole file an
+    added file overwrites; a deleted file gets none."""
+    counts = [(patch_file, _count_new_patch_marks(patch_file, folder)) for patch_file in patch_files]
+
+    return [
+        _describe_mark_write(join_folder(folder, patch_file.result_path or patch_file.path), count)
+        for patch_file, count in counts
+        if count
+    ]
+
+
+def _count_new_patch_marks(patch_file: PatchFile, folder: str | None) -> int:
+    """The replaced text is read only when the added lines hold a mark."""
+    marks = _count_marks(patch_file.added_lines)
+    replaced = _count_marks(_list_patch_replaced_lines(patch_file, folder)) if marks else Counter()
+
+    return sum((marks - replaced).values())
+
+
+def _list_patch_replaced_lines(patch_file: PatchFile, folder: str | None) -> list[str]:
+    if patch_file.kind == PatchFileKind.ADD:
+        return _read_current_text(join_folder(folder, patch_file.path), None).splitlines()
+    else:
+        return list(patch_file.removed_lines)
+
+
+def _count_marks(lines: Iterable[str]) -> Counter[str]:
+    return Counter(mark for line in lines for mark in _MARK_PATTERN.findall(line))
 
 
 def _read_current_text(path: str, cwd: str | None) -> str:

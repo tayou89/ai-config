@@ -46,6 +46,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
+from command_reading import join_cwd
 from hook_failure import FailurePolicy, run_hook
 from motion_values import TextKind, has_in_place_motion, has_motion_text, is_motion_change
 from report_check import is_notes_report
@@ -530,7 +531,7 @@ def _find_command_requirement(command: str, cwd: str | None) -> Requirement | No
     """The skills a command line needs; what a script file on disk does when the line runs it is not written here."""
     calls = list_line_calls(command, cwd)
     skills = [skill for call in calls for skill in _list_call_skills(call)]
-    motion_targets = [target for target in (_find_call_motion_target(call, cwd) for call in calls) if target]
+    motion_targets = [target for target in map(_find_call_motion_target, calls) if target]
 
     if motion_targets:
         return _make_motion_requirement(motion_targets[0], skills)
@@ -544,10 +545,10 @@ def _name_command_target(calls: Sequence[CommandCall]) -> str:
     return f"`{os.path.basename(written[0])}`" if written else _INLINE_PROGRAM_TARGET
 
 
-def _find_call_motion_target(call: CommandCall, cwd: str | None) -> str | None:
+def _find_call_motion_target(call: CommandCall) -> str | None:
     """What a call writes motion into: a file it writes literal text to or edits in place, or a `codex` prompt."""
     program = os.path.basename(call.argv[0]) if call.argv else ""
-    files = [f"`{os.path.basename(path)}`" for path in _list_motion_files(call, program, cwd)]
+    files = [f"`{os.path.basename(path)}`" for path in _list_motion_files(call, program)]
 
     if files:
         return files[0]
@@ -557,7 +558,7 @@ def _find_call_motion_target(call: CommandCall, cwd: str | None) -> str | None:
         return None
 
 
-def _list_motion_files(call: CommandCall, program: str, cwd: str | None) -> list[str]:
+def _list_motion_files(call: CommandCall, program: str) -> list[str]:
     """The files that receive motion: echo and printf write their arguments, cat and tee their input.
 
     In-place editors count by their expression and the file they edit. Any
@@ -572,7 +573,7 @@ def _list_motion_files(call: CommandCall, program: str, cwd: str | None) -> list
     if literal is not None:
         return [path for path, kind in written if kind and is_motion_change(kind, "", literal)]
     elif program in IN_PLACE_EDITORS:
-        return [path for path, kind in written if kind and _is_in_place_motion(kind, arguments, path, call.cwd or cwd)]
+        return [path for path, kind in written if kind and _is_in_place_motion(kind, arguments, join_cwd(call, path))]
     else:
         return []
 
@@ -586,10 +587,9 @@ def _read_literal_output(call: CommandCall, program: str, arguments: str) -> str
         return None
 
 
-def _is_in_place_motion(kind: TextKind, expression: str, path: str, cwd: str | None) -> bool:
-    full_path = os.path.join(cwd, path) if cwd else path
-
-    return has_in_place_motion(kind, expression, _read_existing_text(full_path) or "")
+def _is_in_place_motion(kind: TextKind, expression: str, path: str) -> bool:
+    """A file in a folder only the run decides is read as one that holds nothing yet, never as the hook's own."""
+    return has_in_place_motion(kind, expression, _read_existing_text(path) or "")
 
 
 def _list_codex_prompts(call: CommandCall) -> list[str]:

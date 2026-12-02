@@ -14,7 +14,7 @@ This repository makes the user's rules and automatic checks apply the same way i
 
 Both role sessions run at the top level and work with the master by messages, since the app cannot move a session under another (2026-11-26); a move under the master, by the role-session replacement steps in `session-management`, is on hold during the structure trial, and a role's `(not main)` mark comes off once it has moved.
 
-Each role also owns the edits to a project's rules that its shared changes bring with them, and other fields get a role session when their work appears (user decision, 2026-11-19). The role sessions use this repository's original checkout as their folder, where they only coordinate and read, since the session hooks look for this list in the rules of the session's own repository; their task sessions make the changes, runs, analyses, and reviews, as `session-management` describes.
+Each role also owns the edits to a project's rules that its shared changes bring with them, and other fields get a role session when their work appears (user decision, 2026-11-19). The role sessions use this repository's original checkout as their folder, where they only coordinate, read, and do the small jobs `session-management` allows a role session, changing no file there, since the session hooks look for this list in the rules of the session's own repository; their task sessions make the changes, the runs beyond those small jobs, analyses, and reviews, as `session-management` describes.
 
 ## Where the two fields meet
 
