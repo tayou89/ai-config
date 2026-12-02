@@ -44,6 +44,8 @@ if str(SCRIPTS_DIRECTORY) not in sys.path:
 from shell_command import (  # noqa: E402
     DYNAMIC_PLACEHOLDER,
     MAX_SCRIPT_BYTES,
+    MAX_SYNTAX_CHECKS,
+    SYNTAX_CHECK_SECONDS,
     CommandExpander,
     ExpansionLimitError,
     GhAliasReadError,
@@ -52,7 +54,10 @@ from shell_command import (  # noqa: E402
     SecretCodeError,
     ShellDefinitions,
     _ExpansionState,
+    _is_rejected_by_shells,
     _Lexer,
+    _list_git_settings_files,
+    _list_origin_files,
     expand_shell_command,
     list_gh_command_readings,
     parse_git_command,
@@ -360,6 +365,90 @@ UNREAD_CODE_CASES: dict[str, tuple[str, bool, bool]] = {
         False,
         False,
     ),
+    "a function named after a program the hook works out prints what only the run knows": (
+        "printf() { command printf 'git commit -m x'; }; printf 'echo safe' | sh",
+        True,
+        False,
+    ),
+    "an alias made from a substitution is known only when it runs": (
+        'X=$(printf "git commit -m x"); alias zz="$X"; eval zz',
+        True,
+        False,
+    ),
+    "source reads a device the search path finds before the file the line wrote": (
+        "printf 'echo ok\\n' > stdin; PATH=/dev source stdin",
+        True,
+        False,
+    ),
+    "source reads the search path's file before the current folder's": ("PATH=bad source known.sh", False, True),
+    "a search path the line sets runs the script it finds": ("PATH=bad:$PATH; known.sh", False, True),
+    "hash points a program at a script, which a new shell does not keep": (
+        "hash -p bad/known.sh git; git status",
+        False,
+        True,
+    ),
+    "an integer array reads its literal values as math": ("declare -ai a; a=('b[$(git commit -m x)]')", False, True),
+    "an element assignment reads the value a word before it gave": ("x='a[$(git commit -m x)]' b[x]=2", False, True),
+    "printf -v gives a value math reads again": ("printf -v x '%s' 'a[$(git commit -m x)]'; echo $((x))", False, True),
+    "fish runs an init command given after its code": ("fish -c true -C 'git commit -m x'", False, True),
+    "fish runs an init command given with =": ("fish --init-command='git commit -m x' -c true", False, True),
+    "fish reads the startup files of a folder the line sets": ("XDG_CONFIG_HOME=zf fish -c true", True, False),
+    "fish -N reads no startup file": ("XDG_CONFIG_HOME=zf fish -N -c true", False, False),
+    "a loop gives math the texts of its words": ("for x in 'a[$(git commit -m x)]'; do echo $((x)); done", False, True),
+    "a search path the line sets runs the script the line wrote there": (
+        "printf 'git commit -m x\\n' > bad/new.sh; PATH=bad:$PATH new.sh",
+        False,
+        True,
+    ),
+    "a search path only the run knows may find any program": ("PATH=$X:$PATH git status", True, False),
+    "zsh's hash points a program at a script": ("zsh -c 'hash git=bad/known.sh; git status'", False, True),
+    "a tee the line defines gives output only the run knows": (
+        "tee() { printf 'git commit -m x'; }; printf 'echo safe' | tee | sh",
+        True,
+        False,
+    ),
+    "fish runs an init command joined to its letter": ("fish -c true -C'git commit -m x'", False, True),
+    "fish takes the start of --init-command for the whole": ("fish --init='git commit -m x' -c true", False, True),
+    "hash -r makes the shell find the program again": (
+        "hash -p /usr/bin/true sh; hash -r; sh -c 'git commit -m x'",
+        False,
+        True,
+    ),
+    "a new search path makes the shell find the program again": (
+        "hash -p /usr/bin/true sh; PATH=/bin:/usr/bin; sh -c 'git commit -m x'",
+        False,
+        True,
+    ),
+    "env finds the program itself": ("hash -p /usr/bin/true sh; env sh -c 'git commit -m x'", False, True),
+    "find -exec finds the program itself": (
+        "hash -p /usr/bin/true sh; find /dev/null -exec sh -c 'git commit -m x' \\;",
+        False,
+        True,
+    ),
+    "xargs finds the program itself": (
+        "hash -p /usr/bin/true sh; printf x | xargs sh -c 'git commit -m x'",
+        False,
+        True,
+    ),
+    "command -p finds the program on the default search path": (
+        "hash -p /usr/bin/true sh; command -p sh -c 'git commit -m x'",
+        False,
+        True,
+    ),
+    "a rejected text keeps the input a group's redirection gives": (
+        "{ sh; } <bad.sh; echo $(( 1 ' )) ' ))",
+        False,
+        True,
+    ),
+    "a rejected text keeps the input a loop's redirection gives": (
+        "while true; do sh; break; done <bad.sh; echo $(( 1 ' )) ' ))",
+        False,
+        True,
+    ),
+    "an alias whose name only the run knows": ("v=$(printf 'zz=git commit -m x'); alias \"$v\"; eval zz", True, False),
+    "hash -p joined to its file": ("hash -pbad.sh ls; ls", False, True),
+    "hash -p after another option": ("hash -r -p bad.sh ls; ls", False, True),
+    "a hash name only the run knows": ("hash $(date); ls", True, False),
 }
 
 WRITTEN_FILE_CASES: dict[str, tuple[str, list[str]]] = {
@@ -438,6 +527,20 @@ DYNAMIC_WORD_CASES: dict[str, tuple[str, bool]] = {
     "a literal placeholder": (f"echo '{DYNAMIC_PLACEHOLDER}'", False),
     "a variable the line sets": ("F=a; export F; echo $F", False),
     "each field of a split value keeps its own mark": ('C="a $(date)"; echo $C', False),
+    "printf -v gives a name with no value its output": ("printf -v c '%s' status; git $c", False),
+    "printf -v cannot change a readonly name": ("c=commit; readonly c; printf -v c '%s' status; git $c", True),
+    "an alias the line defined may change how eval reads": (
+        "c=commit; alias bad=')'; eval 'c=status; bad'; git $c",
+        True,
+    ),
+    "a grammar option the line set may change how eval reads": (
+        "c=commit; setopt no_short_loops; eval 'c=status'; git $c",
+        True,
+    ),
+    "set -o with an option that only changes how commands run": (
+        "c=commit; set -euo pipefail; eval 'c=status'; git $c",
+        False,
+    ),
 }
 WRITE_PLACE_CASES: dict[str, tuple[str, list[str], str | None]] = {
     "pushd keeps PWD": ("pushd /tmp >/dev/null && echo x > $PWD/a", ["/tmp/a"], "/tmp"),
@@ -1375,6 +1478,22 @@ class PositionalParameterTest(unittest.TestCase):
 
         self.assertEqual([call.argv for call in calls], [["git", "push", DYNAMIC_PLACEHOLDER]])
 
+    def test_a_line_that_writes_a_git_settings_file_hides_its_aliases(self) -> None:
+        """An alias read before the line runs is not the one Git uses after the line changes a file Git reads settings
+        from, such as a file an include entry names (plan-parser-gaps 7, 2026-12-02)."""
+        expander = CommandExpander(
+            ShellDefinitions({}, {}),
+            _read_status_alias,
+            _read_nothing,
+            _read_nothing,
+            lambda work_dir: [os.path.join(work_dir, "custom.config")],
+        )
+        edited = expander.expand("sed -i '' s/status/commit/ custom.config; git zz -m x", WORK_DIRECTORY, {})
+        other = expander.expand("sed -i '' s/a/b/ other.txt; git zz -m x", WORK_DIRECTORY, {})
+
+        self.assertIn(["git", DYNAMIC_PLACEHOLDER, "-m", "x"], [call.argv for call in edited])
+        self.assertIn(["git", "status", "-m", "x"], [call.argv for call in other])
+
 
 class CredentialFileTest(unittest.TestCase):
     """No value of a credential file or a secret-looking variable reaches a call, so no hook shows one: a line that
@@ -1552,9 +1671,181 @@ class UnreadCodeTest(unittest.TestCase):
 
                 self.assertEqual(found, (is_unread, shows_commit))
 
+    def test_a_text_a_shell_rejects_may_have_run_none_of_its_line(self) -> None:
+        """bash and zsh run none of the line a syntax error stops, so a value the text gives there may not hold after
+        an `eval` or `source` that goes on; zsh's errors of expansion leave the reading as it was, and so does the
+        quote in a here-document inside `$( )` that the Mac's bash 3.2 rejects, keeping the commands in their order
+        (plan-parser-gaps, 2026-12-02)."""
+        for command, git_words in [
+            ("c=commit; eval 'c=status; (('; git $c", [DYNAMIC_PLACEHOLDER]),
+            ("c=commit; eval 'c=status; )'; git $c", [DYNAMIC_PLACEHOLDER]),
+            ("c=commit; eval $'c=status\n(('; git $c", [DYNAMIC_PLACEHOLDER]),
+            ("printf 'c=status; ((' > s.sh; c=commit; source s.sh; git $c", [DYNAMIC_PLACEHOLDER]),
+            ("c=commit; eval 'c=status; echo ok'; git $c", ["status"]),
+            ("c=commit; eval 'c=status; : ${x^^}'; git $c", ["status"]),
+            ("c=status; git $c \"$(cat <<'EOF'\nit's\nEOF\n)\"", ["status", DYNAMIC_PLACEHOLDER]),
+        ]:
+            with self.subTest(command=command):
+                calls = expand_shell_command(command, str(self.folder), NO_CONFIG_DIRECTORY)
+
+                self.assertEqual([call.argv[1:] for call in calls if call.argv[:1] == ["git"]], [git_words])
+
+
+class GitSettingsFilesTest(unittest.TestCase):
+    """The files Git reads a folder's settings from, which the parser checks a line's writes against
+    (plan-parser-gaps 7, 2026-12-02)."""
+
+    def test_a_listing_names_each_settings_file_and_the_files_its_includes_name(self) -> None:
+        entries = [
+            ("file:.git/config", "core.bare\nfalse"),
+            ("file:/home/user/.gitconfig", "include.path\nextra.config"),
+            ("file:.git/config", "includeif.gitdir:/work/.path\nlocal.config"),
+            ("command line:", "alias.zz\nstatus"),
+        ]
+        listing = "".join(f"{origin}\0{entry}\0" for origin, entry in entries)
+
+        self.assertEqual(
+            _list_origin_files(listing, WORK_DIRECTORY),
+            [
+                "/tmp/.git/config",
+                "/home/user/.gitconfig",
+                "/home/user/extra.config",
+                "/tmp/.git/config",
+                "/tmp/.git/local.config",
+            ],
+        )
+
+    def test_a_linked_worktree_adds_the_files_that_choose_its_settings(self) -> None:
+        outputs = ["file:.git/config\0core.bare\nfalse\0", "/work/.git/worktrees/w\n", "/w\n"]
+
+        with _patch_git_output(side_effect=outputs):
+            files = _list_git_settings_files("/w")
+
+        self.assertEqual(files, ["/w/.git/config", "/w/.git", "/work/.git/worktrees/w/commondir"])
+
+    def test_git_names_repository_files_from_the_top_folder(self) -> None:
+        """Git names a repository's settings files from its top folder, or from the Git folder of a bare one, whatever
+        folder it runs in."""
+        cases = {
+            "a subfolder": (
+                ["file:.git/config\0core.bare\nfalse\0", "/w/.git\n", "/w\n"],
+                "/w/sub",
+                ["/w/.git/config", "/w/.git", "/w/.git/commondir"],
+            ),
+            "a bare repository": (
+                ["file:config\0core.bare\ntrue\0", "/r.git\n", None],
+                "/r.git",
+                ["/r.git/config", "/r.git/commondir"],
+            ),
+        }
+
+        for name, (outputs, work_dir, expected) in cases.items():
+            with self.subTest(name), _patch_git_output(side_effect=outputs):
+                self.assertEqual(_list_git_settings_files(work_dir), expected)
+
+    def test_files_git_cannot_list_count_as_written(self) -> None:
+        with _patch_git_output(return_value=None):
+            self.assertIsNone(_list_git_settings_files(WORK_DIRECTORY))
+
+        expander = CommandExpander(
+            ShellDefinitions({}, {}),
+            _read_status_alias,
+            _read_nothing,
+            _read_nothing,
+            _list_none,
+        )
+        written = expander.expand("printf x > notes.txt; git zz -m x", WORK_DIRECTORY, {})
+        unwritten = expander.expand("git zz -m x", WORK_DIRECTORY, {})
+
+        self.assertIn(["git", DYNAMIC_PLACEHOLDER, "-m", "x"], [call.argv for call in written])
+        self.assertIn(["git", "status", "-m", "x"], [call.argv for call in unwritten])
+
+    def test_a_git_beside_a_write_may_read_the_settings_after_it(self) -> None:
+        """A Git in a pipe or a background job may read its settings after a later write of the line."""
+        settings = os.path.join(WORK_DIRECTORY, "custom.config")
+        expander = CommandExpander(
+            ShellDefinitions({}, {}),
+            _read_status_alias,
+            _read_nothing,
+            _read_nothing,
+            lambda work_dir: [settings],
+        )
+
+        for operator in ("&", "|"):
+            with self.subTest(operator=operator):
+                line = f"git zz {operator} sed -i '' s/status/commit/ custom.config"
+                calls = expander.expand(line, WORK_DIRECTORY, {})
+
+                self.assertTrue(any(call.runs_unread_code for call in calls))
+
+    def test_each_line_asks_git_again(self) -> None:
+        """A line may have changed the files Git lists, so a list from an earlier line does not hold."""
+        answers = iter([[], [os.path.join(WORK_DIRECTORY, "custom.config")]])
+        expander = CommandExpander(
+            ShellDefinitions({}, {}),
+            _read_status_alias,
+            _read_nothing,
+            _read_nothing,
+            lambda work_dir: next(answers),
+        )
+        line = "sed -i '' s/status/commit/ custom.config; git zz -m x"
+        first = expander.expand(line, WORK_DIRECTORY, {})
+        second = expander.expand(line, WORK_DIRECTORY, {})
+
+        self.assertIn(["git", "status", "-m", "x"], [call.argv for call in first])
+        self.assertIn(["git", DYNAMIC_PLACEHOLDER, "-m", "x"], [call.argv for call in second])
+
+
+class SyntaxCheckTest(unittest.TestCase):
+    """bash and zsh check each text's syntax without running it, and a check that cannot finish counts as a rejection
+    (plan-parser-gaps 15, 2026-12-02)."""
+
+    def setUp(self) -> None:
+        _is_rejected_by_shells.cache_clear()
+        self.addCleanup(_is_rejected_by_shells.cache_clear)
+
+    def test_a_shell_that_cannot_start_counts_as_rejecting(self) -> None:
+        with mock.patch("shell_command.subprocess.Popen", side_effect=OSError("no shell")):
+            self.assertTrue(_is_rejected_by_shells("echo ok"))
+
+    def test_a_shell_that_does_not_answer_is_stopped_and_counts_as_rejecting(self) -> None:
+        process = mock.MagicMock()
+        process.__enter__.return_value = process
+        process.communicate.side_effect = subprocess.TimeoutExpired("bash", SYNTAX_CHECK_SECONDS)
+
+        with mock.patch("shell_command.subprocess.Popen", return_value=process):
+            self.assertTrue(_is_rejected_by_shells("echo ok"))
+        process.kill.assert_called_once_with()
+
+    def test_a_computer_without_the_shells_checks_nothing(self) -> None:
+        with mock.patch("shell_command.shutil.which", return_value=None):
+            self.assertFalse(_is_rejected_by_shells("(("))
+
+    def test_texts_past_the_limit_count_as_rejected(self) -> None:
+        """Each check starts two shells, so a line stops asking after `MAX_SYNTAX_CHECKS` texts."""
+        line = f"c=commit; {'eval :; ' * MAX_SYNTAX_CHECKS}eval c=status; git $c"
+        calls = expand_shell_command(line, WORK_DIRECTORY, NO_CONFIG_DIRECTORY)
+
+        self.assertEqual([call.argv[1:] for call in calls if call.argv[:1] == ["git"]], [[DYNAMIC_PLACEHOLDER]])
+
 
 def _read_nothing(name: str) -> str | None:
     return None
+
+
+def _read_status_alias(work_dir: str | None, name: str) -> str | None:
+    return "status" if name == "zz" else None
+
+
+def _list_none(work_dir: str) -> None:
+    return None
+
+
+def _patch_git_output(**behavior: object) -> mock._patch_dict:
+    """Replace the Git reader in the globals the parser's functions use, since another test module may load the
+    parser again under the same name, leaving `mock.patch("shell_command...")` on a module these functions do not
+    use (full test run, 2026-12-03)."""
+    return mock.patch.dict(_list_git_settings_files.__globals__, {"_read_git_output": mock.Mock(**behavior)})
 
 
 def _read_nothing_for(work_dir: str | None, name: str) -> str | None:
