@@ -109,6 +109,22 @@ SNAPSHOT_LIMIT = 5
 _SUBSHELL_NUMBERS = itertools.count(1)
 _NESTING_NUMBERS = itertools.count(1)
 WORD_BREAK_CHARACTERS = frozenset(" \t\n;&|()")
+GLOB_ALTERNATIVE = "|"
+GLOB_WORD_ENDS = frozenset(";&")
+GLOB_QUALIFIER_CODE_CHARACTERS = frozenset("e+$`")
+GLOB_FLAGS_START = "#"
+EXPLICIT_QUALIFIERS_START = "#q"
+GROUP_DEPTH_CHANGES = {"(": 1, ")": -1}
+PROCESS_SUBSTITUTION_STARTS = ("<(", ">(")
+ZSH_PROCESS_SUBSTITUTION_START = "=("
+DOLLAR_GLOB_SUBST_PATTERN = re.compile(r"\$[\^=~]*~")
+PARAMETER_GLOB_SUBST_PATTERN = re.compile(r"(?:\([^)]*\))?[\^=~]*~")
+PARAMETER_FLAGS_PATTERN = re.compile(r"[\^=~#]*\([^)]*\)")
+GLOB_SUBST_OPTION = "globsubst"
+OPTION_SETTING_COMMANDS = frozenset({"setopt", "unsetopt", "emulate"})
+OPTION_PATTERN_CHARACTERS = frozenset("*?[")
+TIME_WORD = "time"
+REPEAT_WORD = "repeat"
 OPERATORS = (";;&", ";;", ";&", "&&", "||", "|&", "|", "&", ";")
 PIPE_OPERATORS = frozenset({"|", "|&"})
 REDIRECTION_PATTERN = re.compile(r"&>>|&>|\d*(?:<<<|<<-|<<|<>|<&|>&|>>|>\||<|>)")
@@ -210,6 +226,7 @@ CONDITIONAL_WORD_LIMIT = 10_000
 ARM_END = ";;"
 CONDITION_LOOP_WORDS = frozenset({"while", "until"})
 LIST_LOOP_WORDS = frozenset({"for", "select"})
+SHORT_LOOP_WORDS = LIST_LOOP_WORDS | {"foreach"}
 STRUCTURE_WORDS = CONDITION_LOOP_WORDS | {
     IF_WORD,
     THEN_WORD,
@@ -267,6 +284,7 @@ ARITHMETIC_COMMAND_PREFIXES = frozenset({("for",), ("time",)})
 SUBSCRIPT_OPEN = "["
 LIST_SUBSCRIPTS = (POSITIONAL_ALL, POSITIONAL_JOINED)
 SUBSCRIPT_START_PATTERN = re.compile(r"(?<![A-Za-z0-9_])[A-Za-z_][A-Za-z0-9_]*\[")
+QUALIFIER_SUBSCRIPT_START_PATTERN = re.compile(re.escape(SUBSCRIPT_OPEN))
 SUBSCRIPTED_NAME_PATTERN = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*\[")
 ELEMENT_ASSIGNMENT_OPERATOR_PATTERN = re.compile(r"\+?=")
 MATH_ASSIGNED_NAME_PATTERN = re.compile(
@@ -960,7 +978,8 @@ class SimpleCommand:
     command runs, and `reexpanded_names` the names whose values zsh's `${(e)name}` expands again. `array_values` holds
     the values each `name=(...)` gives an array, and whether `+=` adds them to those it has, and `subshell_inputs` the
     commands around each `( )` it runs in: the part of a pipe before the `(`, and the command holding the
-    redirections after the `)`, which `closes_subshell` marks."""
+    redirections after the `)`, which `closes_subshell` marks. `hides_code` marks code the hook cannot read ahead,
+    such as what the qualifiers of a glob run."""
 
     words: list[Word] = field(default_factory=list)
     heredocs: list[Word] = field(default_factory=list)
@@ -981,6 +1000,7 @@ class SimpleCommand:
     in_background: bool = False
     array_values: list[tuple[str, list[Word], bool]] = field(default_factory=list)
     closes_subshell: bool = False
+    hides_code: bool = False
     subshell_inputs: dict[int, tuple[SimpleCommand | None, SimpleCommand]] = field(
         default_factory=dict,
         compare=False,
@@ -1531,7 +1551,8 @@ class _PositionalParameters:
 class _ShellStartup:
     """What decides the startup files a shell runs before its code, read from its options in order: `-i` and `-l`,
     bash's `--posix`, `--norc`, `--noprofile`, and the file `--rcfile` or `--init-file` names, and zsh's `-f`, with
-    the same settings as `-o` names and long options (checked in bash 3.2, zsh 5.9, and ksh93, 2026-12-02)."""
+    the same settings as `-o` names and long options (checked in bash 3.2, zsh 5.9, and ksh93, 2026-12-02); also
+    zsh's `glob_subst`, which reads values as globs whose qualifiers may run code (checked in zsh 5.9, 2026-12-03)."""
 
     interactive: bool = False
     login: bool = False
@@ -1540,6 +1561,7 @@ class _ShellStartup:
     no_rc: bool = False
     no_profile: bool = False
     no_config: bool = False
+    glob_subst: bool = False
     named: list[_Argument] = field(default_factory=list)
 
     def read_option(self, option: str, named: str, value: list[_Argument]) -> None:
@@ -1581,6 +1603,8 @@ class _ShellStartup:
             self.interactive = setting
         elif base == POSIX_OPTION:
             self.posix = setting
+        elif base == GLOB_SUBST_OPTION:
+            self.glob_subst = setting
 
 
 @dataclass
@@ -2201,6 +2225,20 @@ class _Lexer:
         self._finish(SimpleCommand())
         return self._commands
 
+    def scan_glob_text(self) -> list[SimpleCommand]:
+        """The commands a text zsh reads as one unquoted glob runs, blanks in it included, as the inside of an unquoted
+        `${ }`: its substitutions, the code the qualifiers of its globs run, and a command without words holding the
+        math and the names to expand again it reads."""
+        while self._index < len(self._text):
+            if self._is_at_glob_group():
+                self._read_glob_group()
+            elif self._is_word_break():
+                self._index += 1
+            else:
+                self._read_word()
+        self._finish(SimpleCommand())
+        return self._commands
+
     def _parse_sequence(self, terminator: str) -> None:
         current = SimpleCommand()
 
@@ -2242,11 +2280,16 @@ class _Lexer:
             return current
         elif self._is_at_conditional_open(current) and self._read_conditional(current):
             return current
+        elif character == "(" and _is_at_loop_list(current.words):
+            return self._read_loop_list(current)
         elif character == "(" and self._is_at_function_header(current):
             self._index = self._text.index(")", self._index) + 1
             current.forgets_positional = True
             self._finish(current)
             return SimpleCommand()
+        elif character == "(" and self._is_at_glob_word(current):
+            current.words.append(self._read_glob_groups(Word("", False, "")))
+            return current
         elif character == "(":
             self._index += 1
             self._finish(current)
@@ -2267,6 +2310,8 @@ class _Lexer:
             return self._read_function_definition(current)
         else:
             current.words.append(self._read_word())
+            if self._is_glob_joinable(current):
+                current.words[-1] = self._read_glob_groups(current.words[-1])
             self._note_case_word(current)
             return current
 
@@ -2499,6 +2544,107 @@ class _Lexer:
 
         return name is not None and bool(FUNCTION_HEADER_PATTERN.match(self._text, self._index))
 
+    def _is_at_glob_group(self) -> bool:
+        """A `(` right where the reading stands that holds something, as an empty `()` ends the name of a function."""
+        return self._text.startswith("(", self._index) and not FUNCTION_HEADER_PATTERN.match(self._text, self._index)
+
+    def _is_at_glob_word(self, current: SimpleCommand) -> bool:
+        """A `(` among the words of a command starts a glob in zsh, as in `ls (a|b)*` or `git (x)(N) push`, which runs
+        `git push` where no name matches, and an error in bash, while one where a command starts opens a subshell
+        (checked in zsh 5.9 and bash 3.2, 2026-12-03)."""
+        return not _is_command_start(current.words) and self._is_at_glob_group()
+
+    def _is_glob_joinable(self, current: SimpleCommand) -> bool:
+        """Whether `( )` groups right after the word just read join it as a glob: not after reserved words, the name an
+        array's values follow, or a word math starts after, as in `for((`."""
+        is_math = self._text.startswith(ARITHMETIC_OPEN, self._index) and _is_arithmetic_start(current)
+        is_reserved = _count_reserved_words(current.words) == len(current.words)
+
+        return not is_reserved and not is_math and not self._is_at_array_value(current)
+
+    def _read_glob_groups(self, word: Word) -> Word:
+        """Read the `( )` groups right after a word and the text joined to them, which zsh reads as one glob, whose
+        names only the run knows, and bash as an error (checked in zsh 5.9 and bash 3.2, 2026-12-03). The text of each
+        group outside its substitutions is also read as commands, as fish runs a `( )` and the hook read it as a
+        subshell before, so no command read before is lost."""
+        while self._is_at_glob_group():
+            plain = self._read_glob_group()
+
+            self._add_subshell_commands(self._make_inner_lexer(plain).parse())
+            if not self._is_at_glob_group():
+                word = self._join_glob_text(dataclasses.replace(word, text=word.text + UNKNOWN_MARK, open_count=True))
+        return word
+
+    def _join_glob_text(self, word: Word) -> Word:
+        """zsh keeps the text right after a glob's `( )` groups in the same word, as in `q(x)y`."""
+        if self._index < len(self._text) and not self._is_word_break():
+            following = self._read_word()
+
+            return dataclasses.replace(following, text=word.text + following.text, unquoted_prefix="", open_count=True)
+        else:
+            return word
+
+    def _read_glob_group(self) -> str:
+        """Read the `( )` group of a glob that starts where the reading stands, and return its text with each
+        substitution as a value only the run knows. zsh runs code for each name where an `e` or `+` stands in a group
+        of qualifiers, and reads the qualifiers after the substitutions in them, which may give such a letter (checked
+        in zsh 5.9, 2026-12-03), so either is code the hook cannot read ahead; it reads each subscript of the
+        qualifiers as math."""
+        start = self._index + 1
+
+        self._index = start
+        plain, holds_pattern = self._walk_glob_group()
+        group = self._text[start : self._index]
+        qualifiers = _find_qualifiers(group, holds_pattern)
+
+        if self._text.startswith(")", self._index):
+            self._index += 1
+        self._math_texts.extend(_find_qualifier_subscripts(qualifiers))
+        if not GLOB_QUALIFIER_CODE_CHARACTERS.isdisjoint(qualifiers):
+            self._add_hidden_code(f"({group})")
+        return plain
+
+    def _walk_glob_group(self) -> tuple[str, bool]:
+        """Read a group of a glob up to its `)` with the lexer's own readers, as zsh reads it: blanks, line breaks, `|`,
+        `<`, and `>` stay in the word, a `;` or `&` ends it even inside the group, and the substitutions in it run,
+        `<( )` and `>( )` too (checked in zsh 5.9, 2026-12-03). Returns its text with each substitution as a value only
+        the run knows, and whether it holds a `|` or an inner group, which make zsh read it as a pattern."""
+        plain: list[str] = []
+        depth = 0
+        holds_pattern = False
+
+        while self._index < len(self._text) and self._text[self._index] not in GLOB_WORD_ENDS:
+            character = self._text[self._index]
+            start = self._index
+
+            if character == ")" and depth == 0:
+                break
+            elif character == "\\":
+                self._index += 2
+            elif character == "'":
+                self._read_single_quoted()
+            elif character == '"':
+                self._index += 1
+                self._read_double_quoted('"')
+            elif character == "`":
+                self._read_backtick()
+            elif character == "$":
+                self._read_dollar(False)
+            elif self._is_process_substitution():
+                self._read_process_substitution()
+            else:
+                depth += GROUP_DEPTH_CHANGES.get(character, 0)
+                holds_pattern = holds_pattern or character == "(" or (character == GLOB_ALTERNATIVE and depth == 0)
+                self._index += 1
+            piece = self._text[start : self._index]
+
+            plain.append(UNKNOWN_MARK if _is_substituted(piece) else piece)
+        return "".join(plain), holds_pattern
+
+    def _add_hidden_code(self, text: str) -> None:
+        """Code the hook cannot read ahead, as a command of its own among those the line runs."""
+        self._add_subshell_commands([SimpleCommand(words=[Word(text, True, "")], hides_code=True)])
+
     def _is_at_reserved_brace(self, current: SimpleCommand, brace: str) -> bool:
         """`{` and `}` are reserved words only where a command starts, which is also right after another reserved
         word such as `then` or `fi`."""
@@ -2584,10 +2730,13 @@ class _Lexer:
             self._index += 1
         has_target = self._index < len(self._text) and not self._is_word_break()
         target = self._read_word() if has_target else Word("", False, "")
+
         if operator in HEREDOC_OPERATORS:
             pending = _PendingHeredoc(restore_marks(target.text), operator == "<<-", not target.quoted, current)
             self._pending_heredocs.append(pending)
-        elif operator == HERE_STRING_OPERATOR:
+        else:
+            target = self._read_glob_groups(target)
+        if operator == HERE_STRING_OPERATOR:
             current.here_strings.append(target)
         if operator in FILE_WRITE_OPERATORS or operator in STANDARD_INPUT_OPERATORS:
             current.redirections.append(_FileRedirection(operator, target, descriptor))
@@ -2663,7 +2812,7 @@ class _Lexer:
                 quoted = quoted or is_quoted
                 literal = False
                 self._open_count = self._open_count or (not is_quoted and _opens_field_count(text))
-            elif character in "<>":
+            elif character in "<>" or self._is_at_zsh_process_substitution(start):
                 parts.append(self._read_process_substitution())
                 literal = False
             else:
@@ -2677,6 +2826,11 @@ class _Lexer:
         if self._index == start:
             self._index += 1
         return Word("".join(parts), quoted, "".join(prefix), open_count)
+
+    def _is_at_zsh_process_substitution(self, word_start: int) -> bool:
+        """zsh runs `=( )` that starts a word as a process substitution, as in `cat =(cmd)`, which bash rejects (checked
+        in zsh 5.9 and bash 3.2, 2026-12-03)."""
+        return self._index == word_start and self._text.startswith(ZSH_PROCESS_SUBSTITUTION_START, self._index)
 
     def _read_single_quoted(self) -> str:
         end = self._text.find("'", self._index + 1)
@@ -2710,8 +2864,13 @@ class _Lexer:
         return "".join(parts)
 
     def _read_dollar(self, inside_double_quotes: bool) -> tuple[str, bool]:
+        """Read a `$` form; outside double quotes, zsh's `$~name` reads the value as a glob, whose qualifiers may run
+        code only the run knows (checked in zsh 5.9, 2026-12-03)."""
         following = self._text[self._index + 1:self._index + 2]
+        glob_subst_match = None if inside_double_quotes else DOLLAR_GLOB_SUBST_PATTERN.match(self._text, self._index)
 
+        if glob_subst_match:
+            self._add_hidden_code(glob_subst_match.group())
         if following == "'" and not inside_double_quotes:
             return self._read_ansi_c_quoted(), True
         elif following == '"' and not inside_double_quotes:
@@ -2803,8 +2962,24 @@ class _Lexer:
             self._open_count = self._open_count or POSITIONAL_ALL in inner
             self._math_texts.extend(_find_parameter_math(inner))
             self._reexpanded_names.extend(_find_reexpanded_names(inner))
-            self._add_subshell_commands(self._make_inner_lexer(inner).scan_substitutions())
+            self._read_parameter_body(inner, inside_double_quotes)
             return UNKNOWN_MARK
+
+    def _read_parameter_body(self, inner: str, inside_double_quotes: bool) -> None:
+        """The commands the inside of a `${ }` runs: its substitutions and, outside double quotes, the code the
+        qualifiers of a glob in it run, as zsh reads the value after `-` or `+` and a nested `${ }` as a glob there
+        and `${~name}` reads the value as one (checked in zsh 5.9, 2026-12-03); the flags in `( )` that start it are
+        no glob."""
+        if inside_double_quotes:
+            self._add_subshell_commands(self._make_inner_lexer(inner).scan_substitutions())
+        else:
+            flags = PARAMETER_FLAGS_PATTERN.match(inner)
+            rest_start = flags.end() if flags else 0
+
+            if PARAMETER_GLOB_SUBST_PATTERN.match(inner):
+                self._add_hidden_code(f"${{{inner}}}")
+            self._add_subshell_commands(self._make_inner_lexer(inner[:rest_start]).scan_substitutions())
+            self._add_subshell_commands(self._make_inner_lexer(inner[rest_start:]).scan_glob_text())
 
     def _find_parameter_end(self, start: int, inside_double_quotes: bool) -> int:
         """Where the `}` ending a `${` is, from the position after it. Both shells skip escaped characters, double
@@ -2977,20 +3152,37 @@ class _Lexer:
         and the values for the math that reads the array's elements again; the hook does not follow which element
         holds which value, so the name's own value is known only when the line runs (review of the plan,
         2026-12-01)."""
-        values: list[Word] = []
+        values = self._read_list_words()
+        name = current.words[-1]
+
+        current.words[-1] = dataclasses.replace(name, text=f"{name.text}{UNKNOWN_MARK}{OPEN_COUNT_MARK}")
+        current.array_values.append((name.text.rstrip("+="), values, name.text.endswith("+=")))
+
+    def _read_list_words(self) -> list[Word]:
+        """The words of a `( )` list up to its `)`, each a glob, past comments, as an array's values or the list of
+        zsh's short loop."""
+        words: list[Word] = []
 
         self._index += 1
         while self._index < len(self._text) and self._text[self._index] != ")":
             if self._text[self._index] == "#":
                 self._skip_comment()
+            elif self._is_at_glob_group():
+                words.append(self._read_glob_groups(Word("", False, "")))
             elif self._is_word_break():
                 self._index += 1
             else:
-                values.append(self._read_word())
+                words.append(self._read_glob_groups(self._read_word()))
         self._index += 1
-        name = current.words[-1]
-        current.words[-1] = dataclasses.replace(name, text=f"{name.text}{UNKNOWN_MARK}{OPEN_COUNT_MARK}")
-        current.array_values.append((name.text.rstrip("+="), values, name.text.endswith("+=")))
+        return words
+
+    def _read_loop_list(self, current: SimpleCommand) -> SimpleCommand:
+        """zsh's `for name (words) cmd`, `foreach name (words) ... end`, and `select name (words) cmd` take the words
+        in the `( )` as the loop's list, as `in words;` does, and start the body right after the `)` (checked in zsh
+        5.9, 2026-12-03)."""
+        current.words.extend(self._read_list_words())
+        self._finish(current)
+        return SimpleCommand()
 
     def _skip_comment(self) -> None:
         end = self._text.find("\n", self._index)
@@ -3536,6 +3728,8 @@ class CommandExpander:
             return self._define_function(command.function_definition, state)
         elif command.forgets_positional:
             return self._define_standing_function(command, state)
+        elif command.hides_code:
+            return self._expand_hidden_code(command, state)
         else:
             return self._expand_simple_command(command, state)
 
@@ -3548,6 +3742,17 @@ class CommandExpander:
 
         state.positional.forget()
         state.mark_last_word_unsure()
+        return self._make_unread_call(arguments, state)
+
+    def _expand_hidden_code(self, command: SimpleCommand, state: _ExpansionState) -> list[CommandCall]:
+        """Code the hook cannot read ahead: what a glob's `e` or `+` qualifier, or one a substitution gives, runs for
+        each name it finds, and the values zsh's `$~name` or `${~name}` reads as a glob; the replay of the 23,627
+        commands of the week before 2026-12-02 refused no line for it (2026-12-03)."""
+        arguments = [self._resolve_word(word, state) for word in command.words]
+
+        return self._make_unread_call(arguments, state)
+
+    def _make_unread_call(self, arguments: list[_Argument], state: _ExpansionState) -> list[CommandCall]:
         return [_mark_unread(self._make_call(arguments, [], state), True)]
 
     def _define_function(self, definition: _FunctionDefinition, state: _ExpansionState) -> list[CommandCall]:
@@ -3877,7 +4082,9 @@ class CommandExpander:
         elif PATH_SEPARATOR in name.text and not name.dynamic:
             return self._expand_script_program(name, arguments, assignments, stdin_texts, state)
         else:
-            return [self._make_call(arguments, assignments, state, stdin_texts)]
+            call = self._make_call(arguments, assignments, state, stdin_texts)
+
+            return [_mark_unread(call, _may_turn_on_glob_subst(base, arguments))]
 
     def _expand_script_program(
         self,
@@ -4415,7 +4622,7 @@ class CommandExpander:
             is_unread = any(text.dynamic for text in stdin_texts) or (state.unknown_arguments and not stdin_mode)
         init_calls, init_unread = self._expand_fish_init(arguments, child) if name == FISH_NAME else ([], False)
         return [
-            _mark_unread(call, is_unread or startup_unread or init_unread),
+            _mark_unread(call, is_unread or startup_unread or init_unread or startup.glob_subst),
             *startup_calls,
             *init_calls,
             *code_calls,
@@ -4532,7 +4739,8 @@ class CommandExpander:
     ) -> list[CommandCall]:
         """`set -- words` and `set word` replace the positional words; `set -e` and `set -o name` leave them; zsh's
         `set -A name words` and `set +A name words` set the array they name instead, whose value is then known only
-        when the line runs, and a name known only then may be any variable's."""
+        when the line runs, and a name known only then may be any variable's. `set -o globsubst` makes later values
+        globs whose qualifiers may run code only the run knows."""
         call = self._make_call(arguments, assignments, state, stdin_texts)
         options = read_set_options([argument.text for argument in arguments[1:]])
 
@@ -4540,7 +4748,7 @@ class CommandExpander:
             _forget_set_array(arguments[options.array_place + 1], state)
         elif options.operand_start < len(arguments) - 1:
             state.positional.forget()
-        return [call]
+        return [_mark_unread(call, _may_turn_on_glob_subst(SET_NAME, arguments))]
 
     def _expand_trap(
         self,
@@ -7375,14 +7583,20 @@ def _remove_command_substitutions(text: str) -> str:
 def _find_subscripts(text: str) -> list[str]:
     """The subscripts of the array elements a text names, as `x` in `a[x]`, the outermost ones only, each up to the
     `]` that closes it or the text's end."""
+    return _find_subscripts_after(text, SUBSCRIPT_START_PATTERN)
+
+
+def _find_subscripts_after(text: str, start_pattern: re.Pattern[str]) -> list[str]:
+    """The text after each match of `start_pattern`, which ends in a `[`, up to the `]` that closes it, past the
+    pairs inside it, or the text's end."""
     subscripts: list[str] = []
-    match = SUBSCRIPT_START_PATTERN.search(text)
+    match = start_pattern.search(text)
 
     while match is not None:
         end = _find_closing_bracket(text, match.end(), *MATH_BRACKETS)
 
         subscripts.append(text[match.end() : end])
-        match = SUBSCRIPT_START_PATTERN.search(text, end + 1)
+        match = start_pattern.search(text, end + 1)
     return subscripts
 
 
@@ -7398,6 +7612,59 @@ def _find_closing_bracket(text: str, start: int, opening: str, closing: str) -> 
             depth -= 1
         index += 1
     return index
+
+
+def _find_qualifiers(group: str, holds_pattern: bool) -> str:
+    """The qualifiers a group of a glob gives: all of `(#q…)`, none of a group of flags `(#…)` or of one holding a `|`
+    or an inner group, which zsh reads as a pattern, and all of any other group (zsh 5.9 documentation, checked
+    2026-12-03)."""
+    if group.startswith(EXPLICIT_QUALIFIERS_START):
+        return group[len(EXPLICIT_QUALIFIERS_START) :]
+    elif group.startswith(GLOB_FLAGS_START) or holds_pattern:
+        return ""
+    else:
+        return group
+
+
+def _is_substituted(piece: str) -> bool:
+    """Whether a piece of text the lexer read gives a value only the run knows: a substitution, a variable, or a
+    process substitution."""
+    return _has_expansion(piece) or piece.startswith(PROCESS_SUBSTITUTION_STARTS)
+
+
+def _is_command_start(words: list[Word]) -> bool:
+    """Whether a command starts after these words: none, reserved words such as `if` or `!`, `time` with the reserved
+    words after it, as in `time ! (cmd)`, and zsh's `repeat` with its count, as in `repeat 2 (cmd)` (checked in zsh
+    5.9, 2026-12-03)."""
+    texts = [None if word.quoted else word.text for word in words]
+    index = 0
+
+    while index < len(texts):
+        if texts[index] in COMMAND_START_WORDS or texts[index] == TIME_WORD:
+            index += 1
+        elif texts[index] == REPEAT_WORD and index + 1 < len(texts):
+            index += 2
+        else:
+            return False
+    return True
+
+
+def _is_at_loop_list(words: list[Word]) -> bool:
+    """Whether a `(` after these words holds the list of zsh's short loop: `for`, `foreach`, or `select` and the
+    names it sets."""
+    texts = [None if word.quoted else word.text for word in words[_count_reserved_words(words) :]]
+    names = texts[1:]
+
+    return bool(names) and texts[0] in SHORT_LOOP_WORDS and all(_is_name(text) and text != IN_WORD for text in names)
+
+
+def _is_name(text: str | None) -> bool:
+    return text is not None and NAME_PATTERN.fullmatch(text) is not None
+
+
+def _find_qualifier_subscripts(qualifiers: str) -> list[str]:
+    """The subscripts in the qualifiers of a glob, which zsh reads as math, as `1,$n` in `*(om[1,$n])`."""
+    return _find_subscripts_after(qualifiers, QUALIFIER_SUBSCRIPT_START_PATTERN)
 
 
 def _split_element_assignment(text: str) -> tuple[str, str, str] | None:
@@ -7483,6 +7750,24 @@ def _changes_grammar(base: str, arguments: list[_Argument]) -> bool:
     sets_grammar = base == SET_NAME and any(name not in RUNNING_SHELL_OPTIONS for name in named)
 
     return base in GRAMMAR_OPTION_COMMANDS or sets_grammar
+
+
+def _may_turn_on_glob_subst(base: str, arguments: list[_Argument]) -> bool:
+    """Whether a builtin may turn on zsh's `glob_subst`, which reads each value a later `$name` gives as a glob whose
+    qualifiers may run code (checked in zsh 5.9, 2026-12-03): `setopt`, `unsetopt`, or `emulate` with a word naming
+    the option either way, a pattern of names, or a word only the run knows, and `set` with such a name after `-o`."""
+    if base in OPTION_SETTING_COMMANDS:
+        words = arguments[1:]
+    elif base == SET_NAME:
+        places = read_set_options([argument.text for argument in arguments[1:]]).name_places
+        words = [arguments[place + 1] for place in places]
+    else:
+        words = []
+    return any(word.dynamic or _may_name_glob_subst(word.text) for word in words)
+
+
+def _may_name_glob_subst(text: str) -> bool:
+    return GLOB_SUBST_OPTION in _normalize_option_name(text) or not OPTION_PATTERN_CHARACTERS.isdisjoint(text)
 
 
 def _keep_earlier_value(earlier: _Argument | None, given: _Argument) -> _Argument:
