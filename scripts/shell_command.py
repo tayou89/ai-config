@@ -87,7 +87,9 @@ GIT_CONFIG_FOUND = 0
 GIT_CONFIG_NOT_FOUND = 1
 _HEREDOC_EXPANSION_MARKS = ("$", BACKTICK, "\\")
 VARIABLE_NAME_PATTERN = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
-LOOP_KEYWORDS = frozenset({"for", "select"})
+FOR_WORD = "for"
+SELECT_WORD = "select"
+LOOP_KEYWORDS = frozenset({FOR_WORD, SELECT_WORD})
 CURRENT_SHELL_PIPE_SHELLS = frozenset({"zsh", "ksh"})
 LAST_WORD_SHELLS = frozenset({"bash", "zsh"})
 GETOPTS_NAME = "getopts"
@@ -108,6 +110,7 @@ SNAPSHOT_FILE_PATTERN = "snapshot-*.sh"
 SNAPSHOT_LIMIT = 5
 _SUBSHELL_NUMBERS = itertools.count(1)
 _NESTING_NUMBERS = itertools.count(1)
+BLANK_CHARACTERS = " \t"
 WORD_BREAK_CHARACTERS = frozenset(" \t\n;&|()")
 GLOB_ALTERNATIVE = "|"
 GLOB_WORD_ENDS = frozenset(";&")
@@ -125,6 +128,9 @@ OPTION_SETTING_COMMANDS = frozenset({"setopt", "unsetopt", "emulate"})
 OPTION_PATTERN_CHARACTERS = frozenset("*?[")
 TIME_WORD = "time"
 REPEAT_WORD = "repeat"
+ALWAYS_WORD = "always"
+DASH_MODIFIER = "-"
+COMMAND_END_CHARACTERS = frozenset(";&|)")
 OPERATORS = (";;&", ";;", ";&", "&&", "||", "|&", "|", "&", ";")
 PIPE_OPERATORS = frozenset({"|", "|&"})
 REDIRECTION_PATTERN = re.compile(r"&>>|&>|\d*(?:<<<|<<-|<<|<>|<&|>&|>>|>\||<|>)")
@@ -201,6 +207,8 @@ CASE_HEADER_LENGTH = 3
 ESAC_WORD = "esac"
 GROUP_OPEN = "{"
 GROUP_CLOSE = "}"
+BASH_CASE_CLOSERS = {IN_WORD: ESAC_WORD}
+ZSH_CASE_CLOSERS = {**BASH_CASE_CLOSERS, GROUP_OPEN: GROUP_CLOSE}
 CONDITIONAL_OPEN = "[["
 CONDITIONAL_CLOSE = "]]"
 CONDITIONAL_OPERATORS = ("&&", "||", "(", ")", "|", "&", "<", ">")
@@ -225,8 +233,7 @@ CONDITIONAL_STOP = ";"
 CONDITIONAL_WORD_LIMIT = 10_000
 ARM_END = ";;"
 CONDITION_LOOP_WORDS = frozenset({"while", "until"})
-LIST_LOOP_WORDS = frozenset({"for", "select"})
-SHORT_LOOP_WORDS = LIST_LOOP_WORDS | {"foreach"}
+SHORT_LOOP_WORDS = LOOP_KEYWORDS | {"foreach"}
 STRUCTURE_WORDS = CONDITION_LOOP_WORDS | {
     IF_WORD,
     THEN_WORD,
@@ -239,7 +246,7 @@ STRUCTURE_WORDS = CONDITION_LOOP_WORDS | {
     GROUP_OPEN,
     GROUP_CLOSE,
 }
-HEADER_OPENERS = LIST_LOOP_WORDS | {CASE_WORD}
+HEADER_OPENERS = LOOP_KEYWORDS | {CASE_WORD}
 CASE_ARM_ENDS = frozenset({ARM_END, ";&", ";;&"})
 AND_OPERATOR = "&&"
 AND_OR_OPERATORS = frozenset({AND_OPERATOR, "||"})
@@ -262,8 +269,8 @@ LITERAL_DECLARATION_LETTERS = frozenset("rxg")
 LISTING_DECLARATION_LETTERS = frozenset("pfF")
 GLOBAL_DECLARATION_LETTER = "g"
 LOCAL_NAME = "local"
-CURRENT_SHELL_WRAPPERS = frozenset({"builtin", "command", "noglob", "nocorrect", "time"})
-FUNCTION_WRAPPERS = frozenset({"noglob", "nocorrect", "time"})
+CURRENT_SHELL_WRAPPERS = frozenset({"builtin", "command", "noglob", "nocorrect", TIME_WORD, DASH_MODIFIER})
+FUNCTION_WRAPPERS = frozenset({"noglob", "nocorrect", TIME_WORD, DASH_MODIFIER})
 LOOP_EXIT_NAMES = frozenset({"break", "continue"})
 RETURN_NAME = "return"
 REFERENCE_DECLARATION_LETTER = "n"
@@ -280,7 +287,6 @@ INTEGER_DECLARATION_NAMES = LOCAL_DECLARATION_NAMES - NUMBER_DECLARATION_NAMES
 ATTRIBUTE_REMOVAL_PREFIX = "+"
 DECLARATION_OPTION_PREFIXES = "-+"
 SUBSCRIPTED_NAME_SETTERS = INTEGER_DECLARATION_NAMES | {"export", "read", GETOPTS_NAME}
-ARITHMETIC_COMMAND_PREFIXES = frozenset({("for",), ("time",)})
 SUBSCRIPT_OPEN = "["
 LIST_SUBSCRIPTS = (POSITIONAL_ALL, POSITIONAL_JOINED)
 SUBSCRIPT_START_PATTERN = re.compile(r"(?<![A-Za-z0-9_])[A-Za-z_][A-Za-z0-9_]*\[")
@@ -382,6 +388,7 @@ RESERVED_LEADING_WORDS = frozenset({"if", "then", "elif", "else", "while", "unti
 RESERVED_CLOSING_WORDS = frozenset({"fi", "done", "esac", "}", "]]"})
 FUNCTION_KEYWORDS = frozenset({"function"})
 COMMAND_START_WORDS = RESERVED_LEADING_WORDS | RESERVED_CLOSING_WORDS
+TIMED_COMMAND_START_WORDS = COMMAND_START_WORDS | {TIME_WORD}
 OPTION_END = "--"
 SET_OPTION_END_WORDS = frozenset({OPTION_END, "-"})
 SET_OPTION_NAME_LETTER = "o"
@@ -398,11 +405,12 @@ CLAUDE_CODE_LINK = "~/.local/bin/claude"
 CLAUDE_CODE_VERSIONS = "~/.local/share/claude/versions"
 EMBEDDED_TOOLS = {"bfs": "find", "ugrep": "ugrep"}
 WRAPPER_OPTIONS_WITH_ARGUMENT = {
+    DASH_MODIFIER: frozenset(),
     "nohup": frozenset(),
     "builtin": frozenset(),
     "noglob": frozenset(),
     "nocorrect": frozenset(),
-    "time": frozenset(),
+    TIME_WORD: frozenset(),
     "unbuffer": frozenset(),
     "arch": frozenset(),
     "command": frozenset(),
@@ -979,7 +987,10 @@ class SimpleCommand:
     the values each `name=(...)` gives an array, and whether `+=` adds them to those it has, and `subshell_inputs` the
     commands around each `( )` it runs in: the part of a pipe before the `(`, and the command holding the
     redirections after the `)`, which `closes_subshell` marks. `hides_code` marks code the hook cannot read ahead,
-    such as what the qualifiers of a glob run."""
+    such as what the qualifiers of a glob run. `closes_compound` marks a command after which the next word starts a
+    command: one that ends with a `[[ ]]` test or the `(( ))` of a `for`, and in zsh one that ends with a `}`, as in
+    `if [[ -n $x ]] { git push }`, and zsh's `repeat` with its count, which `repeats_next` marks, as in
+    `repeat 2 git push` (checked in bash 3.2 and zsh 5.9, 2026-12-03)."""
 
     words: list[Word] = field(default_factory=list)
     heredocs: list[Word] = field(default_factory=list)
@@ -1001,6 +1012,8 @@ class SimpleCommand:
     array_values: list[tuple[str, list[Word], bool]] = field(default_factory=list)
     closes_subshell: bool = False
     hides_code: bool = False
+    closes_compound: bool = False
+    repeats_next: bool = False
     subshell_inputs: dict[int, tuple[SimpleCommand | None, SimpleCommand]] = field(
         default_factory=dict,
         compare=False,
@@ -1429,6 +1442,9 @@ class _ShellReading:
     bash_rules: bool = False
     differs: bool = False
 
+    def mark_difference(self) -> None:
+        self.differs = True
+
 
 @dataclass(frozen=True)
 class SetOptions:
@@ -1444,6 +1460,14 @@ class SetOptions:
 
 
 @dataclass(frozen=True)
+class _OpenCompound:
+    """A `{ }` group or a `case` a line has opened and not yet closed, with the word that closes it."""
+
+    closer: str
+    is_case: bool
+
+
+@dataclass(frozen=True)
 class _LexerMark:
     """Where a lexer stood before a reading it may take back."""
 
@@ -1451,7 +1475,7 @@ class _LexerMark:
     command_count: int
     pending_heredocs: list[_PendingHeredoc]
     open_count: bool
-    open_cases: int
+    open_compounds: tuple[_OpenCompound, ...]
     pattern_due: bool
     math_texts: tuple[str, ...]
     reexpanded_names: tuple[str, ...]
@@ -2044,7 +2068,7 @@ class _StructureReader:
             return token.command
         elif token.word in CONDITION_LOOP_WORDS:
             return self._read_loop([], token.command)
-        elif token.word in LIST_LOOP_WORDS:
+        elif token.word in LOOP_KEYWORDS:
             return self._read_loop([self._take_command()], token.command)
         elif token.word == IF_WORD:
             return self._read_branches(token.command)
@@ -2052,6 +2076,8 @@ class _StructureReader:
             return self._read_case(token.command)
         elif token.word == GROUP_OPEN:
             return self._read_group(token.command)
+        elif token.word == REPEAT_WORD:
+            raise _StructureError("zsh's repeat runs the command after it a number of times")
         else:
             raise _StructureError(f"{token.word} outside the compound command it ends")
 
@@ -2197,7 +2223,7 @@ class _Lexer:
         self._pending_heredocs: list[_PendingHeredoc] = []
         self._subshells: list[int] = []
         self._open_count = False
-        self._open_cases = 0
+        self._open_compounds: list[_OpenCompound] = []
         self._pattern_due = False
         self._conditional_reading = conditional_reading or _ConditionalReading()
         self._shell_reading = shell_reading or _ShellReading()
@@ -2210,8 +2236,7 @@ class _Lexer:
         return self._commands
 
     def read_single_word(self) -> str:
-        while self._index < len(self._text) and self._text[self._index] in " \t":
-            self._index += 1
+        self._skip_blanks()
         return restore_marks(self._read_word().text)
 
     def read_marked_text(self) -> str:
@@ -2253,7 +2278,7 @@ class _Lexer:
 
         if current.first_command_index is None:
             current.first_command_index = len(self._commands)
-        if character in " \t":
+        if character in BLANK_CHARACTERS:
             self._index += 1
             return current
         elif self._text.startswith("\\\n", self._index):
@@ -2269,11 +2294,16 @@ class _Lexer:
             return current
         elif self._pattern_due and not self._is_at_case_end():
             return self._read_case_pattern(current)
+        elif current.closes_compound and not self._is_at_command_end():
+            self._finish(current)
+            self._skip_always_word(current)
+            return SimpleCommand()
         elif (
             self._text.startswith(ARITHMETIC_OPEN, self._index)
             and _is_arithmetic_start(current)
             and self._read_arithmetic(self._index)
         ):
+            current.closes_compound = _is_loop_header(current)
             return current
         elif character == "(" and self._is_at_array_value(current):
             self._read_array_value(current)
@@ -2312,26 +2342,86 @@ class _Lexer:
             current.words.append(self._read_word())
             if self._is_glob_joinable(current):
                 current.words[-1] = self._read_glob_groups(current.words[-1])
-            self._note_case_word(current)
+            self._note_compound_word(current)
             return current
 
-    def _note_case_word(self, current: SimpleCommand) -> None:
-        """`case word in` makes the words up to the next `)` a pattern, and an `esac` that starts a command closes the
-        innermost `case`."""
-        rest = [None if word.quoted else word.text for word in current.words[_count_reserved_words(current.words) :]]
-        last = current.words[-1]
+    def _is_at_command_end(self) -> bool:
+        """A separator, or a redirection, which still belongs to the command before it."""
+        return (
+            self._text[self._index] in COMMAND_END_CHARACTERS
+            or REDIRECTION_PATTERN.match(self._text, self._index) is not None
+        )
 
-        if len(rest) == CASE_HEADER_LENGTH and rest[0] == CASE_WORD and rest[-1] == IN_WORD:
-            self._open_cases += 1
+    def _note_compound_word(self, current: SimpleCommand) -> None:
+        """A `}` or `esac` closes only the innermost group or `case` the line opened, and after `case word in`, or zsh's
+        `case word {`, the words up to the next `)` are a pattern. zsh also reads a `}` after other words as closing a
+        group, and `repeat` with its count before a command it runs that many times, where bash reads words and a
+        command named `repeat` (checked in bash 3.2 and zsh 5.9, 2026-12-03), so such a line is read both ways."""
+        last = current.words[-1]
+        start_count = _count_command_start_words(current.words[:-1])
+        starts_command = start_count == len(current.words) - 1
+        is_zsh = not self._shell_reading.bash_rules
+        case_closers = ZSH_CASE_CLOSERS if is_zsh else BASH_CASE_CLOSERS
+        case_closer = _find_case_closer(current.words[start_count:], case_closers)
+
+        if case_closer is not None:
+            self._open_compounds.append(_OpenCompound(case_closer, True))
             self._pattern_due = True
-        elif not rest and self._open_cases and not last.quoted and last.text == ESAC_WORD:
-            self._open_cases -= 1
+            if last.text == GROUP_OPEN:
+                self._shell_reading.mark_difference()
+        elif _is_unquoted(last, GROUP_OPEN) and starts_command:
+            self._open_compounds.append(_OpenCompound(GROUP_CLOSE, False))
+        elif _is_unquoted(last, GROUP_CLOSE) and (starts_command or is_zsh):
+            self._close_compound(GROUP_CLOSE)
+            current.closes_compound = is_zsh
+            if not starts_command:
+                self._shell_reading.mark_difference()
+        elif _is_unquoted(last, ESAC_WORD) and starts_command:
+            self._close_compound(ESAC_WORD)
+        elif _is_unquoted(last, REPEAT_WORD) and starts_command and is_zsh:
+            self._read_repeat_count(current)
+
+    def _close_compound(self, closer: str) -> None:
+        """A closing word ends the innermost compound command the line opened when it is that command's closer."""
+        if self._open_compounds and self._open_compounds[-1].closer == closer:
+            self._open_compounds.pop()
             self._pattern_due = False
 
-    def _is_at_case_end(self) -> bool:
-        end = self._index + len(ESAC_WORD)
+    def _read_repeat_count(self, current: SimpleCommand) -> None:
+        """zsh's `repeat` takes the next word as its count, and the command after the count starts a command of its
+        own, as in `repeat 2 git push` or `repeat 2 { git push }` (checked in zsh 5.9, 2026-12-03)."""
+        self._skip_blanks()
+        if self._index < len(self._text) and not self._is_word_break():
+            current.words.append(self._read_word())
+            current.repeats_next = True
+            current.closes_compound = True
+            self._shell_reading.mark_difference()
 
-        return self._text.startswith(ESAC_WORD, self._index) and self._ends_at(end, WORD_BREAK_CHARACTERS)
+    def _skip_always_word(self, closed: SimpleCommand) -> None:
+        """zsh reads `always` right after the `}` of a group as the start of the group that runs after it, and as a
+        name anywhere else, even after a `;` (checked in zsh 5.9, 2026-12-03)."""
+        end = self._index + len(ALWAYS_WORD)
+
+        if (
+            _is_unquoted(closed.words[-1], GROUP_CLOSE)
+            and self._text.startswith(ALWAYS_WORD, self._index)
+            and self._ends_at(end, WORD_BREAK_CHARACTERS)
+        ):
+            self._index = end
+            self._shell_reading.mark_difference()
+
+    def _skip_blanks(self) -> None:
+        while self._index < len(self._text) and self._text[self._index] in BLANK_CHARACTERS:
+            self._index += 1
+
+    def _is_in_case(self) -> bool:
+        return bool(self._open_compounds) and self._open_compounds[-1].is_case
+
+    def _is_at_case_end(self) -> bool:
+        closer = self._open_compounds[-1].closer if self._is_in_case() else ESAC_WORD
+        end = self._index + len(closer)
+
+        return self._text.startswith(closer, self._index) and self._ends_at(end, WORD_BREAK_CHARACTERS)
 
     def _ends_at(self, position: int, breaks: frozenset[str]) -> bool:
         return position == len(self._text) or self._text[position] in breaks
@@ -2357,7 +2447,7 @@ class _Lexer:
         return (
             self._text.startswith(CONDITIONAL_OPEN, self._index)
             and self._ends_at(self._index + len(CONDITIONAL_OPEN), CONDITIONAL_BREAKS)
-            and _count_reserved_words(current.words) == len(current.words)
+            and _is_command_start(current.words)
             and (self._text, self._index) not in self._conditional_reading.unclosed
             and self._conditional_reading.words_left > 0
         )
@@ -2382,6 +2472,7 @@ class _Lexer:
                 self._conditional_reading.words_left -= 1
         if self._index < len(self._text) and self._is_at_conditional_close():
             current.words.extend([*words, Word(CONDITIONAL_CLOSE, False, CONDITIONAL_CLOSE)])
+            current.closes_compound = True
             self._index += len(CONDITIONAL_CLOSE)
             return True
         else:
@@ -2395,7 +2486,7 @@ class _Lexer:
             len(self._commands),
             list(self._pending_heredocs),
             self._open_count,
-            self._open_cases,
+            tuple(self._open_compounds),
             self._pattern_due,
             tuple(self._math_texts),
             tuple(self._reexpanded_names),
@@ -2406,7 +2497,7 @@ class _Lexer:
         del self._commands[mark.command_count :]
         self._pending_heredocs = mark.pending_heredocs
         self._open_count = mark.open_count
-        self._open_cases = mark.open_cases
+        self._open_compounds = list(mark.open_compounds)
         self._pattern_due = mark.pattern_due
         self._math_texts = list(mark.math_texts)
         self._reexpanded_names = list(mark.reexpanded_names)
@@ -2533,7 +2624,7 @@ class _Lexer:
     def _is_at_function_definition(self, current: SimpleCommand) -> bool:
         """A definition starts a command; one read while a here-document waits for its body is left to the word
         reading, since the body lines that follow belong to that here-document."""
-        starts_command = _count_reserved_words(current.words) == len(current.words) and not self._pending_heredocs
+        starts_command = _is_command_start(current.words) and not self._pending_heredocs
 
         return starts_command and bool(FUNCTION_DEFINITION_PATTERN.match(self._text, self._index))
 
@@ -2558,9 +2649,8 @@ class _Lexer:
         """Whether `( )` groups right after the word just read join it as a glob: not after reserved words, the name an
         array's values follow, or a word math starts after, as in `for((`."""
         is_math = self._text.startswith(ARITHMETIC_OPEN, self._index) and _is_arithmetic_start(current)
-        is_reserved = _count_reserved_words(current.words) == len(current.words)
 
-        return not is_reserved and not is_math and not self._is_at_array_value(current)
+        return not _is_command_start(current.words) and not is_math and not self._is_at_array_value(current)
 
     def _read_glob_groups(self, word: Word) -> Word:
         """Read the `( )` groups right after a word and the text joined to them, which zsh reads as one glob, whose
@@ -2711,7 +2801,7 @@ class _Lexer:
         if operator in CASE_ARM_ENDS and self._commands:
             self._commands[-1].ends_case_arm = True
         if operator in CASE_ARM_ENDS:
-            self._pattern_due = self._open_cases > 0
+            self._pattern_due = self._is_in_case()
         if is_pipe and (current.words or current.function_definition or current.closes_subshell):
             following.piped_from = current
             current.subshells = (*current.subshells, self._take_subshell_number())
@@ -2726,8 +2816,7 @@ class _Lexer:
         descriptor = matched[: len(matched) - len(operator)]
 
         self._index = match.end()
-        while self._index < len(self._text) and self._text[self._index] in " \t":
-            self._index += 1
+        self._skip_blanks()
         has_target = self._index < len(self._text) and not self._is_word_break()
         target = self._read_word() if has_target else Word("", False, "")
 
@@ -3008,7 +3097,8 @@ class _Lexer:
         )
         differs = character == "`" or (character == "'" and inside_double_quotes) or is_bare_brace
 
-        self._shell_reading.differs = self._shell_reading.differs or differs
+        if differs:
+            self._shell_reading.mark_difference()
         if character == "\\":
             return 2, 0
         elif is_skipped_quote:
@@ -3108,7 +3198,8 @@ class _Lexer:
         bracket_escapes = ZSH_BRACKET_ESCAPES if closing == BRACKET_MATH_CLOSE else frozenset()
         escapes_in_zsh = escaped in ZSH_MATH_ESCAPES | bracket_escapes | {closing}
 
-        self._shell_reading.differs = self._shell_reading.differs or not escapes_in_zsh
+        if not escapes_in_zsh:
+            self._shell_reading.mark_difference()
         self._index += 2 if escapes_in_zsh or self._shell_reading.bash_rules else 1
 
     def _read_math_quote(self, character: str, inside_backtick: bool) -> bool:
@@ -3118,7 +3209,7 @@ class _Lexer:
         bash_rules = self._shell_reading.bash_rules
         is_backtick = character == "`"
 
-        self._shell_reading.differs = True
+        self._shell_reading.mark_difference()
         if bash_rules and is_backtick:
             self._read_backtick()
         elif bash_rules and character == "'":
@@ -3277,8 +3368,8 @@ class CommandExpander:
             ZPARSEOPTS_NAME: self._expand_positional_change,
             TRAP_NAME: self._expand_trap,
             SET_NAME: self._expand_set,
-            "for": self._expand_variable_reader,
-            "select": self._expand_variable_reader,
+            FOR_WORD: self._expand_variable_reader,
+            SELECT_WORD: self._expand_variable_reader,
             "read": self._expand_variable_reader,
             "mapfile": self._expand_variable_reader,
             "readarray": self._expand_variable_reader,
@@ -3730,6 +3821,8 @@ class CommandExpander:
             return self._define_standing_function(command, state)
         elif command.hides_code:
             return self._expand_hidden_code(command, state)
+        elif command.repeats_next:
+            return self._expand_repeat_count(command, state)
         else:
             return self._expand_simple_command(command, state)
 
@@ -3751,6 +3844,13 @@ class CommandExpander:
         arguments = [self._resolve_word(word, state) for word in command.words]
 
         return self._make_unread_call(arguments, state)
+
+    def _expand_repeat_count(self, command: SimpleCommand, state: _ExpansionState) -> list[CommandCall]:
+        """zsh's `repeat` and its count run no command themselves; the commands a substitution in the count runs are
+        the line's own."""
+        for word in command.words:
+            self._resolve_word(word, state)
+        return []
 
     def _make_unread_call(self, arguments: list[_Argument], state: _ExpansionState) -> list[CommandCall]:
         return [_mark_unread(self._make_call(arguments, [], state), True)]
@@ -7046,7 +7146,26 @@ def _find_function_name(words: list[Word]) -> Word | None:
 
 def _count_reserved_words(words: list[Word]) -> int:
     """How many words at the start of a command are reserved words, such as `then` or `do`."""
-    return len(list(itertools.takewhile(lambda word: not word.quoted and word.text in COMMAND_START_WORDS, words)))
+    return _count_leading_words(words, COMMAND_START_WORDS)
+
+
+def _count_command_start_words(words: list[Word]) -> int:
+    """How many words at the start of a command leave a command start after them: reserved words and `time`, as in
+    `time if [[ -n $x ]] git push` (checked in zsh 5.9, 2026-12-03). The lexer reads every command start by this
+    count, while the expander reads `time` as a command that runs the one after it."""
+    return _count_leading_words(words, TIMED_COMMAND_START_WORDS)
+
+
+def _count_leading_words(words: list[Word], start_words: frozenset[str]) -> int:
+    return len(list(itertools.takewhile(lambda word: not word.quoted and word.text in start_words, words)))
+
+
+def _find_case_closer(words: list[Word], case_closers: dict[str, str]) -> str | None:
+    """The word that closes the `case` these words open, as `case word in` does, or None."""
+    texts = [None if word.quoted else word.text for word in words]
+    is_header = len(texts) == CASE_HEADER_LENGTH and texts[0] == CASE_WORD
+
+    return case_closers.get(texts[-1] or "") if is_header else None
 
 
 def _list_structure_tokens(command: SimpleCommand) -> list[_StructureToken]:
@@ -7057,11 +7176,12 @@ def _list_structure_tokens(command: SimpleCommand) -> list[_StructureToken]:
     name = command.words[count] if count < len(command.words) else None
     last = command.words[-1] if len(command.words) > count else None
     reserved = [word.text for word in command.words[:count] if word.text in STRUCTURE_WORDS]
+    repeat = [REPEAT_WORD] if command.repeats_next else []
     opener = [name.text] if name is not None and not name.quoted and name.text in HEADER_OPENERS else []
     closes_group = last is not None and not last.quoted and last.text == GROUP_CLOSE
     arm_end = [ARM_END] if command.ends_case_arm else []
     tokens = [
-        *(_StructureToken(word, command) for word in [*reserved, *opener]),
+        *(_StructureToken(word, command) for word in [*reserved, *repeat, *opener]),
         _StructureToken("", command),
         *([_StructureToken(GROUP_CLOSE, command, trailing=True)] if closes_group else []),
         *(_StructureToken(word, command) for word in arm_end),
@@ -7633,26 +7753,27 @@ def _is_substituted(piece: str) -> bool:
 
 
 def _is_command_start(words: list[Word]) -> bool:
-    """Whether a command starts after these words: none, reserved words such as `if` or `!`, `time` with the reserved
-    words after it, as in `time ! (cmd)`, and zsh's `repeat` with its count, as in `repeat 2 (cmd)` (checked in zsh
-    5.9, 2026-12-03)."""
-    texts = [None if word.quoted else word.text for word in words]
-    index = 0
+    """Whether a command starts after these words: none, reserved words, and `time`, as in `time ! (cmd)` (checked in
+    zsh 5.9, 2026-12-03)."""
+    return _count_command_start_words(words) == len(words)
 
-    while index < len(texts):
-        if texts[index] in COMMAND_START_WORDS or texts[index] == TIME_WORD:
-            index += 1
-        elif texts[index] == REPEAT_WORD and index + 1 < len(texts):
-            index += 2
-        else:
-            return False
-    return True
+
+def _is_loop_header(current: SimpleCommand) -> bool:
+    """Whether a `((` here, or the `(( ))` just read, is the header of a counting `for`, after which bash and zsh
+    read a command, as in `for ((i = 0; i < 2; i++)) { git push; }` (checked in bash 3.2 and zsh 5.9, 2026-12-03)."""
+    rest = current.words[_count_command_start_words(current.words) :]
+
+    return len(rest) == 1 and _is_unquoted(rest[0], FOR_WORD)
+
+
+def _is_unquoted(word: Word, text: str) -> bool:
+    return not word.quoted and word.text == text
 
 
 def _is_at_loop_list(words: list[Word]) -> bool:
     """Whether a `(` after these words holds the list of zsh's short loop: `for`, `foreach`, or `select` and the
     names it sets."""
-    texts = [None if word.quoted else word.text for word in words[_count_reserved_words(words) :]]
+    texts = [None if word.quoted else word.text for word in words[_count_command_start_words(words) :]]
     names = texts[1:]
 
     return bool(names) and texts[0] in SHORT_LOOP_WORDS and all(_is_name(text) and text != IN_WORD for text in names)
@@ -7854,9 +7975,7 @@ def _find_wrapped_name(arguments: list[_Argument]) -> str:
 def _is_arithmetic_start(current: SimpleCommand) -> bool:
     """`((` opens an arithmetic command at a command's start, after reserved words such as `if`, `do`, or `!`, after
     `time`, and after `for`, which it turns into a counting loop (checked in bash 3.2 and zsh 5.9, 2026-12-01)."""
-    words = tuple(word.text for word in current.words)
-
-    return _count_reserved_words(current.words) == len(words) or words in ARITHMETIC_COMMAND_PREFIXES
+    return _is_command_start(current.words) or _is_loop_header(current)
 
 
 def _move_value_reads(commands: list[SimpleCommand], owner: SimpleCommand) -> list[SimpleCommand]:
