@@ -8,9 +8,9 @@ user-invocable: false
 
 Apply these rules before spawning any agent (sub-agent or team agent) and when coordinating multi-agent work.
 
-## 1. Always Get Explicit Permission
+## 1. Plan Agents Before Starting Them
 
-Never create an agent without explicit user approval. When proposing, specify: count, role/scope for each, and cost concerns if applicable. A user-invoked skill whose instructions spawn agents (e.g. `/domain-pass`) counts as that approval for the agents it describes; anything beyond them still needs approval. A reviewer a rule requires needs no separate approval: the checklist reviewer of a large commit (`git-commit`) and a checkpoint reviewer (section 7), on Codex or on a Claude model in its place; record that it ran in its packet or the pull request (user decisions, 2026-11-09 and 2026-11-18). Ask before any other agent, any other Codex run (section 14), and max effort. An agent that only stands in for a tool the session lacks, such as the app's web-fetch agent reading a page, is a tool call: it needs no approval, and its prompt needs no skills (user decision, 2026-11-11). Starting another session follows the session rules in `collaboration-core` and `session-management` "Working alongside other sessions", not this section.
+Start an agent only as part of a plan or step that `work-principles` 2 lets go on after its independent review, with its count, role/scope for each, and cost concerns in that plan, without waiting for approval (decision 2026-12-05). A user-invoked skill whose instructions spawn agents (e.g. `/domain-pass`) covers the agents it describes. A reviewer a rule requires needs no separate approval: the checklist reviewer of a large commit (`git-commit`) and a checkpoint reviewer (section 7), on Codex or on a Claude model in its place; record that it ran in its packet or the pull request (user decisions, 2026-11-09 and 2026-11-18). Ask before max effort and before any Codex run other than the reviews section 14 allows. An agent that only stands in for a tool the session lacks, such as the app's web-fetch agent reading a page, is a tool call: it needs no approval, and its prompt needs no skills (user decision, 2026-11-11). Starting another session follows the session rules in `collaboration-core` and `session-management` "Working alongside other sessions", not this section.
 
 ## 2. Propose Delegation When It Improves the Work
 
@@ -28,13 +28,13 @@ Handle optional tasks that need only a handful of tool calls in the current sess
 
 Before proposing agents, estimate token cost (file count × avg complexity) and remaining budget. Adjust agent count accordingly — fewer agents with broader scope when budget is tight, with the rationale for the count in the proposal.
 
-## 6. Team Agent Approval
+## 6. Team Agents
 
-Team agent creation/deletion requires explicit approval.
+Create or delete team agents only as section 1 sets for agents.
 
 ## 7. Independent Review
 
-When, how many, and which model family follow `decisions-and-collaboration` "Independent review": one reviewer for each piece of work at the checkpoint it sets, and none for small edits. At that checkpoint, run the `outside-review` skill (another model family, read-only) without asking (user decisions, 2026-11-18 and 2026-11-25). Spawn a same-family reviewer subagent in its place only when the budget tool refuses its reservation or Codex cannot run, saying why with the reset time, or when the user asks for one. A checklist review gets a short brief and a smaller model; a reviewer standing in for the other family gets the `outside-review` brief and a model strong enough for that full review. The review completes **before requesting the user's final approval** of what it covers.
+When, how many, and which model family follow `decisions-and-collaboration` "Independent review": one reviewer for each piece of work at the checkpoint it sets, and none only for the small edits it exempts. At that checkpoint, run the `outside-review` skill (another model family, read-only) without asking (user decisions, 2026-11-18 and 2026-11-25). Spawn a same-family reviewer subagent in its place only when the budget tool refuses its reservation or Codex cannot run, saying why with the reset time, or when the user asks for one. A checklist review gets a short brief and a smaller model; a reviewer standing in for the other family gets the `outside-review` brief and a model strong enough for that full review. The review completes **before anything relies on** what it covers.
 
 ## 8. Plan Rigor = Code Rigor
 

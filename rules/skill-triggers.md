@@ -4,7 +4,7 @@
 
 - **JS to TS conversion**: Read `typescript-migration` before starting.
 - **Code writing/editing**: Read `code-style` before writing or proposing any code change, one-off scripts included, plus `typescript` or `python` for the files each covers.
-- **Non-trivial implementation**: Use `code-plan` to write a plan and get the approval it requires before coding. Simple Q&A, explanations, or minor fixes (typos, 1-2 line changes) skip this. In a project that adopts `milestone-delivery`, that skill sets which steps need approval.
+- **Non-trivial work**: Write the plan for code or operational changes with `code-plan`; Q&A and 1-2 line fixes skip it, and `milestone-delivery`, where adopted, sets its steps.
 - **Knowledge vault**: Read `knowledge-vault` before planning a project or milestone, choosing a stack or vendor, setting design direction, preparing a deploy, or writing a milestone plan or report.
 - **Milestone delivery**: Read `milestone-delivery` in a project whose rules adopt it.
 - **Git commit**: Use `git-commit` when a unit of work completes and finish it through the repository's recorded Git workflow without asking: this standing rule is the user's request for the routine steps that workflow authorizes (commit, push, and, where it uses them, pull request, guarded merge, and cleanup), not for deploys, and the skill's checks stand where the approval was (decisions 2026-11-09, 11-13). Stop and ask only when a check fails and cannot be fixed within the task, or when a command guard asks.
