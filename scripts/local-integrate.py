@@ -235,11 +235,18 @@ def run_check(folder: Path, command: Sequence[str]) -> int:
 
 
 def move_base(original: Path, base: str, merge_commit: str) -> None:
-    """Fast-forward only, so a base that moved since the merge began refuses instead of losing a change."""
-    result = run_command(["git", "-C", str(original), "merge", "--ff-only", "--quiet", merge_commit])
+    """Fast-forward only, so a base that moved since the merge began refuses instead of losing a change, and never over
+    a file Git ignores or does not track, which Git would otherwise overwrite when the merge adds the same path."""
+    result = run_command(
+        ["git", "-C", str(original), "merge", "--ff-only", "--no-overwrite-ignore", "--quiet", merge_commit],
+    )
 
     if result.returncode != 0:
-        raise NotReadyError([f"{base} changed while the checks ran, or the original checkout changed; run this again"])
+        raise NotReadyError(
+            [
+                f"{base} changed while the checks ran, or the original checkout changed or holds a file in the way ({result.stderr.strip()}); run this again",
+            ],
+        )
 
 
 def remove_worktree(original: Path, folder: Path) -> None:

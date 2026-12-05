@@ -1252,7 +1252,7 @@ def update_original_checkout(root: Path, base: str, merge_commit: str) -> None:
         elif read_current_branch(original) != base or has_tracked_changes(original):
             print(f"Left {original} as it is: it is not a clean checkout of {base}.")
         else:
-            git(original, "merge", "--ff-only", "--quiet", merge_commit)
+            git(original, "merge", "--ff-only", "--no-overwrite-ignore", "--quiet", merge_commit)
             print(f"Fast-forwarded {original} to {shorten_commit(merge_commit)}.")
     except CommandError as error:
         print(f"Could not update the original checkout ({error}); the merge itself is done.")
@@ -1267,7 +1267,7 @@ def update_task_branch(root: Path, pull_request: PullRequest) -> None:
     try:
         if read_current_branch(root) == pull_request.head_branch and not has_tracked_changes(root):
             git(root, "fetch", "--quiet", REMOTE, PULL_HEAD_REF.format(number=pull_request.number))
-            git(root, "merge", "--ff-only", "--quiet", pull_request.head_commit)
+            git(root, "merge", "--ff-only", "--no-overwrite-ignore", "--quiet", pull_request.head_commit)
         else:
             print(f"Left {root} as it is: it is not a clean checkout of {pull_request.head_branch}.")
     except CommandError as error:

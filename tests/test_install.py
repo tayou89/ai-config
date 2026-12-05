@@ -55,6 +55,7 @@ PASEO_COMMAND = 'if [ -n "$PASEO_TERMINAL_ID" ]; then "${PASEO_HOOK_CLI:-paseo}"
 LOCAL_HOOK_COMMAND = "echo hook added on this computer"
 DROPPED_HOOK_COMMAND = 'python3 "$HOME/.claude/scripts/retired-hook.py"'
 OLD_COMMIT = "0123abc"
+STUB_COMMIT = "0123456789abcdef0123456789abcdef01234567"
 TESTED_CODEX_VERSION = "0.163.0"
 CODEX_ENVIRONMENT = "codex-macos"
 OLD_CODEX_COMMAND = 'python3 "$HOME/.claude/scripts/reply-language-hook.py" --tool codex --older-form'
@@ -209,6 +210,8 @@ class StubCommands:
         elif command[:1] == ["git"] and command[3:4] == ["config"]:
             self.git_config[command[4]] = command[5]
             return self._answer("")
+        elif command[:1] == ["git"] and command[3:] == ["rev-parse", "--verify", "--quiet", "HEAD^{commit}"]:
+            return self._answer(f"{STUB_COMMIT}\n")
         elif command[:1] == ["git"] and command[3:4] == ["log"]:
             return self._answer("\n".join(self.committed_settings))
         elif command[:1] == ["git"] and command[3:4] == ["show"]:
@@ -1210,6 +1213,12 @@ class InstallerTest(unittest.TestCase):
 
         self.assertFalse(any("Claude Code" in line for lines in sections.values() for line in lines))
         self.assertTrue(any("cannot read AGENTS.md" in note for note in notes))
+
+    def test_install_ends_by_fast_forwarding_the_checkout_and_the_check_does_not(self):
+        with mock.patch.object(install.Installer, "_fast_forward_checkout") as fast_forward:
+            self._run_installer(apply=True)
+            list_check_sections(self._platform, self._commands)
+        self.assertEqual(fast_forward.call_count, 1)
 
     def test_dry_run_writes_nothing(self):
         installer = self._run_installer(apply=False)
@@ -2483,6 +2492,282 @@ class FromUpstreamTest(unittest.TestCase):
 
     def _commit(self, repository: Path, text: str) -> None:
         (repository / "pushed.txt").write_text(f"{text}\n", encoding="utf-8")
+        self._git(repository, "add", ".")
+        self._git(repository, "commit", "-q", "-m", text)
+
+    def _git(self, directory: Path, *arguments: str) -> None:
+        identity = ["-c", "user.name=Test", "-c", "user.email=test@example.com"]
+
+        subprocess.run(["git", *identity, "-C", str(directory), *arguments], check=True, capture_output=True)
+
+
+class CheckoutFastForwardTest(unittest.TestCase):
+    """Runs real git: a remote, the recorded checkout, a computer that merges and pushes, and the temporary copy an
+    install from upstream reads, with this computer's git settings and any repository a caller named left out."""
+
+    def setUp(self):
+        self._directory = tempfile.TemporaryDirectory()
+        self._root = Path(self._directory.name)
+        self._remote = self._root / "remote.git"
+        self._merger = self._root / "merger"
+        self._checkout = self._root / "checkout"
+        git_settings = {"GIT_CONFIG_GLOBAL": str(self._root / "gitconfig"), "GIT_CONFIG_NOSYSTEM": "1"}
+        environment = mock.patch.dict(os.environ, git_settings)
+
+        environment.start()
+        self.addCleanup(environment.stop)
+        for name in ("GIT_DIR", "GIT_WORK_TREE", "GIT_INDEX_FILE"):
+            os.environ.pop(name, None)
+        self._git(self._root, "init", "-q", "--bare", "-b", "main", str(self._remote))
+        self._git(self._root, "clone", "-q", str(self._remote), str(self._merger))
+        self._commit(self._merger, "first")
+        self._git(self._merger, "push", "-q", "origin", "main")
+        self._git(self._root, "clone", "-q", str(self._remote), str(self._checkout))
+
+    def tearDown(self):
+        self._directory.cleanup()
+
+    def test_moves_a_clean_checkout_up_to_the_installed_commit(self):
+        installed = self._merge("second")
+        installer = self._fast_forward(installed)
+
+        self.assertEqual(self._read_head(self._checkout), installed)
+        self.assertEqual(len(installer._changes), 1)
+        self.assertIn("fast-forward", installer._changes[0])
+        self.assertEqual(installer._notes, [])
+
+    def test_a_dry_run_lists_the_move_and_leaves_the_checkout(self):
+        before = self._read_head(self._checkout)
+        installer = self._fast_forward(self._merge("second"), apply=False)
+
+        self.assertEqual(self._read_head(self._checkout), before)
+        self.assertIn("fast-forward", installer._changes[0])
+
+    def test_never_moves_past_the_installed_commit(self):
+        installed = self._merge("second")
+
+        self._merge("third")
+        self._fast_forward(installed)
+        self.assertEqual(self._read_head(self._checkout), installed)
+
+    def test_fetches_a_commit_another_clone_installed(self):
+        installed = self._merge("second", fetch=False)
+
+        self._fast_forward(installed)
+        self.assertEqual(self._read_head(self._checkout), installed)
+
+    def test_untracked_files_out_of_the_way_do_not_stop_it(self):
+        installed = self._merge("second")
+
+        (self._checkout / "untracked.txt").write_text("left here\n", encoding="utf-8")
+        self._fast_forward(installed)
+        self.assertEqual(self._read_head(self._checkout), installed)
+
+    def test_never_overwrites_an_untracked_file_in_the_way(self):
+        self._assert_kept_in_the_way(ignored=False)
+
+    def test_never_overwrites_an_ignored_file_in_the_way(self):
+        self._assert_kept_in_the_way(ignored=True)
+
+    def test_leaves_a_checkout_with_tracked_changes(self):
+        before = self._read_head(self._checkout)
+        installed = self._merge("second")
+
+        (self._checkout / "pushed.txt").write_text("edited here\n", encoding="utf-8")
+        installer = self._fast_forward(installed)
+
+        self.assertEqual(self._read_head(self._checkout), before)
+        self.assertIn("uncommitted changes", installer._notes[0])
+        self.assertEqual(installer._changes, [])
+
+    def test_leaves_a_linked_worktree(self):
+        linked = self._root / "linked"
+        installed = self._merge("second")
+
+        self._git(self._checkout, "worktree", "add", "-q", "-b", "task", str(linked), "origin/main~1")
+        self._git(linked, "branch", "-q", "--set-upstream-to=origin/main")
+        installer = self._fast_forward(installed, checkout=linked)
+
+        self.assertNotEqual(self._read_head(linked), installed)
+        self.assertIn("not its repository's original checkout", installer._notes[0])
+
+    def test_leaves_a_checkout_on_another_branch(self):
+        before = self._read_head(self._checkout)
+        installed = self._merge("second")
+
+        self._git(self._checkout, "checkout", "-q", "-b", "other")
+        installer = self._fast_forward(installed)
+
+        self.assertEqual(self._read_head(self._checkout), before)
+        self.assertIn("other checked out, not main", installer._notes[0])
+
+    def test_leaves_a_detached_checkout(self):
+        before = self._read_head(self._checkout)
+        installed = self._merge("second")
+
+        self._git(self._checkout, "checkout", "-q", "--detach")
+        installer = self._fast_forward(installed)
+
+        self.assertEqual(self._read_head(self._checkout), before)
+        self.assertIn("a detached HEAD checked out", installer._notes[0])
+
+    def test_leaves_it_when_the_default_branch_does_not_hold_the_installed_commit(self):
+        before = self._read_head(self._checkout)
+
+        self._git(self._checkout, "checkout", "-q", "-b", "side")
+        self._commit(self._checkout, "not merged")
+        self._git(self._checkout, "checkout", "-q", "main")
+        installer = self._fast_forward(self._read_head(self._checkout, "side"), source=self._checkout)
+
+        self.assertEqual(self._read_head(self._checkout), before)
+        self.assertIn("origin/main there does not hold", installer._notes[0])
+
+    def test_leaves_a_checkout_ahead_of_an_older_installed_commit(self):
+        older = self._read_head(self._checkout)
+        newer = self._merge("second")
+
+        self._git(self._checkout, "merge", "--ff-only", "-q", newer)
+        installer = self._fast_forward(older)
+
+        self.assertEqual(self._read_head(self._checkout), newer)
+        self.assertIn("ahead of", installer._notes[0])
+
+    def test_leaves_it_when_some_files_were_not_written(self):
+        before = self._read_head(self._checkout)
+        installer = self._fast_forward(self._merge("second"), conflicts=["CLAUDE.md: a conflict"])
+
+        self.assertEqual(self._read_head(self._checkout), before)
+        self.assertIn("merge conflicts", installer._notes[0])
+
+    def test_leaves_it_after_an_install_that_allowed_changes(self):
+        before = self._read_head(self._checkout)
+        installer = self._fast_forward(self._merge("second"), allow_dirty=True)
+
+        self.assertEqual(self._read_head(self._checkout), before)
+        self.assertIn("--allow-dirty", installer._notes[0])
+
+    def test_a_checkout_at_the_installed_commit_is_left_quietly(self):
+        installer = self._fast_forward(self._read_head(self._checkout))
+
+        self.assertEqual(installer._changes, [])
+        self.assertEqual(installer._notes, [])
+
+    def test_a_failed_fast_forward_is_a_note_not_an_error(self):
+        before = self._read_head(self._checkout)
+        installed = self._merge("second")
+
+        (self._checkout / ".git" / "index.lock").write_text("", encoding="utf-8")
+        installer = self._fast_forward(installed)
+
+        self.assertEqual(self._read_head(self._checkout), before)
+        self.assertIn("Could not fast-forward", installer._notes[0])
+        self.assertEqual(installer._changes, [])
+
+    def test_a_git_that_cannot_start_is_a_note_not_an_error(self):
+        def run(arguments: Sequence[str], timeout: float | None = None) -> subprocess.CompletedProcess[str]:
+            if "merge" in arguments:
+                raise FileNotFoundError(2, "No such file or directory", "git")
+            else:
+                return install.run_command(arguments, timeout)
+
+        installer = self._fast_forward(self._merge("second"), run=run)
+
+        self.assertIn("Could not finish checking", installer._notes[0])
+        self.assertEqual(installer._changes, [])
+
+    def test_a_checkout_another_run_moved_meanwhile_is_a_note(self):
+        installed = self._merge("second")
+        newer = self._merge("third")
+
+        def run(arguments: Sequence[str], timeout: float | None = None) -> subprocess.CompletedProcess[str]:
+            if "--ff-only" in arguments:
+                self._git(self._checkout, "merge", "--ff-only", "-q", newer)
+            return install.run_command(arguments, timeout)
+
+        installer = self._fast_forward(installed, run=run)
+
+        self.assertEqual(self._read_head(self._checkout), newer)
+        self.assertIn("another run may have moved it", installer._notes[0])
+        self.assertEqual(installer._changes, [])
+
+    def test_a_git_directory_that_cannot_be_read_gets_a_note(self):
+        unreadable = self._root / "not-a-repository"
+
+        unreadable.mkdir()
+        installer = self._fast_forward(self._merge("second"), checkout=unreadable)
+
+        self.assertIn("Git could not read", installer._notes[0])
+
+    def test_a_behind_checkout_points_to_the_install_from_upstream(self):
+        self._merge("second")
+
+        with self.assertRaises(install.InstallError) as raised:
+            install.check_repository_up_to_date(install.run_command, self._checkout)
+        self.assertIn("--from-upstream", str(raised.exception))
+
+    def _assert_kept_in_the_way(self, ignored: bool) -> None:
+        """A file the new commit adds is in the way here, which Git refuses for an untracked file and, with
+        --no-overwrite-ignore only, for an ignored one too."""
+        before = self._read_head(self._checkout)
+        in_the_way = self._checkout / "notes.txt"
+
+        if ignored:
+            (self._checkout / ".git" / "info" / "exclude").write_text("notes.txt\n", encoding="utf-8")
+        in_the_way.write_text("only here\n", encoding="utf-8")
+        installer = self._fast_forward(self._merge("second", name="notes.txt"))
+
+        self.assertEqual(self._read_head(self._checkout), before)
+        self.assertEqual(in_the_way.read_text(encoding="utf-8"), "only here\n")
+        self.assertIn("Could not fast-forward", installer._notes[0])
+
+    def _fast_forward(
+        self,
+        installed: str,
+        apply: bool = True,
+        checkout: Path | None = None,
+        source: Path | None = None,
+        allow_dirty: bool = False,
+        conflicts: Sequence[str] = (),
+        run: Callable[..., subprocess.CompletedProcess[str]] = install.run_command,
+    ) -> install.Installer:
+        """What the copy's own install.py does last: the copy is the repository root and --checkout names the record."""
+        copy = self._root / f"copy-{installed[:12]}-{apply}-{len(list(self._root.iterdir()))}"
+        options = install.Options(
+            apply=apply,
+            prune=False,
+            allow_dirty=allow_dirty,
+            first_merge="",
+            checkout=checkout or self._checkout,
+        )
+        platform = make_test_platform(self._root / "home")
+        installer = install.Installer(platform, options, run, shutil.which)
+
+        installer._conflicts.extend(conflicts)
+        install.clone_commit(install.run_command, str(source or self._remote), installed, copy)
+        with mock.patch.object(install, "REPOSITORY_ROOT", copy):
+            installer._fast_forward_checkout()
+        return installer
+
+    def _merge(self, text: str, name: str = "pushed.txt", fetch: bool = True) -> str:
+        """A merge another computer pushed, which the checkout has fetched, unless told not to, but not pulled."""
+        self._commit(self._merger, text, name)
+        self._git(self._merger, "push", "-q", "origin", "main")
+        if fetch:
+            self._git(self._checkout, "fetch", "-q")
+        return self._read_head(self._merger)
+
+    def _read_head(self, repository: Path, revision: str = "HEAD") -> str:
+        result = subprocess.run(
+            ["git", "-C", str(repository), "rev-parse", revision],
+            check=True,
+            capture_output=True,
+            text=True,
+        )
+
+        return result.stdout.strip()
+
+    def _commit(self, repository: Path, text: str, name: str = "pushed.txt") -> None:
+        (repository / name).write_text(f"{text}\n", encoding="utf-8")
         self._git(repository, "add", ".")
         self._git(repository, "commit", "-q", "-m", text)
 
