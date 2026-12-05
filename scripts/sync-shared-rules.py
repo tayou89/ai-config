@@ -57,7 +57,7 @@ SKILL_RULES = {
     ),
     "sessions.md": (
         "session-management",
-        "Propose, start, message, run, and close other sessions, as a main session or for one, and take on work outside your session's area: areas, briefs, titles, handoffs, the bulletin, closing, and replacing the main session.",
+        "Propose, start, message, run, and close other sessions, as a main session or for one, take on work outside your session's area, and choose the computer a session or its next stage runs on: areas, briefs, titles, handoffs, the bulletin, closing, and replacing the main session.",
     ),
     "planning.md": (
         "product-planning",
