@@ -25,7 +25,7 @@ import subprocess
 import sys
 import time
 from collections import Counter
-from collections.abc import Iterable, Sequence
+from collections.abc import Callable, Iterable, Sequence
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, NamedTuple
@@ -109,6 +109,7 @@ try:
         TEMP_DIRECTORY_VARIABLE,
         CommandCall,
         GitCommand,
+        SecretCodeError,
         find_script_index,
         is_gh_help_call,
         parse_git_command,
@@ -1540,6 +1541,8 @@ _ORCA_SESSION_REASON = (
 _ORCA_OUTWARD_REASON = "이 컴퓨터 밖으로 무언가를 보내거나 바꾸는 Orca 명령이라 여쭙니다: {command}"
 _ORCA_SETTINGS_REASON = "Orca의 설정·계정·스킬·플러그인·프로젝트·작업 폴더를 바꾸는 Orca 명령이라 여쭙니다: {command}"
 _ORCA_HOOK_REASON = "Orca의 확인 장치 대신 답하려는 요청이라 여쭙니다: {command}"
+_SECRET_CODE_CHECK = "secret-code"
+_SECRET_CODE_REASON = "비밀 파일이나 비밀처럼 보이는 변수의 값을 코드로 실행하는 줄은 값을 보이지 않고는 따라 읽을 수 없어 막았습니다. 명령을 풀어 쓰거나, 프로그램의 자체 옵션(node --env-file 등)으로 읽게 하거나, 사용자께 그 줄을 직접 실행해 달라고 부탁해 주세요."
 _PROCESS_REASON = "모든 프로세스나 이름이 같은 프로세스들을 멈추면 다른 세션의 일도 멈출 수 있어 여쭙니다. 직접 시작한 프로세스는 그 번호(PID)로 멈춰 주세요: {command}"
 _RUNNER_REASON = "다른 명령을 따로 또는 나중에 돌리는 프로그램이라 이 장치가 그 안을 읽지 못해 여쭙니다: {command}"
 _WINDOWS_PROGRAM_REASON = "Linux에서 띄우는 Windows 프로그램은 이 장치가 읽는 범위 밖에서 움직여 여쭙니다: {command}"
@@ -1788,14 +1791,23 @@ def make_output(hook_input: dict[str, Any]) -> dict[str, Any] | None:
 
 
 def judge(hook_input: dict[str, Any]) -> Judgment:
+    """A line the parser refuses because it runs a credential file or a secret-looking variable's value as code is
+    refused as the shell guard refuses it and logged under its own check, not as a failed check; any other parser error
+    still goes to the failure policy."""
     _read_uncommitted_text.cache_clear()
     tool_name = str(hook_input[TOOL_NAME_KEY])
     tool_input: dict[str, Any] = hook_input[TOOL_INPUT_KEY]
     cwd_value = hook_input.get(_CWD_KEY)
     cwd = cwd_value if isinstance(cwd_value, str) else None
-    calls = expand_calls(tool_name, tool_input, cwd)
+
+    try:
+        calls = expand_calls(tool_name, tool_input, cwd)
+        is_secret_code = False
+    except SecretCodeError:
+        calls = []
+        is_secret_code = True
     targets = _list_targets(tool_name, tool_input, calls, cwd)
-    named_checks = _list_checks(hook_input, calls, targets)
+    named_checks = [_make_secret_code_check()] if is_secret_code else _list_checks(hook_input, calls, targets)
     output = judge_checks([check for _, check in named_checks])
     mode = str(hook_input.get(_MODE_KEY, _MISSING_MODE))
     is_skill_command = hook_input.get(_EVENT_KEY) == _SKILL_COMMAND_EVENT
@@ -1807,6 +1819,27 @@ def judge(hook_input: dict[str, Any]) -> Judgment:
     if output and is_skill_command and output[OUTPUT_KEY][DECISION_KEY] == Decision.ASK.value:
         output[OUTPUT_KEY][_REASON_KEY] += _SKILL_COMMAND_NOTE
     return Judgment(output, _make_record(hook_input, output, named_checks, calls, targets))
+
+
+def _make_secret_code_check() -> tuple[str, Check]:
+    return (
+        _SECRET_CODE_CHECK,
+        Check(_list_secret_code_findings, Decision.DENY, _FAILURE_REASON),
+    )
+
+
+def _list_secret_code_findings() -> list[Finding]:
+    return [Finding(Decision.DENY, _SECRET_CODE_REASON)]
+
+
+def _refuse_secret_code(find: Callable[[], list[Finding]]) -> list[Finding]:
+    """A check that reads a command again inside code, as the deletion check reads what a Python runner runs, can meet
+    the parser's refusal of a line that runs a secret as code there; that line is refused as the same line typed as a
+    command is, rather than counted as a failed check (review of the code, 2026-12-05)."""
+    try:
+        return find()
+    except SecretCodeError:
+        return _list_secret_code_findings()
 
 
 def _mask_secret_values(text: str) -> str:
@@ -1906,7 +1939,9 @@ def _list_checks(
         (
             name,
             Check(
-                functools.cache(find), on_error, _FAILURE_REASON if on_error == Decision.DENY else _CHECK_ERROR_REASON
+                functools.cache(functools.partial(_refuse_secret_code, find)),
+                on_error,
+                _FAILURE_REASON if on_error == Decision.DENY else _CHECK_ERROR_REASON,
             ),
         )
         for name, (find, on_error) in findings.items()

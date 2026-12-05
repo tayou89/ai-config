@@ -12,10 +12,12 @@ reads their values, and for the checks that mask tool results.
 
 from __future__ import annotations
 
+import errno
+import functools
+import os
 import posixpath
 import re
-from typing import Callable, Optional
-
+from typing import Callable, Final, Optional
 
 ContentReader = Callable[[], Optional[bytes]]
 
@@ -106,6 +108,10 @@ _SECRET_NAME_PARTS = frozenset(
 )
 _SECRET_NAME_PAIRS = frozenset({("API", "KEY"), ("ACCESS", "KEY"), ("PRIVATE", "KEY")})
 _NAME_PART_SEPARATOR = "_"
+_MISSING_FILE_ERRORS = (FileNotFoundError, IsADirectoryError, NotADirectoryError)
+_READ_MODE: Final = "rb"
+# A folder on the way needs only search permission, not read (POSIX open): O_SEARCH on macOS, O_PATH on Linux.
+_FOLDER_FLAGS: int = getattr(os, "O_SEARCH", getattr(os, "O_PATH", os.O_RDONLY)) | os.O_DIRECTORY
 _VARIABLE_REFERENCE_PATTERN = re.compile(r"\$\{[#!]?([A-Za-z_][A-Za-z0-9_]*)|\$([A-Za-z_][A-Za-z0-9_]*)")
 
 
@@ -171,11 +177,24 @@ def find_secret_tokens(text: str) -> list[tuple[str, str]]:
 def read_file_head(path: str) -> bytes | None:
     """A file's first bytes, or None when there is no file there to stage; any other failure to read it raises, so
     a check that must see the content refuses instead of reading it as clean (user decision, 2026-11-24)."""
+    return read_file_start(path, MAX_CONTENT_BYTES)
+
+
+def read_file_start(path: str, limit: int) -> bytes | None:
+    """A file's first bytes up to `limit`, or None when there is no file there; any other failure to read it raises,
+    so a guard refuses instead of reading the file as clean. A path the system refuses whole as too long is followed one
+    part at a time: a long command word that only looks like a name, such as a search pattern, stopped the bypass
+    guard's secret check (its error lines, 2026-12-05), while a real file that deep must still be read."""
     try:
-        with open(path, "rb") as handle:
-            return handle.read(MAX_CONTENT_BYTES)
-    except (FileNotFoundError, IsADirectoryError, NotADirectoryError):
+        with open(path, _READ_MODE) as handle:
+            return handle.read(limit)
+    except _MISSING_FILE_ERRORS:
         return None
+    except OSError as error:
+        if error.errno == errno.ENAMETOOLONG:
+            return _read_start_by_parts(path, limit)
+        else:
+            raise
 
 
 def is_secret_variable_name(name: str) -> bool:
@@ -191,6 +210,53 @@ def names_secret_variable(text: str) -> bool:
     names = [match.group(1) or match.group(2) for match in _VARIABLE_REFERENCE_PATTERN.finditer(text)]
 
     return any(map(is_secret_variable_name, names))
+
+
+def _read_start_by_parts(path: str, limit: int) -> bytes | None:
+    """Open each part of the path from the folder before it, as `openat` lets a program reach a file deeper than the
+    path limit (POSIX.1-2008), so a file a program could read there is still judged; a path that ends in a slash
+    names a folder, as it does for `open`."""
+    parts = [part for part in path.split(os.sep) if part]
+    names_folder = path.endswith(os.sep) or not parts
+    folder = os.open(os.sep if os.path.isabs(path) else os.curdir, _FOLDER_FLAGS)
+
+    try:
+        for part in parts if names_folder else parts[:-1]:
+            previous, folder = folder, _open_part(part, _FOLDER_FLAGS, folder)
+
+            os.close(previous)
+        return None if names_folder else _read_start_in_folder(parts[-1], folder, limit)
+    except _MISSING_FILE_ERRORS:
+        return None
+    finally:
+        os.close(folder)
+
+
+def _read_start_in_folder(name: str, folder: int, limit: int) -> bytes:
+    with open(name, _READ_MODE, opener=functools.partial(_open_part, folder=folder)) as handle:
+        return handle.read(limit)
+
+
+def _open_part(part: str, flags: int, folder: int) -> int:
+    """One part of a path opened in its folder. A part the system refuses itself as too long names no file there, as
+    for every program, so it reads as missing; a link whose target makes the path too long still names a file (POSIX
+    `open`, ENAMETOOLONG), so that error raises."""
+    try:
+        return os.open(part, flags, dir_fd=folder)
+    except OSError as error:
+        if error.errno == errno.ENAMETOOLONG and _is_name_too_long(part, folder):
+            raise FileNotFoundError(errno.ENOENT, os.strerror(errno.ENOENT), part) from error
+        else:
+            raise
+
+
+def _is_name_too_long(part: str, folder: int) -> bool:
+    try:
+        os.lstat(part, dir_fd=folder)
+    except OSError as error:
+        return error.errno == errno.ENAMETOOLONG
+    else:
+        return False
 
 
 def _find_content_reason(read_content: ContentReader, pattern: re.Pattern[bytes], reason: str) -> str | None:
