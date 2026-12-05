@@ -49,7 +49,8 @@ CODEX_LIMIT_KEY = "project_doc_max_bytes"
 CODEX_DEFAULT_LIMIT_BYTES = 32 * 1024
 CODEX_FAILURE_SHARE = 0.85
 CODEX_GLOBAL_BUDGET_BYTES = 32 * 1024
-CLAUDE_BUDGET_BYTES = 32 * 1024
+# Raised by 256 bytes for the work-data location rule (user decision, 2026-12-06).
+CLAUDE_BUDGET_BYTES = 32 * 1024 + 256
 SESSION_WINDOW_SECONDS = 30 * 24 * 60 * 60
 _ROOT = Path(__file__).resolve().parent.parent
 _CLAUDE_INSTRUCTION_PATH = _ROOT / "CLAUDE.md"

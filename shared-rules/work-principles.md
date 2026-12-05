@@ -26,6 +26,7 @@
 
 - Check `git status` before committing or creating or switching a branch, and keep unrelated changes out: commit your own changes worth keeping and set the rest aside with `git stash push -m <topic> -- <files>` only in a folder no other session uses, and never stash, restore, delete, or amend changes you did not make, since they may be another session's unfinished work.
 - Compressed files (.gz, .zip): always extract to `extracted/` subdirectory before analysis so the user can open them in the editor. Report with file paths and line numbers. User cleans up extracted folder.
+- Create data that cannot be remade, or a later step, handover, or re-check needs, in `~/Documents/claude-work-data/<project>/<task>/` unless a rule names another place; temporary folders, which systems empty, hold only what a kept source rebuilds at once.
 
 ## Security
 
