@@ -293,6 +293,7 @@ class _FolderUse:
     worktree: LinkedWorktree
     what: str
     is_guessed: bool = False
+    may_take_left: bool = True
 
 
 @dataclass(frozen=True)
@@ -547,22 +548,27 @@ def _list_call_uses(call: CommandCall, written_paths: list[Path]) -> list[_Folde
     """The task worktrees a call writes: the files it writes and, for a program not known to only read, its folder.
     The other paths a program other than Git names are guessed uses: they refuse another open session's folder but
     never claim or take one, since the program may only read them. Git's stay known, since its writing commands,
-    such as `git worktree add`, write where they name."""
+    such as `git worktree add`, write where they name. Only a known write takes a folder whose owner left: a call
+    not known to read or write once took nine such folders without a question (2026-12-05)."""
     what = _describe_call(call)
+    git_command = parse_git_command(call.argv, call.cwd)
 
     if is_reading_call(call) or _is_file_command(call):
         return _list_folder_uses(written_paths, what)
-    elif parse_git_command(call.argv, call.cwd) is not None:
-        return _list_folder_uses([*written_paths, *_list_work_dirs(call), *_list_named_paths(call)], what)
+    elif git_command is not None:
+        is_known_write = git_command.subcommand in _WRITING_GIT_SUBCOMMANDS
+        named = [*_list_work_dirs(call), *_list_named_paths(call)]
+
+        return [*_list_folder_uses(written_paths, what), *_list_folder_uses(named, what, is_known_write)]
     else:
-        return _list_program_uses(call, [*written_paths, *_list_work_dirs(call)], what)
+        return _list_program_uses(call, written_paths, what)
 
 
-def _list_program_uses(call: CommandCall, known_paths: list[Path], what: str) -> list[_FolderUse]:
-    known = _list_folder_uses(known_paths, what)
+def _list_program_uses(call: CommandCall, written_paths: list[Path], what: str) -> list[_FolderUse]:
+    known = [*_list_folder_uses(written_paths, what), *_list_folder_uses(_list_work_dirs(call), what, False)]
     known_worktrees = [use.worktree for use in known]
     named = _list_folder_uses(_list_named_paths(call), what)
-    guessed = [_FolderUse(use.worktree, use.what, True) for use in named if use.worktree not in known_worktrees]
+    guessed = [dataclasses.replace(use, is_guessed=True) for use in named if use.worktree not in known_worktrees]
 
     return [*known, *guessed]
 
@@ -603,8 +609,8 @@ def _list_path_candidates(word: str) -> list[str]:
     return [*direct, *_ABSOLUTE_PATH_PATTERN.findall(word)]
 
 
-def _list_folder_uses(paths: Iterable[Path], what: str) -> list[_FolderUse]:
-    return [_FolderUse(worktree, what) for worktree in _find_worktrees(paths)]
+def _list_folder_uses(paths: Iterable[Path], what: str, may_take_left: bool = True) -> list[_FolderUse]:
+    return [_FolderUse(worktree, what, may_take_left=may_take_left) for worktree in _find_worktrees(paths)]
 
 
 def _judge_uses(uses: list[_FolderUse], identity: _IdentityReader) -> _Verdict:
@@ -612,7 +618,7 @@ def _judge_uses(uses: list[_FolderUse], identity: _IdentityReader) -> _Verdict:
     the hook cannot name raises, since whose folder it is cannot be judged then."""
     if uses:
         current = _require_identity(identity)
-        accesses = [(use, judge_access(use.worktree, current)) for use in uses]
+        accesses = [_judge_use_access(use, current) for use in uses]
         takeable = [(use, access) for use, access in accesses if not use.is_guessed]
         guessed_asking = [(use, access) for use, access in accesses if use.is_guessed and access.kind.is_asking]
         questions = [
@@ -633,6 +639,18 @@ def _judge_uses(uses: list[_FolderUse], identity: _IdentityReader) -> _Verdict:
         )
     else:
         return _NO_VERDICT
+
+
+def _judge_use_access(use: _FolderUse, identity: SessionIdentity) -> tuple[_FolderUse, FolderAccess]:
+    """A use that may not take a folder whose owner left counts there as guessed: it asks about changes left behind
+    and otherwise goes ahead, leaving the owner record for the next known write."""
+    access = judge_access(use.worktree, identity)
+    is_left = access.kind in (AccessKind.TAKE, AccessKind.TAKE_ASKING)
+
+    if is_left and not use.may_take_left:
+        return dataclasses.replace(use, is_guessed=True), access
+    else:
+        return use, access
 
 
 def _judge_owner_command(call: CommandCall, owner_command: _OwnerCommand, identity: _IdentityReader) -> _Verdict:
@@ -743,15 +761,13 @@ def _take_after_call(uses: list[_FolderUse], identity: SessionIdentity, call_id:
     """Take the folders a call wrote after the user approved taking them. When another session took one first, the
     call wrote in that session's folder, so the folder records a gap, which its owner's commit asks about. The pending
     gap the step before the call noted is settled only after that, so a failure here leaves it to be asked about."""
-    for use in uses:
-        access = judge_access(use.worktree, identity)
-
-        if use.is_guessed:
-            _note_guessed_use(use, access, identity)
+    for judged, access in (_judge_use_access(use, identity) for use in uses):
+        if judged.is_guessed:
+            _note_guessed_use(judged, access, identity)
         else:
-            _take_known_use(use, access, identity)
+            _take_known_use(judged, access, identity)
         if call_id is not None:
-            settle_call_gaps(use.worktree, call_id)
+            settle_call_gaps(judged.worktree, call_id)
 
 
 def _take_known_use(use: _FolderUse, access: FolderAccess, identity: SessionIdentity) -> None:

@@ -28,18 +28,22 @@ _READING_GIT_SUBCOMMANDS = frozenset(
     {
         "blame",
         "cat-file",
+        "cherry",
         "describe",
         "diff",
         "fetch",
+        "for-each-ref",
         "grep",
         "log",
         "ls-files",
         "ls-tree",
         "merge-base",
+        "name-rev",
         "rev-list",
         "rev-parse",
         "shortlog",
         "show",
+        "show-ref",
         "status",
     },
 )
@@ -70,6 +74,50 @@ _PROGRAM_RUNNING_VARIABLES = frozenset(
 _SYSTEM_PROGRAM_FOLDERS = frozenset({"/bin", "/sbin", "/usr/bin", "/usr/sbin", "/usr/local/bin", "/opt/homebrew/bin"})
 _WORKTREE_LIST_ACTION = "list"
 _BRANCH_SUBCOMMAND = "branch"
+_CONFIG_SUBCOMMAND = "config"
+_CONFIG_READ_SUBCOMMANDS = frozenset({"get", "list"})
+_CONFIG_READ_ACTIONS = frozenset(
+    {"--get", "--get-all", "--get-regexp", "--get-urlmatch", "--get-color", "--get-colorbool", "--list", "-l"},
+)
+_CONFIG_MODIFIERS = frozenset(
+    {
+        "--global",
+        "--system",
+        "--local",
+        "--worktree",
+        "--includes",
+        "--no-includes",
+        "--show-origin",
+        "--show-scope",
+        "--name-only",
+        "-z",
+        "--null",
+        "--bool",
+        "--int",
+        "--bool-or-int",
+        "--bool-or-str",
+        "--path",
+        "--expiry-date",
+        "--fixed-value",
+        "--no-type",
+    },
+)
+_CONFIG_VALUE_OPTIONS = frozenset(
+    {"-f", "--file", "--blob", "--default", "-t", "--type", "--comment", "--value", "--url"},
+)
+_CONFIG_KEY_SEPARATOR = "."
+_OPTIONS_END = "--"
+_STASH_SUBCOMMAND = "stash"
+_STASH_READ_ACTIONS = frozenset({"list", "show"})
+_CLEAN_SUBCOMMAND = "clean"
+_CLEAN_DRY_RUN_LETTER = "n"
+_CLEAN_INTERACTIVE_LETTER = "i"
+_CLEAN_LONG_LETTERS = {"--dry-run": _CLEAN_DRY_RUN_LETTER, "--interactive": _CLEAN_INTERACTIVE_LETTER}
+_CLEAN_EXCLUDE_LETTER = "e"
+_CLEAN_EXCLUDE_OPTION = "--exclude"
+_APPLY_SUBCOMMAND = "apply"
+_APPLY_SUMMARY_OPTIONS = frozenset({"--stat", "--numstat", "--summary", "--check"})
+_APPLY_WRITING_OPTIONS = ("--apply", "--build-fake-ancestor")
 _LISTING_BRANCH_OPTIONS = frozenset({"--show-current", "--list", "-l", "-a", "--all", "-r", "--remotes", "-v", "-vv"})
 _RG_PROGRAM = "rg"
 _RG_PROGRAM_OPTIONS = ("--pre",)
@@ -351,8 +399,79 @@ def _is_reading_git(subcommand: str, arguments: list[str], global_options: list[
         return arguments[:1] == [_WORKTREE_LIST_ACTION]
     elif subcommand == _BRANCH_SUBCOMMAND:
         return all(argument in _LISTING_BRANCH_OPTIONS for argument in arguments)
+    elif subcommand == _CONFIG_SUBCOMMAND:
+        return is_reading_git_config(arguments)
+    elif subcommand == _STASH_SUBCOMMAND:
+        return bool(arguments[:1]) and arguments[0] in _STASH_READ_ACTIONS
+    elif subcommand == _CLEAN_SUBCOMMAND:
+        return is_git_clean_dry_run(arguments)
+    elif subcommand == _APPLY_SUBCOMMAND:
+        return _is_apply_summary(arguments)
     else:
         return subcommand in _READING_GIT_SUBCOMMANDS
+
+
+def is_reading_git_config(arguments: Sequence[str]) -> bool:
+    """`git config get` or `list`, an old-style reading action (`--get*`, `--list`), or a single dotted key, with no
+    option outside the known reading ones. The old syntax takes every word after the first plain one as a value, so
+    `git config core.pager -R` writes, and `--file` and the other value options take the next word whatever it looks
+    like (Git 2.54 builtin/config.c, read 2026-12-05). A reading call counted as a write once took over a folder whose
+    owner had gone, and the earlier word count read four writes as reads (both 2026-12-05)."""
+    options, operands = _split_config_arguments(arguments)
+    is_known = all(option in _CONFIG_READ_ACTIONS | _CONFIG_MODIFIERS | _CONFIG_VALUE_OPTIONS for option in options)
+    has_read_action = any(option in _CONFIG_READ_ACTIONS for option in options)
+    is_single_key = len(operands) == 1 and _CONFIG_KEY_SEPARATOR in operands[0]
+    is_reading_subcommand = bool(operands) and operands[0] in _CONFIG_READ_SUBCOMMANDS
+
+    return is_known and (is_reading_subcommand or has_read_action or is_single_key)
+
+
+def _split_config_arguments(arguments: Sequence[str]) -> tuple[list[str], list[str]]:
+    """The option names before the first plain word, and the words from there on, skipping each value option's value."""
+    options: list[str] = []
+    index = 0
+
+    while index < len(arguments):
+        argument = arguments[index]
+        name = argument.split(VALUE_SEPARATOR, 1)[0] if argument.startswith(_LONG_OPTION_PREFIX) else argument
+
+        if argument == _OPTIONS_END:
+            return options, list(arguments[index + 1 :])
+        elif argument.startswith(OPTION_PREFIX) and len(argument) > 1:
+            options.append(name)
+            index += 2 if name in _CONFIG_VALUE_OPTIONS and name == argument else 1
+        else:
+            return options, list(arguments[index:])
+    return options, []
+
+
+def is_git_clean_dry_run(arguments: Sequence[str]) -> bool:
+    """`git clean -n` only lists what it would delete; `-i` asks and deletes, and `-e` takes a pattern, attached or
+    next."""
+    letters: set[str] = set()
+    index = 0
+
+    while index < len(arguments) and arguments[index] != _OPTIONS_END:
+        argument = arguments[index]
+        head, has_exclude, attached = argument[1:].partition(_CLEAN_EXCLUDE_LETTER)
+
+        if argument.startswith(_LONG_OPTION_PREFIX):
+            letters.add(_CLEAN_LONG_LETTERS.get(argument, ""))
+            index += 2 if argument == _CLEAN_EXCLUDE_OPTION else 1
+        elif argument.startswith(OPTION_PREFIX):
+            letters |= set(head)
+            index += 2 if has_exclude and not attached else 1
+        else:
+            index += 1
+    return _CLEAN_DRY_RUN_LETTER in letters and _CLEAN_INTERACTIVE_LETTER not in letters
+
+
+def _is_apply_summary(arguments: Sequence[str]) -> bool:
+    """`--stat`, `--numstat`, `--summary`, and `--check` turn applying off unless `--apply` turns it back on, and
+    `--build-fake-ancestor` writes an index file (git apply documentation, Git 2.54)."""
+    return any(argument in _APPLY_SUMMARY_OPTIONS for argument in arguments) and not any(
+        argument.startswith(_APPLY_WRITING_OPTIONS) for argument in arguments
+    )
 
 
 def _read_git_config_key(global_options: list[str], index: int) -> str | None:
