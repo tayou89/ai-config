@@ -145,8 +145,8 @@ Plans are written at a point in time and may omit applicable rules. When executi
 
 ## 9. Mid-Implementation Changes
 
-**Design changes** (logic, API, architecture): write new version (v{N+1}), mark previous as SUPERSEDED, and ask the user only when the change alters a goal or decision the user set or adds a "Tools and permissions" ask; otherwise review it as `decisions-and-collaboration` "Independent review" sets and report it under "먼저 정한 것" (decisions 2026-11-30, 12-05).
-In a `milestone-delivery` project, a child-plan revision that stays inside the approved milestone scope and approved designs is recorded as a new version without a new approval; changing a design the user approved still needs their approval.
+**Design changes** (logic, API, architecture): write new version (v{N+1}), mark previous as SUPERSEDED, and ask the user only when `collaboration-core` "Tools and permissions" requires it; otherwise review it as `decisions-and-collaboration` "Independent review" sets and report it under "먼저 정한 것" (decisions 2026-11-30, 12-05, 12-06).
+In a `milestone-delivery` project, a child-plan revision that stays inside the approved milestone scope and approved designs is recorded as a new version without a new approval; changing a design the user approved follows that list, its design exception included.
 **Minor fixes** (params, typos, user-directed): inline edit in current version, no separate approval needed.
 **Plan-implementation gap**: If implementation surfaces 3+ unanticipated changes (cast additions, signature mismatches, narrowing requirements, type errors not predicted by plan) beyond plan scope, halt and re-evaluate the plan's feasibility assumptions before proceeding. Don't accumulate workarounds — each unplanned cast is a signal that the plan-time feasibility check missed something. Update the plan or switch alternatives based on actual implementation findings. Halt at once when one finding already shows the design is wrong; the count is for changes whose cause is not yet clear.
 
