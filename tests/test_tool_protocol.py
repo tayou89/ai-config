@@ -263,6 +263,23 @@ class SelectProtocolTest(unittest.TestCase):
             with self.subTest(arguments=arguments), self.assertRaisesRegex(ValueError, message):
                 tool_protocol.select_protocol(arguments)
 
+    def test_the_tool_name_comes_from_the_first_argument_alone(self) -> None:
+        option = tool_protocol.TOOL_OPTION
+        wrapped = ["--around", "formatter", option, tool_protocol.CODEX]
+        cases = (
+            ([], tool_protocol.CLAUDE_CODE),
+            (wrapped, tool_protocol.CLAUDE_CODE),
+            ([option, tool_protocol.CODEX], tool_protocol.CODEX),
+            ([f"{option}={tool_protocol.CODEX}"], tool_protocol.CODEX),
+            ([option, UNKNOWN_TOOL], UNKNOWN_TOOL),
+            ([option], ""),
+            ([f"{option}="], ""),
+        )
+
+        for arguments, name in cases:
+            with self.subTest(arguments=arguments):
+                self.assertEqual(tool_protocol.read_tool_name(arguments), name)
+
 
 class ClaudeCodeProtocolTest(unittest.TestCase):
     def test_input_is_parsed_and_the_answer_passes_unchanged(self) -> None:

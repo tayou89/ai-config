@@ -48,7 +48,7 @@ UNREADABLE_INPUTS = (
 # every adopted hook needs an entry, so a new one cannot skip the test.
 JUDGMENT_PARTS = {
     "back-reference-hook.py": "_make_output",
-    "bypass-guard-hook.py": "make_output",
+    "bypass-guard-hook.py": "judge",
     "main-session-hook.py": "_make_hook_output",
     "notes-place-hook.py": "_find_notes_place_reason",
     "plain-words-hook.py": "_make_output",

@@ -256,7 +256,7 @@
       }
     },
     "bypass-guard-hook.py": {
-      "entry": "reads stdin first for permission_mode, then run_hook with that text",
+      "entry": "reads stdin first for permission_mode and its first argument for the AI tool, then run_hook with that text",
       "events": [
         "PreSkillShellCommand",
         "PreToolUse"
@@ -277,13 +277,13 @@
         "XDG_CONFIG_HOME",
         "TMPDIR"
       ],
-      "state": "Reads Git state; appends what it would answer, in every permission mode, to its log without command text or paths.",
+      "state": "Reads Git state; appends to its log, without command text or paths, what it would answer in every permission mode, or, once it enforces in Claude Code, its questions, refusals, judging errors, and code tool calls with the calls inside them.",
       "on_failure": {
         "PreSkillShellCommand": "own error: see note; failed run: continue",
         "PreToolUse": "own error: see note; failed run: continue"
       },
       "environment_note": "Reads the values of variables whose names look secret, so a reason it logs names them instead of showing them.",
-      "on_failure_note": "While it observes, an error is noticed and the call goes on; while it enforces, an error refuses the call."
+      "on_failure_note": "While it observes, and in Codex whether or not it enforces, an error is noticed and the call goes on; once it enforces in Claude Code, an error refuses the call."
     },
     "plan-reminder-hook.py": {
       "entry": "run_hook",

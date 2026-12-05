@@ -432,6 +432,10 @@ NOT_APPLICABLE_STATUS = "not-applicable"
 PARTLY_APPLIED_STATUS = "partly-applied"
 COVERAGE_STATUSES = (APPLIED_STATUS, MISSING_STATUS, NOT_APPLICABLE_STATUS)
 REPORTED_STATUSES = (APPLIED_STATUS, PARTLY_APPLIED_STATUS, MISSING_STATUS, NOT_APPLICABLE_STATUS)
+# Coverage actions that never answer a call: a check whose applied features in a Codex environment are all of these
+# keeps a failed run a notice there, even where Claude Code refuses the call when it fails (review of the bypass guard's
+# enforcing preparation, 2026-12-05).
+NON_ANSWERING_ACTIONS = frozenset({"record", "notice"})
 SUITE_EVIDENCE = "suite"
 UNTESTED_LABEL = "not tested"
 ANY_PATH = "*"
@@ -920,6 +924,7 @@ def make_codex_hooks(
     `environment` names, running that script's settings.json handler the way Codex needs, from the Claude folder
     `claude_home` names (make_claude_home_text)."""
     targets = list_codex_hook_targets(coverage, environment)
+    answering = list_answering_codex_targets(coverage, environment)
     variables = settings.get(ENVIRONMENT_KEY, {})
     hooks: dict[tuple[str, str], CodexHook] = {}
 
@@ -931,7 +936,8 @@ def make_codex_hooks(
             target = (check, event)
 
             if target in targets and target not in hooks:
-                command = make_codex_command(check, handler, coverage["scripts"][check], variables, claude_home)
+                script = coverage["scripts"][check]
+                command = make_codex_command(check, handler, script, variables, claude_home, target in answering)
 
                 hooks[target] = make_codex_hook(event, check, group, handler, targets[target], command)
     check_codex_targets_found(targets, hooks)
@@ -956,6 +962,19 @@ def list_codex_hook_targets(
 
                 targets[target] = None if current is None or tools is None else tuple(sorted({*current, *tools}))
     return targets
+
+
+def list_answering_codex_targets(coverage: Mapping[str, Any], environment: str) -> set[tuple[str, str]]:
+    """Each (check script, event) an applied row of `environment` runs for a feature that answers the call there, such
+    as a refusal or a question, rather than only recording it or giving a notice."""
+    features = {feature["id"]: feature for feature in coverage["features"]}
+
+    return {
+        (features[row["feature"]]["entry"], hook["event"])
+        for row in list_coverage_rows(coverage, environment)
+        if row["status"] == APPLIED_STATUS and features[row["feature"]]["action"] not in NON_ANSWERING_ACTIONS
+        for hook in row["hooks"]
+    }
 
 
 def list_codex_tested_versions(coverage: Mapping[str, Any], environment: str) -> set[str]:
@@ -995,17 +1014,19 @@ def make_codex_command(
     script: Mapping[str, Any],
     variables: Mapping[str, Any],
     claude_home: str,
+    answers: bool,
 ) -> str:
     """The settings.json command answering in Codex's form (--tool codex), with the settings.json `env` values the
     script reads set on the command line, since Codex has no such setting, and the Claude folder named as
-    `claude_home` gives it. Where Claude Code refuses the call when the
-    check fails to run (onFailure block), a failed run exits 2, which Codex reads as a refusal."""
+    `claude_home` gives it. Where the check `answers` calls in Codex and Claude Code refuses the call when the
+    check fails to run (onFailure block), a failed run exits 2, which Codex reads as a refusal; a check that only
+    records or gives notices in Codex answers nothing there, so its failed run stays a notice."""
     names = [name for name in script["environment"] if name in variables]
     prefix = "".join(f"{name}={shlex.quote(str(variables[name]))} " for name in names)
     script_command = str(handler[HOOK_COMMAND_KEY]).replace(CLAUDE_HOME_COMMAND_TEXT, claude_home)
     command = f"{prefix}{script_command} {CODEX_TOOL_ARGUMENTS}"
 
-    if handler.get(HOOK_ON_FAILURE_KEY) == BLOCKING_ON_FAILURE:
+    if answers and handler.get(HOOK_ON_FAILURE_KEY) == BLOCKING_ON_FAILURE:
         message = shlex.quote(CODEX_FAILED_CHECK_MESSAGE.format(check=check))
 
         return f"{command} || {{ echo {message} >&2; exit {CODEX_BLOCKING_EXIT}; }}"

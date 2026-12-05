@@ -10,6 +10,7 @@ import json
 import os
 import re
 import shlex
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -38,6 +39,15 @@ PASS = "pass"
 DELETION_CHECK = "deletion"
 ENCODING = "utf-8"
 SESSION_ID = "session-under-test"
+CODEX_ARGUMENTS = ("--tool", "codex")
+CODEX_INLINE_ARGUMENTS = ("--tool=codex",)
+UNKNOWN_TOOL_ARGUMENTS = ("--tool", "later-tool")
+# What reading the AI tool's name loads, apart from the judging modules.
+TOOL_READER_MODULES = ("tool_protocol.py", "patch_files.py")
+ENFORCED_KEY = "enforced"
+TOOL_USE_KEY = "tool_use"
+TOOL_USE_ID_KEY = "tool_use_id"
+ERROR_DECISION = "error"
 OBSERVING_LINE = "_ENFORCING = False"
 RERUN_REFUSAL = rerun_module.describe_refusal(rerun_module.RerunJudgment(allowed=False, reasons=()))
 ENFORCING_LINE = "_ENFORCING = True"
@@ -236,8 +246,8 @@ class GuardTestCase(unittest.TestCase):
         cwd: Path | None,
         mode: str | None,
     ) -> tuple[Any, list[dict[str, Any]]]:
-        """The answer and its log record, asserting that every check judged instead of failing; observing, the
-        guard logs passes too, so each call leaves one record."""
+        """The answer and its log record, asserting that every check judged instead of failing; judging makes the
+        record of every call, passes included."""
         hook_input = {
             "hook_event_name": "PreToolUse",
             "session_id": SESSION_ID,
@@ -245,14 +255,14 @@ class GuardTestCase(unittest.TestCase):
             "tool_input": tool_input,
             "cwd": str(cwd or self.world.root),
         }
-        records: list[dict[str, Any]] = []
 
         if mode is not None:
             hook_input["permission_mode"] = mode
-        with mock.patch.object(guard, "_append_log", records.append), mock.patch.object(guard, "_ENFORCING", False):
-            output = guard.make_output(hook_input)
+        judgment = guard.judge(hook_input)
+        records = [] if judgment.record is None else [judgment.record]
+
         self.assertEqual([record["errors"] for record in records], [[]], "a check failed instead of judging")
-        return output, records
+        return judgment.output, records
 
     def decide(self, tool_name: str, tool_input: dict[str, Any], cwd: Path | None = None) -> str:
         output = self.judge(tool_name, tool_input, cwd, BYPASS)
@@ -274,11 +284,17 @@ class GuardTestCase(unittest.TestCase):
 
 
 class ModeGateTest(GuardTestCase):
-    def run_script(self, script: Path, payload: str, python_path: str | None) -> subprocess.CompletedProcess[str]:
+    def run_script(
+        self,
+        script: Path,
+        payload: str,
+        python_path: str | None,
+        arguments: tuple[str, ...] = (),
+    ) -> subprocess.CompletedProcess[str]:
         environment = {**self.world.environment, **({"PYTHONPATH": python_path} if python_path else {})}
 
         return subprocess.run(
-            [sys.executable, str(script)],
+            [sys.executable, str(script), *arguments],
             input=payload,
             env=environment,
             capture_output=True,
@@ -320,6 +336,7 @@ class ModeGateTest(GuardTestCase):
         self.assertTrue(all(record["decision"] == ASK and record["checks"] == ["deletion"] for record in records))
         self.assertTrue(all(record["programs"] == ["rm"] for record in records))
         self.assertTrue(all("client" in record for record in records))
+        self.assertEqual({record[ENFORCED_KEY] for record in records}, {False})
         self.assertNotIn(SECRET_WORD, self.world.log.read_text(encoding=ENCODING))
 
     def test_observing_input_it_cannot_read_ends_with_a_notice_and_no_answer(self) -> None:
@@ -361,8 +378,36 @@ class ModeGateTest(GuardTestCase):
                 self.assertEqual(output[DECISION_KEY], DENY)
                 self.assertEqual(f"(권한 모드: {note})" in output[REASON_KEY], bool(note))
 
+    def test_enforcing_answers_no_codex_call_and_records_each_as_while_observing(self) -> None:
+        """Codex cannot ask before a call and turns a question into a refusal, so the enforcing guard answers only
+        Claude Code and keeps recording every Codex call, passes included, in either form of the tool option; a tool
+        these hooks do not know ends with a notice (plan, Codex scope, 2026-12-05)."""
+        script = self.write_copy(self.world.root / "enforcing-codex", enforcing=True)
+        write = {"file_path": str(self.world.config / "settings.json"), "content": "{}"}
+        modes = (*OTHER_MODES, BYPASS, None)
+        calls = [*((mode, "Write", write) for mode in modes), (BYPASS, "Bash", {"command": "true"})]
+        forms = (CODEX_ARGUMENTS, CODEX_INLINE_ARGUMENTS)
+
+        for arguments in forms:
+            for mode, tool_name, tool_input in calls:
+                with self.subTest(arguments=arguments, mode=mode, tool=tool_name):
+                    payload = self.make_payload(mode, tool_name, tool_input)
+                    result = self.run_script(script, payload, str(SCRIPTS_DIRECTORY), arguments)
+
+                    self.assertEqual((result.returncode, result.stdout, result.stderr), (0, "", ""))
+        records = self.read_log()
+        unknown_payload = self.make_payload(BYPASS, "Write", write)
+        unknown = self.run_script(script, unknown_payload, str(SCRIPTS_DIRECTORY), UNKNOWN_TOOL_ARGUMENTS)
+
+        self.assertEqual([record["decision"] for record in records], [*(DENY for _ in modes), PASS] * len(forms))
+        self.assertEqual({record[ENFORCED_KEY] for record in records}, {False})
+        self.assertEqual((unknown.returncode, unknown.stdout), (1, ""))
+        self.assertIn("bypass-guard-hook:", unknown.stderr)
+        self.assertEqual(len(self.read_log()), len(records))
+
     def test_a_module_that_fails_to_load_ends_the_hook_only_where_the_guard_answers(self) -> None:
-        """The error exit becomes a refusal through the entry's `onFailure: block` once enforcing, and a notice while
+        """With no module at all the hook cannot read the AI tool's name either, so it keeps the enforcing behavior:
+        the error exit becomes a refusal through the entry's `onFailure: block` once enforcing, and a notice while
         observing, whose entry does not block."""
         enforcing = self.write_copy(self.world.root / "alone-enforcing", enforcing=True)
         observing = self.write_copy(self.world.root / "alone-observing", enforcing=False)
@@ -378,6 +423,29 @@ class ModeGateTest(GuardTestCase):
             with self.subTest(script=result.args[1]):
                 self.assertEqual((result.returncode, result.stdout), (1, ""))
                 self.assertIn("ModuleNotFoundError", result.stderr)
+        self.assertEqual((default.returncode, default.stdout, default.stderr), (0, "", ""))
+
+    def test_a_judging_module_that_fails_to_load_ends_a_codex_call_in_every_mode_as_while_observing(self) -> None:
+        """The AI tool's name is read apart from the judging modules, so when only they fail to load an enforcing
+        guard still ends a Codex call with the error in every mode, which Codex shows as a notice, while Claude Code
+        calls outside bypass mode pass (review of the enforcing preparation, 2026-12-05)."""
+        enforcing = self.write_copy(self.world.root / "reader-only-enforcing", enforcing=True)
+        reader = self.world.root / "reader-only-modules"
+        read = {"file_path": str(self.world.root / "a.txt")}
+
+        reader.mkdir()
+        for module in TOOL_READER_MODULES:
+            shutil.copyfile(SCRIPTS_DIRECTORY / module, reader / module)
+        for arguments in (CODEX_ARGUMENTS, CODEX_INLINE_ARGUMENTS):
+            for mode in ("default", BYPASS, None):
+                with self.subTest(arguments=arguments, mode=mode):
+                    payload = self.make_payload(mode, "Read", read)
+                    result = self.run_script(enforcing, payload, str(reader), arguments)
+
+                    self.assertEqual((result.returncode, result.stdout), (1, ""))
+                    self.assertIn("ModuleNotFoundError", result.stderr)
+        default = self.run_script(enforcing, self.make_payload("default", "Read", read), str(reader))
+
         self.assertEqual((default.returncode, default.stdout, default.stderr), (0, "", ""))
 
 
@@ -473,6 +541,61 @@ class JudgmentRecordTest(GuardTestCase):
         self.assertEqual(output[OUTPUT_KEY][DECISION_KEY] if output else None, ASK)
         self.assertEqual(records, [])
         self.assertIn("could not record the decision", errors.getvalue())
+
+    def test_enforcing_records_answers_code_tool_calls_and_the_calls_inside_them(self) -> None:
+        """Once the guard enforces, a plain pass leaves no line, so the log keeps those that still show a code tool's
+        calls reaching the guard; observing records the plain pass too (review of the enable conditions,
+        2026-12-05)."""
+        calls = [
+            ("toolu_plain", "Bash", {"command": "true"}),
+            ("toolu_code", "REPL", {"code": "await $`true`"}),
+            ("repl_inner", "Bash", {"command": "true"}),
+            ("toolu_cc_inner", "Read", {"file_path": str(self.world.root / "a.txt")}),
+            ("toolu_asked", "Bash", {"command": 'rm -rf "$FOLDER/skills"'}),
+        ]
+        enforced: list[dict[str, Any]] = []
+        observed: list[dict[str, Any]] = []
+
+        for tool_use, tool_name, tool_input in calls:
+            hook_input = {
+                **self.make_asked_input(),
+                TOOL_USE_ID_KEY: tool_use,
+                "tool_name": tool_name,
+                "tool_input": tool_input,
+            }
+
+            with mock.patch.object(guard, "_append_log", enforced.append):
+                guard.make_output(hook_input)
+            with mock.patch.object(guard, "_append_log", observed.append):
+                self.assertIsNone(guard._observe(hook_input))
+        self.assertEqual(
+            [record[TOOL_USE_KEY] for record in enforced],
+            ["toolu_code", "repl_inner", "toolu_cc_inner", "toolu_asked"],
+        )
+        self.assertEqual([record[TOOL_USE_KEY] for record in observed], [tool_use for tool_use, _, _ in calls])
+        self.assertEqual({record[ENFORCED_KEY] for record in enforced}, {True})
+        self.assertEqual({record[ENFORCED_KEY] for record in observed}, {False})
+
+    def test_an_error_in_the_judgment_is_recorded_with_its_call_on_both_paths(self) -> None:
+        """An error's line names its call and whether the guard enforced on it, as the other lines do, with the error's
+        kind but not its message (review of the enforcing preparation, 2026-12-05)."""
+        hook_input = {**self.make_asked_input(), TOOL_USE_ID_KEY: "repl_inner"}
+        records: list[dict[str, Any]] = []
+        broken = mock.patch.object(guard, "expand_calls", side_effect=RuntimeError(SECRET_WORD))
+        keeps_log = mock.patch.object(guard, "_append_log", records.append)
+
+        with broken, keeps_log:
+            for answer in (guard._observe, guard.make_output):
+                with self.subTest(path=answer.__name__), self.assertRaises(RuntimeError):
+                    answer(hook_input)
+        context = [(record["session"], record[TOOL_USE_KEY], record["tool"], record["event"]) for record in records]
+
+        self.assertEqual([record[ENFORCED_KEY] for record in records], [False, True])
+        self.assertEqual(
+            {(record["decision"], record["error"]) for record in records}, {(ERROR_DECISION, "RuntimeError")}
+        )
+        self.assertEqual(set(context), {(SESSION_ID, "repl_inner", "Bash", "PreToolUse")})
+        self.assertNotIn(SECRET_WORD, json.dumps(records))
 
     def test_reading_whether_git_holds_a_script_runs_no_filter_program(self) -> None:
         """`git status` runs a filter on a file whose saved timestamps no longer match, and the guard only judges
@@ -1215,7 +1338,7 @@ class PlanThreeReviewTest(GuardTestCase):
         hook_input = {
             "hook_event_name": "PreToolUse",
             "session_id": SESSION_ID,
-            "tool_use_id": "toolu_test",
+            TOOL_USE_ID_KEY: "toolu_test",
             "agent_id": "agent_test",
             "tool_name": "Bash",
             "tool_input": {"command": f"python3 -c \"print('{SECRET_WORD}')\"; rm -rf {self.project}/x"},
@@ -1231,7 +1354,7 @@ class PlanThreeReviewTest(GuardTestCase):
         self.assertEqual(record["programs"], ["python3", "rm"])
         self.assertEqual(record["errors"], ["git"])
         self.assertEqual(record["checks"], ["deletion"])
-        self.assertEqual((record["tool_use"], record["agent"]), ("toolu_test", "agent_test"))
+        self.assertEqual((record[TOOL_USE_KEY], record["agent"]), ("toolu_test", "agent_test"))
         self.assertEqual(record["written"], ["home"])
         self.assertNotIn(SECRET_WORD, self.world.log.read_text(encoding=ENCODING))
 
