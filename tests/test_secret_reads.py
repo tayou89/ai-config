@@ -2,12 +2,14 @@
 
 from __future__ import annotations
 
+import errno
 import functools
 import json
 import os
 import sys
 import tempfile
 import unittest
+from collections.abc import Callable
 from pathlib import Path
 from unittest import mock
 
@@ -15,6 +17,7 @@ from secret_fakes import FAKE, FAKE_SHORT, make_fake
 from workflow_world import SCRIPTS_DIRECTORY, load_script
 
 secret_paths = load_script("secret_paths")
+secret_files = sys.modules["secret_files"]
 secret_reads = load_script("secret_reads")
 secret_text = load_script("secret_text")
 command_calls = load_script("command_calls")
@@ -30,6 +33,14 @@ MASKED_READER = "masked-read.py"
 SECRET_NAME = "API_TOKEN"
 TYPED_VALUE = "placeholder-typed-value"
 SHORT_TYPED_VALUE = "main"
+CONFIG_NAME = "config.json"
+FOLDER_FLAGS = os.O_RDONLY | os.O_DIRECTORY
+LONG_PATH_LENGTH = 4096
+SEARCH_ONLY_MODE = 0o311
+OPEN_FOLDER_MODE = 0o755
+FILE_MODE = 0o600
+UNREADABLE_MODE = 0
+OPEN_FILES_FOLDER = "/dev/fd"
 _EMPTY_CONFIG = tempfile.TemporaryDirectory()
 _EMPTY_CONFIG_PATCH = mock.patch.dict(os.environ, {CONFIG_VARIABLE: _EMPTY_CONFIG.name})
 
@@ -42,6 +53,25 @@ def setUpModule() -> None:
 def tearDownModule() -> None:
     _EMPTY_CONFIG_PATCH.stop()
     _EMPTY_CONFIG.cleanup()
+
+
+def count_open_files() -> int:
+    return len(os.listdir(OPEN_FILES_FOLDER))
+
+
+def make_close_failing_once() -> Callable[[int], None]:
+    """A close that releases the number and then reports a failure the first time, as Linux does on an input error."""
+    close = os.close
+    failures = [errno.EIO]
+
+    def close_failing_once(number: int) -> None:
+        close(number)
+        if failures:
+            failure = failures.pop()
+
+            raise OSError(failure, os.strerror(failure))
+
+    return close_failing_once
 
 
 class MaskSecretsTest(unittest.TestCase):
@@ -439,6 +469,104 @@ class SecretFileTest(unittest.TestCase):
             self.assertEqual(self.find_kind(str(inner)), "STORE")
             self.assertEqual(self.find_kind("keys"), "STORE")
             self.assertIsNone(self.find_kind("."))
+
+    def test_a_name_too_long_for_the_system_names_no_file(self) -> None:
+        """A long argument that only looks like a name, such as a search pattern, is no file rather than a failure,
+        whether one part or the whole path is too long, in the bypass guard's secret check and the commit check
+        alike (the bypass guard's error lines, 2026-12-05)."""
+        pattern = "def _expand|" * 40
+        deep = "/".join(["folder" * 40] * 30)
+
+        for name in [f"{pattern}.json", f"{deep}/config.json", f"{self.folder}/{deep}/{pattern}.json"]:
+            with self.subTest(length=len(name)):
+                self.assertIsNone(self.find_kind(name))
+                self.assertIsNone(secret_files.read_file_head(name))
+
+    def test_a_file_deeper_than_the_path_limit_is_still_read(self) -> None:
+        """A file whose whole path is longer than the system takes in one call, which a program in a nearby folder
+        can still open, is judged by its content like any other."""
+        path = self.make_deep_file("deep")
+
+        self.assertGreater(len(path), LONG_PATH_LENGTH)
+        self.assertEqual(self.find_kind(path), "CONTENT")
+
+    def test_a_long_path_that_ends_in_a_slash_or_holds_only_slashes_names_no_file(self) -> None:
+        """A path that ends in a slash names a folder, so a file there is no file, as for `open`; one made of slashes
+        alone is the top folder."""
+        path = self.make_deep_file("slash")
+
+        for name in [f"{path}/", "/" * (LONG_PATH_LENGTH + 100), f"{os.path.dirname(path)}/"]:
+            with self.subTest(name=name[-20:]):
+                self.assertIsNone(secret_paths.read_file_bytes(name))
+
+    def test_a_link_that_makes_the_path_too_long_is_not_read_as_no_file(self) -> None:
+        """A short name whose link target makes the path too long while it is followed still names a file (POSIX
+        `open`, ENAMETOOLONG; macOS counts the link and the rest of the path together), so the read raises or reads
+        the file and never reports it missing (review of the code, 2026-12-05)."""
+        real = Path(self.folder, "real")
+
+        real.mkdir()
+        (real / CONFIG_NAME).write_text(json.dumps({"authToken": FAKE}), encoding=ENCODING)
+        os.symlink("./" * 500 + "real", Path(self.folder, "b"))
+        os.symlink("./" * 400 + "b/" + "./" * 100 + CONFIG_NAME, Path(self.folder, "a"))
+        path = self.folder + "/." * (LONG_PATH_LENGTH // 2) + "/a"
+
+        try:
+            content = secret_paths.read_file_bytes(path)
+        except OSError:
+            content = b"raised"
+        self.assertIsNotNone(content)
+
+    def test_a_folder_it_may_only_search_still_leads_to_the_file(self) -> None:
+        """Following a path needs only search permission on each folder, so a folder whose list cannot be read still
+        leads to a file there (POSIX `open`, O_SEARCH)."""
+        path = self.make_deep_file("search-only")
+        locked = Path(self.folder, "search-only")
+
+        locked.chmod(SEARCH_ONLY_MODE)
+        try:
+            self.assertEqual(self.find_kind(path), "CONTENT")
+        finally:
+            locked.chmod(OPEN_FOLDER_MODE)
+
+    def test_a_long_path_raises_any_other_failure(self) -> None:
+        path = self.make_deep_file("unreadable", UNREADABLE_MODE)
+
+        with self.assertRaises(PermissionError):
+            secret_paths.read_file_bytes(path)
+
+    def test_a_long_path_leaves_no_folder_open(self) -> None:
+        """Every folder opened on the way is closed, also when closing one of them fails (review of the code,
+        2026-12-05)."""
+        path = self.make_deep_file("closing")
+        before = count_open_files()
+
+        for name in [path, f"{path}.missing", os.path.dirname(path), f"{path}/"]:
+            secret_paths.read_file_bytes(name)
+        self.assertEqual(count_open_files(), before)
+        with mock.patch.object(os, "close", side_effect=make_close_failing_once()):
+            with self.assertRaises(OSError):
+                secret_paths.read_file_bytes(path)
+        self.assertEqual(count_open_files(), before)
+
+    def make_deep_file(self, top: str, mode: int = FILE_MODE) -> str:
+        """A secret-holding config file under `top` whose whole path is longer than the system takes in one call."""
+        parts = [top, *["d" * 200] * 25]
+        folder = os.open(self.folder, FOLDER_FLAGS)
+
+        try:
+            for part in parts:
+                os.mkdir(part, dir_fd=folder)
+                previous, folder = folder, os.open(part, FOLDER_FLAGS, dir_fd=folder)
+
+                os.close(previous)
+            handle = os.open(CONFIG_NAME, os.O_WRONLY | os.O_CREAT, mode, dir_fd=folder)
+
+            with os.fdopen(handle, "w", encoding=ENCODING) as file:
+                file.write(json.dumps({"authToken": FAKE}))
+        finally:
+            os.close(folder)
+        return os.path.join(self.folder, *parts, CONFIG_NAME)
 
     def test_a_file_it_cannot_read_raises(self) -> None:
         secret = Path(self.folder, "settings.json")
