@@ -1,11 +1,10 @@
 ---
 name: milestone-delivery
-description: Milestone workflow for a project whose rules explicitly adopt milestone delivery: a planning report at each planning-scope approval, approved designs and milestone plan with a versioned feature list, automatic checks between demos, an always-ask list, and a milestone-end report. Do not apply it in other projects.
+description: Milestone workflow for a project whose rules explicitly adopt milestone delivery: a planning report at each planning-scope approval, reviewed designs and milestone plan with a versioned feature list, automatic checks between demos, an always-ask list, and a milestone-end report. Do not apply it in other projects.
 ---
 
-<!-- Adapted from skills/milestone-delivery/SKILL.md at 24775fd15b65c0fc820f614a6550ab2fe250afff -->
+<!-- Adapted from skills/milestone-delivery/SKILL.md at bb171618e229e5cf2b7dea3ce109bf299634b6a1 -->
 <!-- Left out or changed on purpose (audited 2026-11-24):
-- "Approvals" says an approved milestone plan counts as the file-change approval the Codex global instructions ask for, since Codex asks before creating or modifying files.
 - "Milestone report" keeps the report in the project's report folder and points at knowledge-vault "Read only": Codex only reads the vault (user decision, 2026-11-13).
 -->
 
@@ -16,20 +15,20 @@ Apply only after a project's rules explicitly adopt milestone delivery (user dec
 ## Approvals
 
 - A milestone is one flow the user can use from start to end.
-- First get the designs the milestone depends on approved, as `code-plan` 3a requires. Then get the milestone plan approved: its scope, the feature list version, and each feature's acceptance check.
-- An approved milestone plan authorizes the implementation inside that version, and counts as the approval that the global instructions ask for before creating or modifying files there. Record substantial implementation units as child plans under `code-plan`, and revise a child plan without a new approval while it stays inside the approved scope and the approved designs.
-- All existing approval requirements remain in force. Milestone approval does not waive the prerequisite-design check, required reviews, or the `code-plan` stop after three unanticipated changes. Ask when work leaves the approved scope or reaches an action that needs approval; do not ask again for a concrete action already authorized.
-- The other user confirmations are the planning scope, screen drafts on a comparison board, each production deploy, each change to a running service, and the demo at the milestone end.
+- First settle the designs the milestone depends on, as `code-plan` 3a requires. Then show the milestone plan (its scope, the feature list version, and each feature's acceptance check) and go on after its independent review, as Core Work Principles item 2 sets; only a plan that changes the planning scope the user approved waits for them (decision 2026-12-05).
+- A reviewed milestone plan authorizes the implementation inside that version. Record substantial implementation units as child plans under `code-plan`, and revise a child plan without a new approval while it stays inside the milestone scope and its designs.
+- The milestone plan does not waive the prerequisite-design check, required reviews, or the `code-plan` stop after three unanticipated changes. Ask when work reaches an action on the list below; do not ask again for a concrete action already authorized.
+- The other user confirmations are the planning scope, each production deploy, each change to a running service, and the demo at the milestone end; screen drafts go on a comparison board and proceed with the recommended option, as `decisions-and-collaboration` "Plans and recommendations" sets (decision 2026-12-05).
 
 ## Always ask, even mid-milestone
 
-- Stop and ask before anything that adds cost; a change to what personal data is collected, how long it is kept, or who receives it; a hard-to-undo production database or data change; a change to sign-in or permission rules; adding, removing, or redefining a feature or its acceptance check; a technology outside the vault's stack catalog; or a dependency whose license restricts commercial use or requires publishing code.
+- Stop and ask before anything that adds cost; anything touching personal data or law, except reversible screen, copy, or flow design without real data, which is decided on your recommendation and recorded (decision 2026-12-05); a hard-to-undo production database or data change; a change to sign-in or permission rules; adding, removing, or redefining a feature or acceptance check the user approved; or a dependency whose license restricts commercial use or requires publishing code.
 - Decide everything else yourself (permissively licensed libraries, code structure inside approved designs, test approach, performance methods, development setup, bug fixes within approved behavior), record each decision with its reason in the project's decision record at once, and report them together at the milestone end.
 
 ## Feature list, checks, and progress
 
-- Keep the feature list as JSON from the vault template: the approved version with the user's approval words and date, then one entry per user-visible behavior with its parent item in the project's task list, steps, an executable acceptance check, and `passes`.
-- During implementation change only `passes`. Any other change needs the user's approval and a new version that records it; the project's automatic checks reject a changed definition without a new version.
+- Keep the feature list as JSON from the vault template: the current version with its review and date (and the user's words where they approved it), then one entry per user-visible behavior with its parent item in the project's task list, steps, an executable acceptance check, and `passes`.
+- During implementation change only `passes`. Any other change needs a new version that records why and its review, and the user's approval when it changes a feature or acceptance check they approved; the project's automatic checks reject a changed definition without a new version.
 - `passes` tracks progress only. The milestone is complete when every acceptance check passes on the current commit, and the report cites that run. When a passed feature fails again, set it back to false and log the failing check.
 - Verify each feature end to end in the running product as a user would (a browser for a web app), not only with unit tests.
 - Work on one feature at a time, commit after each, and append to the progress log what was done, what is next, and which checks fail.
