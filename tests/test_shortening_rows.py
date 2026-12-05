@@ -23,7 +23,7 @@ GIT_SETTINGS = {
 }
 QUIET = "-q"
 RULE = "shared-rules/sample.md"
-CODEX_COPY = "codex/AGENTS.md"
+CODEX_COPY = "codex/global-instructions.md"
 GENERATED_COPY = "skills/sample/SKILL.md"
 BASE_RULE = """\
 # Sample rules

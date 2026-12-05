@@ -1,6 +1,6 @@
 # Shared Configuration Project Rules
 
-Rules for work on this repository itself. The root `CLAUDE.md` is the global Claude file and `codex/AGENTS.md` the global Codex file that `scripts/install.py` installs for every project, so rules that only this repository follows live here: Codex reads this file in this repository, Claude Code reads it through `.claude/CLAUDE.md`, and the session hooks read its role list through `scripts/project_rules.py`.
+Rules for work on this repository itself. The root `CLAUDE.md` is the global Claude file and `codex/global-instructions.md` the global Codex file that `scripts/install.py` installs for every project, so rules that only this repository follows live here: Codex reads this file in this repository, Claude Code reads it through `.claude/CLAUDE.md`, and the session hooks read its role list through `scripts/project_rules.py`.
 
 ## Goal
 

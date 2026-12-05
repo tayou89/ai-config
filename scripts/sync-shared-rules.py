@@ -8,7 +8,7 @@ shared-rules/ is the single source for both tools. Claude loads every file
 in its rules directory in every session, while Codex reads one global
 AGENTS.md without imports and caps the combined instruction size. So each
 always-relevant rule becomes a file in Claude's rules/ and a section
-embedded in codex/AGENTS.md, and each task-scoped rule becomes a Claude
+embedded in codex/global-instructions.md, and each task-scoped rule becomes a Claude
 skill and a Codex skill that load only when their task comes up.
 
 With --check, nothing is written; the script lists stale copies and exits 1.
@@ -16,7 +16,7 @@ With --check, nothing is written; the script lists stale copies and exits 1.
 Exit codes:
     0  copies are current (or were written)
     1  stale copies found with --check
-    2  codex/AGENTS.md lacks a section for an always-loaded rule
+    2  codex/global-instructions.md lacks a section for an always-loaded rule
     3  a file in shared-rules/ or rules/ is not registered in this script
 """
 
@@ -33,12 +33,12 @@ CLAUDE_RULES_DIR = ROOT / "rules"
 CLAUDE_SKILLS_DIR = ROOT / "skills"
 CODEX_DIR = ROOT / "codex"
 CODEX_SKILLS_DIR = CODEX_DIR / "skills"
-AGENTS_PATH = CODEX_DIR / "AGENTS.md"
+AGENTS_PATH = CODEX_DIR / "global-instructions.md"
 SCRIPT_PATH = "scripts/sync-shared-rules.py"
 
 CLAUDE_SKILL_FRONTMATTER = "user-invocable: false\n"
 
-# source file -> its section heading in codex/AGENTS.md
+# source file -> its section heading in codex/global-instructions.md
 ALWAYS_RULES = {
     "skill-triggers.md": "## Skill Triggers",
     "work-principles.md": "## Core Work Principles",
