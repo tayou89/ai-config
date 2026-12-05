@@ -1,10 +1,12 @@
-"""Find the decision rows of a notes index that stayed handed on for more than a day, and tell each row once a day.
+"""Find the decision and follow-up rows of a notes index left handed on or past their check, telling each once a day.
 
 A user decision that another session carries out is one row of a table under a "Decisions" heading in the notes index
-of its project, whose state cell is a state word followed by the date of that change (report-writing "Notes folders",
-user decision, 2026-11-29). A main session lists the rows still handed on and asks each owner about rows handed on
-more than a day earlier (session-management, user decision, 2026-11-29). People edit the table by hand, so every line
-of a decision section that looks like a row but cannot be read is named rather than skipped.
+of its project, and a follow-up step a report hands to another owner is one row of a table under a "Follow-ups"
+heading there; each state cell is a state word followed by the date of that change, and a follow-up row also names
+its next check date (report-writing "Notes folders", user decisions, 2026-11-29 and 2026-12-05). A main session lists
+the rows still handed on and asks each owner about rows handed on more than a day earlier, and about received
+follow-ups whose check date has come (session-management). People edit the tables by hand, so every line of such a
+section that looks like a row but cannot be read is named rather than skipped.
 """
 
 from __future__ import annotations
@@ -18,9 +20,16 @@ import subprocess
 import time
 from collections.abc import Callable
 from dataclasses import dataclass
+from enum import Enum
 from pathlib import Path
 
 from integration_lock import hold_file_lock
+
+
+class TableKind(str, Enum):
+    DECISION = "decision"
+    FOLLOW_UP = "follow-up"
+
 
 _INDEX_FILE_NAME = "INDEX.md"
 _NOTES_DIRECTORY = Path("Documents") / "session-notes"
@@ -28,22 +37,56 @@ _RECORD_DIRECTORY_NAME = "handed-decisions-notice"
 _LOCK_FILE_NAME = "records.lock"
 _ENCODING = "utf-8"
 _HEADING = re.compile(r"^ {0,3}(?P<level>#{1,6})[ \t]+(?P<title>.*?)[ \t]*#*[ \t]*$")
-_DECISION_TITLES = ("결정", "Decisions")
+_SECTION_KINDS = {
+    "결정": TableKind.DECISION,
+    "Decisions": TableKind.DECISION,
+    "후속 일": TableKind.FOLLOW_UP,
+    "Follow-ups": TableKind.FOLLOW_UP,
+}
 _FENCE = re.compile(r"^ {0,3}(?P<marks>\x60{3,}|~{3,})(?P<rest>.*)$")
 _INDENTED_CODE = re.compile(r"^( {4}|\t)")
 _SEPARATOR_CELL = re.compile(r"^:?-{3,}:?$")
 _STATE_CELL = re.compile(r"^(?P<word>\D+?)[ \t]+(?:(?P<year>\d{4})-)?(?P<month>\d{1,2})-(?P<day>\d{1,2})(?![\d-])")
+_CHECK_CELL = re.compile(r"(?P<year>\d{4})-(?P<month>\d{2})-(?P<day>\d{2})")
 _REMOTE_NAME = re.compile(r"(?P<name>[^/:\\]+?)(?:\.git)?/?$")
 _CELL_BORDER = re.compile(r"(?<!\\)\|")
 _PIPE = "|"
 _MARKS_GROUP = "marks"
 _LEVEL_GROUP = "level"
 _YEAR_GROUP = "year"
+_WORD_GROUP = "word"
+_MONTH_GROUP = "month"
+_DAY_GROUP = "day"
 _STATE_HEADERS = ("상태", "State")
 _OWNER_HEADERS = ("맡은 세션", "Owner session")
-_WORDS_HEADERS = ("사용자 말과 날짜", "User's words with their date")
+_WORDS_HEADERS = ("사용자 말과 날짜", "사용자 말(날짜)", "User's words with their date")
+_STEP_HEADERS = ("할 일", "Step")
+_DATE_HEADERS = ("날짜", "Date")
+_REQUEST_HEADERS = ("요청한 문서", "Requesting document")
+_APPROVAL_HEADERS = ("승인 근거", "Approval")
+_CHECK_HEADERS = ("다음 확인일", "Next check date")
+_TEXT_HEADERS = {TableKind.DECISION: _WORDS_HEADERS, TableKind.FOLLOW_UP: _STEP_HEADERS}
+_REQUIRED_HEADERS = {
+    TableKind.DECISION: (_STATE_HEADERS, _OWNER_HEADERS, _WORDS_HEADERS),
+    TableKind.FOLLOW_UP: (
+        _DATE_HEADERS,
+        _STEP_HEADERS,
+        _REQUEST_HEADERS,
+        _APPROVAL_HEADERS,
+        _OWNER_HEADERS,
+        _STATE_HEADERS,
+        _CHECK_HEADERS,
+    ),
+}
 _HANDED_WORDS = ("맡김", "handed on")
-_OTHER_STATE_WORDS = ("정함", "받음", "끝남", "decided", "received", "done")
+_RECEIVED_WORDS = ("받음", "received")
+_DONE_WORDS = ("끝남", "done")
+_DECIDED_WORDS = ("정함", "decided")
+_OPEN_WORDS = (*_HANDED_WORDS, *_RECEIVED_WORDS)
+_STATE_WORDS = {
+    TableKind.DECISION: (*_DECIDED_WORDS, *_OPEN_WORDS, *_DONE_WORDS),
+    TableKind.FOLLOW_UP: (*_OPEN_WORDS, *_DONE_WORDS),
+}
 _OVERDUE_DAYS = 2
 _FUTURE_TYPING_DAYS = 31
 _SHOWN_LIMIT = 5
@@ -59,42 +102,58 @@ _PARTIAL_SUFFIX = ".tmp"
 _RECORD_SUFFIX = ".json"
 _UNSAFE_NAME_CHARACTERS = re.compile(r"[^\w-]")
 _KEY_SEPARATOR = "\x1f"
+_DATE_FORMAT = "%m-%d"
 _OVERDUE_NOTICE = "{index} holds {total} decision {noun} handed on (맡김) for more than a day; not yet told today: {rows}. session-management has a main session ask each owner about them."
+_FOLLOW_UP_NOTICE = "{index} holds {total} follow-up {noun} handed on (맡김) for more than a day or received (받음) with the next check date reached; not yet told today: {rows}. session-management has a main session ask each owner about them."
 _MORE_ROWS = "; {count} more on a later turn"
 _ROW_TEXT = 'line {line}, {owner}, handed on {date}, "{words}"'
-_UNREADABLE_NOTICE = "Lines {lines} of the decision section in {index} look like decision rows but are not table rows with a state word and a past date the check can read."
-_TABLE_MISSING_NOTICE = "{index} mentions 맡김 or handed on but has no decision table with 상태, 맡은 세션, and 사용자 말과 날짜 columns (or State, Owner session, and User's words with their date)."
-_FAILURE_NOTICE = "The check for decision rows handed on for more than a day could not finish ({error}), so this turn has no such list."
+_FOLLOW_UP_ROW_TEXT = 'line {line}, {owner}, {state} {date}, next check {check}, "{words}"'
+_NO_CHECK_DATE = "unset"
+_UNREADABLE_NOTICE = "Lines {lines} of {index} look like decision or follow-up rows but cannot be read: each needs a table under a 결정 or 후속 일 heading (Decisions or Follow-ups) with the columns the reports rule names, a state word that table uses with a past date, and for a follow-up its owner and step and, once received, a next check date written as YYYY-MM-DD."
+_TABLE_MISSING_NOTICE = "{index} mentions 맡김 or handed on but has no decision table with 상태, 맡은 세션, and 사용자 말과 날짜 columns (or State, Owner session, and User's words with their date), nor a follow-up table with 상태, 맡은 세션, 할 일, and 다음 확인일 columns (or State, Owner session, Step, and Next check date)."
+_FAILURE_NOTICE = "The check for decision and follow-up rows left handed on or past their check could not finish ({error}), so this turn has no such list."
 
 
 @dataclass(frozen=True)
 class HandedRow:
-    """A row still handed on: its line in the index, its owner, the user's words, the day, and a key for the row.
+    """A row due for a question: its line in the index, its table, owner, text, state, and a key for the row.
 
-    The key leaves out the line number, so moving a row keeps it; editing its words or owner makes it a new row.
+    The key leaves out the line number, so moving a row keeps it; editing its text, owner, state, or check date makes
+    it a new row. The text is the user's words for a decision and the step for a follow-up.
     """
 
     line_number: int
+    kind: TableKind
     owner: str
     words: str
-    handed_on: datetime.date
+    state_word: str
+    state_on: datetime.date
+    check_on: datetime.date | None
     key: str
 
 
 @dataclass(frozen=True)
-class DecisionTableReading:
-    """Rows handed on more than a day ago, decision lines that cannot be read, and whether a needed table is missing."""
+class HandedTablesReading:
+    """Rows due for a question, section lines that cannot be read, and whether a needed table is missing."""
 
-    overdue_rows: tuple[HandedRow, ...]
+    due_rows: tuple[HandedRow, ...]
     unreadable_lines: tuple[tuple[int, str], ...]
     is_table_missing: bool
 
     def has_findings(self) -> bool:
-        return bool(self.overdue_rows or self.unreadable_lines or self.is_table_missing)
+        return bool(self.due_rows or self.unreadable_lines or self.is_table_missing)
+
+
+@dataclass(frozen=True)
+class _Section:
+    start: int
+    end: int
+    kind: TableKind
 
 
 @dataclass(frozen=True)
 class _Table:
+    kind: TableKind
     header_line: int
     header: list[str]
     rows: list[tuple[int, list[str]]]
@@ -113,7 +172,7 @@ def make_handed_notice(
     """
     try:
         index = _find_notes_index(find_checkout())
-        reading = read_decision_table(index.read_text(encoding=_ENCODING) if index is not None else "", today)
+        reading = read_handed_tables(index.read_text(encoding=_ENCODING) if index is not None else "", today)
         directory = config_directory / _RECORD_DIRECTORY_NAME
 
         return (
@@ -130,22 +189,26 @@ def describe_handed_failure(error: Exception) -> str:
     return _FAILURE_NOTICE.format(error=f"{type(error).__name__}: {error}")
 
 
-def read_decision_table(text: str, today: datetime.date) -> DecisionTableReading:
-    """Every decision section of the index, each to the next heading of the same or a higher level, code left out."""
+def read_handed_tables(text: str, today: datetime.date) -> HandedTablesReading:
+    """Every decision and follow-up section of the index, each to the next heading of the same or a higher level, code
+    left out; a line belongs to the innermost such section, so a follow-up section inside a decision one keeps its kind.
+    A table row elsewhere with a handed-on or received state cell is named too, since a renamed heading or column
+    would otherwise hide it."""
     lines = text.splitlines()
     code = _list_code_lines(lines)
-    sections = _list_decision_sections(lines, code)
+    sections = _list_handed_sections(lines, code)
     tables = [table for section in sections for table in _list_tables(lines, code, section)]
-    readable = [table for table in tables if _has_required_columns(table.header)]
-    overdue: list[HandedRow] = []
+    readable = [table for table in tables if _has_required_columns(table)]
+    due: list[HandedRow] = []
     unreadable: list[tuple[int, str]] = []
 
     for table in readable:
-        _read_table_rows(table, today, overdue, unreadable)
+        _read_table_rows(table, today, due, unreadable)
     unreadable.extend(_list_stray_lines(lines, code, sections, tables))
     unreadable.extend((table.header_line, lines[table.header_line - 1]) for table in tables if table not in readable)
-    return DecisionTableReading(
-        tuple(overdue),
+    unreadable.extend(_list_outside_rows(lines, code, sections))
+    return HandedTablesReading(
+        tuple(due),
         tuple(sorted(unreadable)),
         not readable and any(_mentions_handed_word(line) for number, line in enumerate(lines) if number not in code),
     )
@@ -182,18 +245,30 @@ def _is_closing_fence(fence: re.Match[str] | None, opening: str) -> bool:
     )
 
 
-def _list_decision_sections(lines: list[str], code: set[int]) -> list[tuple[int, int]]:
-    """Each decision section as a 0-based start (after its heading) and end; one inside another is read once."""
+def _list_handed_sections(lines: list[str], code: set[int]) -> list[_Section]:
+    """Runs of lines under the same innermost decision or follow-up heading, each from the line after a heading to the
+    next heading of the same or a higher level; a section of the same kind inside another joins it and is read once."""
     headings = _list_headings(lines, code)
-    sections: list[tuple[int, int]] = []
+    kinds: dict[int, TableKind] = {}
 
     for position, (number, match) in enumerate(headings):
         level = len(match.group(_LEVEL_GROUP))
         later = (other for other, found in headings[position + 1 :] if len(found.group(_LEVEL_GROUP)) <= level)
-        is_inside = bool(sections) and number < sections[-1][1]
+        kind = _SECTION_KINDS.get(match.group("title"))
 
-        if match.group("title") in _DECISION_TITLES and not is_inside:
-            sections.append((number + 1, next(later, len(lines))))
+        if kind is not None:
+            kinds.update(dict.fromkeys(range(number + 1, next(later, len(lines))), kind))
+    return _join_runs(kinds)
+
+
+def _join_runs(kinds: dict[int, TableKind]) -> list[_Section]:
+    sections: list[_Section] = []
+
+    for number in sorted(kinds):
+        if sections and sections[-1].end == number and sections[-1].kind == kinds[number]:
+            sections[-1] = _Section(sections[-1].start, number + 1, kinds[number])
+        else:
+            sections.append(_Section(number, number + 1, kinds[number]))
     return sections
 
 
@@ -203,14 +278,14 @@ def _list_headings(lines: list[str], code: set[int]) -> list[tuple[int, re.Match
     return [(number, match) for number, match in matches if match is not None]
 
 
-def _list_tables(lines: list[str], code: set[int], section: tuple[int, int]) -> list[_Table]:
+def _list_tables(lines: list[str], code: set[int], section: _Section) -> list[_Table]:
     """A pipe line followed by a separator line starts a table, as GitHub Markdown has it; a blank line ends it."""
     tables: list[_Table] = []
-    number = section[0]
+    number = section.start
 
-    while number < section[1]:
-        if _is_table_start(lines, code, number, section[1]):
-            table = _read_table_block(lines, code, number, section[1])
+    while number < section.end:
+        if _is_table_start(lines, code, number, section.end):
+            table = _read_table_block(lines, code, number, section)
 
             tables.append(table)
             number = table.rows[-1][0] if table.rows else number + 2
@@ -229,56 +304,81 @@ def _is_table_start(lines: list[str], code: set[int], number: int, end: int) -> 
     )
 
 
-def _read_table_block(lines: list[str], code: set[int], start: int, end: int) -> _Table:
+def _read_table_block(lines: list[str], code: set[int], start: int, section: _Section) -> _Table:
     rows: list[tuple[int, list[str]]] = []
     number = start + 2
 
-    while number < end and number not in code and lines[number].strip().startswith(_PIPE):
+    while number < section.end and number not in code and lines[number].strip().startswith(_PIPE):
         rows.append((number + 1, _split_cells(lines[number])))
         number += 1
-    return _Table(header_line=start + 1, header=_split_cells(lines[start]), rows=rows)
+    return _Table(kind=section.kind, header_line=start + 1, header=_split_cells(lines[start]), rows=rows)
 
 
 def _read_table_rows(
     table: _Table,
     today: datetime.date,
-    overdue: list[HandedRow],
+    due: list[HandedRow],
     unreadable: list[tuple[int, str]],
 ) -> None:
     state_column = _find_column(table.header, _STATE_HEADERS)
-    owner_column = _find_column(table.header, _OWNER_HEADERS)
-    words_column = _find_column(table.header, _WORDS_HEADERS)
 
     for line_number, cells in table.rows:
-        state = _parse_state(cells[state_column], today) if len(cells) == len(table.header) else None
+        state = _parse_state(cells[state_column], today, table.kind) if len(cells) == len(table.header) else None
+        check_on = _read_check_on(table, cells) if state is not None else None
 
-        if state is None:
+        if state is None or not _is_complete_row(table, cells, state[0], check_on):
             unreadable.append((line_number, _PIPE.join(cells)))
-        elif state[0] in _HANDED_WORDS and _is_overdue(state[1], today):
-            overdue.append(_make_row(line_number, cells, owner_column, words_column, state[1]))
+        elif _is_due(state[0], state[1], check_on, today):
+            due.append(_make_row(table, line_number, cells, state, check_on))
 
 
-def _make_row(line_number: int, cells: list[str], owner: int, words: int, handed_on: datetime.date) -> HandedRow:
-    key_text = _KEY_SEPARATOR.join([cells[owner], cells[words], handed_on.isoformat()])
+def _is_complete_row(table: _Table, cells: list[str], word: str, check_on: datetime.date | None) -> bool:
+    """A follow-up names its owner and step, and a received one its next check date, as the reports rule asks."""
+    return table.kind == TableKind.DECISION or (
+        bool(cells[_find_column(table.header, _OWNER_HEADERS)])
+        and bool(cells[_find_column(table.header, _STEP_HEADERS)])
+        and (word not in _RECEIVED_WORDS or check_on is not None)
+    )
 
+
+def _read_check_on(table: _Table, cells: list[str]) -> datetime.date | None:
+    """Only a follow-up has a next check date; a decision table with such a column keeps its own meaning."""
+    return (
+        _parse_check_date(cells[_find_column(table.header, _CHECK_HEADERS)])
+        if table.kind == TableKind.FOLLOW_UP
+        else None
+    )
+
+
+def _make_row(
+    table: _Table,
+    line_number: int,
+    cells: list[str],
+    state: tuple[str, datetime.date],
+    check_on: datetime.date | None,
+) -> HandedRow:
+    """The key is every cell of the row, so rows differing only in their requesting document stay apart."""
     return HandedRow(
         line_number=line_number,
-        owner=cells[owner],
-        words=cells[words],
-        handed_on=handed_on,
-        key=_hash_text(key_text),
+        kind=table.kind,
+        owner=cells[_find_column(table.header, _OWNER_HEADERS)],
+        words=cells[_find_column(table.header, _TEXT_HEADERS[table.kind])],
+        state_word=state[0],
+        state_on=state[1],
+        check_on=check_on,
+        key=_hash_text(_KEY_SEPARATOR.join([table.kind, *cells])),
     )
 
 
 def _list_stray_lines(
     lines: list[str],
     code: set[int],
-    sections: list[tuple[int, int]],
+    sections: list[_Section],
     tables: list[_Table],
 ) -> list[tuple[int, str]]:
-    """Rows a reader would take for decisions but no table holds, such as one after a blank line, are named."""
+    """Rows a reader would take for decision or follow-up rows but no table holds, such as one after a blank line."""
     table_lines = {line for table in tables for line in (table.header_line, *(row[0] for row in table.rows))}
-    numbers = (number for start, end in sections for number in range(start, end))
+    numbers = (number for section in sections for number in range(section.start, section.end))
 
     return [
         (number + 1, lines[number].strip())
@@ -287,9 +387,27 @@ def _list_stray_lines(
     ]
 
 
+def _list_outside_rows(lines: list[str], code: set[int], sections: list[_Section]) -> list[tuple[int, str]]:
+    """Table rows outside every decision and follow-up section whose cell is a handed-on or received state."""
+    inside = {number for section in sections for number in range(section.start, section.end)}
+
+    return [
+        (number + 1, line.strip())
+        for number, line in enumerate(lines)
+        if number not in inside and number not in code and line.strip().startswith(_PIPE) and _has_open_state_cell(line)
+    ]
+
+
+def _has_open_state_cell(line: str) -> bool:
+    matches = (_STATE_CELL.match(cell) for cell in _split_cells(line))
+
+    return any(match.group(_WORD_GROUP).strip() in _OPEN_WORDS for match in matches if match is not None)
+
+
 def _is_stray_row(line: str) -> bool:
-    """A line with a cell border and the handed-on word; prose that only names the word is not a row."""
-    return bool(_CELL_BORDER.search(line)) and _mentions_handed_word(line)
+    """A line with a cell border and a handed-on or received state cell; prose or a word that only contains a state
+    word is not a row."""
+    return bool(_CELL_BORDER.search(line)) and _has_open_state_cell(line)
 
 
 def _split_cells(line: str) -> list[str]:
@@ -297,12 +415,13 @@ def _split_cells(line: str) -> list[str]:
     return [cell.strip() for cell in _CELL_BORDER.split(line.strip().strip(_PIPE))]
 
 
-def _parse_state(cell: str, today: datetime.date) -> tuple[str, datetime.date] | None:
-    """The state word and the day of that change, or None for a cell that is not a known word and a real past date."""
+def _parse_state(cell: str, today: datetime.date, kind: TableKind) -> tuple[str, datetime.date] | None:
+    """The state word and the day of that change, or None for a cell that is not a word this kind of table uses and a
+    real past date."""
     match = _STATE_CELL.match(cell)
-    word = match.group("word").strip() if match else ""
+    word = match.group(_WORD_GROUP).strip() if match else ""
 
-    if match is None or word not in (*_HANDED_WORDS, *_OTHER_STATE_WORDS):
+    if match is None or word not in _STATE_WORDS[kind]:
         return None
     else:
         date = _read_state_date(match, today)
@@ -314,8 +433,8 @@ def _read_state_date(match: re.Match[str], today: datetime.date) -> datetime.dat
     """A written year must not be in the future. A month and day alone is this year's, or last year's when this
     year's is more than a month ahead, as on 01-02 for 12-31; one a month ahead or less is a typing slip."""
     try:
-        month = int(match.group("month"))
-        day = int(match.group("day"))
+        month = int(match.group(_MONTH_GROUP))
+        day = int(match.group(_DAY_GROUP))
 
         if match.group(_YEAR_GROUP):
             written = datetime.date(int(match.group(_YEAR_GROUP)), month, day)
@@ -338,6 +457,28 @@ def _place_month_day(month: int, day: int, today: datetime.date) -> datetime.dat
         return None
 
 
+def _parse_check_date(cell: str) -> datetime.date | None:
+    """A next check date is written with its year, since a month and day alone could fall on either side of a year end
+    and turn a passed check into one a year ahead."""
+    match = _CHECK_CELL.fullmatch(cell.strip())
+
+    try:
+        return (
+            datetime.date(int(match.group(_YEAR_GROUP)), int(match.group(_MONTH_GROUP)), int(match.group(_DAY_GROUP)))
+            if match is not None
+            else None
+        )
+    except ValueError:
+        return None
+
+
+def _is_due(word: str, state_on: datetime.date, check_on: datetime.date | None, today: datetime.date) -> bool:
+    """Handed on more than a day earlier, or received with its next check date today or past."""
+    return (word in _HANDED_WORDS and _is_overdue(state_on, today)) or (
+        word in _RECEIVED_WORDS and check_on is not None and check_on <= today
+    )
+
+
 def _is_overdue(handed_on: datetime.date, today: datetime.date) -> bool:
     """Handed on more than a day earlier: two calendar days back or more, since the row keeps no time of day."""
     return (today - handed_on).days >= _OVERDUE_DAYS
@@ -347,8 +488,15 @@ def _find_column(header: list[str], names: tuple[str, ...]) -> int:
     return next(number for number, cell in enumerate(header) if cell in names)
 
 
-def _has_required_columns(header: list[str]) -> bool:
-    return all(any(cell in names for cell in header) for names in (_STATE_HEADERS, _OWNER_HEADERS, _WORDS_HEADERS))
+def _has_required_columns(table: _Table) -> bool:
+    """A decision table needs its three read columns among others; a follow-up table has exactly its seven, each once,
+    as the reports rule names them."""
+    required = _REQUIRED_HEADERS[table.kind]
+    counts = [sum(cell in names for cell in table.header) for names in required]
+
+    return all(count >= 1 for count in counts) and (
+        table.kind == TableKind.DECISION or (len(table.header) == len(required) and all(count == 1 for count in counts))
+    )
 
 
 def _mentions_handed_word(text: str) -> bool:
@@ -357,7 +505,7 @@ def _mentions_handed_word(text: str) -> bool:
 
 def _tell_new(
     index: Path,
-    reading: DecisionTableReading,
+    reading: HandedTablesReading,
     directory: Path,
     session_id: str,
     today: datetime.date,
@@ -377,51 +525,45 @@ def _tell_new(
 
 def _select_new_sentences(
     index: Path,
-    reading: DecisionTableReading,
+    reading: HandedTablesReading,
     record: Path,
     today: datetime.date,
 ) -> str | None:
     """Sentences for the rows, lines, and missing table not yet told today; only what a sentence names is recorded,
     so rows past the shown limit come on a later turn. The record is replaced before the notice is shown."""
     shown = _read_shown_today(record, today)
-    new_rows = [row for row in reading.overdue_rows if row.key not in shown]
-    named_rows = new_rows[:_SHOWN_LIMIT]
     new_lines = [line for line in reading.unreadable_lines if _hash_text(line[1]) not in shown]
     missing_key = _hash_text(str(index))
     is_missing_new = reading.is_table_missing and missing_key not in shown
-    sentences = _list_sentences(index, len(reading.overdue_rows), named_rows, len(new_rows), new_lines, is_missing_new)
-    told = {row.key for row in named_rows} | {_hash_text(line[1]) for line in new_lines}
+    sentences: list[str] = []
+    told: set[str] = set()
 
+    for kind in TableKind:
+        rows = [row for row in reading.due_rows if row.kind == kind]
+        new_rows = [row for row in rows if row.key not in shown]
+        named_rows = new_rows[:_SHOWN_LIMIT]
+
+        if named_rows:
+            sentences.append(_make_due_sentence(index, kind, len(rows), named_rows, len(new_rows)))
+            told.update(row.key for row in named_rows)
+    if new_lines:
+        sentences.append(_UNREADABLE_NOTICE.format(lines=", ".join(str(line[0]) for line in new_lines), index=index))
+        told.update(_hash_text(line[1]) for line in new_lines)
+    if is_missing_new:
+        sentences.append(_TABLE_MISSING_NOTICE.format(index=index))
+        told.add(missing_key)
     if sentences:
-        _write_record(record, today, shown | told | ({missing_key} if is_missing_new else set()))
+        _write_record(record, today, shown | told)
         return " ".join(sentences)
     else:
         return None
 
 
-def _list_sentences(
-    index: Path,
-    total: int,
-    rows: list[HandedRow],
-    new_count: int,
-    lines: list[tuple[int, str]],
-    is_table_missing: bool,
-) -> list[str]:
-    sentences: list[str] = []
-
-    if rows:
-        sentences.append(_make_overdue_sentence(index, total, rows, new_count))
-    if lines:
-        sentences.append(_UNREADABLE_NOTICE.format(lines=", ".join(str(line[0]) for line in lines), index=index))
-    if is_table_missing:
-        sentences.append(_TABLE_MISSING_NOTICE.format(index=index))
-    return sentences
-
-
-def _make_overdue_sentence(index: Path, total: int, rows: list[HandedRow], new_count: int) -> str:
+def _make_due_sentence(index: Path, kind: TableKind, total: int, rows: list[HandedRow], new_count: int) -> str:
     more = _MORE_ROWS.format(count=new_count - len(rows)) if new_count > len(rows) else ""
+    notice = _OVERDUE_NOTICE if kind == TableKind.DECISION else _FOLLOW_UP_NOTICE
 
-    return _OVERDUE_NOTICE.format(
+    return notice.format(
         index=index,
         total=total,
         noun="row" if total == 1 else "rows",
@@ -430,12 +572,21 @@ def _make_overdue_sentence(index: Path, total: int, rows: list[HandedRow], new_c
 
 
 def _describe_row(row: HandedRow) -> str:
-    return _ROW_TEXT.format(
-        line=row.line_number,
-        owner=row.owner,
-        date=row.handed_on.strftime("%m-%d"),
-        words=row.words[:_WORDS_LENGTH_LIMIT],
-    )
+    words = row.words[:_WORDS_LENGTH_LIMIT]
+
+    if row.kind == TableKind.DECISION:
+        return _ROW_TEXT.format(
+            line=row.line_number, owner=row.owner, date=row.state_on.strftime(_DATE_FORMAT), words=words
+        )
+    else:
+        return _FOLLOW_UP_ROW_TEXT.format(
+            line=row.line_number,
+            owner=row.owner,
+            state=row.state_word,
+            date=row.state_on.strftime(_DATE_FORMAT),
+            check=row.check_on.strftime(_DATE_FORMAT) if row.check_on is not None else _NO_CHECK_DATE,
+            words=words,
+        )
 
 
 def _find_notes_index(checkout: Path) -> Path | None:
