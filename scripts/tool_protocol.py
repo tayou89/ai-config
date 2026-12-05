@@ -153,18 +153,24 @@ _PROTOCOLS: dict[str, ToolProtocol] = {CLAUDE_CODE: CLAUDE_CODE_PROTOCOL, CODEX:
 
 
 def select_protocol(arguments: Sequence[str]) -> ToolProtocol:
-    """The protocol of the tool the hook's first argument names, or Claude Code's without the option.
+    """The protocol of the tool the hook's first argument names, or Claude Code's without the option."""
+    return _find_protocol(read_tool_name(arguments))
+
+
+def read_tool_name(arguments: Sequence[str]) -> str:
+    """The name the hook's first argument gives the tool running it, Claude Code's without the option, and "" when
+    the option names none.
 
     Only the first argument is read, so a command a hook wraps after its own options keeps every word it holds.
     """
     first = arguments[0] if arguments else ""
 
     if first == TOOL_OPTION:
-        return _find_protocol(arguments[1] if len(arguments) > 1 else "")
+        return arguments[1] if len(arguments) > 1 else ""
     elif first.startswith(_INLINE_NAME_START):
-        return _find_protocol(first[len(_INLINE_NAME_START) :])
+        return first[len(_INLINE_NAME_START) :]
     else:
-        return CLAUDE_CODE_PROTOCOL
+        return CLAUDE_CODE
 
 
 def print_answer(protocol: ToolProtocol, event: str, output: dict[str, Any] | None) -> None:
