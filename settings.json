@@ -564,6 +564,13 @@
     "type": "command",
     "command": "/usr/bin/python3 \"$HOME/.claude/statusline-command.sh\" 2>/dev/null || python3 \"$HOME/.claude/statusline-command.sh\" 2>/dev/null || python \"$HOME/.claude/statusline-command.sh\" 2>/dev/null || \"$LOCALAPPDATA/Programs/Python/Python312/python.exe\" \"$HOME/.claude/statusline-command.sh\""
   },
+  "pluginConfigs": {
+    "cc-plugin-agents-md@builtin": {
+      "options": {
+        "instructionFiles": "claude-md-and-agents-md"
+      }
+    }
+  },
   "enabledPlugins": {
     "cloudflare@cloudflare": false,
     "frontend-design@claude-plugins-official": true,
