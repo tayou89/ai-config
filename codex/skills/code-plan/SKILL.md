@@ -3,7 +3,7 @@ name: code-plan
 description: Prepare evidence-based plans for substantial features, structural changes, complex fixes, or operational changes (settings, scheduled jobs, access, data moves), have them reviewed, and carry them out on your recommendation; skip trivial edits and already settled planning.
 ---
 
-<!-- Adapted from skills/code-plan/SKILL.md at de8b6c1d8a10af0c44436141a1c0c3e4261c461e -->
+<!-- Adapted from skills/code-plan/SKILL.md at 9420b9f26ad7de098611b71e5c666f09d180942d -->
 <!-- Left out or changed on purpose (audited 2026-11-24):
 - The opening authorization line, and sections 7 and 9 reuse existing answers instead of asking again: Codex permissions (codex/MIGRATION.md, "Repeated plan/build/commit approvals"). Section 10 also asks to confirm the commit is your own and unpushed before amending, which Claude's commit wrapper checks.
 - Section 1 uses the project's plan folder or plans/ and leaves global Git ignore settings to the shared install: codex/MIGRATION.md, "claude-plans/ plus global Git ignore changes".
@@ -157,7 +157,7 @@ Plans are written at a point in time and may omit applicable rules. When executi
 
 ## 9. Mid-Implementation Changes
 
-**Material design changes**: write a new version, mark the old one SUPERSEDED, and ask the user only when the change alters a goal or decision the user set or adds a "Tools and permissions" ask; otherwise review it as `decisions-and-collaboration` "Independent review" sets and record it under "먼저 정한 것" (decisions 2026-11-30, 12-05). In a `milestone-delivery` project, a child-plan revision that stays inside the milestone scope and its designs is recorded as a new version without a new approval; changing a design the user approved still needs their approval.
+**Material design changes**: write a new version, mark the old one SUPERSEDED, and ask the user only when `collaboration-core` "Tools and permissions" requires it; otherwise review it as `decisions-and-collaboration` "Independent review" sets and record it under "먼저 정한 것" (decisions 2026-11-30, 12-05, 12-06). In a `milestone-delivery` project, a child-plan revision that stays inside the milestone scope and its designs is recorded as a new version without a new approval; changing a design the user approved follows that list, its design exception included.
 **Minor fixes** (params, typos, user-directed): inline edit in current version, no separate approval needed.
 **Plan-implementation gap**: If implementation surfaces 3+ unanticipated changes (cast additions, signature mismatches, narrowing requirements, type errors not predicted by plan) beyond plan scope, halt and re-evaluate the plan's feasibility assumptions before proceeding. Don't accumulate workarounds — each unplanned cast is a signal that the plan-time feasibility check missed something. Update the plan or switch alternatives based on actual implementation findings. Halt at once when one finding already shows the design is wrong; the count is for changes whose cause is not yet clear. Work that does not depend on the halted design may continue within its authorization.
 
