@@ -59,7 +59,18 @@ whose first line marks this session as its starter, as started by it or as
 top-level, and sends the other Claude starts it knows (`orca orchestration
 worker-start`, `orca terminal create --command claude …`) to those two, so
 the mark is never left out by habit. A brief typed later with `orca
-terminal send` is out of its reach. Whoever runs them, it also refuses those
+terminal send` is out of its reach. A terminal passes when its one
+--command is literal text that, read with no variables of this computer
+since it may run on another, runs nothing but one call of `claude`, named
+without a folder, resuming a conversation by its full session id with only
+the options a reopened tab uses and at most one prompt that is not a bare
+word (`claude --resume <id>`): Claude Code 2.1.337 reopens it under the same
+id and transcript, keeping its first prompt and any mark in it, and stops
+when none has the id (code read 2026-12-06). The check does not verify that
+such a mark exists, and passing it does not authorize restarting a session;
+--continue, a name or no id, a fork, a set id, background mode, Claude
+Code's own commands, and any option it does not know are sent on like a
+new start. Whoever runs them, it also refuses those
 two starts with a Claude agent, or an agent it cannot read, unless every
 --surface is terminal, since a chat tab runs Claude Code without its
 terminal features (decision 2026-12-01).
@@ -72,7 +83,7 @@ import os
 import re
 import subprocess
 import sys
-from collections.abc import Callable, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -123,6 +134,7 @@ from shell_command import (
     GIT_BUILTIN_COMMANDS,
     GIT_CONFIG_SUBCOMMAND,
     GIT_EXECUTABLES,
+    OPTION_PREFIX,
     UNKNOWN_TEXT_START,
     CommandCall,
     GitCommand,
@@ -219,6 +231,14 @@ UNCHECKED_START_REASON = (
     "Start a Claude session in Orca with orca agent launch or orca worktree create and --prompt, "
     "whose brief's first line the guard can check, so the new session's hooks know which session started it: "
     "{command}{origin}."
+)
+TERMINAL_START_REASON = (
+    "This starts Claude in an Orca terminal, where the guard cannot check a new session's brief: start a new session "
+    "with orca agent launch or orca worktree create and --prompt, so its hooks know which session started it. To "
+    "reopen a conversation instead, make --command one claude call, written out word by word, that resumes it by its "
+    "full session id with no options other than --plugin-dir, --effort, --model, --dangerously-skip-permissions, and "
+    "--verbose and at most one notice that is not a single bare word, as in claude --resume <id> '<notice>'; the guard "
+    "could not show that this one only reopens a conversation: {command}{origin}."
 )
 MERGE_TOOL_REASON = (
     "This repository merges pull requests through ~/.claude/scripts/pr-merge.py "
@@ -414,6 +434,13 @@ ORCA_VALUE_OPTIONS = (
 ORCA_TERMINAL_SURFACE = "terminal"
 CLAUDE_AGENT = "claude"
 CLAUDE_AGENT_PREFIX = "claude-"
+CLAUDE_SHORT_RESUME_OPTION = "-r"
+CLAUDE_LONG_RESUME_OPTION = "--resume"
+CLAUDE_RESUME_OPTIONS = frozenset({CLAUDE_SHORT_RESUME_OPTION, CLAUDE_LONG_RESUME_OPTION})
+CLAUDE_VALUE_OPTIONS = frozenset({"--plugin-dir", "--effort", "--model"})
+CLAUDE_SWITCHES = frozenset({"--dangerously-skip-permissions", "--verbose"})
+CLAUDE_SESSION_ID_PATTERN = re.compile(r"[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}", re.IGNORECASE)
+CLAUDE_COMMAND_WORD_PATTERN = re.compile(r"[A-Za-z0-9_-]+")
 COMMIT_SUBCOMMAND = "commit"
 PUSH_SUBCOMMAND = "push"
 STAGE_SUBCOMMANDS = frozenset({"add", "stage"})
@@ -553,6 +580,12 @@ COMPOSE_OPTIONS_WITH_ARGUMENT = frozenset({
     "--parallel",
     "--progress",
 })
+
+
+@dataclass(frozen=True)
+class ClaudeReading:
+    resume_values: tuple[str, ...]
+    prompts: tuple[str, ...]
 
 
 @dataclass(frozen=True)
@@ -741,10 +774,10 @@ def make_merge_finding(call: CommandCall) -> Finding:
         return Finding(Decision.ASK, describe_call(MERGE_APPROVAL_REASON, call))
 
 
-def expand_command(command: str, cwd: str | None) -> list[CommandCall]:
+def expand_command(command: str, cwd: str | None, environment: Mapping[str, str] | None = None) -> list[CommandCall]:
     config_directory = Path(os.path.expanduser(os.environ.get(CONFIG_DIRECTORY_VARIABLE) or DEFAULT_CONFIG_DIRECTORY))
 
-    return expand_shell_command(command, cwd, config_directory)
+    return expand_shell_command(command, cwd, config_directory, environment)
 
 
 def find_git_commands(calls: list[CommandCall]) -> list[tuple[CommandCall, GitCommand]]:
@@ -1670,10 +1703,10 @@ def find_session_start_reason(call: CommandCall, session_id: str) -> str | None:
 
     if is_any_orca_command(subcommands, ORCA_BRIEFED_STARTS) and is_claude_agent:
         return find_brief_reason(call, session_id)
-    elif (is_any_orca_command(subcommands, ORCA_UNCHECKED_STARTS) and is_claude_agent) or (
-        is_any_orca_command(subcommands, frozenset({ORCA_TERMINAL_CREATE})) and is_claude_command(call)
-    ):
+    elif is_any_orca_command(subcommands, ORCA_UNCHECKED_STARTS) and is_claude_agent:
         return describe_call(UNCHECKED_START_REASON, call)
+    elif is_any_orca_command(subcommands, frozenset({ORCA_TERMINAL_CREATE})) and starts_claude_conversation(call):
+        return describe_call(TERMINAL_START_REASON, call)
     else:
         return None
 
@@ -1800,12 +1833,100 @@ def is_claude_agent_id(agent_id: str) -> bool:
     return agent_id == CLAUDE_AGENT or agent_id.startswith(CLAUDE_AGENT_PREFIX)
 
 
-def is_claude_command(call: CommandCall) -> bool:
-    """A terminal created to run Claude Code, judged by the programs its --command line runs."""
+def starts_claude_conversation(call: CommandCall) -> bool:
+    """A terminal created to run Claude Code, judged by the programs its --command line runs, other than one that only
+    reopens a conversation by its session id."""
     commands = find_option_values(call.argv[1:], ORCA_COMMAND_OPTIONS)
     inner_calls = [inner for command in commands for inner in expand_command(command, call.cwd)]
+    runs_claude = any(is_claude_program(inner) for inner in inner_calls)
 
-    return any(inner.argv and os.path.basename(inner.argv[0]) == CLAUDE_AGENT for inner in inner_calls)
+    return runs_claude and not is_claude_reopening(call)
+
+
+def is_claude_reopening(call: CommandCall) -> bool:
+    """The terminal's one --command is literal text that, read with no variables of this computer, since it may run on
+    another, runs one call and nothing else, and that call resumes a conversation by its session id."""
+    commands = find_option_items(call, ORCA_COMMAND_OPTIONS)
+    inner_calls = [inner for command, _ in commands for inner in expand_command(command, call.cwd, environment={})]
+    is_literal = len(commands) == 1 and not any(is_dynamic for _, is_dynamic in commands)
+
+    return is_literal and len(inner_calls) == 1 and is_claude_resume(inner_calls[0])
+
+
+def is_claude_resume(call: CommandCall) -> bool:
+    """A call of `claude`, named without a folder since a file of that name in the working folder could run anything,
+    written out word by word and not through an alias, a function, or an assignment, that resumes one conversation by
+    its full session id, which Claude Code 2.1.337 reopens under the same id and transcript, stopping when none has
+    it, while a name or no value picks one from a list (code read 2026-12-06). It has at most one prompt, and that
+    prompt is not a bare word, since Claude Code runs one of its own commands, such as `attach`, for a bare word in
+    that place. A plain wrapper such as exec or nohup, which runs the same words, or a redirection leaves it as it
+    is."""
+    reading = read_claude_arguments(call.argv[1:])
+    is_bare_claude = bool(call.argv) and call.argv[0] == CLAUDE_AGENT
+    is_written_out = not (
+        call.unknown_arguments or call.dynamic_name or call.dynamic_words or call.assignments or call.origin
+    )
+
+    if is_bare_claude and is_written_out and reading is not None:
+        return is_session_resume(reading)
+    else:
+        return False
+
+
+def is_session_resume(reading: ClaudeReading) -> bool:
+    values = reading.resume_values
+    names_session = len(values) == 1 and bool(CLAUDE_SESSION_ID_PATTERN.fullmatch(values[0]))
+    has_plain_prompt = len(reading.prompts) <= 1 and not any(
+        CLAUDE_COMMAND_WORD_PATTERN.fullmatch(prompt) for prompt in reading.prompts
+    )
+
+    return names_session and has_plain_prompt
+
+
+def read_claude_arguments(arguments: list[str]) -> ClaudeReading | None:
+    """How Claude Code reads the words after `claude` when every option among them is one a reopened tab uses, by
+    each option's arity in its parser (commander, Claude Code 2.1.337, read 2026-12-06): a value option takes the next
+    word or the text after its `=`, `-r` its value from the rest of its word or the next word, and `--resume` the next
+    word, or the text after its `=`, only when that word does not start with `-`. None for any other word that starts
+    with `-`, `--` included, and for an option value that does, since an option this reading does not know may take
+    the words after it and Claude Code also reads some options from the raw words before its parser."""
+    resume_values: list[str] = []
+    prompts: list[str] = []
+    index = 0
+
+    while index < len(arguments):
+        word = arguments[index]
+        name, separator, value = word.partition(OPTION_VALUE_SEPARATOR)
+        has_next_value = index + 1 < len(arguments) and not is_option_word(arguments[index + 1])
+
+        if not is_option_word(word):
+            prompts.append(word)
+            index += 1
+        elif word in CLAUDE_SWITCHES or (name in CLAUDE_VALUE_OPTIONS and separator and not is_option_word(value)):
+            index += 1
+        elif word in CLAUDE_VALUE_OPTIONS and has_next_value:
+            index += 2
+        elif name == CLAUDE_LONG_RESUME_OPTION and separator:
+            resume_values.append(value)
+            index += 1
+        elif word in CLAUDE_RESUME_OPTIONS:
+            resume_values.append(arguments[index + 1] if has_next_value else "")
+            index += 2 if has_next_value else 1
+        elif word.startswith(CLAUDE_SHORT_RESUME_OPTION):
+            resume_values.append(word.removeprefix(CLAUDE_SHORT_RESUME_OPTION))
+            index += 1
+        else:
+            return None
+    return ClaudeReading(tuple(resume_values), tuple(prompts))
+
+
+def is_claude_program(call: CommandCall) -> bool:
+    return bool(call.argv) and os.path.basename(call.argv[0]) == CLAUDE_AGENT
+
+
+def is_option_word(word: str) -> bool:
+    """A word Claude Code's parser reads as an option: one that starts with `-` and is not `-` alone."""
+    return len(word) > 1 and word.startswith(OPTION_PREFIX)
 
 
 def describe_call(template: str, call: CommandCall, **fields: str) -> str:
