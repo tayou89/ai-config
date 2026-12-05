@@ -1,6 +1,6 @@
 ---
 name: code-plan
-description: Write implementation plans and get user approval before starting non-trivial work (new features, structural changes, complex bug fixes). Auto-triggered on implementation requests.
+description: Write implementation plans, have them independently reviewed, and carry them out on your recommendation for non-trivial work (new features, structural changes, complex bug fixes, and operational changes to settings, scheduled jobs, access, or data, code or not). Auto-triggered on implementation requests.
 ---
 
 # Plan Workflow
@@ -33,7 +33,7 @@ Skipping this step produces avoidable plan revisions when implementation surface
 
 ## 3a. Design Prerequisites Gate (mandatory)
 
-Before planning an implementation step, list the designs it depends on (module structure, data model, request/response and error contracts, authentication flow, non-functional targets such as response time, and, for a step that ships to users, the operations plan's logging, alerts, and rollback from product-planning "Operations readiness"; an item that plan defers under "Demand first" is not a missing design), each with its status (approved, draft, missing) and the steps it gates, and show the list to the user whenever it changes. Plan the step only after those designs are approved, separately or as part of an approved plan, and propose a missing design as its own task first. Design the data model for the whole release scope before writing the first table, then build it incrementally: tables reference each other, and schema changes become the costliest to undo once real data exists. Work that depends on no pending design (tooling, scaffolding) may proceed in parallel when stated as such.
+Before planning an implementation step, list the designs it depends on (module structure, data model, request/response and error contracts, authentication flow, non-functional targets such as response time, and, for a step that ships to users, the operations plan's logging, alerts, and rollback from product-planning "Operations readiness"; an item that plan defers under "Demand first" is not a missing design), each with its status (approved, draft, missing) and the steps it gates, and show the list to the user whenever it changes. Plan the step only after those designs are settled as `work-principles` 2 sets (reviewed, separately or in the same plan), and plan a missing design as its own task first. Design the data model for the whole release scope before writing the first table, then build it incrementally: tables reference each other, and schema changes become the costliest to undo once real data exists. Work that depends on no pending design (tooling, scaffolding) may proceed in parallel when stated as such.
 
 ## 3b. Agent Tooling Check
 
@@ -56,6 +56,8 @@ Before drafting any plan, perform all of the following. Skipping any is the root
 3. **Cross-cutting policy fields vs metadata**: Behavior-controlling flags (cancel policy, retry policy, timeout policy) belong as top-level fields on the entity, at the same level as other policy fields, not crammed into `metadata`/generic data containers. `metadata` is for identifiers and payload, not for policy.
 4. **Shared resources**: For a quota, port, lock, or other resource that several sessions or processes use at once, name its single owner and how concurrent users reserve and release it, and check the rules that already gate that resource for conflicts, since a read-only check cannot stop two users from taking the same share (user decision, 2026-11-17).
 5. **Earlier repairs**: For a plan that fixes a failure, state the failed expectation and record `Earlier repairs:` with each earlier repair of it found in the commits, plans, and notes, searched by behavior and mechanism rather than only by file name or commit type, with what each was meant to prevent and whether it was in place when the failure recurred, or `none found` with where you searched. When there are any, say what they left in place and why this plan reaches it, as `work-principles` 4 describes (user decisions, 2026-11-18 and 2026-11-20).
+6. **Evidence before first showing**: Before a plan is first presented or sent to its independent review, and again for the parts a revision changes, tie each acceptance criterion and safety boundary it affects to the existing behavior and decisions it relies on, with their sources (reusing versioned evidence that still applies, and investigating the rest under 4c), the cases that could break it (unknown, failed, partial, repeated, and concurrent, where they change the outcome), and a check that tells success from failure, saying for a test with stand-ins what stays real and which claim it cannot prove. For a step that changes something running, record its precondition, completion evidence, state if interrupted, and undo, and link the install, generated-copy, documentation, and handover changes to the steps they complete. Keep this in the plan's own steps and tables rather than a second checklist (decision 2026-12-05).
+7. **Actions left to the user**: For each action a plan or handover leaves to the user, separate the user's decision or authorization from its execution, and record the routes checked, the tools that session has, and the rule or observed limit that stops the session from executing it; a missing API, a needed approval, or a cost of the session's route (such as interrupting an app the user is using) does not by itself make execution the user's, so ask approval for that cost and offer the user's own step only as an alternative with its own cost; unverified routes stay marked unverified, and a recurring user action counts as ongoing cost (decision 2026-12-05).
 
 ## 4b. Plan Revision Minimization
 
@@ -65,7 +67,7 @@ When a revision happens, in the new version's "Changes from v(N-1)" section, bri
 
 ## 4c. Plan Completeness
 
-All uncertain items must be fully investigated and resolved during the planning phase. Plans must not contain "TBD", "needs verification", or items deferred to implementation. If something cannot be determined without code changes, state the concrete experiment and its possible outcomes in the plan. Sample code in plans is feasibility-checked before approval: section 6 decides when the full check runs and when an additive-only plan records `Mock feasibility: skipped (additive-only change)` instead.
+All uncertain items must be fully investigated and resolved during the planning phase. Plans must not contain "TBD", "needs verification", or items deferred to implementation. If something cannot be determined without code changes, state the concrete experiment and its possible outcomes in the plan. Sample code in plans is feasibility-checked before the plan's review: section 6 decides when the full check runs and when an additive-only plan records `Mock feasibility: skipped (additive-only change)` instead.
 
 When a plan serves a goal made of listed parts (stages, areas, audiences), map each part to the steps and outputs that cover it before presenting the plan; an empty row is a gap to fill or a scope question to ask.
 
@@ -80,7 +82,7 @@ Commit messages follow git-commit skill rules separately.
 New plan = v1, revision = previous version + 1.
 
 ```markdown
-## v{N} — {YYYY-MM-DD} | PENDING APPROVAL
+## v{N} — {YYYY-MM-DD} | PENDING REVIEW
 {revision only: ### Changes from v{N-1}\n- change list}
 
 ### Goal
@@ -109,7 +111,7 @@ Module relationships, data flow, inheritance in ASCII diagrams. Skip for simple 
 
 ## 6. Mock Feasibility Check (mandatory for type/signature-changing plans)
 
-When the plan changes generic signatures, interface contracts, callback signatures, or types used across multiple consumers/providers, perform a mock feasibility check **before requesting approval**:
+When the plan changes generic signatures, interface contracts, callback signatures, or types used across multiple consumers/providers, perform a mock feasibility check **before the plan's review**:
 
 1. **Extract sample code's key signatures** — interface definitions, function signatures, generic declarations, call-site examples.
 2. **Prepare a scratch copy of the project** (a temporary worktree or copy of the current commit, with its own configuration and dependencies), stubbing only consumers and providers that do not exist yet (or a TypeScript playground for `.ts` when the project has no code yet).
@@ -118,33 +120,33 @@ When the plan changes generic signatures, interface contracts, callback signatur
 5. **Trace internal call chains**. If method A calls method B, and B's signature changes, A must still compile. Map A→B→C... chains explicitly.
 6. **Record result in the plan body** — `Mock feasibility: passed` only when every required check finished with no new failures (with what was stubbed and the baseline and trial results: counts and the names of failures and skips), `Mock feasibility: failed (reason)`, or `Mock feasibility: incomplete (what did not run and why)`.
 
-Failure → revise the plan before requesting approval. Don't defer this to implementation — implementation surprises ("the plan compiled in isolation but the whole project doesn't") almost always trace back to skipping this step.
+Failure → revise the plan before its review. Don't defer this to implementation — implementation surprises ("the plan compiled in isolation but the whole project doesn't") almost always trace back to skipping this step.
 
 **Skip allowed only when**: the plan adds optional fields without changing existing signatures, generics, or call chains. Even then, briefly note `Mock feasibility: skipped (additive-only change)` in the plan body for traceability.
 
-Run the same baseline and full-suite steps whenever a plan's code is tried in the project as evidence for approval, whether or not it changes signatures; an isolated experiment shows only the property it tests.
+Run the same baseline and full-suite steps whenever a plan's code is tried in the project as evidence for the plan, whether or not it changes signatures; an isolated experiment shows only the property it tests.
 
-## 6a. Style Compliance Check (mandatory before approval)
+## 6a. Style Compliance Check (mandatory before review)
 
-Before requesting plan approval, audit every diff block line-by-line against every rule of `code-style` and the language skill, not a subset. Record result in plan body — `Style compliance: passed (rules audited: ...)` or `Style compliance: failed (reason → fixed)`. Failure → revise diff before approval; don't carry violations into implementation.
+Before the plan's review, audit every diff block line-by-line against every rule of `code-style` and the language skill, not a subset. Record result in plan body — `Style compliance: passed (rules audited: ...)` or `Style compliance: failed (reason → fixed)`. Failure → revise diff before review; don't carry violations into implementation.
 
 **Formatter check**: When the project uses or the plan adopts an auto-formatter or a linter with automatic fixes, run them in the project's order (fixes, then formatting) over sample code that exercises every wrapping and layout rule the plan keeps: a wrapped condition, a long signature and call, multi-item collections and imports, and blank lines between definitions. Sample code without those cases passes trivially and hides conflicts. Formatter output overrides hand style; where they differ, follow the formatter and record which one wins in the language skill, not only in the plan. Record `Formatter check: passed (<tool> <version>, cases exercised)` or the differences found and how they were resolved.
 
-## 7. Request Approval
+## 7. Review, Show, and Go On
 
-Show plan summary and wait for **explicit approval**, given in this session or relayed as `session-management` "Working alongside other sessions" describes. No implementation code before approval. A plan whose changes all only narrow access, as `rule-writing` "Changing the shared configuration" describes, needs no approval: carry it out and report it; in a plan that mixes them with other changes, only those others wait (decision 2026-12-01). The plan lists the decisions left to the user, each rule change as one plain line, the prerequisite designs, and the `collaboration-core` "Tools and permissions" asks it needs; its approval covers the rest and those designs, and approval already given for the same plan stays valid (decision 2026-11-30).
-In a project whose rules adopt `milestone-delivery`, an approved milestone plan is the approval for the implementation steps inside it, under that skill's conditions.
+Have the plan independently reviewed as `decisions-and-collaboration` "Plans and recommendations" sets, show its summary, and begin without waiting for approval, as `work-principles` 2 sets (decision 2026-12-05). No implementation code before that review. The plan lists what still waits on the user (the `collaboration-core` "Tools and permissions" asks it needs and decisions the user kept), each rule change as one plain line, and the prerequisite designs; only the steps that depend on a waiting ask wait for its answer, given in this session or relayed as `session-management` "Working alongside other sessions" describes, and an answer already given for the same plan stays valid (decision 2026-11-30).
+In a project whose rules adopt `milestone-delivery`, that skill sets which steps of a milestone wait on the user.
 
-## 8. After Approval
+## 8. After Review
 
-Mark version as `APPROVED` and begin implementation.
+Mark the version `REVIEWED` (`APPROVED` once the user answered the asks it waits on) and begin implementation.
 
 Plans are written at a point in time and may omit applicable rules. When executing each step, cross-check against all relevant skill rules (typescript, code-style, etc.). If a rule covers broader scope than the plan specifies, follow the rule. Rules always override plan text.
 
 ## 9. Mid-Implementation Changes
 
-**Design changes** (logic, API, architecture): write new version (v{N+1}), mark previous as SUPERSEDED, and get approval only when the change leaves the approved goal or scope or adds a "Tools and permissions" ask; otherwise report it under "먼저 정한 것" (decision 2026-11-30).
-In a `milestone-delivery` project, a child-plan revision that stays inside the approved milestone scope and approved designs is recorded as a new version without a new approval; changing an approved design still needs approval.
+**Design changes** (logic, API, architecture): write new version (v{N+1}), mark previous as SUPERSEDED, and ask the user only when the change alters a goal or decision the user set or adds a "Tools and permissions" ask; otherwise review it as `decisions-and-collaboration` "Independent review" sets and report it under "먼저 정한 것" (decisions 2026-11-30, 12-05).
+In a `milestone-delivery` project, a child-plan revision that stays inside the approved milestone scope and approved designs is recorded as a new version without a new approval; changing a design the user approved still needs their approval.
 **Minor fixes** (params, typos, user-directed): inline edit in current version, no separate approval needed.
 **Plan-implementation gap**: If implementation surfaces 3+ unanticipated changes (cast additions, signature mismatches, narrowing requirements, type errors not predicted by plan) beyond plan scope, halt and re-evaluate the plan's feasibility assumptions before proceeding. Don't accumulate workarounds — each unplanned cast is a signal that the plan-time feasibility check missed something. Update the plan or switch alternatives based on actual implementation findings. Halt at once when one finding already shows the design is wrong; the count is for changes whose cause is not yet clear.
 
