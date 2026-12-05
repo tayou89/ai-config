@@ -994,6 +994,23 @@ class ShellGuardHookTest(unittest.TestCase):
                     self.assertNotIn(".env", reason)
                     self.assertNotIn("settings-link", reason)
 
+    def test_a_value_math_reads_again_gets_a_reason_that_keeps_its_digits(self) -> None:
+        """A value math reads again that the guard cannot show to be a number is refused with a way to keep only its
+        digits, which the guard reads as a number, while other code it cannot read keeps its own reason
+        (plan-parser-math-values, 2026-12-05)."""
+        cases = [
+            ("n=$(cat f); echo $((n + 1))", DENY, True),
+            ("n=$(cat f); n=${n%%[!0123456789]*}; echo $((n + 1))", PASS, False),
+            ('eval "$X"', DENY, False),
+        ]
+
+        for command, expected, shows_digits in cases:
+            with self.subTest(command=command):
+                decision, reason = self.fixture.run_hook(GuardCase("unread code", command, expected))
+
+                self.assertEqual(decision, expected, reason)
+                self.assertEqual("n=${n%%[!0123456789]*}" in reason, shows_digits, reason)
+
     def test_a_claude_start_in_orca_gives_the_brief_and_surface_reasons_apart(self) -> None:
         """Each check names its own fault, so a broken brief check cannot hide behind a missing surface."""
         brief_reason = "keeps no record of which session started it"

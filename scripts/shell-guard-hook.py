@@ -270,6 +270,12 @@ UNREAD_CODE_REASON = (
     "This command runs shell code the guard cannot read before it runs, so it could commit or push past the checks: "
     "{command}{origin}. Write the commands out, or save the code to a file in one call and run that file in the next."
 )
+UNREAD_MATH_REASON = (
+    "This command reads a value again as math, where a subscript runs the commands in it, and the guard cannot "
+    "show the value is a number, so it could commit or push past the checks: {command}{origin}. Cut it back to the "
+    "digits it starts with, as in n=${{n%%[!0123456789]*}}, or take the number from $(( )) or from wc reading its "
+    "input."
+)
 LOW_LEVEL_PUSH_REASON = (
     "이 명령은 git push가 아닌 Git 명령으로 커밋을 원격 저장소에 보낼 수 있어서 올리기 검사를 거치지 않습니다. git push로 하면 검사를 거칩니다. 실행해도 되면 승인해 주세요.\n명령: {command}{korean_origin}"
 )
@@ -782,8 +788,14 @@ def find_commit_reasons(git_commands: list[tuple[CommandCall, GitCommand]]) -> l
 
 def find_unread_code_reasons(calls: list[CommandCall]) -> list[str]:
     """Refuse shell code the hook cannot read before it runs, as from a variable, a pipe whose text it cannot work out,
-    or a file the line changes in ways it cannot follow, since that code could commit or push past every check."""
-    return [describe_call(UNREAD_CODE_REASON, call) for call in calls if call.runs_unread_code]
+    or a file the line changes in ways it cannot follow, since that code could commit or push past every check. A
+    value read again as math gets a reason that shows how to keep only its digits (plan-parser-math-values,
+    2026-12-05)."""
+    return [
+        describe_call(UNREAD_MATH_REASON if call.rereads_unknown_value else UNREAD_CODE_REASON, call)
+        for call in calls
+        if call.runs_unread_code
+    ]
 
 
 def find_hidden_subcommand_reasons(calls: list[CommandCall]) -> list[str]:
