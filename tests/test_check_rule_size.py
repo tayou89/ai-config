@@ -67,7 +67,7 @@ class RuleSizeFixture:
         shutil.copy2(SIZE_SCRIPT, self.repository / "scripts" / SIZE_SCRIPT.name)
         self.write_bytes("CLAUDE.md", 1_000)
         self.write_bytes("rules/collaboration-core.md", 1_000)
-        self.write_bytes("codex/AGENTS.md", GLOBAL_BYTES)
+        self.write_bytes("codex/global-instructions.md", GLOBAL_BYTES)
         settings = {"config": {check_rule_size.CODEX_LIMIT_KEY: LIMIT}}
         (self.repository / "codex" / "settings.json").write_text(json.dumps(settings))
         self.write_record(SEED_RECORD)
@@ -167,7 +167,7 @@ class CheckRuleSizeTest(RuleSizeTestCase):
         self.assertIn(f"Codex project instructions in {project}", result.stderr)
 
     def test_codex_global_is_not_added_to_the_project_limit(self) -> None:
-        self.fixture.write_bytes("codex/AGENTS.md", check_rule_size.CODEX_GLOBAL_BUDGET_BYTES)
+        self.fixture.write_bytes("codex/global-instructions.md", check_rule_size.CODEX_GLOBAL_BUDGET_BYTES)
         self.fixture.write_record(GLOBAL_BUDGET_RECORD)
         project = self.fixture.add_project("beside", {"AGENTS.md": check_rule_size.CODEX_DEFAULT_LIMIT_BYTES})
         self.fixture.add_session(project)
@@ -177,7 +177,7 @@ class CheckRuleSizeTest(RuleSizeTestCase):
         self.assertNotIn("warning", result.stdout)
 
     def test_codex_global_over_budget_fails(self) -> None:
-        self.fixture.write_bytes("codex/AGENTS.md", check_rule_size.CODEX_GLOBAL_BUDGET_BYTES + 1)
+        self.fixture.write_bytes("codex/global-instructions.md", check_rule_size.CODEX_GLOBAL_BUDGET_BYTES + 1)
         result = self.fixture.run()
 
         self.assertEqual(result.returncode, 1)
@@ -258,7 +258,7 @@ class ApprovedSizeTest(RuleSizeTestCase):
         self.assertIn(RECORD_OPTION, result.stderr)
 
     def test_codex_global_growth_past_the_record_fails(self) -> None:
-        self.fixture.write_bytes("codex/AGENTS.md", GLOBAL_BYTES + 50)
+        self.fixture.write_bytes("codex/global-instructions.md", GLOBAL_BYTES + 50)
         result = self.fixture.run()
 
         self.assertEqual(result.returncode, 1)
@@ -288,7 +288,7 @@ class ApprovedSizeTest(RuleSizeTestCase):
 
     def test_reports_each_direction_apart(self) -> None:
         self.fixture.write_bytes("CLAUDE.md", 900)
-        self.fixture.write_bytes("codex/AGENTS.md", GLOBAL_BYTES + 1)
+        self.fixture.write_bytes("codex/global-instructions.md", GLOBAL_BYTES + 1)
         result = self.fixture.run()
 
         self.assertEqual(result.returncode, 1)
@@ -365,7 +365,7 @@ class ApprovedSizeTest(RuleSizeTestCase):
 
     def test_record_marks_only_the_total_that_grew(self) -> None:
         self.fixture.write_bytes("CLAUDE.md", 900)
-        self.fixture.write_bytes("codex/AGENTS.md", GLOBAL_BYTES + 5)
+        self.fixture.write_bytes("codex/global-instructions.md", GLOBAL_BYTES + 5)
         result = self.fixture.run(RECORD_OPTION)
         lines = result.stdout.splitlines()
 
@@ -402,7 +402,7 @@ class ApprovedSizeTest(RuleSizeTestCase):
     def test_record_refuses_a_total_over_its_budget(self) -> None:
         before = self.fixture.read_record_bytes()
 
-        self.fixture.write_bytes("codex/AGENTS.md", check_rule_size.CODEX_GLOBAL_BUDGET_BYTES + 1)
+        self.fixture.write_bytes("codex/global-instructions.md", check_rule_size.CODEX_GLOBAL_BUDGET_BYTES + 1)
         result = self.fixture.run(RECORD_OPTION)
 
         self.assertEqual(result.returncode, 1)

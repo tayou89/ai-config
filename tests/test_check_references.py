@@ -50,7 +50,7 @@ CLEAN_FILES = {
     "skills/code-plan/SKILL.md": '# Plan\n\n## 12. After Each Commit\n\nRecord it as `collaboration-core` "Decisions and corrections" describes.\n',
     "skills/git-commit/SKILL.md": '# Commit\n\nThen follow `code-plan` "After Each Commit".\n',
     "scripts/notice-hook.py": "REASON = '(CLAUDE.md \"Hooks\")'\n",
-    "codex/AGENTS.md": "# Codex\n\n## Core Collaboration Principles\n\n### Decisions and corrections\n",
+    "codex/global-instructions.md": "# Codex\n\n## Core Collaboration Principles\n\n### Decisions and corrections\n",
     "codex/settings.json": json.dumps({"plugins": []}),
     "codex/skills/code-plan/SKILL.md": '# Plan\n\nRecord it as `collaboration-core` "Decisions and corrections" describes.\n',
     "codex/skills/only-codex/SKILL.md": "# Codex only\n",
@@ -187,7 +187,7 @@ class CheckReferencesTest(unittest.TestCase):
         self.assert_reported('scripts/notice-hook.py:1: `code-plan` has no section "Plan Location"')
 
     def test_codex_document_finds_rule_sections_in_its_instruction_file(self) -> None:
-        self.fixture.write("codex/AGENTS.md", "# Codex\n\n## Core Collaboration Principles\n")
+        self.fixture.write("codex/global-instructions.md", "# Codex\n\n## Core Collaboration Principles\n")
         self.assert_reported(
             'codex/skills/code-plan/SKILL.md:3: `collaboration-core` has no section "Decisions and corrections"'
         )

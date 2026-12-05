@@ -115,6 +115,7 @@ CODEX_SOURCE_DIRECTORY = REPOSITORY_ROOT / "codex"
 CODEX_SETTINGS_PATH = CODEX_SOURCE_DIRECTORY / "settings.json"
 CLAUDE_INSTRUCTION_FILE = "CLAUDE.md"
 CODEX_INSTRUCTION_FILE = "AGENTS.md"
+CODEX_INSTRUCTION_SOURCE = CODEX_SOURCE_DIRECTORY / "global-instructions.md"
 SETTINGS_FILE = "settings.json"
 STATUS_LINE_FILE = "statusline-command.sh"
 CODEX_CONFIG_FILE = "config.toml"
@@ -231,6 +232,14 @@ WINDOWS_NEWLINE = "\r\n"
 UNIX_NEWLINE = "\n"
 COMMIT_HOOKS_DIRECTORY = ".githooks"
 MERGE_BY_NAME_KEYS = ("enabledPlugins", "extraKnownMarketplaces", "env")
+PLUGIN_CONFIGS_KEY = "pluginConfigs"
+PLUGIN_OPTIONS_KEY = "options"
+CLAUDE_COMMAND = "claude"
+INSTRUCTIONS_PLUGIN = "cc-plugin-agents-md@builtin"
+LEGACY_INSTRUCTIONS_PLUGIN = "agents-md@builtin"
+AGENTS_MD_SUPPORT_VERSION = (2, 1, 277)
+INSTRUCTIONS_PLUGIN_NAME_VERSION = (2, 1, 285)
+CLAUDE_VERSION_PATTERN = re.compile(r"(\d+)\.(\d+)\.(\d+)")
 HOOKS_KEY = "hooks"
 PERMISSIONS_KEY = "permissions"
 DENY_KEY = "deny"
@@ -729,9 +738,45 @@ def merge_settings(
             merged[key] = merge_hooks(installed.get(key), repository[key], owned_hooks)
         elif key == PERMISSIONS_KEY:
             merged[key] = merge_permissions(installed.get(key), repository[key], owned_denials)
+        elif key == PLUGIN_CONFIGS_KEY:
+            merged[key] = merge_plugin_configs(installed.get(key), repository[key])
         else:
             merged[key] = repository[key]
     return merged
+
+
+def merge_plugin_configs(installed: object, repository: Mapping[str, Any]) -> dict[str, Any]:
+    """Keep the plugins and options only this computer sets; for each option the repository sets, its value wins."""
+    kept = read_mapping(installed)
+    merged = dict(kept)
+
+    for plugin, config in repository.items():
+        local = read_mapping(kept.get(plugin))
+        options = {**read_mapping(local.get(PLUGIN_OPTIONS_KEY)), **read_mapping(config.get(PLUGIN_OPTIONS_KEY))}
+
+        merged[plugin] = {**local, **config, PLUGIN_OPTIONS_KEY: options}
+    return merged
+
+
+def read_mapping(value: object) -> dict[str, Any]:
+    if isinstance(value, dict):
+        return value
+    else:
+        return {}
+
+
+def read_claude_version(run: Runner) -> tuple[int, ...] | None:
+    """The version, or None when the command fails, since a failed lookup must not stop the install."""
+    try:
+        result = run([CLAUDE_COMMAND, VERSION_OPTION])
+        match = CLAUDE_VERSION_PATTERN.search(result.stdout) if result.returncode == 0 else None
+    except (OSError, subprocess.SubprocessError):
+        match = None
+
+    if match:
+        return tuple(int(part) for part in match.groups())
+    else:
+        return None
 
 
 def merge_hooks(installed: object, repository: Mapping[str, Any], owned: set[HookHandler]) -> dict[str, Any]:
@@ -2206,6 +2251,7 @@ class Installer:
 
     def install(self) -> None:
         self._report_prerequisites()
+        self._notes.extend(self.list_instruction_file_notes())
         self._set_commit_hooks_path()
         self._install_global_git_ignore()
         self._record_checkout()
@@ -2321,6 +2367,29 @@ class Installer:
                 self._notes.append(f"App {application.name} is missing.")
         if self._which("gh") and self._run(["gh", "auth", "status"]).returncode != 0:
             self._notes.append("GitHub CLI is not signed in (`gh auth login`).")
+
+    def list_instruction_file_notes(self) -> list[str]:
+        """Why Claude Code here would not read AGENTS.md beside CLAUDE.md, which settings.json asks of it; this sees
+        only the version and settings.json, so a new session's loaded files remain the proof."""
+        version = read_claude_version(self._run) if self._which(CLAUDE_COMMAND) else None
+        settings_path = self._platform.claude_home / SETTINGS_FILE
+        settings = load_json(settings_path) if settings_path.exists() else {}
+        plugins = read_mapping(settings.get(ENABLED_PLUGINS_KEY))
+        enabled = plugins.get(INSTRUCTIONS_PLUGIN, plugins.get(LEGACY_INSTRUCTIONS_PLUGIN))
+        update = "update Claude Code, then check in a new session that AGENTS.md loads."
+        notes = []
+
+        if version is None:
+            notes.append(
+                "Claude Code's version could not be read; until `claude --version` works, whether it reads AGENTS.md is unknown."
+            )
+        elif version < AGENTS_MD_SUPPORT_VERSION:
+            notes.append(f"Claude Code here cannot read AGENTS.md itself; {update}")
+        elif version < INSTRUCTIONS_PLUGIN_NAME_VERSION:
+            notes.append(f"Claude Code here ignores the AGENTS.md setting under its current name; {update}")
+        if enabled is False:
+            notes.append("Claude Code's AGENTS.md support is turned off in settings.json; turn it on, then check.")
+        return notes
 
     def _set_commit_hooks_path(self) -> None:
         repository = str(self._checkout)
@@ -2812,7 +2881,7 @@ class Installer:
 
         return [
             (REPOSITORY_ROOT / CLAUDE_INSTRUCTION_FILE, claude_home / CLAUDE_INSTRUCTION_FILE, claude_home),
-            (CODEX_SOURCE_DIRECTORY / CODEX_INSTRUCTION_FILE, codex_home / CODEX_INSTRUCTION_FILE, codex_home),
+            (CODEX_INSTRUCTION_SOURCE, codex_home / CODEX_INSTRUCTION_FILE, codex_home),
             *((rules, codex_home / CODEX_RULES_DIRECTORY / rules.name, codex_home) for rules in codex_rules),
         ]
 
@@ -3108,6 +3177,7 @@ def run_check(platform_paths: Platform, options: Options) -> int:
         print_check_json(differences)
     else:
         print_check_report(group_differences(differences))
+        print_check_notes(installer.list_instruction_file_notes())
         print_hook_coverage([(summary, []) for summary, _ in installer.list_hook_coverage()])
     return EXIT_DIFFERENCES_FOUND if differences else 0
 
@@ -3138,6 +3208,14 @@ def print_check_report(sections: Mapping[str, Sequence[str]]) -> None:
                 print(f"  - {line}")
     else:
         print(IN_SYNC_MESSAGE)
+
+
+def print_check_notes(notes: Sequence[str]) -> None:
+    """Notes for people that leave the exit code and --check=json alone, since programs judge those."""
+    if notes:
+        print("Notes:")
+        for line in notes:
+            print(f"  - {line}")
 
 
 def main(arguments: Sequence[str]) -> int:

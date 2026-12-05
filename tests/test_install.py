@@ -42,6 +42,9 @@ LOCAL_SETTING = "aSettingOnlyThisComputerHas"
 LOCAL_DENY_RULE = "Read(~/.config/app-server/**)"
 SHARED_DENY_RULE = "Read(~/.netrc)"
 DROPPED_DENY_RULE = "Read(~/.old-store/**)"
+AGENTS_MD_PLUGIN = "cc-plugin-agents-md@builtin"
+BOTH_FILES = "claude-md-and-agents-md"
+DEFAULT_FILES = "claude-md-or-agents-md"
 SCHEDULED_TASKS_DIRECTORY = "scheduled-tasks"
 GIT_REPOSITORY_NAME = re.compile(r"([^/]+?)(?:\.git)?/?$")
 SHEBANG = b"#!"
@@ -161,6 +164,8 @@ class StubCommands:
 
         self.calls: List[List[str]] = []
         self.codex_version = TESTED_CODEX_VERSION
+        self.claude_version = "2.1.337 (Claude Code)"
+        self.claude_version_error: OSError | None = None
         self.shell_exit: int | None = install.CODEX_BLOCKING_EXIT
         self.shell_output = install.LOGIN_SHELL_PROBE_ANSWER
         self.shell_errors = f"{install.LOGIN_SHELL_PROBE_REASON}\n"
@@ -184,6 +189,10 @@ class StubCommands:
             return self._answer(json.dumps(self._plugins))
         elif command[:3] == ["codex", "plugin", "list"]:
             return self._answer(self._codex_plugins)
+        elif command == [install.CLAUDE_COMMAND, install.VERSION_OPTION] and self.claude_version_error:
+            raise self.claude_version_error
+        elif command == [install.CLAUDE_COMMAND, install.VERSION_OPTION]:
+            return self._answer(self.claude_version)
         elif command == ["codex", install.VERSION_OPTION]:
             return self._answer(f"codex-cli {self.codex_version}")
         elif command[1:] == [install.LOGIN_SHELL_OPTION, install.LOGIN_SHELL_PROBE]:
@@ -673,6 +682,31 @@ class MergeSettingsTest(unittest.TestCase):
         self.assertEqual(merged["permissions"], {"allow": ["Read"], "deny": [SHARED_DENY_RULE, LOCAL_DENY_RULE]})
         self.assertEqual(repository["permissions"]["deny"], [SHARED_DENY_RULE])
 
+    def test_plugin_options_merge_by_name_and_the_repository_wins(self):
+        installed = {
+            "pluginConfigs": {
+                "local@market": {"options": {"mode": "fast"}},
+                AGENTS_MD_PLUGIN: {"enabled": True, "options": {"instructionFiles": "claude-md", "extra": 1}},
+            },
+        }
+        repository = {"pluginConfigs": {AGENTS_MD_PLUGIN: {"options": {"instructionFiles": BOTH_FILES}}}}
+        merged = install.merge_settings(installed, repository, {}, set(), set())
+
+        self.assertEqual(
+            merged["pluginConfigs"],
+            {
+                "local@market": {"options": {"mode": "fast"}},
+                AGENTS_MD_PLUGIN: {"enabled": True, "options": {"instructionFiles": BOTH_FILES, "extra": 1}},
+            },
+        )
+
+    def test_plugin_options_written_back_to_the_default_replace_the_shared_value(self):
+        installed = {"pluginConfigs": {AGENTS_MD_PLUGIN: {"options": {"instructionFiles": BOTH_FILES}}}}
+        repository = {"pluginConfigs": {AGENTS_MD_PLUGIN: {"options": {"instructionFiles": DEFAULT_FILES}}}}
+        merged = install.merge_settings(installed, repository, {}, set(), set())
+
+        self.assertEqual(merged["pluginConfigs"][AGENTS_MD_PLUGIN]["options"]["instructionFiles"], DEFAULT_FILES)
+
     def test_no_mods_means_no_machine_values(self):
         self.assertEqual(install.make_machine_settings(Path("/Users/someone/.claude"), []), {})
 
@@ -1127,6 +1161,56 @@ class InstallerTest(unittest.TestCase):
         self.assertTrue((self._platform.claude_home / "CLAUDE.md").is_file())
         self.assertTrue((self._platform.codex_home / "config.toml").is_file())
 
+    def test_supported_claude_gets_no_instruction_file_note(self):
+        installer = self._run_installer(apply=False)
+
+        self.assertFalse(any("AGENTS.md" in note for note in installer._notes))
+
+    def test_old_claude_gets_an_update_note(self):
+        notes = {}
+
+        for version in ("2.1.276", "2.1.284", "unknown"):
+            self._commands.claude_version = version
+            notes[version] = " ".join(self._run_installer(apply=False)._notes)
+        self.assertIn("cannot read AGENTS.md itself", notes["2.1.276"])
+        self.assertIn("ignores the AGENTS.md setting", notes["2.1.284"])
+        self.assertIn("version could not be read", notes["unknown"])
+
+    def test_turned_off_agents_md_support_gets_a_note(self):
+        settings = self._platform.claude_home / "settings.json"
+
+        settings.parent.mkdir(parents=True)
+        settings.write_text(json.dumps({"enabledPlugins": {AGENTS_MD_PLUGIN: False}}), encoding="utf-8")
+        installer = self._run_installer(apply=False)
+
+        self.assertTrue(any("support is turned off" in note for note in installer._notes))
+
+    def test_the_current_plugin_name_decides_over_the_old_one(self):
+        settings = self._platform.claude_home / "settings.json"
+        cases = (({AGENTS_MD_PLUGIN: True, "agents-md@builtin": False}, False), ({"agents-md@builtin": False}, True))
+
+        settings.parent.mkdir(parents=True)
+        for plugins, warned in cases:
+            with self.subTest(plugins=plugins):
+                settings.write_text(json.dumps({"enabledPlugins": plugins}), encoding="utf-8")
+                notes = self._run_installer(apply=False)._notes
+
+                self.assertEqual(any("support is turned off" in note for note in notes), warned)
+
+    def test_failed_version_lookup_is_a_note(self):
+        self._commands.claude_version_error = OSError("no claude")
+        installer = self._run_installer(apply=False)
+
+        self.assertTrue(any("version could not be read" in note for note in installer._notes))
+
+    def test_check_shows_the_note_without_a_difference(self):
+        self._commands.claude_version = "2.1.200"
+        sections = list_check_sections(self._platform, self._commands)
+        notes = self._run_installer(apply=False).list_instruction_file_notes()
+
+        self.assertFalse(any("Claude Code" in line for lines in sections.values() for line in lines))
+        self.assertTrue(any("cannot read AGENTS.md" in note for note in notes))
+
     def test_dry_run_writes_nothing(self):
         installer = self._run_installer(apply=False)
 
@@ -1251,7 +1335,7 @@ class InstallerTest(unittest.TestCase):
         self.assertFalse(replaced._conflicts)
         self.assertEqual(
             instruction.read_text(encoding="utf-8"),
-            (install.CODEX_SOURCE_DIRECTORY / "AGENTS.md").read_text(encoding="utf-8"),
+            install.CODEX_INSTRUCTION_SOURCE.read_text(encoding="utf-8"),
         )
 
     def test_settings_keep_local_keys_and_get_machine_paths(self):

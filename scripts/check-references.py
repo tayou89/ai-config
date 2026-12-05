@@ -45,7 +45,7 @@ check runs it, every file outside nested repositories. The sources in
 shared-rules/ are left out, since the tools read only the copies generated
 from them, which are checked. Files under codex/, and an AGENTS.md that no
 Claude file imports, are read by Codex and checked against the Codex skills
-and codex/AGENTS.md; the rest against the Claude skills, rules/, and
+and codex/global-instructions.md; the rest against the Claude skills, rules/, and
 CLAUDE.md. A copy generated from shared-rules/ and an AGENTS.md that a
 Claude file imports are read by both tools, so a skill they name needs to
 exist for one of them, and the AGENTS.md may quote a section of either
@@ -55,7 +55,7 @@ license file is an unchanged third-party copy and is not checked, and
 fenced code is example text, not a reference. A project nested in this
 repository is checked as part of it, so a path its files name in code
 counts from this repository's root, and `AGENTS.md "Heading"` always means
-codex/AGENTS.md.
+codex/global-instructions.md.
 
 Exit codes:
     0  every reference resolves
@@ -82,7 +82,7 @@ _SCRIPTS_DIRECTORY = _ROOT / "scripts"
 _SOURCE_DIRECTORY = _ROOT / "shared-rules"
 _PROJECT_RULE_PARTS = (".claude", "rules")
 _CLAUDE_INSTRUCTION_PATH = _ROOT / "CLAUDE.md"
-_CODEX_INSTRUCTION_PATH = _CODEX_DIRECTORY / "AGENTS.md"
+_CODEX_INSTRUCTION_PATH = _CODEX_DIRECTORY / "global-instructions.md"
 _README_PATH = _ROOT / "README.md"
 _CLAUDE_SETTINGS_PATH = _ROOT / "settings.json"
 _CODEX_SETTINGS_PATH = _CODEX_DIRECTORY / "settings.json"

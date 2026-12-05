@@ -10,7 +10,7 @@ others for the model's attention, so the commit check measures the
 always-loaded files in bytes (user decision, 2026-11-12):
 
 - Claude loads CLAUDE.md and every file in rules/ in every session.
-- Codex loads codex/AGENTS.md whole, outside any limit, so it gets a byte
+- Codex loads codex/global-instructions.md whole, outside any limit, so it gets a byte
   budget of its own. In the folder it runs in, it then adds one project
   instruction file per directory from the project root down to that folder
   and cuts their end at project_doc_max_bytes, a limit that covers project
@@ -53,7 +53,7 @@ SESSION_WINDOW_SECONDS = 30 * 24 * 60 * 60
 _ROOT = Path(__file__).resolve().parent.parent
 _CLAUDE_INSTRUCTION_PATH = _ROOT / "CLAUDE.md"
 _CLAUDE_RULES_DIRECTORY = _ROOT / "rules"
-_CODEX_AGENTS_PATH = _ROOT / "codex" / "AGENTS.md"
+_CODEX_AGENTS_PATH = _ROOT / "codex" / "global-instructions.md"
 _CODEX_SETTINGS_PATH = _ROOT / "codex" / "settings.json"
 _PROJECT_ROOT_MARKER = ".git"
 _PROJECT_INSTRUCTION_NAMES = ("AGENTS.override.md", "AGENTS.md")
