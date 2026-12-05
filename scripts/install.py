@@ -22,6 +22,21 @@ merge just before one that broke a hook; it installs that whole version.
 Each file is copied beside its place and renamed into it, so a hook that
 starts during the install reads a whole file, old or new.
 
+With --apply, once every file is written without a conflict, it
+fast-forwards the recorded checkout to the commit it installed, never past
+it, when the checkout is its repository's original checkout, has origin's
+default branch checked out with no uncommitted change to a tracked file, and
+that branch on origin holds the commit (fetching once when it does not yet,
+a dry run included); the fast-forward never overwrites a file Git ignores
+or does not track. Otherwise, and after an --allow-dirty install, whose files may match no
+commit, it notes why it left the checkout. The merge tool fast-forwards the
+original checkout only on the computer that merged, and the worktree guard
+keeps sessions from doing it by hand, so this is how another computer's
+checkout, which sessions read and --check compares with, catches up with a
+merge (2026-12-06). A --revision run that installs an older commit leaves a
+newer checkout where it is. Trouble here is a note, not a failed install:
+the files are in place, and --check keeps listing the commits not pulled.
+
 Files the repository owns (rules, skills, scripts, mods) are copied as they
 are, execute permission included; an installed copy whose content matches
 but whose execute permission differs only has its permission set.
@@ -379,6 +394,9 @@ PARTIAL_COPY_SUFFIX = ".partial"
 NEW_FILE_MODE = 0o666
 FETCH_HEAD_FILE = "FETCH_HEAD"
 FETCH_INTERVAL_SECONDS = 3600
+GIT_DIRECTORY_NAME = ".git"
+UPSTREAM_REVISION = "@{upstream}"
+SHORT_COMMIT_LENGTH = 12
 PER_COMPUTER_SETTINGS = (
     "enabledPlugins.discord@claude-plugins-official",
     "env.KNOWLEDGE_VAULT_DIR",
@@ -1834,7 +1852,7 @@ def list_uncommitted_work(run: Runner, repository: str) -> List[Difference]:
 
 
 def list_unsynchronized_commits(run: Runner, repository: str) -> List[Difference]:
-    result = run(["git", "-C", repository, "rev-list", "--left-right", "--count", "HEAD...@{upstream}"])
+    result = run(["git", "-C", repository, "rev-list", "--left-right", "--count", f"HEAD...{UPSTREAM_REVISION}"])
     counts = result.stdout.split()
 
     if result.returncode != 0 or len(counts) != 2:
@@ -1847,7 +1865,10 @@ def list_unsynchronized_commits(run: Runner, repository: str) -> List[Difference
             differences.append(Difference(DifferenceKind.UNPUSHED, f"{ahead} commits in {repository} are not pushed"))
         if behind:
             differences.append(
-                Difference(DifferenceKind.UNPULLED, f"{behind} commits on the remote are not pulled into {repository}"),
+                Difference(
+                    DifferenceKind.UNPULLED,
+                    f"{behind} commits on the remote are not pulled into {repository}; for the original checkout, `install.py --from-upstream --apply` installs what is merged and then fast-forwards it",
+                ),
             )
         return differences
 
@@ -1877,6 +1898,87 @@ def resolve_checkout(named: Path | None, recorded: Path | None, current: Path) -
 
 def has_install_script(path: Path) -> bool:
     return (path / INSTALL_SCRIPT).is_file()
+
+
+def shorten_commit(commit: str) -> str:
+    return commit[:SHORT_COMMIT_LENGTH]
+
+
+def describe_git_failure(result: subprocess.CompletedProcess[str]) -> str:
+    return " ".join(result.stderr.split()) or f"git exited with {result.returncode}"
+
+
+def read_head_commit(run: Runner, repository: Path) -> str | None:
+    """The commit a checkout has checked out, or None when Git cannot read it there."""
+    result = run(["git", "-C", str(repository), "rev-parse", "--verify", "--quiet", "HEAD^{commit}"])
+    commit = result.stdout.strip()
+
+    if result.returncode == 0 and commit:
+        return commit
+    else:
+        return None
+
+
+def find_fast_forward_problem(run: Runner, checkout: Path, head: str, installed: str) -> str | None:
+    """Why the recorded checkout may not move from `head` to the `installed` commit, or None when it may.
+
+    A linked worktree belongs to its owner session, so only the original checkout moves, and only as merging does.
+    """
+    if is_original_checkout(checkout):
+        return find_branch_problem(run, str(checkout), head, installed)
+    else:
+        return "it is not its repository's original checkout"
+
+
+def find_branch_problem(run: Runner, repository: str, head: str, installed: str) -> str | None:
+    """Another branch checked out is someone's choice, a tracked change would be merged into, a commit origin's default
+    branch does not hold is not merged work, and a checkout already past the commit, as after a --revision run, would
+    have to move back, so each of those stays where it is. pr-merge.py leaves the original checkout on the first two
+    grounds too; the last two are needed because an install, unlike a merge, can install a commit that is not merged
+    or one older than the checkout."""
+    branch = read_remote_head_branch(run, repository)
+    current = run(["git", "-C", repository, "symbolic-ref", "--quiet", "--short", "HEAD"]).stdout.strip()
+
+    if not branch:
+        return f"Git could not name the default branch of {DEFAULT_REMOTE} there"
+    elif current != branch:
+        return f"it has {current or 'a detached HEAD'} checked out, not {branch}"
+    elif has_tracked_changes(run, repository):
+        return "it has uncommitted changes to tracked files, or Git could not list them"
+    elif not holds_commit_after_fetching(run, repository, f"{REMOTE_BRANCH_PREFIX}{branch}", installed):
+        return f"{DEFAULT_REMOTE}/{branch} there does not hold {shorten_commit(installed)}"
+    elif not is_ancestor(run, repository, head, installed):
+        return f"it is ahead of {shorten_commit(installed)} or apart from it"
+    else:
+        return None
+
+
+def holds_commit_after_fetching(run: Runner, repository: str, tip: str, commit: str) -> bool:
+    """Fetch once, a dry run included, when the tip does not hold the commit yet, as when this install ran from another
+    clone that fetched it there; the outer --from-upstream run fetches in its own repository anyway."""
+    if is_ancestor(run, repository, commit, tip):
+        return True
+    else:
+        fetch = run(["git", "-C", repository, "fetch", "--quiet", DEFAULT_REMOTE])
+
+        return fetch.returncode == 0 and is_ancestor(run, repository, commit, tip)
+
+
+def is_original_checkout(checkout: Path) -> bool:
+    """A linked worktree has a .git file that points to the repository's own folder; so does a clone made with
+    --separate-git-dir or a submodule, which are left as they are too."""
+    return (checkout / GIT_DIRECTORY_NAME).is_dir()
+
+
+def has_tracked_changes(run: Runner, repository: str) -> bool:
+    """A status Git cannot give counts as changes, so nothing moves over what could not be checked."""
+    status = run(["git", "-C", repository, "status", "--porcelain", "--untracked-files=no"])
+
+    return status.returncode != 0 or bool(status.stdout.strip())
+
+
+def is_ancestor(run: Runner, repository: str, ancestor: str, descendant: str) -> bool:
+    return run(["git", "-C", repository, "merge-base", "--is-ancestor", ancestor, descendant]).returncode == 0
 
 
 def read_default_branch(run: Runner, repository: str) -> tuple[str, str]:
@@ -1913,10 +2015,7 @@ def read_merged_commit(run: Runner, repository: str, revision: str, name: str, t
     """The commit `revision` names, accepted only when the default branch already holds it (user decision, 2026-11-13)."""
     resolved = run(["git", "-C", repository, "rev-parse", "--verify", "--quiet", f"{revision}^{{commit}}"])
     commit = resolved.stdout.strip()
-    is_merged = (
-        resolved.returncode == 0
-        and run(["git", "-C", repository, "merge-base", "--is-ancestor", commit, tip]).returncode == 0
-    )
+    is_merged = resolved.returncode == 0 and is_ancestor(run, repository, commit, tip)
 
     if is_merged:
         return commit
@@ -2233,12 +2332,12 @@ def check_repository_clean(run: Runner, repository_root: Path) -> None:
 
 
 def check_repository_up_to_date(run: Runner, repository_root: Path) -> None:
-    behind = run(["git", "-C", str(repository_root), "rev-list", "--count", "HEAD..@{upstream}"])
+    behind = run(["git", "-C", str(repository_root), "rev-list", "--count", f"HEAD..{UPSTREAM_REVISION}"])
 
     if behind.returncode == 0 and int(behind.stdout.strip() or "0") > 0:
         raise InstallError(
             EXIT_DIRTY_REPOSITORY,
-            "The repository is behind its upstream. Run `git pull` first, or pass --allow-dirty.",
+            "The repository is behind its upstream. Install what is merged with --from-upstream, which also fast-forwards the recorded original checkout, bring this branch up to date first, or pass --allow-dirty to install these older files anyway.",
         )
 
 
@@ -2284,6 +2383,7 @@ class Installer:
         self._install_codex_plugins()
         self._link_ego_skill()
         self._find_local_only()
+        self._fast_forward_checkout()
 
     def check(self) -> Dict[str, List[str]]:
         """Collect differences without writing and without the plugin commands, which take seconds."""
@@ -2505,6 +2605,70 @@ class Installer:
         elif self._options.checkout is None and self._checkout != REPOSITORY_ROOT:
             self._notes.append(
                 f"Kept the recorded checkout {self._checkout}; this run read the repository from {REPOSITORY_ROOT}. Pass --checkout to record another one.",
+            )
+
+    def _fast_forward_checkout(self) -> None:
+        """Bring the recorded checkout up to the commit just installed, as the module docstring describes.
+
+        Each problem is a note rather than an error: the files are already in place, so failing here would report a good
+        install as failed, while --check keeps listing the commits not pulled.
+        """
+        try:
+            installed = read_head_commit(self._run, REPOSITORY_ROOT)
+            head = read_head_commit(self._run, self._checkout)
+
+            if installed is None or head is None:
+                self._notes.append(
+                    f"Left {self._checkout} as it is: Git could not read the commit it or {REPOSITORY_ROOT} holds.",
+                )
+            elif head != installed:
+                self._move_checkout(head, installed)
+        except (OSError, UnicodeDecodeError) as error:
+            self._notes.append(
+                f"Could not finish checking {self._checkout} with Git ({error}); the files are installed.",
+            )
+
+    def _move_checkout(self, head: str, installed: str) -> None:
+        problem = self._find_install_problem() or find_fast_forward_problem(self._run, self._checkout, head, installed)
+        change = f"fast-forward {self._checkout} to {shorten_commit(installed)}, the commit installed"
+
+        if problem:
+            self._notes.append(f"Left {self._checkout} at {shorten_commit(head)}: {problem}.")
+        elif self._options.apply:
+            self._run_fast_forward(installed, change)
+        else:
+            self._changes.append(change)
+
+    def _find_install_problem(self) -> str | None:
+        """The checkout matches what is installed only when every file was written from that one commit."""
+        if self._conflicts:
+            return "some files were not written because of merge conflicts"
+        elif self._options.allow_dirty:
+            return "--allow-dirty installs files that may match no commit"
+        else:
+            return None
+
+    def _run_fast_forward(self, installed: str, change: str) -> None:
+        result = self._run(
+            ["git", "-C", str(self._checkout), "merge", "--ff-only", "--no-overwrite-ignore", "--quiet", installed],
+        )
+
+        if result.returncode == 0:
+            self._confirm_fast_forward(installed, change)
+        else:
+            self._notes.append(f"Could not {change} ({describe_git_failure(result)}); the files are installed.")
+
+    def _confirm_fast_forward(self, installed: str, change: str) -> None:
+        """Another install or a merge may have moved the checkout meanwhile, which makes the fast-forward a no-op that
+        still succeeds, so read where it ended up."""
+        moved_to = read_head_commit(self._run, self._checkout)
+        place = shorten_commit(moved_to) if moved_to else "a commit Git could not read"
+
+        if moved_to == installed:
+            self._changes.append(change)
+        else:
+            self._notes.append(
+                f"{self._checkout} is at {place}, not {shorten_commit(installed)}; another run may have moved it meanwhile.",
             )
 
     def _install_instruction_files(self) -> None:
@@ -3153,7 +3317,7 @@ def run_from_upstream(
     checkout = resolve_checkout(options.checkout, read_checkout_record(platform_paths.claude_home), repository_root)
 
     print(
-        f"Installing {name} at {commit[:12]} from a temporary clone; work in {repository} that is not pushed stays out.",
+        f"Installing {name} at {shorten_commit(commit)} from a temporary clone; work in {repository} that is not pushed stays out.",
     )
     if fetch.returncode != 0:
         print(f"Could not fetch, so this is {name} as fetched last.")

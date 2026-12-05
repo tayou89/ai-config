@@ -67,6 +67,7 @@ Read the matching skill below before the task: a skill named `name` is at `skill
 
 - Check `git status` before committing or creating or switching a branch, and keep unrelated changes out: commit your own changes worth keeping and set the rest aside with `git stash push -m <topic> -- <files>` only in a folder no other session uses, and never stash, restore, delete, or amend changes you did not make, since they may be another session's unfinished work.
 - Compressed files (.gz, .zip): always extract to `extracted/` subdirectory before analysis so the user can open them in the editor. Report with file paths and line numbers. User cleans up extracted folder.
+- Create data that cannot be remade, or a later step, handover, or re-check needs, in `~/Documents/claude-work-data/<project>/<task>/` unless a rule names another place; temporary folders, which systems empty, hold only what a kept source rebuilds at once.
 
 ### Security
 
@@ -142,6 +143,6 @@ Usage reference, measured 2026-11-25: each row is one session's use from 2026-11
 | Records, moves, installs | 0.07–0.25 |
 
 A Codex review used 0.69–1.18% of the Codex week (middle half of 80 runs from 2026-11-16), 0.28–0.66% in three narrowed-reading runs; count the reviews the work plans, and never add the two limits' percentages. Basis and weekly refresh: `~/Documents/session-notes/ai-config/work-usage-estimates.md`.
-- Mark every duration or deadline you state as measured or an estimate (`work-principles` 8), and give in the plan or report what it was worked out from (such as working days in the commit history, or a comparable past task's actual time) and what it leaves out (waiting, parallel work, usage limits) (decision 2026-11-19).
+- Mark every duration or deadline you state as measured or an estimate, and give in the plan or report what it was worked out from (such as working days in the commit history, or a comparable past task's actual time) and what it leaves out (waiting, parallel work, usage limits) (decision 2026-11-19).
 - On a long task, give a one-line progress note at each milestone, not on a timer, and go on in the same turn: a reply without a next step ends the turn and the work waits until someone writes, so end a turn only when the work is done, cannot go on without an answer, or waits on a job that will wake this session, saying which (2026-11-30); a session started by another session also sends that line to the session that started it.
 - When work answers a question, send the first conclusion as soon as one forms, in two or three plain lines that say what is still a guess or still being checked, to the user and, in a session another session started, to that session too; keep working, and say in the final report if that conclusion changed (decision 2026-11-11).
