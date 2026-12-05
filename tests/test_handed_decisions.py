@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
-"""Tests for scripts/handed_decisions.py: reading the decision sections of a notes index and the once-a-day record."""
+"""Tests for scripts/handed_decisions.py: reading the decision and follow-up sections of a notes index and the once-a-day
+record."""
 
 from __future__ import annotations
 
@@ -30,6 +31,16 @@ EXPIRED_SECONDS = 15 * 24 * 60 * 60
 HANDED_TWO_DAYS_AGO = "맡김 11-30"
 ONE_ROW_TEXT = "holds 1 decision row"
 FAILURE_TEXT = "could not finish"
+FOLLOW_UP_ENGLISH_COLUMNS = (
+    ("날짜", "Date"),
+    ("할 일", "Step"),
+    ("요청한 문서", "Requesting document"),
+    ("승인 근거", "Approval"),
+    ("맡은 세션", "Owner session"),
+    ("상태", "State"),
+    ("다음 확인일", "Next check date"),
+)
+FOLLOW_UP_HEADER = "| 날짜 | 할 일 | 요청한 문서 | 승인 근거 | 맡은 세션 | 상태 | 다음 확인일 |\n| --- | --- | --- | --- | --- | --- | --- |\n"
 
 
 def load_module(name: str, path: Path) -> ModuleType:
@@ -70,41 +81,55 @@ def make_row(state: str, owner: str = "깃 가지 정리", words: str = '"네"(1
     return f"| 11-29 | {words} | {owner} | {state} | 보고서 |"
 
 
+def make_follow_up_index(*rows: str) -> str:
+    return f"# 목록\n\n## 후속 일\n\n{FOLLOW_UP_HEADER}" + "".join(row + "\n" for row in rows) + "\n## 다음\n"
+
+
+def make_follow_up_row(
+    state: str,
+    check: str = "2026-12-08",
+    step: str = "보관함 출처 등록",
+    document: str = "계획서",
+    owner: str = "보관함 세션",
+) -> str:
+    return f"| 11-29 | {step} | {document} | 사용자 결정 12-05 | {owner} | {state} | {check} |"
+
+
 def read(text: str, today: datetime.date = TODAY) -> Any:
-    return handed_decisions.read_decision_table(text, today)
+    return handed_decisions.read_handed_tables(text, today)
 
 
 class DecisionTableTest(unittest.TestCase):
     def test_row_handed_on_two_days_ago_is_overdue(self) -> None:
         reading = read(make_index(make_row(HANDED_TWO_DAYS_AGO)))
 
-        self.assertEqual([(row.line_number, row.owner) for row in reading.overdue_rows], [(9, "깃 가지 정리")])
+        self.assertEqual([(row.line_number, row.owner) for row in reading.due_rows], [(9, "깃 가지 정리")])
         self.assertEqual(reading.unreadable_lines, ())
 
     def test_row_handed_on_yesterday_is_not_yet_overdue(self) -> None:
-        self.assertEqual(read(make_index(make_row("맡김 12-01"))).overdue_rows, ())
+        self.assertEqual(read(make_index(make_row("맡김 12-01"))).due_rows, ())
 
     def test_received_done_and_decided_rows_are_not_overdue(self) -> None:
         reading = read(make_index(make_row("받음 11-20"), make_row("끝남 11-20"), make_row("정함 11-20")))
 
-        self.assertEqual((reading.overdue_rows, reading.unreadable_lines), ((), ()))
+        self.assertEqual((reading.due_rows, reading.unreadable_lines), ((), ()))
 
     def test_english_state_words_and_a_full_date_are_read(self) -> None:
         text = make_index(make_row("handed on 2026-11-28"), heading="## Decisions")
         english = text.replace("상태", "State").replace("맡은 세션", "Owner session")
         reading = read(english.replace("사용자 말과 날짜", "User's words with their date"))
 
-        self.assertEqual(len(reading.overdue_rows), 1)
+        self.assertEqual(len(reading.due_rows), 1)
 
     def test_columns_are_found_by_name_in_any_order(self) -> None:
         text = "## 결정\n\n| 상태 | 맡은 세션 | 사용자 말과 날짜 |\n| --- | --- | --- |\n| 맡김 11-30 | 갑 | 을 |\n"
 
-        self.assertEqual([row.owner for row in read(text).overdue_rows], ["갑"])
+        self.assertEqual([row.owner for row in read(text).due_rows], ["갑"])
 
     def test_day_without_a_year_is_last_year_when_this_year_is_more_than_a_month_ahead(self) -> None:
         reading = read(make_index(make_row("맡김 12-31")), datetime.date(2027, 1, 2))
 
-        self.assertEqual(reading.overdue_rows[0].handed_on, datetime.date(2026, 12, 31))
+        self.assertEqual(reading.due_rows[0].state_on, datetime.date(2026, 12, 31))
 
     def test_dates_ahead_of_today_or_with_extra_digits_are_unreadable(self) -> None:
         rows = [
@@ -121,7 +146,7 @@ class DecisionTableTest(unittest.TestCase):
         reading = read(make_index(*rows))
 
         self.assertEqual([line for line, _ in reading.unreadable_lines], [9, 10])
-        self.assertEqual([row.line_number for row in reading.overdue_rows], [11])
+        self.assertEqual([row.line_number for row in reading.due_rows], [11])
 
     def test_row_with_a_missing_or_extra_cell_is_unreadable(self) -> None:
         reading = read(make_index("| 11-29 | 네 | 갑 | 맡김 11-30 |", make_row(HANDED_TWO_DAYS_AGO) + " 더 |"))
@@ -142,15 +167,15 @@ class DecisionTableTest(unittest.TestCase):
             + make_row("맡김 11-29")
         )
 
-        self.assertEqual(len(read(text).overdue_rows), 2)
+        self.assertEqual(len(read(text).due_rows), 2)
 
     def test_table_inside_a_code_fence_is_left_out(self) -> None:
         fence = "\x60" * 3
         text = f"## 결정\n\n{fence}\n{HEADER}{make_row('맡김 11-20')}\n{fence}\n\n{HEADER}{make_row('맡김 11-30')}\n"
         reading = read(text)
 
-        self.assertEqual([row.owner for row in reading.overdue_rows], ["깃 가지 정리"])
-        self.assertEqual(reading.overdue_rows[0].handed_on, datetime.date(2026, 11, 30))
+        self.assertEqual([row.owner for row in reading.due_rows], ["깃 가지 정리"])
+        self.assertEqual(reading.due_rows[0].state_on, datetime.date(2026, 11, 30))
 
     def test_prose_that_names_the_state_word_is_not_a_row(self) -> None:
         reading = read(make_index(make_row("받음 11-30"), after="\n상태는 정함, 맡김, 받음, 끝남 순서입니다.\n"))
@@ -169,19 +194,19 @@ class DecisionTableTest(unittest.TestCase):
     def test_index_without_a_decision_table_or_the_handed_word_is_quiet(self) -> None:
         reading = read("# 목록\n\n| 날짜 | 파일 |\n| --- | --- |\n")
 
-        self.assertEqual(reading, handed_decisions.DecisionTableReading((), (), False))
+        self.assertEqual(reading, handed_decisions.HandedTablesReading((), (), False))
 
     def test_table_in_a_longer_fence_holding_a_shorter_one_is_left_out(self) -> None:
         outer = "\x60" * 4
         inner = "\x60" * 3
         text = f"## 결정\n\n{outer}\n{inner}\n{HEADER}{make_row('맡김 11-20')}\n{inner}\n{outer}\n"
 
-        self.assertEqual(read(text), handed_decisions.DecisionTableReading((), (), False))
+        self.assertEqual(read(text), handed_decisions.HandedTablesReading((), (), False))
 
     def test_table_in_indented_code_is_left_out(self) -> None:
         indented = "".join(f"    {line}\n" for line in (HEADER + make_row("맡김 11-20")).splitlines())
 
-        self.assertEqual(read(f"## 결정\n\n{indented}"), handed_decisions.DecisionTableReading((), (), False))
+        self.assertEqual(read(f"## 결정\n\n{indented}"), handed_decisions.HandedTablesReading((), (), False))
 
     def test_handed_word_only_inside_code_is_not_a_missing_table(self) -> None:
         fence = "\x60" * 3
@@ -191,12 +216,130 @@ class DecisionTableTest(unittest.TestCase):
     def test_decision_heading_inside_another_reads_its_table_once(self) -> None:
         reading = read(make_index(make_row(HANDED_TWO_DAYS_AGO), heading="## 결정\n\n### Decisions"))
 
-        self.assertEqual([row.line_number for row in reading.overdue_rows], [11])
+        self.assertEqual([row.line_number for row in reading.due_rows], [11])
 
     def test_escaped_pipe_stays_inside_its_cell(self) -> None:
         reading = read(make_index(make_row(HANDED_TWO_DAYS_AGO, words=r"a \| b")))
 
-        self.assertEqual(reading.overdue_rows[0].words, r"a \| b")
+        self.assertEqual(reading.due_rows[0].words, r"a \| b")
+
+    def test_second_brain_words_column_name_is_read(self) -> None:
+        reading = read(make_index(make_row(HANDED_TWO_DAYS_AGO)).replace("사용자 말과 날짜", "사용자 말(날짜)"))
+
+        self.assertEqual((len(reading.due_rows), reading.unreadable_lines, reading.is_table_missing), (1, (), False))
+
+
+class FollowUpTableTest(unittest.TestCase):
+    def test_follow_up_handed_on_two_days_ago_is_due(self) -> None:
+        reading = read(make_follow_up_index(make_follow_up_row(HANDED_TWO_DAYS_AGO, check="")))
+
+        self.assertEqual([(row.kind, row.words) for row in reading.due_rows], [("follow-up", "보관함 출처 등록")])
+        self.assertEqual(reading.unreadable_lines, ())
+
+    def test_received_follow_up_is_due_from_its_check_date(self) -> None:
+        rows = [
+            make_follow_up_row("받음 11-30", check="2026-12-02"),
+            make_follow_up_row("받음 11-30", check="2026-12-01"),
+            make_follow_up_row("받음 11-30", check="2026-12-03"),
+        ]
+
+        self.assertEqual([row.line_number for row in read(make_follow_up_index(*rows)).due_rows], [7, 8])
+
+    def test_received_follow_up_without_a_readable_check_date_is_unreadable(self) -> None:
+        rows = [
+            make_follow_up_row("받음 11-30", check=""),
+            make_follow_up_row("받음 11-30", check="곧"),
+            make_follow_up_row("받음 11-30", check="12-01"),
+        ]
+
+        self.assertEqual([line for line, _ in read(make_follow_up_index(*rows)).unreadable_lines], [7, 8, 9])
+
+    def test_done_or_freshly_handed_follow_up_is_quiet_without_a_check_date(self) -> None:
+        rows = [make_follow_up_row("끝남 11-20", check="—"), make_follow_up_row("맡김 12-01", check="")]
+
+        self.assertEqual(read(make_follow_up_index(*rows)), handed_decisions.HandedTablesReading((), (), False))
+
+    def test_english_follow_up_table_is_read(self) -> None:
+        rows = [make_follow_up_row("received 2026-11-30", check="2026-12-02")]
+        english = make_follow_up_index(*rows).replace("## 후속 일", "## Follow-ups")
+
+        for korean, name in FOLLOW_UP_ENGLISH_COLUMNS:
+            english = english.replace(korean, name)
+        self.assertEqual(read(english).due_rows[0].check_on, datetime.date(2026, 12, 2))
+
+    def test_follow_up_without_owner_or_step_or_with_a_decision_state_is_unreadable(self) -> None:
+        rows = [
+            make_follow_up_row(HANDED_TWO_DAYS_AGO, owner=""),
+            make_follow_up_row(HANDED_TWO_DAYS_AGO, step=""),
+            make_follow_up_row("정함 11-30"),
+        ]
+
+        self.assertEqual([line for line, _ in read(make_follow_up_index(*rows)).unreadable_lines], [7, 8, 9])
+
+    def test_received_follow_up_after_a_blank_line_is_unreadable(self) -> None:
+        text = make_follow_up_index(make_follow_up_row("끝남 11-30")).replace(
+            "\n\n## 다음", "\n\n" + make_follow_up_row("받음 11-30", check="2026-12-02") + "\n\n## 다음"
+        )
+
+        self.assertEqual([line for line, _ in read(text).unreadable_lines], [9])
+
+    def test_received_row_under_a_renamed_heading_is_unreadable(self) -> None:
+        text = make_follow_up_index(make_follow_up_row("받음 11-30", check="2026-12-02")).replace(
+            "## 후속 일", "## 후속 작업"
+        )
+        reading = read(make_index(make_row("끝남 11-30")) + "\n" + text)
+
+        self.assertEqual([line[1].split("|")[-2].strip() for line in reading.unreadable_lines], ["2026-12-02"])
+
+    def test_follow_up_table_with_an_extra_column_is_named(self) -> None:
+        text = make_follow_up_index(make_follow_up_row(HANDED_TWO_DAYS_AGO) + " 메모 |")
+        text = text.replace("다음 확인일 |\n| --- |", "다음 확인일 | 비고 |\n| --- | --- |")
+
+        self.assertEqual([line for line, _ in read(text).unreadable_lines], [5])
+
+    def test_check_date_not_written_as_year_month_day_is_unreadable(self) -> None:
+        rows = [
+            make_follow_up_row("받음 11-30", check="2026-1-5"),
+            make_follow_up_row("받음 11-30", check="2026-12-01 (예정)"),
+        ]
+
+        self.assertEqual([line for line, _ in read(make_follow_up_index(*rows)).unreadable_lines], [7, 8])
+
+    def test_words_that_only_contain_a_state_word_are_not_rows(self) -> None:
+        text = make_follow_up_index(make_follow_up_row("끝남 11-30")).replace(
+            "\n\n## 다음", "\n\nabandoned | x\nsome | text done here\n\n## 다음"
+        )
+
+        self.assertEqual(read(text).unreadable_lines, ())
+
+    def test_rows_that_differ_only_in_their_requesting_document_have_their_own_keys(self) -> None:
+        rows = [make_follow_up_row(HANDED_TWO_DAYS_AGO, document=f"보고서 {number}") for number in range(2)]
+        keys = {row.key for row in read(make_follow_up_index(*rows)).due_rows}
+
+        self.assertEqual(len(keys), 2)
+
+    def test_follow_up_section_inside_a_decision_section_keeps_its_kind(self) -> None:
+        follow_up = make_follow_up_index(make_follow_up_row("받음 11-30", check="2026-12-02")).replace(
+            "## 후속 일", "### 후속 일"
+        )
+        text = make_index(make_row(HANDED_TWO_DAYS_AGO), after="\n" + follow_up.removeprefix("# 목록\n\n"))
+        reading = read(text.replace("\n## 다음\n\n## 다음\n", "\n## 다음\n"))
+
+        self.assertEqual(
+            ([row.kind for row in reading.due_rows], reading.unreadable_lines), (["decision", "follow-up"], ())
+        )
+
+    def test_follow_up_table_without_its_check_column_is_named(self) -> None:
+        text = make_follow_up_index(make_follow_up_row(HANDED_TWO_DAYS_AGO)).replace("다음 확인일", "확인")
+
+        self.assertEqual([line for line, _ in read(text).unreadable_lines], [5])
+
+    def test_decision_and_follow_up_rows_are_read_together(self) -> None:
+        text = make_index(make_row(HANDED_TWO_DAYS_AGO)) + "\n" + make_follow_up_index(make_follow_up_row("받음 11-30"))
+
+        self.assertEqual(
+            [row.kind for row in read(text, datetime.date(2026, 12, 8)).due_rows], ["decision", "follow-up"]
+        )
 
 
 class HandedNoticeTest(unittest.TestCase):
@@ -270,10 +413,20 @@ class HandedNoticeTest(unittest.TestCase):
 
         self.assertIsNone(self._make_notice(TODAY))
 
+    def test_follow_up_row_is_told_in_its_own_sentence(self) -> None:
+        self._index.write_text(
+            make_follow_up_index(make_follow_up_row("받음 11-30", check="2026-12-02")), encoding=ENCODING
+        )
+        notice = self._make_notice(TODAY) or ""
+
+        self.assertIn("holds 1 follow-up row", notice)
+        self.assertIn('line 7, 보관함 세션, 받음 11-30, next check 12-02, "보관함 출처 등록"', notice)
+        self.assertNotIn("decision row", notice)
+
     def test_unreadable_line_is_told_once_a_day(self) -> None:
         self._write_index(make_row("맡김"))
 
-        self.assertIn("Lines 9 of the decision section", self._make_notice(TODAY) or "")
+        self.assertIn("look like decision or follow-up rows", self._make_notice(TODAY) or "")
         self.assertIsNone(self._make_notice(TODAY))
 
     def test_nothing_overdue_or_unreadable_gives_no_notice_and_no_record(self) -> None:
