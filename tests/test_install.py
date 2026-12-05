@@ -1823,6 +1823,35 @@ class CodexLinesTest(unittest.TestCase):
             },
         )
 
+    def test_a_check_gets_the_refusing_ending_in_codex_only_when_one_of_its_features_answers_there(self) -> None:
+        """Codex reads exit 2 as a refusal, so a check whose entry blocks on failure in Claude Code gets the refusing
+        ending in Codex only when a feature applied there answers calls; one that only records or gives notices keeps
+        a failed run a notice, as the bypass guard will once it enforces (review of its enforcing preparation,
+        2026-12-05)."""
+        bypass_guard = "bypass-guard-hook.py"
+        unwrapped = f'python3 "$HOME/.claude/scripts/{bypass_guard}" --tool codex'
+        ending = f"exit {install.CODEX_BLOCKING_EXIT}; }}"
+        applied = {**APPLIED_CODEX_HOOKS, "shell-guard.questions": APPLIED_CODEX_HOOKS["shell-guard.git-refusals"]}
+        cases = [("record", False), ("notice", False), ("ask", True), ("block", True)]
+
+        for group in self._settings[install.HOOKS_KEY]["PreToolUse"]:
+            for handler in group[install.HOOK_HANDLERS_KEY]:
+                if bypass_guard in handler[install.HOOK_COMMAND_KEY]:
+                    handler[install.HOOK_ON_FAILURE_KEY] = install.BLOCKING_ON_FAILURE
+        for action, refuses in cases:
+            with self.subTest(action=action):
+                coverage = make_applied_coverage(applied)
+                actions = {"bypass-guard.observe": action, "shell-guard.questions": "record"}
+
+                for feature in coverage["features"]:
+                    feature["action"] = actions.get(feature["id"], feature["action"])
+                hooks = install.make_codex_hooks(self._settings, coverage, CODEX_ENVIRONMENT, CLAUDE_HOME_TEXT)
+                commands = {hook.check: hook.command for hook in hooks}
+
+                self.assertEqual(commands[bypass_guard].endswith(ending), refuses)
+                self.assertEqual(commands[bypass_guard] == unwrapped, not refuses)
+                self.assertTrue(commands["shell-guard-hook.py"].endswith(ending))
+
     def test_session_start_keeps_its_source_matcher(self) -> None:
         coverage = make_applied_coverage({"reply-language.reminders": [{"event": "SessionStart"}]})
         hooks = install.make_codex_hooks(self._settings, coverage, CODEX_ENVIRONMENT, CLAUDE_HOME_TEXT)

@@ -6,8 +6,9 @@ PreToolUse hooks still hold (bypass test, 2026-11-23). The mode is read with the
 module matters, so a broken module or a new input shape can stop calls only in bypass mode or under a missing or
 unknown mode: there a module that cannot load ends the hook with its error, which the entry's `onFailure: block`
 turns into a refusal. While `_ENFORCING` is off the hook answers nothing and only records, for every mode, what it
-would have answered, and its errors only add a notice (bypass guard plan v2). README "Hooks" lists what it covers and
-what it leaves.
+would have answered, and its errors only add a notice (bypass guard plan v2). Enforcing answers only Claude Code: Codex
+cannot ask before a call and turns a question into a refusal, so there the hook keeps recording as it does while
+observing (plan, Codex scope, 2026-12-05). README "Hooks" lists what it covers and what it leaves.
 """
 
 from __future__ import annotations
@@ -29,6 +30,15 @@ from collections.abc import Callable, Iterable, Sequence
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, NamedTuple
+
+# Read apart from the judging modules, so one of them failing to load still leaves the hook knowing which AI tool runs
+# it, and Codex keeps observing (review of the enforcing preparation, 2026-12-05).
+try:
+    from tool_protocol import CLAUDE_CODE, read_tool_name
+except Exception as error:
+    TOOL_READER_ERROR: Exception | None = error
+else:
+    TOOL_READER_ERROR = None
 
 try:
     from command_calls import (
@@ -136,7 +146,12 @@ _OTHER_MODES = frozenset({"default", "plan", "acceptEdits", "auto", "dontAsk"})
 _MISSING_MODE = "missing"
 _REASON_KEY = "permissionDecisionReason"
 _PASS_DECISION = "pass"
+_ERROR_DECISION = "error"
+_RECORD_DECISION_KEY = "decision"
+_RECORD_ERROR_KEY = "error"
 _CODE_TOOL = "REPL"
+_INNER_CALL_PREFIXES = ("repl_", "toolu_cc_")
+_ENFORCED_KEY = "enforced"
 _CODE_KEY = "code"
 _INNER_CALL_PATTERN = re.compile(r"\$`|\$\(|\btools[.\[]|\b(?:file|write|edit)\(")
 _FILE_WRITE_TOOLS = frozenset({"Write", "Edit", "NotebookEdit"})
@@ -1586,10 +1601,9 @@ _PROJECT_SETTINGS_REASON = (
 )
 
 if IMPORT_ERROR is None:
+    _OBSERVING_POLICY = FailurePolicy.notice(_HOOK_NAME)
     FAILURE_POLICY = (
-        FailurePolicy.blocking(_HOOK_NAME, Decision.DENY, _FAILURE_REASON)
-        if _ENFORCING
-        else FailurePolicy.notice(_HOOK_NAME)
+        FailurePolicy.blocking(_HOOK_NAME, Decision.DENY, _FAILURE_REASON) if _ENFORCING else _OBSERVING_POLICY
     )
 
 
@@ -1746,31 +1760,35 @@ _SCRIPT_GRAMMARS: dict[str, _ScriptGrammar] = {
 
 
 def main() -> int:
-    """Read the mode first; `FAILURE_POLICY` exists whenever the shared modules loaded, the only case that uses it."""
+    """Read the mode first; the policies exist whenever the shared modules loaded, the only case that uses them."""
     text = sys.stdin.read()
     mode = _read_mode(text)
+    answering = _is_answering(sys.argv[1:])
 
-    if _ENFORCING and mode in _OTHER_MODES:
+    if answering and mode in _OTHER_MODES:
         return _EXIT_SUCCESS
     elif IMPORT_ERROR is not None:
         raise IMPORT_ERROR
-    elif _ENFORCING:
+    elif answering:
         return run_hook(make_output, FAILURE_POLICY, text)
     else:
-        return run_hook(_observe, FAILURE_POLICY, text)
+        return run_hook(_observe, _OBSERVING_POLICY, text)
+
+
+def _is_answering(arguments: Sequence[str]) -> bool:
+    """Whether the guard answers the tool running it: only while enforcing, and only Claude Code, the one tool that
+    can ask. A hook that cannot read the tool's name keeps the enforcing behavior, ending with its error only in the
+    modes where the guard answers, rather than refusing every Claude Code call in the modes the app itself asks in."""
+    if _ENFORCING and TOOL_READER_ERROR is None:
+        return read_tool_name(arguments) == CLAUDE_CODE
+    else:
+        return _ENFORCING
 
 
 def _observe(hook_input: dict[str, Any]) -> dict[str, Any] | None:
-    """Record what the guard would have answered and answer nothing; an error is logged, then handed to the shared
-    handling, which only adds a notice while observing."""
-    try:
-        make_output(hook_input)
-        return None
-    except Exception as error:
-        _append_log(
-            {"mode": hook_input.get(_MODE_KEY, _MISSING_MODE), "decision": "error", "error": type(error).__name__}
-        )
-        raise
+    """Record what the guard would have answered and answer nothing."""
+    _judge_and_record(hook_input, enforced=False)
+    return None
 
 
 @dataclass(frozen=True)
@@ -1783,11 +1801,43 @@ class Judgment:
 
 
 def make_output(hook_input: dict[str, Any]) -> dict[str, Any] | None:
-    judgment = judge(hook_input)
+    """The guard's answer while it enforces."""
+    return _judge_and_record(hook_input, enforced=True).output
 
-    if judgment.record is not None:
-        _append_log(judgment.record)
-    return judgment.output
+
+def _judge_and_record(hook_input: dict[str, Any], enforced: bool) -> Judgment:
+    """The judgment, after its log line: every line while observing, and while enforcing what
+    `_is_recorded_while_enforcing` keeps. `enforced` says whether the call took the path where the guard answers and
+    an error refuses. An error's line names its call as the others do, with the error's kind but not its message, so
+    the log holds no secrets (review of the enforcing preparation, 2026-12-05)."""
+    try:
+        judgment = judge(hook_input)
+    except Exception as error:
+        error_record = {
+            _RECORD_DECISION_KEY: _ERROR_DECISION,
+            _RECORD_ERROR_KEY: type(error).__name__,
+            _ENFORCED_KEY: enforced,
+        }
+
+        _append_log({**_read_call_context(hook_input), **error_record})
+        raise
+    else:
+        if judgment.record is not None and (not enforced or _is_recorded_while_enforcing(hook_input, judgment)):
+            _append_log({**judgment.record, _ENFORCED_KEY: enforced})
+        return judgment
+
+
+def _is_recorded_while_enforcing(hook_input: dict[str, Any], judgment: Judgment) -> bool:
+    """A question or refusal, and every code tool call and call made inside one, so the log still shows a code tool's
+    calls reaching the guard once plain passes are not recorded (review of the enable conditions, 2026-12-05). Claude
+    Code 2.1.337 gives a call made inside a code tool a tool call id starting `repl_` or `toolu_cc_`."""
+    tool_use = str(hook_input.get(_TOOL_USE_KEY) or "")
+
+    return (
+        bool(judgment.output)
+        or hook_input.get(TOOL_NAME_KEY) == _CODE_TOOL
+        or tool_use.startswith(_INNER_CALL_PREFIXES)
+    )
 
 
 def judge(hook_input: dict[str, Any]) -> Judgment:
@@ -3575,21 +3625,15 @@ def _make_record(
     targets: _Targets,
 ) -> dict[str, Any] | None:
     """The log line for the decision: the checks that found something and those that failed, the programs called, and
-    the kind of place each target is, never the command text or paths, so the log holds no secrets. None when nothing
-    is logged, a pass while enforcing, or when the line cannot be made."""
+    the kind of place each target is, never the command text or paths, so the log holds no secrets. None when the line
+    cannot be made."""
     try:
         decision = output[OUTPUT_KEY][DECISION_KEY] if output else _PASS_DECISION
         results = {name: _read_check_result(check) for name, check in named_checks}
         exempt_roots = _list_exempt_roots(str(hook_input.get(_SESSION_KEY, "")))
         record = {
-            "mode": hook_input.get(_MODE_KEY, _MISSING_MODE),
-            "event": hook_input.get(_EVENT_KEY),
-            "session": hook_input.get(_SESSION_KEY),
-            "agent": hook_input.get(_AGENT_ID_KEY),
-            "tool_use": hook_input.get(_TOOL_USE_KEY),
-            "tool": hook_input.get(TOOL_NAME_KEY),
-            "client": os.environ.get(_ENTRYPOINT_VARIABLE),
-            "decision": decision,
+            **_read_call_context(hook_input),
+            _RECORD_DECISION_KEY: decision,
             "checks": [name for name, result in results.items() if result],
             "errors": [name for name, result in results.items() if result is None],
             "programs": [_describe_program(call) for call in calls if call.argv],
@@ -3602,7 +3646,19 @@ def _make_record(
         print(f"{_HOOK_NAME}: could not record the decision: {error}", file=sys.stderr)
         return None
     else:
-        return record if not _ENFORCING or decision != _PASS_DECISION else None
+        return record
+
+
+def _read_call_context(hook_input: dict[str, Any]) -> dict[str, Any]:
+    return {
+        "mode": hook_input.get(_MODE_KEY, _MISSING_MODE),
+        "event": hook_input.get(_EVENT_KEY),
+        "session": hook_input.get(_SESSION_KEY),
+        "agent": hook_input.get(_AGENT_ID_KEY),
+        "tool_use": hook_input.get(_TOOL_USE_KEY),
+        "tool": hook_input.get(TOOL_NAME_KEY),
+        "client": os.environ.get(_ENTRYPOINT_VARIABLE),
+    }
 
 
 def _calls_inner_tools(hook_input: dict[str, Any]) -> bool | None:
