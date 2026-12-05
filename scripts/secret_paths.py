@@ -14,7 +14,7 @@ from dataclasses import dataclass
 from enum import Enum
 from pathlib import Path
 
-from secret_files import ContentReader, get_credential_reason
+from secret_files import ContentReader, get_credential_reason, read_file_start
 from secret_text import find_content_secrets, is_config_name
 from skill_gate_records import get_config_directory
 
@@ -263,11 +263,7 @@ def find_file_secret(path: str, read_content: ContentReader) -> SecretFinding | 
 def read_file_bytes(path: str) -> bytes | None:
     """A file's bytes up to one past the content limit, or None when there is no file there; any other failure to read
     it raises, so a guard refuses instead of reading the file as clean."""
-    try:
-        with open(path, "rb") as handle:
-            return handle.read(_CONTENT_READ_LIMIT + 1)
-    except (FileNotFoundError, IsADirectoryError, NotADirectoryError):
-        return None
+    return read_file_start(path, _CONTENT_READ_LIMIT + 1)
 
 
 def _judge_file_content(path: str, read_content: ContentReader) -> SecretFinding | None:
