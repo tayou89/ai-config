@@ -456,6 +456,73 @@ _ORCA_CLI_ENTRY = "/cli/index.js"
 _ORCA_HELP_WORDS = frozenset({"--help", "-h", "help"})
 _ORCA_HELP_DEPTH = 2
 _ORCA_HOOK_HEADERS = ("x-orca-agent-hook-token", "x-orca-hook-decision")
+_ORCA_LONG_OPTION_PREFIX = "--"
+_ORCA_MESSAGE_GROUP = "orchestration"
+_ORCA_SEND_ACTION = "send"
+_ORCA_REPLY_ACTION = "reply"
+# The options of `orca orchestration send --help` and `reply --help` (Orca 1.4.291 on the Mac, 2026-12-05, and
+# 1.4.283 on Linux, 2026-12-06) that only address and word one message. The task options, which Orca turns into a
+# payload that can finish a task, a run, a priority, chats, items, files, and other servers stay out (review of the
+# Orca message rule, 2026-12-06).
+_ORCA_TARGET_OPTION = "to"
+_ORCA_MESSAGE_ID_OPTION = "id"
+_ORCA_SENDER_OPTION = "from"
+_ORCA_TYPE_OPTION = "type"
+_ORCA_BODY_OPTION = "body"
+_ORCA_BODY_FILE_OPTION = "body-file"
+_ORCA_MESSAGE_VALUE_OPTIONS = {
+    _ORCA_SEND_ACTION: frozenset(
+        {
+            _ORCA_TARGET_OPTION,
+            "subject",
+            _ORCA_BODY_OPTION,
+            _ORCA_BODY_FILE_OPTION,
+            _ORCA_SENDER_OPTION,
+            _ORCA_TYPE_OPTION,
+            "thread-id",
+        },
+    ),
+    _ORCA_REPLY_ACTION: frozenset(
+        {_ORCA_MESSAGE_ID_OPTION, _ORCA_BODY_OPTION, _ORCA_BODY_FILE_OPTION, _ORCA_SENDER_OPTION},
+    ),
+}
+_ORCA_JSON_SWITCH = "json"
+_ORCA_FULL_SWITCH = "full"
+_ORCA_OUTPUT_SWITCHES = frozenset({_ORCA_JSON_SWITCH, _ORCA_FULL_SWITCH})
+_ORCA_REQUIRED_OPTIONS = {_ORCA_SEND_ACTION: _ORCA_TARGET_OPTION, _ORCA_REPLY_ACTION: _ORCA_MESSAGE_ID_OPTION}
+# Orca's send help gives status as information with no job and question as asking for an answer by mail; dispatch,
+# worker_done, merge_ready, handoff, decision_gate, and escalation belong to its work flow (read 2026-12-06).
+_ORCA_MESSAGE_TYPES = frozenset({"status", "question"})
+# A terminal's own handle; `dispatch:` can start a finished worker again, and a run, a group, a bot, which acts as the
+# user, or a session on another server names someone whose protection this computer cannot look up.
+_ORCA_TERMINAL_HANDLE_PATTERN = re.compile(r"term_[A-Za-z0-9-]+")
+_ORCA_TERMINAL_VARIABLE = "ORCA_TERMINAL_HANDLE"
+# Where Orca put its command line when it started this session; writes under ~/.orca ask (see _ASKED_HOME_PATHS).
+_ORCA_PROGRAM_DIRECTORY_VARIABLE = "ORCA_CLI_BIN_DIR"
+_ORCA_TERMINAL_LIST_ARGUMENTS = ("terminal", "list", _ORCA_LONG_OPTION_PREFIX + _ORCA_JSON_SWITCH)
+# `inbox` only lists a terminal's mail, while `check --all` may still send a server an acknowledgment of mail it lists
+# (Orca's command line, read 2026-12-06).
+_ORCA_MAIL_ARGUMENTS = (
+    _ORCA_MESSAGE_GROUP,
+    "inbox",
+    _ORCA_LONG_OPTION_PREFIX + _ORCA_FULL_SWITCH,
+    _ORCA_LONG_OPTION_PREFIX + _ORCA_JSON_SWITCH,
+    "--terminal",
+)
+_ORCA_ANSWER_OK_KEY = "ok"
+_ORCA_RESULT_KEY = "result"
+_ORCA_TERMINALS_KEY = "terminals"
+_ORCA_MESSAGES_KEY = "messages"
+_ORCA_HANDLE_KEY = "handle"
+_ORCA_AGENT_KEY = "agentIdentity"
+_ORCA_HOST_KEY = "executionHostId"
+_ORCA_MESSAGE_ID_KEY = "id"
+_ORCA_SENDER_KEY = "from_handle"
+_ORCA_RECIPIENT_KEY = "to_handle"
+_ORCA_CLAUDE_AGENT = "claude"
+_ORCA_LOCAL_HOST = "local"
+# Each read runs once per hook run, so two reads stay within the 30 seconds the hook's settings entry allows.
+_ORCA_TIMEOUT_SECONDS = 5
 _ORCA_READ_PATHS = frozenset(
     {
         ("open",),
@@ -2276,11 +2343,17 @@ def _list_destinations(program: str, operands: list[str]) -> list[str]:
 
 def _list_possible_targets(call: CommandCall) -> list[str]:
     """The visible paths a program the guard cannot tell reads or writes names; a script an interpreter runs is only
-    read, and the host and command ssh sends are no paths here, since the other machine's calls are read on their own
-    (observe log of 2026-11-30)."""
+    read, the host and command ssh sends are no paths here, since the other machine's calls are read on their own
+    (observe log of 2026-11-30), and a plain Orca message only reads its body file, while its text named settings
+    paths to the check before (laptop log, 2026-12-06)."""
     program = read_program(call)
 
-    if is_reading_call(call) or program in _WRITING_PROGRAMS or program in _DESTINATION_ONLY_PROGRAMS:
+    if (
+        is_reading_call(call)
+        or program in _WRITING_PROGRAMS
+        or program in _DESTINATION_ONLY_PROGRAMS
+        or _read_orca_message(call) is not None
+    ):
         return []
     elif read_interpreter(call) in _INTERPRETERS:
         return _list_visible_operands(call)[1:]
@@ -2468,14 +2541,22 @@ def _is_settings_command(call: CommandCall) -> bool:
 
 
 def _find_orca_change(calls: Sequence[CommandCall]) -> list[Finding]:
-    """Orca commands other than the reads `orca --help` lists (read 2026-11-29), with a reason by their group, and
-    requests that carry Orca's hook headers, which speak for its hooks."""
+    """Orca commands other than the reads `orca --help` lists (read 2026-11-29) and plain messages to a Claude Code
+    terminal on this computer, with a reason by their group, and requests that carry Orca's hook headers, which speak
+    for its hooks. A command that sets a variable keeps every message asking, since Orca picks its server and sender
+    from variables while the guard looks up recipients with its own (second review of the Orca message rule,
+    2026-12-06)."""
     findings = []
+    keeps_environment = not any(_list_assigned_names(call) for call in calls)
 
     for call in calls:
         words = _read_orca_words(call)
 
-        if words is not None and not _is_orca_read(words):
+        if (
+            words is not None
+            and not _is_orca_read(words)
+            and not (keeps_environment and _is_guarded_orca_message(call))
+        ):
             findings.append(Finding(Decision.ASK, _choose_orca_reason(words).format(command=_describe(call))))
         elif any(header in argument.casefold() for argument in call.argv for header in _ORCA_HOOK_HEADERS):
             findings.append(Finding(Decision.ASK, _ORCA_HOOK_REASON.format(command=_describe(call))))
@@ -2483,17 +2564,24 @@ def _find_orca_change(calls: Sequence[CommandCall]) -> list[Finding]:
 
 
 def _read_orca_words(call: CommandCall) -> list[str] | None:
-    """The words given to Orca's command line, whether it runs as `orca` or through the app's own script entry."""
+    start = _find_orca_start(call)
+
+    return None if start is None else call.argv[start:]
+
+
+def _find_orca_start(call: CommandCall) -> int | None:
+    """Where the words given to Orca's command line start, whether it runs as `orca` or through the app's own script
+    entry."""
     entries = [
         index for index, word in enumerate(call.argv) if _ORCA_APP_MARK in word and word.endswith(_ORCA_CLI_ENTRY)
     ]
 
     if read_program(call) == _ORCA_PROGRAM:
-        return call.argv[1:]
+        return 1
     elif entries:
-        return call.argv[entries[0] + 1 :]
+        return entries[0] + 1
     elif call.argv and _ORCA_APP_MARK in call.argv[0]:
-        return call.argv[1:]
+        return 1
     else:
         return None
 
@@ -2510,6 +2598,191 @@ def _is_orca_read(words: list[str]) -> bool:
     )
 
     return not words or is_help or any(tuple(leading[: len(path)]) == path for path in _ORCA_READ_PATHS)
+
+
+def _is_guarded_orca_message(call: CommandCall) -> bool:
+    """A plain message whose recipient Orca lists as a Claude Code terminal on this computer, which judges its own calls
+    with this guard or Claude Code's own questions. A Codex session only records its calls, and this computer cannot
+    look up a session on another one, so mail to them keeps asking (review of the Orca message rule, 2026-12-06)."""
+    message = _read_orca_message(call)
+    recipient = None if message is None else _find_orca_recipient(message)
+
+    return recipient is not None and _is_claude_orca_terminal(recipient)
+
+
+class _OrcaMessage(NamedTuple):
+    """A send or reply that only addresses and words one message, with its options by name."""
+
+    action: str
+    options: dict[str, str | None]
+
+
+def _read_orca_message(call: CommandCall) -> _OrcaMessage | None:
+    """An `orca orchestration send` to one terminal or a `reply`, with only the listed options, a type that informs or
+    asks, and this terminal as the sender if one is named, run here by a session whose terminal Orca named; None for
+    anything else, for any word known only at run time, since an unquoted one may split into options the hook cannot
+    see, and for a call on another computer or through a runner, whose Orca the guard does not ask (plan, Orca message
+    rule, and its second review, 2026-12-06)."""
+    start = _find_orca_start(call)
+    words = _read_orca_words(call) or []
+    action = words[1] if len(words) > 1 and words[0] == _ORCA_MESSAGE_GROUP else ""
+
+    if (
+        start is None
+        or action not in _ORCA_MESSAGE_VALUE_OPTIONS
+        or call.dynamic_name
+        or call.unknown_arguments
+        or call.dynamic_words
+        or call.assignments
+        or _count_inner_levels(call) > 0
+        or _read_own_orca_terminal() is None
+    ):
+        return None
+    else:
+        options = _read_orca_options(call, start + 2)
+        values = {} if options is None else {option.name: option.value for option in options}
+        is_plain = (
+            options is not None
+            and len(values) == len(options)
+            and _ORCA_REQUIRED_OPTIONS[action] in values
+            and all(_is_plain_orca_option(action, option) for option in options)
+        )
+
+        return _OrcaMessage(action, values) if is_plain else None
+
+
+class _OrcaOption(NamedTuple):
+    name: str
+    value: str | None
+
+
+def _read_orca_options(call: CommandCall, start: int) -> list[_OrcaOption] | None:
+    """The options from `start` on, read as Orca reads them: `--name=value`, an output switch alone, or the next word
+    as the value unless it starts with `--`; None when a word is no option, which Orca would read otherwise."""
+    options = []
+    index = start
+
+    while index < len(call.argv):
+        word = call.argv[index]
+        name, separator, value = word.removeprefix(_ORCA_LONG_OPTION_PREFIX).partition(_VALUE_SEPARATOR)
+        following = call.argv[index + 1] if index + 1 < len(call.argv) else _ORCA_LONG_OPTION_PREFIX
+
+        if not word.startswith(_ORCA_LONG_OPTION_PREFIX):
+            return None
+        elif separator:
+            options.append(_OrcaOption(name, value))
+            index += 1
+        elif name in _ORCA_OUTPUT_SWITCHES or following.startswith(_ORCA_LONG_OPTION_PREFIX):
+            options.append(_OrcaOption(name, None))
+            index += 1
+        else:
+            options.append(_OrcaOption(name, following))
+            index += 2
+    return options
+
+
+def _is_plain_orca_option(action: str, option: _OrcaOption) -> bool:
+    """A listed option with its value: one terminal as the target, a type that informs or asks, and only this terminal
+    as the sender, since Orca lets an agent name another session's id there (review, 2026-12-06)."""
+    if option.name in _ORCA_OUTPUT_SWITCHES:
+        return option.value is None
+    elif option.name not in _ORCA_MESSAGE_VALUE_OPTIONS[action] or option.value is None:
+        return False
+    elif option.name == _ORCA_TARGET_OPTION:
+        return bool(_ORCA_TERMINAL_HANDLE_PATTERN.fullmatch(option.value))
+    elif option.name == _ORCA_TYPE_OPTION:
+        return option.value in _ORCA_MESSAGE_TYPES
+    elif option.name == _ORCA_SENDER_OPTION:
+        return option.value == _read_own_orca_terminal()
+    else:
+        return True
+
+
+def _read_own_orca_terminal() -> str | None:
+    """This session's terminal handle as Orca gave it at launch, which the session's commands cannot change for the
+    hook; None when Orca named none."""
+    handle = os.environ.get(_ORCA_TERMINAL_VARIABLE, "")
+
+    return handle if _ORCA_TERMINAL_HANDLE_PATTERN.fullmatch(handle) else None
+
+
+def _find_orca_recipient(message: _OrcaMessage) -> str | None:
+    """The terminal a send names, or the terminal on this computer that sent the mail a reply answers, since Orca
+    returns a reply there; a sender on another server reads `term_… on <server>` and names no terminal here."""
+    if message.action == _ORCA_SEND_ACTION:
+        return message.options.get(_ORCA_TARGET_OPTION)
+    else:
+        message_id = message.options.get(_ORCA_MESSAGE_ID_OPTION)
+        sender = None if message_id is None else _find_orca_mail_sender(message_id)
+
+        return sender if sender is not None and _ORCA_TERMINAL_HANDLE_PATTERN.fullmatch(sender) else None
+
+
+def _find_orca_mail_sender(message_id: str) -> str | None:
+    """Who sent this terminal the mail `message_id`, when Orca lists exactly one such mail addressed here, or None."""
+    terminal = _read_own_orca_terminal()
+    answer = None if terminal is None else _run_orca((*_ORCA_MAIL_ARGUMENTS, terminal))
+    messages = [
+        message
+        for message in _read_orca_rows(answer, _ORCA_MESSAGES_KEY) or []
+        if message.get(_ORCA_MESSAGE_ID_KEY) == message_id
+    ]
+    sender = messages[0].get(_ORCA_SENDER_KEY) if len(messages) == 1 else None
+
+    return sender if isinstance(sender, str) and messages[0].get(_ORCA_RECIPIENT_KEY) == terminal else None
+
+
+def _is_claude_orca_terminal(handle: str) -> bool:
+    """Whether Orca lists `handle` once, as a live terminal on this computer that runs Claude Code."""
+    terminals = [
+        terminal
+        for terminal in _read_orca_rows(_run_orca(_ORCA_TERMINAL_LIST_ARGUMENTS), _ORCA_TERMINALS_KEY) or []
+        if terminal.get(_ORCA_HANDLE_KEY) == handle
+    ]
+
+    return (
+        len(terminals) == 1
+        and terminals[0].get(_ORCA_AGENT_KEY) == _ORCA_CLAUDE_AGENT
+        and terminals[0].get(_ORCA_HOST_KEY) == _ORCA_LOCAL_HOST
+    )
+
+
+def _read_orca_rows(answer: Any, key: str) -> list[dict[str, Any]] | None:
+    """The rows under `result.<key>` of an answer Orca marks as succeeded, or None for any other shape, a row that is
+    no record included, so that a changed or partial answer asks rather than passing on what the guard could read."""
+    result = (
+        answer.get(_ORCA_RESULT_KEY) if isinstance(answer, dict) and answer.get(_ORCA_ANSWER_OK_KEY) is True else None
+    )
+    rows = result.get(key) if isinstance(result, dict) else None
+
+    return rows if isinstance(rows, list) and all(isinstance(row, dict) for row in rows) else None
+
+
+@functools.cache
+def _run_orca(arguments: tuple[str, ...]) -> Any:
+    """Orca's JSON answer to a read, from the command line Orca named when it started this session, rather than a
+    program on the search path or one the command names, which the session can place or has not been approved yet
+    (second review of the Orca message rule, 2026-12-06); None when it is missing or cannot answer in time. Kept for
+    the hook's run, so a command with several messages reads each list once."""
+    directory = os.environ.get(_ORCA_PROGRAM_DIRECTORY_VARIABLE)
+    program = None if directory is None else Path(directory) / _ORCA_PROGRAM
+
+    if program is None or not program.is_file():
+        return None
+    else:
+        try:
+            result = subprocess.run(
+                [str(program), *arguments],
+                stdin=subprocess.DEVNULL,
+                capture_output=True,
+                text=True,
+                timeout=_ORCA_TIMEOUT_SECONDS,
+                check=False,
+            )
+
+            return json.loads(result.stdout) if result.returncode == _EXIT_SUCCESS else None
+        except (OSError, subprocess.TimeoutExpired, ValueError, RecursionError):
+            return None
 
 
 def _choose_orca_reason(words: list[str]) -> str:
