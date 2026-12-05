@@ -20,11 +20,12 @@ always-loaded files in bytes (user decision, 2026-11-12):
   CODEX_HOME (default ~/.codex). A log that cannot be read or parsed is
   skipped, so one bad log never stops a commit.
 - The Claude and Codex global totals must also equal the sizes recorded in
-  always-loaded-sizes.json, the sizes the user last approved (user decision,
-  2026-11-23): growth stops the commit until text is removed or the user
-  approves it, and a shrink stops it until --record lowers the record, so
-  freed room is not refilled without approval. --record only writes the
-  measured totals; the approval is the user's review of the rule text.
+  always-loaded-sizes.json, the sizes last recorded with a reviewed rule change
+  (user decision, 2026-11-23; decision 2026-12-05): growth stops the commit
+  until text is removed or the growth is shown in the change's report and
+  independent review, and a shrink stops it until --record lowers the record,
+  so freed room is not refilled unreviewed. --record only writes the measured
+  totals; the reviewed rule text is what allows them.
 
 Exit codes:
     0  every total is within its budget and matches its record, or --record wrote it
@@ -82,7 +83,7 @@ _CODEX_GLOBAL_KEY = "codex_global"
 _SIZE_KEYS = (_CLAUDE_KEY, _CODEX_GLOBAL_KEY)
 _APPROVED_SIZES_PATH = _ROOT / APPROVED_SIZES_NAME
 _USAGE = "usage: check-rule-size.py [--record]"
-_GROWTH_FAILURE = "{label} grew to {total:,} bytes, {difference:,} over the approved {approved:,} in {record}: remove or move text, or show the growth in the user's rule review and, once approved, run `python3 scripts/check-rule-size.py --record` and list the record with the rule files in the commit"
+_GROWTH_FAILURE = "{label} grew to {total:,} bytes, {difference:,} over the approved {approved:,} in {record}: remove or move text, or show the growth in the rule change's report and independent review and then run `python3 scripts/check-rule-size.py --record` and list the record with the rule files in the commit"
 _SHRINK_FAILURE = "{label} shrank to {total:,} bytes, {difference:,} under the approved {approved:,} in {record}: run `python3 scripts/check-rule-size.py --record` and list the record with the rule files in the commit, so the freed room is not refilled without approval"
 _RECORD_FAILURE = "the approved sizes in {record} cannot be used ({reason}): restore the file from the last commit, or create it with `python3 scripts/check-rule-size.py --record` only when the repository has none"
 _RECORD_OVER_BUDGET = "{label} is {total:,} bytes, over its {budget:,}-byte budget"
@@ -96,7 +97,7 @@ _VALUES_PROBLEM = "no whole number from 0 to its budget for {keys}"
 _RECORD_MODE = 0o644
 _RECORD_DONE = "Recorded {record}. This records sizes only; run the size check and the commit check next."
 _RECORD_CHANGE = "  {label}: {before} -> {total:,} bytes{note}"
-_INCREASE_NOTE = " (an increase: the user's rule review must show and approve it)"
+_INCREASE_NOTE = " (an increase: the rule change's report and review must show it)"
 _NO_PREVIOUS_SIZE = "none"
 _APPROVED_SUMMARY = "Approved sizes in {record}: {sizes}"
 _UNUSABLE_SUMMARY = "Approved sizes in {record}: cannot be used"
