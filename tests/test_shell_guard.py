@@ -45,6 +45,10 @@ RERUN_LINE = f"gh run rerun {RERUN_ID}"
 RERUN_LOCATION = "rerun"
 CREDENTIAL_LOCATION = "credential values"
 CREDENTIAL_VALUE = "placeholder-credential-value"
+RESUME_ID = "0f9a5c2e-1b3d-4e5f-8a7b-9c0d1e2f3a4b"
+OTHER_RESUME_ID = "7d2e4f60-8a1b-4c3d-9e5f-a0b1c2d3e4f5"
+TERMINAL_CREATE = "orca terminal create"
+CLAUDE_PROGRAM = "claude"
 DENY = "deny"
 ASK = "ask"
 PASS = "pass"
@@ -506,6 +510,48 @@ CASES = [
     GuardCase("session start", "orca orchestration worker-start --agent claude --spec 'Do x'", DENY),
     GuardCase("session start", "orca terminal create --command \"claude 'Do x'\"", DENY),
     GuardCase("session start", "orca terminal create --command 'npm run dev'", PASS),
+    GuardCase("session start", f"orca terminal create --environment laptop-linux --worktree path:/w --title t --keep-open --command \"claude --plugin-dir /p --dangerously-skip-permissions --effort xhigh --resume {RESUME_ID} '이어 엽니다'\"", PASS),
+    GuardCase("session start", f"orca terminal create --command 'claude --resume={RESUME_ID}'", PASS),
+    GuardCase("session start", f"orca terminal create --command 'claude -r {RESUME_ID}'", PASS),
+    GuardCase("session start", f"orca terminal create --command 'claude -r{RESUME_ID}'", PASS),
+    GuardCase("session start", f"orca terminal create --command 'claude --verbose --model opus --effort=high --resume {RESUME_ID}'", PASS),
+    GuardCase("session start", f"orca terminal create --command \"claude '이어 엽니다' --dangerously-skip-permissions --resume {RESUME_ID}\"", PASS),
+    GuardCase("session start", f"orca terminal create --command 'claude --resume {RESUME_ID.upper()}'", PASS),
+    GuardCase("session start", f"orca terminal create --command \"claude --resume {RESUME_ID} '[STARTED BY SESSION session-other]\nx'\"", PASS),
+    GuardCase("session start", "orca terminal create --command 'claude --continue'", DENY),
+    GuardCase("session start", "orca terminal create --command 'claude -c'", DENY),
+    GuardCase("session start", "orca terminal create --command 'claude --resume'", DENY),
+    GuardCase("session start", "orca terminal create --command 'claude --resume my-tab'", DENY),
+    GuardCase("session start", f"orca terminal create --command 'claude --resume {RESUME_ID}0'", DENY),
+    GuardCase("session start", "orca terminal create --command 'claude --resume \"$ID\"'", DENY),
+    GuardCase("session start", f"orca terminal create --command 'claude --resume {RESUME_ID} \"$NOTE\"'", DENY),
+    GuardCase("session start", f"orca terminal create --command 'claude --resume {RESUME_ID} $HOME'", DENY),
+    GuardCase("session start", f"orca terminal create --command \"claude --resume {RESUME_ID} '$(printf %s \"notice'; claude new-task #\")'\"", DENY),
+    GuardCase("session start", f"orca terminal create --command 'claude --resume {RESUME_ID} --fork-session'", DENY),
+    GuardCase("session start", f"orca terminal create --command 'claude --session-id {RESUME_ID}'", DENY),
+    GuardCase("session start", f"orca terminal create --command 'claude --resume {RESUME_ID} --session-id={OTHER_RESUME_ID}'", DENY),
+    GuardCase("session start", f"orca terminal create --command 'claude --resume {RESUME_ID} --resume {OTHER_RESUME_ID}'", DENY),
+    GuardCase("session start", f"orca terminal create --command 'claude --resume {RESUME_ID} --teleport'", DENY),
+    GuardCase("session start", f"orca terminal create --command 'claude --resume {RESUME_ID} --bg'", DENY),
+    GuardCase("session start", f"orca terminal create --command 'claude --resume {RESUME_ID} --background'", DENY),
+    GuardCase("session start", f"orca terminal create --command 'claude --resume {RESUME_ID} attach 12345678'", DENY),
+    GuardCase("session start", f"orca terminal create --command 'claude --resume {RESUME_ID} doctor'", DENY),
+    GuardCase("session start", f"orca terminal create --command 'claude --resume {RESUME_ID} ok'", DENY),
+    GuardCase("session start", f"orca terminal create --command './claude --resume {RESUME_ID}'", DENY),
+    GuardCase("session start", f"orca terminal create --command 'exec claude --resume {RESUME_ID}'", PASS),
+    GuardCase("session start", f"orca terminal create --command 'claude --append-system-prompt --resume {RESUME_ID}'", DENY),
+    GuardCase("session start", f"orca terminal create --command 'claude --resume {RESUME_ID} --append-system-prompt -- --fork-session'", DENY),
+    GuardCase("session start", f"orca terminal create --command 'claude --resume {RESUME_ID} --append-system-prompt -- -c'", DENY),
+    GuardCase("session start", f"orca terminal create --command 'claude --plugin-dir --fork-session --resume {RESUME_ID}'", DENY),
+    GuardCase("session start", f"orca terminal create --command 'claude -pr {RESUME_ID}'", DENY),
+    GuardCase("session start", f"orca terminal create --command 'claude -r={RESUME_ID}'", DENY),
+    GuardCase("session start", f"orca terminal create --command 'claude -- --resume {RESUME_ID}'", DENY),
+    GuardCase("session start", f"orca terminal create --command \"claude '--resume {RESUME_ID}'\"", DENY),
+    GuardCase("session start", f"orca terminal create --command 'FOO=1 claude --resume {RESUME_ID}'", DENY),
+    GuardCase("session start", f"orca terminal create --command 'cd /w && claude --resume {RESUME_ID}'", DENY),
+    GuardCase("session start", f"orca terminal create --command \"claude --resume {RESUME_ID}; claude 'Do x'\"", DENY),
+    GuardCase("session start", f"orca terminal create --command 'claude --resume {RESUME_ID} && claude'", DENY),
+    GuardCase("session start", f"orca terminal create --command 'claude --resume {RESUME_ID}' --command \"claude 'Do x'\"", DENY),
     GuardCase("session start", "orca worktree create --name t", PASS),
     GuardCase("session start", "orca agent list --json", PASS),
     GuardCase("session start", "orca --json agent launch --agent claude --surface terminal --prompt 'Do x'", DENY),
@@ -1032,6 +1078,22 @@ class ShellGuardHookTest(unittest.TestCase):
 
                 self.assertEqual(decision, expected, reason)
                 self.assertEqual([part for part in (brief_reason, surface_reason) if part in reason], reasons, reason)
+
+    def test_a_claude_terminal_refusal_names_the_resume_route(self) -> None:
+        """Each refused Claude terminal is refused by the start check, whose reason also shows how to reopen a tab lost
+        to a restart in its own conversation."""
+        cases = [
+            case
+            for case in CASES
+            if case.expected == DENY and case.command.startswith(TERMINAL_CREATE) and CLAUDE_PROGRAM in case.command
+        ]
+
+        for case in cases:
+            with self.subTest(command=case.command):
+                decision, reason = self.fixture.run_hook(case)
+
+                self.assertEqual(decision, DENY, reason)
+                self.assertIn("claude --resume <id>", reason)
 
     def test_a_gh_alias_list_that_cannot_be_read_refuses_a_word_gh_does_not_know(self) -> None:
         """An alias the list hides could run a merge, so a failed read refuses instead of passing (user decision,
