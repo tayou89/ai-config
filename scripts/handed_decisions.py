@@ -20,13 +20,13 @@ import subprocess
 import time
 from collections.abc import Callable
 from dataclasses import dataclass
-from enum import StrEnum
+from enum import Enum
 from pathlib import Path
 
 from integration_lock import hold_file_lock
 
 
-class TableKind(StrEnum):
+class TableKind(str, Enum):
     DECISION = "decision"
     FOLLOW_UP = "follow-up"
 
