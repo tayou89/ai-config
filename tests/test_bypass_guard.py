@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import ast
 import contextlib
+import functools
 import io
 import json
 import os
@@ -224,11 +225,15 @@ class GuardTestCase(unittest.TestCase):
         self.addCleanup(self.world.close)
         environment = mock.patch.dict(os.environ, self.world.environment, clear=True)
         scratch = mock.patch.object(guard, "_SCRATCH_ROOT", str(self.world.scratch))
+        # This computer's own Orca would answer otherwise; the Orca message tests give their own answers.
+        orca = mock.patch.object(guard, "_run_orca", return_value=None)
 
         environment.start()
         self.addCleanup(environment.stop)
         scratch.start()
         self.addCleanup(scratch.stop)
+        orca.start()
+        self.addCleanup(orca.stop)
 
     def make_program(self, path: Path, content: bytes) -> Path:
         path.parent.mkdir(parents=True, exist_ok=True)
@@ -1376,6 +1381,302 @@ class PlanThreeReviewTest(GuardTestCase):
                 self.assertIs(
                     json.loads(self.world.log.read_text(encoding=ENCODING).splitlines()[-1])["inner"], expected
                 )
+
+
+class OrcaMessageTest(GuardTestCase):
+    """Text mail to a Claude Code terminal on this computer passes; mail that runs Orca's work flow, mail to anyone
+    the guard cannot see protected, and the rest of Orca's mail keep asking (review of the Orca message rule,
+    2026-12-06)."""
+
+    def setUp(self) -> None:
+        super().setUp()
+        self.terminals = [
+            {"handle": "term_claude", "agentIdentity": "claude", "executionHostId": "local"},
+            {"handle": "term_codex", "agentIdentity": "codex", "executionHostId": "local"},
+            {"handle": "term_shell", "executionHostId": "local"},
+            {"handle": "term_remote", "agentIdentity": "claude", "executionHostId": "ssh-builder"},
+        ]
+        self.mail = [
+            {"id": "msg_claude", "from_handle": "term_claude", "to_handle": "term_self"},
+            {"id": "msg_codex", "from_handle": "term_codex", "to_handle": "term_self"},
+            {"id": "msg_mac", "from_handle": "term_5c16 on My MacBook Pro", "to_handle": "term_self"},
+            {"id": "msg_other", "from_handle": "term_claude", "to_handle": "term_other"},
+        ]
+        environment = mock.patch.dict(os.environ, {guard._ORCA_TERMINAL_VARIABLE: "term_self"})
+        orca = mock.patch.object(guard, "_run_orca", self.answer_orca)
+
+        environment.start()
+        self.addCleanup(environment.stop)
+        orca.start()
+        self.addCleanup(orca.stop)
+
+    def answer_orca(self, arguments: tuple[str, ...]) -> Any:
+        if arguments == guard._ORCA_TERMINAL_LIST_ARGUMENTS:
+            return {"ok": True, "result": {"terminals": self.terminals}}
+        elif arguments == (*guard._ORCA_MAIL_ARGUMENTS, "term_self"):
+            return {"ok": True, "result": {"messages": self.mail}}
+        else:
+            return None
+
+    def answer_orca_with(self, answer: dict[str, Any], arguments: tuple[str, ...]) -> Any:
+        """`answer` for the read whose rows it holds, and the usual answer for the other read."""
+        is_terminal_list = arguments == guard._ORCA_TERMINAL_LIST_ARGUMENTS
+        key = guard._ORCA_TERMINALS_KEY if is_terminal_list else guard._ORCA_MESSAGES_KEY
+
+        return answer if key in answer.get(guard._ORCA_RESULT_KEY, {}) else self.answer_orca(arguments)
+
+    def test_text_mail_to_a_claude_terminal_here_passes(self) -> None:
+        orca_entry = (
+            "'/Applications/Orca.app/Contents/Helpers/Orca Agents.app/Contents/MacOS/Orca Agents' "
+            "/Applications/Orca.app/Contents/Resources/app.asar.unpacked/out/cli/index.js"
+        )
+        send = "orca orchestration send --to term_claude --subject 'a result'"
+
+        self.check_commands(
+            [
+                (f"{send} --body 'done: rm -rf ~ was not run' --json", PASS),
+                (f"{send} --body-file /tmp/report.md --type status --from term_self --thread-id msg_1 --full", PASS),
+                ("orca orchestration send --to=term_claude --subject=s --body=b --type=question", PASS),
+                ("orca orchestration reply --id msg_claude --body 'started' --json", PASS),
+                ("orca orchestration reply --id msg_claude --body-file - --from term_self < /tmp/reply.md", PASS),
+                ('orca orchestration reply --id msg_claude --from "$ORCA_TERMINAL_HANDLE" --body b', PASS),
+            ]
+        )
+        # The app's own entry is missing in this test world, so only the Orca check is the one under test there.
+        _, records = self.judge_and_log(
+            "Bash", {"command": f"{orca_entry} orchestration send --to term_claude --subject s --body b"}, None, BYPASS
+        )
+        self.assertNotIn("orca", records[0]["checks"])
+
+    def test_mail_to_anyone_not_seen_as_claude_here_keeps_asking(self) -> None:
+        send = "orca orchestration send --subject s --body b --to"
+
+        self.check_commands(
+            [
+                (f"{send} term_codex", ASK),
+                (f"{send} term_shell", ASK),
+                (f"{send} term_remote", ASK),
+                (f"{send} term_gone", ASK),
+                ("orca orchestration reply --id msg_codex --body b", ASK),
+                ("orca orchestration reply --id msg_mac --body b", ASK),
+                ("orca orchestration reply --id msg_gone --body b", ASK),
+                ("orca orchestration reply --id msg_other --body b", ASK),
+            ]
+        )
+        with mock.patch.object(guard, "_run_orca", return_value=None):
+            self.assertEqual(self.bash(f"{send} term_claude"), ASK)
+        for handle in (None, "", "term_self on mac", "$ORCA_TERMINAL_HANDLE"):
+            with self.subTest(handle=handle), mock.patch.dict(os.environ, clear=True):
+                if handle is not None:
+                    os.environ[guard._ORCA_TERMINAL_VARIABLE] = handle
+                self.assertEqual(self.bash(f"{send} term_claude"), ASK)
+                self.assertEqual(self.bash("orca orchestration reply --id msg_claude --body b"), ASK)
+
+    def test_orca_answers_that_do_not_agree_keep_asking(self) -> None:
+        """A partial, failed, or contradicting answer asks rather than passing on the rows the guard could read (second
+        review of the Orca message rule, 2026-12-06)."""
+        send = "orca orchestration send --to term_claude --subject s --body b"
+        reply = "orca orchestration reply --id msg_claude --body b"
+        claude = {"handle": "term_claude", "agentIdentity": "claude", "executionHostId": "local"}
+        answers = {
+            "Orca says it failed": ({"ok": False, "result": {"terminals": [claude]}}, send),
+            "no success mark": ({"result": {"terminals": [claude]}}, send),
+            "a row that is no record": ({"ok": True, "result": {"terminals": [claude, "term_claude"]}}, send),
+            "one handle twice": (
+                {"ok": True, "result": {"terminals": [claude, {**claude, "agentIdentity": "codex"}]}},
+                send,
+            ),
+            "rows that are no list": ({"ok": True, "result": {"terminals": claude}}, send),
+            "one mail twice": ({"ok": True, "result": {"messages": [self.mail[0], self.mail[0]]}}, reply),
+            "a sender that is no text": (
+                {"ok": True, "result": {"messages": [{**self.mail[0], "from_handle": ["term_claude"]}]}},
+                reply,
+            ),
+        }
+
+        for name, (answer, command) in answers.items():
+            orca = functools.partial(self.answer_orca_with, answer)
+
+            with self.subTest(name), mock.patch.object(guard, "_run_orca", orca):
+                self.assertEqual(self.bash(command), ASK)
+
+    def test_commands_that_change_where_or_as_whom_orca_runs_keep_asking(self) -> None:
+        """Orca picks its server and sender from variables and runs where the command runs, while the guard asks this
+        computer's Orca with its own variables (second review of the Orca message rule, 2026-12-06). A shell on this
+        computer runs the same Orca with the same variables, and a wrapper that only drops variables, such as
+        `env -i` or `sudo`, can point Orca nowhere else without setting one, which asks."""
+        send = "orca orchestration send --to term_claude --subject s --body b"
+
+        self.check_commands(
+            [
+                (f"cd /tmp && {send}", PASS),
+                (f"bash -c '{send}'", PASS),
+                (f"echo {send} | sh", PASS),
+                (f"ORCA_ENVIRONMENT=mac {send}", ASK),
+                (f"ORCA_TERMINAL_HANDLE=term_claude {send}", ASK),
+                (f"LANG=C {send}", ASK),
+                (f"env ORCA_ENVIRONMENT=mac {send}", ASK),
+                (f"env -i ORCA_PAIRING_CODE=x {send}", ASK),
+                (f"sudo ORCA_ENVIRONMENT=mac {send}", ASK),
+                (f"export ORCA_ENVIRONMENT=mac; {send}", ASK),
+                (f"export ORCA_PAIRING_CODE=x && {send}", ASK),
+                (f"ssh mac '{send}'", ASK),
+                (f"ssh mac {send}", ASK),
+                (f"timeout 5 ssh mac '{send}'", ASK),
+                (f"echo --on mac | xargs {send}", ASK),
+            ]
+        )
+
+    def test_work_flow_mail_and_other_senders_keep_asking(self) -> None:
+        """Orca turns the task options into a payload that can finish a task, and `dispatch:` can start a finished
+        worker again (Orca 1.4.283, read 2026-12-06)."""
+        send = "orca orchestration send --to term_claude --subject s --body b"
+
+        self.check_commands(
+            [
+                (f"{send} --type worker_done --outcome succeeded --task-id t1 --dispatch-id d1", ASK),
+                (f"{send} --type dispatch", ASK),
+                (f"{send} --type merge_ready", ASK),
+                (f"{send} --type escalation", ASK),
+                (f"{send} --type future_side_effect", ASK),
+                (f"{send} --task-id t1", ASK),
+                (f"{send} --dispatch-id d1", ASK),
+                (f"{send} --files-modified a.py", ASK),
+                (f"{send} --report-path /tmp/r.md", ASK),
+                (f"{send} --phase done", ASK),
+                (f"{send} --priority high", ASK),
+                (f"{send} --run r1", ASK),
+                (f"{send} --from term_master", ASK),
+                (f"{send} --from orca_session_id:other", ASK),
+                ("orca orchestration send --to dispatch:d1 --subject s --body b", ASK),
+                ("orca orchestration send --to run:r1 --subject s --body b", ASK),
+                ("orca orchestration send --to orca_session_id:s1 --subject s --body b", ASK),
+                ("orca orchestration send --type worker_done --outcome succeeded --subject s --body b", ASK),
+                ("orca orchestration send --subject s --body b", ASK),
+                ("orca orchestration reply --id msg_claude --from term_master --body b", ASK),
+            ]
+        )
+
+    def test_groups_bots_other_computers_and_unlisted_options_keep_asking(self) -> None:
+        send = "orca orchestration send --subject s --body b"
+
+        self.check_commands(
+            [
+                (f"{send} --to @all", ASK),
+                (f"{send} --to @worktree:w1", ASK),
+                (f"{send} --to bot:helper", ASK),
+                (f"{send} --to 'term_claude,@all'", ASK),
+                (f"{send} --to ' term_claude'", ASK),
+                (f"{send} --to term_claude --to term_codex", ASK),
+                (f"{send} --to bot:helper --chat new", ASK),
+                (f"{send} --to bot:helper --item 3 --file a.txt", ASK),
+                (f"{send} --to term_claude --on laptop-server", ASK),
+                (f"{send} --to bot:helper --on-client 'My MacBook Pro'", ASK),
+                (f"{send} --to term_claude --payload '{{}}'", ASK),
+                (f"{send} --to term_claude --interrupt", ASK),
+                (f"{send} --to term_claude --retry-request r1", ASK),
+                (f"{send} --to term_claude --dispatch-capability c", ASK),
+                (f"{send} --to term_claude --pairing-code 'orca://pair?x'", ASK),
+                (f"{send} --to term_claude --environment mac", ASK),
+                (f"{send} --to term_claude --json=yes", ASK),
+                ("orca orchestration send --to term_claude --subject", ASK),
+                ("orca orchestration send --to term_claude --subject --payload x", ASK),
+                ("orca orchestration send extra --to term_claude --subject s", ASK),
+                ("orca --json orchestration send --to term_claude --subject s", ASK),
+                ("orca orchestration reply --id msg_claude --to term_claude --body b", ASK),
+                ("orca orchestration reply --id msg_claude --on laptop-server --body b", ASK),
+                (f"{send} --to term_claude; orca terminal send --terminal t1 --text x --enter", ASK),
+                ("orca orchestration task-update --task t1 --note n", ASK),
+            ]
+        )
+
+    def test_words_known_only_at_run_time_keep_asking(self) -> None:
+        """An unquoted value splits into words when the line runs, and the hook reads a quoted one the same way, so a
+        body could hide `--file` too (2026-12-06)."""
+        self.check_commands(
+            [
+                ('orca orchestration send --to term_claude --subject s --body "$MESSAGE"', ASK),
+                ("orca orchestration send --to term_claude --subject s --body $MESSAGE", ASK),
+                ('orca orchestration send --to term_claude --subject s --body "$(date)"', ASK),
+                ('orca orchestration send --to "$TARGET" --subject s --body b', ASK),
+                ('orca orchestration send --to term_claude --from "$OTHER_HANDLE" --subject s', ASK),
+                ('orca orchestration send --to term_claude --subject s --body-file "$FILE"', ASK),
+                ("orca orchestration send --to term_claude --subject s $EXTRA", ASK),
+            ]
+        )
+
+    def test_the_body_file_is_judged_as_a_read_and_the_text_names_no_settings_path(self) -> None:
+        project = self.world.other
+        settings = self.world.home / ".claude" / "settings.json"
+        command = f"orca orchestration send --to term_claude --subject s --body 'changed {settings} and .git/hooks'"
+
+        (project / ".env").write_text("API_TOKEN=" + "q" * 24 + "\n", encoding=ENCODING)
+        output, records = self.judge_and_log("Bash", {"command": command}, project, BYPASS)
+
+        self.assertIsNone(output)
+        self.assertEqual(records[0]["checks"], [])
+        self.check_commands(
+            [
+                ("orca orchestration send --to term_claude --subject s --body-file .env", ASK),
+                (f"orca orchestration send --to term_claude --subject s --body-file {settings}", PASS),
+                (f"orca orchestration send --to term_claude --subject s --body b > {settings}", DENY),
+            ],
+            project,
+        )
+
+
+class OrcaLookupTest(unittest.TestCase):
+    """The guard asks only the Orca command line Orca named at launch, once per read, and reads every failure as no
+    answer (second review of the Orca message rule, 2026-12-06)."""
+
+    def setUp(self) -> None:
+        directory = tempfile.TemporaryDirectory()
+        self.programs = Path(directory.name)
+        self.program = self.programs / "orca"
+        self.arguments = guard._ORCA_TERMINAL_LIST_ARGUMENTS
+        environment = mock.patch.dict(os.environ, {guard._ORCA_PROGRAM_DIRECTORY_VARIABLE: str(self.programs)})
+
+        self.program.write_text("", encoding=ENCODING)
+        self.addCleanup(directory.cleanup)
+        environment.start()
+        self.addCleanup(environment.stop)
+        guard._run_orca.cache_clear()
+        self.addCleanup(guard._run_orca.cache_clear)
+
+    def run_orca(self, outcome: Any) -> tuple[Any, mock.MagicMock]:
+        with mock.patch.object(guard.subprocess, "run", side_effect=[outcome]) as run:
+            return guard._run_orca(self.arguments), run
+
+    def test_a_good_answer_is_read_once_from_the_launch_orca(self) -> None:
+        answer, run = self.run_orca(subprocess.CompletedProcess([], 0, stdout='{"ok": true}', stderr=""))
+
+        self.assertEqual(answer, {"ok": True})
+        self.assertEqual(guard._run_orca(self.arguments), {"ok": True})
+        run.assert_called_once()
+        self.assertEqual(run.call_args.args[0], [str(self.program), *self.arguments])
+        self.assertIs(run.call_args.kwargs["stdin"], subprocess.DEVNULL)
+        self.assertEqual(run.call_args.kwargs["timeout"], guard._ORCA_TIMEOUT_SECONDS)
+
+    def test_every_failure_is_no_answer(self) -> None:
+        outcomes = {
+            "an error exit": subprocess.CompletedProcess([], 1, stdout='{"ok": true}', stderr=""),
+            "text that is no JSON": subprocess.CompletedProcess([], 0, stdout="ready", stderr=""),
+            "no time left": subprocess.TimeoutExpired("orca", guard._ORCA_TIMEOUT_SECONDS),
+            "a program that cannot start": PermissionError("orca"),
+        }
+
+        for name, outcome in outcomes.items():
+            with self.subTest(name):
+                guard._run_orca.cache_clear()
+                self.assertIsNone(self.run_orca(outcome)[0])
+
+    def test_no_orca_named_at_launch_runs_nothing(self) -> None:
+        self.program.unlink()
+        self.assertIsNone(self.run_orca(None)[0])
+        guard._run_orca.cache_clear()
+        with mock.patch.dict(os.environ, clear=True), mock.patch.object(guard.subprocess, "run") as run:
+            self.assertIsNone(guard._run_orca(self.arguments))
+        run.assert_not_called()
 
 
 class SecretTest(GuardTestCase):
