@@ -4,10 +4,13 @@
 Usage:
   past-answers.py find <words> [--limit N]
   past-answers.py add --target T --answer A --relation R --scope S --source SOURCE [--conditions C]
+  past-answers.py export
 
 The question log, every notes index's table rows, and memory are searched by
 shared words. A decision recorded with `add` is the only kind of match that
-may be acted on as given; the rest are leads whose source must be read.
+may be acted on as given; the rest are leads whose source must be read. `add`
+and `export` also refresh this computer's copy of its decisions in the notes
+folder, kept there for the knowledge vault to collect once it registers it.
 """
 
 from __future__ import annotations
@@ -20,6 +23,7 @@ import question_log
 _DEFAULT_LIMIT = 8
 _FIND_COMMAND = question_log.FIND_COMMAND
 _ADD_COMMAND = "add"
+_EXPORT_COMMAND = "export"
 _FIND_MINIMUM_SCORE = 2
 _EXIT_INCOMPLETE = 3
 
@@ -29,8 +33,10 @@ def main(arguments: list[str]) -> int:
 
     if parsed.command == _FIND_COMMAND:
         return _print_matches(" ".join(parsed.words), parsed.limit)
+    elif parsed.command == _EXPORT_COMMAND:
+        return _export()
     else:
-        question_log.add_decision(
+        failure = question_log.add_decision(
             parsed.target,
             parsed.answer,
             parsed.relation,
@@ -38,8 +44,29 @@ def main(arguments: list[str]) -> int:
             parsed.source,
             parsed.conditions,
         )
-        print("recorded")
+
+        return _report_added(failure)
+
+
+def _export() -> int:
+    try:
+        print(f"copied to {question_log.export_decisions()}")
         return 0
+    except FileNotFoundError:
+        print("no decisions are recorded on this computer yet, so nothing was copied")
+        return 0
+    except question_log.EXPORT_ERRORS as error:
+        print(f"the notes copy failed ({error.__class__.__name__}: {error}); the decisions here are unchanged")
+        return _EXIT_INCOMPLETE
+
+
+def _report_added(failure: str | None) -> int:
+    """The decision is kept either way, so the exit stays 0 and a caller never adds it twice by retrying."""
+    if failure is None:
+        print("recorded")
+    else:
+        print(f"recorded here, but the notes copy failed ({failure}); run past-answers.py export once it is fixed")
+    return 0
 
 
 def _print_matches(text: str, limit: int) -> int:
@@ -66,6 +93,7 @@ def _make_parser() -> argparse.ArgumentParser:
     finder = commands.add_parser(_FIND_COMMAND)
     adder = commands.add_parser(_ADD_COMMAND)
 
+    commands.add_parser(_EXPORT_COMMAND)
     finder.add_argument("words", nargs="+")
     finder.add_argument("--limit", type=int, default=_DEFAULT_LIMIT)
     adder.add_argument("--target", required=True)

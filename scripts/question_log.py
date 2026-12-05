@@ -8,6 +8,12 @@ and the next human input after it, and decisions, which a session writes once
 it has read the user's answer and knows its target and conditions. An
 observation pairs a question with whatever came next, so it is only a lead:
 a search marks it as unconfirmed, and only a decision may be acted on as given.
+
+Each computer also keeps a whole copy of its own decisions in the notes folder,
+one file per computer, so the knowledge vault can collect them on any computer
+the notes reach and two computers never write the same synced file (knowhow
+capture design, user decision, 2026-12-05). Observations stay here, since they
+are unconfirmed.
 """
 
 from __future__ import annotations
@@ -18,6 +24,8 @@ import hashlib
 import json
 import os
 import re
+import secrets
+import socket
 import tempfile
 import time
 from collections.abc import Iterator
@@ -29,6 +37,9 @@ LOG_DIRECTORY = Path.home() / ".claude" / "question-log"
 NOTES_DIRECTORY = Path.home() / "Documents" / "session-notes"
 MEMORY_PATTERN = ".claude/projects/*/memory/*.md"
 DECISIONS_FILE_NAME = "decisions.jsonl"
+EXPORT_DIRECTORY = NOTES_DIRECTORY / ".question-log"
+EXPORT_FILE_FORMAT = "decisions-{computer}.jsonl"
+COMPUTER_NAME_FILE_NAME = "computer-name"
 OPEN_DIRECTORY_NAME = "open"
 QUESTION_LIMIT = 600
 INPUT_LIMIT = 400
@@ -95,6 +106,9 @@ _DECISION_HEADING = re.compile(r"(?i)^#+ .*(?:결정|decision)")
 _HEADING = re.compile(r"^#+ ")
 _USER_MEMORY_TYPE = re.compile(r"(?m)^\s*type:\s*(?:feedback|user)\s*$")
 _SPACES = re.compile(r"\s+")
+_UNSAFE_NAME_CHARACTERS = re.compile(r"[^A-Za-z0-9_-]")
+_SAFE_NAME = re.compile(r"[A-Za-z0-9_-]+")
+EXPORT_ERRORS = (OSError, ValueError)
 _STOP_WORDS = frozenset(
     {
         "할까요",
@@ -190,7 +204,8 @@ def mark_checked(session: str, key: str) -> bool:
             return True
 
 
-def add_decision(target: str, answer: str, relation: str, scope: str, source: str, conditions: str) -> None:
+def add_decision(target: str, answer: str, relation: str, scope: str, source: str, conditions: str) -> str | None:
+    """Record the decision here, then refresh the notes copy; a failed copy keeps the decision and is described."""
     entry = {
         "target": mask_secrets(target),
         "answer": mask_secrets(answer),
@@ -202,6 +217,59 @@ def add_decision(target: str, answer: str, relation: str, scope: str, source: st
 
     with _lock():
         _append(LOG_DIRECTORY / DECISIONS_FILE_NAME, entry)
+        return _write_export_reporting_failure()
+
+
+def export_decisions() -> Path:
+    """Replace this computer's notes copy with all of its decisions, so a missed or partial copy heals on the next one.
+
+    It raises one of EXPORT_ERRORS when the decisions or this computer's name cannot be read, a missing decisions file
+    included, so an unreadable or missing source never replaces a good copy with an empty one.
+    """
+    with _lock():
+        return _write_export()
+
+
+def _write_export_reporting_failure() -> str | None:
+    try:
+        _write_export()
+    except EXPORT_ERRORS as error:
+        return f"{EXPORT_DIRECTORY}: {error.__class__.__name__}: {error}"
+    else:
+        return None
+
+
+def _write_export() -> Path:
+    path = EXPORT_DIRECTORY / EXPORT_FILE_FORMAT.format(computer=_read_computer_name())
+
+    _write_private(path, (LOG_DIRECTORY / DECISIONS_FILE_NAME).read_text(encoding=_ENCODING))
+    return path
+
+
+def _read_computer_name() -> str:
+    """A name made once per computer and kept, since a laptop's network name can change and two computers can share
+    one; the random part keeps two computers from replacing each other's copy."""
+    path = LOG_DIRECTORY / COMPUTER_NAME_FILE_NAME
+    kept = _read_strict_text(path).strip()
+
+    if _SAFE_NAME.fullmatch(kept):
+        return kept
+    elif kept:
+        raise ValueError(f"{path} holds characters a file name here cannot use")
+    else:
+        host = _UNSAFE_NAME_CHARACTERS.sub("-", socket.gethostname().split(".")[0])
+        name = f"{host or 'computer'}-{secrets.token_hex(4)}"
+
+        _write_private(path, name)
+        return name
+
+
+def _read_strict_text(path: Path) -> str:
+    """A missing file reads as empty, as before its first entry; any other failure is raised to the caller."""
+    try:
+        return path.read_text(encoding=_ENCODING)
+    except FileNotFoundError:
+        return ""
 
 
 def find_matches(text: str, minimum_score: int, limit: int) -> Search:
@@ -451,7 +519,7 @@ def _get_month_file() -> Path:
 
 
 def _get_open_file(session: str) -> Path:
-    return LOG_DIRECTORY / OPEN_DIRECTORY_NAME / f"{re.sub(r'[^A-Za-z0-9_-]', '_', session)}.json"
+    return LOG_DIRECTORY / OPEN_DIRECTORY_NAME / f"{_UNSAFE_NAME_CHARACTERS.sub('_', session)}.json"
 
 
 def _read_open_state(session: str) -> dict[str, list[Any]]:

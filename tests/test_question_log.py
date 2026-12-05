@@ -31,6 +31,7 @@ class QuestionLogTest(unittest.TestCase):
         self._home = tempfile.TemporaryDirectory()
         self.home = Path(self._home.name)
         self.log = self.home / ".claude" / "question-log"
+        self.export = self.home / "Documents" / "session-notes" / ".question-log"
 
     def tearDown(self) -> None:
         self._home.cleanup()
@@ -210,6 +211,78 @@ class QuestionLogTest(unittest.TestCase):
 
         self.assertEqual(month_file.stat().st_mode & 0o077, 0)
         self.assertEqual(open_file.stat().st_mode & 0o077, 0)
+
+    def test_decision_is_copied_whole_to_this_computers_notes_file(self) -> None:
+        self._add_decision(DEPLOY_TARGET, "해", "approve")
+        self._add_decision("다른 일", "하지 마", "decline")
+        copies = list(self.export.glob("decisions-*.jsonl"))
+        name = (self.log / "computer-name").read_text(encoding="utf-8")
+
+        self.assertEqual([path.name for path in copies], [f"decisions-{name}.jsonl"])
+        self.assertEqual(copies[0].read_bytes(), (self.log / "decisions.jsonl").read_bytes())
+        self.assertEqual(copies[0].stat().st_mode & 0o077, 0)
+
+    def test_kept_computer_name_names_the_copy(self) -> None:
+        self.log.mkdir(parents=True)
+        (self.log / "computer-name").write_text("my-laptop\n", encoding="utf-8")
+        self._add_decision(DEPLOY_TARGET, "해", "approve")
+
+        self.assertTrue((self.export / "decisions-my-laptop.jsonl").is_file())
+
+    def test_export_copies_decisions_made_before_the_copy_existed(self) -> None:
+        self._add_decision(DEPLOY_TARGET, "해", "approve")
+        for path in self.export.glob("*.jsonl"):
+            path.unlink()
+        result = self._run_answers("export")
+
+        self.assertIn("copied to", result.stdout)
+        self.assertEqual(len(next(self.export.glob("*.jsonl")).read_text(encoding="utf-8").splitlines()), 1)
+
+    def test_failed_notes_copy_keeps_the_decision_and_says_so(self) -> None:
+        self.export.parent.mkdir(parents=True)
+        self.export.write_text("not a folder", encoding="utf-8")
+        command = [sys.executable, str(ANSWERS_SCRIPT), "add", "--target", DEPLOY_TARGET, "--answer", "해"]
+        arguments = ["--relation", "approve", "--scope", "once", "--source", "session-0"]
+        result = self._run_process([*command, *arguments], "")
+
+        self.assertEqual(result.returncode, 0)
+        self.assertIn("notes copy failed", result.stdout)
+        self.assertIn(DEPLOY_TARGET, (self.log / "decisions.jsonl").read_text(encoding="utf-8"))
+
+    def test_unreadable_decisions_never_empty_a_good_copy(self) -> None:
+        self._add_decision(DEPLOY_TARGET, "해", "approve")
+        copy = next(self.export.glob("decisions-*.jsonl"))
+        before = copy.read_bytes()
+        decisions = self.log / "decisions.jsonl"
+        decisions.write_bytes(decisions.read_bytes() + b"\xff\n")
+        result = self._run_process([sys.executable, str(ANSWERS_SCRIPT), "export"], "")
+
+        self.assertEqual(result.returncode, INCOMPLETE_EXIT_CODE)
+        self.assertEqual(copy.read_bytes(), before)
+
+    def test_missing_decisions_never_empty_a_good_copy(self) -> None:
+        self._add_decision(DEPLOY_TARGET, "해", "approve")
+        copy = next(self.export.glob("decisions-*.jsonl"))
+        before = copy.read_bytes()
+        (self.log / "decisions.jsonl").unlink()
+        result = self._run_answers("export")
+
+        self.assertIn("nothing was copied", result.stdout)
+        self.assertEqual(copy.read_bytes(), before)
+
+    def test_kept_computer_name_with_path_characters_is_refused(self) -> None:
+        self._add_decision(DEPLOY_TARGET, "해", "approve")
+        (self.log / "computer-name").write_text("../outside", encoding="utf-8")
+        result = self._run_process([sys.executable, str(ANSWERS_SCRIPT), "export"], "")
+
+        self.assertEqual(result.returncode, INCOMPLETE_EXIT_CODE)
+        self.assertFalse((self.export.parent / "outside.jsonl").exists())
+
+    def test_new_computer_name_has_a_random_part(self) -> None:
+        self._add_decision(DEPLOY_TARGET, "해", "approve")
+        name = (self.log / "computer-name").read_text(encoding="utf-8")
+
+        self.assertRegex(name, r"-[0-9a-f]{8}$")
 
     def _ask_dialog(self, question: str) -> dict[str, Any]:
         return self._run_hook(self._make_tool("PreToolUse", QUESTION_TOOL, {"questions": [{"question": question}]}))
