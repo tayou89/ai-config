@@ -2,7 +2,7 @@
 """worktree-cleanup.py — remove a task's worktree and branch only after its work is preserved.
 
 Usage:
-    worktree-cleanup.py <worktree> [--abandoned]
+    worktree-cleanup.py <worktree> [--abandoned | --check]
 
 Cleanup is its own step after the merge, so a cleanup that fails never
 repeats a merge, and it removes nothing it cannot show is kept elsewhere
@@ -23,15 +23,28 @@ that session would lose its folder mid-task; the session that started it
 removes it from outside once it has closed that one. It also refuses until
 the branch's last commit is integrated:
 
-  pull-request       a merged pull request's head is the branch's last commit.
-                     A squash merge leaves the branch's commits out of the
-                     base's history, so ancestry cannot show this.
+  pull-request       origin's base, as last fetched, already holds the
+                     branch's last commit, as for a branch that made no
+                     commits, or a pull request merged into the base has
+                     that commit as its head. A squash merge leaves the
+                     branch's commits out of the base's history, so
+                     ancestry alone cannot show it; equal files are no
+                     proof either, since the branch's own commits may exist
+                     nowhere else (decision 2026-12-05). Origin's base must
+                     still be where the last fetch left it, or the tool
+                     asks for a fetch first.
   local-integration  the branch's last commit is an ancestor of the base,
                      which local-integrate.py's merge commits make it.
 
-Then it removes the worktree without --force, deletes the local branch only
-while it still points at that commit, and deletes the remote branch with a
-lease on the same commit. With --abandoned, for a task the user gave up, it
+It never removes the base branch itself. Before removing anything it writes
+the branches and the commands that bring them back to the restore list in
+the repository's Git folder (see branch_sweep.py), fetching a squash-merged
+commit from its pull request's head. Then it removes the worktree without
+--force, deletes the local branch only while it still points at that commit,
+and deletes the remote branch with a lease on the same commit. With --check
+it runs every check, prints what keeps the worktree or that it is ready, and
+changes nothing: Git reads the status without refreshing the index or
+running a file monitor or filter. With --abandoned, for a task the user gave up, it
 skips the integration proof and keeps both branches, so the work stays
 recoverable. Closing a pull request is not abandoning it. A program that
 only holds files open in the worktree, without working in it, is not seen.
@@ -62,7 +75,7 @@ GIT_WORK_TREE, GIT_COMMON_DIR, or GIT_INDEX_FILE would point Git at another
 repository or index. A write after the comparison is not seen.
 
 Exit codes:
-    0  removed
+    0  removed, or with --check ready to remove
     2  not removed: something in it is not preserved; the reasons are printed
     3  the repository records no worktree workflow, or its file is wrong
     4  a git, gh, or lsof command failed
@@ -80,6 +93,7 @@ import re
 import stat
 import sys
 from collections.abc import Sequence
+from dataclasses import dataclass
 from pathlib import Path
 
 from integration_commands import (
@@ -90,29 +104,35 @@ from integration_commands import (
     EXIT_NO_POLICY,
     EXIT_NOT_READY,
     REMOTE,
+    REMOTE_REF_PREFIX,
     CommandError,
     NotReadyError,
     delete_local_branch,
     git,
-    is_ancestor,
+    is_ancestor_checked,
     list_worktree_users,
     print_problems,
     read_current_branch,
     read_json,
     run_binary_command,
+    run_command,
 )
 from workflow_policy import (
     GIT_LOCATION_VARIABLES,
     NO_ORIGINAL_CHECKOUT_MESSAGE,
     POLICY_FILE,
     PolicyError,
+    RestoreSide,
     WorkflowMode,
     WorkflowPolicy,
     check_cleanup_patterns,
     find_repository_root,
+    format_restore_line,
     is_original_checkout,
+    list_filter_off_options,
     read_original_checkout,
     read_original_policy,
+    write_restore_list,
 )
 
 IGNORED_STATUS = b"!!"
@@ -125,9 +145,11 @@ BARE_REPOSITORY_ENTRIES = frozenset((b"HEAD", b"objects", b"refs"))
 ROOT_ANCHOR = "/"
 DISPLAY_ERRORS = "backslashreplace"
 STATUS_ARGUMENTS = ("status", "--porcelain", "--ignored", "--untracked-files=all", "-z")
+MATCHED_STATUS_ARGUMENTS = ("status", "--porcelain", "--ignored=matching", "--untracked-files=normal", "-z")
 VOUCHED_ARGUMENTS = ("-c", "core.ignorecase=false", "ls-files", "--others", "--ignored", "-z")
 REPOSITORY_PROBLEM = "folders holding their own Git repository, whose commits may exist nowhere else"
-KEPT_PROBLEM = "ignored files that cleanupIgnored does not list as regenerable, no CACHEDIR.TAG marks as a cache, the original checkout's .worktreeinclude does not name as a copy still equal to its file, and the program that made them did not list as disposable and unchanged in disposable-files.sha256 in the worktree's Git folder (cleanupIgnored patterns are read from the repository root; write **/<name> for any depth)"
+KEPT_PROBLEM = "ignored files that nothing shows are made again or kept elsewhere"
+KEPT_ADVICE = "Whether they may go is the project's call, not this tool's: list what its tools make again in cleanupIgnored in .agent-workflow.json through a pull request (patterns are read from the repository root; write **/<name> for any depth), or move what is worth keeping out of the worktree, then run this again. Without asking, this tool already removes caches a CACHEDIR.TAG marks, copies the original checkout's .worktreeinclude names that still equal its files, and files the program that made them listed, still unchanged, in disposable-files.sha256 in the worktree's Git folder"
 MAX_SHOWN_PATHS = 5
 CACHE_TAG_FILE = b"CACHEDIR.TAG"
 CACHE_TAG_SIGNATURE = b"Signature: 8a477f597d28d172789f06886806bc55"
@@ -143,6 +165,19 @@ HASH_BLOCK_SIZE = 1 << 20
 PULL_REQUEST_FIELDS = "number,url,headRefOid"
 ORCA_WORKTREE_VARIABLE = "ORCA_WORKTREE_ID"
 ORCA_FOLDER_SEPARATOR = "::"
+_RESTORE_KIND = "worktree"
+
+
+@dataclass(frozen=True)
+class Integration:
+    """Why the branch is not shown integrated, if it is not, and the merged pull request that proved it when the base's
+    history did not, whose head ref the restore list fetches."""
+
+    problems: list[str]
+    pull_number: int | None = None
+
+
+NO_INTEGRATION = Integration([])
 
 
 def main(arguments: Sequence[str]) -> int:
@@ -157,17 +192,20 @@ def main(arguments: Sequence[str]) -> int:
         tip = git(worktree, "rev-parse", "HEAD")
         # The file check runs last, so its comparison of copies with the original checkout sits just before removal.
         problems = [
-            *list_branch_problems(branch),
+            *list_branch_problems(branch, policy.base),
             *list_process_problems(worktree),
             *list_orca_problems(worktree),
-            *([] if options.abandoned else list_integration_problems(worktree, original, policy, branch, tip)),
-            *list_file_problems(worktree, original, policy.cleanup_ignored),
         ]
+        integration = NO_INTEGRATION if options.abandoned else read_integration(worktree, original, policy, branch, tip)
+        problems += [*integration.problems, *list_file_problems(worktree, original, policy.cleanup_ignored)]
 
         if problems:
             raise NotReadyError(problems)
+        elif options.check:
+            print(f"Ready to remove {worktree}; nothing was changed.")
+            return EXIT_DONE
         else:
-            remove(worktree, original, branch, tip, options.abandoned)
+            remove(worktree, original, branch, tip, options.abandoned, integration.pull_number)
             return EXIT_DONE
     except NotReadyError as error:
         print_problems("Not removed", error.problems)
@@ -185,8 +223,11 @@ def parse_options(arguments: Sequence[str]) -> argparse.Namespace:
         description="Remove a task's worktree and branch only after its work is preserved."
     )
 
+    choice = parser.add_mutually_exclusive_group()
+
     parser.add_argument("worktree", help="the task's worktree folder")
-    parser.add_argument("--abandoned", action="store_true", help="the user gave the task up: keep its branches")
+    choice.add_argument("--abandoned", action="store_true", help="the user gave the task up: keep its branches")
+    choice.add_argument("--check", action="store_true", help="show what keeps the worktree, removing nothing")
     return parser.parse_args(arguments)
 
 
@@ -217,15 +258,18 @@ def read_cleanup_policy(original: Path) -> WorkflowPolicy:
         return policy
 
 
-def list_branch_problems(branch: str) -> list[str]:
-    if branch:
+def list_branch_problems(branch: str, base: str) -> list[str]:
+    """The base branch is never removed, even when its last commit is its own ancestor (review, 2026-12-05)."""
+    if branch == base:
+        return [f"the worktree has the base branch {base} checked out, which this tool never removes"]
+    elif branch:
         return []
     else:
         return ["the worktree has no branch checked out, so nothing shows where its commits are kept"]
 
 
 def list_file_problems(worktree: Path, original: Path, patterns: Sequence[str]) -> list[str]:
-    entries = parse_status_entries(_read_git_output(worktree, *STATUS_ARGUMENTS))
+    entries = parse_status_entries(_read_status_output(worktree, STATUS_ARGUMENTS))
     ignored = [path for status, path in entries if status == IGNORED_STATUS]
     unsaved = [path for status, path in entries if status != IGNORED_STATUS]
     repositories = _list_nested_repositories(worktree)
@@ -243,21 +287,19 @@ def list_file_problems(worktree: Path, original: Path, patterns: Sequence[str]) 
     if repositories:
         problems.append(f"{REPOSITORY_PROBLEM}: {show_paths(repositories)}")
     if kept:
-        problems.append(f"{KEPT_PROBLEM}: {show_paths(kept)}")
+        problems.append(f"{KEPT_PROBLEM}: {_show_kept_files(worktree, kept)}. {KEPT_ADVICE}")
     return problems
 
 
 def list_process_problems(worktree: Path) -> list[str]:
-    """Another session's processes working in the worktree mean it is still in use."""
-    try:
-        users = list_worktree_users(worktree)
-    except CommandError as error:
-        return [f"could not list the processes working in it ({error}), so it may still be in use"]
+    """Another session's processes working in the worktree mean it is still in use; a failed lookup raises CommandError,
+    which stops the tool with its own exit code rather than reading as a reason to keep (review, 2026-12-05)."""
+    users = list_worktree_users(worktree)
+
+    if users:
+        return [f"processes still work in it: {', '.join(str(pid) for pid in users)}"]
     else:
-        if users:
-            return [f"processes still work in it: {', '.join(str(pid) for pid in users)}"]
-        else:
-            return []
+        return []
 
 
 def list_orca_problems(worktree: Path) -> list[str]:
@@ -271,39 +313,140 @@ def list_orca_problems(worktree: Path) -> list[str]:
         return []
 
 
-def list_integration_problems(
+def read_integration(
     worktree: Path,
     original: Path,
     policy: WorkflowPolicy,
     branch: str,
     tip: str,
-) -> list[str]:
-    if policy.mode == WorkflowMode.PULL_REQUEST:
-        pull_list = ["gh", "pr", "list", "--head", branch, "--state", "merged", "--json", PULL_REQUEST_FIELDS]
-        merged = read_json(pull_list, worktree)
-        heads = {str(entry.get("headRefOid")) for entry in merged if isinstance(entry, dict)}
+) -> Integration:
+    stale = _list_stale_base_problems(original, policy)
 
-        if tip in heads:
-            return []
+    if stale:
+        return Integration(stale)
+    elif is_ancestor_checked(original, tip, _read_integrated_ref(policy)):
+        return NO_INTEGRATION
+    elif policy.mode == WorkflowMode.PULL_REQUEST:
+        number = _find_merged_pull_number(worktree, policy.base, branch, tip)
+
+        if number is not None:
+            return Integration([], number)
         else:
-            return [
-                f"no merged pull request has {branch}'s last commit {tip[:12]}; merge it first, or pass --abandoned"
-            ]
-    elif is_ancestor(original, tip, BRANCH_REF_PREFIX + policy.base):
-        return []
+            return Integration(
+                [
+                    f"no merged pull request into {policy.base} has {branch}'s last commit {tip[:12]}, and {REMOTE}/{policy.base} does not hold it; merge it first, or pass --abandoned"
+                ],
+            )
     else:
-        return [f"{branch}'s last commit {tip[:12]} is not in {policy.base}; integrate it first, or pass --abandoned"]
+        return Integration(
+            [f"{branch}'s last commit {tip[:12]} is not in {policy.base}; integrate it first, or pass --abandoned"],
+        )
 
 
-def remove(worktree: Path, original: Path, branch: str, tip: str, abandoned: bool) -> None:
-    git(original, "worktree", "remove", str(worktree))
-    print(f"Removed the worktree {worktree}.")
+def _list_stale_base_problems(original: Path, policy: WorkflowPolicy) -> list[str]:
+    """In a pull-request repository the proof reads origin's base as last fetched, so it must still be where origin
+    has it: a base origin rewrote, or a tracking ref moved by hand, would otherwise prove a commit origin no longer
+    holds."""
+    if policy.mode == WorkflowMode.PULL_REQUEST:
+        remote_tip = _read_remote_tip(original, BRANCH_REF_PREFIX + policy.base)
+        tracking = run_command(
+            ["git", "-C", str(original), "rev-parse", "--verify", "--quiet", REMOTE_REF_PREFIX + policy.base],
+        )
+        fetched = tracking.stdout.strip()
+
+        if not remote_tip:
+            return [f"{policy.base} is not on {REMOTE}, so nothing shows where integrated work is kept"]
+        elif remote_tip != fetched:
+            return [
+                f"{REMOTE}/{policy.base} here is at {fetched[:12] or 'nothing'}, but {REMOTE} has {remote_tip[:12]}; run `git fetch {REMOTE} {policy.base}` first"
+            ]
+        else:
+            return []
+    else:
+        return []
+
+
+def _find_merged_pull_number(worktree: Path, base: str, branch: str, tip: str) -> int | None:
+    """The pull request merged into the base whose head is the branch's last commit. A squash merge leaves the branch's
+    commits out of the base's history, so this record is the proof, and its head ref keeps the commits to restore."""
+    pull_list = [
+        "gh",
+        "pr",
+        "list",
+        "--head",
+        branch,
+        "--base",
+        base,
+        "--state",
+        "merged",
+        "--json",
+        PULL_REQUEST_FIELDS,
+    ]
+    merged = read_json(pull_list, worktree)
+
+    return next(
+        (
+            int(entry["number"])
+            for entry in merged
+            if isinstance(entry, dict) and entry.get("headRefOid") == tip and isinstance(entry.get("number"), int)
+        ),
+        None,
+    )
+
+
+def _read_integrated_ref(policy: WorkflowPolicy) -> str:
+    """Pull requests land on GitHub, so origin's base, checked against origin just before, holds integrated work; local
+    integration moves the local base."""
+    if policy.mode == WorkflowMode.PULL_REQUEST:
+        return REMOTE_REF_PREFIX + policy.base
+    else:
+        return BRANCH_REF_PREFIX + policy.base
+
+
+def _read_remote_tip(original: Path, ref: str) -> str:
+    """The commit origin has at `ref`, or "" when origin has no such ref; raises CommandError when origin cannot be
+    read."""
+    listed = git(original, "ls-remote", REMOTE, ref)
+
+    return next((line.split()[0] for line in listed.splitlines() if line.split()[-1] == ref), "")
+
+
+def remove(worktree: Path, original: Path, branch: str, tip: str, abandoned: bool, pull_number: int | None) -> None:
     if abandoned:
+        _remove_worktree(worktree, original)
         print(f"Kept the branch {branch} at {tip[:12]}, since the task was abandoned.")
     else:
+        lines = _list_restore_lines(worktree, original, branch, tip, pull_number)
+        restore = write_restore_list(original, lines)
+
+        print(f"Restore list: {restore}")
+        _remove_worktree(worktree, original)
         delete_local_branch(original, branch, tip)
         print(f"Deleted the local branch {branch}, whose last commit {tip[:12]} is integrated.")
         remove_remote_branch(original, branch, tip)
+
+
+def _remove_worktree(worktree: Path, original: Path) -> None:
+    git(original, "worktree", "remove", str(worktree))
+    print(f"Removed the worktree {worktree}.")
+
+
+def _list_restore_lines(worktree: Path, original: Path, branch: str, tip: str, pull_number: int | None) -> list[str]:
+    """The line form branch_sweep.py writes, so one restore list serves both; the remote line is written only for a
+    remote branch the removal will delete. Ignored files the checks let go are not kept, since they are made again or
+    listed as disposable."""
+    git_command = ["git", "-C", str(original)]
+    add_worktree = [[*git_command, "worktree", "add", str(worktree), branch]]
+    local = format_restore_line(RestoreSide.LOCAL, branch, tip, _RESTORE_KIND, pull_number, git_command, add_worktree)
+    remote = format_restore_line(RestoreSide.REMOTE, branch, tip, _RESTORE_KIND, pull_number, git_command)
+    lines = [f"# Worktree cleanup is about to remove {worktree} and its branch {branch} in {original}.", local]
+
+    try:
+        remote_tip = _read_remote_tip(original, BRANCH_REF_PREFIX + branch)
+    except CommandError as error:
+        return [*lines, f"# {REMOTE} could not be read ({error}), so its branch is left as it is."]
+    else:
+        return [*lines, remote] if remote_tip == tip else lines
 
 
 def remove_remote_branch(original: Path, branch: str, tip: str) -> None:
@@ -311,8 +454,7 @@ def remove_remote_branch(original: Path, branch: str, tip: str) -> None:
     ref = BRANCH_REF_PREFIX + branch
 
     try:
-        listed = git(original, "ls-remote", REMOTE, ref)
-        remote_tip = next((line.split()[0] for line in listed.splitlines() if line.split()[-1] == ref), "")
+        remote_tip = _read_remote_tip(original, ref)
 
         if remote_tip == tip:
             git(original, "push", "--quiet", f"--force-with-lease={ref}:{tip}", REMOTE, f":{ref}")
@@ -362,9 +504,63 @@ def parse_status_entries(output: bytes) -> list[tuple[bytes, bytes]]:
 
 def show_paths(paths: Sequence[bytes]) -> str:
     """Each name quoted with its escapes, so a backslash, a line break, and an unreadable byte stay distinguishable."""
-    shown = ", ".join(repr(os.fsdecode(path)) for path in paths[:MAX_SHOWN_PATHS])
+    return _join_shown([_quote_path(path) for path in paths])
 
-    return f"{shown} and {len(paths) - MAX_SHOWN_PATHS} more" if len(paths) > MAX_SHOWN_PATHS else shown
+
+def _show_kept_files(worktree: Path, kept: Sequence[bytes]) -> str:
+    """Kept files under the paths Git's ignore rules matched, which is what a cleanupIgnored line or a move names, so
+    a folder of test results shows once with its count rather than as five of its file names. Only the message
+    depends on it, so a listing that fails shows every name instead of stopping the cleanup."""
+    try:
+        return _show_grouped(_list_matched_paths(worktree), kept)
+    except CommandError:
+        return show_paths(kept)
+
+
+def _list_matched_paths(worktree: Path) -> list[bytes]:
+    """Git shows a folder an ignore rule matches without its contents, and every other ignored file by itself."""
+    entries = parse_status_entries(_read_status_output(worktree, MATCHED_STATUS_ARGUMENTS))
+
+    return [path for status, path in entries if status == IGNORED_STATUS]
+
+
+def _show_grouped(matched: Sequence[bytes], kept: Sequence[bytes]) -> str:
+    """A name the listing missed, such as one made between the two listings, still shows by itself."""
+    groups = [[name for name in kept if _is_within(name, path)] for path in matched]
+    grouped = {name for group in groups for name in group}
+    labels = [
+        *(_label_group(path, group) for path, group in zip(matched, groups) if group),
+        *(_quote_path(name) for name in kept if name not in grouped),
+    ]
+
+    return _join_shown(labels)
+
+
+def _label_group(matched: bytes, group: Sequence[bytes]) -> str:
+    """A single kept file shows by its own name; a folder counts only the files in it that keep the worktree."""
+    if len(group) == 1:
+        return _quote_path(group[0])
+    else:
+        return f"{_quote_path(matched)} ({len(group)} files)"
+
+
+def _join_shown(labels: Sequence[str]) -> str:
+    shown = ", ".join(labels[:MAX_SHOWN_PATHS])
+
+    return f"{shown} and {len(labels) - MAX_SHOWN_PATHS} more" if len(labels) > MAX_SHOWN_PATHS else shown
+
+
+def _quote_path(path: bytes) -> str:
+    return repr(os.fsdecode(path))
+
+
+def _read_status_output(worktree: Path, arguments: Sequence[str]) -> bytes:
+    """`git status` as folder_owner.has_uncommitted_changes runs it: a plain one may rewrite the index and start a file
+    monitor or filter program, and --check promises to change nothing (review, 2026-12-05)."""
+    location = ["git", "-C", str(worktree)]
+    quiet = ["-c", "core.fsmonitor=false", "--no-optional-locks", *list_filter_off_options(location)]
+
+    return _read_git_output(worktree, *quiet, *arguments)
 
 
 def _read_git_output(worktree: Path, *arguments: str) -> bytes:
@@ -574,6 +770,11 @@ def _is_vouched(path: bytes, vouched: set[bytes]) -> bool:
 
 def _is_inside_any(path: bytes, folders: Sequence[bytes]) -> bool:
     return any(path.startswith(folder + FOLDER_ENTRY_SUFFIX) for folder in folders)
+
+
+def _is_within(path: bytes, matched: bytes) -> bool:
+    """Git ends a folder entry with a slash, so a file whose name only starts like a matched file stays apart."""
+    return path == matched or (matched.endswith(FOLDER_ENTRY_SUFFIX) and path.startswith(matched))
 
 
 if __name__ == "__main__":

@@ -429,6 +429,68 @@ class OwnerClaimTest(unittest.TestCase):
         self.assertEqual(self.world.bash(OTHER, command, self.world.root), PASS)
         self.assertEqual(self.world.read_owner_cli(self.worktree), OWNER.cli)
 
+    def test_git_reads_in_a_folder_whose_owner_left_neither_ask_nor_take_it(self) -> None:
+        self.world.write_owner(self.worktree, OWNER)
+        self.world.archive(OWNER)
+        self.world.write(self.worktree, LEFT_FILE, "left behind\n")
+        reads = [
+            "git cherry -v main",
+            "git for-each-ref refs/heads",
+            "git show-ref --heads",
+            "git name-rev HEAD",
+            "git config --get-regexp remote",
+            "git config --list",
+            "git config get user.name",
+            "git clean -n",
+            "git stash list",
+            "git apply --stat patch.diff",
+        ]
+
+        for command in reads:
+            with self.subTest(command=command):
+                self.assertEqual(self.world.bash(OTHER, command, self.worktree), PASS)
+        self.assertEqual(self.world.read_owner_cli(self.worktree), OWNER.cli)
+
+    def test_git_config_writes_still_count_as_writes(self) -> None:
+        self.world.write_owner(self.worktree, OWNER)
+        writes = (
+            "git config user.name x",
+            "git config set user.name x",
+            "git config --unset user.name",
+            "git config --show-scope user.name example",
+            "git config core.pager -R",
+            "git config edit",
+            "git config --file --list user.name example",
+            "git clean -fd",
+            "git clean -n -i",
+            "git apply --stat --apply patch.diff",
+        )
+
+        for command in writes:
+            with self.subTest(command=command):
+                self.assertEqual(self.world.bash(OTHER, command, self.worktree), DENY)
+
+    def test_a_call_not_known_to_read_or_write_does_not_take_a_clean_folder_whose_owner_left(self) -> None:
+        self.world.write_owner(self.worktree, OWNER)
+        self.world.archive(OWNER)
+        for command in ("python3 tools/gen.py", "git notes add -m x"):
+            with self.subTest(command=command):
+                self.assertEqual(self.world.bash(OTHER, command, self.worktree), PASS)
+                self.assertEqual(self.world.read_owner_cli(self.worktree), OWNER.cli)
+
+    def test_a_call_not_known_to_read_or_write_asks_about_changes_left_without_taking(self) -> None:
+        self.world.write_owner(self.worktree, OWNER)
+        self.world.archive(OWNER)
+        self.world.write(self.worktree, LEFT_FILE, "left behind\n")
+        self.assertEqual(self.world.bash(OTHER, "python3 tools/gen.py", self.worktree), ASK)
+        self.assertEqual(self.world.read_owner_cli(self.worktree), OWNER.cli)
+
+    def test_a_known_git_write_takes_a_clean_folder_whose_owner_left(self) -> None:
+        self.world.write_owner(self.worktree, OWNER)
+        self.world.archive(OWNER)
+        self.assertEqual(self.world.bash(OTHER, "git add README.md", self.worktree), PASS)
+        self.assertEqual(self.world.read_owner_cli(self.worktree), OTHER.cli)
+
     def test_a_program_naming_an_unowned_folder_does_not_claim_it(self) -> None:
         self.assertEqual(self.world.bash(OTHER, f"python3 tools/gen.py --out {self.worktree}/x", self.world.root), PASS)
         self.assertIsNone(self.world.read_owner(self.worktree))

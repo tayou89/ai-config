@@ -403,6 +403,9 @@ PER_COMPUTER_SETTINGS = (
 )
 ACCOUNT_SKILLS_NAME = "synced"
 CODEX_SYSTEM_SKILLS_NAME = ".system"
+# Claude Code moves skills a sync removed into skills/.trash at its next start and deletes them after
+# cleanupPeriodDays (Claude Code 2.1.337, read 2026-12-05), so the folder is the app's, not a local setting.
+CLAUDE_TRASH_NAME = ".trash"
 CLAUDE_CONFIG_DIRECTORIES = (SKILLS_DIRECTORY, SCRIPTS_DIRECTORY, "agents", "commands", "output-styles")
 CLAUDE_CONFIG_FILES = ("keybindings.json",)
 CLAUDE_PER_COMPUTER_FILES = ("keybindings.json",)
@@ -3053,7 +3056,7 @@ class Installer:
             codex_home / name: list_entry_names(CODEX_SOURCE_DIRECTORY / name) for name in CODEX_CONFIG_DIRECTORIES
         }
 
-        owners[claude_home / SKILLS_DIRECTORY] |= {EGO_SKILL_NAME, ACCOUNT_SKILLS_NAME}
+        owners[claude_home / SKILLS_DIRECTORY] |= {EGO_SKILL_NAME, ACCOUNT_SKILLS_NAME, CLAUDE_TRASH_NAME}
         owners[claude_home / SCRIPTS_DIRECTORY] = set(RUNTIME_SCRIPTS) | set(MAINTENANCE_SCRIPTS)
         codex_owners[codex_home / SKILLS_DIRECTORY] |= {CODEX_SYSTEM_SKILLS_NAME}
         return {**owners, **codex_owners}

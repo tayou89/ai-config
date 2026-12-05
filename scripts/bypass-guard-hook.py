@@ -72,8 +72,10 @@ try:
         RUN_TIME_PREFIX,
         URL_SCHEME_PATTERN,
         is_distinctive_end,
+        is_git_clean_dry_run,
         is_hidden,
         is_reading_call,
+        is_reading_git_config,
         is_remote,
         is_short_option,
         is_unplaced_path,
@@ -365,12 +367,6 @@ _GIT_RESTORE_STAGED = frozenset({"-S", "--staged"})
 _GIT_RESTORE_WORKTREE = frozenset({"-W", "--worktree"})
 _GIT_SYMBOLIC_REF_DELETE = frozenset({"-d", "--delete"})
 _GIT_REPLAY_PRINT = "--ref-action=print"
-_GIT_CONFIG_READ_OPTIONS = ("--get", "--list", "-l", "--show-origin", "--show-scope", "--name-only")
-_GIT_CONFIG_READ_ACTIONS = frozenset({"get", "list"})
-_GIT_CONFIG_WRITE_OPTIONS = frozenset(
-    {"--add", "--replace-all", "--unset", "--unset-all", "--rename-section", "--remove-section", "--edit", "-e"}
-)
-_GIT_CONFIG_VALUE_OPTIONS = frozenset({"-f", "--file", "--blob", "--default", "--type"})
 _GIT_REBASE_RESUME_OPTIONS = frozenset({"--continue", "--abort", "--quit", "--edit-todo", "--show-current-patch"})
 _GIT_PULL_REBASE_OPTIONS = frozenset({"--rebase", "-r"})
 _GIT_PULL_NO_REBASE = "--no-rebase"
@@ -3262,9 +3258,9 @@ def _is_risky_git(git_command: GitCommand, call: CommandCall) -> bool:
     if is_hidden(subcommand) or git_command.subcommand_index in call.dynamic_words or subcommand in _GIT_ALWAYS_ASKED:
         return True
     elif subcommand == _GIT_CONFIG_SUBCOMMAND:
-        return not _is_git_config_read(arguments)
+        return not is_reading_git_config(arguments)
     elif subcommand == "clean":
-        return not (options & _GIT_CLEAN_DRY_RUN) or bool(options & _GIT_CLEAN_INTERACTIVE)
+        return not is_git_clean_dry_run(arguments)
     elif subcommand == "restore":
         return not (options & _GIT_RESTORE_STAGED) or bool(options & _GIT_RESTORE_WORKTREE)
     elif subcommand == "checkout":
@@ -3352,22 +3348,6 @@ def _split_git_arguments(subcommand: str, arguments: Sequence[str]) -> tuple[lis
             operands.append(argument)
             index += 1
     return options, operands
-
-
-def _is_git_config_read(arguments: Sequence[str]) -> bool:
-    """`--get*`, `--list`, `get`, `list`, or a single key; a value, `set`, `unset`, or an editing option writes."""
-    operands = _list_words(arguments, _GIT_CONFIG_VALUE_OPTIONS)
-    has_read_option = any(argument.startswith(_GIT_CONFIG_READ_OPTIONS) for argument in arguments)
-    has_write_option = any(
-        argument.split(_VALUE_SEPARATOR, 1)[0] in _GIT_CONFIG_WRITE_OPTIONS for argument in arguments
-    )
-
-    if has_write_option:
-        return False
-    elif has_read_option or (operands[:1] and operands[0] in _GIT_CONFIG_READ_ACTIONS):
-        return True
-    else:
-        return len(operands) == 1
 
 
 def _discards_files(arguments: Sequence[str], operands: Sequence[str], git_command: GitCommand) -> bool:

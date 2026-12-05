@@ -1471,6 +1471,15 @@ class InstallerTest(unittest.TestCase):
         self.assertIn("made-here", local_only)
         self.assertNotIn(".system", local_only)
 
+    def test_check_does_not_report_the_folder_claude_code_moves_removed_skills_to(self):
+        self._run_installer(apply=True)
+        for name in ("made-here", ".trash"):
+            (self._platform.claude_home / "skills" / name).mkdir(parents=True)
+        local_only = "\n".join(self._check()[install.LOCAL_ONLY_SECTION])
+
+        self.assertIn("made-here", local_only)
+        self.assertNotIn(".trash", local_only)
+
     def test_check_reports_a_codex_config_it_cannot_change(self):
         self._run_installer(apply=True)
         config = self._platform.codex_home / "config.toml"
