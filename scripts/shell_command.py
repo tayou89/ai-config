@@ -50,6 +50,12 @@ ELEMENT_MARK = "\x06"
 EMPTY_LIST_MARK = "\x07"
 OPEN_COUNT_MARK = "\x08"
 FORWARDED_MARK = "\x0e"
+NUMBER_MARK = "\x0f"
+DEFERRED_MARK = "\x10"
+MATH_NUMBER_MARK = "\x11"
+NUMBER_PART = UNKNOWN_MARK + NUMBER_MARK
+MATH_NUMBER_PART = UNKNOWN_MARK + MATH_NUMBER_MARK
+DEFERRED_PART = UNKNOWN_MARK + DEFERRED_MARK
 MARK_CHARACTERS = (
     VARIABLE_MARK,
     UNKNOWN_MARK,
@@ -61,7 +67,12 @@ MARK_CHARACTERS = (
     EMPTY_LIST_MARK,
     OPEN_COUNT_MARK,
     FORWARDED_MARK,
+    NUMBER_MARK,
+    DEFERRED_MARK,
+    MATH_NUMBER_MARK,
 )
+WORD_PLACE_MARKS = (DYNAMIC_PART_MARK, ELEMENT_MARK, EMPTY_LIST_MARK, OPEN_COUNT_MARK, FORWARDED_MARK)
+VALUE_KIND_MARKS = (NUMBER_MARK, DEFERRED_MARK, MATH_NUMBER_MARK)
 DYNAMIC_PLACEHOLDER = "${...}"
 ANY_MESSAGE_PATTERN = re.compile(b"")
 ZSH_SYNTAX_ERROR_PATTERN = re.compile(rb"parse error|unmatched |closing brace expected")
@@ -91,6 +102,7 @@ VARIABLE_NAME_PATTERN = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
 FOR_WORD = "for"
 SELECT_WORD = "select"
 LOOP_KEYWORDS = frozenset({FOR_WORD, SELECT_WORD})
+INPUT_READER_NAMES = frozenset({"read", "mapfile", "readarray"})
 CURRENT_SHELL_PIPE_SHELLS = frozenset({"zsh", "ksh"})
 LAST_WORD_SHELLS = frozenset({"bash", "zsh"})
 GETOPTS_NAME = "getopts"
@@ -176,6 +188,7 @@ _UNREAD_PATCH_ERROR = (
 NAME_PATTERN = re.compile(r"[A-Za-z_][A-Za-z0-9_]*")
 ARRAY_NAME_PATTERN = re.compile(r"[A-Za-z_][A-Za-z0-9_]*\+?=")
 SPECIAL_PARAMETER_CHARACTERS = frozenset("0123456789@*#?$!-")
+NUMBER_PARAMETER_CHARACTERS = frozenset("#?$!")
 POSITIONAL_FIRST_CHARACTERS = frozenset("123456789@*#")
 POSITIONAL_NAME_PATTERN = re.compile(r"[1-9][0-9]*|[@*#]")
 POSITIONAL_ALL = "@"
@@ -224,11 +237,15 @@ CONDITIONAL_OPERATORS = ("&&", "||", "(", ")", "|", "&", "<", ">")
 ARITHMETIC_OPEN = "(("
 ARITHMETIC_CLOSE = "))"
 BRACKET_MATH_OPEN = "$["
+ZSH_OUTPUT_BASE_OPEN = "[#"
 BRACKET_MATH_CLOSE = "]"
 PARAMETER_OPEN = "${"
 MATH_PARENTHESES = ("(", ")")
 MATH_BRACKETS = ("[", BRACKET_MATH_CLOSE)
 MATH_QUOTE_CHARACTERS = frozenset("'\"`")
+TEXT_QUOTE_CHARACTERS = frozenset("'\"")
+DOUBLE_QUOTE = '"'
+DOUBLE_QUOTE_EXPANSION_CHARACTERS = frozenset("$`\\")
 ZSH_MATH_ESCAPES = frozenset("$\\`\n")
 ZSH_BRACKET_ESCAPES = frozenset("[](){}")
 # Bash and zsh end `[[` and `]]` at a redirection too, as in `]]>out`, which writes `out` (checked 2026-12-01).
@@ -287,6 +304,8 @@ ZPARSEOPTS_NAME = "zparseopts"
 SET_NAME = "set"
 LET_NAME = "let"
 TEST_NAMES = frozenset({"test", "["})
+TEST_SEPARATORS = frozenset({"-a", "-o", "!", "(", ")", "]"})
+TERMINAL_TEST_OPTION = "-t"
 ARITHMETIC_TEST_OPERATORS = frozenset({"-eq", "-ne", "-lt", "-le", "-gt", "-ge"})
 CONDITION_SEPARATORS = AND_OR_OPERATORS | {"!", "(", ")", CONDITIONAL_CLOSE}
 INTEGER_DECLARATION_NAMES = LOCAL_DECLARATION_NAMES - NUMBER_DECLARATION_NAMES
@@ -294,8 +313,9 @@ MATH_DECLARATION_LETTERS = frozenset("iFE")
 MATH_ATTRIBUTE_DECLARATIONS = INTEGER_DECLARATION_NAMES | VALUE_KEEPING_DECLARATIONS
 ATTRIBUTE_REMOVAL_PREFIX = "+"
 DECLARATION_OPTION_PREFIXES = "-+"
-SUBSCRIPTED_NAME_SETTERS = INTEGER_DECLARATION_NAMES | {"export", READ_NAME, GETOPTS_NAME}
+SUBSCRIPTED_NAME_SETTERS = INTEGER_DECLARATION_NAMES | {"export", READ_NAME, "unset", GETOPTS_NAME}
 SUBSCRIPT_OPEN = "["
+SUBSCRIPT_CLOSE = "]"
 LIST_SUBSCRIPTS = (POSITIONAL_ALL, POSITIONAL_JOINED)
 SUBSCRIPT_START_PATTERN = re.compile(r"(?<![A-Za-z0-9_])[A-Za-z_][A-Za-z0-9_]*\[")
 QUALIFIER_SUBSCRIPT_START_PATTERN = re.compile(re.escape(SUBSCRIPT_OPEN))
@@ -317,6 +337,7 @@ EXPANSION_STARTS = ("$", BACKTICK)
 REREAD_ORIGIN = "value read again"
 ELEMENT_VALUES_SUFFIX = "[]"
 ASSIGNMENT_PATTERN = re.compile(r"^([A-Za-z_][A-Za-z0-9_]*)\+?=")
+APPEND_ASSIGNMENT = "+="
 MARKED_VARIABLE_PATTERN = re.compile(
     f"([{VARIABLE_MARK}{SPLIT_VARIABLE_MARK}])([A-Za-z_][A-Za-z0-9_]*|[1-9][0-9]*|[@*#])\\1",
 )
@@ -525,6 +546,126 @@ PRINT_KNOWN_OUTPUT_LETTERS = frozenset("fnrv")
 PRINTF_OPTION_LETTERS = frozenset(VARIABLE_LETTER)
 FORMAT_PRINT_NAMES = frozenset({PRINTF_NAME, PRINT_NAME})
 READ_ESCAPE_PATTERN = re.compile(r"\\(.)", re.DOTALL)
+PRINTF_NUMBER_FORMAT_PATTERN = re.compile(r"(?:%[-+ 0#]*[0-9]*(?:\.[0-9]*)?[diu]|\\[nt]|[0-9 .:/,+-])+")
+PRINTF_TEXT_FORMAT_PATTERN = re.compile(r"(?:%[-0-9]*s|\\[nt]|[0-9 .:/,+-])+")
+PRINTF_CONVERSION_PATTERN = re.compile(
+    r"%(?:[0-9]+\$)?[-+ 0#']*(?P<width>\*(?:[0-9]+\$)?|[0-9]*)(?:\.(?P<precision>\*(?:[0-9]+\$)?|[0-9]*))?"
+    r"(?:hh|ll|[hlLqjzZt])?(?P<kind>.)",
+)
+PRINTF_MATH_CONVERSIONS = frozenset("diouxXeEfFgGaAn")
+PRINTF_OWN_TEXT = "%"
+PRINTF_SIZE_FROM_ARGUMENT = "*"
+PRINTF_POSITION_MARK = "$"
+VARIABLE_OPTION_COMMANDS = frozenset({*FORMAT_PRINT_NAMES, CONDITIONAL_OPEN, *TEST_NAMES})
+NUMBER_TEXT_PATTERN = re.compile(r"[0-9\s.+/:,-]*", re.ASCII)
+NAMED_NUMBER_PATTERN = re.compile(f"[A-Za-z_][0-9{UNKNOWN_MARK}{NUMBER_MARK}]*{NUMBER_PART}")
+PARAMETER_LENGTH_PATTERN = re.compile(r"#(?:[A-Za-z_][A-Za-z0-9_]*(?:\[[^\]]*\])?|[@*])?")
+PARAMETER_FORM_PATTERN = re.compile(
+    r"(?P<name>[A-Za-z_][A-Za-z0-9_]*|[#?$!])(?:\[(?P<subscript>[^\]]*)\])?(?P<rest>.*)",
+    re.DOTALL,
+)
+PARAMETER_DEFAULT_PATTERN = re.compile(r":?[-=?](?P<operand>.*)", re.DOTALL)
+PARAMETER_ALTERNATE_PATTERN = re.compile(r":?\+(?P<operand>.*)", re.DOTALL)
+PARAMETER_TRIM_PATTERN = re.compile(r"(?P<operator>##|#|%%|%)(?P<pattern>.*)", re.DOTALL)
+PARAMETER_KEEPING_PATTERN = re.compile(r":(?=[0-9 ($]).*|\^{1,2}|,{1,2}", re.DOTALL)
+PARAMETER_REFERENCE_PATTERN = re.compile(
+    r"\$(?:\{(?P<braced>[A-Za-z_][A-Za-z0-9_]*)\}|(?P<bare>[A-Za-z_][A-Za-z0-9_]*))"
+)
+TRIM_PLAIN_CHARACTER = r"[A-Za-z0-9 .,:/=%_+]"
+DIGIT_RANGE = "|".join(f"{low}-[{low}-9]" for low in "0123456789")
+TRIM_SET_MEMBER = rf"\[:(?:digit|space|blank):\]|{DIGIT_RANGE}|{TRIM_PLAIN_CHARACTER}"
+TRIM_PATTERN_PATTERN = re.compile(
+    rf"(?:[*?]|\[[!^]?(?:\]|{TRIM_SET_MEMBER})(?:{TRIM_SET_MEMBER})*\]|{TRIM_PLAIN_CHARACTER}|-)*",
+)
+TRIM_TOKEN_PATTERN = re.compile(rf"(?P<wildcard>[*?])|\[(?P<negation>[!^]?)(?P<members>\]?(?:{TRIM_SET_MEMBER})*)\]|.")
+TRIM_SET_MEMBER_PATTERN = re.compile(rf"(?P<range>{DIGIT_RANGE})|\[:[a-z]+:\]|.")
+GLOB_WILDCARD_EXPRESSIONS = {"*": ".*", "?": "."}
+GLOB_CLASS_EXPRESSIONS = {"[:digit:]": "0-9", "[:space:]": r"\s", "[:blank:]": r" \t"}
+LITERAL_GLOB_PATTERN = re.compile(r"[^$`'\"\\]*")
+INTEGER_SPECIAL_VARIABLES = frozenset({"RANDOM", "SECONDS", "HISTCMD", "UID", "EUID", "GID", "EGID", "SHLVL"})
+NUMBER_VARIABLES = frozenset({"RANDOM", "SECONDS", "HISTCMD", "SHLVL", "LINENO", "PPID"})
+MATH_SPECIAL_VARIABLES = frozenset(
+    {
+        *INTEGER_SPECIAL_VARIABLES,
+        "OPTIND",
+        "LINES",
+        "COLUMNS",
+        "TRY_BLOCK_ERROR",
+        "TRY_BLOCK_INTERRUPT",
+        "FUNCNEST",
+        "SAVEHIST",
+        "HISTSIZE",
+        "KEYTIMEOUT",
+        "LISTMAX",
+        "MAILCHECK",
+        "ERRNO",
+        "ZLE_RPROMPT_INDENT",
+    },
+)
+ZSH_MATH_OPERAND_NAMES = frozenset({"shift", "return", "exit", "break", "continue", REPEAT_WORD, "bye", "logout"})
+READ_MATH_LETTERS = frozenset("tk")
+READ_VALUE_LETTERS = frozenset("adinNptuk")
+SHIFT_ARRAY_OPTION = "-p"
+TEXT_SHAPE_DECLARATION_LETTERS = frozenset("LRZ")
+MATCH_OPERATOR = "=~"
+ASSIGNMENT_SEPARATOR = "="
+APPEND_SUFFIX = "+"
+MATCH_PATTERN_ENDS = frozenset({CONDITIONAL_CLOSE, *AND_OR_OPERATORS})
+BASH_MATCH_ARRAY = "BASH_REMATCH"
+ZSH_MATCH_ARRAY = "match"
+MATCH_ARRAYS = (BASH_MATCH_ARRAY, ZSH_MATCH_ARRAY)
+BASH_ARRAY_START = 0
+ZSH_ARRAY_START = 1
+WHOLE_MATCH_NAME = "MATCH"
+LOCALE_SETTING_PATTERN = re.compile(r"(?:LC_[A-Z]+|LANG|LANGUAGE|TZ)=")
+COUNT_PROGRAM = "wc"
+COUNT_LETTERS = frozenset("clmwL")
+SEQUENCE_PROGRAM = "seq"
+SEQUENCE_WIDTH_OPTION = "-w"
+SEQUENCE_PLAIN_LIMIT = 1000000
+WHOLE_NUMBER_PATTERN = re.compile(r"[-+]?[0-9]+")
+DATE_PROGRAM = "date"
+DATE_OPTIONS = frozenset({"-u", "-j"})
+DATE_NUMBER_CONVERSIONS = "sYmdHMSjuwyekIlCGgVUW"
+DATE_NUMBER_FORMAT_PATTERN = re.compile(rf"\+(?:%[-_0]?[{DATE_NUMBER_CONVERSIONS}]|[0-9:./ -])+")
+USER_ID_PROGRAM = "id"
+USER_ID_LETTERS = frozenset("ugGr")
+USER_ID_NUMBER_LETTERS = frozenset("ugG")
+PROCESSOR_COUNT_PROGRAM = "nproc"
+SYSTEM_PROGRAM_FOLDERS = frozenset({"/usr/bin", "/bin"})
+ZSH_ARGUMENT_FLAGS = frozenset("gIjlrsZ_")
+ZSH_MATH_FLAGS = frozenset("lrI")
+ZSH_VALUE_MATH_FLAGS = frozenset("#P")
+ZSH_PADDING_FLAGS = frozenset("lr")
+ZSH_FLAG_DELIMITER_PAIRS = {"(": ")", "[": "]", "{": "}", "<": ">"}
+READ_ARRAY_LETTER = "a"
+SINGLE_VARIABLE_PATTERN = re.compile(
+    f"(?P<mark>[{VARIABLE_MARK}{SPLIT_VARIABLE_MARK}])(?P<name>[A-Za-z_][A-Za-z0-9_]*)(?P=mark)"
+)
+PLAIN_OPERAND_STAND_IN = "operand"
+ERROR_DESCRIPTOR = "2"
+INPUT_DESCRIPTORS = frozenset({"", "0"})
+NUMBER_STAND_IN = "0"
+NUMBER_BRACE_PATTERN = re.compile(r"\{-?[0-9]+\.\.-?[0-9]+(?:\.\.-?[0-9]+)?\}")
+SHORT_PREFIX_TRIM = "#"
+SHORT_SUFFIX_TRIM = "%"
+LONGEST_SUFFIX_TRIM = "%%"
+DIGIT_PREFIX_TRIM_PATTERN = "[!0123456789]*"
+DIGIT_PREFIX_PARAMETER_PATTERN = re.compile(
+    rf"\$\{{[A-Za-z_][A-Za-z0-9_]*{re.escape(LONGEST_SUFFIX_TRIM + DIGIT_PREFIX_TRIM_PATTERN)}\}}",
+)
+PREFIX_TRIMS = frozenset({"#", "##"})
+GROUP_START = "("
+GROUP_END = ")"
+DIGITS = "0123456789"
+REGEX_CLASS_CHARACTERS = {"digit": DIGITS, "space": " \t\n", "blank": " \t"}
+REGEX_CLASS_PATTERN = re.compile(r"\[:(?P<name>[a-z]+):\]")
+REGEX_QUANTIFIER_PATTERN = re.compile(r"[*+?]|\{[0-9]*(?:,[0-9]*)?\}")
+REGEX_ANCHORS = frozenset("^$|")
+REGEX_ANY_CHARACTER = "."
+REGEX_NEGATION = "^"
+REGEX_RANGE = "-"
+REGEX_EXPANSION_PATTERN = re.compile(r"\$[A-Za-z_{(0-9#?$!@*-]")
 SEARCH_PATH_VARIABLE = "PATH"
 SEARCH_PATH_ARRAY = "path"
 SEARCH_PATH_SEPARATOR = ":"
@@ -534,6 +675,7 @@ CURRENT_FOLDER_ENTRY = "."
 HASH_NAME = "hash"
 ALIAS_VALUE_SEPARATOR = "="
 HASHED_PROGRAM_PREFIX = f"{VARIABLE_MARK}hashed:"
+MISSING_PROGRAM_HANDLERS = frozenset({"command_not_found_handler", "command_not_found_handle"})
 HASHED_ANY_PROGRAM = f"{HASHED_PROGRAM_PREFIX}{UNKNOWN_MARK}"
 HASH_PATH_LETTER = "p"
 GRAMMAR_OPTION_COMMANDS = frozenset({"setopt", "unsetopt", "emulate", "shopt"})
@@ -979,15 +1121,28 @@ class SecretCodeError(ExpansionLimitError):
     names no file or value, since a file's name may be built from a value."""
 
 
+@dataclass(frozen=True, eq=False)
+class _DeferredPart:
+    """A part of a word known only when the line runs that may still be a number, which the expander tells once it
+    knows the variables: the commands of a substitution, or the text inside a `${ }` that reads a variable
+    (plan-parser-math-values, 2026-12-03)."""
+
+    commands: tuple[SimpleCommand, ...] = ()
+    parameter: str = ""
+
+
 @dataclass
 class Word:
     """`open_count`: the word may become any number of words when the line runs, as an unquoted `$(...)`, glob, or
-    brace expansion may, or a `"$@"` joined to other text."""
+    brace expansion may, or a `"$@"` joined to other text. `deferred_parts` holds, in order, the parts its text
+    marks for the expander to tell whether each is a number, and `source` the word as the line writes it."""
 
     text: str
     quoted: bool
     unquoted_prefix: str
     open_count: bool = False
+    deferred_parts: tuple[_DeferredPart, ...] = field(default=(), compare=False, repr=False)
+    source: str = field(default="", compare=False, repr=False)
 
 
 @dataclass
@@ -1077,6 +1232,8 @@ class CommandCall:
     `runs_unread_code` marks a shell, `eval`, or `source` call that runs code the hook
     could not read whole before the line runs: text known only then, or a
     file it cannot read, cut short, or a file the line may change first.
+    `rereads_unknown_value` marks a call whose code is a value the shell
+    reads again as math, which the hook cannot show to be a number.
     """
 
     argv: list[str]
@@ -1091,6 +1248,7 @@ class CommandCall:
     hides_stdin: bool = False
     approximates_stdin: bool = False
     runs_unread_code: bool = False
+    rereads_unknown_value: bool = False
     dynamic_words: frozenset[int] = frozenset()
     dynamic_write_targets: frozenset[int] = frozenset()
     rereads_text: bool = False
@@ -1530,7 +1688,11 @@ class _Argument:
     which the shell may read again.
     `hides_credential`: the text is a credential file's, left unread, which no shell may be given to run.
     `approximate`: the text fed to a program's input is only close to what it gets, as `CommandCall.approximates_stdin`
-    describes."""
+    describes. `texts_known`: a value known only when the line runs whose every text is its own with a number in each
+    part only the run knows, or one of `reread_texts`, so reading it again as math runs nothing the hook does not see
+    (plan-parser-gaps, 2026-12-02). `whole_number`: a number math gave, which zsh may write with letters, as `16#FF`,
+    `Inf`, or `1e+20`, so it reads back as the same number only whole, not cut or joined to other text (review of
+    the code, 2026-12-03)."""
 
     text: str
     quoted: bool
@@ -1544,6 +1706,8 @@ class _Argument:
     reread_texts: tuple[str, ...] = ()
     hides_credential: bool = False
     approximate: bool = False
+    texts_known: bool = False
+    whole_number: bool = False
 
 
 @dataclass
@@ -1571,9 +1735,9 @@ class _PositionalParameters:
         opens = OPEN_COUNT_MARK if splits and (not quoted or name == POSITIONAL_ALL) else ""
 
         if words is None:
-            return opens + UNKNOWN_MARK
+            return opens + (NUMBER_PART if name == POSITIONAL_COUNT else UNKNOWN_MARK)
         elif name == POSITIONAL_COUNT:
-            return UNKNOWN_MARK if self.open_tail else str(len(words))
+            return NUMBER_PART if self.open_tail else str(len(words))
         elif name == POSITIONAL_ALL and quoted and splits:
             elements = [ELEMENT_MARK + _place_value(word, False) for word in words]
             tail = [ELEMENT_MARK + OPEN_COUNT_MARK + UNKNOWN_MARK] if self.open_tail else []
@@ -1901,8 +2065,9 @@ class _ExpansionState:
 
     def reads_math(self, name: str) -> bool:
         """Whether the shell reads a value given to the variable as math, as for one declared with `-i`, or with
-        zsh's `-F` or `-E`."""
-        return _reads_math(self.variables.get(name))
+        zsh's `-F` or `-E`, and as both shells do for their special integer variables, as zsh does for `SECONDS` and
+        bash for `OPTIND` (checked in bash 3.2 and zsh 5.9, 2026-12-03)."""
+        return name in MATH_SPECIAL_VARIABLES or _reads_math(self.variables.get(name))
 
 
 @dataclass
@@ -2254,6 +2419,7 @@ class _Lexer:
         self._pending_heredocs: list[_PendingHeredoc] = []
         self._subshells: list[int] = []
         self._open_count = False
+        self._deferred_parts: list[_DeferredPart] = []
         self._open_compounds: list[_OpenCompound] = []
         self._pattern_due = False
         self._conditional_reading = conditional_reading or _ConditionalReading()
@@ -2900,8 +3066,10 @@ class _Lexer:
         quoted = False
         literal = True
         outer_open_count = self._open_count
+        outer_parts = self._deferred_parts
 
         self._open_count = False
+        self._deferred_parts = []
         while self._index < len(self._text) and not self._is_word_break():
             character = self._text[self._index]
 
@@ -2942,10 +3110,15 @@ class _Lexer:
                 if literal:
                     prefix.append(character)
         open_count = self._open_count or _expands_bare_text("".join(bare)) or _joins_positional_list(parts)
+        deferred_parts = tuple(self._deferred_parts)
+
         self._open_count = outer_open_count
+        self._deferred_parts = outer_parts
         if self._index == start:
             self._index += 1
-        return Word("".join(parts), quoted, "".join(prefix), open_count)
+        source = self._text[start : self._index]
+
+        return Word("".join(parts), quoted, "".join(prefix), open_count, deferred_parts, source)
 
     def _is_at_zsh_process_substitution(self, word_start: int) -> bool:
         """zsh runs `=( )` that starts a word as a process substitution, as in `cat =(cmd)`, which bash rejects (checked
@@ -2997,31 +3170,50 @@ class _Lexer:
             self._index += 2
             return self._read_double_quoted('"'), True
         elif self._text.startswith(ARITHMETIC_OPEN, self._index + 1) and self._read_arithmetic(self._index + 1):
-            return UNKNOWN_MARK, False
+            return self._mark_math_result(), False
         elif self._text.startswith(BRACKET_MATH_OPEN, self._index) and self._read_bracket_math():
-            return UNKNOWN_MARK, False
+            return self._mark_math_result(), False
         elif following == "(":
             body_start = self._index + 2
+            start = len(self._commands)
 
             self._index = body_start
             self._parse_subshell()
-            return _mark_command_substitution(self._text[body_start : self._index - 1]), False
+            return self._mark_command_substitution(self._text[body_start : self._index - 1], start), False
         elif following == "{":
             return self._read_braced_parameter(inside_double_quotes), False
         elif NAME_PATTERN.match(self._text, self._index + 1):
             match = NAME_PATTERN.match(self._text, self._index + 1)
 
             self._index = match.end()
+            self._read_zsh_subscript()
             return _mark_variable(match.group(), inside_double_quotes), False
         elif following and following in POSITIONAL_FIRST_CHARACTERS and not self._is_at_zsh_parameter_form(following):
             self._index += 2
             return _mark_variable(following, inside_double_quotes), False
         elif following and following in SPECIAL_PARAMETER_CHARACTERS:
             self._index += 2
-            return UNKNOWN_MARK, False
+            return NUMBER_PART if following in NUMBER_PARAMETER_CHARACTERS else UNKNOWN_MARK, False
         else:
             self._index += 1
             return "$", False
+
+    def _mark_math_result(self) -> str:
+        """The mark for what the math just read gives: a number zsh may write with letters, as `16#FF`, `Inf`, or
+        `1e+20`, which reads back as the same number only whole, or text the hook cannot know after zsh's `[##16]`,
+        which writes `FF` for 255 (checked in zsh 5.9, 2026-12-03)."""
+        return UNKNOWN_MARK if ZSH_OUTPUT_BASE_OPEN in self._math_texts[-1] else MATH_NUMBER_PART
+
+    def _read_zsh_subscript(self) -> None:
+        """Keep the subscript zsh reads as math right after a name, as in `$name[$i]`, where bash reads plain text
+        after the name, and the substitutions zsh runs there inside quotes too (checked in zsh 5.9, 2026-12-03)."""
+        if self._text.startswith(SUBSCRIPT_OPEN, self._index):
+            end = _find_closing_bracket(self._text, self._index + 1, *MATH_BRACKETS)
+            subscript = self._text[self._index + 1 : end]
+
+            self._math_texts.append(subscript)
+            if MATH_QUOTE_CHARACTERS & set(subscript):
+                self._add_subshell_commands(self._make_inner_lexer(subscript).scan_substitutions())
 
     def _is_at_zsh_parameter_form(self, following: str) -> bool:
         """zsh reads `$10` as the tenth word, `$#name` as a length, `$@[1]` as a subscript, and `$1:h` as a modifier,
@@ -3083,7 +3275,10 @@ class _Lexer:
             self._math_texts.extend(_find_parameter_math(inner))
             self._reexpanded_names.extend(_find_reexpanded_names(inner))
             self._read_parameter_body(inner, inside_double_quotes)
-            return UNKNOWN_MARK
+            if PARAMETER_LENGTH_PATTERN.fullmatch(inner):
+                return NUMBER_PART
+            else:
+                return self._defer_part(_DeferredPart(parameter=inner))
 
     def _read_parameter_body(self, inner: str, inside_double_quotes: bool) -> None:
         """The commands the inside of a `${ }` runs: its substitutions and, outside double quotes, the code the
@@ -3156,9 +3351,24 @@ class _Lexer:
     def _read_backtick(self) -> str:
         end = self._find_closing_quote(self._index)
         inner = re.sub(r"\\([`\\$])", r"\1", self._text[self._index + 1:end])
+        commands = self._make_inner_lexer(inner).parse()
+
         self._index = end + 1
-        self._add_subshell_commands(self._make_inner_lexer(inner).parse())
-        return UNKNOWN_MARK
+        self._add_subshell_commands(commands)
+        return self._defer_part(_DeferredPart(commands=tuple(commands)))
+
+    def _mark_command_substitution(self, body: str, start: int) -> str:
+        """`mktemp` without a template of its own makes its file in the temporary folder, so that part of a word is
+        known; any other substitution's output is known only when it runs, and the expander tells from the commands
+        read from `start` on whether it is a number."""
+        if MKTEMP_PATTERN.fullmatch(body):
+            return TEMP_FILE_MARK
+        else:
+            return self._defer_part(_DeferredPart(commands=tuple(self._commands[start:])))
+
+    def _defer_part(self, part: _DeferredPart) -> str:
+        self._deferred_parts.append(part)
+        return DEFERRED_PART
 
     def _read_process_substitution(self) -> str:
         self._index += 2
@@ -3878,11 +4088,21 @@ class CommandExpander:
         return self._make_unread_call(arguments, state)
 
     def _expand_repeat_count(self, command: SimpleCommand, state: _ExpansionState) -> list[CommandCall]:
-        """zsh's `repeat` and its count run no command themselves; the commands a substitution in the count runs are
-        the line's own."""
-        for word in command.words:
-            self._resolve_word(word, state)
-        return []
+        """zsh's `repeat` and its count run no command themselves, but zsh reads the count as math, as it does the
+        number `shift` takes, so the substitutions in a subscript there run and a value only the run knows is code the
+        hook cannot read; the commands a substitution in the count runs are the line's own (checked in zsh 5.9,
+        2026-12-03; plan-parser-math-values, 2026-12-05)."""
+        arguments = [argument for word in command.words for argument in self._resolve_fields(word, state)]
+        words = [argument.text for argument in arguments]
+        math_values = [arguments[index] for index in _find_math_word_indexes(words)]
+
+        self._running_commands.append((command, arguments, state))
+        try:
+            math_calls = self._expand_math(_list_math_words(words), state, set())
+
+            return [*math_calls, *self._mark_unknown_values(math_values, state)]
+        finally:
+            self._running_commands.pop()
 
     def _make_unread_call(self, arguments: list[_Argument], state: _ExpansionState) -> list[CommandCall]:
         return [_mark_unread(self._make_call(arguments, [], state), True)]
@@ -4080,7 +4300,7 @@ class CommandExpander:
         `env` or `sudo`, none of which runs a shell function of the name."""
         count = _count_leading_assignments([argument.unquoted_prefix for argument in arguments])
         all_assignments = assignments + [_split_assignment(argument.text) for argument in arguments[:count]]
-        assigned = [_split_assigned_argument(argument) for argument in arguments[:count]]
+        assigned = [self._split_known_assignment(index, arguments, state) for index in range(count)]
         remaining = arguments[count:]
 
         self._expanded_count += 1
@@ -4115,7 +4335,8 @@ class CommandExpander:
         assigned: list[tuple[str, _Argument]],
         finds_functions: bool,
     ) -> list[CommandCall]:
-        """Assignments before a command reach only the process it starts, such as `C=commit sh -c 'git $C'`."""
+        """Assignments before a command reach only the process it starts, such as `C=commit sh -c 'git $C'`; zsh
+        reads one to a variable that holds `-i` as math first (checked in zsh 5.9, 2026-12-03)."""
         previous = state.command_variables
         reread_calls = self._expand_prefix_math(assigned, state)
 
@@ -4146,12 +4367,82 @@ class CommandExpander:
         finds_functions: bool = True,
     ) -> list[CommandCall]:
         """A command runs the substitutions in the words it reads as math, which the shell expands as it reads them,
-        and its leading words may give array elements values first."""
+        and in the subscripts of the names it sets or tests, and its leading words may give array elements values
+        first."""
+        words = [argument.text for argument in arguments]
         element_calls = self._expand_element_assignments(arguments, state)
-        math_calls = self._expand_math(_list_math_words([argument.text for argument in arguments]), state, set())
+        math_calls = self._expand_math(_list_math_words(words), state, set())
+        math_values = [arguments[index] for index in _find_math_word_indexes(words)]
+        hidden_name_indexes = [
+            index
+            for index in _find_name_word_indexes(words)
+            if DYNAMIC_PLACEHOLDER in words[index].partition(ASSIGNMENT_SEPARATOR)[0]
+        ]
+        name_texts = {index: self._list_word_texts(index, arguments, state) for index in hidden_name_indexes}
+        known_names = [text for texts in name_texts.values() if texts is not None for text in texts]
+        unknown_names = [arguments[index] for index, texts in name_texts.items() if texts is None]
+        name_calls = self._expand_math(_list_subscripted_names(known_names), state, set())
+        unknown_calls = self._mark_unknown_values([*math_values, *unknown_names], state)
         named_calls = self._expand_named_command(arguments, assignments, stdin_texts, state, finds_functions)
 
-        return [*element_calls, *math_calls, *named_calls]
+        if words[:1] == [CONDITIONAL_OPEN]:
+            self._record_matches(state)
+        return [*element_calls, *math_calls, *name_calls, *unknown_calls, *named_calls]
+
+    def _list_word_texts(self, index: int, arguments: list[_Argument], state: _ExpansionState) -> list[str] | None:
+        """The texts a word may have when it is one variable with plain text around it, every value of which is a
+        text the line gives, or None when the run may give it any text. The command's words end with its arguments,
+        after any keyword such as `do` before them."""
+        words = self._read_running_words()
+        position = len(words) - len(arguments) + index
+        written = words[position].text if 0 <= position < len(words) else ""
+        reference = SINGLE_VARIABLE_PATTERN.search(written)
+        before = written[: reference.start()] if reference is not None else ""
+        after = written[reference.end() :] if reference is not None else ""
+        texts = _list_reference_texts(reference.group("name"), state) if reference is not None else None
+        is_plain = MARK_CHARACTER_PATTERN.search(before + after) is None
+        is_placed = arguments[index].text == before + DYNAMIC_PLACEHOLDER + after
+
+        if texts is not None and is_plain and is_placed:
+            return [before + text + after for text in texts]
+        else:
+            return None
+
+    def _split_known_assignment(
+        self,
+        index: int,
+        arguments: list[_Argument],
+        state: _ExpansionState,
+    ) -> tuple[str, _Argument]:
+        """A leading assignment's name and value, which keeps the texts the line gives the variable it copies, as
+        `for c in 40 abc; do COLUMNS=$c tput cols; done` gives `COLUMNS` one of those."""
+        name, value = _split_assigned_argument(arguments[index])
+        texts = self._list_word_texts(index, arguments, state) if value.dynamic else None
+
+        if texts is None:
+            return name, value
+        else:
+            given = tuple(sorted({text.partition(ASSIGNMENT_SEPARATOR)[2] for text in texts}))
+
+            return name, dataclasses.replace(value, text=DYNAMIC_PLACEHOLDER, reread_texts=given, texts_known=True)
+
+    def _record_matches(self, state: _ExpansionState) -> None:
+        """Give the names a `=~` match sets, `BASH_REMATCH` in bash and `MATCH` and `match` in zsh, the whole match
+        and each group, as numbers where the pattern written in the line matches only numbers; each may still hold
+        what it held before, as when the match fails or the shell does not set it (plan-parser-math-values,
+        2026-12-03)."""
+        for source in _list_match_patterns(self._read_running_words()):
+            classes = _list_match_classes(source)
+            values = [
+                _make_number_argument() if is_number else _make_hidden_argument() for is_number in classes or [False]
+            ]
+
+            _record_match_values(state, BASH_MATCH_ARRAY, values, BASH_ARRAY_START)
+            _record_match_values(state, ZSH_MATCH_ARRAY, values[1:] or [_make_hidden_argument()], ZSH_ARRAY_START)
+            state.assign(WHOLE_MATCH_NAME, _keep_earlier_value(_read_variable(WHOLE_MATCH_NAME, state), values[0]))
+            if classes is None:
+                for array in MATCH_ARRAYS:
+                    _add_element_value(state, array, _make_hidden_argument())
 
     def _expand_named_command(
         self,
@@ -4609,19 +4900,21 @@ class CommandExpander:
         assignment gave them no longer holds: `C=status; for C in commit; do git $C; done` commits. bash reads each
         value it gives a variable declared with `-i` as math (checked in bash 3.2 and 5.2, 2026-12-01), as zsh does,
         also for an element of such an array and for the whole text `printf -v` or zsh's `print -v` makes (checked in
-        bash 3.2 and zsh 5.9, 2026-12-05). A readonly name keeps its value, which the builtin cannot change, so a name
-        that has one may still hold it (review of the code, 2026-12-03). An element the builtin sets keeps the value
-        among its array's, which later math reads through the array's name (review of the code, 2026-12-05)."""
+        bash 3.2 and zsh 5.9, 2026-12-05), so a value the hook cannot know is code it cannot read (checked in bash 3.2
+        and zsh 5.9, 2026-12-03). A readonly name keeps its value, which the builtin cannot change, so a name that
+        has one may still hold it (review of the code, 2026-12-03). An element the builtin sets keeps the value among
+        its array's, which later math reads through the array's name (review of the code, 2026-12-05)."""
         call = self._make_call(arguments, assignments, state, stdin_texts)
         words = [argument.text for argument in arguments]
         targets = _list_read_targets(words)
         names = [target for target in targets if VARIABLE_NAME_PATTERN.match(target)]
         arrays = [_read_array_name(target) for target in targets if SUBSCRIPTED_NAME_PATTERN.match(target)]
         reads_math = any(state.reads_math(_read_array_name(target)) for target in targets)
-        given = _read_given_value(arguments)
+        reads_numbers = words[:1] == [READ_NAME] and bool(stdin_texts) and all(map(_is_number_like, stdin_texts))
+        given = _make_number_argument() if reads_numbers else _read_given_value(arguments)
         values = _list_written_values(words, stdin_texts, given) if reads_math else []
-        hides_math = reads_math and _hides_printed_value(arguments)
-        reread_calls = self._expand_value_math(values, state)
+        sources = _list_read_sources(arguments, stdin_texts, given) if reads_math else []
+        reread_calls = [*self._expand_math(values, state, set()), *self._mark_unknown_values(sources, state)]
 
         for name in names:
             state.assign(name, _keep_earlier_value(_read_variable(name, state), given))
@@ -4629,7 +4922,7 @@ class CommandExpander:
             _add_element_value(state, array, given)
         if POSITIONAL_ARRAY_NAME in names:
             state.positional.forget()
-        return [*reread_calls, _mark_unread(call, hides_math)]
+        return [*reread_calls, call]
 
     def _expand_xargs(
         self,
@@ -4968,46 +5261,53 @@ class CommandExpander:
         letters = _read_declaration_letters(words)
         removed = _read_declaration_letters(words, ATTRIBUTE_REMOVAL_PREFIX)
         given_math = _list_given_math_letters(name, words)
+        options = [argument for argument in arguments[1:] if _is_shell_option(argument.text)]
+        operands = [argument for argument in arguments[1:] if not _is_shell_option(argument.text)]
         local_names = state.local_names
         is_local = name in LOCAL_DECLARATION_NAMES and GLOBAL_DECLARATION_LETTER not in letters
         is_known_scope = local_names is not None or name != LOCAL_NAME
         attributed = not letters <= LITERAL_DECLARATION_LETTERS or name in NUMBER_DECLARATION_NAMES
+        shapes_text = bool(letters & TEXT_SHAPE_DECLARATION_LETTERS) or any(map(_gives_text_shape, words))
         keeps_text = not attributed and is_known_scope
-        operands = [argument for argument in arguments[1:] if not _is_shell_option(argument.text)]
         changed = [] if letters & LISTING_DECLARATION_LETTERS else operands
-        reread_calls: list[CommandCall] = []
+        reread_calls = self._mark_unknown_values(options, state)
 
         if changed and REFERENCE_DECLARATION_LETTER in letters:
             state.variables[NAME_REFERENCE_KEY] = _make_hidden_argument()
         for argument in changed:
-            written_name, separator, value = argument.text.partition("=")
-            variable = written_name.rstrip("+")
+            written_name, separator, value = argument.text.partition(ASSIGNMENT_SEPARATOR)
+            variable = written_name.rstrip(APPEND_SUFFIX)
             target = _read_array_name(variable)
             is_name = VARIABLE_NAME_PATTERN.match(variable) is not None
+            assigned = _split_assigned_argument(argument)[1] if separator else None
+            is_append = written_name.endswith(APPEND_SUFFIX)
             math_letters = given_math | (_read_math_letters(state.variables.get(target)) - removed)
 
-            if separator and math_letters:
-                reread_calls.extend(self._expand_value_math([value], state))
+            if assigned is not None and math_letters:
+                reread_calls.extend(self._expand_math([value], state, set()))
+                reread_calls.extend(self._mark_unknown_values([assigned], state))
             elif given_math and is_name:
-                reread_calls.extend(self._expand_value_math([variable], state))
+                reread_calls.extend(self._expand_math([variable], state, set()))
+                reread_calls.extend(self._mark_unknown_rereads([variable], state))
             if variable == POSITIONAL_ARRAY_NAME:
                 state.positional.forget()
             elif is_name:
                 if is_local and local_names is not None:
                     local_names.add(variable)
                 if attributed:
-                    state.variables[variable] = _make_attributed_argument(math_letters)
-                elif separator and keeps_text and not written_name.endswith("+"):
-                    state.assign(variable, _split_assigned_argument(argument)[1])
-                elif separator or name not in VALUE_KEEPING_DECLARATIONS:
-                    state.assign(variable, _make_hidden_argument())
+                    state.variables[variable] = _make_attributed_argument(math_letters, shapes_text)
+                elif assigned is not None and keeps_text and not is_append:
+                    state.assign(variable, assigned)
+                elif assigned is not None or name not in VALUE_KEEPING_DECLARATIONS:
+                    state.assign(variable, _make_declared_argument(assigned, is_append, variable, state))
             elif VARIABLE_NAME_PATTERN.match(target):
                 if attributed:
                     held = state.variables.get(target)
+                    attribute = _make_attributed_argument(math_letters, shapes_text)
 
-                    state.variables[target] = _join_values(held, _make_attributed_argument(math_letters))
-                if separator:
-                    _add_element_value(state, target, _split_assigned_argument(argument)[1])
+                    state.variables[target] = _join_values(held, attribute)
+                if assigned is not None:
+                    _add_element_value(state, target, assigned)
         return [*reread_calls, call]
 
     def _expand_alias_definition(
@@ -5567,7 +5867,8 @@ class CommandExpander:
             if state.reads_math(array):
                 texts = _list_all_value_texts(values)
 
-                calls.extend(self._expand_value_math(texts, state))
+                calls.extend(self._expand_math(texts, state, set()))
+                calls.extend(self._mark_unknown_values(values, state))
             for value in values:
                 _add_element_value(state, array, value)
             if own is not None and not appends:
@@ -5579,40 +5880,20 @@ class CommandExpander:
         substitutions written in that math already, so only the values of the names it reads are read again."""
         names = [name for text in command.math_texts for name in _list_math_names(text)]
         values = [text for name in dict.fromkeys(names) for text in _list_reread_texts(name, state)]
+        unknown_calls = self._mark_unknown_rereads([*names, *command.reexpanded_names], state)
         math_calls = self._expand_math(values, state, set(names))
 
-        _forget_names([name for text in command.math_texts for name in _list_math_assigned_names(text)], state)
-        return [*math_calls, *self._expand_reexpansions(command.reexpanded_names, state)]
+        _assign_math_numbers([name for text in command.math_texts for name in _list_math_assigned_names(text)], state)
+        return [*unknown_calls, *math_calls, *self._expand_reexpansions(command.reexpanded_names, state)]
 
     def _expand_math(self, texts: list[str], state: _ExpansionState, read_names: set[str]) -> list[CommandCall]:
-        """The commands the math the line itself writes runs, which every shell reads as math, so each name it sets
-        is known only when the line runs from then on, after every text has read them."""
-        calls, assigned = self._read_math_effects(texts, state, read_names)
-
-        _forget_names(assigned, state)
-        return calls
-
-    def _expand_value_math(self, texts: list[str], state: _ExpansionState) -> list[CommandCall]:
-        """The commands math runs when the shell reads a value a variable takes or holds as math. Which shell reads
-        it, and which of the texts it reads, is known only when the line runs, as zsh reads a value `-F` gives as
-        math and bash does not, so each name the math sets may still hold its earlier value (review of the code,
-        2026-12-05)."""
-        calls, assigned = self._read_math_effects(texts, state, set())
-
-        _mark_names_unsure(assigned, state)
-        return calls
-
-    def _read_math_effects(
-        self,
-        texts: list[str],
-        state: _ExpansionState,
-        read_names: set[str],
-    ) -> tuple[list[CommandCall], list[str]]:
-        """The commands math runs as the shell reads it, and the names it sets: bash expands each array subscript in
-        it, running the substitutions there, and reads the value of each name in it as math in turn, while a
-        substitution outside a subscript stays text, so `x='a[$(cmd)]'; : $((x))` runs `cmd` and
-        `x='$(cmd)'; : $((x))` does not (checked in bash 3.2 and 5.2 and zsh 5.9, 2026-12-01). Each name's values
-        are read once, in each text the line may give them, and every text counts against the expansion limit."""
+        """The commands math runs as the shell reads it: bash expands each array subscript in it, running the
+        substitutions there, and reads the value of each name in it as math in turn, while a substitution outside a
+        subscript stays text, so `x='a[$(cmd)]'; : $((x))` runs `cmd` and `x='$(cmd)'; : $((x))` does not (checked
+        in bash 3.2 and 5.2 and zsh 5.9, 2026-12-01). Each name's values are read once, in each text the line may give
+        them, and every text counts against the expansion limit. A name the math sets may still hold its earlier
+        value, where the line skips the assignment or only one shell reads the value as math, as zsh reads a value
+        `-F` gives and bash does not (review of the code, 2026-12-05)."""
         calls: list[CommandCall] = []
         pending = list(texts)
         assigned: list[str] = []
@@ -5625,9 +5906,33 @@ class CommandExpander:
             calls.extend(self._expand_subscripts(text, state))
             assigned.extend(_list_math_assigned_names(text))
             for name in _list_math_names(text):
-                pending.extend([] if name in read_names else _list_reread_texts(name, state))
+                if name not in read_names:
+                    pending.extend(_list_reread_texts(name, state))
+                    calls.extend(self._mark_unknown_rereads([name], state))
                 read_names.add(name)
-        return calls, assigned
+        _assign_math_numbers(assigned, state)
+        return calls
+
+    def _mark_unknown_rereads(self, names: list[str], state: _ExpansionState) -> list[CommandCall]:
+        """A command that reads the value of a name again as math runs code the hook cannot know when the value may
+        hold text the hook cannot know (plan-parser-gaps 8, 2026-12-02)."""
+        values = [value for name in dict.fromkeys(names) for value in _list_held_values(name, state)]
+
+        return self._mark_unknown_values(values, state)
+
+    def _mark_unknown_values(self, values: list[_Argument], state: _ExpansionState) -> list[CommandCall]:
+        """The running command, marked as running code the hook cannot know, when the shell reads again a value that
+        may hold text the hook cannot know."""
+        if self._running_commands:
+            _, arguments, running_state = self._running_commands[-1]
+        else:
+            arguments, running_state = [], state
+        if any(_holds_unknown_text(value) for value in values):
+            call = self._make_call(arguments, [], running_state)
+
+            return [dataclasses.replace(call, runs_unread_code=True, rereads_unknown_value=True)]
+        else:
+            return []
 
     def _expand_subscripts(self, text: str, state: _ExpansionState) -> list[CommandCall]:
         return [
@@ -5653,12 +5958,30 @@ class CommandExpander:
     def _assign_variable(self, name: str, value: _Argument, state: _ExpansionState) -> list[CommandCall]:
         """Assign a value, which the shell reads as math first when the variable holds `-i`, or zsh's `-F` or `-E`
         (checked in bash 3.2, 2026-12-01, and zsh 5.9, 2026-12-05). The value of `name=(...)` stands for the array's
-        words, which `_keep_array_values` reads one by one."""
-        number_texts = _list_value_texts(value) if state.reads_math(name) else []
-        calls = self._expand_value_math(number_texts, state)
+        words, which `_keep_array_values` reads one by one, so only another value is marked when it may hold text
+        the hook cannot know."""
+        reads_math = state.reads_math(name)
+        number_texts = _list_value_texts(value) if reads_math else []
+        checks_value = reads_math and value.count_known and name not in self._list_array_assignments()
+        unknown_calls = self._mark_unknown_values([value], state) if checks_value else []
+        calls = [*self._expand_math(number_texts, state, set()), *unknown_calls]
 
         state.assign(name, value)
         return calls
+
+    def _list_array_assignments(self) -> set[str]:
+        command = self._read_running_command()
+
+        return {array for array, _, _ in command.array_values} if command is not None else set()
+
+    def _read_running_command(self) -> SimpleCommand | None:
+        return self._running_commands[-1][0] if self._running_commands else None
+
+    def _read_running_words(self) -> list[Word]:
+        """The words of the running command as the line writes them, before the expander resolves them."""
+        command = self._read_running_command()
+
+        return command.words if command is not None else []
 
     def _expand_element_assignments(self, arguments: list[_Argument], state: _ExpansionState) -> list[CommandCall]:
         """The leading words that assign array elements, as `a[x]=1 b[y]=2`, each in turn: bash expands the
@@ -5674,19 +5997,20 @@ class CommandExpander:
                 name, value = _split_assigned_argument(argument)
                 given[name] = value
             else:
-                calls.extend(self._expand_element_assignment(element, given, state))
+                calls.extend(self._expand_element_assignment(element, argument.texts_known, given, state))
         return calls
 
     def _expand_element_assignment(
         self,
         element: tuple[str, str, str],
+        texts_known: bool,
         given: dict[str, _Argument],
         state: _ExpansionState,
     ) -> list[CommandCall]:
         """One element assignment, whose subscript reads the values the words before it gave, as `x=... a[x]=1` does
         (plan-parser-gaps 10, 2026-12-02)."""
         array, subscript, text = element
-        value = _Argument(text, False, DYNAMIC_PLACEHOLDER in text, text)
+        value = _Argument(text, False, DYNAMIC_PLACEHOLDER in text, text, texts_known=texts_known)
         reads_math = state.reads_math(array)
         read = [given[name] for name in _list_math_names(subscript) if name in given]
         number_texts = _list_value_texts(value) if reads_math else []
@@ -5694,8 +6018,9 @@ class CommandExpander:
         held_texts = _list_reread_texts(array, state)
         calls = self._expand_math([f"{array}[{subscript}]", *read_texts, *held_texts], state, {array})
 
+        calls.extend(self._mark_unknown_values([*read, *([value] if reads_math else [])], state))
         _add_element_value(state, array, value)
-        return [*calls, *self._expand_value_math(number_texts, state)]
+        return [*calls, *self._expand_math(number_texts, state, set())]
 
     def _expand_rerun_substitutions(self, text: str, state: _ExpansionState) -> list[CommandCall]:
         """Run the substitutions a text holds as the shell runs them when it reads the text again, each in a subshell,
@@ -5708,7 +6033,7 @@ class CommandExpander:
         return calls
 
     def _resolve_word(self, word: Word, state: _ExpansionState) -> _Argument:
-        text = self._substitute_variables(word.text, state, False)
+        text = self._substitute_variables(self._settle_deferred_parts(word, state), state, False)
 
         return _make_resolved_argument(text, word.quoted, word.unquoted_prefix)
 
@@ -5719,7 +6044,7 @@ class CommandExpander:
         if ASSIGNMENT_PATTERN.match(word.unquoted_prefix):
             return [self._resolve_word(word, state)]
         else:
-            substituted = self._substitute_variables(word.text, state, True)
+            substituted = self._substitute_variables(self._settle_deferred_parts(word, state), state, True)
             fields = [part for part in substituted.split(FIELD_BREAK) if _holds_field(part)]
             split_apart = len(fields) > 1 and SPLIT_VARIABLE_MARK in word.text
             arguments = [
@@ -5736,6 +6061,76 @@ class CommandExpander:
                 return arguments
             else:
                 return [_make_resolved_argument("", True, "")]
+
+    def _settle_deferred_parts(self, word: Word, state: _ExpansionState) -> str:
+        """The word's text with each part the lexer left to the expander marked a number when it is one and unknown
+        otherwise; a text whose marks no longer match its parts, as after a rewrite, leaves every part unknown."""
+        pieces = word.text.split(DEFERRED_PART)
+        counts_match = len(pieces) == len(word.deferred_parts) + 1
+        marks = [
+            self._mark_deferred_part(word.deferred_parts[index], state) if counts_match else UNKNOWN_MARK
+            for index in range(len(pieces) - 1)
+        ]
+
+        return pieces[0] + "".join(mark + piece for mark, piece in zip(marks, pieces[1:]))
+
+    def _mark_deferred_part(self, part: _DeferredPart, state: _ExpansionState) -> str:
+        if part.commands:
+            return NUMBER_PART if self._prints_numbers(part.commands, state) else UNKNOWN_MARK
+        else:
+            return _mark_parameter(part.parameter, state)
+
+    def _prints_numbers(self, commands: tuple[SimpleCommand, ...], state: _ExpansionState) -> bool:
+        """Whether a substitution prints only numbers: one pipe, in a substitution that defines no function, whose last
+        part runs a program `_prints_numbers_alone` accepts. A program that passes on or picks from what it reads,
+        such as `head`, `cut`, `tr`, `sed`, or `awk`, never counts, since each reads its options and operands its own
+        way on each computer; leaving them out refused no more lines of a week's commands (outside review, 2026-12-05;
+        plan-parser-math-values, 2026-12-06)."""
+        parts = [command for command in commands if command.has_content()]
+        pipe = _list_pipe(parts[-1]) if parts else []
+        defines_function = any(command.function_definition is not None for command in commands)
+        same_parts = all(first is second for first, second in zip(pipe, parts))
+        is_one_pipe = bool(pipe) and len(pipe) == len(parts) and same_parts
+        program = self._read_part_program(pipe[-1], state) if is_one_pipe and not defines_function else None
+
+        return program is not None and _prints_numbers_alone(*program)
+
+    def _read_part_program(self, part: SimpleCommand, state: _ExpansionState) -> tuple[str, list[_Argument]] | None:
+        """The program a part of a pipe runs and its words, when they can be read: a name or a file in a system
+        folder the line does not redefine, after settings of the locale only, writing its output to the pipe; None
+        otherwise."""
+        arguments = [argument for word in part.words for argument in self._resolve_part_word(word, state)]
+        settings = list(itertools.takewhile(_is_leading_assignment, arguments))
+        program = arguments[len(settings) :]
+        written = program[0].text if program else ""
+        name = os.path.basename(written) if os.path.dirname(written) in SYSTEM_PROGRAM_FOLDERS else written
+        sets_locale_only = all(LOCALE_SETTING_PATTERN.match(setting.text) for setting in settings)
+        is_plain = bool(program) and not program[0].dynamic and PATH_SEPARATOR not in name and sets_locale_only
+        is_redefined = self._is_redefined_program(written, state)
+        is_readable = is_plain and not part.in_background and not _changes_output(part) and not is_redefined
+
+        if is_readable:
+            return name, program[1:]
+        else:
+            return None
+
+    def _resolve_part_word(self, word: Word, state: _ExpansionState) -> list[_Argument]:
+        """A word of a part of a pipe as `_prints_numbers_alone` reads it. A variable whose every value is one of
+        texts the line gives, none of which starts with `-` or holds a blank or a glob, stands for an operand: one word
+        when quoted, and at most one when not, which an empty value removes, so it never takes an option's place."""
+        fields = self._resolve_fields(word, state)
+        reference = SINGLE_VARIABLE_PATTERN.fullmatch(word.text)
+        texts = _list_reference_texts(reference.group("name"), state) if reference is not None else None
+        is_plain = texts is not None and all(map(_is_plain_operand, texts))
+        is_resolved = len(fields) == 1 and not fields[0].dynamic and fields[0].count_known
+
+        if reference is None or is_resolved or not is_plain:
+            return fields
+        else:
+            quoted = reference.group("mark") == VARIABLE_MARK
+            stand_in = _Argument(PLAIN_OPERAND_STAND_IN, quoted, True, PLAIN_OPERAND_STAND_IN, count_known=quoted)
+
+            return [stand_in]
 
     def _substitute_variables(self, text: str, state: _ExpansionState, splits: bool) -> str:
         """The text with each variable's value in place and its parts known only when the line runs marked; with
@@ -5811,18 +6206,18 @@ class CommandExpander:
     def _is_redefined_program(self, name: str, state: _ExpansionState) -> bool:
         """Whether the shell may run something other than the program of the name, whose output the hook works out: a
         function or alias of the name, or, for a name that is neither a builtin nor a reserved word in both bash and
-        zsh, which then look it up nowhere, a file a search path or `hash` the line changes may find first
-        (plan-parser-gaps 2, 2026-12-02; the shared names checked in bash 3.2 and zsh 5.9, 2026-12-03)."""
+        zsh, which then look it up nowhere, a file a search path or `hash` the line changes may find first, or the
+        function the line defines for a program the search path does not find, zsh's `command_not_found_handler` or
+        the `command_not_found_handle` of bash 4 and later (plan-parser-gaps 2, 2026-12-02; the shared names checked
+        in bash 3.2 and zsh 5.9, 2026-12-03)."""
         is_alias = any(definition is not None for definition in state.aliases.get(name, ()))
         is_function = name in state.functions
         is_hashed = f"{HASHED_PROGRAM_PREFIX}{name}" in state.variables or HASHED_ANY_PROGRAM in state.variables
-        is_moved = (
-            PATH_SEPARATOR not in name
-            and name not in SHELL_BUILTIN_NAMES
-            and (_changes_search_path(state) or is_hashed)
-        )
+        is_lookup = PATH_SEPARATOR not in name and name not in SHELL_BUILTIN_NAMES
+        is_moved = is_lookup and (_changes_search_path(state) or is_hashed)
+        is_handled = is_lookup and not MISSING_PROGRAM_HANDLERS.isdisjoint(state.functions)
 
-        return is_alias or is_function or is_moved
+        return is_alias or is_function or is_moved or is_handled
 
     def _find_moved_program(self, name: _Argument, state: _ExpansionState) -> _Argument | None:
         """The file the shell runs for a program name when the line chose it: one `hash` gave the name, or the first
@@ -6178,8 +6573,9 @@ def decode_shell_word(raw: str) -> str:
 
 def restore_marks(text: str) -> str:
     restored = MARKED_VARIABLE_PATTERN.sub(_restore_marked_name, text)
+    unmarked = _remove_marks(restored, VALUE_KIND_MARKS)
 
-    return restored.replace(UNKNOWN_MARK, DYNAMIC_PLACEHOLDER).replace(TEMP_FILE_MARK, DYNAMIC_PLACEHOLDER)
+    return unmarked.replace(UNKNOWN_MARK, DYNAMIC_PLACEHOLDER).replace(TEMP_FILE_MARK, DYNAMIC_PLACEHOLDER)
 
 
 def _restore_marked_name(match: re.Match[str]) -> str:
@@ -6512,8 +6908,35 @@ def _make_hidden_argument() -> _Argument:
     return _Argument(DYNAMIC_PLACEHOLDER, False, True, DYNAMIC_PLACEHOLDER)
 
 
-def _make_attributed_argument(math_letters: frozenset[str]) -> _Argument:
-    return dataclasses.replace(_make_hidden_argument(), attributed=True, math_letters=math_letters)
+def _make_attributed_argument(math_letters: frozenset[str], shapes_text: bool) -> _Argument:
+    """The value of a name a declaration gave an attribute, known only when the line runs: a number for one that
+    reads its values as math, which keeps only the number, unless the declaration also gives zsh an output base or a
+    width, as `typeset -i 16 -R 2` gives `FF` for 255, and otherwise text the hook cannot know (checked in zsh 5.9,
+    2026-12-03)."""
+    is_number = bool(math_letters) and not shapes_text
+
+    return dataclasses.replace(
+        _make_hidden_argument(),
+        attributed=True,
+        math_letters=math_letters,
+        texts_known=is_number,
+        whole_number=is_number,
+    )
+
+
+def _make_declared_argument(
+    assigned: _Argument | None,
+    is_append: bool,
+    name: str,
+    state: _ExpansionState,
+) -> _Argument:
+    """The value a declaration the hook cannot follow gives a name, such as `local` outside a function, which bash
+    refuses and zsh takes: the value written or the one before, its texts known when theirs are, while an append
+    joins the two into text neither may hold."""
+    if is_append:
+        return _make_hidden_argument()
+    else:
+        return _make_unsure_argument(_read_variable(name, state), assigned)
 
 
 def _make_open_argument() -> _Argument:
@@ -6576,12 +6999,6 @@ def is_relative_path(path: str) -> bool:
     return not os.path.isabs(os.path.expanduser(path))
 
 
-def _mark_command_substitution(body: str) -> str:
-    """`mktemp` without a template of its own makes its file in the temporary folder, so that part of a word is known;
-    any other substitution's output is known only when it runs."""
-    return TEMP_FILE_MARK if MKTEMP_PATTERN.fullmatch(body) else UNKNOWN_MARK
-
-
 def _describe_temp_file(state: _ExpansionState) -> str:
     """The text a `$(mktemp)` stands for: the temporary folder the line or the environment sets, or `/tmp` without
     one, with a name known only when it runs."""
@@ -6601,7 +7018,9 @@ def _read_variable(name: str, state: _ExpansionState) -> _Argument | None:
     line declares a name reference (`declare -n`), an assignment through it may change any variable, so each is known
     only when the line runs. A secret-looking name is known only when the line runs wherever it is set, so no hook
     shows its value (plan-secret-mask-v2, 2026-12-01). `$_` is the last word of the command the shell ran before, as
-    the line sets it; the hook process's own `_` tells nothing of it."""
+    the line sets it; the hook process's own `_` tells nothing of it. Only the special variables bash and zsh both set
+    to a number whatever the environment holds count as numbers, since bash 3.2 takes `UID` and `GID` and zsh takes
+    `BASHPID` from the environment (checked in bash 3.2 and zsh 5.9, 2026-12-03)."""
     if NAME_REFERENCE_KEY in state.variables or is_secret_variable_name(name):
         return None
     elif name == LAST_ARGUMENT_NAME:
@@ -6612,6 +7031,8 @@ def _read_variable(name: str, state: _ExpansionState) -> _Argument | None:
         return _make_configured_argument(state.cwd)
     elif name == OLDPWD_VARIABLE:
         return None
+    elif name in NUMBER_VARIABLES:
+        return _make_number_argument()
     else:
         return _make_configured_argument(state.environment.get(name))
 
@@ -7089,8 +7510,11 @@ def _place_value(value: _Argument, splits: bool) -> str:
     `"$@"` keeps that mark on each word."""
     mark = DYNAMIC_PART_MARK if value.dynamic else ""
     forwarded = FORWARDED_MARK if value.forwarded else ""
+    number_part = MATH_NUMBER_PART if value.whole_number else NUMBER_PART
 
-    if splits:
+    if _is_number_value(value):
+        return f"{OPEN_COUNT_MARK if splits else ''}{forwarded}{number_part}"
+    elif splits:
         fields = FIELD_SEPARATOR_PATTERN.split(value.text)
         opens = value.dynamic or len(fields) > 1 or bool(GLOB_PATTERN.search(value.text))
         joined = FIELD_BREAK.join(forwarded + (_mark_hidden_field(field) if mark else field) for field in fields)
@@ -7512,12 +7936,481 @@ def _mark_hidden_field(field: str) -> str:
 
 
 def _make_resolved_argument(text: str, quoted: bool, unquoted_prefix: str) -> _Argument:
-    """A word as the shell gives it, known only when the line runs where a part of it is."""
+    """A word as the shell gives it, known only when the line runs where a part of it is; a number math gave stays
+    one only as the whole word or the whole value `name=` gives, not one `name+=` joins to the text before."""
     dynamic = DYNAMIC_PART_MARK in text or UNKNOWN_MARK in text
-    marks = (DYNAMIC_PART_MARK, ELEMENT_MARK, EMPTY_LIST_MARK, OPEN_COUNT_MARK, FORWARDED_MARK)
+    body = _remove_marks(text, WORD_PLACE_MARKS)
+    assignment = ASSIGNMENT_PATTERN.match(body)
+    value_start = assignment.end() if assignment and not assignment.group().endswith(APPEND_ASSIGNMENT) else 0
+    is_whole_math = body[value_start:] == MATH_NUMBER_PART
+    number_count = text.count(NUMBER_PART) + (1 if is_whole_math else 0)
+    all_numbers = DYNAMIC_PART_MARK not in text and text.count(UNKNOWN_MARK) == number_count
+    texts_known = dynamic and all_numbers and not NAMED_NUMBER_PATTERN.search(text) and not GLOB_PATTERN.search(text)
+    marks = (*WORD_PLACE_MARKS, *VALUE_KIND_MARKS)
     shown = _remove_marks(text, marks).replace(UNKNOWN_MARK, DYNAMIC_PLACEHOLDER)
 
-    return _Argument(shown, quoted, dynamic, unquoted_prefix, forwarded=FORWARDED_MARK in text)
+    return _Argument(
+        shown,
+        quoted,
+        dynamic,
+        unquoted_prefix,
+        forwarded=FORWARDED_MARK in text,
+        texts_known=texts_known,
+        whole_number=is_whole_math,
+    )
+
+
+def _list_match_patterns(words: list[Word]) -> list[str]:
+    """The pattern after each `=~` as the line writes it, up to the end of the `[[` or the `&&` or `||` after
+    it; the lexer reads its parentheses as words of their own, and the blanks it drops between them are characters
+    that match numbers anyway."""
+    starts = [index + 1 for index, word in enumerate(words) if word.text == MATCH_OPERATOR and not word.quoted]
+    patterns = [
+        list(itertools.takewhile(lambda word: word.text not in MATCH_PATTERN_ENDS, words[start:])) for start in starts
+    ]
+
+    return ["".join(word.source or word.text for word in pattern) for pattern in patterns]
+
+
+def _record_match_values(state: _ExpansionState, array: str, values: list[_Argument], first_index: int) -> None:
+    """Give an array the values a match sets, its first element at `first_index`, each keeping the value it held,
+    and a bash array's name, which reads its element 0, the first value."""
+    for offset, value in enumerate(values):
+        element = f"{array}{SUBSCRIPT_OPEN}{offset + first_index}{SUBSCRIPT_CLOSE}"
+
+        state.variables[element] = _keep_earlier_value(state.variables.get(element), value)
+        _add_element_value(state, array, value)
+    if first_index == BASH_ARRAY_START:
+        state.assign(array, _keep_earlier_value(_read_variable(array, state), values[0]))
+
+
+def _list_pipe(last: SimpleCommand) -> list[SimpleCommand]:
+    """The parts of the pipe a command ends, first to last."""
+    parts = [last]
+
+    while parts[0].piped_from is not None:
+        parts.insert(0, parts[0].piped_from)
+    return parts
+
+
+def _changes_output(part: SimpleCommand) -> bool:
+    """Whether a part sends its output elsewhere or joins its errors to it; reading its input, and sending its
+    errors to a file or closing them, leave its output as it is."""
+    return not all(map(_keeps_output, part.redirections))
+
+
+def _keeps_output(redirection: _FileRedirection) -> bool:
+    """Whether a redirection leaves the output as it is: reading the input, or sending the errors to a file, closing
+    them, or copying them to a descriptor other than the output, which `2>&1`, `2>&01`, and a descriptor only the
+    run knows may be."""
+    target = redirection.target.text
+    reads_input = redirection.operator in STANDARD_INPUT_OPERATORS and redirection.descriptor in INPUT_DESCRIPTORS
+    copies_elsewhere = target == CLOSED_DESCRIPTOR_TARGET or (
+        target.isascii() and target.isdigit() and target.lstrip(NUMBER_STAND_IN) != STANDARD_OUTPUT_DESCRIPTOR
+    )
+    leaves_output = redirection.operator != OUTPUT_COPY_OPERATOR or copies_elsewhere
+    moves_errors = redirection.descriptor == ERROR_DESCRIPTOR and redirection.operator in FILE_WRITE_OPERATORS
+
+    return reads_input or (moves_errors and leaves_output)
+
+
+def _prints_numbers_alone(name: str, words: list[_Argument]) -> bool:
+    """Whether a program prints only numbers whatever it reads: `wc` counting its input, `seq` without a format,
+    `date` with a format the Mac and GNU tools both print as numbers, `id` showing user or group numbers, `nproc`,
+    `echo` of numbers alone, and `printf` of numbers. The Mac's `seq` prints a million and more as `1e+06` and
+    small fractions as `1e-05`, whose `e` math may read as a name once a later step keeps it alone (checked on macOS,
+    2026-12-05; outside review, 2026-12-05), so only whole numbers below a million count, and the Mac's `sh` prints
+    `echo -n 5` as `-n 5`, whose `n` math reads as a name (live test, 2026-12-05)."""
+    if name == COUNT_PROGRAM:
+        parsed = _read_short_options(words, COUNT_LETTERS)
+
+        return parsed is not None and not parsed[1]
+    elif name == SEQUENCE_PROGRAM:
+        operands = [word for word in words if word.dynamic or word.text != SEQUENCE_WIDTH_OPTION]
+
+        return 0 < len(operands) <= 3 and all(map(_is_small_whole_number, operands))
+    elif name == DATE_PROGRAM:
+        formats = [word.text for word in words if word.text not in DATE_OPTIONS]
+        is_written = not any(word.dynamic for word in words)
+
+        return is_written and len(formats) == 1 and DATE_NUMBER_FORMAT_PATTERN.fullmatch(formats[0]) is not None
+    elif name == USER_ID_PROGRAM:
+        parsed = _read_short_options(words, USER_ID_LETTERS)
+        letters = set(parsed[0]) if parsed is not None else set()
+
+        return parsed is not None and not parsed[1] and bool(letters & USER_ID_NUMBER_LETTERS)
+    elif name == PROCESSOR_COUNT_PROGRAM:
+        return not words
+    elif name == ECHO_PROGRAM:
+        return all(map(_is_number_like, words))
+    elif name == PRINTF_PROGRAM:
+        return _prints_number_format(words)
+    else:
+        return False
+
+
+def _prints_number_format(words: list[_Argument]) -> bool:
+    """A format written in the line that prints only numbers, or prints only its words when each is a number. The
+    shells' `printf` reads the word after `--` as the format, and no other option is read here, so a format that may
+    start with `-` counts as none (outside review, 2026-12-05)."""
+    operands = words[1:] if words[:1] and not words[0].dynamic and words[0].text == OPTION_END else words
+    form = operands[0] if operands else None
+
+    if form is None or _may_be_option(form):
+        return False
+    else:
+        is_text_format = not form.dynamic and PRINTF_TEXT_FORMAT_PATTERN.fullmatch(form.text) is not None
+
+        return _is_number_format(form) or (is_text_format and all(map(_is_number_like, operands[1:])))
+
+
+def _is_number_format(form: _Argument) -> bool:
+    """Whether a `printf` format written in the line prints only numbers."""
+    return not form.dynamic and PRINTF_NUMBER_FORMAT_PATTERN.fullmatch(form.text) is not None
+
+
+def _is_plain_operand(text: str) -> bool:
+    """Whether a text stays one operand, or none when empty: not an option, and without a blank, a glob, or a part
+    only the run knows."""
+    has_unknown = DYNAMIC_PLACEHOLDER in text or MARK_CHARACTER_PATTERN.search(text) is not None
+    splits = FIELD_SEPARATOR_PATTERN.search(text) is not None or GLOB_PATTERN.search(text) is not None
+
+    return not text.startswith(OPTION_PREFIX) and not has_unknown and not splits
+
+
+def _read_short_options(
+    words: list[_Argument],
+    letters: frozenset[str],
+) -> tuple[list[str], list[_Argument]] | None:
+    """A program's option letters and its operands, when GNU tools and the Mac's read them alike: GNU tools read
+    options after operands too, until `--`, while the Mac's, and GNU's with `POSIXLY_CORRECT` set, read every word
+    from the first operand on as an operand (review, 2026-12-03). None when a word that may be an option comes after
+    an operand, holds a letter outside `letters`, or may become any number of words."""
+    options: list[str] = []
+    operands: list[_Argument] = []
+    ended = False
+
+    for word in words:
+        may_be_option = not ended and _may_be_option(word)
+        is_known_option = not word.dynamic and not word.text.startswith(OPTION_END) and set(word.text[1:]) <= letters
+
+        if (not word.count_known and word.text != PLAIN_OPERAND_STAND_IN) or (may_be_option and operands):
+            return None
+        elif not may_be_option:
+            operands.append(word)
+        elif word.text == OPTION_END:
+            ended = True
+        elif is_known_option:
+            options.extend(word.text[1:])
+        else:
+            return None
+    return options, operands
+
+
+def _may_be_option(word: _Argument) -> bool:
+    """Whether a word may start with `-` when the line runs; `-` alone names the input."""
+    starts_with_dash = word.text.startswith(OPTION_PREFIX) or word.text.startswith(DYNAMIC_PLACEHOLDER)
+
+    return word.text != STANDARD_INPUT_OPERAND and starts_with_dash
+
+
+def _is_number_text(text: str) -> bool:
+    """Whether a text is only numbers and blanks, a part of it the line does not know being a number; such text holds
+    no name, subscript, or substitution, so math that reads it again runs nothing (plan-parser-math-values
+    "먼저 정한 것", 2026-12-03)."""
+    return NUMBER_TEXT_PATTERN.fullmatch(text.replace(DYNAMIC_PLACEHOLDER, NUMBER_STAND_IN)) is not None
+
+
+def _is_small_whole_number(value: _Argument) -> bool:
+    """Whether every text a value may have is a whole number below a million either way, which `seq` prints in full
+    on the Mac and in GNU tools alike."""
+    is_known = not value.dynamic or value.texts_known
+
+    return is_known and all(map(_is_small_whole_number_text, (value.text, *value.reread_texts)))
+
+
+def _is_small_whole_number_text(text: str) -> bool:
+    return WHOLE_NUMBER_PATTERN.fullmatch(text) is not None and abs(int(text)) < SEQUENCE_PLAIN_LIMIT
+
+
+def _is_number_like(value: _Argument) -> bool:
+    """Whether every text a value may have is numbers, and so is every part of it: a number math gave is one only
+    whole, since zsh writes it as `Inf` or `1e-20`, whose first letter a slice leaves as a name
+    (outside review, 2026-12-05)."""
+    return _is_number_when_whole(value) and not value.whole_number
+
+
+def _is_number_when_whole(value: _Argument) -> bool:
+    """Whether every text a value may have is a number as a whole: its own text, a part only the run knows being a
+    number, and each text it may have instead."""
+    is_known = not value.dynamic or value.texts_known
+
+    return is_known and all(map(_is_number_text, (value.text, *value.reread_texts)))
+
+
+def _is_number_item(item: _Argument) -> bool:
+    """Whether each word a loop item stands for is a number: numbers, or a brace expansion of numbers."""
+    shown = NUMBER_BRACE_PATTERN.sub(NUMBER_STAND_IN, item.text)
+    has_unknown = DYNAMIC_PLACEHOLDER in shown and not item.texts_known
+
+    return not has_unknown and _is_number_text(shown)
+
+
+def _mark_parameter(inner: str, state: _ExpansionState) -> str:
+    """The mark for what a `${ }` gives: a number for a name or an element that holds one, kept by a default that is
+    a number too, a trim, an offset, which starts with a digit, a blank, `(`, or `$`, where zsh reads a letter as a
+    modifier giving a path or other text, as in `${x:a}` (checked in zsh 5.9, 2026-12-03), and `::=`, `:&`, `:/`,
+    `:^`, `:#`, `:|`, and `:*` as forms that assign or give other text (outside review, 2026-12-05), or a change
+    of case, or for a trim of known texts that
+    leaves numbers; a number math gave only as it is or with such a default, since cutting `Inf` or `16#FF` leaves a
+    name; and otherwise text the hook cannot know."""
+    form = PARAMETER_FORM_PATTERN.fullmatch(inner)
+    values = _list_parameter_values(form.group("name"), form.group("subscript"), state) if form is not None else []
+    rest = form.group("rest") if form is not None else ""
+    is_whole = any(value.whole_number for value in values)
+    takes_operand = any(pattern.fullmatch(rest) for pattern in (PARAMETER_DEFAULT_PATTERN, PARAMETER_ALTERNATE_PATTERN))
+
+    if form is None or not _keeps_numbers(rest, values, state) or (is_whole and rest and not takes_operand):
+        return UNKNOWN_MARK
+    elif is_whole or takes_operand:
+        return MATH_NUMBER_PART
+    else:
+        return NUMBER_PART
+
+
+def _list_parameter_values(name: str, subscript: str | None, state: _ExpansionState) -> list[_Argument]:
+    """The values a name, or one of its elements, may hold: a special parameter's number, the element a `=~` match
+    set, or any value the line gives the name or its elements."""
+    element = f"{name}{SUBSCRIPT_OPEN}{subscript}{SUBSCRIPT_CLOSE}" if subscript is not None else None
+
+    if name in NUMBER_PARAMETER_CHARACTERS:
+        return [_make_number_argument()]
+    elif element is not None and element in state.variables:
+        return [state.variables[element]]
+    else:
+        return _list_held_values(name, state)
+
+
+def _keeps_numbers(rest: str, values: list[_Argument], state: _ExpansionState) -> bool:
+    holds_numbers = all(map(_is_number_when_whole, values))
+    default = PARAMETER_DEFAULT_PATTERN.fullmatch(rest)
+    alternate = PARAMETER_ALTERNATE_PATTERN.fullmatch(rest)
+    trim = PARAMETER_TRIM_PATTERN.fullmatch(rest)
+
+    if not rest or PARAMETER_KEEPING_PATTERN.fullmatch(rest):
+        return holds_numbers
+    elif default is not None:
+        return holds_numbers and _is_number_operand(default.group("operand"), state)
+    elif alternate is not None:
+        return _is_number_operand(alternate.group("operand"), state)
+    elif trim is not None:
+        operator, pattern = trim.group("operator"), trim.group("pattern")
+
+        return holds_numbers or _keeps_leading_digits(operator, pattern) or _trims_to_numbers(values, operator, pattern)
+    else:
+        return False
+
+
+def _keeps_leading_digits(operator: str, pattern: str) -> bool:
+    """Whether a trim leaves only the digits a value starts with, whatever the value holds: `${n%%[!0123456789]*}`
+    removes everything from the first character that is not a digit, an invalid byte included, in bash and zsh alike
+    (checked in bash 3.2 and zsh 5.9, 2026-12-05). The hook takes only the digits written out, as a range such as
+    `0-9` follows the locale's order (bash manual, "Pattern Matching")."""
+    return operator == LONGEST_SUFFIX_TRIM and pattern == DIGIT_PREFIX_TRIM_PATTERN
+
+
+def _is_number_operand(operand: str, state: _ExpansionState) -> bool:
+    """Whether the word after a default's operator is a number: written as one, or a variable that holds one."""
+    unquoted = "".join(character for character in operand if character not in TEXT_QUOTE_CHARACTERS)
+    reference = PARAMETER_REFERENCE_PATTERN.fullmatch(unquoted)
+
+    if reference is not None:
+        name = reference.group("braced") or reference.group("bare")
+
+        return all(map(_is_number_when_whole, _list_held_values(name, state)))
+    else:
+        return LITERAL_GLOB_PATTERN.fullmatch(unquoted) is not None and _is_number_text(unquoted)
+
+
+def _trims_to_numbers(values: list[_Argument], operator: str, pattern: str) -> bool:
+    """Whether trimming each text a value may have, with a pattern written in the line, leaves numbers; a text
+    outside ASCII, which a shell may match by bytes, never does."""
+    known = [_list_known_texts(value) for value in values]
+    texts = [text for found in known for text in found or ()]
+    glob = _translate_trim_pattern(pattern)
+
+    if glob is None or not values or None in known or not all(map(str.isascii, texts)):
+        return False
+    else:
+        return all(_is_number_text(_trim_text(text, operator, glob)) for text in texts)
+
+
+def _translate_trim_pattern(pattern: str) -> re.Pattern[str] | None:
+    """The regular expression for a trim pattern bash and zsh read alike: `*`, `?`, plain characters, and bracket
+    sets of plain characters, digit ranges, and the digit and blank classes, which `!` or `^` may negate; None for
+    any other pattern, such as zsh's `(a|b)` and `<1-9>`, the forms `extglob` and `extendedglob` add, and a letter
+    range, which some locales read with capitals inside. Python's `fnmatch` reads `[^0-9]` as a set holding `^`
+    (review of the code, 2026-12-03)."""
+    if not pattern.isascii() or TRIM_PATTERN_PATTERN.fullmatch(pattern) is None:
+        return None
+    else:
+        return re.compile("".join(map(_translate_trim_token, TRIM_TOKEN_PATTERN.finditer(pattern))), re.DOTALL)
+
+
+def _translate_trim_token(token: re.Match[str]) -> str:
+    if token.group("wildcard"):
+        return GLOB_WILDCARD_EXPRESSIONS[token.group("wildcard")]
+    elif token.group("members") is not None:
+        members = "".join(map(_translate_set_member, TRIM_SET_MEMBER_PATTERN.finditer(token.group("members"))))
+
+        return f"[{'^' if token.group('negation') else ''}{members}]"
+    else:
+        return re.escape(token.group())
+
+
+def _translate_set_member(member: re.Match[str]) -> str:
+    """A bracket set member as a regular expression's: a digit range as written, a class as the characters it holds,
+    and a character escaped."""
+    if member.group("range"):
+        return member.group()
+    else:
+        return GLOB_CLASS_EXPRESSIONS.get(member.group(), re.escape(member.group()))
+
+
+def _list_known_texts(value: _Argument) -> tuple[str, ...] | None:
+    """The texts a value may have when the line knows each of them, other than numbers, which stay numbers."""
+    is_one_of = value.texts_known and value.text == DYNAMIC_PLACEHOLDER
+    has_unknown = any(DYNAMIC_PLACEHOLDER in text for text in value.reread_texts)
+
+    if not value.dynamic:
+        return (value.text,)
+    elif is_one_of and not has_unknown:
+        return value.reread_texts
+    else:
+        return None
+
+
+def _list_reference_texts(name: str, state: _ExpansionState) -> list[str] | None:
+    """Every text a variable may hold when each of its values is one the line gives, or None when the run may give
+    it any text."""
+    texts = [_list_known_texts(value) for value in _list_held_values(name, state)]
+    is_known = bool(texts) and all(found is not None for found in texts)
+
+    return [text for found in texts if found is not None for text in found] if is_known else None
+
+
+def _trim_text(text: str, operator: str, glob: re.Pattern[str]) -> str:
+    """A text without the shortest or longest start or end the pattern matches, or the whole text when none does."""
+    cuts = list(range(len(text) + 1))
+
+    if operator in PREFIX_TRIMS:
+        order = cuts if operator == SHORT_PREFIX_TRIM else cuts[::-1]
+
+        return next((text[cut:] for cut in order if glob.fullmatch(text[:cut])), text)
+    else:
+        order = cuts[::-1] if operator == SHORT_SUFFIX_TRIM else cuts
+
+        return next((text[:cut] for cut in order if glob.fullmatch(text[cut:])), text)
+
+
+def _list_match_classes(source: str) -> list[bool] | None:
+    """For a `=~` pattern as the line writes it, whether the whole match and each group, in order, match only numbers
+    and blanks; None for a pattern that holds a part only the run knows."""
+    tokens = _split_pattern(source)
+    groups: list[set[str] | None] = [set()]
+    open_groups = [0]
+
+    if tokens is None:
+        return None
+    else:
+        for kind, characters in tokens:
+            if kind == GROUP_START:
+                groups.append(set())
+                open_groups.append(len(groups) - 1)
+            elif kind == GROUP_END and len(open_groups) > 1:
+                open_groups.pop()
+            else:
+                for group in open_groups:
+                    matched = groups[group]
+
+                    groups[group] = None if matched is None or characters is None else matched | characters
+        return [group is not None and all(map(_is_number_text, group)) for group in groups]
+
+
+def _split_pattern(source: str) -> list[tuple[str, frozenset[str] | None]] | None:
+    """The parts of an extended regular expression as the line writes it: each group's start and end, and the
+    characters each other part may match, None for any; a quoted or escaped character matches itself, and quantifiers
+    and anchors match none. None for a pattern that holds an expansion."""
+    tokens: list[tuple[str, frozenset[str] | None]] = []
+    index = 0
+
+    while index < len(source):
+        character = source[index]
+        quantifier = REGEX_QUANTIFIER_PATTERN.match(source, index)
+        end = _find_quote_end(source, index)
+
+        if REGEX_EXPANSION_PATTERN.match(source, index) or end < 0:
+            return None
+        elif end > index:
+            tokens.append(("", frozenset(source[index + 1 : end])))
+            index = end + 1
+        elif character == "\\":
+            tokens.append(("", frozenset(source[index + 1 : index + 2])))
+            index += 2
+        elif character == SUBSCRIPT_OPEN:
+            index, characters = _read_bracket_set(source, index + 1)
+
+            tokens.append(("", characters))
+        elif character in (GROUP_START, GROUP_END):
+            tokens.append((character, frozenset()))
+            index += 1
+        elif quantifier is not None:
+            index = quantifier.end()
+        else:
+            tokens.append(("", None if character == REGEX_ANY_CHARACTER else frozenset(character) - REGEX_ANCHORS))
+            index += 1
+    return tokens
+
+
+def _find_quote_end(source: str, index: int) -> int:
+    """Where the quoted part starting at `index` ends; `index` itself when none starts there, and -1 for a quote
+    without its end or a double-quoted part that expands something."""
+    quote = source[index]
+    end = source.find(quote, index + 1) if quote in TEXT_QUOTE_CHARACTERS else index
+    expands = quote == DOUBLE_QUOTE and bool(DOUBLE_QUOTE_EXPANSION_CHARACTERS & set(source[index:end]))
+
+    return -1 if expands else end
+
+
+def _read_bracket_set(source: str, index: int) -> tuple[int, frozenset[str] | None]:
+    """The characters a bracket set matches and where it ends: digit ranges, characters, and the digit and blank
+    classes; None for a negated set or any other range or class, which may match a name's letters."""
+    negated = source.startswith(REGEX_NEGATION, index)
+    start = index + len(REGEX_NEGATION) if negated else index
+    characters: set[str] = set()
+    is_known = not negated
+    position = start
+
+    while position < len(source) and (source[position] != SUBSCRIPT_CLOSE or position == start):
+        named = REGEX_CLASS_PATTERN.match(source, position)
+        low, dash, high = (
+            source[position : position + 1],
+            source[position + 1 : position + 2],
+            source[position + 2 : position + 3],
+        )
+
+        if named is not None:
+            characters |= set(REGEX_CLASS_CHARACTERS.get(named.group("name"), ""))
+            is_known = is_known and named.group("name") in REGEX_CLASS_CHARACTERS
+            position = named.end()
+        elif dash == REGEX_RANGE and high not in ("", SUBSCRIPT_CLOSE):
+            characters |= set(DIGITS[DIGITS.find(low) : DIGITS.find(high) + 1])
+            is_known = is_known and low in DIGITS and high in DIGITS
+            position += 3
+        else:
+            characters.add(low)
+            position += 1
+    return position + 1, frozenset(characters) if is_known else None
 
 
 def _mark_count_unknown(argument: _Argument) -> _Argument:
@@ -7570,7 +8463,7 @@ def _read_print_options(words: list[str]) -> tuple[list[_OptionValue], int]:
 def _read_option_values(
     words: list[str],
     value_letters: frozenset[str],
-    option_letters: frozenset[str],
+    option_letters: frozenset[str] | None = None,
 ) -> tuple[list[_OptionValue], int]:
     """Each option a builtin's words give that takes a value, joined to the letter or in the next word, as in
     `-nv name` and `-vname`, and the position where the operands start: after `--`, at the first word that is not
@@ -7586,7 +8479,7 @@ def _read_option_values(
         is_attached = letter_index is not None and letter_index + 1 < len(letters)
         value_word_index = index if is_attached else index + 1
 
-        if not set(flags) <= option_letters:
+        if option_letters is not None and not set(flags) <= option_letters:
             break
         elif letter_index is not None and value_word_index < len(words):
             text = letters[letter_index + 1 :] if is_attached else words[value_word_index]
@@ -7698,11 +8591,14 @@ def _is_wrapper_option(text: str, bare_option: str) -> bool:
 
 
 def _find_parameter_math(inner: str) -> list[str]:
-    """The parts of a `${ }` the shell reads as math: an element's subscript, an offset and a length after `:`, and
+    """The parts of a `${ }` the shell reads as math: an element's subscript, an offset and a length after `:`,
     the name an indirect `${!name}` reads a name from, whose subscript bash expands in turn (checked in bash 3.2
-    and 5.2, 2026-12-01)."""
+    and 5.2, 2026-12-01), the arguments zsh's `l`, `r`, and `I` flags take, and the name whose value zsh's `#` flag
+    reads as math and its `P` flag as a name, whose subscript it reads as math (checked in zsh 5.9, 2026-12-03)."""
     flags = PARAMETER_FLAGS_PATTERN.match(inner)
     rest = inner[flags.end() :] if flags else inner
+    letters, flag_texts = _read_flags(flags.group("flags")) if flags else ("", [])
+    reads_value = bool(ZSH_VALUE_MATH_FLAGS.intersection(letters))
     head = PARAMETER_HEAD_PATTERN.match(rest)
     name_end = head.end() if head else 0
     has_subscript = rest.startswith(SUBSCRIPT_OPEN, name_end)
@@ -7713,10 +8609,43 @@ def _find_parameter_math(inner: str) -> list[str]:
     is_indirect = head is not None and head.group("prefix") == INDIRECT_PREFIX and not lists_names
     has_offset = after.startswith(PARAMETER_OFFSET_SEPARATOR) and after[1:2] not in PARAMETER_DEFAULT_OPERATORS
     subscripts = [subscript] if subscript and subscript not in LIST_SUBSCRIPTS else []
-    indirect_names = [head.group("name")] if head is not None and is_indirect else []
+    indirect_names = [head.group("name")] if head is not None and (is_indirect or reads_value) else []
     offsets = [after[len(PARAMETER_OFFSET_SEPARATOR) :]] if has_offset else []
 
-    return [*subscripts, *indirect_names, *offsets]
+    return [*subscripts, *indirect_names, *offsets, *flag_texts]
+
+
+def _read_flags(flags: str) -> tuple[str, list[str]]:
+    """The letters of zsh's flags, and the arguments they read as math: the width `l` and `r` pad to, before the
+    texts they pad with, and the match `I` picks, each between a delimiter and its pair, or the same character
+    again."""
+    letters: list[str] = []
+    texts: list[str] = []
+    index = 0
+
+    while index < len(flags):
+        flag = flags[index]
+        opening = flags[index + 1 : index + 2]
+
+        index += 1
+        letters.append(flag)
+        if flag in ZSH_ARGUMENT_FLAGS:
+            argument, index = _read_flag_argument(flags, index)
+
+            texts.extend([argument] if flag in ZSH_MATH_FLAGS else [])
+        while flag in ZSH_PADDING_FLAGS and opening and flags.startswith(opening, index):
+            _, index = _read_flag_argument(flags, index)
+    return "".join(letters), texts
+
+
+def _read_flag_argument(flags: str, start: int) -> tuple[str, int]:
+    """A flag's argument from its opening delimiter, and the position after the one that closes it."""
+    opening = flags[start : start + 1]
+    closing = ZSH_FLAG_DELIMITER_PAIRS.get(opening, opening)
+    end = flags.find(closing, start + 1) if opening else -1
+    stop = end if end >= 0 else len(flags)
+
+    return flags[start + 1 : stop], stop + 1
 
 
 def _find_reexpanded_names(inner: str) -> list[str]:
@@ -7731,43 +8660,160 @@ def _find_reexpanded_names(inner: str) -> list[str]:
 
 
 def _list_math_words(words: list[str]) -> list[str]:
-    """The words a command reads as math: `let`'s words, the numbers `[[` compares, and the names with a subscript
-    that `[[ -v`, `[ -v`, `read`, `getopts`, `printf -v`, zsh's `print -v`, and the declarations other than
-    `readonly` set or test, whose subscript the shell expands. `[` and `test` compare numbers without math, and
-    `mapfile`, `readonly`, and `unset` leave a subscript as written (checked in bash 3.2 and 5.2 and zsh 5.9,
-    2026-12-01)."""
+    """The words a command reads as math: `let`'s words, the numbers `[[` compares, the word after `-t` in `[[`, `[`,
+    and `test` in zsh, and the names with a subscript that `[[ -v`, `[ -v`, `read`, `getopts`, `printf -v`,
+    `print -v`, `unset`, and the declarations other than `readonly` set or test, whose subscript the shell expands.
+    `[` and `test` compare numbers without math, and `mapfile` and `readonly` leave a subscript as written (checked in
+    bash 3.2 and 5.2 and zsh 5.9, 2026-12-01; `unset` and `print -v` with the array set, and `-t`, 2026-12-03). A
+    builtin that sets names has every word read here, an option's value included, since a subscript written in the
+    line is read wherever the builtin may take it as a name, while `_find_name_word_indexes` gives only the places a
+    name goes, for words known only when the line runs."""
     name = os.path.basename(words[0])
+    indexed = [words[index] for index in _find_math_word_indexes(words)]
 
-    if name == LET_NAME:
-        return words[1:]
-    elif name == CONDITIONAL_OPEN:
-        return [*_list_compared_numbers(words[1:]), *_list_tested_names(words)]
+    if name == CONDITIONAL_OPEN:
+        sides = [*_list_compared_sides(words), *_list_terminal_operands(words)]
+
+        return [*_join_sides(words, sides), *_list_tested_names(words)]
     elif name in TEST_NAMES:
-        return _list_tested_names(words)
+        return [*_list_tested_names(words), *_join_sides(words, _list_terminal_operands(words))]
     elif name in SUBSCRIPTED_NAME_SETTERS:
         return _list_subscripted_names(words[1:])
     elif name in FORMAT_PRINT_NAMES:
-        return _list_subscripted_names(_list_print_variables(words))
+        return [*_list_subscripted_names(_list_print_variables(words)), *indexed]
+    else:
+        return indexed
+
+
+def _find_math_word_indexes(words: list[str]) -> list[int]:
+    """The positions of the words a command reads whole as math, whose value the shell reads again: `let`'s words,
+    the sides `[[` compares as numbers, and in zsh the word after `-t` in `[[`, `[`, and `test`, the count
+    `shift`, `return`, `exit`, `break`, `continue`, and `repeat` take, also after `--`, the values of `read -t`
+    and `read -k`, which zsh takes as a name when they are not digits, and the words a `printf` or `print -f` format
+    shows as numbers (checked in bash 3.2 and zsh 5.9, 2026-12-03)."""
+    name = os.path.basename(words[0]) if words else ""
+    operands = [index for index in range(1, len(words)) if words[index] != SHIFT_ARRAY_OPTION or name != SHIFT_NAME]
+    counted = operands[1:] if operands and words[operands[0]] == OPTION_END else operands
+
+    if name == LET_NAME:
+        return list(range(1, len(words)))
+    elif name == CONDITIONAL_OPEN:
+        sides = [*_list_compared_sides(words), *_list_terminal_operands(words)]
+
+        return [index for side in sides for index in side]
+    elif name in TEST_NAMES:
+        return [index for side in _list_terminal_operands(words) for index in side]
+    elif name in ZSH_MATH_OPERAND_NAMES:
+        return counted[:1]
+    elif name == READ_NAME:
+        values = _read_option_values(words, READ_VALUE_LETTERS)[0]
+
+        return [value.position for value in values if value.letter in READ_MATH_LETTERS]
+    elif name in FORMAT_PRINT_NAMES:
+        return _find_formatted_number_indexes(words)
     else:
         return []
 
 
-def _list_compared_numbers(words: list[str]) -> list[str]:
-    """The operands `[[` compares as numbers: the words on each side of `-eq` and its kin, up to the `&&`, `||`,
-    `!`, or parenthesis around them, joined, since `[[` does not split a value at blanks as the hook reads it."""
+def _list_compared_sides(words: list[str]) -> list[list[int]]:
+    """The positions of the words on each side of `-eq` and its kin in `[[`, up to the `&&`, `||`, `!`, or
+    parenthesis around them."""
     clauses = [
-        list(group)
-        for is_separator, group in itertools.groupby(words, CONDITION_SEPARATORS.__contains__)
+        [index for index, _ in group]
+        for is_separator, group in itertools.groupby(
+            enumerate(words[1:], 1),
+            lambda pair: pair[1] in CONDITION_SEPARATORS,
+        )
         if not is_separator
     ]
+    operators = [[index for index in clause if words[index] in ARITHMETIC_TEST_OPERATORS] for clause in clauses]
 
-    return [" ".join(side) for clause in clauses for side in _split_comparison(clause)]
+    return [
+        side
+        for clause, found in zip(clauses, operators)
+        if found
+        for side in (clause[: clause.index(found[0])], clause[clause.index(found[0]) + 1 :])
+    ]
 
 
-def _split_comparison(clause: list[str]) -> list[list[str]]:
-    operators = [index for index, word in enumerate(clause) if word in ARITHMETIC_TEST_OPERATORS]
+def _list_terminal_operands(words: list[str]) -> list[list[int]]:
+    """The positions of the words after each `-t` in `[[`, `[`, and `test`, up to the next `&&`, `||`, `-a`, `-o`,
+    `!`, parenthesis, or closing bracket, which zsh reads as math for the number of the descriptor it tests and bash
+    as plain digits (checked in zsh 5.9 and bash 3.2, 2026-12-03)."""
+    separators = CONDITION_SEPARATORS if os.path.basename(words[0]) == CONDITIONAL_OPEN else TEST_SEPARATORS
+    starts = [index + 1 for index, word in enumerate(words) if word == TERMINAL_TEST_OPTION]
+    sides = [
+        list(itertools.takewhile(lambda index: words[index] not in separators, range(start, len(words))))
+        for start in starts
+    ]
 
-    return [clause[: operators[0]], clause[operators[0] + 1 :]] if operators else []
+    return [side for side in sides if side]
+
+
+def _join_sides(words: list[str], sides: list[list[int]]) -> list[str]:
+    """The words of each side joined, since neither `[[` nor zsh splits a value at blanks as the hook reads it."""
+    return [" ".join(words[index] for index in side) for side in sides]
+
+
+def _find_name_word_indexes(words: list[str]) -> list[int]:
+    """The positions of the words a builtin takes as names to set or test, whose subscript the shell reads as math:
+    the operands of declarations, `export`, and `unset`, `getopts`' name, the names `read` fills and the array
+    `read -a` fills, and the word after `-v` in `printf`, `print`, and a test (checked in bash 3.2 and zsh 5.9,
+    2026-12-03)."""
+    name = os.path.basename(words[0]) if words else ""
+    operands = [index for index in range(1, len(words)) if not _is_shell_option(words[index])]
+
+    if name == GETOPTS_NAME:
+        return operands[1:2]
+    elif name == READ_NAME:
+        values, start = _read_option_values(words, READ_VALUE_LETTERS)
+
+        return [*(value.position for value in values if value.letter == READ_ARRAY_LETTER), *range(start, len(words))]
+    elif name in SUBSCRIPTED_NAME_SETTERS:
+        return operands
+    elif name in FORMAT_PRINT_NAMES:
+        return [value.position for value in _read_print_options(words)[0] if value.letter == VARIABLE_LETTER]
+    elif name in VARIABLE_OPTION_COMMANDS:
+        return [index + 1 for index in range(1, len(words) - 1) if words[index] == VARIABLE_OPTION]
+    else:
+        return []
+
+
+def _find_formatted_number_indexes(words: list[str]) -> list[int]:
+    """The positions of the words a `printf` or `print -f` format shows as numbers, or gives as a width or a
+    precision, which zsh reads as math, or names a variable for `%n` to set, the format starting again for words left
+    over; every word after a format only the run knows or one that picks words by position, as `%1$d` does, and,
+    for `print`, after a word only the run knows where an option may be, since it may give `-f` (checked in zsh
+    5.9, 2026-12-03)."""
+    values, start = _read_print_options(words)
+    formats = _list_print_formats(values)
+    is_print = os.path.basename(words[0]) == PRINT_NAME
+    first_operand = words[start] if start < len(words) else ""
+    may_be_option = DYNAMIC_PLACEHOLDER in first_operand and words[start - 1 : start] != [OPTION_END]
+    form = (formats[-1:] or [""])[0] if is_print else first_operand
+    conversions = [
+        conversion
+        for conversion in PRINTF_CONVERSION_PATTERN.finditer(form)
+        if conversion.group("kind") != PRINTF_OWN_TEXT
+    ]
+    slots = [
+        is_math
+        for conversion in conversions
+        for is_math in (
+            *([True] if conversion.group("width").startswith(PRINTF_SIZE_FROM_ARGUMENT) else []),
+            *([True] if (conversion.group("precision") or "").startswith(PRINTF_SIZE_FROM_ARGUMENT) else []),
+            conversion.group("kind") in PRINTF_MATH_CONVERSIONS,
+        )
+    ]
+    picks_by_position = any(PRINTF_POSITION_MARK in conversion.group() for conversion in conversions)
+    arguments = range(start if is_print else start + 1, len(words))
+
+    if DYNAMIC_PLACEHOLDER in form or (picks_by_position and any(slots)):
+        return list(arguments)
+    elif is_print and may_be_option:
+        return list(range(start if form else start + 1, len(words)))
+    else:
+        return [index for count, index in enumerate(arguments) if slots and slots[count % len(slots)]]
 
 
 def _list_tested_names(words: list[str]) -> list[str]:
@@ -7798,6 +8844,21 @@ def _list_read_values(words: list[str], stdin_texts: list[_Argument]) -> list[st
         return [text for argument in stdin_texts for text in _list_value_texts(argument)]
 
 
+def _list_read_sources(arguments: list[_Argument], stdin_texts: list[_Argument], given: _Argument) -> list[_Argument]:
+    """The values a reading builtin may give its variables: a loop's words after `in`, the input of `read` and
+    `mapfile`, and otherwise the value the hook works out, as for what `printf -v name` prints; text only the run
+    knows for the positional words a loop without `in` takes and the input a line does not give."""
+    words = [argument.text for argument in arguments]
+    name = os.path.basename(words[0])
+
+    if name in LOOP_KEYWORDS:
+        return arguments[3:] if IN_WORD in words[2:3] else [_make_hidden_argument()]
+    elif name in INPUT_READER_NAMES:
+        return stdin_texts or [_make_hidden_argument()]
+    else:
+        return [given]
+
+
 def _has_expansion(text: str) -> bool:
     return any(start in text for start in EXPANSION_STARTS)
 
@@ -7812,8 +8873,11 @@ def _remove_quote_level(text: str) -> str:
 
 
 def _list_math_names(text: str) -> list[str]:
-    """The names math reads, outside command substitutions and leaving out a name it assigns, as `x` in `x=1`."""
-    return MATH_NAME_PATTERN.findall(_remove_command_substitutions(text))
+    """The names math reads, outside command substitutions and leaving out a name it assigns, as `x` in `x=1`, and a
+    name whose leading digits alone the text keeps, as `${n%%[!0123456789]*}` does, which gives math only digits."""
+    kept = DIGIT_PREFIX_PARAMETER_PATTERN.sub(NUMBER_STAND_IN, _remove_command_substitutions(text))
+
+    return MATH_NAME_PATTERN.findall(kept)
 
 
 def _list_math_assigned_names(text: str) -> list[str]:
@@ -7824,14 +8888,11 @@ def _list_math_assigned_names(text: str) -> list[str]:
     return [next(name for name in match.groups() if name) for match in matches]
 
 
-def _forget_names(names: list[str], state: _ExpansionState) -> None:
+def _assign_math_numbers(names: list[str], state: _ExpansionState) -> None:
+    """The names math assigns hold the numbers it gives them, or what they held before where the line skips the
+    assignment, as `(( 0 && (x=1) ))` and `(( 1 ? 2 : (x=1) ))` do (checked in bash 3.2 and zsh 5.9, 2026-12-03)."""
     for name in names:
-        state.assign(name, _make_hidden_argument())
-
-
-def _mark_names_unsure(names: list[str], state: _ExpansionState) -> None:
-    for name in names:
-        state.assign(name, _keep_earlier_value(_read_variable(name, state), _make_hidden_argument()))
+        state.assign(name, _make_unsure_argument(*_list_held_values(name, state), _make_math_number_argument()))
 
 
 def _remove_command_substitutions(text: str) -> str:
@@ -7969,6 +9030,17 @@ def _add_element_value(state: _ExpansionState, array: str, value: _Argument) -> 
     state.variables[key] = _make_unsure_argument(state.variables.get(key), value)
 
 
+def _list_held_values(name: str, state: _ExpansionState) -> list[_Argument]:
+    """The values a name may hold, with those the line gives its array's elements; once the line declares a name
+    reference, an assignment through it may give any name a value only the run knows."""
+    if NAME_REFERENCE_KEY in state.variables:
+        return [_make_hidden_argument()]
+    else:
+        values = [_read_variable(name, state), state.variables.get(f"{name}{ELEMENT_VALUES_SUFFIX}")]
+
+        return [value for value in values if value is not None]
+
+
 def _is_leading_assignment(argument: _Argument) -> bool:
     is_element = _split_element_assignment(argument.text) is not None
 
@@ -7985,8 +9057,15 @@ def _read_given_value(arguments: list[_Argument]) -> _Argument:
     if name in LOOP_KEYWORDS and IN_WORD in words[2:3]:
         items = arguments[3:]
         texts = tuple(sorted({item.text for item in items if not item.dynamic}))
+        is_known = all((item.count_known or _is_number_item(item)) and not _holds_unknown_text(item) for item in items)
+        is_whole = any(item.whole_number for item in items)
 
-        return dataclasses.replace(_make_hidden_argument(), reread_texts=texts)
+        return dataclasses.replace(
+            _make_hidden_argument(),
+            reread_texts=texts,
+            texts_known=is_known,
+            whole_number=is_whole,
+        )
     elif name in FORMAT_PRINT_NAMES and _list_print_variables(words):
         return _read_print_value(arguments)
     else:
@@ -8071,14 +9150,19 @@ def _keep_earlier_value(earlier: _Argument | None, given: _Argument) -> _Argumen
 
 
 def _read_print_value(arguments: list[_Argument]) -> _Argument:
-    """The value `printf -v name` or zsh's `print -v name` gives: its output when the hook can work it out, and
-    otherwise a value only the run knows."""
+    """The value `printf -v name` or zsh's `print -v name` gives: its output when the hook can work it out, a number
+    for a `printf` format of numbers only, and otherwise a value only the run knows."""
     words = [argument.text for argument in arguments]
     values, start = _read_print_options(words)
     is_print = os.path.basename(words[0]) == PRINT_NAME
     output = _read_print_output(arguments, values, start) if is_print else _format_printf_operands(arguments[start:])
 
-    return _make_hidden_argument() if output.dynamic else _make_literal_argument(output.text)
+    if not output.dynamic:
+        return _make_literal_argument(output.text)
+    elif not is_print and any(map(_is_number_format, arguments[start : start + 1])):
+        return _make_number_argument()
+    else:
+        return _make_hidden_argument()
 
 
 def _read_print_output(arguments: list[_Argument], values: list[_OptionValue], start: int) -> _Argument:
@@ -8118,17 +9202,6 @@ def _list_print_letters(words: list[str], values: list[_OptionValue], start: int
     return flags | {value.letter for value in values}
 
 
-def _hides_printed_value(arguments: list[_Argument]) -> bool:
-    """Whether `printf -v` or `print -v` gives a value the hook cannot work out even with each word known, such as
-    one a `\\x24` escape, `%b`, or `%d` makes, which the shell reads as math when the variable holds `-i`
-    (checked in bash 3.2 and zsh 5.9, 2026-12-05); such a format hides the value also beside a word only the run
-    knows (review of the code, 2026-12-05)."""
-    is_format_print = os.path.basename(arguments[0].text) in FORMAT_PRINT_NAMES
-    written = [dataclasses.replace(argument, dynamic=False) for argument in arguments]
-
-    return is_format_print and _read_print_value(written).dynamic
-
-
 def _changes_search_path(state: _ExpansionState) -> bool:
     names = (SEARCH_PATH_VARIABLE, SEARCH_PATH_ARRAY)
 
@@ -8161,14 +9234,42 @@ def _list_all_value_texts(values: Iterable[_Argument]) -> list[str]:
 def _make_unsure_argument(*values: _Argument | None) -> _Argument:
     """A value known only when the line runs, which may have the texts of any of the given values."""
     texts = set(_list_all_value_texts(value for value in values if value is not None))
+    texts_known = not any(value is not None and _holds_unknown_text(value) for value in values)
+    whole_number = any(value is not None and value.whole_number for value in values)
 
-    return dataclasses.replace(_make_hidden_argument(), reread_texts=tuple(sorted(texts)))
+    return dataclasses.replace(
+        _make_hidden_argument(),
+        reread_texts=tuple(sorted(texts)),
+        texts_known=texts_known,
+        whole_number=whole_number,
+    )
 
 
 def _give_word_texts(own: _Argument, values: list[_Argument]) -> _Argument:
     """The value `name=(...)` gives the name itself, known only when the line runs, as `$name` reads the first word
-    in bash and all of them in zsh, so its texts are those of the words."""
-    return dataclasses.replace(own, reread_texts=_make_unsure_argument(*values).reread_texts)
+    in bash and all of them in zsh, so its texts are those of the words and known when theirs are."""
+    merged = _make_unsure_argument(*values)
+
+    return dataclasses.replace(own, reread_texts=merged.reread_texts, texts_known=merged.texts_known)
+
+
+def _make_number_argument() -> _Argument:
+    return dataclasses.replace(_make_hidden_argument(), texts_known=True)
+
+
+def _make_math_number_argument() -> _Argument:
+    return dataclasses.replace(_make_number_argument(), whole_number=True)
+
+
+def _is_number_value(value: _Argument) -> bool:
+    return value.dynamic and _is_number_when_whole(value)
+
+
+def _holds_unknown_text(value: _Argument) -> bool:
+    """Whether a value may hold text the hook cannot know: one known only when the line runs whose texts are neither
+    numbers nor ones the line gives it, which the shell runs the substitutions of when it reads it again as math
+    (plan-parser-gaps 8, 2026-12-02)."""
+    return value.dynamic and not value.texts_known
 
 
 def _record_last_word(arguments: list[_Argument], state: _ExpansionState) -> None:
@@ -8235,6 +9336,11 @@ def _read_declaration_letters(words: list[str], prefixes: str = DECLARATION_OPTI
         if _is_shell_option(word) and word != OPTION_END and word[0] in prefixes
         for letter in word[1:]
     }
+
+
+def _gives_text_shape(word: str) -> bool:
+    """Whether a declaration's word gives zsh an output base or a width, as `16` in `-i 16`, `-i16`, or `-R2`."""
+    return word.isdigit() or (_is_shell_option(word) and any(character.isdigit() for character in word))
 
 
 def _reads_math(value: _Argument | None) -> bool:

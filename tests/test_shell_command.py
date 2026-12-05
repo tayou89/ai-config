@@ -17,6 +17,7 @@ from __future__ import annotations
 import dataclasses
 import json
 import os
+import re
 import shlex
 import subprocess
 import sys
@@ -42,10 +43,14 @@ if str(SCRIPTS_DIRECTORY) not in sys.path:
     sys.path.insert(0, str(SCRIPTS_DIRECTORY))
 
 from shell_command import (  # noqa: E402
+    COUNT_LETTERS,
+    DATE_NUMBER_CONVERSIONS,
+    DATE_OPTIONS,
     DYNAMIC_PLACEHOLDER,
     MAX_SCRIPT_BYTES,
     MAX_SYNTAX_CHECKS,
     SYNTAX_CHECK_SECONDS,
+    USER_ID_NUMBER_LETTERS,
     CommandExpander,
     ExpansionLimitError,
     GhAliasReadError,
@@ -71,6 +76,14 @@ NESTING_READ_LIMIT = 2 * NESTING_DEPTH
 VALUE_CHAIN_LENGTH = 10
 TEMP_FOLDER = os.environ.get("TMPDIR", "/tmp").rstrip("/")
 GH_ALIAS_LIST_TEXT = "co: pr checkout\nml: |-\n    pr\n    merge\nq: 'pr view'\n"
+HOSTILE_INPUT = "a[$(mark)]\n*\n\u0663 \u06f1 \u0967 \uff11\nInf 1e+06\n"
+PLAIN_NUMBER_OUTPUT_PATTERN = re.compile(rb"[0-9 \t\n.+/:,-]*")
+UTF8_LOCALE_KEYS = frozenset({"c.utf8", "en_us.utf8"})
+PLAIN_LOCALE = "C"
+TOOL_RUN_SECONDS = 10
+DATE_FLAG_SAMPLES = ("", "-", "_", "0")
+SEQUENCE_SAMPLES = ("seq 5", "seq -w 1 99999 999999", "seq -5 2 5", "seq 999990 999999")
+PRINT_SAMPLES = ("printf '%d\\n' 5", "printf -- '%d' 5", "printf '%s' 5", "echo 5", "echo 5 6")
 
 SCRIPT_FILES = {
     "known.sh": b"echo safe\n",
@@ -388,6 +401,23 @@ UNREAD_CODE_CASES: dict[str, tuple[str, bool, bool]] = {
         True,
     ),
     "an integer array reads its literal values as math": ("declare -ai a; a=('b[$(git commit -m x)]')", False, True),
+    "an integer array of numbers runs nothing the hook cannot read": ("declare -ai a; a=(1 2)", False, False),
+    "an integer variable holds a number": ("declare -i n=0; echo $((n+1))", False, False),
+    "local outside a function holds the written or the earlier value": ("local i=0; ((i++))", False, False),
+    "an array of numbers read as math": ("a=(1 2); echo $((a[0]+1))", False, False),
+    "a name only the run knows that unset takes may hold a subscript": ('x=$(cat f); unset "$x"', True, False),
+    "a name only the run knows that read fills may hold a subscript": ('x=$(cat f); read -r "$x" <<< 1', True, False),
+    "a name only the run knows that export sets may hold a subscript": ('x=$(cat f); export "$x=1"', True, False),
+    "a width only the run knows that typeset -Z takes": ('x=$(cat f); typeset -Z "$x" y=3', True, False),
+    "names a loop gives from the line set plain names": ('for v in A B; do export "$v=1"; done', False, False),
+    "a name a loop gives runs its subscript": ("for v in 'a[$(git commit -m x)]'; do unset \"$v\"; done", False, True),
+    "a prefix assignment gives a -i variable a value only the run knows": (
+        'x=$(cat f); declare -i n; n="$x" true',
+        True,
+        False,
+    ),
+    "zsh's l flag reads a width only the run knows": ("x=$(cat f); echo ${(l:$x:)y}", True, False),
+    "zsh reads an unbraced subscript only the run knows": ("x=$(cat f); echo $y[$x]", True, False),
     "an element assignment reads the value a word before it gave": ("x='a[$(git commit -m x)]' b[x]=2", False, True),
     "printf -v gives a value math reads again": ("printf -v x '%s' 'a[$(git commit -m x)]'; echo $((x))", False, True),
     "printf -v gives a -i variable the text a \\x24 escape makes": (
@@ -405,9 +435,9 @@ UNREAD_CODE_CASES: dict[str, tuple[str, bool, bool]] = {
         True,
         False,
     ),
-    "printf -v gives a -i variable a %d number the hook does not work out": (
+    "printf -v gives a -i variable a number for a format of numbers only": (
         "declare -i n; printf -v n '%d' 5",
-        True,
+        False,
         False,
     ),
     "printf -v gives an escape to a variable without -i": ("printf -v n 'b[\\x24(git commit -m x)]'", False, False),
@@ -417,9 +447,9 @@ UNREAD_CODE_CASES: dict[str, tuple[str, bool, bool]] = {
         False,
     ),
     "print -rv gives a -i variable its backslashes as written": ("integer n; print -rv n 'a\\tb'", False, False),
-    "printf -v leaves a value only the run knows to the reading of such values": (
+    "printf -v gives a -i variable a text only the run knows, which math may run": (
         'x=$(cat f); declare -i n; printf -v n "b[%s]" "$x"',
-        False,
+        True,
         False,
     ),
     "printf -v after -- gives a -i variable a number the hook works out": (
@@ -598,7 +628,7 @@ UNREAD_CODE_CASES: dict[str, tuple[str, bool, bool]] = {
     "a function named always": ('always() { git "$1"; }; "always" status; always commit', False, True),
     "zsh's always after a group starting a command": ("{ true; } always { git commit -m x; }", False, True),
     "a bash function named repeat": ('repeat() { "$@"; }; repeat git commit -m x', False, True),
-    "a substitution in the count of zsh's repeat": ("repeat $(git commit -m x) true", False, True),
+    "a substitution in the count of zsh's repeat": ("repeat $(git commit -m x) true", True, True),
     "zsh's body after a timed if test": ("time if [[ -n x ]] git commit -m x", False, True),
     "zsh's body in braces after a timed while test": ("time while [[ -n x ]] { git commit -m x; break }", False, True),
     "a redirection after a closed test": ("[[ -n x ]] 2>/dev/null && echo git commit -m x", False, False),
@@ -954,7 +984,10 @@ VALUE_REREAD_CASES: dict[str, tuple[str, list[str]]] = {
     "math leaves a plain substitution in a value as text": ("x='$(git y)'; : $((x))", [":"]),
     "math reads a nested subscript in a value": ("x='1+a[b[$(git y)]]'; : $((x))", ["git", ":"]),
     "math reads a backtick in a subscript": ("x='a[`git y`]'; : $((x))", ["git", ":"]),
-    "math reads the known part of a partial value": ('x="b[\\$(git y)]$unknown"; : $((x))', ["git", ":"]),
+    "math reads the known part of a partial value, and its unknown part runs code the hook cannot read": (
+        'x="b[\\$(git y)]$unknown"; : $((x))',
+        [":", "git", ":"],
+    ),
     "an arithmetic command after if": ("x='a[$(git y)]'; if ((x)); then :; fi", ["git", ":"]),
     "an arithmetic command after while": ("x='a[$(git y)]'; while ((x)); do break; done", ["git", "break"]),
     "an arithmetic command after until": ("x='a[$(git y)]'; until ((x)); do break; done", ["git", "break"]),
@@ -1064,9 +1097,9 @@ VALUE_REREAD_CASES: dict[str, tuple[str, list[str]]] = {
     "zsh's e flag reads a value again": ("x='$(git y)'; : ${(e)x}", ["git", ":"]),
     "zsh's e flag reads a nested value again": ("x='$(git y)'; : ${(e)${x}}", ["git", ":"]),
     "zsh's Qe flags read a quoted value again": ("x='\\$(git y)'; : ${(Qe)x}", ["git", ":"]),
-    "zsh's e flag reads an element value again": (
+    "zsh's e flag reads an element value again, and the array's own value the hook cannot read": (
         "typeset -A a; a[key]='$(git y)'; : ${(e)a[key]}",
-        ["typeset", "a[key]=$(git y)", "git", ":"],
+        ["typeset", "a[key]=$(git y)", ":", "git", ":"],
     ),
     "math in a here-document reads a value as math": ("x='a[$(git y)]'; cat <<EOF\n$((x))\nEOF", ["git", "cat"]),
     "a here-document is read before its command sets the value": (
@@ -1094,15 +1127,15 @@ VALUE_REREAD_CASES: dict[str, tuple[str, list[str]]] = {
     "[ -v ] tests a subscripted name": ("[ -v 'a[$(git y)]' ]", ["git", "["]),
     "mapfile leaves its name as written": ("mapfile 'a[$(git y)]' <<< 1", ["mapfile"]),
     "readonly leaves its name as written": ("readonly 'a[$(git y)]=1'", ["readonly"]),
-    "unset leaves its name as written": ("unset 'a[$(git y)]'", ["unset"]),
-    "exit reads its number without math": ("( exit 'a[$(git y)]' )", ["exit"]),
-    "shift reads its number without math": ("x='a[$(git y)]'; f(){ shift \"$x\"; }; f 1 2", ["f", "shift"]),
-    "printf %d reads its number without math": ("printf '%d' 'a[$(git y)]'", ["printf"]),
+    "unset expands a subscripted name": ("unset 'a[$(git y)]'", ["git", "unset"]),
+    "zsh's exit reads its number as math": ("( exit 'a[$(git y)]' )", ["git", "exit"]),
+    "zsh's shift reads its number as math": ("x='a[$(git y)]'; f(){ shift \"$x\"; }; f 1 2", ["f", "git", "shift"]),
+    "zsh's printf %d reads its number as math": ("printf '%d' 'a[$(git y)]'", ["git", "printf"]),
     "kill reads its signal without math": ("kill -s 0 'a[$(git y)]'", ["kill"]),
     "a known number runs nothing": ("n=3; echo $((n+1))", ["echo"]),
     "a number known only when the line runs adds nothing": (
-        "n=$(grep -c y README.md); echo $((n+1))",
-        ["grep", "echo"],
+        "n=$(wc -l < README.md); echo $((n+1))",
+        ["wc", "echo"],
     ),
     "a value not read as math runs nothing": ("x='a[$(git y)]'; echo \"$x\"", ["echo"]),
     "a string comparison runs nothing": ("x='a[$(git y)]'; [[ $x == 0 ]]", ["[["]),
@@ -1187,6 +1220,17 @@ VALUE_REREAD_CASES: dict[str, tuple[str, list[str]]] = {
         "declare -ia a; printf '%s\\n' 'b[\\$(git y)]' | read 'a[1]'",
         ["declare", "printf", "git", "read"],
     ),
+    "zsh reads an unbraced subscript as math": ("x='a[$(git y)]'; echo $y[$x]", ["git", "echo"]),
+    "zsh runs a quoted substitution in an unbraced subscript": ("echo $y['a[$(git y)]']", ["git", "echo"]),
+    "zsh's l flag reads its width as math": ("x='a[$(git y)]'; echo ${(l:$x:)y}", ["git", "echo"]),
+    "a special variable zsh reads as math": ("SECONDS='a[$(git y)]'", ["git"]),
+    "a special variable of the line editor zsh reads as math": ("ZLE_RPROMPT_INDENT='a[$(git y)]'", ["git"]),
+    "zsh's # flag reads a value as math": ("x='a[$(git y)]'; echo ${(#)x}", ["git", "echo"]),
+    "zsh's P flag reads a value as a name with a subscript": ("x='a[$(git y)]'; echo ${(P)x}", ["git", "echo"]),
+    "zsh's -t in [[ ]] reads its operand as math": ("x='a[$(git y)]'; [[ -t $x ]]", ["git", "[["]),
+    "zsh's -t in [ ] reads its operand as math": ("x='a[$(git y)]'; [ -t \"$x\" ]", ["git", "["]),
+    "zsh's -t in test reads a value the hook splits as one": ("x='a[$(git y)]'; test -t $x", ["git", "test"]),
+    "-t with nothing after it reads no math": ("[ -t ] && [[ -t ]]", ["[", "[["]),
     "a value naming itself is read once": ("x=y; y=x; : $((x))", [":"]),
     "an = inside a declared subscript stays in it": ("declare 'a[$(echo x=1; git y)]=1'", ["echo", "git", "declare"]),
     "an = inside a read subscript stays in it": ("read 'a[$(echo x=1; git y)]' <<< 1", ["echo", "git", "read"]),
@@ -1199,6 +1243,261 @@ VALUE_REREAD_CASES: dict[str, tuple[str, list[str]]] = {
         ["git", "([$(git y)])", "[${...}]", "echo"],
     ),
 }
+NUMBER_VALUE_CASES: dict[str, tuple[str, bool]] = {
+    "cat's output that math reads by name": ("x=$(cat f); echo $((x))", True),
+    "cat's output placed in math": ("x=$(cat f); echo $(($x))", True),
+    "cat's output that [[ compares as a number": ("x=$(cat f); [[ $x -gt 1 ]]", True),
+    "cat's output as a subscript": ("x=$(cat f); a=(1 2); echo ${a[$x]}", True),
+    "cat's output as an offset": ("x=$(cat f); s=abc; echo ${s:$x}", True),
+    "cat's output given to a -i variable": ("x=$(cat f); declare -i y; y=$x", True),
+    "a line read from a file that math reads": ("read x < f; echo $((x))", True),
+    "a name that names cat's output": ("x=$(cat f); y=x; echo $((y))", True),
+    "cat's output after a base": ("x=$(cat f); echo $((10#$x))", True),
+    "printf -v giving cat's output": ("printf -v x '%s' \"$(cat f)\"; echo $((x))", True),
+    "let reading cat's output": ("x=$(cat f); let y=x+1", True),
+    "a variable from the environment": ("echo $((SOMEVAR))", False),
+    "not trusted: line numbers grep -n and cut give": (
+        'f=a.md; n=$(grep -n X $f | head -1 | cut -d: -f1); sed -n "$((n-3)),$((n+5))p" $f',
+        True,
+    ),
+    "not trusted: byte offsets grep -b gives a loop": (
+        "for off in $(grep -a -b -o -F 'x' a | cut -d: -f1 | head -3); do echo $((off-5)); done",
+        True,
+    ),
+    "a math result": ("n=$((3+4)); echo $((n*2))", False),
+    "special parameters that hold numbers": ("echo $(($# + $? + RANDOM))", False),
+    "a loop over seq": ("for i in $(seq 1 5); do echo $((i+1)); done", False),
+    "a count wc gives": ("n=$(wc -l < a); echo $((n+1))", False),
+    "a number written in the line": ("n=5; echo $((n+1))", False),
+    "a name math sets": ("(( p = 0 )); echo $((p+1))", False),
+    "a trim of texts the line gives": ('for s in "a.ts:94" "b.ts:3"; do l=${s##*:}; echo $((l+4)); done', False),
+    "a match group of digits": (
+        'line=$(cat f); if [[ $line =~ ^v([0-9]{1,3}\\.[0-9]{1,3})$ ]]; then R=${BASH_REMATCH[1]}; IFS=. read -r -a m <<< "$R"; echo $((10#${m[0]:-0})); fi',
+        False,
+    ),
+    "a version read from a match group of digits": (
+        'plist_version() { REPLY=; while IFS= read -r line; do if [[ $line =~ ^[[:space:]]*\\<string\\>([0-9]{1,3}\\.[0-9]{1,3}(\\.[0-9]{1,3})?)\\</string\\>[[:space:]]*$ ]]; then REPLY=${BASH_REMATCH[1]}; return 0; fi; done < "$1"; return 1; }; plist_version a.plist; IFS=. read -r -a minimum <<< "$REPLY"; for index in 0 1 2; do required=$((10#${minimum[$index]:-0})); echo $required; done',
+        False,
+    ),
+    "a match group of any text": ("line=$(cat f); [[ $line =~ (.*) ]]; echo $((BASH_REMATCH[1]))", True),
+    "zsh's shift reading cat's output": ("x=$(cat f); shift $x", True),
+    "zsh's printf %d reading cat's output": ('x=$(cat f); printf "%d" "$x"', True),
+    "OPTIND given cat's output": ("x=$(cat f); OPTIND=$x", True),
+    "zsh's return reading cat's output": ('f() { return $1; }; f "$(cat a)"', True),
+    "zsh's read -t reading cat's output": ('x=$(cat f); read -t "$x" y', True),
+    "zsh's typeset -F reading cat's output": ("x=$(cat f); typeset -F y=$x", True),
+    "zsh's integer reading cat's output": ("x=$(cat f); integer y=$x", True),
+    "zsh's exit reading cat's output": ("x=$(cat f); exit $x", True),
+    "sed's output": ("x=$(sed s/a/b/ f); echo $((x))", True),
+    "grep -n output with file names": ("x=$(grep -n X a b | cut -d: -f1); echo $((x))", True),
+    "a default that is cat's output": ("x=$(cat f); n=5; echo $((${n:-$x}))", True),
+    "shift reading a count": ("n=$(wc -l < a); shift $n", False),
+    "printf %d showing a count": ('printf "%d\\n" "$(wc -l < a)"', False),
+    "seconds date gives": ("s=$(date +%s); echo $((s+60))", False),
+    "not trusted: a count grep -c gives": ("n=$(grep -c X < a); [[ $n -gt 0 ]] && echo yes", True),
+    "not trusted: a count grep -c gives for a file, which Claude Code's grep gives per file for a folder": (
+        "n=$(grep -c X a); [[ $n -gt 0 ]] && echo yes",
+        True,
+    ),
+    "not trusted: a count grep -c gives reading a pipe": ("n=$(cat f | grep -c X); echo $((n))", True),
+    "a length": ("s=$(cat f); echo $(( ${#s} + 1 ))", False),
+    "numbers grep -o picks by a pattern that may match other text": (
+        'n=$(grep -o "[0-9]*" a | sort -n | tail -1); echo $((n+1))',
+        True,
+    ),
+    "not trusted: digits tr -cd keeps": ("n=$(cat a | tr -cd 0-9); echo $((n+1))", True),
+    "not trusted: grep named by its system path": (
+        'A=a.bin; OFF=$(LC_ALL=C /usr/bin/grep -a -b -o dev "$A" | head -1 | cut -d: -f1); echo $((OFF-700))',
+        True,
+    ),
+    "not trusted: grep -e with a pattern a loop gives": (
+        'for f in a b; do n=$(grep -n -F -e "$f" x.py | head -1 | cut -d: -f1); echo $((n+22)); done',
+        True,
+    ),
+    "awk picking lines by a condition": (
+        "for o in $(/usr/bin/grep -bo -F t a.js | cut -d: -f1 | awk '$1>237 && $1<255' | head -6); do echo $((o-300)); done",
+        True,
+    ),
+    "not trusted: awk printing the field that holds the number": (
+        "f=a.txt; n=$(grep -n X $f | awk -F: '$1>2900 && $1<3700{print $1; exit}'); sed -n \"$((n-5)),$((n+25))p\" $f",
+        True,
+    ),
+    "not trusted: awk printing a sum it works out": ("n=$(cat a | awk '{print $1+$2}'); echo $((n))", True),
+    "awk printing a field that holds text": ("n=$(grep -n X a | awk -F: '{print $2}'); echo $((n))", True),
+    "grep from a folder other than the system's": ("n=$(/tmp/x/grep -c X a); echo $((n))", True),
+    "awk changing a field": ("n=$(grep -n X a | awk '$1=5'); echo $((n))", True),
+    "a file name given after cd and &&": (
+        "cd /tmp && f=a.js; off=$(LC_ALL=C grep -obF 'x=' $f | head -1 | cut -d: -f1); tail -c +$((off-50)) $f",
+        True,
+    ),
+    "a grep pattern a loop gives": (
+        "for p in 'kind:x' 'Expl'; do off=$(LC_ALL=C grep -a -b -o -F \"$p\" app.asar | cut -d: -f1 | head -1); echo $((off-400)); done",
+        True,
+    ),
+    "od with four bytes from dd and tr": (
+        "hs=$(dd if=app.asar bs=1 skip=4 count=4 2>/dev/null | od -An -tu4 | tr -d ' '); base=$((8+hs)); echo $base",
+        True,
+    ),
+    "od -N reading four bytes": ("hs=$(od -An -tu4 -N4 app.asar | tr -d ' '); echo $((hs+8))", True),
+    "od -v -N reading four bytes": ("hs=$(od -v -An -tu4 -N4 app.asar | tr -d ' '); echo $((hs+8))", True),
+    "od reading more than a line of bytes": (
+        "hs=$(dd if=app.asar bs=1 count=64 | od -An -tu4); for i in $hs; do echo $((i)); done",
+        True,
+    ),
+    "a grep pattern a loop gives that may be an option": (
+        'for p in -H x; do off=$(grep -ob "$p" a b | cut -d: -f1); echo $((off)); done',
+        True,
+    ),
+    "a cut delimiter only the run knows": ('true && d=:; n=$(grep -n X a | cut -d "$d" -f1); echo $((n))', True),
+    "an unquoted cut delimiter only the run knows": (
+        "true && d=:; n=$(grep -n X a | cut -d $d -f1); echo $((n))",
+        True,
+    ),
+    "od -w with its own line width": (
+        "hs=$(dd if=a bs=1 count=4 | od -An -tu1 -w1); for i in $hs; do echo $((i)); done",
+        True,
+    ),
+    "tail -c cutting a line position's number off its line": (
+        "x=$(grep -n X a | tail -c 20 | cut -d: -f1); echo $((x))",
+        True,
+    ),
+    "head -c keeping a line position's number": ("x=$(grep -n X a | head -c 20 | cut -d: -f1); echo $((x))", True),
+    "od -N with a superscript digit": ("x=$(od -An -tu1 -N² f); echo $((x))", True),
+    "head -c with a superscript digit before od": ("x=$(head -c ² f | od -An -tu1); echo $((x))", True),
+    "zsh's r flag padding to a width only the run knows": ("x=$(cat f); echo ${(r:$x:)y}", True),
+    "zsh's I flag picking a match only the run knows": ("x=$(cat f); echo ${(I:$x:)y#a}", True),
+    "zsh's l flag padding to a count": ("n=$(wc -l < a); echo ${(l:$n:)y}", False),
+    "read -t with its time joined to the option": ('x=$(cat f); read -t"$x" y', True),
+    "printf's * width reading cat's output": ('x=$(cat f); printf "%*d" "$x" 1', True),
+    "printf's * width showing a count": ('n=$(wc -l < a); printf "%*d" "$n" 1', False),
+    "tr -cd keeping letters as well": ("x=$(tr -cd 'a-z0-9' < f); echo $((x))", True),
+    "od -w changing the line length": ("x=$(od -An -tu1 -N4 -w4 f); echo $((x))", True),
+    "not trusted: od -v showing every line": ("x=$(od -An -v -tu1 f); echo $((x))", True),
+    "not trusted: sed -e picking a line of numbers": ("x=$(seq 5 | sed -n -e 3p); echo $((x))", True),
+    "sed picking a line of a file": ("x=$(sed -n 3p f); echo $((x))", True),
+    "a count of a part's output and errors joined by |&": ("n=$(cat f |& wc -l); echo $((n))", False),
+    "a count with its errors joined by 2>&1": ("n=$(wc -l < a 2>&1); echo $((n))", True),
+    "a count with its errors joined to a descriptor only the run knows": (
+        "e=1; n=$(wc -l < a 2>&$e); echo $((n))",
+        True,
+    ),
+    "a count with its errors closed": ("n=$(wc -l < a 2>&-); echo $((n))", False),
+    "a count with its errors sent to another descriptor": ("n=$(wc -l < a 2>&3); echo $((n))", False),
+    "a value zsh's a modifier makes a path": ("x=1; y=${x:a}; echo $((2$y))", True),
+    "a program zsh's command_not_found_handler may stand in for": (
+        "command_not_found_handler() { echo c; }; n=$(nproc); echo $((n))",
+        True,
+    ),
+    "a program bash's command_not_found_handle may stand in for": (
+        "command_not_found_handle() { echo c; }; n=$(nproc); echo $((n))",
+        True,
+    ),
+    "a count nproc gives": ("n=$(nproc); echo $((n))", False),
+    "line numbers kept to their digits": (
+        'f=a.md; n=$(grep -n X $f | head -1); n=${n%%[!0123456789]*}; sed -n "$((n-3)),$((n+5))p" $f',
+        False,
+    ),
+    "leading digits kept inside math": ("n=$(cat f); echo $(( ${n%%[!0123456789]*} + 1 ))", False),
+    "a digit range in the trim, which follows the locale": ("n=$(cat f); n=${n%%[!0-9]*}; echo $((n))", True),
+    "a short trim that may leave a subscript": ("n=$(cat f); n=${n%[!0123456789]*}; echo $((n))", True),
+    "a quoted trim pattern that matches only itself": ("n=$(cat f); n=${n%%'[!0123456789]*'}; echo $((n))", True),
+    "not trusted: awk printing a field of numbers": ("n=$(seq 5 | awk '$1>2 {print $1; exit}'); echo $((n))", True),
+    "awk with -F after its script, which awk reads as a file": ("n=$(seq 3 | awk '{print $1}' -F:); echo $((n))", True),
+    "sed with an option after its script, which the Mac's sed reads as a file": (
+        "n=$(seq 3 | sed 1p -n); echo $((n))",
+        True,
+    ),
+    "tr with an option after its set, which the Mac's tr reads as a set": (
+        "n=$(wc -l < f | tr 12 -cd); echo $((n))",
+        True,
+    ),
+    "date with nanoseconds, which older BSD date may print as a letter": ("n=$(date +%N); echo $((n))", True),
+    "date with a flag the Mac prints as a letter": ("n=$(date +%^d); echo $((n))", True),
+    "date with a width the Mac prints as a letter": ("n=$(date +%3d); echo $((n))", True),
+    "date with a flag both print as digits": ("n=$(date +%-d); echo $((n))", False),
+    "a count zsh's repeat reads as math": ("x=$(cat f); repeat $x { true }", True),
+    "zsh's repeat with a written count": ("repeat 3 { true }", False),
+    "seq reaching a million, which the Mac prints as 1e+06": (
+        "e=$(cat f); n=$(seq 1000000 1000000); echo $((n))",
+        True,
+    ),
+    "seq counting below a million": ("n=$(seq 999999 999999); echo $((n))", False),
+    "seq with a bound only the run knows": ("n=$(wc -l < f); x=$(seq 1 $n); echo $((x))", True),
+    "tail -v, which GNU tail heads with the input's name": (
+        "standard=$(cat f); n=$(seq 1 | tail -v | head -1 | cut -d' ' -f2); echo $((n))",
+        True,
+    ),
+    "od -w with a word after it, which GNU od reads as an option": ("x=$(od -v -An -w -tx1 f); echo $((x))", True),
+    "printf with -- before a text format of a value only the run knows": (
+        "y=$(cat f); x=$(printf -- '%s' \"$y\"); echo $((x))",
+        True,
+    ),
+    "printf with -- before a text format of a written subscript": (
+        "x=$(printf -- '%s' 'a[$(mark)]'); echo $((x))",
+        True,
+    ),
+    "printf with -- before a number format": ("n=$(printf -- '%d' 5); echo $((n))", False),
+    "tr keeping a range from a blank to a colon, which holds $, (, and *": (
+        "for n in $(printf '*' | tr -cd ' -:'); do echo $((n)); done",
+        True,
+    ),
+    "tr keeping a range from a blank to a colon of what cat reads": ("x=$(cat f | tr -cd ' -:'); echo $((x))", True),
+    "tr keeping a range from a tab to a colon": ("x=$(cat f | tr -cd '\\t-:'); echo $((x))", True),
+    "tr keeping [:digit:], which keeps other scripts' digits on the Mac": (
+        "w=$(tr -cd '[:digit:]' < h); echo $((w))",
+        True,
+    ),
+    "not trusted: tr keeping written digits": ("n=$(tr -cd '0123456789' < f); echo $((n))", True),
+    "not trusted: tr keeping a range of digits": ("n=$(tr -cd 0-9 < f); echo $((n))", True),
+    "tail -99c with a word after it, which tail reads as 99 bytes of that file": (
+        "x=$(printf 1 | tail -99c f2); echo $((x))",
+        True,
+    ),
+    "head -99c with a word after it": ("x=$(printf 1 | head -99c f2); echo $((x))", True),
+    "not trusted: head and tail with counts of their own": ("n=$(seq 5 | head -2 | tail -1); echo $((n))", True),
+    "zsh's ::= assigning to a parameter": ("n=5; x=${n::=$(cat f)}; echo $((x))", True),
+    "zsh's :& repeating the last substitution": ("m=1; : ${m:s/1/x/}; n=1; x=${n:&}; echo $((x))", True),
+    "zsh's :/ replacing in a parameter": ("n=5; x=${n:/5/$(cat f)}; echo $((x))", True),
+    "zsh's :^ joining two arrays": ("n=5; x=${n:^a}; echo $((x))", True),
+    "zsh's :| taking what one array lacks": ("n=5; x=${n:|a}; echo $((x))", True),
+    "offsets after a blank and in parentheses": ("n=$(wc -l < f); x=${n: -1}; y=${n:(-1)}; echo $((x + y))", False),
+    "zsh's Inf that echo prints": ("I=$(cat f); w=$(echo $((1.0/0))); echo $((w))", True),
+    "a small number zsh prints with e that echo prints": ("e=$(cat f); w=$(echo $((1e-20))); echo $((w))", True),
+    "a slice of zsh's Inf that echo prints": ("I=$(cat f); z=$(echo $((1.0/0))); w=${z:0:1}; echo $((w))", True),
+    "a slice of zsh's NaN that read takes from a here-string": (
+        "N=$(cat f); read w <<< $((0.0/0)); w=${w:0:1}; echo $((w))",
+        True,
+    ),
+    "a slice of zsh's Inf that a loop takes": ("for w in $((1.0/0)); do x=${w:0:1}; echo $((x)); done", True),
+    "read splitting zsh's Inf at the letter n": ("I=$(cat f); IFS=n read a b <<< $((1.0/0)); echo $((a))", True),
+    "a math number read again whole through another name": ("x=$((1+2)); y=$x; echo $((y))", False),
+    "tr -Cd, which keeps bytes outside ASCII on the Mac in the C locale": ("n=$(tr -Cd 0-9 < f); echo $((n))", True),
+    "echo -n, which the Mac's sh prints as a word": ("x=$(cat f); m=$(echo -n 5); echo $((m))", True),
+}
+
+
+def _list_any_input_samples() -> list[str]:
+    """The forms of the programs that print numbers whatever they read, each letter `_prints_numbers_alone` accepts in
+    one of them, so a letter added there runs here too."""
+    counts = ["wc", *(f"wc -{letter}" for letter in sorted(COUNT_LETTERS))]
+    dates = [
+        *(f"date +%{flag}{letter}" for letter in DATE_NUMBER_CONVERSIONS for flag in DATE_FLAG_SAMPLES),
+        *(f"date {option} +%s" for option in sorted(DATE_OPTIONS)),
+    ]
+    user_ids = [f"id -{letter}{real}" for letter in sorted(USER_ID_NUMBER_LETTERS) for real in ("", "r")]
+
+    return [*counts, *dates, *SEQUENCE_SAMPLES, *user_ids, "nproc", *PRINT_SAMPLES]
+
+
+def _list_test_locales() -> list[str]:
+    """The C locale and one UTF-8 locale this computer has, in which a tool may print other scripts' digits, as the
+    Mac's `tr` does for `[:digit:]` (outside review, 2026-12-05)."""
+    listed = subprocess.run(["locale", "-a"], capture_output=True, text=True, check=False).stdout.split()
+    utf8 = [name for name in listed if name.lower().replace("-", "") in UTF8_LOCALE_KEYS]
+
+    return [PLAIN_LOCALE, *utf8[:1]]
+
+
 LAST_WORD_CASES: dict[str, tuple[str, str | None]] = {
     "a simple command's last word": ('mkdir -p d && cd "$_" && git status', "/tmp/d"),
     "after a pipe": ('printf x | cat d; cd "$_"; git status', None),
@@ -1371,18 +1670,70 @@ class MathAndParameterReadingTest(unittest.TestCase):
         """Bash reads a variable's value again as math wherever math names the variable, and reads as math the words
         of `let`, the numbers `[[` compares, values a `-i` variable takes, array subscripts, offsets, and lengths,
         and the subscripts of names that builtins set or test, running the substitutions inside the subscripts of
-        that text; zsh does so for `let`, compared numbers, subscripts written in the line, the values its
-        integer and float declarations take or find in a name, and an assignment before a command to such a name
-        (checked in zsh 5.9 with the array set, 2026-12-05), and runs every substitution in the value `${(e)name}`
-        names. A name the math of such a value sets may still hold its earlier value, as only one of the shells may
-        read it. `[`, `test`, and `kill` read numbers without math, and so do bash's `exit`, `shift`, and
-        `printf %d`, which zsh reads as math and the hook does not yet (checked in bash 3.2 and 5.2 and zsh 5.9,
-        2026-12-01 and 2026-12-05)."""
+        that text; zsh does so for `let`, compared numbers, and subscripts written in the line, and runs every
+        substitution in the value `${(e)name}` names. `[`, `test`, and `kill` read numbers without math, and so do
+        bash's `exit`, `shift`, and `printf %d` (checked in bash 3.2 and 5.2 and zsh 5.9, 2026-12-01), while zsh
+        reads those numbers, the values its integer and float declarations take or find in a name, an assignment
+        before a command to such a name, the values of special variables, and the subscripts after `$name` as math,
+        running the substitutions in the subscripts of an array that exists (checked in zsh 5.9 with the array set,
+        2026-12-03 and 2026-12-05), as it does for the word after `-t`, the value its `#` flag names, the subscript
+        of the name its `P` flag reads, and the subscripts in the qualifiers of a glob (checked in zsh 5.9,
+        2026-12-03). A name the math of such a value sets may still hold its earlier value, as only one of the
+        shells may read it."""
         for name, (command, expected) in VALUE_REREAD_CASES.items():
             with self.subTest(name, command=command):
                 calls = expand_shell_command(command, WORK_DIRECTORY, NO_CONFIG_DIRECTORY)
 
                 self.assertEqual([call.argv[0] for call in calls if call.argv], expected)
+
+    def test_math_rereads_only_values_shown_to_be_numbers(self) -> None:
+        """Math reads a value known only when the line runs again, so a value the hook cannot show to be a number
+        runs code it cannot read, while the output of programs that print only numbers on the Mac and in GNU tools
+        alike, a match whose pattern takes only digits, a value kept to its leading digits, and texts the line gives
+        are read (plan-parser-math-values, 2026-12-03 and 2026-12-05)."""
+        for name, (command, is_unread) in NUMBER_VALUE_CASES.items():
+            with self.subTest(name, command=command):
+                calls = expand_shell_command(command, WORK_DIRECTORY, NO_CONFIG_DIRECTORY)
+
+                self.assertEqual(any(call.runs_unread_code for call in calls), is_unread)
+
+    def test_only_a_value_math_reads_again_is_marked_as_one(self) -> None:
+        """The shell guard shows how to keep only a value's digits for code that math reads again, and gives other code
+        it cannot read its own reason (plan-parser-math-values, 2026-12-05)."""
+        math_calls = expand_shell_command("x=$(cat f); echo $((x))", WORK_DIRECTORY, NO_CONFIG_DIRECTORY)
+        eval_calls = expand_shell_command('eval "$X"', WORK_DIRECTORY, NO_CONFIG_DIRECTORY)
+
+        self.assertTrue(any(call.rereads_unknown_value for call in math_calls if call.runs_unread_code))
+        self.assertFalse(any(call.rereads_unknown_value for call in eval_calls))
+
+    def test_trusted_program_forms_print_plain_numbers_with_this_computers_tools(self) -> None:
+        """Each form of a program `_prints_numbers_alone` trusts prints only plain numbers with this computer's own
+        tools, in the C locale and a UTF-8 one, given text that is not numbers, so its reading of each program is
+        checked on the Mac and on GNU tools in the pull-request check rather than taken from their manuals; a form the
+        computer's tool lacks or refuses, such as `nproc` on the Mac, is skipped there (outside review, 2026-12-05)."""
+        locales = _list_test_locales()
+
+        for sample in _list_any_input_samples():
+            with self.subTest(sample):
+                calls = expand_shell_command(f"n=$({sample}); echo $((n))", WORK_DIRECTORY, NO_CONFIG_DIRECTORY)
+
+                self.assertFalse(any(call.runs_unread_code for call in calls))
+            for locale_name in locales:
+                with self.subTest(sample, locale=locale_name):
+                    environment = {**os.environ, "LC_ALL": locale_name}
+                    result = subprocess.run(
+                        ["/bin/sh", "-c", sample],
+                        input=HOSTILE_INPUT.encode(),
+                        capture_output=True,
+                        env=environment,
+                        timeout=TOOL_RUN_SECONDS,
+                        check=False,
+                    )
+
+                    if result.returncode == 0:
+                        self.assertIsNotNone(PLAIN_NUMBER_OUTPUT_PATTERN.fullmatch(result.stdout), result.stdout)
+                    else:
+                        self.skipTest(f"this computer's tool does not run {sample}")
 
     def test_each_value_is_read_once_per_command(self) -> None:
         """Each name a command's math reads is read once, so a chain of values whose subscripts each name the next
