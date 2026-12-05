@@ -390,6 +390,48 @@ UNREAD_CODE_CASES: dict[str, tuple[str, bool, bool]] = {
     "an integer array reads its literal values as math": ("declare -ai a; a=('b[$(git commit -m x)]')", False, True),
     "an element assignment reads the value a word before it gave": ("x='a[$(git commit -m x)]' b[x]=2", False, True),
     "printf -v gives a value math reads again": ("printf -v x '%s' 'a[$(git commit -m x)]'; echo $((x))", False, True),
+    "printf -v gives a -i variable the text a \\x24 escape makes": (
+        "declare -i n; printf -v n 'b[\\x24(git commit -m x)]'",
+        True,
+        False,
+    ),
+    "printf -v gives a -i variable the text an octal escape makes": (
+        "declare -i n; printf -v n 'b[\\044(git commit -m x)]'",
+        True,
+        False,
+    ),
+    "printf -v gives a -i variable the text %b makes": (
+        "declare -i n; printf -v n '%b' 'b[\\x24(git commit -m x)]'",
+        True,
+        False,
+    ),
+    "printf -v gives a -i variable a %d number the hook does not work out": (
+        "declare -i n; printf -v n '%d' 5",
+        True,
+        False,
+    ),
+    "printf -v gives an escape to a variable without -i": ("printf -v n 'b[\\x24(git commit -m x)]'", False, False),
+    "print -v gives a -i variable the text its escapes make": (
+        "integer n; print -v n 'b[\\x24(git commit -m x)]'",
+        True,
+        False,
+    ),
+    "print -rv gives a -i variable its backslashes as written": ("integer n; print -rv n 'a\\tb'", False, False),
+    "printf -v leaves a value only the run knows to the reading of such values": (
+        'x=$(cat f); declare -i n; printf -v n "b[%s]" "$x"',
+        False,
+        False,
+    ),
+    "printf -v after -- gives a -i variable a number the hook works out": (
+        "declare -i n; printf -v n -- -5",
+        False,
+        False,
+    ),
+    "printf -v gives a -i variable an escape's text beside a word only the run knows": (
+        'x=$(cat f); declare -i n; printf -v n "b[\\x24(git commit -m x)]%s" "$x"',
+        True,
+        False,
+    ),
     "fish runs an init command given after its code": ("fish -c true -C 'git commit -m x'", False, True),
     "fish runs an init command given with =": ("fish --init-command='git commit -m x' -c true", False, True),
     "fish reads the startup files of a folder the line sets": ("XDG_CONFIG_HOME=zf fish -c true", True, False),
@@ -952,6 +994,36 @@ VALUE_REREAD_CASES: dict[str, tuple[str, list[str]]] = {
         "declare -i n; printf -v n %s 'b[$(git y)]'",
         ["declare", "git", "printf"],
     ),
+    "printf -v gives a -i variable the text its format makes": (
+        "declare -i n; printf -v n 'b[%s]' '$(git y)'",
+        ["declare", "git", "printf"],
+    ),
+    "printf -v with its name joined gives a -i variable its text": (
+        "declare -i n; printf -vn 'b[%s]' '$(git y)'",
+        ["declare", "git", "printf"],
+    ),
+    "printf -v before -- gives a -i variable its text": (
+        "declare -i n; printf -v n -- 'b[%s]' '$(git y)'",
+        ["declare", "git", "printf"],
+    ),
+    "printf -v gives an element of a -i array its text": (
+        "declare -ia a; printf -v 'a[1]' 'b[%s]' '$(git y)'",
+        ["declare", "git", "printf"],
+    ),
+    "read gives an element of a -i array its input": (
+        "declare -ia a; read 'a[1]' <<< 'b[$(git y)]'",
+        ["declare", "git", "read"],
+    ),
+    "print -v gives a -i variable its words as math": (
+        "typeset -i n; print -v n 'b[$(git y)]'",
+        ["typeset", "git", "print"],
+    ),
+    "print -v -f gives a -i variable the text its format makes": (
+        "typeset -i n; print -v n -f 'b[%s]' '$(git y)'",
+        ["typeset", "git", "print"],
+    ),
+    "print -nv gives a -i variable its words": ("typeset -i n; print -nv n 'b[$(git y)]'", ["typeset", "git", "print"]),
+    "print -v gives a variable without -i no math": ("print -v n 'b[$(git y)]'", ["print"]),
     "export sets a -i variable as math": ("declare -i n; export n='b[$(git y)]'", ["declare", "git", "export"]),
     "readonly sets a -i variable as math": ("declare -i n; readonly n='b[$(git y)]'", ["declare", "git", "readonly"]),
     "declare sets a -i variable as math": ("declare -i n; declare n='b[$(git y)]'", ["declare", "git", "declare"]),
@@ -1011,6 +1083,7 @@ VALUE_REREAD_CASES: dict[str, tuple[str, list[str]]] = {
     "a name math assigns is not read": ("x='b[$(git y)]'; ((x=0))", []),
     "a name in a substitution in math is not read": ("x='b[$(git y)]'; : $(( $(printf 1 x) ))", ["printf", ":"]),
     "printf -v sets a subscripted name": ("printf -v 'a[$(git y)]' %s 1", ["git", "printf"]),
+    "print -v sets a subscripted name": ("print -v 'a[$(git y)]' x", ["git", "print"]),
     "read sets a subscripted name": ("read 'a[$(git y)]' <<< 1", ["git", "read"]),
     "read -n reads a subscripted word": ("read -n 'a[$(git y)]' y <<< 1", ["git", "read"]),
     "declare sets a subscripted name": ("declare 'a[$(git y)]=1'", ["git", "declare"]),
@@ -1033,11 +1106,87 @@ VALUE_REREAD_CASES: dict[str, tuple[str, list[str]]] = {
     ),
     "a value not read as math runs nothing": ("x='a[$(git y)]'; echo \"$x\"", ["echo"]),
     "a string comparison runs nothing": ("x='a[$(git y)]'; [[ $x == 0 ]]", ["[["]),
-    "a prefix assignment to a -i variable runs nothing": ("declare -i x; x='a[$(git y)]' true", ["declare", "true"]),
-    "zsh's integer does not read a value again": ("integer x='a[$(git y)]'", ["integer"]),
-    "zsh's integer does not read a later value again": ("integer x; x='a[$(git y)]'", ["integer"]),
-    "export -i gives no math": ("export -i n='a[$(git y)]'", ["export"]),
-    "declare -F sets no number": ("declare -F x='a[$(git y)]'", ["declare"]),
+    "zsh reads a prefix assignment to a -i variable as math": (
+        "declare -i x; x='a[$(git y)]' true",
+        ["declare", "git", "true"],
+    ),
+    "zsh's integer reads a value as math": ("integer x='a[$(git y)]'", ["git", "integer"]),
+    "zsh's integer reads a later value as math": ("integer x; x='a[$(git y)]'", ["integer", "git"]),
+    "zsh's integer reads the value a name holds as math": ("x='a[$(git y)]'; integer x", ["git", "integer"]),
+    "zsh's typeset -i reads the value a name holds as math": ("x='a[$(git y)]'; typeset -i x", ["git", "typeset"]),
+    "zsh's typeset -F reads the value a name holds as math": ("x='a[$(git y)]'; typeset -F x", ["git", "typeset"]),
+    "zsh's float reads a later value as math": ("float x; x='a[$(git y)]'", ["float", "git"]),
+    "zsh's typeset -E reads a value as math": ("typeset -E x='a[$(git y)]'", ["git", "typeset"]),
+    "zsh's export -i reads a value as math": ("export -i n='a[$(git y)]'", ["git", "export"]),
+    "zsh's readonly -i reads a value as math": ("readonly -i n='a[$(git y)]'", ["git", "readonly"]),
+    "zsh's declare -F reads a value as math": ("declare -F x='a[$(git y)]'", ["git", "declare"]),
+    "declare -p shows a value without reading it": ("x='a[$(git y)]'; declare -p x", ["declare"]),
+    "declare -p names a value it does not set": ("x='b[$(git y)]'; declare -p x=0; : $((x))", ["declare", "git", ":"]),
+    "declare -f names a value it does not set": ("x='b[$(git y)]'; declare -f x=0; : $((x))", ["declare", "git", ":"]),
+    "printf -v gives a -i variable only its output": (
+        "x='b[$(git y)]'; typeset -F n; printf -v n 0 x=0; : $((x))",
+        ["typeset", "printf", "git", ":"],
+    ),
+    "print -v -f gives a -i variable only its output": (
+        "x='b[$(git y)]'; integer n; print -v n -f 0 x=0; : $((x))",
+        ["integer", "print", "git", ":"],
+    ),
+    "a name that zsh's -F sets through a held value may keep its value": (
+        "y='b[$(git y)]'; x='y=0'; declare -F x; : $((y))",
+        ["declare", "git", ":"],
+    ),
+    "a name a prefix assignment's math sets may keep its value": (
+        "y='b[$(git y)]'; declare -i n; n='y=0' true; : $((y))",
+        ["declare", "true", "git", ":"],
+    ),
+    "zsh reads a prefix assignment with the values those before it give": (
+        "declare -i n; x='b[$(git y)]' n=x true",
+        ["declare", "git", "true"],
+    ),
+    "zsh reads each prefix assignment to a -i variable": (
+        "declare -i n; n='b[$(git y)]' n=1 true",
+        ["declare", "git", "true"],
+    ),
+    "zsh's +i leaves -F in place": ("typeset -F n; typeset +i n; n='b[$(git y)]'", ["typeset", "typeset", "git"]),
+    "zsh gives -i after +i in one declaration": ("typeset +i -i n='b[$(git y)]'", ["git", "typeset"]),
+    "+F takes -F away": ("typeset -F n; typeset +F n; n='b[$(git y)]'", ["typeset", "typeset"]),
+    "-i then +i in one declaration gives no math": ("typeset -i +i n='b[$(git y)]'", ["typeset"]),
+    "an array value zsh's -F reads as math may keep a name it sets": (
+        "typeset -F a; y='b[$(git y)]'; a=('y=0'); : $((y))",
+        ["typeset", "git", ":"],
+    ),
+    "an element value zsh's -F reads as math may keep a name it sets": (
+        "typeset -F a; y='b[$(git y)]'; a[1]='y=0'; : $((y))",
+        ["typeset", "a[1]=y=0", "git", ":"],
+    ),
+    "a declaration reads a value for an element of a -i array as math": (
+        "typeset -ia a; typeset 'a[1]=b[$(git y)]'",
+        ["typeset", "git", "typeset"],
+    ),
+    "a declaration gives -i to the array of the element it sets": (
+        "typeset -i 'a[1]=0'; a[1]='b[$(git y)]'",
+        ["typeset", "git", "a[1]=b[$(git y)]"],
+    ),
+    "math reads an element printf -v set": (
+        "printf -v 'a[1]' '%s' 'b[$(git y)]'; declare -i n='a[1]'",
+        ["printf", "git", "declare"],
+    ),
+    "math reads an element print -v set": (
+        "print -v 'a[1]' 'b[$(git y)]'; declare -i n='a[1]'",
+        ["print", "git", "declare"],
+    ),
+    "read without a name gives REPLY its input": (
+        "declare -i REPLY; printf '%s\\n' 'b[$(git y)]' | read",
+        ["declare", "printf", "git", "read"],
+    ),
+    "read drops a backslash before it gives its input": (
+        "declare -i n; printf '%s\\n' 'b[\\$(git y)]' | read n",
+        ["declare", "printf", "git", "read"],
+    ),
+    "read drops a backslash before it gives an element its input": (
+        "declare -ia a; printf '%s\\n' 'b[\\$(git y)]' | read 'a[1]'",
+        ["declare", "printf", "git", "read"],
+    ),
     "a value naming itself is read once": ("x=y; y=x; : $((x))", [":"]),
     "an = inside a declared subscript stays in it": ("declare 'a[$(echo x=1; git y)]=1'", ["echo", "git", "declare"]),
     "an = inside a read subscript stays in it": ("read 'a[$(echo x=1; git y)]' <<< 1", ["echo", "git", "read"]),
@@ -1222,9 +1371,13 @@ class MathAndParameterReadingTest(unittest.TestCase):
         """Bash reads a variable's value again as math wherever math names the variable, and reads as math the words
         of `let`, the numbers `[[` compares, values a `-i` variable takes, array subscripts, offsets, and lengths,
         and the subscripts of names that builtins set or test, running the substitutions inside the subscripts of
-        that text; zsh does so for `let`, compared numbers, and subscripts written in the line, and runs every
-        substitution in the value `${(e)name}` names. `[`, `test`, `exit`, `shift`, `kill`, and `printf %d` read
-        numbers without math (checked in bash 3.2 and 5.2 and zsh 5.9, 2026-12-01)."""
+        that text; zsh does so for `let`, compared numbers, subscripts written in the line, the values its
+        integer and float declarations take or find in a name, and an assignment before a command to such a name
+        (checked in zsh 5.9 with the array set, 2026-12-05), and runs every substitution in the value `${(e)name}`
+        names. A name the math of such a value sets may still hold its earlier value, as only one of the shells may
+        read it. `[`, `test`, and `kill` read numbers without math, and so do bash's `exit`, `shift`, and
+        `printf %d`, which zsh reads as math and the hook does not yet (checked in bash 3.2 and 5.2 and zsh 5.9,
+        2026-12-01 and 2026-12-05)."""
         for name, (command, expected) in VALUE_REREAD_CASES.items():
             with self.subTest(name, command=command):
                 calls = expand_shell_command(command, WORK_DIRECTORY, NO_CONFIG_DIRECTORY)

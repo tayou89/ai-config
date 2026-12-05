@@ -77,6 +77,7 @@ MARK_STAND_IN = "x"
 UNKNOWN_TEXT_START = "$"
 COMMAND_SUBSTITUTION_OPEN = "$("
 BACKTICK = "`"
+BACKSLASH = "\\"
 HEREDOC_QUOTE_PATTERN = re.compile(r'\\[\s\S]|"')
 HEREDOC_QUOTE_ESCAPES = {'"': '\\"', '\\"': '\\\\\\"'}
 LINE_BREAK = "\n"
@@ -85,7 +86,7 @@ TEXT_ENCODING = "utf-8"
 REPLACE_ERRORS = "replace"
 GIT_CONFIG_FOUND = 0
 GIT_CONFIG_NOT_FOUND = 1
-_HEREDOC_EXPANSION_MARKS = ("$", BACKTICK, "\\")
+_HEREDOC_EXPANSION_MARKS = ("$", BACKTICK, BACKSLASH)
 VARIABLE_NAME_PATTERN = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
 FOR_WORD = "for"
 SELECT_WORD = "select"
@@ -93,11 +94,14 @@ LOOP_KEYWORDS = frozenset({FOR_WORD, SELECT_WORD})
 CURRENT_SHELL_PIPE_SHELLS = frozenset({"zsh", "ksh"})
 LAST_WORD_SHELLS = frozenset({"bash", "zsh"})
 GETOPTS_NAME = "getopts"
+READ_NAME = "read"
+REPLY_VARIABLE = "REPLY"
 PRINTF_NAME = "printf"
+PRINT_NAME = "print"
 VARIABLE_OPTION = "-v"
 VARIABLE_NAME_OPTIONS = frozenset({VARIABLE_OPTION, "-a"})
 READER_OPTIONS_WITH_VALUE = {
-    "read": frozenset({"-a", "-d", "-i", "-n", "-N", "-p", "-t", "-u"}),
+    READ_NAME: frozenset({"-a", "-d", "-i", "-n", "-N", "-p", "-t", "-u"}),
     "mapfile": frozenset({"-C", "-c", "-d", "-n", "-O", "-s", "-u"}),
     "readarray": frozenset({"-C", "-c", "-d", "-n", "-O", "-s", "-u"}),
 }
@@ -263,10 +267,13 @@ TRAP_RESET_WORDS = frozenset({"-", ""})
 TRAP_LIST_LETTERS = frozenset("lpP")
 DECLARATION_NAMES = frozenset({"local", "typeset", "declare", "integer", "float", "readonly", "export"})
 LOCAL_DECLARATION_NAMES = frozenset({"local", "typeset", "declare", "integer", "float"})
-NUMBER_DECLARATION_NAMES = frozenset({"integer", "float"})
+INTEGER_DECLARATION_LETTER = "i"
+FLOAT_DECLARATION_LETTER = "F"
+NUMBER_DECLARATION_LETTERS = {"integer": INTEGER_DECLARATION_LETTER, "float": FLOAT_DECLARATION_LETTER}
+NUMBER_DECLARATION_NAMES = frozenset(NUMBER_DECLARATION_LETTERS)
 VALUE_KEEPING_DECLARATIONS = frozenset({"export", "readonly"})
 LITERAL_DECLARATION_LETTERS = frozenset("rxg")
-LISTING_DECLARATION_LETTERS = frozenset("pfF")
+LISTING_DECLARATION_LETTERS = frozenset("pf")
 GLOBAL_DECLARATION_LETTER = "g"
 LOCAL_NAME = "local"
 CURRENT_SHELL_WRAPPERS = frozenset({"builtin", "command", "noglob", "nocorrect", TIME_WORD, DASH_MODIFIER})
@@ -282,11 +289,12 @@ LET_NAME = "let"
 TEST_NAMES = frozenset({"test", "["})
 ARITHMETIC_TEST_OPERATORS = frozenset({"-eq", "-ne", "-lt", "-le", "-gt", "-ge"})
 CONDITION_SEPARATORS = AND_OR_OPERATORS | {"!", "(", ")", CONDITIONAL_CLOSE}
-INTEGER_DECLARATION_LETTER = "i"
 INTEGER_DECLARATION_NAMES = LOCAL_DECLARATION_NAMES - NUMBER_DECLARATION_NAMES
+MATH_DECLARATION_LETTERS = frozenset("iFE")
+MATH_ATTRIBUTE_DECLARATIONS = INTEGER_DECLARATION_NAMES | VALUE_KEEPING_DECLARATIONS
 ATTRIBUTE_REMOVAL_PREFIX = "+"
 DECLARATION_OPTION_PREFIXES = "-+"
-SUBSCRIPTED_NAME_SETTERS = INTEGER_DECLARATION_NAMES | {"export", "read", GETOPTS_NAME}
+SUBSCRIPTED_NAME_SETTERS = INTEGER_DECLARATION_NAMES | {"export", READ_NAME, GETOPTS_NAME}
 SUBSCRIPT_OPEN = "["
 LIST_SUBSCRIPTS = (POSITIONAL_ALL, POSITIONAL_JOINED)
 SUBSCRIPT_START_PATTERN = re.compile(r"(?<![A-Za-z0-9_])[A-Za-z_][A-Za-z0-9_]*\[")
@@ -507,6 +515,16 @@ INPUT_KEEPING_NAMES = frozenset(
 )
 ECHO_PROGRAM = "echo"
 PRINTF_PROGRAM = "printf"
+PRINT_FORMAT_LETTER = "f"
+PRINT_RAW_LETTER = "r"
+PRINT_OPTIONS_END = "-"
+VARIABLE_LETTER = "v"
+PRINT_OPTION_LETTERS = frozenset("abcCDfilmnNoOpPrRsSuvxXz")
+PRINT_VALUE_LETTERS = frozenset("CfuvxX")
+PRINT_KNOWN_OUTPUT_LETTERS = frozenset("fnrv")
+PRINTF_OPTION_LETTERS = frozenset(VARIABLE_LETTER)
+FORMAT_PRINT_NAMES = frozenset({PRINTF_NAME, PRINT_NAME})
+READ_ESCAPE_PATTERN = re.compile(r"\\(.)", re.DOTALL)
 SEARCH_PATH_VARIABLE = "PATH"
 SEARCH_PATH_ARRAY = "path"
 SEARCH_PATH_SEPARATOR = ":"
@@ -1317,6 +1335,17 @@ class _SearchHit:
     chosen_by_line: bool
 
 
+@dataclass(frozen=True)
+class _OptionValue:
+    """An option of a builtin that takes a value: `position` is the word that gives the value, which is the
+    option's own word when `is_attached`, as in `-vname`, and the next word otherwise."""
+
+    letter: str
+    position: int
+    text: str
+    is_attached: bool
+
+
 @dataclass
 class _ConcurrentRead:
     """A file read that may come after later writes of the line: `any_time` for one in a background job, which may
@@ -1493,11 +1522,12 @@ class _PendingHeredoc:
 class _Argument:
     """`count_known`: the word stands for exactly one word, so the words after it keep their positions. `attributed`:
     a declaration such as `local -l` or `integer` gave the variable an attribute that changes the text later
-    assignments give it, so those are known only when the line runs. `reads_math`: that attribute, as `-i` gives,
-    makes bash read each value later assigned to the variable as math. `forwarded`: the text came, at least in part,
-    from `$1`, `"$@"`, or `$*`, so one word written in the line may reach several calls this way. `split_apart`:
-    bash split the word out of an unquoted variable's value, which zsh keeps whole. `reread_texts`: the texts a value
-    known only when the line runs may have, as the arms of an `if` give it, which the shell may read again.
+    assignments give it, so those are known only when the line runs. `math_letters`: the attributes among those, as `-i`
+    and zsh's `-F` and `-E` give, that make the shell read each value later assigned to the variable as math.
+    `forwarded`: the text came, at least in part, from `$1`, `"$@"`, or `$*`, so one word written in the line may reach
+    several calls this way. `split_apart`: bash split the word out of an unquoted variable's value, which zsh keeps
+    whole. `reread_texts`: the texts a value known only when the line runs may have, as the arms of an `if` give it,
+    which the shell may read again.
     `hides_credential`: the text is a credential file's, left unread, which no shell may be given to run.
     `approximate`: the text fed to a program's input is only close to what it gets, as `CommandCall.approximates_stdin`
     describes."""
@@ -1508,7 +1538,7 @@ class _Argument:
     unquoted_prefix: str
     count_known: bool = True
     attributed: bool = False
-    reads_math: bool = False
+    math_letters: frozenset[str] = frozenset()
     forwarded: bool = False
     split_apart: bool = False
     reread_texts: tuple[str, ...] = ()
@@ -1870,7 +1900,8 @@ class _ExpansionState:
         self.variables[LAST_ARGUMENT_NAME] = _make_unsure_argument(self.variables.get(LAST_ARGUMENT_NAME), *values)
 
     def reads_math(self, name: str) -> bool:
-        """Whether bash reads a value given to the variable as math, as it does for one declared with `-i`."""
+        """Whether the shell reads a value given to the variable as math, as for one declared with `-i`, or with
+        zsh's `-F` or `-E`."""
         return _reads_math(self.variables.get(name))
 
 
@@ -2709,7 +2740,7 @@ class _Lexer:
 
             if character == ")" and depth == 0:
                 break
-            elif character == "\\":
+            elif character == BACKSLASH:
                 self._index += 2
             elif character == "'":
                 self._read_single_quoted()
@@ -2876,7 +2907,7 @@ class _Lexer:
 
             if self._text.startswith("\\\n", self._index):
                 self._index += 2
-            elif character == "\\":
+            elif character == BACKSLASH:
                 parts.append(self._text[self._index + 1:self._index + 2])
                 self._index += 2
                 quoted = True
@@ -2936,9 +2967,9 @@ class _Lexer:
             character = self._text[self._index]
             following = self._text[self._index + 1:self._index + 2]
 
-            if character == "\\" and following == "\n":
+            if character == BACKSLASH and following == "\n":
                 self._index += 2
-            elif character == "\\" and following in ('$', '`', '"', "\\"):
+            elif character == BACKSLASH and following in ("$", "`", '"', BACKSLASH):
                 parts.append(following)
                 self._index += 2
             elif character == "$":
@@ -3012,7 +3043,7 @@ class _Lexer:
         while self._index < len(self._text) and self._text[self._index] != "'":
             character = self._text[self._index]
 
-            if character == "\\" and self._index + 1 < len(self._text):
+            if character == BACKSLASH and self._index + 1 < len(self._text):
                 parts.append(self._read_ansi_c_escape())
             else:
                 parts.append(character)
@@ -3099,7 +3130,7 @@ class _Lexer:
 
         if differs:
             self._shell_reading.mark_difference()
-        if character == "\\":
+        if character == BACKSLASH:
             return 2, 0
         elif is_skipped_quote:
             return self._find_closing_quote(index) + 1 - index, 0
@@ -3119,7 +3150,7 @@ class _Lexer:
         end = index + 1
 
         while end < len(self._text) and self._text[end] != quote:
-            end += 2 if quote != "'" and self._text[end] == "\\" else 1
+            end += 2 if quote != "'" and self._text[end] == BACKSLASH else 1
         return min(end, len(self._text))
 
     def _read_backtick(self) -> str:
@@ -3181,7 +3212,7 @@ class _Lexer:
             if character in (opening, closing):
                 depth += 1 if character == opening else -1
                 self._index += 1
-            elif character == "\\":
+            elif character == BACKSLASH:
                 self._read_math_escape(closing)
             elif character == "$":
                 self._read_dollar(inside_double_quotes=True)
@@ -3370,11 +3401,12 @@ class CommandExpander:
             SET_NAME: self._expand_set,
             FOR_WORD: self._expand_variable_reader,
             SELECT_WORD: self._expand_variable_reader,
-            "read": self._expand_variable_reader,
+            READ_NAME: self._expand_variable_reader,
             "mapfile": self._expand_variable_reader,
             "readarray": self._expand_variable_reader,
-            "getopts": self._expand_variable_reader,
-            "printf": self._expand_variable_reader,
+            GETOPTS_NAME: self._expand_variable_reader,
+            PRINTF_NAME: self._expand_variable_reader,
+            PRINT_NAME: self._expand_variable_reader,
             ENV_NAME: self._expand_env,
             "xargs": self._expand_xargs,
             "find": self._expand_find,
@@ -4054,14 +4086,12 @@ class CommandExpander:
         self._expanded_count += 1
         self._check_expansion_budget()
         if remaining:
-            variables = dict(assigned)
-
             return self._expand_with_command_variables(
                 remaining,
                 all_assignments,
                 stdin_texts,
                 state,
-                variables,
+                assigned,
                 finds_functions,
             )
         elif all_assignments:
@@ -4082,17 +4112,30 @@ class CommandExpander:
         assignments: list[tuple[str, str]],
         stdin_texts: list[_Argument],
         state: _ExpansionState,
-        variables: dict[str, _Argument],
+        assigned: list[tuple[str, _Argument]],
         finds_functions: bool,
     ) -> list[CommandCall]:
         """Assignments before a command reach only the process it starts, such as `C=commit sh -c 'git $C'`."""
         previous = state.command_variables
+        reread_calls = self._expand_prefix_math(assigned, state)
 
-        state.command_variables = {**previous, **variables}
+        state.command_variables = {**previous, **dict(assigned)}
         try:
-            return self._expand_named(arguments, assignments, stdin_texts, state, finds_functions)
+            return [*reread_calls, *self._expand_named(arguments, assignments, stdin_texts, state, finds_functions)]
         finally:
             state.command_variables = previous
+
+    def _expand_prefix_math(self, assigned: list[tuple[str, _Argument]], state: _ExpansionState) -> list[CommandCall]:
+        """The commands zsh runs as it gives the assignments before a command their values in turn, reading one to a
+        variable that holds `-i` as math with the values the ones before it gave (checked in zsh 5.9, 2026-12-03
+        and 2026-12-05). The assignments last only while the command runs, so the hook takes back what they
+        changed, which leaves a name their math sets with its earlier value, as bash does (checked in bash 3.2,
+        2026-12-05)."""
+        snapshot = state.take_snapshot()
+        calls = [call for name, value in assigned for call in self._assign_variable(name, value, state)]
+
+        state.leave_subshell(snapshot)
+        return calls
 
     def _expand_named(
         self,
@@ -4564,22 +4607,29 @@ class CommandExpander:
     ) -> list[CommandCall]:
         """A loop or a reading builtin sets variables to values known only when the line runs, so a value an earlier
         assignment gave them no longer holds: `C=status; for C in commit; do git $C; done` commits. bash reads each
-        value it gives a variable declared with `-i` as math (checked in bash 3.2 and 5.2, 2026-12-01). A readonly name
-        keeps its value, which the builtin cannot change, so a name that has one may still hold it (review of the
-        code, 2026-12-03)."""
+        value it gives a variable declared with `-i` as math (checked in bash 3.2 and 5.2, 2026-12-01), as zsh does,
+        also for an element of such an array and for the whole text `printf -v` or zsh's `print -v` makes (checked in
+        bash 3.2 and zsh 5.9, 2026-12-05). A readonly name keeps its value, which the builtin cannot change, so a name
+        that has one may still hold it (review of the code, 2026-12-03). An element the builtin sets keeps the value
+        among its array's, which later math reads through the array's name (review of the code, 2026-12-05)."""
         call = self._make_call(arguments, assignments, state, stdin_texts)
         words = [argument.text for argument in arguments]
-        names = _list_read_variables(words)
-        reads_math = any(state.reads_math(name) for name in names)
-        values = _list_read_values(words, stdin_texts) if reads_math else []
+        targets = _list_read_targets(words)
+        names = [target for target in targets if VARIABLE_NAME_PATTERN.match(target)]
+        arrays = [_read_array_name(target) for target in targets if SUBSCRIPTED_NAME_PATTERN.match(target)]
+        reads_math = any(state.reads_math(_read_array_name(target)) for target in targets)
         given = _read_given_value(arguments)
-        reread_calls = self._expand_math(values, state, set())
+        values = _list_written_values(words, stdin_texts, given) if reads_math else []
+        hides_math = reads_math and _hides_printed_value(arguments)
+        reread_calls = self._expand_value_math(values, state)
 
         for name in names:
             state.assign(name, _keep_earlier_value(_read_variable(name, state), given))
+        for array in arrays:
+            _add_element_value(state, array, given)
         if POSITIONAL_ARRAY_NAME in names:
             state.positional.forget()
-        return [*reread_calls, call]
+        return [*reread_calls, _mark_unread(call, hides_math)]
 
     def _expand_xargs(
         self,
@@ -4905,14 +4955,19 @@ class CommandExpander:
         variable may change. In a function, `local` names, and `typeset` and `declare` ones without `-g`, get their
         values back when it returns; outside one, bash refuses `local` while zsh takes it, so its value is known
         only when the line runs. `-p` and `-f` only show or mark. bash reads a value as math when `declare`,
-        `typeset`, or `local` gives `-i` or any declaration sets a variable that holds it, which only `+i` takes
-        away (checked in bash 3.2 and 5.2, 2026-12-01)."""
+        `typeset`, or `local` gives `-i` or any declaration sets a variable that holds it, which `+i` takes away
+        (checked in bash 3.2 and 5.2, 2026-12-01). zsh also does for `export` and `readonly` with `-i`, for `-F`,
+        `-E`, `integer`, and `float`, and reads the value a name holds as math when a declaration gives it one of
+        them; bash's `-F` only lists functions, so a name it is given with no value is read as zsh does. zsh's `+i`
+        leaves `-F` and `-E` in place, so the hook keeps which of them a name holds, and an element a declaration
+        assigns, as `typeset 'a[1]=...'`, is kept among its array's values, the array taking any attribute given
+        (checked in bash 3.2 and zsh 5.9, 2026-12-05)."""
         call = self._make_call(arguments, assignments, state, stdin_texts)
         name = os.path.basename(arguments[0].text)
         words = [argument.text for argument in arguments[1:]]
         letters = _read_declaration_letters(words)
         removed = _read_declaration_letters(words, ATTRIBUTE_REMOVAL_PREFIX)
-        gives_integer = INTEGER_DECLARATION_LETTER in (letters - removed) and name in INTEGER_DECLARATION_NAMES
+        given_math = _list_given_math_letters(name, words)
         local_names = state.local_names
         is_local = name in LOCAL_DECLARATION_NAMES and GLOBAL_DECLARATION_LETTER not in letters
         is_known_scope = local_names is not None or name != LOCAL_NAME
@@ -4927,22 +4982,32 @@ class CommandExpander:
         for argument in changed:
             written_name, separator, value = argument.text.partition("=")
             variable = written_name.rstrip("+")
-            holds_integer = state.reads_math(variable) and INTEGER_DECLARATION_LETTER not in removed
-            reads_math = gives_integer or holds_integer
+            target = _read_array_name(variable)
+            is_name = VARIABLE_NAME_PATTERN.match(variable) is not None
+            math_letters = given_math | (_read_math_letters(state.variables.get(target)) - removed)
 
-            if separator and reads_math:
-                reread_calls.extend(self._expand_math([value], state, set()))
+            if separator and math_letters:
+                reread_calls.extend(self._expand_value_math([value], state))
+            elif given_math and is_name:
+                reread_calls.extend(self._expand_value_math([variable], state))
             if variable == POSITIONAL_ARRAY_NAME:
                 state.positional.forget()
-            elif VARIABLE_NAME_PATTERN.match(variable):
+            elif is_name:
                 if is_local and local_names is not None:
                     local_names.add(variable)
                 if attributed:
-                    state.variables[variable] = _make_attributed_argument(reads_math)
+                    state.variables[variable] = _make_attributed_argument(math_letters)
                 elif separator and keeps_text and not written_name.endswith("+"):
                     state.assign(variable, _split_assigned_argument(argument)[1])
                 elif separator or name not in VALUE_KEEPING_DECLARATIONS:
                     state.assign(variable, _make_hidden_argument())
+            elif VARIABLE_NAME_PATTERN.match(target):
+                if attributed:
+                    held = state.variables.get(target)
+
+                    state.variables[target] = _join_values(held, _make_attributed_argument(math_letters))
+                if separator:
+                    _add_element_value(state, target, _split_assigned_argument(argument)[1])
         return [*reread_calls, call]
 
     def _expand_alias_definition(
@@ -5502,7 +5567,7 @@ class CommandExpander:
             if state.reads_math(array):
                 texts = _list_all_value_texts(values)
 
-                calls.extend(self._expand_math(texts, state, set()))
+                calls.extend(self._expand_value_math(texts, state))
             for value in values:
                 _add_element_value(state, array, value)
             if own is not None and not appends:
@@ -5520,12 +5585,34 @@ class CommandExpander:
         return [*math_calls, *self._expand_reexpansions(command.reexpanded_names, state)]
 
     def _expand_math(self, texts: list[str], state: _ExpansionState, read_names: set[str]) -> list[CommandCall]:
-        """The commands math runs as the shell reads it: bash expands each array subscript in it, running the
-        substitutions there, and reads the value of each name in it as math in turn, while a substitution outside a
-        subscript stays text, so `x='a[$(cmd)]'; : $((x))` runs `cmd` and `x='$(cmd)'; : $((x))` does not
-        (checked in bash 3.2 and 5.2 and zsh 5.9, 2026-12-01). Each name's values are read once, in each text the
-        line may give them, and every text counts against the expansion limit; the names it sets are known only when
-        the line runs from then on, after every text has read them."""
+        """The commands the math the line itself writes runs, which every shell reads as math, so each name it sets
+        is known only when the line runs from then on, after every text has read them."""
+        calls, assigned = self._read_math_effects(texts, state, read_names)
+
+        _forget_names(assigned, state)
+        return calls
+
+    def _expand_value_math(self, texts: list[str], state: _ExpansionState) -> list[CommandCall]:
+        """The commands math runs when the shell reads a value a variable takes or holds as math. Which shell reads
+        it, and which of the texts it reads, is known only when the line runs, as zsh reads a value `-F` gives as
+        math and bash does not, so each name the math sets may still hold its earlier value (review of the code,
+        2026-12-05)."""
+        calls, assigned = self._read_math_effects(texts, state, set())
+
+        _mark_names_unsure(assigned, state)
+        return calls
+
+    def _read_math_effects(
+        self,
+        texts: list[str],
+        state: _ExpansionState,
+        read_names: set[str],
+    ) -> tuple[list[CommandCall], list[str]]:
+        """The commands math runs as the shell reads it, and the names it sets: bash expands each array subscript in
+        it, running the substitutions there, and reads the value of each name in it as math in turn, while a
+        substitution outside a subscript stays text, so `x='a[$(cmd)]'; : $((x))` runs `cmd` and
+        `x='$(cmd)'; : $((x))` does not (checked in bash 3.2 and 5.2 and zsh 5.9, 2026-12-01). Each name's values
+        are read once, in each text the line may give them, and every text counts against the expansion limit."""
         calls: list[CommandCall] = []
         pending = list(texts)
         assigned: list[str] = []
@@ -5540,8 +5627,7 @@ class CommandExpander:
             for name in _list_math_names(text):
                 pending.extend([] if name in read_names else _list_reread_texts(name, state))
                 read_names.add(name)
-        _forget_names(assigned, state)
-        return calls
+        return calls, assigned
 
     def _expand_subscripts(self, text: str, state: _ExpansionState) -> list[CommandCall]:
         return [
@@ -5565,11 +5651,11 @@ class CommandExpander:
         ]
 
     def _assign_variable(self, name: str, value: _Argument, state: _ExpansionState) -> list[CommandCall]:
-        """Assign a value, which bash reads as math first when the variable holds `-i` (checked in bash 3.2,
-        2026-12-01). The value of `name=(...)` stands for the array's words, which `_keep_array_values` reads one by
-        one."""
+        """Assign a value, which the shell reads as math first when the variable holds `-i`, or zsh's `-F` or `-E`
+        (checked in bash 3.2, 2026-12-01, and zsh 5.9, 2026-12-05). The value of `name=(...)` stands for the array's
+        words, which `_keep_array_values` reads one by one."""
         number_texts = _list_value_texts(value) if state.reads_math(name) else []
-        calls = self._expand_math(number_texts, state, set())
+        calls = self._expand_value_math(number_texts, state)
 
         state.assign(name, value)
         return calls
@@ -5606,10 +5692,10 @@ class CommandExpander:
         number_texts = _list_value_texts(value) if reads_math else []
         read_texts = _list_all_value_texts(read)
         held_texts = _list_reread_texts(array, state)
-        calls = self._expand_math([f"{array}[{subscript}]", *number_texts, *read_texts, *held_texts], state, {array})
+        calls = self._expand_math([f"{array}[{subscript}]", *read_texts, *held_texts], state, {array})
 
         _add_element_value(state, array, value)
-        return calls
+        return [*calls, *self._expand_value_math(number_texts, state)]
 
     def _expand_rerun_substitutions(self, text: str, state: _ExpansionState) -> list[CommandCall]:
         """Run the substitutions a text holds as the shell runs them when it reads the text again, each in a subshell,
@@ -6426,8 +6512,8 @@ def _make_hidden_argument() -> _Argument:
     return _Argument(DYNAMIC_PLACEHOLDER, False, True, DYNAMIC_PLACEHOLDER)
 
 
-def _make_attributed_argument(reads_math: bool) -> _Argument:
-    return dataclasses.replace(_make_hidden_argument(), attributed=True, reads_math=reads_math)
+def _make_attributed_argument(math_letters: frozenset[str]) -> _Argument:
+    return dataclasses.replace(_make_hidden_argument(), attributed=True, math_letters=math_letters)
 
 
 def _make_open_argument() -> _Argument:
@@ -6790,7 +6876,7 @@ def _read_echo_output(arguments: list[_Argument]) -> _Argument:
     operands = arguments[len(options) :]
     ending = "" if any(ECHO_NO_NEWLINE_LETTER in option.text for option in options) else LINE_BREAK
 
-    if any(argument.dynamic for argument in arguments) or any("\\" in operand.text for operand in operands):
+    if any(argument.dynamic for argument in arguments) or any(BACKSLASH in operand.text for operand in operands):
         return _make_unknown_text()
     else:
         return _make_literal_text(" ".join(operand.text for operand in operands) + ending)
@@ -6799,7 +6885,14 @@ def _read_echo_output(arguments: list[_Argument]) -> _Argument:
 def _read_printf_output(arguments: list[_Argument]) -> _Argument:
     operands = arguments[1:] if arguments and arguments[0].text == OPTION_END else arguments
     is_plain = bool(operands) and not operands[0].text.startswith(OPTION_PREFIX)
-    text = _apply_printf_format(operands[0].text, [operand.text for operand in operands[1:]]) if is_plain else None
+
+    return _format_printf_operands(operands) if is_plain else _make_unknown_text()
+
+
+def _format_printf_operands(operands: list[_Argument]) -> _Argument:
+    """What printf prints for its format and the words after it. It is known only when the line runs if the hook
+    cannot apply the format, or if a word is known only then."""
+    text = _apply_printf_format(operands[0].text, [operand.text for operand in operands[1:]]) if operands else None
 
     if text is None or any(operand.dynamic for operand in operands):
         return _make_unknown_text()
@@ -7068,9 +7161,9 @@ def _join_values(first: _Argument | None, second: _Argument | None) -> _Argument
     if first is not None and first == second:
         return first
     elif any(value is not None and value.attributed for value in (first, second)):
-        reads_math = _reads_math(first) or _reads_math(second)
+        math_letters = _read_math_letters(first) | _read_math_letters(second)
 
-        return dataclasses.replace(_make_unsure_argument(first, second), attributed=True, reads_math=reads_math)
+        return dataclasses.replace(_make_unsure_argument(first, second), attributed=True, math_letters=math_letters)
     else:
         return _make_unsure_argument(first, second)
 
@@ -7435,22 +7528,72 @@ def _mark_count_unknown(argument: _Argument) -> _Argument:
     return dataclasses.replace(argument, count_known=False, dynamic=dynamic)
 
 
-def _list_read_variables(words: list[str]) -> list[str]:
+def _list_read_targets(words: list[str]) -> list[str]:
     """The variables a loop sets (its first word), `getopts` sets (its second operand), `read` and `mapfile` set
-    (their operands), and `-v` or `-a` names."""
+    (their operands, and `REPLY` for `read` without one), `printf` and zsh's `print` set (their `-v` names), and
+    `-v` or `-a` names, as the line writes them, an array element with its subscript."""
     name = os.path.basename(words[0]) if words else ""
     named = _find_option_values(words[1:], VARIABLE_NAME_OPTIONS)
     operands = _list_reader_operands(words[1:], READER_OPTIONS_WITH_VALUE.get(name, VARIABLE_NAME_OPTIONS))
 
     if name in LOOP_KEYWORDS:
-        candidates = words[1:2]
+        return words[1:2]
     elif name == GETOPTS_NAME:
-        candidates = operands[1:2]
-    elif name == PRINTF_NAME:
-        candidates = named
+        return operands[1:2]
+    elif name in FORMAT_PRINT_NAMES:
+        return _list_print_variables(words)
+    elif name == READ_NAME and not named and not operands:
+        return [REPLY_VARIABLE]
     else:
-        candidates = [*named, *operands]
-    return [candidate for candidate in candidates if VARIABLE_NAME_PATTERN.match(candidate)]
+        return [*named, *operands]
+
+
+def _list_print_variables(words: list[str]) -> list[str]:
+    """The names `print -v` and `printf -v` set, also in `-nv name` and `-vname` (checked in bash 3.2 and zsh 5.9,
+    2026-12-03)."""
+    return [value.text for value in _read_print_options(words)[0] if value.letter == VARIABLE_LETTER]
+
+
+def _list_print_formats(values: list[_OptionValue]) -> list[str]:
+    return [value.text for value in values if value.letter == PRINT_FORMAT_LETTER]
+
+
+def _read_print_options(words: list[str]) -> tuple[list[_OptionValue], int]:
+    """The options of `print` or `printf` that take a value and the position of the first operand: zsh's `print`
+    takes a value after `C`, `f`, `u`, `v`, `x`, and `X`, and `printf` after `v` in bash and zsh."""
+    if os.path.basename(words[0]) == PRINT_NAME:
+        return _read_option_values(words, PRINT_VALUE_LETTERS, PRINT_OPTION_LETTERS)
+    else:
+        return _read_option_values(words, PRINTF_OPTION_LETTERS, PRINTF_OPTION_LETTERS)
+
+
+def _read_option_values(
+    words: list[str],
+    value_letters: frozenset[str],
+    option_letters: frozenset[str],
+) -> tuple[list[_OptionValue], int]:
+    """Each option a builtin's words give that takes a value, joined to the letter or in the next word, as in
+    `-nv name` and `-vname`, and the position where the operands start: after `--`, at the first word that is not
+    an option, or, for a builtin whose letters are given, at a word with another letter before its value, as zsh's
+    `printf` takes `-%d` for its format (checked in bash 3.2 and zsh 5.9, 2026-12-03)."""
+    values: list[_OptionValue] = []
+    index = 1
+
+    while index < len(words) and _is_option(words[index]) and words[index] != OPTION_END:
+        letters = words[index][1:]
+        letter_index = next((position for position, letter in enumerate(letters) if letter in value_letters), None)
+        flags = letters if letter_index is None else letters[: letter_index + 1]
+        is_attached = letter_index is not None and letter_index + 1 < len(letters)
+        value_word_index = index if is_attached else index + 1
+
+        if not set(flags) <= option_letters:
+            break
+        elif letter_index is not None and value_word_index < len(words):
+            text = letters[letter_index + 1 :] if is_attached else words[value_word_index]
+
+            values.append(_OptionValue(letters[letter_index], value_word_index, text, is_attached))
+        index += 1 if letter_index is None or is_attached else 2
+    return values, index + (1 if words[index : index + 1] == [OPTION_END] else 0)
 
 
 def _list_reader_operands(words: list[str], options_with_value: frozenset[str]) -> list[str]:
@@ -7589,9 +7732,10 @@ def _find_reexpanded_names(inner: str) -> list[str]:
 
 def _list_math_words(words: list[str]) -> list[str]:
     """The words a command reads as math: `let`'s words, the numbers `[[` compares, and the names with a subscript
-    that `[[ -v`, `[ -v`, `read`, `getopts`, `printf -v`, and the declarations other than `readonly` set or test,
-    whose subscript the shell expands. `[` and `test` compare numbers without math, and `mapfile`, `readonly`, and
-    `unset` leave a subscript as written (checked in bash 3.2 and 5.2 and zsh 5.9, 2026-12-01)."""
+    that `[[ -v`, `[ -v`, `read`, `getopts`, `printf -v`, zsh's `print -v`, and the declarations other than
+    `readonly` set or test, whose subscript the shell expands. `[` and `test` compare numbers without math, and
+    `mapfile`, `readonly`, and `unset` leave a subscript as written (checked in bash 3.2 and 5.2 and zsh 5.9,
+    2026-12-01)."""
     name = os.path.basename(words[0])
 
     if name == LET_NAME:
@@ -7602,8 +7746,8 @@ def _list_math_words(words: list[str]) -> list[str]:
         return _list_tested_names(words)
     elif name in SUBSCRIPTED_NAME_SETTERS:
         return _list_subscripted_names(words[1:])
-    elif name == PRINTF_NAME:
-        return _list_subscripted_names(_find_option_values(words[1:], frozenset({VARIABLE_OPTION})))
+    elif name in FORMAT_PRINT_NAMES:
+        return _list_subscripted_names(_list_print_variables(words))
     else:
         return []
 
@@ -7640,14 +7784,16 @@ def _list_subscripted_names(words: list[str]) -> list[str]:
 
 
 def _list_read_values(words: list[str], stdin_texts: list[_Argument]) -> list[str]:
-    """The texts a reading builtin may give its variables: a loop's words after `in`, the format and words after
-    `printf -v name`, and the input of `read` and `mapfile`."""
+    """The texts a reading builtin may give its variables: a loop's words after `in`, the format and words after the
+    options of `printf -v name` and zsh's `print -v name`, and the input of `read` and `mapfile`."""
     name = os.path.basename(words[0])
 
     if name in LOOP_KEYWORDS:
         return words[words.index(IN_WORD) + 1 :] if IN_WORD in words else []
-    elif name == PRINTF_NAME:
-        return words[words.index(VARIABLE_OPTION) + 2 :] if VARIABLE_OPTION in words else []
+    elif name in FORMAT_PRINT_NAMES:
+        values, start = _read_print_options(words)
+
+        return [*_list_print_formats(values), *words[start:]]
     else:
         return [text for argument in stdin_texts for text in _list_value_texts(argument)]
 
@@ -7681,6 +7827,11 @@ def _list_math_assigned_names(text: str) -> list[str]:
 def _forget_names(names: list[str], state: _ExpansionState) -> None:
     for name in names:
         state.assign(name, _make_hidden_argument())
+
+
+def _mark_names_unsure(names: list[str], state: _ExpansionState) -> None:
+    for name in names:
+        state.assign(name, _keep_earlier_value(_read_variable(name, state), _make_hidden_argument()))
 
 
 def _remove_command_substitutions(text: str) -> str:
@@ -7826,7 +7977,8 @@ def _is_leading_assignment(argument: _Argument) -> bool:
 
 def _read_given_value(arguments: list[_Argument]) -> _Argument:
     """The value a loop or a reading builtin gives its variables: known only when the line runs, with a loop's known
-    words after `in` as the texts it may have, or the output of `printf -v name` when the hook can work it out."""
+    words after `in` as the texts it may have, or the output of `printf -v name` or zsh's `print -v name` when the
+    hook can work it out."""
     words = [argument.text for argument in arguments]
     name = os.path.basename(words[0]) if words else ""
 
@@ -7835,8 +7987,8 @@ def _read_given_value(arguments: list[_Argument]) -> _Argument:
         texts = tuple(sorted({item.text for item in items if not item.dynamic}))
 
         return dataclasses.replace(_make_hidden_argument(), reread_texts=texts)
-    elif name == PRINTF_NAME and words[1:2] == [VARIABLE_OPTION] and len(arguments) > 3:
-        return _read_printf_value(arguments[3:])
+    elif name in FORMAT_PRINT_NAMES and _list_print_variables(words):
+        return _read_print_value(arguments)
     else:
         return _make_hidden_argument()
 
@@ -7891,16 +8043,90 @@ def _may_name_glob_subst(text: str) -> bool:
     return GLOB_SUBST_OPTION in _normalize_option_name(text) or not OPTION_PATTERN_CHARACTERS.isdisjoint(text)
 
 
+def _list_written_values(words: list[str], stdin_texts: list[_Argument], given: _Argument) -> list[str]:
+    """The texts a reading builtin may write to its variables, which the shell reads as math for one that holds
+    `-i`: only the output of `printf -v` or `print -v` when the hook works it out, and otherwise each text it may
+    give, `read`'s input also as `read` leaves it without `-r`, each backslash dropped and the character after it
+    kept (checked in bash 3.2 and zsh 5.9, 2026-12-05)."""
+    name = os.path.basename(words[0])
+    given_texts = _list_value_texts(given)
+
+    if name in FORMAT_PRINT_NAMES and not given.dynamic:
+        return given_texts
+    else:
+        texts = [*_list_read_values(words, stdin_texts), *given_texts]
+        unescaped = [_remove_read_escapes(text) for text in texts] if name == READ_NAME else []
+
+        return list(dict.fromkeys([*texts, *unescaped]))
+
+
+def _remove_read_escapes(text: str) -> str:
+    """`read` without `-r` drops a backslash and keeps the character after it, except a line break, which it drops
+    too."""
+    return READ_ESCAPE_PATTERN.sub(lambda match: "" if match.group(1) == LINE_BREAK else match.group(1), text)
+
+
 def _keep_earlier_value(earlier: _Argument | None, given: _Argument) -> _Argument:
     return given if earlier is None else _make_unsure_argument(earlier, given)
 
 
-def _read_printf_value(arguments: list[_Argument]) -> _Argument:
-    """The value `printf -v name` gives: its output when the hook can work it out, and otherwise a value only the run
-    knows."""
-    output = _read_printf_output(arguments)
+def _read_print_value(arguments: list[_Argument]) -> _Argument:
+    """The value `printf -v name` or zsh's `print -v name` gives: its output when the hook can work it out, and
+    otherwise a value only the run knows."""
+    words = [argument.text for argument in arguments]
+    values, start = _read_print_options(words)
+    is_print = os.path.basename(words[0]) == PRINT_NAME
+    output = _read_print_output(arguments, values, start) if is_print else _format_printf_operands(arguments[start:])
 
     return _make_hidden_argument() if output.dynamic else _make_literal_argument(output.text)
+
+
+def _read_print_output(arguments: list[_Argument], values: list[_OptionValue], start: int) -> _Argument:
+    """What zsh's `print` gives: its words after the `-` that may end its options, joined by blanks, or its `-f`
+    format applied to them as `printf` does, when its other options are only `-n` and `-r` and, without `-r`, no
+    word holds a backslash, which it reads as an escape (checked in zsh 5.9, 2026-12-05); otherwise known only when
+    the line runs."""
+    words = [argument.text for argument in arguments]
+    letters = _list_print_letters(words, values, start)
+    formats = _list_print_formats(values)
+    operands = words[start + 1 :] if words[start : start + 1] == [PRINT_OPTIONS_END] else words[start:]
+    has_escape = PRINT_RAW_LETTER not in letters and any(BACKSLASH in operand for operand in operands)
+    is_dynamic = any(argument.dynamic for argument in arguments)
+    is_known = letters <= PRINT_KNOWN_OUTPUT_LETTERS and not has_escape and not is_dynamic
+
+    if is_known and formats:
+        output = _apply_printf_format(formats[-1], operands)
+    elif is_known:
+        output = " ".join(operands)
+    else:
+        output = None
+    return _make_unknown_text() if output is None else _make_literal_text(output)
+
+
+def _list_print_letters(words: list[str], values: list[_OptionValue], start: int) -> set[str]:
+    """The option letters `print` or `printf` words give before the operands, each word read up to the letter that
+    takes a value, whose value follows it or fills the next word."""
+    value_words = {value.position for value in values if not value.is_attached}
+    option_words = [word for position, word in enumerate(words[1:start], 1) if position not in value_words]
+    flags = {
+        letter
+        for word in option_words
+        if word != OPTION_END
+        for letter in itertools.takewhile(lambda character: character not in PRINT_VALUE_LETTERS, word[1:])
+    }
+
+    return flags | {value.letter for value in values}
+
+
+def _hides_printed_value(arguments: list[_Argument]) -> bool:
+    """Whether `printf -v` or `print -v` gives a value the hook cannot work out even with each word known, such as
+    one a `\\x24` escape, `%b`, or `%d` makes, which the shell reads as math when the variable holds `-i`
+    (checked in bash 3.2 and zsh 5.9, 2026-12-05); such a format hides the value also beside a word only the run
+    knows (review of the code, 2026-12-05)."""
+    is_format_print = os.path.basename(arguments[0].text) in FORMAT_PRINT_NAMES
+    written = [dataclasses.replace(argument, dynamic=False) for argument in arguments]
+
+    return is_format_print and _read_print_value(written).dynamic
 
 
 def _changes_search_path(state: _ExpansionState) -> bool:
@@ -8012,7 +8238,40 @@ def _read_declaration_letters(words: list[str], prefixes: str = DECLARATION_OPTI
 
 
 def _reads_math(value: _Argument | None) -> bool:
-    return value is not None and value.reads_math
+    return bool(_read_math_letters(value))
+
+
+def _read_array_name(target: str) -> str:
+    """The variable a target names: an array element's array, or the name itself."""
+    return target.partition(SUBSCRIPT_OPEN)[0]
+
+
+def _read_math_letters(value: _Argument | None) -> frozenset[str]:
+    return frozenset() if value is None else value.math_letters
+
+
+def _list_given_math_letters(name: str, words: list[str]) -> frozenset[str]:
+    """The attributes a declaration gives that make the shell read values as math: the one zsh's `integer` or
+    `float` gives, or those its options leave given."""
+    if name in NUMBER_DECLARATION_LETTERS:
+        return frozenset(NUMBER_DECLARATION_LETTERS[name])
+    elif name in MATH_ATTRIBUTE_DECLARATIONS:
+        return _apply_math_options(words)
+    else:
+        return frozenset()
+
+
+def _apply_math_options(words: list[str]) -> frozenset[str]:
+    """The math attributes a declaration's options leave given, read in order as zsh does, so `+i -i` gives `-i`
+    and `-i +i` gives nothing (checked in zsh 5.9, 2026-12-05); bash gives neither, so this reads as much as either
+    shell."""
+    given: frozenset[str] = frozenset()
+
+    for word in words:
+        is_option = _is_shell_option(word) and word != OPTION_END
+        named = MATH_DECLARATION_LETTERS.intersection(word[1:]) if is_option else frozenset()
+        given = given | named if word.startswith(OPTION_PREFIX) else given - named
+    return given
 
 
 def _is_shell_option(text: str) -> bool:
