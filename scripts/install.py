@@ -37,6 +37,24 @@ merge (2026-12-06). A --revision run that installs an older commit leaves a
 newer checkout where it is. Trouble here is a note, not a failed install:
 the files are in place, and --check keeps listing the commits not pulled.
 
+Only one run that writes installs at a time on a computer, since two
+installs that interleave could leave files from two commits, and the
+laptop's scheduled install runs beside the ones sessions start: --apply,
+and --remove-codex-hooks --apply, hold ~/.ai-config-install/install.lock,
+waiting up to ten minutes for another holder and then exiting with 8,
+every installed file left as it was. With --from-upstream the run here
+holds it and hands it to the copy, so a copy of an older commit, whose
+installer has no lock, still installs inside it. A job that runs several
+installs and checks as one, such as the laptop's scheduled install, may
+hold the lock itself and name the descriptor in
+AI_CONFIG_INSTALL_LOCK_DESCRIPTOR; the variable only says which descriptor
+to lock, so a run whose descriptor does not hold the lock still waits.
+Such a job holds it only when the installer it starts hands it on, since
+an older installer closes the descriptor before the copy starts, and the
+copy would then wait for the job's own lock. A dry run and --check take
+no lock. Windows has no such lock here, so an install there notes that it
+is not kept apart.
+
 Files the repository owns (rules, skills, scripts, mods) are copied as they
 are, execute permission included; an installed copy whose content matches
 but whose execute permission differs only has its permission set.
@@ -91,6 +109,7 @@ Exit codes:
     5  a command the hooks need is missing
     6  this operating system is not supported
     7  --check found differences
+    8  another install on this computer held the lock for too long
 """
 
 from __future__ import annotations
@@ -112,18 +131,22 @@ import sys
 import tempfile
 import time
 from collections import Counter
+from contextlib import AbstractContextManager, contextmanager, nullcontext
 from dataclasses import dataclass
 from enum import Enum, auto
 from functools import cached_property
 from pathlib import Path, PurePath, PurePosixPath
-from typing import Any, Callable, Dict, FrozenSet, Iterator, List, Mapping, Protocol, Sequence, Set, Tuple
+from typing import Any, Callable, Dict, FrozenSet, Iterator, List, Mapping, Protocol, Sequence, Set, TextIO, Tuple
+
+if sys.platform != "win32":
+    import fcntl
 
 
 class Runner(Protocol):
     def __call__(self, arguments: Sequence[str], timeout: float | None = None) -> subprocess.CompletedProcess[str]: ...
 
 
-Executor = Callable[[Sequence[str]], int]
+Executor = Callable[[Sequence[str], "int | None"], int]
 
 REPOSITORY_ROOT = Path(__file__).resolve().parent.parent
 CODEX_SOURCE_DIRECTORY = REPOSITORY_ROOT / "codex"
@@ -140,6 +163,15 @@ SCRIPTS_DIRECTORY = "scripts"
 MODS_DIRECTORY = "mods"
 BACKUPS_DIRECTORY = "backups"
 STATE_DIRECTORY = ".ai-config-install"
+INSTALL_LOCK_FILE = "install.lock"
+INSTALL_LOCK_VARIABLE = "AI_CONFIG_INSTALL_LOCK_DESCRIPTOR"
+INSTALL_LOCK_WAIT_SECONDS = 600
+INSTALL_LOCK_POLL_SECONDS = 1.0
+INSTALL_LOCK_WAIT_MESSAGE = "Waiting for another install on this computer to finish ({path} is held)."
+INSTALL_LOCK_TIMEOUT_MESSAGE = "Another install on this computer held {path} for more than {minutes} minutes, so nothing was installed; run this again once it has ended."
+INSTALL_LOCK_FAILED_MESSAGE = "Could not use the install lock {path} ({error}), so nothing was installed."
+UNLOCKED_PLATFORM_NOTE = "Windows has no install lock here, so make sure no other install runs at the same time."
+SECONDS_PER_MINUTE = 60
 BASE_DIRECTORY = "base"
 BACKUP_PREFIX = "ai-config-install-"
 MOD_MARKETPLACE_FILE = Path(".claude-plugin") / "marketplace.json"
@@ -480,6 +512,7 @@ EXIT_COMMAND_FAILED = 4
 EXIT_HOOK_RUNTIME_MISSING = 5
 EXIT_UNSUPPORTED_PLATFORM = 6
 EXIT_DIFFERENCES_FOUND = 7
+EXIT_INSTALL_LOCKED = 8
 
 
 class InstallError(Exception):
@@ -629,9 +662,15 @@ def run_command(arguments: Sequence[str], timeout: float | None = None) -> "subp
     return subprocess.run(list(arguments), capture_output=True, text=True, encoding="utf-8", timeout=timeout)
 
 
-def execute_command(arguments: Sequence[str]) -> int:
-    """Run a command whose output goes straight to this script's own output."""
-    return subprocess.run(list(arguments), check=False).returncode
+def execute_command(arguments: Sequence[str], lock_descriptor: int | None) -> int:
+    """Run a command whose output goes straight to this script's own output, handing it the install lock this run
+    holds, if any, so the command runs inside it."""
+    if lock_descriptor is None:
+        return subprocess.run(list(arguments), check=False).returncode
+    else:
+        environment = {**os.environ, INSTALL_LOCK_VARIABLE: str(lock_descriptor)}
+
+        return subprocess.run(list(arguments), check=False, pass_fds=(lock_descriptor,), env=environment).returncode
 
 
 def run_required(run: Runner, arguments: Sequence[str]) -> str:
@@ -3324,35 +3363,141 @@ def run_from_upstream(
     if fetch.returncode != 0:
         print(f"Could not fetch, so this is {name} as fetched last.")
     sys.stdout.flush()
+    with hold_install_lock(platform_paths.home, options.apply) as lock_descriptor:
+        return run_copy(run, execute, repository_root, commit, make_copy_arguments(options, checkout), lock_descriptor)
+
+
+def run_copy(
+    run: Runner,
+    execute: Executor,
+    repository_root: Path,
+    commit: str,
+    copy_arguments: Sequence[str],
+    lock_descriptor: int | None,
+) -> int:
+    """The copy runs inside the lock the caller holds, if any, so a copy of an older commit, whose installer has no
+    lock, is kept apart too."""
     with tempfile.TemporaryDirectory(prefix=UPSTREAM_COPY_PREFIX) as directory:
         copy = Path(directory) / repository_root.name
 
-        clone_commit(run, repository, commit, copy)
-        return execute([sys.executable, "-I", str(copy / INSTALL_SCRIPT), *make_copy_arguments(options, checkout)])
+        clone_commit(run, str(repository_root), commit, copy)
+        return execute([sys.executable, "-I", str(copy / INSTALL_SCRIPT), *copy_arguments], lock_descriptor)
 
 
 def run_install(platform_paths: Platform, options: Options) -> int:
-    check_registered_entries(REPOSITORY_ROOT)
-    if not options.allow_dirty:
-        run_command(["git", "-C", str(REPOSITORY_ROOT), "fetch", "--quiet"])
-        check_repository_clean(run_command, REPOSITORY_ROOT)
-        check_repository_up_to_date(run_command, REPOSITORY_ROOT)
-    check_hook_commands(platform_paths, shutil.which)
-    installer = Installer(platform_paths, options, run_command, shutil.which)
-    installer.install()
-    installer.print_summary()
-    installer.check_conflicts()
+    with hold_install_lock(platform_paths.home, options.apply):
+        check_registered_entries(REPOSITORY_ROOT)
+        if not options.allow_dirty:
+            run_command(["git", "-C", str(REPOSITORY_ROOT), "fetch", "--quiet"])
+            check_repository_clean(run_command, REPOSITORY_ROOT)
+            check_repository_up_to_date(run_command, REPOSITORY_ROOT)
+        check_hook_commands(platform_paths, shutil.which)
+        installer = Installer(platform_paths, options, run_command, shutil.which)
+        installer.install()
+        installer.print_summary()
+        installer.check_conflicts()
     return 0
 
 
 def run_codex_hook_removal(platform_paths: Platform, options: Options) -> int:
     """Take our lines out of Codex's hooks.json alone; no repository file is installed, so its state does not matter."""
-    installer = Installer(platform_paths, options, run_command, shutil.which)
+    with hold_install_lock(platform_paths.home, options.apply):
+        installer = Installer(platform_paths, options, run_command, shutil.which)
 
-    installer.remove_codex_hooks()
-    installer.print_changes()
-    installer.check_conflicts()
+        installer.remove_codex_hooks()
+        installer.print_changes()
+        installer.check_conflicts()
     return 0
+
+
+def hold_install_lock(
+    home: Path, writes: bool, wait_seconds: float | None = None
+) -> AbstractContextManager[int | None]:
+    """The lock a run that writes holds from its first check to its last write, giving the descriptor that holds it;
+    a run that writes nothing needs none. It lies in the home folder, not the Claude or Codex folder, since one install
+    writes both and the global Git ignore file. Whether it can be taken depends on the operating system running this
+    script, which lacks file locks on Windows, not on the computer the install is described for."""
+    if not writes:
+        return nullcontext()
+    elif sys.platform == "win32":
+        print(UNLOCKED_PLATFORM_NOTE)
+        return nullcontext()
+    else:
+        limit = INSTALL_LOCK_WAIT_SECONDS if wait_seconds is None else wait_seconds
+
+        return hold_lock_file(home / STATE_DIRECTORY / INSTALL_LOCK_FILE, limit)
+
+
+@contextmanager
+def hold_lock_file(path: Path, wait_seconds: float) -> Iterator[int]:
+    """An exclusive lock the operating system releases when its holder exits, even after a crash, as the merge tools'
+    integration lock is.
+
+    When the process that started this one names a descriptor of this same file in INSTALL_LOCK_VARIABLE, that
+    descriptor is locked instead of a new one: if the starter holds the lock, it is already this run's and the run goes
+    on at once, and if not, the run waits like any other, so the variable never lets a run skip the lock. The starter
+    lets the lock go, since this run only borrowed the descriptor.
+    """
+    inherited = read_inherited_lock(path)
+
+    if inherited is not None:
+        wait_for_lock(inherited, path, wait_seconds)
+        yield inherited
+    else:
+        with open_lock_file(path) as handle:
+            wait_for_lock(handle.fileno(), path, wait_seconds)
+            yield handle.fileno()
+
+
+def open_lock_file(path: Path) -> TextIO:
+    """Appending never empties the file, and a folder or file that cannot be made stops the run before it installs
+    anything."""
+    try:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        return open(path, "a", encoding="utf-8")
+    except OSError as error:
+        raise InstallError(EXIT_COMMAND_FAILED, INSTALL_LOCK_FAILED_MESSAGE.format(path=path, error=error)) from error
+
+
+def read_inherited_lock(path: Path) -> int | None:
+    """The descriptor INSTALL_LOCK_VARIABLE names when it is open on the lock file itself, or None."""
+    try:
+        descriptor = int(os.environ.get(INSTALL_LOCK_VARIABLE, ""))
+        opened = os.fstat(descriptor)
+        wanted = os.stat(path)
+    except (ValueError, OverflowError, OSError):
+        return None
+    else:
+        return descriptor if (opened.st_dev, opened.st_ino) == (wanted.st_dev, wanted.st_ino) else None
+
+
+def wait_for_lock(descriptor: int, path: Path, wait_seconds: float) -> None:
+    deadline = time.monotonic() + wait_seconds
+
+    if not take_lock_if_free(descriptor, path):
+        print(INSTALL_LOCK_WAIT_MESSAGE.format(path=path))
+        sys.stdout.flush()
+        while not take_lock_if_free(descriptor, path):
+            check_lock_wait_left(deadline, path, wait_seconds)
+            time.sleep(INSTALL_LOCK_POLL_SECONDS)
+
+
+def take_lock_if_free(descriptor: int, path: Path) -> bool:
+    try:
+        fcntl.flock(descriptor, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except BlockingIOError:
+        return False
+    except OSError as error:
+        raise InstallError(EXIT_COMMAND_FAILED, INSTALL_LOCK_FAILED_MESSAGE.format(path=path, error=error)) from error
+    else:
+        return True
+
+
+def check_lock_wait_left(deadline: float, path: Path, wait_seconds: float) -> None:
+    if time.monotonic() > deadline:
+        minutes = round(wait_seconds / SECONDS_PER_MINUTE)
+
+        raise InstallError(EXIT_INSTALL_LOCKED, INSTALL_LOCK_TIMEOUT_MESSAGE.format(path=path, minutes=minutes))
 
 
 def run_check(platform_paths: Platform, options: Options) -> int:
