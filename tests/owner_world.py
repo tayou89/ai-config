@@ -16,6 +16,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
+from steady_clock import SteadyClock
 from workflow_world import BASE, ENCODING, SCRIPTS_DIRECTORY, WorkflowWorld
 
 POLICY = {"mode": "pull-request", "base": BASE, "requiredChecks": ["checks"]}
@@ -83,8 +84,12 @@ class OwnerWorld:
         (self.home / RECORDS_PATH / "group" / "folder").mkdir(parents=True)
         for session in (OWNER, OTHER, THIRD, FOURTH):
             self.write_app_record(session)
+        self.clock = SteadyClock()
+        self.clock.update_environment(self.world.environment)
+        self.clock.start()
 
     def close(self) -> None:
+        self.clock.stop()
         self.world.close()
 
     def add_worktree(self, name: str) -> Path:

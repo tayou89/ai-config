@@ -143,7 +143,7 @@ class TakeoverTest(unittest.TestCase):
         self.fixture.create_file(OTHER_SESSION, PLUGIN_FILE, HANDED_TEXT)
 
     def tearDown(self) -> None:
-        self.fixture.directory.cleanup()
+        self.fixture.close()
 
     def test_without_takeover_a_whole_rewrite_is_tangled(self) -> None:
         self.fixture.create_file(OWN_SESSION, PLUGIN_FILE, rewrite(HANDED_TEXT))
@@ -255,7 +255,7 @@ class TakeoverQuestionTest(unittest.TestCase):
         self.command = " ".join(command_parts)
 
     def tearDown(self) -> None:
-        self.fixture.directory.cleanup()
+        self.fixture.close()
 
     def test_takeover_from_an_archived_session_runs_without_asking(self) -> None:
         self.fixture.add_app_record(OTHER_SESSION, is_archived=True)
@@ -306,7 +306,7 @@ class NoStageDialogTest(unittest.TestCase):
         self.command = " ".join(command_parts)
 
     def tearDown(self) -> None:
-        self.fixture.directory.cleanup()
+        self.fixture.close()
 
     def test_dialog_lists_the_index_contents(self) -> None:
         self.fixture.append(LOG_FILE, MINE_2)
@@ -363,7 +363,7 @@ class CommitHookRecordTest(unittest.TestCase):
         hook.chmod(0o755)
 
     def tearDown(self) -> None:
-        self.fixture.directory.cleanup()
+        self.fixture.close()
 
     def test_hook_rewrite_is_recorded_as_the_sessions_write(self) -> None:
         self.fixture.write(OWN_SESSION, LOG_FILE, MINE_1)

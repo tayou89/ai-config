@@ -31,6 +31,7 @@ from pathlib import Path
 from typing import Any
 from unittest import mock
 
+from steady_clock import SteadyClock
 from workflow_world import BASE, WorkflowWorld, record_direct_workflow
 
 
@@ -1213,6 +1214,11 @@ class WrapperHeadFixture:
         self.git_config = self.root / "gitconfig"
         self.config_directory = self.root / "config"
         self.tool_uses = 0
+        self.clock = SteadyClock()
+
+    def close(self) -> None:
+        self.clock.stop()
+        self.directory.cleanup()
 
     def create(self) -> None:
         self.git_config.write_text("[user]\n\tname = Wrapper Test\n\temail = wrapper@example.com\n")
@@ -1225,6 +1231,7 @@ class WrapperHeadFixture:
         seed = self.run_git("commit-tree", self.run_git("write-tree"), "-m", "Chore: seed")
         self.run_git("update-ref", "HEAD", seed)
         self.create_shim()
+        self.clock.start()
 
     def create_shim(self) -> None:
         shim = self.shim_directory / "git"
@@ -1271,6 +1278,7 @@ class WrapperHeadFixture:
             environment[LANDING_VARIABLE] = landing.value
         if session is not None:
             environment[SESSION_VARIABLE] = session
+        self.clock.update_environment(environment)
         return environment
 
     def run_git(self, *arguments: str, index: Path | None = None) -> str:
@@ -1414,7 +1422,7 @@ class CommitWrapperHeadTest(unittest.TestCase):
         self.fixture.create()
 
     def tearDown(self) -> None:
-        self.fixture.directory.cleanup()
+        self.fixture.close()
 
     def test_private_index_requires_expected_head(self) -> None:
         self.fixture.edit("b.txt", "mine\n")
@@ -2719,6 +2727,11 @@ class SessionWritesFixture:
         self.private_index = self.root / "private-index"
         self.git_config = self.root / "gitconfig"
         self.tool_uses = 0
+        self.clock = SteadyClock()
+
+    def close(self) -> None:
+        self.clock.stop()
+        self.directory.cleanup()
 
     def create(self) -> None:
         self.git_config.write_text("[user]\n\tname = Record Test\n\temail = record@example.com\n")
@@ -2728,6 +2741,7 @@ class SessionWritesFixture:
         (self.repository / LOG_FILE).write_text(LOG_BASE)
         self.run_git("add", LOG_FILE)
         self.run_git("commit", "-q", "-m", "Chore: seed")
+        self.clock.start()
 
     def environment(self, session: str | None, index: Path | None = None) -> dict[str, str]:
         environment = {
@@ -2747,6 +2761,7 @@ class SessionWritesFixture:
             environment[SESSION_VARIABLE] = session
         if index is not None:
             environment[PRIVATE_INDEX_VARIABLE] = str(index)
+        self.clock.update_environment(environment)
         return environment
 
     def run_git(self, *arguments: str, index: Path | None = None) -> str:
@@ -3078,7 +3093,7 @@ class SessionWritesTest(unittest.TestCase):
         self.fixture.create()
 
     def tearDown(self) -> None:
-        self.fixture.directory.cleanup()
+        self.fixture.close()
 
     def write_mixed_log(self) -> None:
         self.fixture.write(OWN_SESSION, LOG_FILE, MINE_1)
@@ -3951,7 +3966,7 @@ class CommandScopeTest(unittest.TestCase):
         self.fixture.create()
 
     def tearDown(self) -> None:
-        self.fixture.directory.cleanup()
+        self.fixture.close()
 
     def test_file_redirections_mark_the_call_as_writing(self) -> None:
         for command in FILE_WRITING_COMMANDS:
@@ -4244,7 +4259,7 @@ class IncludeDialogTest(unittest.TestCase):
         self.command = f'cd {self.fixture.repository} && ~/.claude/scripts/claude-commit.py --expect-head abc --include-unrecorded {LOG_FILE} "{HEAD_COMMIT_SUBJECT}" {LOG_FILE}'
 
     def tearDown(self) -> None:
-        self.fixture.directory.cleanup()
+        self.fixture.close()
 
     def test_wrapper_says_not_to_ask_in_chat(self) -> None:
         self.fixture.start_command(OTHER_SESSION)
@@ -4428,7 +4443,7 @@ class CommitWrapperAmendTest(unittest.TestCase):
         self.fixture.create()
 
     def tearDown(self) -> None:
-        self.fixture.directory.cleanup()
+        self.fixture.close()
 
     def commit_section(self, session: str, text: str, *options: str) -> subprocess.CompletedProcess[str]:
         """Append a section as the session and commit its lines, taking HEAD as the base in the same call."""

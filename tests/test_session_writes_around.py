@@ -58,7 +58,7 @@ class AroundHookTest(unittest.TestCase):
     def setUp(self) -> None:
         self.fixture = SessionWritesFixture()
         self.fixture.create()
-        self.addCleanup(self.fixture.directory.cleanup)
+        self.addCleanup(self.fixture.close)
         (self.fixture.repository / MODULE_FILE).write_text(MODULE_BASE)
         self.fixture.run_git("add", MODULE_FILE)
         self.fixture.run_git("commit", "-q", "-m", "Chore: seed module")
