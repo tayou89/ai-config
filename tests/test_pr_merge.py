@@ -8,10 +8,12 @@ import io
 import json
 import os
 import subprocess
+import sys
 import tempfile
 import time
 import unittest
 from collections.abc import Sequence
+from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 from unittest import mock
@@ -20,6 +22,7 @@ from workflow_world import BASE, PASSED_CHECK, RECORDS_FOLDER, REPOSITORY_ROOT, 
 
 pr_merge = load_script("pr-merge")
 integration_lock = load_script("integration_lock")
+workflow_rerun = sys.modules[pr_merge.judge_rerun.__module__]
 
 POLICY = {"mode": "pull-request", "base": BASE, "requiredChecks": ["checks"]}
 EXIT_MERGED = 0
@@ -29,6 +32,9 @@ EXIT_COMMAND_FAILED = 4
 RUNNING_CHECK = {**PASSED_CHECK, "status": "in_progress", "conclusion": None}
 FAST_WAIT = ["--wait", "--poll-seconds", "0.05"]
 SHORT_WAIT = ["--wait-minutes", "0.05"]
+WAIT_ON_TEST_TIME = ["--wait", "--wait-minutes", "2", "--poll-seconds", "20"]
+REAL_TIME_LIMIT_SECONDS = 120.0
+PR_VIEW_CALL = ["pr", "view"]
 MERGEABLE = "MERGEABLE"
 CONFLICTING = "CONFLICTING"
 UNKNOWN = "UNKNOWN"
@@ -117,6 +123,68 @@ def make_job(job_id: int, **values: Any) -> dict[str, Any]:
 def read_own_run(head: str) -> str:
     """The run the double gives a head's jobs that a test leaves without one."""
     return str(int(head[:8], 16))
+
+
+class SleepClock:
+    """Time for pr-merge's waits that passes only while pr-merge sleeps.
+
+    How fast the computer runs the steps between sleeps then cannot use up a wait: on a busy laptop the steps before a
+    re-run once took longer than a six-second wait, so the re-run was never asked (2026-12-05). The re-run judgment
+    reads the same clock, since pr-merge hands it a deadline. A run still going after two minutes of real time, the
+    limit these tests gave pr-merge as a process, fails instead of hanging.
+    """
+
+    def __init__(self) -> None:
+        self.now = time.monotonic()
+        self.slept_seconds = 0.0
+        self._real_deadline = self.now + REAL_TIME_LIMIT_SECONDS
+
+    def __getattr__(self, name: str) -> Any:
+        return getattr(time, name)
+
+    def monotonic(self) -> float:
+        self._check_real_time()
+        return self.now
+
+    def sleep(self, seconds: float) -> None:
+        self.now += seconds
+        self.slept_seconds += seconds
+
+    def _check_real_time(self) -> None:
+        if time.monotonic() > self._real_deadline:
+            raise AssertionError("pr-merge ran past two minutes of real time")
+
+
+@dataclass(frozen=True)
+class MergeRun:
+    returncode: int
+    stdout: str
+    stderr: str
+
+
+def merge_on_test_time(
+    test: unittest.TestCase,
+    world: WorkflowWorld,
+    worktree: Path,
+    clock: SleepClock,
+    *arguments: str,
+) -> MergeRun:
+    """Run pr-merge in this process, with the environment and folder a run of the script gets and its waits on the
+    given clock."""
+    stdout = io.StringIO()
+    stderr = io.StringIO()
+
+    test.addCleanup(os.chdir, os.getcwd())
+    os.chdir(worktree)
+    with (
+        mock.patch.dict(os.environ, world.environment, clear=True),
+        mock.patch.object(pr_merge, "time", clock),
+        mock.patch.object(workflow_rerun, "time", clock),
+        contextlib.redirect_stdout(stdout),
+        contextlib.redirect_stderr(stderr),
+    ):
+        returncode = pr_merge.main(list(arguments))
+    return MergeRun(returncode, stdout.getvalue(), stderr.getvalue())
 
 
 def open_task(world: WorkflowWorld, number: int, branch: str, name: str) -> tuple[Path, str]:
@@ -875,12 +943,14 @@ class WaitTest(unittest.TestCase):
         worktree, _ = self.make_task(1, "task-a", "a.txt")
         self.assertEqual(self.world.run_script("pr-merge", [], worktree).returncode, EXIT_MERGED)
         self.world.update_state(mergeableSequences={"1": [UNKNOWN]})
-        started = time.monotonic()
-        result = self.wait_and_merge(worktree, "--wait-minutes", "1")
+        clock = SleepClock()
+        result = merge_on_test_time(
+            self, self.world, worktree, clock, "--wait", "--wait-minutes", "1", "--poll-seconds", "5"
+        )
 
         self.assertEqual(result.returncode, EXIT_MERGED, result.stderr)
         self.assertIn("already merged", result.stdout)
-        self.assertLess(time.monotonic() - started, 30)
+        self.assertLess(clock.slept_seconds, 30)
 
     def test_refuses_a_poll_time_that_is_not_positive(self) -> None:
         worktree, _ = self.make_task(1, "task-a", "a.txt")
@@ -972,6 +1042,11 @@ class RerunTest(unittest.TestCase):
 
     def list_reruns(self) -> list[list[str]]:
         return [call for call in self.world.list_gh_calls() if call[:2] == ["api", RERUN_CALL_PATH]]
+
+    def list_calls_after(self, call: list[str], prefix: list[str]) -> list[list[str]]:
+        calls = self.world.list_gh_calls()
+
+        return [later for later in calls[calls.index(call) + 1 :] if later[: len(prefix)] == prefix]
 
     def assert_not_rerun(self, result: Any, reason: str) -> None:
         self.assertEqual(result.returncode, EXIT_NOT_READY, result.stderr)
@@ -1096,11 +1171,13 @@ class RerunTest(unittest.TestCase):
 
     def test_a_new_attempt_that_never_shows_ends_with_the_wait(self) -> None:
         self.world.update_state(afterRerun={"jobs": [[CANCELLED_CHECK]]})
-        result = self.wait_and_merge("--wait-minutes", "0.1")
+        result = merge_on_test_time(self, self.world, self.worktree, SleepClock(), *WAIT_ON_TEST_TIME)
+        reruns = self.list_reruns()
 
         self.assertEqual(result.returncode, EXIT_NOT_READY, result.stderr)
-        self.assertEqual(len(self.list_reruns()), 1)
+        self.assertEqual(len(reruns), 1)
         self.assertIn("not confirmed", result.stdout)
+        self.assertTrue(self.list_calls_after(reruns[0], PR_VIEW_CALL), "the wait never looked for the new attempt")
 
     def test_two_same_name_runs_on_the_head_are_not_rerun(self) -> None:
         self.world.update_state(earlierJobs={self.head: [{**CANCELLED_CHECK, "id": JOB_ID - 5}]})

@@ -717,11 +717,11 @@ class SkillGateHookTest(unittest.TestCase):
 
     def test_long_runs_of_digits_are_read_quickly(self) -> None:
         texts = ("transition: " + "1" * 5000, "transition = '" + "1" * 5000, "전환 " + "1" * 5000 + "초")
-        started = time.monotonic()
+        started = time.process_time()
 
         for text in texts:
             skill_gate_hook.find_requirement("Write", {"file_path": "/a/a.md", "content": text}, "/tmp")
-        self.assertLess(time.monotonic() - started, 2)
+        self.assertLess(time.process_time() - started, 2)
 
     def test_unreadable_file_counts_all_of_the_write_as_new(self) -> None:
         folder = Path(self.directory.name) / "folder.css"

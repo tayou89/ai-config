@@ -361,10 +361,10 @@ class PlainWordsTest(unittest.TestCase):
             self.assertFalse(plain_words.asks_decision(text), text[:40])
 
     def test_long_text_is_read_quickly(self) -> None:
-        started = time.monotonic()
+        started = time.process_time()
 
         plain_words.list_unshared_names(["```" + "a" * 24000 + "```", "가" * 30000 + " 장치"], [], 8)
-        self.assertLess(time.monotonic() - started, 1.0)
+        self.assertLess(time.process_time() - started, 1.0)
 
 
 if __name__ == "__main__":
