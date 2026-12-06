@@ -95,7 +95,20 @@ def has_tracked_changes(root: Path) -> bool:
 
 
 def is_ancestor(root: Path, commit: str, ref: str) -> bool:
-    return run_command(["git", "-C", str(root), "merge-base", "--is-ancestor", commit, ref]).returncode == 0
+    return _run_ancestry(root, commit, ref).returncode == 0
+
+
+def is_ancestor_checked(root: Path, commit: str, ref: str) -> bool:
+    """Like is_ancestor, but only Git's answer 1 means no: any other failure raises CommandError, so a tool that removes
+    work never reads a lookup that failed as "not integrated" and passes on to a weaker proof (review, 2026-12-05)."""
+    result = _run_ancestry(root, commit, ref)
+
+    if result.returncode == 0:
+        return True
+    elif result.returncode == 1:
+        return False
+    else:
+        raise CommandError(f"Git could not tell whether {commit[:12]} is in {ref}: {result.stderr.strip()}")
 
 
 def delete_local_branch(root: Path, branch: str, tip: str) -> str:
@@ -229,3 +242,7 @@ def _is_inside(folder: Path, worktree: Path) -> bool:
     resolved = folder.resolve()
 
     return resolved == worktree or worktree in resolved.parents
+
+
+def _run_ancestry(root: Path, commit: str, ref: str) -> subprocess.CompletedProcess[str]:
+    return run_command(["git", "-C", str(root), "merge-base", "--is-ancestor", commit, ref])

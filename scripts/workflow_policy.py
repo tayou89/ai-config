@@ -20,18 +20,21 @@ import errno
 import json
 import os
 import re
+import shlex
 import subprocess
+import time
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from enum import Enum
 from pathlib import Path
 from typing import Any
 
-from integration_commands import CommandError
+from integration_commands import BRANCH_REF_PREFIX, PULL_HEAD_REF, REMOTE, CommandError
 
 POLICY_FILE = ".agent-workflow.json"
 GIT_DIRECTORY_NAME = ".git"
 GIT_LOCATION_VARIABLES = ("GIT_DIR", "GIT_WORK_TREE")
+RESTORE_FOLDER = "branch-sweep"
 NO_ORIGINAL_CHECKOUT_MESSAGE = (
     "{folder} has no original checkout: its repository keeps its Git folder elsewhere, as a submodule does"
 )
@@ -42,6 +45,8 @@ _CHECK_COMMANDS_KEY = "checkCommands"
 _CLEANUP_IGNORED_KEY = "cleanupIgnored"
 _ENCODING = "utf-8"
 _GIT_TIMEOUT_SECONDS = 10
+_RESTORE_TIME_FORMAT = "%Y%m%dT%H%M%SZ"
+_NO_PULL_MARK = "-"
 _CLEANUP_EXCEPTION_PREFIX = "!"
 _CLEANUP_COMMENT_PREFIX = "#"
 _NULL_CHARACTER = "\0"
@@ -201,6 +206,49 @@ def read_common_git_directory(root: Path) -> Path:
         return Path(result.stdout.strip())
     else:
         raise GitReadError(f"Git could not find the repository folder of {root}: {_describe_git_failure(result)}")
+
+
+class RestoreSide(str, Enum):
+    LOCAL = "local"
+    REMOTE = "remote"
+
+
+def format_restore_line(
+    side: RestoreSide,
+    name: str,
+    tip: str,
+    kind: str,
+    pull_number: int | None,
+    git_command: Sequence[str],
+    follow_up: Sequence[Sequence[str]] = (),
+) -> str:
+    """One restore-list line: what is deleted and the commands that bring it back, run as `git_command` (`git`, or
+    `git -C <checkout>`). A tip a squash merge left out of the base lives on only in its pull request's head ref once
+    Git prunes it, so the line fetches that ref first; `follow_up` runs after the branch is back."""
+    fetch = [[*git_command, "fetch", REMOTE, PULL_HEAD_REF.format(number=pull_number)]] if pull_number else []
+    restore = (
+        [[*git_command, "branch", name, tip]]
+        if side == RestoreSide.LOCAL
+        else [[*git_command, "push", REMOTE, f"{tip}:{BRANCH_REF_PREFIX}{name}"]]
+    )
+    pull = f"#{pull_number}" if pull_number else _NO_PULL_MARK
+
+    steps = [*fetch, *restore, *follow_up]
+
+    return f"{side.value} {name} {tip} {kind} {pull}: {' && '.join(shlex.join(step) for step in steps)}"
+
+
+def write_restore_list(root: Path, lines: Sequence[str]) -> Path:
+    """Append what a tool is about to delete, each with the command that brings it back, to a dated file in the Git
+    folder the checkout shares with its worktrees, which removing a worktree leaves in place; write it before
+    deleting."""
+    folder = read_common_git_directory(root) / RESTORE_FOLDER
+    path = folder / f"{time.strftime(_RESTORE_TIME_FORMAT, time.gmtime())}.txt"
+
+    folder.mkdir(exist_ok=True)
+    with path.open("a", encoding=_ENCODING) as restore:
+        restore.write("\n".join(lines) + "\n")
+    return path
 
 
 def read_original_checkout(root: Path) -> Path | None:

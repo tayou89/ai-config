@@ -26,7 +26,6 @@ from __future__ import annotations
 import argparse
 import json
 import os
-import shlex
 import sys
 import time
 from collections.abc import Sequence
@@ -56,15 +55,18 @@ from integration_commands import (
 from integration_lock import DEFAULT_WAIT_SECONDS, LockTimeoutError, hold_integration_lock
 from session_lineage import SessionRecordError, list_open_session_branches
 from workflow_policy import (
+    RESTORE_FOLDER,
     PolicyError,
+    RestoreSide,
     WorkflowMode,
+    format_restore_line,
     read_common_git_directory,
     read_original_checkout,
     read_original_policy,
+    write_restore_list,
 )
 
 _IDLE_SECONDS = 3600.0
-_RESTORE_FOLDER = "branch-sweep"
 _SEEN_FILE = "seen.json"
 _IN_USE_FILES = ("rebase-merge/head-name", "rebase-apply/head-name", "BISECT_START")
 _UPDATE_REFS_FILE = "rebase-merge/update-refs"
@@ -91,7 +93,6 @@ _PREVIEW_ROW_KEYS = ("side", "name", "tip", "kind")
 _REF_FIELD_SEPARATOR = " "
 _FETCH_PRUNE = ("fetch", "--quiet", "--prune", REMOTE)
 _SEEN_FORMAT = 1
-_TIME_FORMAT = "%Y%m%dT%H%M%SZ"
 _ENCODING = "utf-8"
 _DELETED_MARK = "-"
 _REJECTED_MARK = "!"
@@ -107,11 +108,6 @@ class _BranchKind(str, Enum):
     KEPT = "kept"
     EMPTY = "empty"
     MERGED = "merged"
-
-
-class _BranchSide(str, Enum):
-    LOCAL = "local"
-    REMOTE = "remote"
 
 
 @dataclass(frozen=True)
@@ -130,7 +126,7 @@ class _WorktreeEntry:
 
 @dataclass(frozen=True)
 class _BranchVerdict:
-    side: _BranchSide
+    side: RestoreSide
     name: str
     tip: str
     kind: _BranchKind
@@ -140,7 +136,7 @@ class _BranchVerdict:
 
 @dataclass(frozen=True)
 class _SweepInputs:
-    side: _BranchSide
+    side: RestoreSide
     tips: dict[str, str]
     kept: dict[str, str]
     own_commits: dict[str, tuple[str, ...]]
@@ -151,7 +147,7 @@ class _SweepInputs:
 
 @dataclass(frozen=True)
 class _SideBranches:
-    side: _BranchSide
+    side: RestoreSide
     tips: dict[str, str]
     own_commits: dict[str, tuple[str, ...]]
 
@@ -228,7 +224,7 @@ def _sweep(options: _SweepOptions) -> None:
     root = options.root
     base = _read_base(root)
     base_ref = REMOTE_REF_PREFIX + base
-    sides = [_BranchSide.LOCAL, _BranchSide.REMOTE] if options.remote else [_BranchSide.LOCAL]
+    sides = [RestoreSide.LOCAL, RestoreSide.REMOTE] if options.remote else [RestoreSide.LOCAL]
 
     git(root, *_FETCH_PRUNE)
     worktrees = _list_worktrees(root)
@@ -383,7 +379,7 @@ def _list_commit_branches(root: Path, commit: str) -> list[str]:
     return [line.rsplit(_REF_FIELD_SEPARATOR, 1)[0] for line in output.splitlines()]
 
 
-def _read_side_branches(root: Path, side: _BranchSide, base_ref: str) -> _SideBranches:
+def _read_side_branches(root: Path, side: RestoreSide, base_ref: str) -> _SideBranches:
     tips = _read_tips(root, side)
     own_commits = {name: _list_own_commits(root, tip, base_ref) for name, tip in tips.items()}
 
@@ -398,7 +394,7 @@ def _collect_inputs(
     idle_seconds: dict[str, float],
 ) -> _SweepInputs:
     """Only this computer's branches are timed; a GitHub branch of the same name may sit at another tip."""
-    is_local = side_branches.side == _BranchSide.LOCAL
+    is_local = side_branches.side == RestoreSide.LOCAL
     side_idle = idle_seconds if is_local else {}
 
     return _SweepInputs(
@@ -416,7 +412,7 @@ def _update_seen(root: Path, local: _SideBranches, kept: dict[str, str]) -> dict
     """Seconds each local branch the sweep may delete has sat at its tip: since the sweep first saw it there, or less
     when its reflog or loose ref file shows a later move; the record lives in the Git folder, and a missing or damaged
     one only delays deletions."""
-    path = read_common_git_directory(root) / _RESTORE_FOLDER / _SEEN_FILE
+    path = read_common_git_directory(root) / RESTORE_FOLDER / _SEEN_FILE
     common = read_common_git_directory(root)
     earlier = _read_seen(path)
     now = time.time()
@@ -451,8 +447,8 @@ def _write_seen(path: Path, seen: dict[str, tuple[str, float]]) -> None:
     temporary.replace(path)
 
 
-def _read_tips(root: Path, side: _BranchSide) -> dict[str, str]:
-    is_local = side == _BranchSide.LOCAL
+def _read_tips(root: Path, side: RestoreSide) -> dict[str, str]:
+    is_local = side == RestoreSide.LOCAL
     namespace = BRANCH_REF_PREFIX if is_local else REMOTE_REF_PREFIX
     ref_format = _REF_FORMAT.format(depth=_LOCAL_DEPTH if is_local else _REMOTE_DEPTH)
     output = git(root, "for-each-ref", f"--format={ref_format}", namespace)
@@ -511,7 +507,7 @@ def _judge_merged_branch(root: Path, inputs: _SweepInputs, name: str, tip: str) 
     is_named = any(merged.head_branch == name for merged in inputs.pulls)
     idle = inputs.idle_seconds.get(name, 0.0)
 
-    if is_named or inputs.side == _BranchSide.REMOTE or idle > _IDLE_SECONDS:
+    if is_named or inputs.side == RestoreSide.REMOTE or idle > _IDLE_SECONDS:
         return _BranchVerdict(inputs.side, name, tip, _BranchKind.MERGED, _MERGED_REASON, pull)
     else:
         return _BranchVerdict(inputs.side, name, tip, _BranchKind.KEPT, _RECENT_MERGED_REASON, pull)
@@ -615,34 +611,29 @@ def _is_allowed(verdict: _BranchVerdict, allowed: set[tuple[str, str, str, str]]
 
 def _write_restore_list(root: Path, deleting: Sequence[_BranchVerdict]) -> Path:
     """Write every branch about to be deleted with the command that brings it back, before deleting any."""
-    folder = read_common_git_directory(root) / _RESTORE_FOLDER
-    path = folder / f"{time.strftime(_TIME_FORMAT, time.gmtime())}.txt"
     lines = [
         f"# Branches the sweep is about to delete in {root}, each with the command that brings it back.",
         "# Restore one before reopening a desktop app session that used it; upstream settings are not restored.",
         *(_describe_restore(verdict) for verdict in deleting),
     ]
 
-    folder.mkdir(exist_ok=True)
-    with path.open("a", encoding=_ENCODING) as restore:
-        restore.write("\n".join(lines) + "\n")
-    return path
+    return write_restore_list(root, lines)
 
 
 def _describe_restore(verdict: _BranchVerdict) -> str:
-    pull = f"#{verdict.pull_number}" if verdict.pull_number is not None else "-"
-    fetch = [["git", "fetch", REMOTE, PULL_HEAD_REF.format(number=verdict.pull_number)]] if verdict.pull_number else []
-    local_command = ["git", "branch", verdict.name, verdict.tip]
-    remote_command = ["git", "push", REMOTE, f"{verdict.tip}:{BRANCH_REF_PREFIX}{verdict.name}"]
-    command = local_command if verdict.side == _BranchSide.LOCAL else remote_command
-    commands = " && ".join(shlex.join(part) for part in [*fetch, command])
-
-    return f"{verdict.side.value} {verdict.name} {verdict.tip} {verdict.kind.value} {pull}: {commands}"
+    return format_restore_line(
+        verdict.side,
+        verdict.name,
+        verdict.tip,
+        verdict.kind.value,
+        verdict.pull_number,
+        ["git"],
+    )
 
 
 def _delete_branches(root: Path, deleting: Sequence[_BranchVerdict]) -> None:
-    local = [verdict for verdict in deleting if verdict.side == _BranchSide.LOCAL]
-    remote = [verdict for verdict in deleting if verdict.side == _BranchSide.REMOTE]
+    local = [verdict for verdict in deleting if verdict.side == RestoreSide.LOCAL]
+    remote = [verdict for verdict in deleting if verdict.side == RestoreSide.REMOTE]
     deleted = sum(1 for verdict in local if _delete_local_branch(root, verdict))
 
     print(f"Deleted {deleted} of {len(local)} local branches.")

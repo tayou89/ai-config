@@ -31,6 +31,7 @@ EXIT_DONE = 0
 EXIT_NOT_READY = 2
 CACHE_FOLDER = ".tool_cache"
 CACHE_TAG = f"{CACHE_FOLDER}/CACHEDIR.TAG"
+CACHE_FOLDER_ENTRY = f"{CACHE_FOLDER}/"
 CACHE_TAG_SIGNATURE = "Signature: 8a477f597d28d172789f06886806bc55"
 DEFAULT_EXCLUDES = f"node_modules/\nsecret.local\n{CACHE_FOLDER}/\n"
 MATCHING_PATTERNS = (
@@ -76,14 +77,22 @@ LINKED_FOLDER = "shared"
 NESTED_NAME = "data.json"
 INCLUDED_EXCLUDES = f"{DEFAULT_EXCLUDES}{INCLUDED_FILE}\n{LINKED_FOLDER}/\n{NESTED_NAME}\n"
 SETTINGS = '{"permissions": {"allow": []}}\n'
-CHECK_ORDER = ("list_process_problems", "list_orca_problems", "list_integration_problems", "list_file_problems", "remove")
+CHECK_OPTION = "--check"
+RESTORE_LIST_LINE = "Restore list: "
+CHECK_ORDER = ("list_process_problems", "list_orca_problems", "read_integration", "list_file_problems", "remove")
 LS_FILES = "ls-files"
+MATCHED_LISTING = "--ignored=matching"
+EVIDENCE_FILES = ("dist/run-1/a.png", "dist/run-2/b.png", "dist/failure.log")
 FAILED_GIT = 128
 GENERATED_FILE = "app/.env"
 GENERATED_EXCLUDES = f"{DEFAULT_EXCLUDES}.env\ndraft.txt.link\n"
 GENERATED_RECORD = "disposable-files.sha256"
 GENERATED_TEXT = "DATABASE_PORT=5433\nPROVIDER_KEY=\n"
 LINKED_GENERATED_FILE = "draft.txt.link"
+
+
+def _read_restore_list(result: subprocess.CompletedProcess[str]) -> Path:
+    return Path(result.stdout.split(RESTORE_LIST_LINE, 1)[1].splitlines()[0])
 
 
 class _UnreadableEntry:
@@ -256,7 +265,7 @@ class PullRequestCleanupTest(unittest.TestCase):
         result = self.cleanup_world.cleanup(worktree)
 
         self.assertEqual(result.returncode, EXIT_NOT_READY)
-        self.assertIn("data.json", result.stderr)
+        self.assertIn(f"{CACHE_FOLDER_ENTRY!r} (2 files)", result.stderr)
         self.assertTrue(worktree.exists())
 
     def test_a_linked_cache_tag_keeps_the_worktree(self) -> None:
@@ -268,7 +277,7 @@ class PullRequestCleanupTest(unittest.TestCase):
         result = self.cleanup_world.cleanup(worktree)
 
         self.assertEqual(result.returncode, EXIT_NOT_READY)
-        self.assertIn("data.json", result.stderr)
+        self.assertIn(f"{CACHE_FOLDER_ENTRY!r} (2 files)", result.stderr)
         self.assertTrue(worktree.exists())
 
     def test_an_orca_terminal_leaves_its_own_folder_to_the_session_that_started_it(self) -> None:
@@ -333,12 +342,139 @@ class PullRequestCleanupTest(unittest.TestCase):
         self.assertIn("original checkout", result.stderr)
         self.assertTrue(self.world.original.exists())
 
+    def test_a_branch_without_commits_of_its_own_is_removed_without_a_pull_request(self) -> None:
+        worktree = self.world.add_worktree("task-e")
+        result = self.cleanup_world.cleanup(worktree)
+
+        self.assertEqual(result.returncode, EXIT_DONE, result.stderr)
+        self.assertFalse(worktree.exists())
+        self.assertFalse(self.cleanup_world.has_branch("task-e"))
+
+    def test_a_pull_request_merged_into_another_base_does_not_count(self) -> None:
+        worktree, _ = self.cleanup_world.make_task(1, "task-a")
+        self.merge(worktree)
+        state = self.world.load_state()
+        state["pulls"]["1"]["base"] = "release"
+        self.world.save_state(state)
+        result = self.cleanup_world.cleanup(worktree)
+
+        self.assertEqual(result.returncode, EXIT_NOT_READY)
+        self.assertIn(f"no merged pull request into {BASE}", result.stderr)
+        self.assertTrue(worktree.exists())
+
+    def test_check_reports_without_changing_anything(self) -> None:
+        waiting, _ = self.cleanup_world.make_task(1, "task-a")
+        empty = self.world.add_worktree("task-e")
+        refused = self.cleanup_world.cleanup(waiting, CHECK_OPTION)
+        ready = self.cleanup_world.cleanup(empty, CHECK_OPTION)
+
+        self.assertEqual(refused.returncode, EXIT_NOT_READY)
+        self.assertEqual(ready.returncode, EXIT_DONE, ready.stderr)
+        self.assertIn("Ready to remove", ready.stdout)
+        self.assertTrue(waiting.exists())
+        self.assertTrue(empty.exists())
+        self.assertTrue(self.cleanup_world.has_branch("task-e"))
+
+    def test_removal_writes_the_restore_list_before_deleting(self) -> None:
+        worktree, tip = self.cleanup_world.make_task(1, "task-a")
+        self.merge(worktree)
+        result = self.cleanup_world.cleanup(worktree)
+        restore = _read_restore_list(result)
+        lines = restore.read_text(encoding="utf-8")
+
+        self.assertEqual(result.returncode, EXIT_DONE, result.stderr)
+        self.assertLess(result.stdout.index(RESTORE_LIST_LINE), result.stdout.index("Removed the worktree"))
+        self.assertIn(f"local task-a {tip} worktree #1: ", lines)
+        self.assertIn("worktree add", lines)
+        self.assertIn(f"remote task-a {tip} worktree #1: ", lines)
+
+    def test_the_restore_list_brings_back_a_squash_merged_branch_after_git_prunes_it(self) -> None:
+        worktree, tip = self.cleanup_world.make_task(1, "task-a")
+        self.merge(worktree)
+        result = self.cleanup_world.cleanup(worktree)
+        restore = _read_restore_list(result)
+        local = next(line for line in restore.read_text(encoding="utf-8").splitlines() if line.startswith("local "))
+        self.world.git(self.world.original, "reflog", "expire", "--expire=now", "--all")
+        self.world.git(self.world.original, "gc", "-q", "--prune=now")
+        missing = subprocess.run(
+            ["git", "-C", str(self.world.original), "cat-file", "-e", tip],
+            env=self.world.environment,
+            check=False,
+        )
+        restored = subprocess.run(
+            local.split(": ", 1)[1],
+            shell=True,
+            env=self.world.environment,
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+
+        self.assertNotEqual(missing.returncode, 0)
+        self.assertEqual(restored.returncode, 0, restored.stderr)
+        self.assertEqual(self.world.git(worktree, "rev-parse", "HEAD"), tip)
+
+    def test_no_remote_line_for_a_remote_branch_the_removal_leaves(self) -> None:
+        worktree, tip = self.cleanup_world.make_task(1, "task-a")
+        self.merge(worktree)
+        self.world.git(self.world.remote, "branch", "-D", "task-a")
+        result = self.cleanup_world.cleanup(worktree)
+        restore = _read_restore_list(result)
+
+        self.assertEqual(result.returncode, EXIT_DONE, result.stderr)
+        self.assertNotIn("remote task-a", restore.read_text(encoding="utf-8"))
+
+    def test_a_tracking_ref_that_differs_from_origin_keeps_the_worktree(self) -> None:
+        worktree = self.world.add_worktree("task-e")
+        other = self.world.commit_file(self.world.add_worktree("task-f"), "f.txt", "f\n", "Feat: add f")
+        self.world.git(self.world.original, "update-ref", f"refs/remotes/origin/{BASE}", other)
+        result = self.cleanup_world.cleanup(worktree, CHECK_OPTION)
+
+        self.assertEqual(result.returncode, EXIT_NOT_READY)
+        self.assertIn(f"git fetch origin {BASE}", result.stderr)
+        self.assertTrue(worktree.exists())
+
+    def test_check_leaves_the_index_and_filters_alone(self) -> None:
+        worktree = self.world.add_worktree("task-e")
+        marker = self.world.root / "filter-ran"
+        tracked = next(path for path in worktree.iterdir() if path.is_file())
+        index = Path(self.world.git(worktree, "rev-parse", "--git-path", "index"))
+        index = index if index.is_absolute() else worktree / index
+        self.world.git(worktree, "config", "filter.probe.clean", f"touch {marker}; cat")
+        info = Path(self.world.git(worktree, "rev-parse", "--git-common-dir")) / "info"
+        info.mkdir(exist_ok=True)
+        (info / "attributes").write_text(f"{tracked.name} filter=probe\n", encoding="utf-8")
+        os.utime(tracked, (1, 1))
+        before = index.read_bytes()
+        result = self.cleanup_world.cleanup(worktree, CHECK_OPTION)
+
+        self.assertIn(result.returncode, (EXIT_DONE, EXIT_NOT_READY), result.stderr)
+        self.assertEqual(index.read_bytes(), before)
+        self.assertFalse(marker.exists())
+
 
 class LocalIntegrationCleanupTest(unittest.TestCase):
     def setUp(self) -> None:
         self.cleanup_world = CleanupWorld(LOCAL_POLICY)
         self.world = self.cleanup_world.world
         self.addCleanup(self.world.close)
+
+    def test_a_worktree_on_the_base_branch_is_never_removed(self) -> None:
+        worktree = self.world.original / ".claude" / "worktrees" / "on-base"
+        self.world.git(self.world.original, "switch", "-q", "-c", "elsewhere")
+        self.world.git(self.world.original, "worktree", "add", "-q", str(worktree), BASE)
+        result = self.cleanup_world.cleanup(worktree)
+
+        self.assertEqual(result.returncode, EXIT_NOT_READY)
+        self.assertIn("base branch", result.stderr)
+        self.assertTrue(worktree.exists())
+        self.assertTrue(self.cleanup_world.has_branch(BASE))
+
+    def test_a_failed_ancestry_lookup_is_a_failure_not_a_no(self) -> None:
+        commands = load_script("integration_commands")
+
+        with self.assertRaises(commands.CommandError):
+            commands.is_ancestor_checked(self.world.original, "HEAD", "refs/heads/no-such-branch")
 
     def test_integrated_branch_is_removed_on_ancestry(self) -> None:
         worktree, _ = self.cleanup_world.make_task(0, "task-a")
@@ -395,11 +531,36 @@ class RegenerableMatchingTest(unittest.TestCase):
 
                 self.assertIn(name, kept)
 
-    def test_the_refusal_says_how_patterns_are_read(self) -> None:
+    def test_the_refusal_says_who_decides_and_how_patterns_are_read(self) -> None:
         self.world.write(self.worktree, "dist/bundle.txt", "keep me\n")
         kept = self._find_problem(self.cleanup.KEPT_PROBLEM)
 
+        self.assertIn("the project's call", kept)
+        self.assertIn("move what is worth keeping out of the worktree", kept)
         self.assertIn("read from the repository root", kept)
+
+    def test_a_folder_of_kept_files_shows_once_with_their_count(self) -> None:
+        for name in EVIDENCE_FILES:
+            self.world.write(self.worktree, name, "evidence\n")
+        kept = self._find_problem(self.cleanup.KEPT_PROBLEM)
+
+        self.assertIn(f"{'dist/'!r} ({len(EVIDENCE_FILES)} files)", kept)
+        self.assertNotIn("a.png", kept)
+
+    def test_a_folder_counts_only_the_files_that_keep_the_worktree(self) -> None:
+        (self.worktree / "cache").mkdir()
+        for name in ("a", "bb", "cc"):
+            (self.worktree / "cache" / name).write_text("rebuilt\n", encoding="utf-8")
+        kept = self._find_problem(self.cleanup.KEPT_PROBLEM, ("cache/?",))
+
+        self.assertIn(f"{'cache/'!r} (2 files)", kept)
+
+    def test_a_failing_grouped_listing_still_names_every_kept_file(self) -> None:
+        self.world.write(self.worktree, "dist/bundle.txt", "keep me\n")
+        with mock.patch.object(self.cleanup, "run_binary_command", self._fail_matched_listing):
+            kept = self._find_problem(self.cleanup.KEPT_PROBLEM)
+
+        self.assertIn(repr("dist/bundle.txt"), kept)
 
     def test_a_link_is_not_a_folder_for_a_folder_pattern(self) -> None:
         (self.worktree / "app").mkdir()
@@ -472,6 +633,16 @@ class RegenerableMatchingTest(unittest.TestCase):
 
     def _fail_ls_files(self, arguments: Sequence[str], cwd: Path | None = None) -> subprocess.CompletedProcess[bytes]:
         if LS_FILES in arguments:
+            return subprocess.CompletedProcess(list(arguments), FAILED_GIT, b"", b"fatal: test failure")
+        else:
+            return self._run_binary_command(arguments, cwd)
+
+    def _fail_matched_listing(
+        self,
+        arguments: Sequence[str],
+        cwd: Path | None = None,
+    ) -> subprocess.CompletedProcess[bytes]:
+        if MATCHED_LISTING in arguments:
             return subprocess.CompletedProcess(list(arguments), FAILED_GIT, b"", b"fatal: test failure")
         else:
             return self._run_binary_command(arguments, cwd)
@@ -575,7 +746,7 @@ class IncludedCopyTest(_KeptFileTest):
 
         with contextlib.ExitStack() as stack:
             for name in CHECK_ORDER:
-                getattr(calls, name).return_value = []
+                getattr(calls, name).return_value = cleanup.NO_INTEGRATION if name == "read_integration" else []
                 stack.enter_context(mock.patch.object(cleanup, name, getattr(calls, name)))
             exit_code = cleanup.main([str(self.worktree)])
         self.assertEqual(exit_code, EXIT_DONE)
