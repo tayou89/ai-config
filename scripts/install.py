@@ -185,6 +185,7 @@ RUNTIME_SCRIPTS = (
     "sub-session-question-hook.py",
     "project-goal-hook.py",
     "recommendation-change-hook.py",
+    "user-step-hook.py",
     "report_check.py",
     "report-check-hook.py",
     "shortening_rows.py",
