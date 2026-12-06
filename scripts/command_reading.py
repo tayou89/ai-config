@@ -128,11 +128,13 @@ _READING_PROGRAMS = frozenset(
     {
         "[",
         "[[",
+        "b2sum",
         "basename",
         "break",
         "case",
         "cat",
         "cd",
+        "cksum",
         "cmp",
         "column",
         "comm",
@@ -160,6 +162,7 @@ _READING_PROGRAMS = frozenset(
         "ls",
         "mapfile",
         "md5",
+        "md5sum",
         "nl",
         "od",
         "popd",
@@ -176,6 +179,11 @@ _READING_PROGRAMS = frozenset(
         "rg",
         "select",
         "seq",
+        "sha1sum",
+        "sha224sum",
+        "sha256sum",
+        "sha384sum",
+        "sha512sum",
         "shasum",
         "shift",
         "sleep",
@@ -199,6 +207,10 @@ _SED_PROGRAMS = frozenset({"sed", "gsed"})
 _SED_READING_OPTIONS = frozenset({"-n", "-E", "-r", "--quiet", "--silent"})
 _SED_ADDRESS = r"(?:\d+|\$|/(?:[^/\\\n]|\\.)*/)"
 _SED_PRINT_SCRIPT = re.compile(rf"{_SED_ADDRESS}(?:,{_SED_ADDRESS})?p")
+_SED_SUBSTITUTE_COMMAND = "s"
+_SED_FORBIDDEN_DELIMITERS = frozenset({"\\", "\n"})
+# The flags of sed's s command that only choose matches and print; w writes a file and e runs the result as a command.
+_SED_PLAIN_FLAGS = "[gpiImM0-9]*"
 _SET_READING_LETTERS = frozenset("eufC")
 _SET_READING_OPTION_NAMES = frozenset({"errexit", "nounset", "pipefail", "noclobber", "noglob"})
 _UGREP_PROGRAM = "ugrep"
@@ -312,7 +324,7 @@ def is_reading_call(call: CommandCall) -> bool:
     elif program == _UGREP_PROGRAM:
         return not any(map(_is_ugrep_program_option, arguments))
     elif program in _SED_PROGRAMS:
-        return _is_print_only_sed(arguments)
+        return _is_print_only_sed(call)
     elif program == _GH_PROGRAM:
         return arguments[1:2] != [] and arguments[1] in _READING_GH_COMMANDS.get(arguments[0], frozenset())
     elif program == _CODEX_PROGRAM:
@@ -486,17 +498,38 @@ def _read_git_config_key(global_options: list[str], index: int) -> str | None:
         return None
 
 
-def _is_print_only_sed(arguments: list[str]) -> bool:
-    """`sed -n 1,20p <file>`, `sed -n '/^## 1/,/^## 2/p' <file>`, and the like; any other script may write a file with
-    its `w` command."""
+def _is_print_only_sed(call: CommandCall) -> bool:
+    """`sed -n 1,20p <file>`, `sed -n '/^## 1/,/^## 2/p' <file>`, `sed 's#/home/ai/##'`, and the like; any other
+    script may write a file with its `w` command or run one with `e`, and so may a script or option known only when
+    the line runs, as in `sed "s/a/$X/"` (review of the code, 2026-12-06)."""
+    arguments = call.argv[1:]
     options = [argument for argument in arguments if argument.startswith(OPTION_PREFIX)]
     operands = [argument for argument in arguments if not argument.startswith(OPTION_PREFIX)]
+    script_index = call.argv.index(operands[0]) if operands else 0
 
     return (
-        all(option in _SED_READING_OPTIONS for option in options)
+        not call.unknown_arguments
+        and all(option in _SED_READING_OPTIONS for option in options)
         and bool(operands)
-        and _SED_PRINT_SCRIPT.fullmatch(operands[0]) is not None
+        and not call.is_dynamic_word(script_index)
+        and (_SED_PRINT_SCRIPT.fullmatch(operands[0]) is not None or _is_plain_substitution(operands[0]))
     )
+
+
+def _is_plain_substitution(script: str) -> bool:
+    """One s command on one line, with its own delimiter and flags that only choose matches and print (Mac record of
+    `sed "s#/home/ai/.claude/projects/##"`, 2026-12-06); a line break would start another command, which may write a
+    file (review of the code, 2026-12-06)."""
+    delimiter = script[1:2]
+
+    if script[:1] == _SED_SUBSTITUTE_COMMAND and delimiter and delimiter not in _SED_FORBIDDEN_DELIMITERS:
+        separator = re.escape(delimiter)
+        part = rf"(?:[^\\{separator}\n]|\\.)*"
+        pattern = rf"{_SED_SUBSTITUTE_COMMAND}{separator}{part}{separator}{part}{separator}{_SED_PLAIN_FLAGS}"
+
+        return re.fullmatch(pattern, script) is not None
+    else:
+        return False
 
 
 def _is_read_only_codex(arguments: list[str]) -> bool:

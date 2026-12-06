@@ -394,6 +394,8 @@ _GH_PASSED_COMMANDS = frozenset(
 )
 _GH_PASSED_GROUPS = frozenset({"ruleset", "search", "status"})
 _GH_API = "api"
+_GH_VERSION_COMMAND = "version"
+_GH_VERSION_OPTION = "--version"
 _GH_GRAPHQL = "graphql"
 _GH_MUTATION = "mutation"
 _GH_FILE_VALUE_PREFIX = "@"
@@ -1133,6 +1135,8 @@ _STDIN_OPERAND = "-"
 _SCP_VALUE_LETTERS = "cDFiJloPSX"
 _SFTP_VALUE_LETTERS = "BbcDFiJloPRSsX"
 _SSH_ASKED_LETTERS = frozenset({"R", "F", "J"})
+_SSH_PRINT_SETTINGS_LETTER = "G"
+_SSH_PRINT_SETTINGS_OPTION = f"{_OPTION_PREFIX}{_SSH_PRINT_SETTINGS_LETTER}"
 _SECURE_COPY_ASKED_LETTERS = frozenset({"F", "S", "D", "J"})
 _SSH_SETTING_LETTER = "o"
 _SSH_RISKY_SETTINGS = frozenset(
@@ -3167,9 +3171,20 @@ def _find_install_or_merge(calls: Sequence[CommandCall]) -> list[Finding]:
 
         if install_index >= 0 and _is_asked_install(join_cwd(call, call.argv[install_index]), call.argv):
             findings.append(Finding(Decision.ASK, _INSTALL_REASON.format(command=_describe(call))))
-        elif merge_index >= 0 and not _is_other_repository(call.cwd) and _changes_safety_files(call, merge_index):
+        elif (
+            merge_index >= 0
+            and not _is_other_repository(call.cwd)
+            and not _asks_for_help_only(call.argv[merge_index + 1 :])
+            and _changes_safety_files(call, merge_index)
+        ):
             findings.append(Finding(Decision.ASK, _MERGE_REASON.format(command=_describe(call))))
     return findings
+
+
+def _asks_for_help_only(arguments: Sequence[str]) -> bool:
+    """`--help` or `-h` alone, which argparse answers before the script does anything else, as pr-merge.py reads its
+    options first (Mac record of `pr-merge.py --help`, 2026-12-06)."""
+    return len(arguments) == 1 and arguments[0] in _HELP_OPTIONS
 
 
 def _is_asked_install(script: str, argv: Sequence[str]) -> bool:
@@ -3550,6 +3565,8 @@ def _list_words(arguments: Sequence[str], value_options: frozenset[str]) -> list
 def _is_passed_gh(words: Sequence[str], arguments: Sequence[str]) -> bool:
     if words[:1] == [GH_HELP_COMMAND]:
         return False
+    elif words == [_GH_VERSION_COMMAND] or (not words and list(arguments) == [_GH_VERSION_OPTION]):
+        return True
     elif words[:1] == [_GH_API]:
         return _is_reading_gh_api(words, arguments)
     elif words[:1] and words[0] in _GH_PASSED_GROUPS:
@@ -4128,12 +4145,29 @@ def _read_address_host(address: str) -> str:
 def _is_risky_ssh(call: CommandCall, known_hosts: frozenset[str], is_fed: bool) -> bool:
     """Opening this computer to the other side (-R), another settings file (-F), settings that run local commands
     or hide the remote command, and input fed to a machine the SSH settings do not name (user decision,
-    2026-11-30)."""
+    2026-11-30); a call that only prints its settings sends its input nowhere."""
     options, operands = split_ssh_words(call.argv[1:], SSH_VALUE_LETTERS)
     host = read_ssh_host(operands[0]) if operands else ""
-    is_fed_unknown = (is_fed or bool(call.stdin_texts)) and host not in known_hosts
+    is_fed_unknown = (is_fed or bool(call.stdin_texts)) and host not in known_hosts and not _prints_ssh_settings(call)
 
     return _has_risky_ssh_options(options, _SSH_ASKED_LETTERS) or is_fed_unknown
+
+
+def _prints_ssh_settings(call: CommandCall) -> bool:
+    """`-G` only prints the settings ssh would use and connects nowhere (Mac record of `ssh -G "$j" </dev/null`,
+    2026-12-06). It counts only as a word of its own read as an option, with every word up to it known before the
+    line runs: in `"-${opt}G"` the G may be the value of `-e`, and an earlier hidden word may take `-G` as its own
+    value (review of the code, 2026-12-06). A hidden word after it may still name another settings file whose `Match
+    exec` runs a local command, as it could for an ssh call given no input before this pass; that risk is accepted
+    for the Mac record form, whose host is known only when the line runs (checklist review, 2026-12-06)."""
+    if _SSH_PRINT_SETTINGS_OPTION in call.argv and not (call.dynamic_name or call.unknown_arguments):
+        settings_index = call.argv.index(_SSH_PRINT_SETTINGS_OPTION)
+        options, _ = split_ssh_words(call.argv[1 : settings_index + 1], SSH_VALUE_LETTERS)
+        knows_words_before = all(index > settings_index for index in call.dynamic_words)
+
+        return knows_words_before and any(letter == _SSH_PRINT_SETTINGS_LETTER for letter, _ in options)
+    else:
+        return False
 
 
 def _is_risky_rsync(arguments: Sequence[str], known_hosts: frozenset[str]) -> bool:

@@ -129,7 +129,12 @@ KEYCHAIN_PROGRAM = "security"
 _KEYCHAIN_DUMP = "dump-keychain"
 _KEYCHAIN_LOOKUPS = frozenset({"find-generic-password", "find-internet-password"})
 _KEYCHAIN_PRINT_LETTERS = frozenset({"w", "g"})
-_ENVIRONMENT_LISTERS = frozenset({"printenv", "env", "set", "export", "declare", "typeset"})
+_ENVIRONMENT_LISTERS = frozenset({"printenv", "env", "set", "export"})
+_DECLARING_PROGRAMS = frozenset({"declare", "typeset"})
+# `declare +x` turns an attribute off, and given no name prints the variables, values included (review of the code,
+# 2026-12-06).
+_ATTRIBUTE_OFF_PREFIX = "+"
+_NAME_REFERENCE_LETTER = "n"
 _SET_PROGRAM = "set"
 _EXPORT_PROGRAM = "export"
 _EXPORT_PRINT_OPTION = "-p"
@@ -536,7 +541,8 @@ def _prints_stored_secrets(call: CommandCall) -> bool:
 
 def _lists_environment(call: CommandCall) -> bool:
     """printenv, env, declare, and typeset given no name or a secret one, bare set, and export with nothing but -p
-    print the variables that hold the session's tokens."""
+    print the variables that hold the session's tokens; declare and typeset only set what `n=255` names (Mac record
+    of `typeset -i16 n=255`, 2026-12-06), while env given only values still prints every variable."""
     program = read_program(call)
     names = [operand for operand in list_operands(call) if VALUE_SEPARATOR not in operand]
 
@@ -544,10 +550,33 @@ def _lists_environment(call: CommandCall) -> bool:
         return len(call.argv) == 1
     elif program == _EXPORT_PROGRAM:
         return all(argument == _EXPORT_PRINT_OPTION for argument in call.argv[1:])
+    elif program in _DECLARING_PROGRAMS:
+        return _lists_declared_variables(call)
     elif program in _ENVIRONMENT_LISTERS:
         return not names or any(map(is_secret_variable_name, names))
     else:
         return False
+
+
+def _lists_declared_variables(call: CommandCall) -> bool:
+    """declare and typeset print the variables when given no name or a secret one. A name reference (`-n r=TOKEN`)
+    makes `r` stand for the variable its value names, and an option known only when the line runs may be `-n` or
+    `-p` (review of the code, 2026-12-06)."""
+    options = [word for word in call.argv[1:] if word.startswith(OPTION_PREFIX)]
+    declared = [
+        operand.split(VALUE_SEPARATOR, 1)[0]
+        for operand in list_operands(call)
+        if not operand.startswith(_ATTRIBUTE_OFF_PREFIX)
+    ]
+    makes_reference = any(_NAME_REFERENCE_LETTER in option[1:] for option in options)
+
+    return (
+        call.hides_words
+        or call.unknown_arguments
+        or makes_reference
+        or not declared
+        or any(map(is_secret_variable_name, declared))
+    )
 
 
 def _describe_printing(call: CommandCall) -> str:
