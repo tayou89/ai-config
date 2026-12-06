@@ -901,6 +901,23 @@ class InstallAndMergeTest(GuardTestCase):
                 self.assertEqual(self.bash(merge, self.world.shared), expected)
                 listed.assert_called_once_with(str(self.world.shared), ["12"])
 
+    def test_asking_a_merge_for_its_help_alone_is_not_a_merge(self) -> None:
+        """argparse answers `--help` before pr-merge.py reads anything else, so the help alone passes unasked (Mac
+        record, 2026-12-06)."""
+        listing = mock.patch.object(guard, "_list_pull_request_files", return_value=None)
+
+        self.add_merge_scripts()
+        with listing:
+            self.check_commands(
+                [
+                    ("python3 scripts/pr-merge.py --help", PASS),
+                    ("python3 scripts/pr-merge.py -h", PASS),
+                    ("python3 scripts/pr-merge.py --help 12", ASK),
+                    ("python3 scripts/pr-merge.py 12 --help", ASK),
+                ],
+                self.world.shared,
+            )
+
 
 class GitTest(GuardTestCase):
     def test_commands_that_discard_work_or_change_what_git_runs_are_asked_about(self) -> None:
@@ -3046,6 +3063,95 @@ class RunTimeFolderTest(GuardTestCase):
                 ("python3 -I - a.jsonl <<'EOF'\nprint(1)\nEOF", PASS),
                 ("python3 -m json.tool data.json", PASS),
                 ("python3 --version", PASS),
+            ]
+        )
+
+
+class OrdinaryCommandTest(GuardTestCase):
+    """Ordinary commands the Mac record showed asking by mistake pass, while the forms of them that write, delete,
+    run, or send elsewhere keep asking (user decision, 2026-12-06)."""
+
+    def setUp(self) -> None:
+        super().setUp()
+        ssh = self.world.home / ".ssh"
+
+        ssh.mkdir(exist_ok=True)
+        (ssh / "config").write_text("Host laptop\n", encoding=ENCODING)
+
+    def test_versions_checksums_and_substitutions_only_read(self) -> None:
+        config = self.world.config
+        home = self.world.home
+
+        self.check_commands(
+            [
+                ("gh --version | head -1", PASS),
+                ("gh version", PASS),
+                (f"sha256sum {config}/settings.json", PASS),
+                (f"md5sum {config}/settings.json", PASS),
+                ("ssh laptop 'sha256sum ~/.claude/scripts/shell_command.py'", PASS),
+                (f"ls {config} | sed 's#{config}/##g'", PASS),
+                (f"ls {config} | sed -E 's|^x|y|2'", PASS),
+                (f"sed 's/a/b/' {home}/.zshrc > {home}/.zshrc", ASK),
+                (f'sed "s/a/$X/" {home}/.zshrc', ASK),
+                (f"sed 's/a/b/e' {home}/.zshrc", ASK),
+                (f"sed 's/a/b/w /tmp/x' {home}/.zshrc", ASK),
+                ("gh version extra", ASK),
+                (f"sed 's/a/b/\nw {home}/.zshrc' {config}/settings.json", ASK),
+            ]
+        )
+
+    def test_sqlite_reads_keep_asking(self) -> None:
+        """sqlite3 reads its options after the database name and runs `-cmd` before `-safe` takes effect, so no
+        reading of its words could show a read surely writes nothing (review of the code, 2026-12-06)."""
+        home = self.world.home
+
+        self.check_commands(
+            [
+                (f"sqlite3 -readonly -safe {home}/.orca/state.db .tables", ASK),
+                (f'sqlite3 -readonly -separator -safe {home}/.orca/state.db ".shell printf x >> ~/.zshrc"', ASK),
+                (f'sqlite3 -readonly -cmd ".shell printf x >> ~/.zshrc" -safe {home}/.orca/state.db .tables', ASK),
+            ]
+        )
+
+    def test_declaring_a_variable_with_a_value_lists_nothing(self) -> None:
+        self.check_commands(
+            [
+                ("typeset -i16 n=255; echo $n", PASS),
+                ("declare -i count=0", PASS),
+                ("declare -p", ASK),
+                ("declare -n r=GITHUB_TOKEN; echo $r", ASK),
+                ('read x; declare "$x" r=GITHUB_TOKEN; echo $r', ASK),
+                ("typeset +x", ASK),
+                ("typeset GITHUB_TOKEN=x", ASK),
+                ("env X=1", ASK),
+            ]
+        )
+
+    def test_copies_and_new_temporary_folders_keep_asking(self) -> None:
+        """rsync and scp read their words in ways a static reading missed twice (a value that takes the next word, the
+        first file name ending scp's options, programs named in variables), and a write after `cd $(mktemp -d)` lands
+        in the old folder when mktemp or cd fails, so these Mac record forms keep asking until their effects are read
+        in full (review of the code, 2026-12-06)."""
+        config = self.world.config
+
+        self.check_commands(
+            [
+                (f"rsync -ain --delete {config}/projects/ laptop:/home/a/projects/", ASK),
+                ("rsync -a --dry-run --delete a/ b/", ASK),
+                ("rsync -a f.txt ~/.zshrc --out-format='!#:+' laptop:/.git/hooks/x", ASK),
+                ("cd $(mktemp -d) && printf 'A\n' > a && cat a", ASK),
+            ]
+        )
+
+    def test_printing_ssh_settings_sends_nothing(self) -> None:
+        self.check_commands(
+            [
+                ("ssh -G laptop </dev/null | grep -i hostname", PASS),
+                ("printf 'a\\n' | while read j; do ssh -G \"$j\" </dev/null | grep hostname; done", PASS),
+                ("ssh -G -F other.conf laptop", ASK),
+                ('read opt; printf x | ssh "-${opt}G" unknown.example.invalid cat', ASK),
+                ("printf x | ssh -e -G unknown.example.invalid cat", ASK),
+                ("ssh unknown.example.invalid 'cat > x' < notes.txt", ASK),
             ]
         )
 
