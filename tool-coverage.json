@@ -815,6 +815,36 @@
       ]
     },
     {
+      "id": "shell-guard.codex-start",
+      "entry": "shell-guard-hook.py",
+      "action": "block",
+      "summary": "Refuses a command that may start a Codex model run other than through the two runners that start the brief's reservation first, a program given Codex's name that may start it, and a command that may set, clear, or bind the variable naming the running Claude session.",
+      "restrictions": {
+        "codex": [
+          "codex-review-read-only"
+        ]
+      },
+      "rows": [
+        {
+          "environment": "claude-code",
+          "path": "PreToolUse Bash, Monitor, terminal connector",
+          "status": "applied",
+          "evidence": {
+            "kind": "suite",
+            "tests": [
+              "tests/test_shell_guard.py::ShellGuardHookTest.test_cases"
+            ]
+          }
+        },
+        {
+          "environment": "codex-macos",
+          "path": "*",
+          "status": "missing",
+          "reason": "No live Codex run has checked it yet; whether a command Codex runs inherits the variable naming the Claude session that started Codex, and so could spend that session's reservation, is not verified (decision 2026-12-06)."
+        }
+      ]
+    },
+    {
       "id": "secret-read.refuse-reads",
       "entry": "secret-read-guard-hook.py",
       "action": "block",

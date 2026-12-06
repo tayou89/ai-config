@@ -13,6 +13,7 @@ from collections.abc import Sequence
 from pathlib import Path
 
 from shell_command import (
+    OPTION_END,
     OPTION_PREFIX,
     ORIGIN_SEPARATOR,
     SET_NAME,
@@ -265,6 +266,89 @@ _CODEX_WRITING_OPTIONS = frozenset(
 )
 _CODEX_CONFIG_OPTIONS = frozenset({"-c", "--config"})
 _CODEX_SANDBOX_CONFIG_KEYS = ("sandbox", "approval")
+_CODEX_PROGRAM_NAMES = frozenset({_CODEX_PROGRAM, "codex.exe"})
+_CODEX_PACKAGE = "@openai/codex"
+_PACKAGE_VERSION_MARK = "@"
+CODEX_VALUE_OPTIONS = frozenset(
+    {
+        "-m",
+        "--model",
+        "-c",
+        "--config",
+        "-s",
+        "--sandbox",
+        "-C",
+        "--cd",
+        "-o",
+        "--output-last-message",
+        "-p",
+        "--profile",
+        "-a",
+        "--ask-for-approval",
+        "--color",
+        "--output-schema",
+        "--add-dir",
+        "--enable",
+        "--disable",
+        "--local-provider",
+        "--remote",
+        "--remote-auth-token-env",
+    },
+)
+# An option that takes one or more values up to the next option, such as several image files.
+CODEX_LIST_OPTIONS = frozenset({"-i", "--image"})
+_CODEX_FLAG_OPTIONS = frozenset(
+    {
+        "--strict-config",
+        "--oss",
+        "--approve-for-me",
+        "--full-auto",
+        "--dangerously-bypass-approvals-and-sandbox",
+        "--yolo",
+        "--dangerously-bypass-hook-trust",
+        "--worktree",
+        "--search",
+        "--no-alt-screen",
+        "--no-daemon",
+    },
+)
+_CODEX_HELP_OPTIONS = frozenset({"-h", "--help", "-V", "--version"})
+# Subcommands of codex-cli 0.172.0 that manage Codex and start no model run (`codex --help`, read 2026-12-06).
+_CODEX_PLAIN_SUBCOMMANDS = frozenset(
+    {
+        "login",
+        "logout",
+        "mcp",
+        "plugin",
+        "completion",
+        "update",
+        "doctor",
+        "apply",
+        "a",
+        "archive",
+        "delete",
+        "unarchive",
+        "migrate-rollouts",
+        "migrate-nfs-db",
+        "features",
+        "help",
+    },
+)
+_CODEX_DEBUG = "debug"
+_CODEX_PLAIN_DEBUG_COMMANDS = frozenset({"models", "prompt-input", "help"})
+_CODEX_SANDBOX = "sandbox"
+_EXPORT_PROGRAMS = frozenset({"export", "declare", "typeset", "readonly", "local", "read", "unset", "setenv"})
+# Builtins that bind a name among their words to a value, or, with `-n`, to another variable.
+_PRINT_PROGRAM = "printf"
+_NAME_BINDERS = frozenset({*_EXPORT_PROGRAMS, _PRINT_PROGRAM, "getopts", "mapfile", "readarray", "let"})
+_LOOP_PROGRAMS = frozenset({"for", "select"})
+_REFERENCE_PROGRAMS = frozenset({"declare", "typeset", "local"})
+_SHOW_PROGRAMS = frozenset({"declare", "typeset"})
+_SHOW_OPTION = "-p"
+_PRINT_TO_VARIABLE_OPTION = "-v"
+_REFERENCE_LETTER = "n"
+_COMMAND_SEPARATORS = re.compile(r"[;&|()\n]+")
+_ASSIGNMENT_WORD = re.compile(r"[A-Za-z_][A-Za-z0-9_]*=")
 VALUE_SEPARATOR = "="
 _SHELL_EXPANSION_START = "$"
 RUN_TIME_FOLDER = os.path.join(os.sep, "folder-known-only-at-run-time")
@@ -555,6 +639,157 @@ def _is_read_only_codex(arguments: list[str]) -> bool:
         and not widened
         and not widens_configuration
     )
+
+
+def is_codex_run_start(call: CommandCall) -> bool:
+    """Whether a call may start a Codex model run. Only the forms read here to start none pass, and only when every
+    word is known before the line runs, since a new or unknown subcommand or option, or a word only the run knows, may
+    start one (review of plan v1, 2026-12-06)."""
+    if call.argv and _is_codex_program(call.argv[0].casefold()):
+        return call.unknown_arguments or bool(call.dynamic_words) or not _is_plain_codex(call.argv[1:])
+    else:
+        return False
+
+
+def hands_codex_over(call: CommandCall) -> bool:
+    """Whether a call that is not Codex itself may start it: a program that is not a known reader given Codex's name
+    as a word, an option's value, or the first word of a command in a text it may hand a shell, as `setsid codex`,
+    `npm exec --call='codex exec'`, and `tmux new 'codex exec'` do; the guard cannot list every program that runs
+    another (review of the code, 2026-12-06)."""
+    is_other = bool(call.argv) and not _is_codex_program(call.argv[0].casefold())
+
+    return is_other and not is_reading_call(call) and any(map(_names_codex, call.argv[1:]))
+
+
+def is_variable_change(call: CommandCall, name: str) -> bool:
+    """Whether a call may set, clear, or bind the variable: an assignment to it, a builtin that binds it by name or
+    through a reference (`declare -n`) whose target the line does not show, or a program that is not a known reader
+    given its name, which may set it for the programs it starts. Showing it (`declare -p`, `printf` without
+    `-v`) or searching for it does not (review of the code, 2026-12-06)."""
+    program = read_program(call)
+    words = call.argv[1:]
+    mentions = any(name in word for word in words)
+
+    if any(assigned == name for assigned, _ in call.assignments):
+        return True
+    elif program in _LOOP_PROGRAMS:
+        return any(name in word for word in words[:1])
+    elif program in _NAME_BINDERS:
+        return _binds_unknown_reference(call, program) or (mentions and not _only_shows(program, words))
+    else:
+        return mentions and not is_reading_call(call)
+
+
+def _is_codex_program(word: str) -> bool:
+    """Codex's own program, installed or as its npm package, which a package runner starts (`npx @openai/codex`)."""
+    return (
+        os.path.basename(word) in _CODEX_PROGRAM_NAMES
+        or word == _CODEX_PACKAGE
+        or word.startswith(_CODEX_PACKAGE + _PACKAGE_VERSION_MARK)
+    )
+
+
+def _names_codex(word: str) -> bool:
+    value = word.partition(VALUE_SEPARATOR)[2] if word.startswith(OPTION_PREFIX) else word
+
+    return any(map(_starts_with_codex, _COMMAND_SEPARATORS.split(value)))
+
+
+def _starts_with_codex(command: str) -> bool:
+    words = [word.strip(QUOTES) for word in command.split()]
+    first = next((word for word in words if not _ASSIGNMENT_WORD.match(word)), "")
+
+    return _is_codex_program(first)
+
+
+def _binds_unknown_reference(call: CommandCall, program: str) -> bool:
+    is_reference = any(_is_short_option_with(word, _REFERENCE_LETTER) for word in call.argv[1:])
+
+    return program in _REFERENCE_PROGRAMS and is_reference and bool(call.dynamic_words)
+
+
+def _only_shows(program: str, words: list[str]) -> bool:
+    options = [word for word in words if word.startswith(OPTION_PREFIX)]
+
+    if program == _PRINT_PROGRAM:
+        return not any(option.startswith(_PRINT_TO_VARIABLE_OPTION) for option in options)
+    elif program in _SHOW_PROGRAMS:
+        return options != [] and all(option == _SHOW_OPTION for option in options)
+    else:
+        return False
+
+
+def _is_short_option_with(word: str, letter: str) -> bool:
+    return word.startswith(OPTION_PREFIX) and not word.startswith(_LONG_OPTION_PREFIX) and letter in word[1:]
+
+
+def _is_plain_codex(arguments: list[str]) -> bool:
+    position = _find_codex_subcommand(arguments)
+
+    if position is None:
+        return False
+    else:
+        return _is_plain_codex_command(arguments[:position], arguments[position:])
+
+
+def _find_codex_subcommand(arguments: list[str]) -> int | None:
+    """Where the first word after Codex's own options sits, or None at an option this reading does not know or one
+    that takes several values, since its values cannot then be told from a subcommand."""
+    position = 0
+
+    while position < len(arguments) and _is_codex_option(arguments[position]):
+        word = arguments[position]
+        name, separator, _ = word.partition(VALUE_SEPARATOR)
+
+        if name in CODEX_VALUE_OPTIONS:
+            position += 1 if separator else 2
+        elif _is_attached_short_value(word) or name in _CODEX_FLAG_OPTIONS or name in _CODEX_HELP_OPTIONS:
+            position += 1
+        else:
+            return None
+    return min(position, len(arguments))
+
+
+def _is_attached_short_value(word: str) -> bool:
+    """A short option with its value joined to it, as clap reads `-ca=b` as `-c a=b`."""
+    return not word.startswith(_LONG_OPTION_PREFIX) and len(word) > 2 and word[:2] in CODEX_VALUE_OPTIONS
+
+
+def _is_codex_option(word: str) -> bool:
+    return word.startswith(OPTION_PREFIX) and word not in (OPTION_PREFIX, OPTION_END)
+
+
+def _is_plain_codex_command(options: list[str], command: list[str]) -> bool:
+    """Help or version alone, a subcommand that manages Codex, `debug` showing its catalog or prompt, or help for any
+    other subcommand but `sandbox`, whose later words are a command it runs, so their help is that command's."""
+    subcommand = command[0] if command else ""
+    rest = command[1:]
+    shown = rest[: rest.index(OPTION_END)] if OPTION_END in rest else rest
+    asks_help = any(word in _CODEX_HELP_OPTIONS for word in options)
+
+    if asks_help or subcommand in _CODEX_PLAIN_SUBCOMMANDS:
+        return True
+    elif subcommand == _CODEX_DEBUG:
+        return (rest[:1] != [] and rest[0] in _CODEX_PLAIN_DEBUG_COMMANDS) or any(
+            word in _CODEX_HELP_OPTIONS for word in shown
+        )
+    elif subcommand == _CODEX_SANDBOX:
+        return rest != [] and all(word in _CODEX_HELP_OPTIONS for word in rest)
+    elif subcommand and subcommand != OPTION_END:
+        return any(word in _CODEX_HELP_OPTIONS for word in shown)
+    else:
+        return False
+
+
+def list_assigned_names(call: CommandCall) -> list[str]:
+    """The variables a call sets, before its program or through `export` and its kin."""
+    exported = (
+        [word.split(VALUE_SEPARATOR, 1)[0] for word in list_operands(call)]
+        if read_program(call) in _EXPORT_PROGRAMS
+        else []
+    )
+
+    return [*(name for name, _ in call.assignments), *exported]
 
 
 def is_uncertain_call(call: CommandCall) -> bool:

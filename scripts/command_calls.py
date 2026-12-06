@@ -210,9 +210,19 @@ _CODE_SOURCE_OPTIONS = frozenset({"-c", "-e", "-E", "-m", "-p", "-r", "--eval", 
 URL_PATTERN = re.compile(r"https?://[^\s\"'<>\x60)\]]+", re.IGNORECASE)
 
 
+@dataclasses.dataclass(frozen=True)
+class ExpandedCalls:
+    """The calls a tool call may run, and whether the commands they start were read to the end, since the reading
+    stops a few levels deep and a check that must not pass what it could not read refuses then (review of plan v1,
+    2026-12-06)."""
+
+    calls: list[CommandCall]
+    is_complete: bool
+
+
 def expand_calls(tool_name: str, tool_input: dict[str, Any], cwd: str | None) -> list[CommandCall]:
     if tool_name in SHELL_TOOLS:
-        return _add_inner_calls(expand_command(read_command(tool_input), cwd))
+        return add_inner_calls(expand_command(read_command(tool_input), cwd)).calls
     else:
         return []
 
@@ -291,7 +301,7 @@ def read_ssh_host(destination: str) -> str:
     return (url.group(1) if url else plain).strip(IPV6_BRACKETS).casefold()
 
 
-def _add_inner_calls(calls: list[CommandCall]) -> list[CommandCall]:
+def add_inner_calls(calls: list[CommandCall]) -> ExpandedCalls:
     """The calls with the commands a package runner starts and those ssh runs on the other machine, read like local
     ones so they meet the same checks, a few levels deep; the nesting check asks about anything deeper (user decision
     and review of the code, 2026-11-30)."""
@@ -301,7 +311,7 @@ def _add_inner_calls(calls: list[CommandCall]) -> list[CommandCall]:
     for _ in range(INNER_DEPTH):
         pending = [inner for call in pending for inner in _list_inner_calls(call)]
         found.extend(pending)
-    return found
+    return ExpandedCalls(found, not any(_list_inner_calls(call) for call in pending))
 
 
 def _list_inner_calls(call: CommandCall) -> list[CommandCall]:

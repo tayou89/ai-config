@@ -5,7 +5,7 @@
     codex-budget.py reserve --kind implementation --percent 5 --topic T --worktree PATH --session ID
     codex-budget.py reserve --kind research --percent 2 --topic T --folder PATH --session ID
     codex-budget.py reserve --kind review --percent 3 --topic T --session ID
-    codex-budget.py update ID --state running|review-waiting|done|failed|abandoned
+    codex-budget.py update ID --state review-waiting|done|failed|abandoned
 
 `status` and `reserve` print one JSON line. Nothing here spends Codex usage: the quota is read
 through `outside-review/codex-limits.py`, and the review use per day comes from the Codex session
@@ -16,13 +16,21 @@ decision, 2026-11-23). `available` is what a non-review run may take after the e
 use, so a review can still be reserved while it is negative. `window_use_percent` splits Codex's
 reported weekly percent by each purpose's share of the window's token use, and `claude_projected`
 counts weekday daytime only. Exit codes: 0 done, 2 the quota could not be read, 3 the reservation
-does not fit, 4 unknown reservation.
+does not fit, 4 unknown reservation, 5 the change is refused.
 
 Each run's brief starts with `Budget reservation: <id>`, and its use counts to that reservation's
 kind (user decision, 2026-11-19). A helper run such as Codex's command-approval check follows its
 parent run. A run without the line takes its purpose from `labels.jsonl` beside the ledger, written
 once for runs before the line existed; with neither, it is review use unless it ran inside a
 reserved folder.
+
+A reservation pays for one run. Codex starts only through `outside-review/run-review.py` and
+`run-codex.py`, which call `start_run` with the brief: it marks the reservation on the brief's
+first line running only when the session that runs it, read from `CLAUDE_CODE_SESSION_ID`, made
+it, it is still unused and unexpired, and its kind matches the run, checking and marking under the
+ledger lock so two runs cannot share it. `update` changes only the running session's own
+reservations, never back to running, and closes an expired one only (decision 2026-12-06, after
+runs started on a refused reservation and on another session's).
 """
 
 from __future__ import annotations
@@ -42,6 +50,7 @@ from collections.abc import Iterator
 from contextlib import contextmanager
 from dataclasses import dataclass, field
 from datetime import date, datetime, timedelta, timezone
+from enum import Enum
 from pathlib import Path
 
 CODEX_SESSIONS = Path.home() / ".codex" / "sessions"
@@ -56,6 +65,8 @@ REVIEW_EXPIRY_HOURS = 2
 EXIT_UNREADABLE = 2
 EXIT_REFUSED = 3
 EXIT_UNKNOWN_RESERVATION = 4
+EXIT_NOT_USABLE = 5
+SESSION_VARIABLE = "CLAUDE_CODE_SESSION_ID"
 KIND_IMPLEMENTATION = "implementation"
 KIND_RESEARCH = "research"
 KIND_REVIEW = "review"
@@ -63,7 +74,8 @@ KIND_BUILDER = "builder"
 STATE_RESERVED = "reserved"
 STATE_RUNNING = "running"
 STATE_REVIEW_WAITING = "review-waiting"
-CLOSED_STATES = ("done", "failed", "abandoned")
+STATE_ABANDONED = "abandoned"
+CLOSED_STATES = ("done", "failed", STATE_ABANDONED)
 _CODEX_LIMITS_SCRIPT = Path(__file__).resolve().parent.parent / "outside-review" / "codex-limits.py"
 _WORKDAY_HOURS = (9, 20)
 _HISTORY_DAYS = 14
@@ -79,6 +91,17 @@ _EVENT_RESERVE = "reserve"
 _EVENT_STATE = "state"
 _EVENT_KEY = "event"
 _OPEN_STATES = (STATE_RESERVED, STATE_RUNNING, STATE_REVIEW_WAITING)
+_RESERVATION_KINDS = (KIND_IMPLEMENTATION, KIND_RESEARCH, KIND_REVIEW)
+_IDENTIFIER_KEY = "identifier"
+_STATE_KEY = "state"
+_REQUIRED_KEYS = (_EVENT_KEY, _IDENTIFIER_KEY, "kind", "percent", "session", "created", _STATE_KEY)
+_NEXT_STATES = {
+    STATE_RESERVED: (STATE_RUNNING, STATE_REVIEW_WAITING, *CLOSED_STATES),
+    STATE_RUNNING: (STATE_REVIEW_WAITING, *CLOSED_STATES),
+    STATE_REVIEW_WAITING: CLOSED_STATES,
+}
+_UPDATED_KEY = "updated"
+_REASON_KEY = "reason"
 _FRACTION = re.compile(r"(\.\d+)")
 _RESERVATION_LINE = re.compile(r"Budget reservation:\s*(\d{8}-[0-9a-f]{8})")
 _SETUP_MESSAGE_STARTS = ("<", "# AGENTS.md instructions")
@@ -86,6 +109,22 @@ _LABEL_KINDS = (KIND_IMPLEMENTATION, KIND_RESEARCH, KIND_REVIEW, KIND_BUILDER)
 _SATURDAY = 5
 _REFUSAL_REASON = "not enough weekly share left for this reservation"
 _PURPOSE_UNKNOWN = "unknown"
+_NO_LINE_REASON = "the brief's first line is not `Budget reservation: <id>`, so no reservation pays for this run"
+_UNKNOWN_RESERVATION_REASON = "reservation {identifier} is not in the ledger"
+_UNKNOWN_SESSION_REASON = (
+    "this shell does not say which Claude session runs it (CLAUDE_CODE_SESSION_ID), so no reservation can be its own"
+)
+_OTHER_SESSION_REASON = "reservation {identifier} belongs to another session; reserve one for this session"
+_NOT_RESERVED_REASON = "reservation {identifier} is {state}, and a reservation pays for one run only; reserve a new one"
+_EXPIRED_REASON = "reservation {identifier} has expired; reserve a new one"
+_KIND_REASON = "reservation {identifier} is for {kind}, not {wanted}"
+_DAMAGED_LEDGER_REASON = "a ledger line about this reservation cannot be read, so whether it is still open is unknown"
+_UNREADABLE_LEDGER_REASON = "the reservation ledger cannot be read ({error})"
+_UNKNOWN_ID_REASON = "no such reservation"
+_ABANDON_FAILED_REASON = "reservation {identifier} could not be given up: {reason}"
+_NOT_OWNER_REASON = "only the session that made this reservation may change it"
+_EXPIRED_CHANGE_REASON = "the reservation has expired, so it can only be closed"
+_SESSION_MISMATCH_REASON = "--session names another session than the one running this; leave it out to use this one"
 
 
 @dataclass
@@ -129,6 +168,18 @@ class Reservation:
     state: str = STATE_RESERVED
     changed: datetime | None = None
     actual_percent: float | None = None
+
+
+class RunKind(str, Enum):
+    """What a Codex run is for, in the words of the reservation kinds it may start on."""
+
+    REVIEW = KIND_REVIEW
+    IMPLEMENTATION = KIND_IMPLEMENTATION
+    RESEARCH = KIND_RESEARCH
+
+
+class RunRefusal(Exception):
+    """Why a run may not start on a reservation or a reservation may not change, in words shown to the user."""
 
 
 @dataclass
@@ -386,6 +437,7 @@ def run_status(arguments: argparse.Namespace) -> int:
 def run_reserve(arguments: argparse.Namespace) -> int:
     now = _now_local()
     codex = _read_codex_limits()
+    session = arguments.session or _read_session()
 
     if codex.error:
         print(json.dumps({"reserved": False, "error": codex.error}))
@@ -402,7 +454,7 @@ def run_reserve(arguments: argparse.Namespace) -> int:
                     arguments.percent,
                     arguments.topic,
                     worktree,
-                    arguments.session,
+                    session,
                     now,
                 )
 
@@ -419,27 +471,103 @@ def run_reserve(arguments: argparse.Namespace) -> int:
 
 
 def run_update(arguments: argparse.Namespace) -> int:
-    now = _now_local()
+    exit_code, answer = _change_state(arguments.identifier, arguments.state, _read_session())
 
-    with _open_ledger():
-        reservation = _read_reservations(now).get(arguments.identifier)
+    print(json.dumps(answer, ensure_ascii=False))
+    return exit_code
 
-        if reservation is None:
-            print(json.dumps({"updated": False, "reason": "no such reservation"}))
-            return EXIT_UNKNOWN_RESERVATION
-        elif reservation.state in CLOSED_STATES:
-            print(json.dumps({"updated": False, "reason": f"already {reservation.state}"}))
-            return 0
-        else:
-            reservation.state = arguments.state
-            reservation.changed = now
-            if arguments.state in CLOSED_STATES:
-                _record_actual_share(reservation, now)
-            record = {_EVENT_KEY: _EVENT_STATE, **_to_record(reservation)}
 
-            _append_record(record)
-            print(json.dumps({"updated": True, **record}))
-            return 0
+def start_run(brief: str, kind: RunKind) -> Reservation:
+    """Mark the reservation on the brief's first line running for one run of this kind, or raise RunRefusal. The
+    check and the mark share the ledger lock, so two runs cannot start on one reservation (review of plan v1,
+    2026-12-06)."""
+    identifier = _read_reservation_line(brief)
+    session = _read_session()
+
+    try:
+        with _open_ledger():
+            now = _now_local()
+            reservation = _read_reservation_strictly(identifier) if identifier else None
+
+            _check_startable(identifier, reservation, session, kind, now)
+            return _mark_running(identifier, reservation, now)
+    except OSError as error:
+        raise RunRefusal(_UNREADABLE_LEDGER_REASON.format(error=error.strerror)) from error
+
+
+def abandon_run(identifier: str) -> None:
+    """Close the reservation of a run that never started, such as when Codex is missing, so it holds no share; a
+    reservation that stays open raises RunRefusal, so the caller can say its share is still held."""
+    exit_code, answer = _change_state(identifier, STATE_ABANDONED, _read_session())
+
+    if exit_code != 0:
+        raise RunRefusal(_ABANDON_FAILED_REASON.format(identifier=identifier, reason=answer[_REASON_KEY]))
+
+
+def _read_session() -> str:
+    """The Claude session running this, from the variable Claude Code sets in its shell; the shell guard refuses a
+    command that sets it, so a run cannot name another session (decision 2026-12-06)."""
+    return os.environ.get(SESSION_VARIABLE, "")
+
+
+def _mark_running(identifier: str, reservation: Reservation | None, now: datetime) -> Reservation:
+    if reservation is None:
+        raise RunRefusal(_UNKNOWN_RESERVATION_REASON.format(identifier=identifier))
+    else:
+        _record_state(reservation, STATE_RUNNING, now)
+        return reservation
+
+
+def _change_state(identifier: str, state: str, session: str) -> tuple[int, dict[str, object]]:
+    """Move a reservation the running session made to a later state. Only a run's start marks it running, and an
+    expired reservation only closes, so no change can reopen one (review of plan v1, 2026-12-06)."""
+    try:
+        with _open_ledger():
+            now = _now_local()
+            reservation = _read_reservation_strictly(identifier)
+
+            if reservation is None:
+                return EXIT_UNKNOWN_RESERVATION, _refuse_update(_UNKNOWN_ID_REASON)
+            elif not session or reservation.session != session:
+                return EXIT_NOT_USABLE, _refuse_update(_NOT_OWNER_REASON)
+            elif reservation.state in CLOSED_STATES:
+                return 0, _refuse_update(f"already {reservation.state}")
+            elif state not in CLOSED_STATES and is_expired(reservation, now):
+                return EXIT_NOT_USABLE, _refuse_update(_EXPIRED_CHANGE_REASON)
+            else:
+                return 0, {_UPDATED_KEY: True, **_record_state(reservation, state, now)}
+    except RunRefusal as refusal:
+        return EXIT_NOT_USABLE, _refuse_update(str(refusal))
+    except OSError as error:
+        return EXIT_NOT_USABLE, _refuse_update(_UNREADABLE_LEDGER_REASON.format(error=error.strerror))
+
+
+def _refuse_update(reason: str) -> dict[str, object]:
+    return {_UPDATED_KEY: False, _REASON_KEY: reason}
+
+
+def _check_startable(
+    identifier: str,
+    reservation: Reservation | None,
+    session: str,
+    kind: RunKind,
+    now: datetime,
+) -> None:
+    """A run of this kind may start on the reservation now; anything else raises RunRefusal with the reason."""
+    if not identifier:
+        raise RunRefusal(_NO_LINE_REASON)
+    elif reservation is None:
+        raise RunRefusal(_UNKNOWN_RESERVATION_REASON.format(identifier=identifier))
+    elif not session:
+        raise RunRefusal(_UNKNOWN_SESSION_REASON)
+    elif reservation.session != session:
+        raise RunRefusal(_OTHER_SESSION_REASON.format(identifier=identifier))
+    elif reservation.state != STATE_RESERVED:
+        raise RunRefusal(_NOT_RESERVED_REASON.format(identifier=identifier, state=reservation.state))
+    elif is_expired(reservation, now):
+        raise RunRefusal(_EXPIRED_REASON.format(identifier=identifier))
+    elif reservation.kind != kind.value:
+        raise RunRefusal(_KIND_REASON.format(identifier=identifier, kind=reservation.kind, wanted=kind.value))
 
 
 def main() -> int:
@@ -750,6 +878,55 @@ def _open_ledger() -> Iterator[None]:
             fcntl.flock(handle.fileno(), fcntl.LOCK_UN)
 
 
+def _record_state(reservation: Reservation, state: str, now: datetime) -> dict[str, object]:
+    reservation.state = state
+    reservation.changed = now
+    if state in CLOSED_STATES:
+        _record_actual_share(reservation, now)
+    record = {_EVENT_KEY: _EVENT_STATE, **_to_record(reservation)}
+
+    _append_record(record)
+    return record
+
+
+def _read_reservation_strictly(identifier: str) -> Reservation | None:
+    """The reservation as its own ledger lines leave it. A line that names it but is not a whole record, or a step no
+    command records (back to reserved, out of a closed state), raises RunRefusal, where the usage count reads what it
+    can, since a lost or altered line would otherwise reopen a used reservation (reviews of plan v1 and its code,
+    2026-12-06)."""
+    reservations: dict[str, Reservation] = {}
+
+    try:
+        lines = LEDGER_FILE.read_text(encoding="utf-8").splitlines() if LEDGER_FILE.exists() else []
+        records = [_parse_line(line) for line in lines if identifier in line]
+
+        for record in records:
+            if record.get(_IDENTIFIER_KEY) == identifier or not isinstance(record.get(_IDENTIFIER_KEY), str):
+                _check_ledger_record(record, reservations.get(identifier))
+                _apply_record(reservations, record)
+        return reservations.get(identifier)
+    except (OSError, ValueError) as error:
+        raise RunRefusal(_UNREADABLE_LEDGER_REASON.format(error=error)) from error
+
+
+def _check_ledger_record(record: dict[str, object], previous: Reservation | None) -> None:
+    reservation = _parse_reservation(record) if all(key in record for key in _REQUIRED_KEYS) else None
+    is_first = previous is None and record.get(_EVENT_KEY) == _EVENT_RESERVE
+    is_step = previous is not None and record.get(_EVENT_KEY) == _EVENT_STATE
+    is_readable = (
+        reservation is not None
+        and reservation.kind in _RESERVATION_KINDS
+        and ((is_first and reservation.state == STATE_RESERVED) or (is_step and _is_next_state(previous, reservation)))
+    )
+
+    if not is_readable:
+        raise RunRefusal(_DAMAGED_LEDGER_REASON)
+
+
+def _is_next_state(previous: Reservation | None, reservation: Reservation) -> bool:
+    return previous is not None and reservation.state in _NEXT_STATES.get(previous.state, ())
+
+
 def _to_record(reservation: Reservation) -> dict[str, object]:
     record = dataclasses.asdict(reservation)
 
@@ -910,19 +1087,32 @@ def _build_parser() -> argparse.ArgumentParser:
     for command in (status, reserve):
         command.add_argument("--claude-percent", type=float)
         command.add_argument("--claude-resets")
-    reserve.add_argument("--kind", choices=(KIND_IMPLEMENTATION, KIND_RESEARCH, KIND_REVIEW), required=True)
+    reserve.add_argument("--kind", choices=_RESERVATION_KINDS, required=True)
     reserve.add_argument("--percent", type=_positive_percent, required=True)
     reserve.add_argument("--topic", required=True)
     reserve.add_argument("--worktree", "--folder", dest="worktree", default="")
     reserve.add_argument("--session", default="")
     update.add_argument("identifier")
-    update.add_argument("--state", choices=(STATE_RUNNING, STATE_REVIEW_WAITING, *CLOSED_STATES), required=True)
+    update.add_argument("--state", choices=(STATE_REVIEW_WAITING, *CLOSED_STATES), required=True)
     return parser
 
 
 def _check_reserve_arguments(parser: argparse.ArgumentParser, arguments: argparse.Namespace) -> None:
-    if arguments.command == "reserve" and arguments.kind != KIND_REVIEW and not arguments.worktree:
+    if arguments.command == "reserve":
+        _check_reserve_folder(parser, arguments)
+        _check_reserve_session(parser, arguments)
+
+
+def _check_reserve_folder(parser: argparse.ArgumentParser, arguments: argparse.Namespace) -> None:
+    if arguments.kind != KIND_REVIEW and not arguments.worktree:
         parser.error(f"a {arguments.kind} reservation needs --worktree or --folder, the folder its Codex run works in")
+
+
+def _check_reserve_session(parser: argparse.ArgumentParser, arguments: argparse.Namespace) -> None:
+    session = _read_session()
+
+    if arguments.session and session and arguments.session != session:
+        parser.error(_SESSION_MISMATCH_REASON)
 
 
 if __name__ == "__main__":

@@ -81,6 +81,7 @@ try:
         is_unplaced_path,
         join_cwd,
         join_folder,
+        list_assigned_names,
         list_operands,
         names_action,
         normalize_interpreter,
@@ -280,7 +281,6 @@ _PATTERN_KILL_PROGRAMS = frozenset({"pkill", "killall"})
 _KILL_VALUE_OPTIONS = frozenset({"-s", "-n"})
 _KILL_SIGNAL = re.compile(r"^-([0-9]+|[A-Za-z][A-Za-z0-9+]*)$")
 _KILL_GROUP_TARGET = re.compile(r"^(0|-[0-9]+)$")
-_EXPORT_PROGRAMS = frozenset({"export", "declare", "typeset", "readonly", "local", "read", "unset", "setenv"})
 _MOVE_PROGRAM = "mv"
 _LINK_PROGRAM = "ln"
 _CONTENTS_COPY_PROGRAM = "ditto"
@@ -2065,17 +2065,6 @@ def _list_checks(
     ]
 
 
-def _list_assigned_names(call: CommandCall) -> list[str]:
-    """The variables a call sets, before its program or through `export` and its kin."""
-    exported = (
-        [word.split(_VALUE_SEPARATOR, 1)[0] for word in list_operands(call)]
-        if read_program(call) in _EXPORT_PROGRAMS
-        else []
-    )
-
-    return [*(name for name, _ in call.assignments), *exported]
-
-
 def _list_file_tool_writes(tool_name: str, tool_input: dict[str, Any], cwd: str | None) -> list[tuple[str, str]]:
     """Each file a file tool writes, resolved, with the text it puts there: a patch's files with their added lines. A
     patch's text is not a command line, so the checks that read one get none."""
@@ -2547,7 +2536,7 @@ def _find_orca_change(calls: Sequence[CommandCall]) -> list[Finding]:
     from variables while the guard looks up recipients with its own (second review of the Orca message rule,
     2026-12-06)."""
     findings = []
-    keeps_environment = not any(_list_assigned_names(call) for call in calls)
+    keeps_environment = not any(list_assigned_names(call) for call in calls)
 
     for call in calls:
         words = _read_orca_words(call)
@@ -3616,7 +3605,7 @@ def _find_agent_launch(calls: Sequence[CommandCall]) -> list[Finding]:
     return [
         Finding(Decision.ASK, _AGENT_REASON.format(command=_describe(call)))
         for call in calls
-        if _is_risky_agent_launch(call) or bool(set(_list_assigned_names(call)) & _AGENT_RISKY_VARIABLES)
+        if _is_risky_agent_launch(call) or bool(set(list_assigned_names(call)) & _AGENT_RISKY_VARIABLES)
     ]
 
 
