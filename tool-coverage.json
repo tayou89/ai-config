@@ -440,6 +440,26 @@
         "Stop": "own error: exits 1; failed run: default"
       }
     },
+    "user-step-hook.py": {
+      "entry": "run_hook",
+      "events": [
+        "PreToolUse",
+        "Stop"
+      ],
+      "inputs": [
+        "hook_event_name",
+        "tool_name",
+        "tool_input",
+        "last_assistant_message",
+        "stop_hook_active"
+      ],
+      "environment": [],
+      "state": "None.",
+      "on_failure": {
+        "PreToolUse": "own error: exits 1; failed run: continue",
+        "Stop": "own error: exits 1; failed run: default"
+      }
+    },
     "sub-session-question-hook.py": {
       "entry": "run_hook",
       "events": [
@@ -1720,6 +1740,34 @@
             "kind": "suite",
             "tests": [
               "tests/test_recommendation_change_hook.py::RecommendationChangeHookTest"
+            ]
+          }
+        },
+        {
+          "environment": "codex-macos",
+          "path": "*",
+          "status": "missing",
+          "reason": "Not in the first group connected to Codex (plan of 2026-12-01); each later check gets its own plan."
+        }
+      ]
+    },
+    {
+      "id": "user-step.closing",
+      "entry": "user-step-hook.py",
+      "action": "answer-check",
+      "summary": "Continues a closing message that hands the user a step unless the same sentence names what makes it the user's own.",
+      "restrictions": {
+        "codex": []
+      },
+      "rows": [
+        {
+          "environment": "claude-code",
+          "path": "PreToolUse next-step box; Stop",
+          "status": "applied",
+          "evidence": {
+            "kind": "suite",
+            "tests": [
+              "tests/test_user_step_hook.py::UserStepHookTest"
             ]
           }
         },

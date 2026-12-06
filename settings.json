@@ -311,6 +311,12 @@
             "command": "python3 \"$HOME/.claude/scripts/recommendation-change-hook.py\"",
             "timeout": 10,
             "onFailure": "continue"
+          },
+          {
+            "type": "command",
+            "command": "python3 \"$HOME/.claude/scripts/user-step-hook.py\"",
+            "timeout": 10,
+            "onFailure": "continue"
           }
         ]
       },
@@ -365,6 +371,11 @@
           {
             "type": "command",
             "command": "python3 \"$HOME/.claude/scripts/recommendation-change-hook.py\"",
+            "timeout": 10
+          },
+          {
+            "type": "command",
+            "command": "python3 \"$HOME/.claude/scripts/user-step-hook.py\"",
             "timeout": 10
           },
           {
