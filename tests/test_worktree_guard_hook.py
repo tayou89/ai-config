@@ -60,6 +60,26 @@ class WorktreeGuardHookTest(unittest.TestCase):
     def bash(self, command: str, cwd: Path) -> str:
         return self.run_hook("Bash", {"command": command}, cwd)
 
+    def read_reason(self, tool_name: str, tool_input: dict[str, str], cwd: Path) -> str:
+        payload = {
+            "hook_event_name": "PreToolUse",
+            "session_id": SESSION_ID,
+            "tool_name": tool_name,
+            "tool_input": tool_input,
+            "cwd": str(cwd),
+        }
+        environment = {**self.world.environment, "CLAUDE_CONFIG_DIR": str(self.config_directory)}
+        result = subprocess.run(
+            [sys.executable, str(HOOK_SCRIPT)],
+            input=json.dumps(payload),
+            env=environment,
+            capture_output=True,
+            text=True,
+            check=True,
+        )
+
+        return str(json.loads(result.stdout)["hookSpecificOutput"]["permissionDecisionReason"])
+
     def test_file_tools_are_refused_in_the_original_checkout_only(self) -> None:
         cases = [
             ("Edit", self.original / "README.md", DENY),
@@ -223,6 +243,29 @@ class WorktreeGuardHookTest(unittest.TestCase):
         for command, cwd, expected in cases:
             with self.subTest(command=command, cwd=cwd.name):
                 self.assertEqual(self.bash(command, cwd), expected)
+
+    def test_a_refused_catch_up_command_names_the_way_the_checkout_moves(self) -> None:
+        """A session that tries to pull the original checkout up to date learns which tool moves it instead
+        (2026-12-06), and a refusal for another writing command carries no such line."""
+        commands = [
+            ("git pull", True),
+            ("git merge origin/main", True),
+            ("git rebase origin/main", True),
+            ("git reset --hard origin/main", True),
+            ("git switch other", True),
+            ("git checkout other", True),
+            ("git commit -m x", False),
+            ("git stash", False),
+        ]
+
+        for command, hinted in commands:
+            with self.subTest(command=command):
+                reason = self.read_reason("Bash", {"command": command}, self.original)
+
+                self.assertIn("stays read-only", reason)
+                self.assertEqual("--from-upstream --apply" in reason, hinted)
+                self.assertEqual("without changing the working files" in reason, hinted)
+                self.assertEqual("git show <remote>/<base>:<path>" in reason, hinted)
 
     def test_the_same_commands_pass_in_a_task_worktree(self) -> None:
         for command in ("echo x > a.txt", "git commit -m x", "git pull", WRAPPER):

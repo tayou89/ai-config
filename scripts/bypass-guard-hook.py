@@ -81,6 +81,7 @@ try:
         is_unplaced_path,
         join_cwd,
         join_folder,
+        list_assigned_names,
         list_operands,
         names_action,
         normalize_interpreter,
@@ -280,7 +281,6 @@ _PATTERN_KILL_PROGRAMS = frozenset({"pkill", "killall"})
 _KILL_VALUE_OPTIONS = frozenset({"-s", "-n"})
 _KILL_SIGNAL = re.compile(r"^-([0-9]+|[A-Za-z][A-Za-z0-9+]*)$")
 _KILL_GROUP_TARGET = re.compile(r"^(0|-[0-9]+)$")
-_EXPORT_PROGRAMS = frozenset({"export", "declare", "typeset", "readonly", "local", "read", "unset", "setenv"})
 _MOVE_PROGRAM = "mv"
 _LINK_PROGRAM = "ln"
 _CONTENTS_COPY_PROGRAM = "ditto"
@@ -394,6 +394,8 @@ _GH_PASSED_COMMANDS = frozenset(
 )
 _GH_PASSED_GROUPS = frozenset({"ruleset", "search", "status"})
 _GH_API = "api"
+_GH_VERSION_COMMAND = "version"
+_GH_VERSION_OPTION = "--version"
 _GH_GRAPHQL = "graphql"
 _GH_MUTATION = "mutation"
 _GH_FILE_VALUE_PREFIX = "@"
@@ -1133,6 +1135,8 @@ _STDIN_OPERAND = "-"
 _SCP_VALUE_LETTERS = "cDFiJloPSX"
 _SFTP_VALUE_LETTERS = "BbcDFiJloPRSsX"
 _SSH_ASKED_LETTERS = frozenset({"R", "F", "J"})
+_SSH_PRINT_SETTINGS_LETTER = "G"
+_SSH_PRINT_SETTINGS_OPTION = f"{_OPTION_PREFIX}{_SSH_PRINT_SETTINGS_LETTER}"
 _SECURE_COPY_ASKED_LETTERS = frozenset({"F", "S", "D", "J"})
 _SSH_SETTING_LETTER = "o"
 _SSH_RISKY_SETTINGS = frozenset(
@@ -2061,17 +2065,6 @@ def _list_checks(
     ]
 
 
-def _list_assigned_names(call: CommandCall) -> list[str]:
-    """The variables a call sets, before its program or through `export` and its kin."""
-    exported = (
-        [word.split(_VALUE_SEPARATOR, 1)[0] for word in list_operands(call)]
-        if read_program(call) in _EXPORT_PROGRAMS
-        else []
-    )
-
-    return [*(name for name, _ in call.assignments), *exported]
-
-
 def _list_file_tool_writes(tool_name: str, tool_input: dict[str, Any], cwd: str | None) -> list[tuple[str, str]]:
     """Each file a file tool writes, resolved, with the text it puts there: a patch's files with their added lines. A
     patch's text is not a command line, so the checks that read one get none."""
@@ -2543,7 +2536,7 @@ def _find_orca_change(calls: Sequence[CommandCall]) -> list[Finding]:
     from variables while the guard looks up recipients with its own (second review of the Orca message rule,
     2026-12-06)."""
     findings = []
-    keeps_environment = not any(_list_assigned_names(call) for call in calls)
+    keeps_environment = not any(list_assigned_names(call) for call in calls)
 
     for call in calls:
         words = _read_orca_words(call)
@@ -3167,9 +3160,20 @@ def _find_install_or_merge(calls: Sequence[CommandCall]) -> list[Finding]:
 
         if install_index >= 0 and _is_asked_install(join_cwd(call, call.argv[install_index]), call.argv):
             findings.append(Finding(Decision.ASK, _INSTALL_REASON.format(command=_describe(call))))
-        elif merge_index >= 0 and not _is_other_repository(call.cwd) and _changes_safety_files(call, merge_index):
+        elif (
+            merge_index >= 0
+            and not _is_other_repository(call.cwd)
+            and not _asks_for_help_only(call.argv[merge_index + 1 :])
+            and _changes_safety_files(call, merge_index)
+        ):
             findings.append(Finding(Decision.ASK, _MERGE_REASON.format(command=_describe(call))))
     return findings
+
+
+def _asks_for_help_only(arguments: Sequence[str]) -> bool:
+    """`--help` or `-h` alone, which argparse answers before the script does anything else, as pr-merge.py reads its
+    options first (Mac record of `pr-merge.py --help`, 2026-12-06)."""
+    return len(arguments) == 1 and arguments[0] in _HELP_OPTIONS
 
 
 def _is_asked_install(script: str, argv: Sequence[str]) -> bool:
@@ -3550,6 +3554,8 @@ def _list_words(arguments: Sequence[str], value_options: frozenset[str]) -> list
 def _is_passed_gh(words: Sequence[str], arguments: Sequence[str]) -> bool:
     if words[:1] == [GH_HELP_COMMAND]:
         return False
+    elif words == [_GH_VERSION_COMMAND] or (not words and list(arguments) == [_GH_VERSION_OPTION]):
+        return True
     elif words[:1] == [_GH_API]:
         return _is_reading_gh_api(words, arguments)
     elif words[:1] and words[0] in _GH_PASSED_GROUPS:
@@ -3599,7 +3605,7 @@ def _find_agent_launch(calls: Sequence[CommandCall]) -> list[Finding]:
     return [
         Finding(Decision.ASK, _AGENT_REASON.format(command=_describe(call)))
         for call in calls
-        if _is_risky_agent_launch(call) or bool(set(_list_assigned_names(call)) & _AGENT_RISKY_VARIABLES)
+        if _is_risky_agent_launch(call) or bool(set(list_assigned_names(call)) & _AGENT_RISKY_VARIABLES)
     ]
 
 
@@ -4128,12 +4134,29 @@ def _read_address_host(address: str) -> str:
 def _is_risky_ssh(call: CommandCall, known_hosts: frozenset[str], is_fed: bool) -> bool:
     """Opening this computer to the other side (-R), another settings file (-F), settings that run local commands
     or hide the remote command, and input fed to a machine the SSH settings do not name (user decision,
-    2026-11-30)."""
+    2026-11-30); a call that only prints its settings sends its input nowhere."""
     options, operands = split_ssh_words(call.argv[1:], SSH_VALUE_LETTERS)
     host = read_ssh_host(operands[0]) if operands else ""
-    is_fed_unknown = (is_fed or bool(call.stdin_texts)) and host not in known_hosts
+    is_fed_unknown = (is_fed or bool(call.stdin_texts)) and host not in known_hosts and not _prints_ssh_settings(call)
 
     return _has_risky_ssh_options(options, _SSH_ASKED_LETTERS) or is_fed_unknown
+
+
+def _prints_ssh_settings(call: CommandCall) -> bool:
+    """`-G` only prints the settings ssh would use and connects nowhere (Mac record of `ssh -G "$j" </dev/null`,
+    2026-12-06). It counts only as a word of its own read as an option, with every word up to it known before the
+    line runs: in `"-${opt}G"` the G may be the value of `-e`, and an earlier hidden word may take `-G` as its own
+    value (review of the code, 2026-12-06). A hidden word after it may still name another settings file whose `Match
+    exec` runs a local command, as it could for an ssh call given no input before this pass; that risk is accepted
+    for the Mac record form, whose host is known only when the line runs (checklist review, 2026-12-06)."""
+    if _SSH_PRINT_SETTINGS_OPTION in call.argv and not (call.dynamic_name or call.unknown_arguments):
+        settings_index = call.argv.index(_SSH_PRINT_SETTINGS_OPTION)
+        options, _ = split_ssh_words(call.argv[1 : settings_index + 1], SSH_VALUE_LETTERS)
+        knows_words_before = all(index > settings_index for index in call.dynamic_words)
+
+        return knows_words_before and any(letter == _SSH_PRINT_SETTINGS_LETTER for letter, _ in options)
+    else:
+        return False
 
 
 def _is_risky_rsync(arguments: Sequence[str], known_hosts: frozenset[str]) -> bool:

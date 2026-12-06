@@ -6,6 +6,8 @@ import argparse
 import importlib.util
 import io
 import json
+import os
+import subprocess
 import sys
 import tempfile
 import threading
@@ -455,7 +457,9 @@ class LimitsTest(unittest.TestCase):
         self.assertIsNone(stale.percent)
 
 
-class LedgerTest(unittest.TestCase):
+class LedgerCase(unittest.TestCase):
+    """A ledger in a temporary folder, read by a shell that names the session `session`."""
+
     def setUp(self) -> None:
         folder = tempfile.TemporaryDirectory()
         root = Path(folder.name)
@@ -475,6 +479,17 @@ class LedgerTest(unittest.TestCase):
 
             patcher.start()
             self.addCleanup(patcher.stop)
+        self.use_session("session")
+
+    def use_session(self, session: str | None) -> None:
+        """Claude Code names the session running a shell in this variable; None runs as a shell without it."""
+        environment = {key: value for key, value in os.environ.items() if key != budget.SESSION_VARIABLE}
+        patcher = mock.patch.dict(os.environ, environment, clear=True)
+
+        patcher.start()
+        self.addCleanup(patcher.stop)
+        if session is not None:
+            os.environ[budget.SESSION_VARIABLE] = session
 
     def reserve_arguments(self, kind: str, percent: float) -> argparse.Namespace:
         return argparse.Namespace(
@@ -505,6 +520,8 @@ class LedgerTest(unittest.TestCase):
 
         return answer
 
+
+class LedgerTest(LedgerCase):
     def test_two_sessions_cannot_spend_the_same_share(self) -> None:
         results: list[int] = []
         arguments = self.reserve_arguments("implementation", 20.0)
@@ -677,6 +694,219 @@ class LedgerTest(unittest.TestCase):
         _, answer = self.reserve(budget.KIND_REVIEW, 3.0)
 
         self.assertIsNone(self.update(str(answer["id"]), "done")["actual_percent"])
+
+
+class StartRunTest(LedgerCase):
+    def brief(self, identifier: str) -> str:
+        return f"Budget reservation: {identifier}\n# Brief\n"
+
+    def reserve_id(self, kind: str) -> str:
+        code, answer = self.reserve(kind, 3.0)
+
+        self.assertEqual(code, 0)
+        return str(answer["id"])
+
+    def refusal(self, brief: str, kind: budget.RunKind) -> str:
+        with self.assertRaises(budget.RunRefusal) as raised:
+            budget.start_run(brief, kind)
+        return str(raised.exception)
+
+    def test_a_run_marks_its_own_reservation_running_once(self) -> None:
+        identifier = self.reserve_id(budget.KIND_REVIEW)
+        started = budget.start_run(self.brief(identifier), budget.RunKind.REVIEW)
+
+        self.assertEqual(started.identifier, identifier)
+        self.assertEqual(budget._read_reservation_strictly(identifier).state, budget.STATE_RUNNING)
+        self.assertIn("pays for one run only", self.refusal(self.brief(identifier), budget.RunKind.REVIEW))
+
+    def test_a_brief_without_its_first_line_or_with_an_unknown_id_starts_nothing(self) -> None:
+        identifier = self.reserve_id(budget.KIND_REVIEW)
+        cases = {
+            "no line": "# Brief\n",
+            "line not first": f"# Brief\n{self.brief(identifier)}",
+            "undefined": "Budget reservation: undefined\n",
+            "unknown": self.brief("20261206-00000000"),
+        }
+
+        for name, brief in cases.items():
+            with self.subTest(name=name):
+                self.refusal(brief, budget.RunKind.REVIEW)
+        self.assertEqual(budget._read_reservation_strictly(identifier).state, budget.STATE_RESERVED)
+
+    def test_another_sessions_reservation_or_an_unknown_session_starts_nothing(self) -> None:
+        identifier = self.reserve_id(budget.KIND_REVIEW)
+
+        for session in ("other-session", None):
+            with self.subTest(session=session):
+                self.use_session(session)
+                self.refusal(self.brief(identifier), budget.RunKind.REVIEW)
+        self.assertEqual(budget._read_reservation_strictly(identifier).state, budget.STATE_RESERVED)
+
+    def test_a_run_of_another_kind_or_an_expired_reservation_starts_nothing(self) -> None:
+        review = self.reserve_id(budget.KIND_REVIEW)
+        work = self.reserve_id(budget.KIND_IMPLEMENTATION)
+        late = datetime.now(timezone.utc) + timedelta(hours=budget.REVIEW_EXPIRY_HOURS + 1)
+
+        self.assertIn("is for review", self.refusal(self.brief(review), budget.RunKind.IMPLEMENTATION))
+        self.assertIn("is for implementation", self.refusal(self.brief(work), budget.RunKind.REVIEW))
+        with mock.patch.object(budget, "_now_local", lambda: late):
+            self.assertIn("expired", self.refusal(self.brief(review), budget.RunKind.REVIEW))
+
+    def test_a_damaged_line_about_the_reservation_starts_nothing(self) -> None:
+        identifier = self.reserve_id(budget.KIND_REVIEW)
+
+        with budget.LEDGER_FILE.open("a", encoding="utf-8") as handle:
+            handle.write('{"event": "state", "identifier": "' + identifier + '", "state": "do\n')
+        self.assertIn("cannot be read", self.refusal(self.brief(identifier), budget.RunKind.REVIEW))
+
+    def test_an_unknown_kind_in_the_ledger_starts_nothing(self) -> None:
+        identifier = self.reserve_id(budget.KIND_REVIEW)
+        record = json.loads(budget.LEDGER_FILE.read_text(encoding="utf-8").splitlines()[-1])
+
+        record.update(event="state", kind="invalid-kind")
+        with budget.LEDGER_FILE.open("a", encoding="utf-8") as handle:
+            handle.write(json.dumps(record) + "\n")
+        self.refusal(self.brief(identifier), budget.RunKind.REVIEW)
+
+    def test_two_runs_on_one_reservation_start_only_one(self) -> None:
+        identifier = self.reserve_id(budget.KIND_REVIEW)
+        results: list[str] = []
+
+        def start() -> None:
+            try:
+                budget.start_run(self.brief(identifier), budget.RunKind.REVIEW)
+                results.append("started")
+            except budget.RunRefusal:
+                results.append("refused")
+
+        threads = [threading.Thread(target=start) for _ in range(4)]
+
+        for thread in threads:
+            thread.start()
+        for thread in threads:
+            thread.join()
+        self.assertEqual(sorted(results), ["refused", "refused", "refused", "started"])
+
+    def test_a_run_that_never_started_gives_its_reservation_up(self) -> None:
+        identifier = self.reserve_id(budget.KIND_REVIEW)
+
+        budget.start_run(self.brief(identifier), budget.RunKind.REVIEW)
+        budget.abandon_run(identifier)
+        self.assertEqual(budget._read_reservation_strictly(identifier).state, budget.STATE_ABANDONED)
+
+    def test_giving_up_another_sessions_reservation_raises(self) -> None:
+        identifier = self.reserve_id(budget.KIND_REVIEW)
+
+        budget.start_run(self.brief(identifier), budget.RunKind.REVIEW)
+        self.use_session("other-session")
+        with self.assertRaises(budget.RunRefusal):
+            budget.abandon_run(identifier)
+        self.use_session("session")
+        self.assertEqual(budget._read_reservation_strictly(identifier).state, budget.STATE_RUNNING)
+
+    def test_a_used_reservation_cannot_be_reopened_by_an_altered_line(self) -> None:
+        cases = {
+            "state left out": lambda record: record.pop(budget._STATE_KEY),
+            "back to reserved": lambda record: record.update(state=budget.STATE_RESERVED),
+            "a second reserve line": lambda record: record.update(event="reserve", state=budget.STATE_RESERVED),
+        }
+
+        for name, alter in cases.items():
+            with self.subTest(name=name):
+                identifier = self.reserve_id(budget.KIND_REVIEW)
+
+                budget.start_run(self.brief(identifier), budget.RunKind.REVIEW)
+                record = json.loads(budget.LEDGER_FILE.read_text(encoding="utf-8").splitlines()[-1])
+
+                alter(record)
+                with budget.LEDGER_FILE.open("a", encoding="utf-8") as handle:
+                    handle.write(json.dumps(record) + "\n")
+                self.assertIn("cannot be read", self.refusal(self.brief(identifier), budget.RunKind.REVIEW))
+
+    def test_runs_in_separate_processes_start_one(self) -> None:
+        identifier = self.reserve_id(budget.KIND_REVIEW)
+        home = budget.LEDGER_DIRECTORY / "home"
+        target = home / ".claude" / "codex-budget"
+        go = home / "go"
+        starter = (
+            "import importlib.util, sys, time, pathlib\n"
+            f"spec = importlib.util.spec_from_file_location('budget', {str(BUDGET_SCRIPT)!r})\n"
+            "budget = importlib.util.module_from_spec(spec)\n"
+            "sys.modules['budget'] = budget\n"
+            "spec.loader.exec_module(budget)\n"
+            f"while not pathlib.Path({str(go)!r}).exists():\n"
+            "    time.sleep(0.01)\n"
+            "try:\n"
+            f"    budget.start_run({self.brief(identifier)!r}, budget.RunKind.REVIEW)\n"
+            "    print('started')\n"
+            "except budget.RunRefusal:\n"
+            "    print('refused')\n"
+        )
+        environment = {**os.environ, "HOME": str(home), budget.SESSION_VARIABLE: "session"}
+
+        target.mkdir(parents=True)
+        (target / "ledger.jsonl").write_text(budget.LEDGER_FILE.read_text(encoding="utf-8"), encoding="utf-8")
+        processes = [
+            subprocess.Popen([sys.executable, "-c", starter], env=environment, stdout=subprocess.PIPE, text=True)
+            for _ in range(4)
+        ]
+        go.touch()
+        results = sorted(process.communicate(timeout=60)[0].strip() for process in processes)
+
+        self.assertEqual(results, ["refused", "refused", "refused", "started"])
+
+
+class UpdateOwnerTest(LedgerCase):
+    def test_a_ledger_that_cannot_be_opened_refuses_the_change(self) -> None:
+        _, answer = self.reserve(budget.KIND_REVIEW, 3.0)
+
+        with mock.patch.object(budget, "_open_ledger", mock.Mock(side_effect=PermissionError(13, "Permission denied"))):
+            code, reply = budget._change_state(str(answer["id"]), "done", "session")
+        self.assertEqual((code, reply["updated"]), (budget.EXIT_NOT_USABLE, False))
+
+    def test_update_cannot_mark_a_reservation_running(self) -> None:
+        with redirect_stderr(io.StringIO()), self.assertRaises(SystemExit):
+            budget._build_parser().parse_args(["update", REVIEW_ID, "--state", budget.STATE_RUNNING])
+
+    def test_only_the_session_that_reserved_may_change_it(self) -> None:
+        _, answer = self.reserve(budget.KIND_REVIEW, 3.0)
+        identifier = str(answer["id"])
+
+        for session in ("other-session", None):
+            with self.subTest(session=session):
+                self.use_session(session)
+                code, reply = budget._change_state(identifier, "done", budget._read_session())
+
+                self.assertEqual(code, budget.EXIT_NOT_USABLE)
+                self.assertFalse(reply["updated"])
+        self.use_session("session")
+        self.assertTrue(self.update(identifier, "done")["updated"])
+
+    def test_an_expired_work_reservation_only_closes(self) -> None:
+        _, answer = self.reserve(budget.KIND_IMPLEMENTATION, 3.0)
+        identifier = str(answer["id"])
+        late = datetime.now(timezone.utc) + timedelta(hours=budget.RESERVED_EXPIRY_HOURS + 1)
+
+        with mock.patch.object(budget, "_now_local", lambda: late):
+            code, reply = budget._change_state(identifier, budget.STATE_REVIEW_WAITING, "session")
+
+            self.assertEqual(code, budget.EXIT_NOT_USABLE)
+            self.assertTrue(self.update(identifier, "done")["updated"])
+
+    def test_reserve_takes_the_running_session_and_refuses_another(self) -> None:
+        arguments = self.reserve_arguments(budget.KIND_REVIEW, 3.0)
+        parser = budget._build_parser()
+
+        arguments.session = ""
+        with redirect_stdout(io.StringIO()):
+            budget.run_reserve(arguments)
+        record = json.loads(budget.LEDGER_FILE.read_text(encoding="utf-8").splitlines()[-1])
+
+        self.assertEqual(record["session"], "session")
+        arguments.command = "reserve"
+        arguments.session = "other-session"
+        with redirect_stderr(io.StringIO()), self.assertRaises(SystemExit):
+            budget._check_reserve_arguments(parser, arguments)
 
 
 class ReviewCountTest(unittest.TestCase):

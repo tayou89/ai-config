@@ -195,6 +195,7 @@ _WRITING_GIT_SUBCOMMANDS = frozenset(
         "update-index",
     },
 )
+_CATCH_UP_SUBCOMMANDS = frozenset({"checkout", "merge", "pull", "rebase", "reset", "switch"})
 _SESSION_VARIABLES = frozenset({HOST_SESSION_VARIABLE, CLI_SESSION_VARIABLE})
 _WORKTREE_RECORD_PATTERN = "worktrees/*/gitdir"
 _OWNER_RECORD_PATTERNS = ("claude-owner*", "*/claude-owner*", "*/*/claude-owner*")
@@ -217,6 +218,14 @@ _READ_ONLY_REASON = (
     "{root} is the original checkout of a repository whose .agent-workflow.json gives every writing task "
     "its own worktree, so it stays read-only ({what}). Enter a worktree first (EnterWorktree, or a session "
     "started with use_worktree) and write there; files Git ignores, such as claude-plans/, stay writable here."
+)
+_CATCH_UP_HINT = (
+    "To bring this checkout up to date, let the tools move it: the merge or integration tool fast-forwards it when it "
+    "is clean and has the base branch checked out, and in ai-config `python3 scripts/install.py --from-upstream "
+    "--apply`, run on any computer, installs what is merged and fast-forwards the original checkout it has on record "
+    "under the same conditions. Meanwhile, without changing the working files, `git show <base>:<path>` reads the "
+    "merged files where the merge happened in this repository, and `git fetch <remote>` then "
+    "`git show <remote>/<base>:<path>` reads them where it happened on a remote."
 )
 _WORKTREE_REMOVAL_REASON = (
     "Remove a task's worktree with ~/.claude/scripts/worktree-cleanup.py, which first checks that its work "
@@ -819,7 +828,10 @@ def _list_command_reasons(
     """Why a call's Git writing command, worktree change, or commit may not run in `work_dir`, which belongs to a
     read-only original checkout, with `suffix` after what the call does."""
     if git_command and work_dir and git_command.subcommand in _WRITING_GIT_SUBCOMMANDS:
-        return _list_folder_reasons(work_dir, f"git {git_command.subcommand}{suffix}")
+        reasons = _list_folder_reasons(work_dir, f"git {git_command.subcommand}{suffix}")
+        catches_up = bool(reasons) and git_command.subcommand in _CATCH_UP_SUBCOMMANDS
+
+        return [*reasons, _CATCH_UP_HINT] if catches_up else reasons
     elif git_command and work_dir and _is_unguarded_worktree_change(git_command.subcommand, git_command.arguments):
         return _list_worktree_removal_reasons(work_dir, f"git worktree {git_command.arguments[0]}{suffix}")
     elif call.cwd and find_script_index(call.argv, _COMMIT_WRAPPER_NAME) >= 0:

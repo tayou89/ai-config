@@ -440,6 +440,26 @@
         "Stop": "own error: exits 1; failed run: default"
       }
     },
+    "user-step-hook.py": {
+      "entry": "run_hook",
+      "events": [
+        "PreToolUse",
+        "Stop"
+      ],
+      "inputs": [
+        "hook_event_name",
+        "tool_name",
+        "tool_input",
+        "last_assistant_message",
+        "stop_hook_active"
+      ],
+      "environment": [],
+      "state": "None.",
+      "on_failure": {
+        "PreToolUse": "own error: exits 1; failed run: continue",
+        "Stop": "own error: exits 1; failed run: default"
+      }
+    },
     "sub-session-question-hook.py": {
       "entry": "run_hook",
       "events": [
@@ -791,6 +811,36 @@
           "path": "*",
           "status": "missing",
           "reason": "Reads Claude session, worktree owner, or session lineage records, which the Git guard gaps work is first separating from Claude (its design is still open)."
+        }
+      ]
+    },
+    {
+      "id": "shell-guard.codex-start",
+      "entry": "shell-guard-hook.py",
+      "action": "block",
+      "summary": "Refuses a command that may start a Codex model run other than through the two runners that start the brief's reservation first, a program given Codex's name that may start it, and a command that may set, clear, or bind the variable naming the running Claude session.",
+      "restrictions": {
+        "codex": [
+          "codex-review-read-only"
+        ]
+      },
+      "rows": [
+        {
+          "environment": "claude-code",
+          "path": "PreToolUse Bash, Monitor, terminal connector",
+          "status": "applied",
+          "evidence": {
+            "kind": "suite",
+            "tests": [
+              "tests/test_shell_guard.py::ShellGuardHookTest.test_cases"
+            ]
+          }
+        },
+        {
+          "environment": "codex-macos",
+          "path": "*",
+          "status": "missing",
+          "reason": "No live Codex run has checked it yet; whether a command Codex runs inherits the variable naming the Claude session that started Codex, and so could spend that session's reservation, is not verified (decision 2026-12-06)."
         }
       ]
     },
@@ -1720,6 +1770,34 @@
             "kind": "suite",
             "tests": [
               "tests/test_recommendation_change_hook.py::RecommendationChangeHookTest"
+            ]
+          }
+        },
+        {
+          "environment": "codex-macos",
+          "path": "*",
+          "status": "missing",
+          "reason": "Not in the first group connected to Codex (plan of 2026-12-01); each later check gets its own plan."
+        }
+      ]
+    },
+    {
+      "id": "user-step.closing",
+      "entry": "user-step-hook.py",
+      "action": "answer-check",
+      "summary": "Continues a closing message that hands the user a step unless the same sentence names what makes it the user's own.",
+      "restrictions": {
+        "codex": []
+      },
+      "rows": [
+        {
+          "environment": "claude-code",
+          "path": "PreToolUse next-step box; Stop",
+          "status": "applied",
+          "evidence": {
+            "kind": "suite",
+            "tests": [
+              "tests/test_user_step_hook.py::UserStepHookTest"
             ]
           }
         },

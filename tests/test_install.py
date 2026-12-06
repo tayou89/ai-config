@@ -16,6 +16,7 @@ import io
 import json
 import os
 import re
+import select
 import shutil
 import stat
 import subprocess
@@ -27,6 +28,9 @@ from contextlib import redirect_stderr, redirect_stdout
 from pathlib import Path, PurePosixPath, PureWindowsPath
 from typing import Any, List, Sequence
 from unittest import mock
+
+if sys.platform != "win32":
+    import fcntl
 
 
 REPOSITORY_ROOT = Path(__file__).resolve().parent.parent
@@ -58,6 +62,35 @@ OLD_COMMIT = "0123abc"
 STUB_COMMIT = "0123456789abcdef0123456789abcdef01234567"
 TESTED_CODEX_VERSION = "0.163.0"
 CODEX_ENVIRONMENT = "codex-macos"
+LOCK_HOLDER_SCRIPT = (
+    "import fcntl, sys, time\n"
+    "handle = open(sys.argv[1], 'a')\n"
+    "fcntl.flock(handle.fileno(), fcntl.LOCK_EX)\n"
+    "print('held', flush=True)\n"
+    "time.sleep(60)\n"
+)
+LOCK_BORROWER_SCRIPT = (
+    "import sys\n"
+    "from pathlib import Path\n"
+    "sys.path.insert(0, sys.argv[1])\n"
+    "import install\n"
+    "with install.hold_lock_file(Path(sys.argv[2]), 0.5):\n"
+    "    pass\n"
+)
+OLDER_COPY_FOUND_LOCK_HELD = 0
+OLDER_COPY_SCRIPT = (
+    "import fcntl, os, sys\n"
+    "descriptor = os.open(sys.argv[1], os.O_WRONLY | os.O_APPEND)\n"
+    "try:\n"
+    "    fcntl.flock(descriptor, fcntl.LOCK_EX | fcntl.LOCK_NB)\n"
+    "except BlockingIOError:\n"
+    "    sys.exit(0)\n"
+    "sys.exit(3)\n"
+)
+PROCESS_READY_SECONDS = 10
+SHORT_WAIT_SECONDS = 0.1
+LOCK_FILE_FLAGS = os.O_WRONLY | os.O_APPEND
+TOO_LARGE_DESCRIPTOR = "99999999999999999999"
 OLD_CODEX_COMMAND = 'python3 "$HOME/.claude/scripts/reply-language-hook.py" --tool codex --older-form'
 LATE_COMMAND = "echo a line another app wrote meanwhile"
 CLAUDE_HOME_TEXT = "$HOME/.claude"
@@ -2343,6 +2376,7 @@ class FromUpstreamTest(unittest.TestCase):
         )
         self._options = install.Options(apply=True, prune=False, allow_dirty=False, first_merge="", from_upstream=True)
         self._executed: list[list[str]] = []
+        self._descriptors: list[int | None] = []
         self._copies: list[Path] = []
         self._copy_files: list[list[str]] = []
         self._copy_contents: list[str] = []
@@ -2366,6 +2400,7 @@ class FromUpstreamTest(unittest.TestCase):
         self.assertFalse(self._copies[0].exists())
         self.assertEqual(self._executed[0][:2], [sys.executable, "-I"])
         self.assertEqual(self._executed[0][3:], ["--checkout", str(checkout), "--apply"])
+        self.assertEqual(self._descriptors[0] is not None, sys.platform != "win32")
 
     def test_a_task_branch_installs_the_remote_default_branch_not_its_own_upstream(self):
         checkout = self._make_checkout_behind_its_upstream()
@@ -2471,10 +2506,11 @@ class FromUpstreamTest(unittest.TestCase):
                 self._execute,
             )
 
-    def _execute(self, arguments: Sequence[str]) -> int:
+    def _execute(self, arguments: Sequence[str], lock_descriptor: int | None) -> int:
         copy = Path(arguments[2]).parent.parent
 
         self._executed.append(list(arguments))
+        self._descriptors.append(lock_descriptor)
         self._copies.append(copy)
         self._copy_files.append(sorted(path.name for path in copy.iterdir() if path.name != ".git"))
         self._copy_contents.append((copy / "pushed.txt").read_text(encoding="utf-8"))
@@ -2784,6 +2820,284 @@ class CheckoutFastForwardTest(unittest.TestCase):
         identity = ["-c", "user.name=Test", "-c", "user.email=test@example.com"]
 
         subprocess.run(["git", *identity, "-C", str(directory), *arguments], check=True, capture_output=True)
+
+
+@unittest.skipIf(sys.platform == "win32", "the install lock uses fcntl, which Windows lacks")
+class InstallLockTest(unittest.TestCase):
+    """Two runs that write must not interleave, so the second waits; runs that write nothing never wait, and a run that
+    a lock holder starts runs inside the holder's lock."""
+
+    def setUp(self) -> None:
+        directory = tempfile.TemporaryDirectory()
+
+        self.addCleanup(directory.cleanup)
+        self._home = Path(directory.name)
+        self._lock_path = self._home / install.STATE_DIRECTORY / install.INSTALL_LOCK_FILE
+        self._lock_path.parent.mkdir(parents=True)
+        self._lock_path.touch()
+        for patcher in (
+            mock.patch.object(install, "INSTALL_LOCK_POLL_SECONDS", 0.02),
+            mock.patch.dict(os.environ, {install.INSTALL_LOCK_VARIABLE: ""}),
+        ):
+            patcher.start()
+            self.addCleanup(patcher.stop)
+
+    def test_a_writing_run_waits_for_the_other_install_and_then_runs(self) -> None:
+        waiting = install.INSTALL_LOCK_WAIT_MESSAGE.format(path=self._lock_path)
+        output = ReleaseOnWait(self._hold_lock(), waiting)
+
+        with redirect_stdout(output), install.hold_install_lock(self._home, True, wait_seconds=10):
+            held_inside = not self._try_lock()
+        self.assertTrue(output.released)
+        self.assertTrue(held_inside)
+
+    def test_a_writing_run_stops_with_its_own_exit_code_when_the_lock_stays_held(self) -> None:
+        self._hold_lock()
+        with (
+            redirect_stdout(io.StringIO()),
+            self.assertRaises(install.InstallError) as raised,
+            install.hold_install_lock(self._home, True, wait_seconds=SHORT_WAIT_SECONDS),
+        ):
+            self.fail("the lock was taken while another install held it")
+        self.assertEqual(raised.exception.exit_code, install.EXIT_INSTALL_LOCKED)
+        self.assertIn(str(self._lock_path), str(raised.exception))
+
+    def test_a_run_that_writes_nothing_does_not_wait(self) -> None:
+        output = io.StringIO()
+
+        self._hold_lock()
+        with (
+            redirect_stdout(output),
+            install.hold_install_lock(self._home, False, wait_seconds=SHORT_WAIT_SECONDS) as descriptor,
+        ):
+            self.assertIsNone(descriptor)
+        self.assertEqual(output.getvalue(), "")
+
+    def test_the_lock_is_free_again_once_the_run_ends(self) -> None:
+        with install.hold_install_lock(self._home, True, wait_seconds=SHORT_WAIT_SECONDS):
+            pass
+        self.assertTrue(self._try_lock())
+
+    def test_the_lock_is_free_again_when_the_run_stops_with_an_error(self) -> None:
+        with (
+            self.assertRaises(RuntimeError),
+            install.hold_install_lock(self._home, True, wait_seconds=SHORT_WAIT_SECONDS),
+        ):
+            raise RuntimeError("the install stopped half way")
+        self.assertTrue(self._try_lock())
+
+    def test_a_lock_held_by_another_process_makes_the_run_wait(self) -> None:
+        command = [sys.executable, "-c", LOCK_HOLDER_SCRIPT, str(self._lock_path)]
+
+        with subprocess.Popen(command, stdout=subprocess.PIPE, text=True) as holder:
+            try:
+                ready, _, _ = select.select([holder.stdout], [], [], PROCESS_READY_SECONDS)
+                said = holder.stdout.readline().strip() if ready and holder.stdout else ""
+
+                with (
+                    redirect_stdout(io.StringIO()),
+                    self.assertRaises(install.InstallError),
+                    install.hold_install_lock(self._home, True, wait_seconds=SHORT_WAIT_SECONDS),
+                ):
+                    pass
+            finally:
+                holder.kill()
+        self.assertEqual(said, "held")
+        self.assertTrue(self._try_lock())
+
+    def test_a_lock_file_that_cannot_be_opened_stops_the_run_with_a_plain_reason(self) -> None:
+        self._lock_path.unlink()
+        self._lock_path.mkdir()
+        with (
+            self.assertRaises(install.InstallError) as raised,
+            install.hold_install_lock(self._home, True, wait_seconds=SHORT_WAIT_SECONDS),
+        ):
+            self.fail("the run went on without the lock")
+        self.assertEqual(raised.exception.exit_code, install.EXIT_COMMAND_FAILED)
+        self.assertIn(str(self._lock_path), str(raised.exception))
+
+    def test_install_and_hook_removal_write_nothing_while_another_install_holds_the_lock(self) -> None:
+        platform = make_test_platform(self._home)
+        options = install.Options(apply=True, prune=False, allow_dirty=True, first_merge="")
+        installer_class = self._stub_installer()
+
+        self._hold_lock()
+        for run in (install.run_install, install.run_codex_hook_removal):
+            with (
+                self.subTest(run=run.__name__),
+                mock.patch.object(install, "INSTALL_LOCK_WAIT_SECONDS", SHORT_WAIT_SECONDS),
+                redirect_stdout(io.StringIO()),
+                self.assertRaises(install.InstallError) as raised,
+            ):
+                run(platform, options)
+            self.assertEqual(raised.exception.exit_code, install.EXIT_INSTALL_LOCKED)
+        installer_class.assert_not_called()
+
+    def test_dry_runs_go_on_while_another_install_holds_the_lock(self) -> None:
+        platform = make_test_platform(self._home)
+        options = install.Options(apply=False, prune=False, allow_dirty=True, first_merge="")
+        installer_class = self._stub_installer()
+
+        self._hold_lock()
+        with mock.patch.object(install, "INSTALL_LOCK_WAIT_SECONDS", SHORT_WAIT_SECONDS):
+            self.assertEqual(install.run_install(platform, options), 0)
+            self.assertEqual(install.run_codex_hook_removal(platform, options), 0)
+        self.assertEqual(installer_class.call_count, 2)
+
+    def test_an_install_from_upstream_runs_its_copy_inside_the_lock(self) -> None:
+        """The run here holds the lock, so a copy of an older commit, whose installer has no lock, is kept apart too."""
+        platform = make_test_platform(self._home)
+        seen: list[tuple[bool, bool]] = []
+
+        def run(arguments: Sequence[str], timeout: float | None = None) -> subprocess.CompletedProcess[str]:
+            return subprocess.CompletedProcess(arguments, 0, stdout="origin/main\n", stderr="")
+
+        def run_copy(*arguments: Any) -> int:
+            seen.append((arguments[-1] is not None, self._try_lock()))
+            return 0
+
+        with (
+            mock.patch.object(install, "run_copy", run_copy),
+            mock.patch.object(install, "read_default_branch", return_value=("origin/main", STUB_COMMIT)),
+            redirect_stdout(io.StringIO()),
+        ):
+            for apply in (True, False):
+                options = install.Options(
+                    apply=apply, prune=False, allow_dirty=False, first_merge="", from_upstream=True
+                )
+
+                install.run_from_upstream(self._home, platform, options, run, install.execute_command)
+        self.assertEqual(seen, [(True, False), (False, True)])
+
+    def test_the_copy_borrows_the_lock_through_the_descriptor_it_is_handed(self) -> None:
+        command = [sys.executable, "-I", "-c", LOCK_BORROWER_SCRIPT, str(INSTALL_SCRIPT.parent), str(self._lock_path)]
+
+        with install.hold_install_lock(self._home, True, wait_seconds=SHORT_WAIT_SECONDS) as descriptor:
+            self.assertEqual(install.execute_command(command, descriptor), 0)
+            self.assertFalse(self._try_lock())
+        self.assertTrue(self._try_lock())
+
+    def test_a_copy_that_does_not_borrow_runs_while_the_lock_stays_held(self) -> None:
+        """A copy of an older commit, whose installer has no lock, still runs inside the lock the run here holds."""
+        command = [sys.executable, "-I", "-c", OLDER_COPY_SCRIPT, str(self._lock_path)]
+
+        with install.hold_install_lock(self._home, True, wait_seconds=SHORT_WAIT_SECONDS) as descriptor:
+            self.assertEqual(install.execute_command(command, descriptor), OLDER_COPY_FOUND_LOCK_HELD)
+
+    def test_a_named_descriptor_that_does_not_hold_the_lock_still_waits(self) -> None:
+        descriptor = os.open(self._lock_path, LOCK_FILE_FLAGS)
+
+        self.addCleanup(os.close, descriptor)
+        self._hold_lock()
+        with (
+            mock.patch.dict(os.environ, {install.INSTALL_LOCK_VARIABLE: str(descriptor)}),
+            redirect_stdout(io.StringIO()),
+            self.assertRaises(install.InstallError),
+            install.hold_install_lock(self._home, True, wait_seconds=SHORT_WAIT_SECONDS),
+        ):
+            self.fail("a descriptor that did not hold the lock let the run skip it")
+
+    def test_a_named_descriptor_that_is_closed_is_ignored(self) -> None:
+        """An installer from before the hand-off closes the descriptor before the copy starts, so the number names
+        nothing; the run then takes the lock as any other run would."""
+        closed = os.open(self._lock_path, os.O_RDONLY)
+
+        os.close(closed)
+        self._check_named_descriptor_ignored(str(closed))
+
+    def test_a_named_descriptor_too_large_to_be_one_is_ignored(self) -> None:
+        self._check_named_descriptor_ignored(TOO_LARGE_DESCRIPTOR)
+
+    def test_a_named_descriptor_of_another_file_is_ignored(self) -> None:
+        other = self._home / "other.txt"
+
+        other.touch()
+        descriptor = os.open(other, os.O_RDONLY)
+
+        self.addCleanup(os.close, descriptor)
+        self._check_named_descriptor_ignored(str(descriptor))
+
+    def _check_named_descriptor_ignored(self, named: str) -> None:
+        """The run takes the lock through a descriptor of its own, as any other run would."""
+        with mock.patch.dict(os.environ, {install.INSTALL_LOCK_VARIABLE: named}):
+            self.assertIsNone(install.read_inherited_lock(self._lock_path))
+            with install.hold_install_lock(self._home, True, wait_seconds=SHORT_WAIT_SECONDS):
+                self.assertFalse(self._try_lock())
+
+    def _stub_installer(self) -> mock.MagicMock:
+        installer = mock.patch.object(install, "Installer")
+
+        for name in ("check_registered_entries", "check_hook_commands"):
+            patcher = mock.patch.object(install, name)
+
+            patcher.start()
+            self.addCleanup(patcher.stop)
+        installer_class = installer.start()
+
+        self.addCleanup(installer.stop)
+        return installer_class
+
+    def _hold_lock(self) -> Callable[[], None]:
+        """Hold the lock as another install would; the returned call lets it go, as that install's exit does."""
+        descriptor = os.open(self._lock_path, LOCK_FILE_FLAGS)
+        open_descriptor: int | None = descriptor
+
+        def release() -> None:
+            nonlocal open_descriptor
+
+            if open_descriptor is not None:
+                os.close(open_descriptor)
+                open_descriptor = None
+
+        self.addCleanup(release)
+        fcntl.flock(descriptor, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        return release
+
+    def _try_lock(self) -> bool:
+        """Whether a new opening of the lock file could take the lock now, as another install would."""
+        descriptor = os.open(self._lock_path, LOCK_FILE_FLAGS)
+
+        try:
+            fcntl.flock(descriptor, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            return False
+        else:
+            return True
+        finally:
+            os.close(descriptor)
+
+
+class UnlockedPlatformTest(unittest.TestCase):
+    """Windows has no install lock, so an install there says so and runs without one."""
+
+    def test_windows_notes_that_installs_are_not_kept_apart(self) -> None:
+        output = io.StringIO()
+
+        with (
+            tempfile.TemporaryDirectory() as directory,
+            mock.patch.object(install.sys, "platform", "win32"),
+            redirect_stdout(output),
+            install.hold_install_lock(Path(directory), True) as descriptor,
+        ):
+            self.assertIsNone(descriptor)
+        self.assertIn(install.UNLOCKED_PLATFORM_NOTE, output.getvalue())
+
+
+class ReleaseOnWait(io.StringIO):
+    """Standard output that lets another install's lock go once the waiting run says it waits, so the test fixes the
+    order instead of timing it."""
+
+    def __init__(self, release: Callable[[], None], waiting: str) -> None:
+        super().__init__()
+        self._release = release
+        self._waiting = waiting
+        self.released = False
+
+    def write(self, text: str) -> int:
+        if not self.released and self._waiting in text:
+            self._release()
+            self.released = True
+        return super().write(text)
 
 
 if __name__ == "__main__":
