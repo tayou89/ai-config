@@ -46,7 +46,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
-from command_reading import join_cwd
+from command_reading import CODEX_LIST_OPTIONS, CODEX_VALUE_OPTIONS, join_cwd
 from hook_failure import FailurePolicy, run_hook
 from motion_values import TextKind, has_in_place_motion, has_motion_text, is_motion_change
 from report_check import is_notes_report
@@ -176,32 +176,6 @@ _MESSAGE_TARGET = "a message"
 _CODEX_TARGET = "a `codex` prompt"
 _CODEX_PROGRAM = "codex"
 _CODEX_SUBCOMMANDS = frozenset({"exec", "e"})
-_CODEX_VALUE_OPTIONS = frozenset(
-    {
-        "-m",
-        "--model",
-        "-c",
-        "--config",
-        "-s",
-        "--sandbox",
-        "-C",
-        "--cd",
-        "-o",
-        "--output-last-message",
-        "-p",
-        "--profile",
-        "-a",
-        "--ask-for-approval",
-        "--color",
-        "--output-schema",
-        "--add-dir",
-        "--enable",
-        "--disable",
-        "--local-provider",
-    },
-)
-# An option that takes one or more values up to the next option, such as several image files.
-_CODEX_LIST_OPTIONS = frozenset({"-i", "--image"})
 _OPTIONS_END = "--"
 _STYLE_EXTENSIONS = _SCREEN_EXTENSIONS - _TYPESCRIPT_EXTENSIONS
 _TOKEN_EXTENSIONS = frozenset({".json", ".yaml", ".yml", ".toml"})
@@ -607,8 +581,8 @@ def _list_codex_prompts(call: CommandCall) -> list[str]:
         if not (is_option or is_value or is_subcommand):
             prompts.append(argument)
         is_after_options_end = is_after_options_end or argument == _OPTIONS_END
-        takes_value = is_option and argument in _CODEX_VALUE_OPTIONS
-        takes_list = (is_option and argument in _CODEX_LIST_OPTIONS) or (takes_list and is_value)
+        takes_value = is_option and argument in CODEX_VALUE_OPTIONS
+        takes_list = (is_option and argument in CODEX_LIST_OPTIONS) or (takes_list and is_value)
     return [*prompts, *call.stdin_texts]
 
 

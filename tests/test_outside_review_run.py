@@ -8,6 +8,7 @@ import os
 import subprocess
 import tempfile
 import unittest
+import uuid
 from contextlib import redirect_stderr, redirect_stdout
 from pathlib import Path
 from types import ModuleType
@@ -32,6 +33,38 @@ def load_module(path: Path, name: str) -> ModuleType:
 
 
 runner = load_module(RUN_SCRIPT, "outside_review_run")
+SESSION = "session"
+KIND_REVIEW: str = runner.budget.KIND_REVIEW
+
+
+def use_ledger(test: unittest.TestCase, budget: ModuleType, folder: Path) -> None:
+    """Keep the reservation ledger in the test's folder and name the session the shell runs in."""
+    replacements = {
+        "LEDGER_DIRECTORY": folder,
+        "LEDGER_FILE": folder / "ledger.jsonl",
+        "LOCK_FILE": folder / "ledger.lock",
+    }
+    patchers = [
+        *(mock.patch.object(budget, name, value) for name, value in replacements.items()),
+        mock.patch.dict(os.environ, {budget.SESSION_VARIABLE: SESSION}),
+    ]
+
+    for patcher in patchers:
+        patcher.start()
+        test.addCleanup(patcher.stop)
+
+
+def add_reservation(budget: ModuleType, kind: str, folder: str = "", session: str = SESSION) -> str:
+    """A reservation in the ledger, written as `reserve` writes it, and its id."""
+    identifier = f"20261206-{uuid.uuid4().hex[:8]}"
+    reservation = budget.Reservation(identifier, kind, 3.0, "topic", folder, session, budget._now_local())
+
+    budget._append_record({"event": "reserve", **budget._to_record(reservation)})
+    return identifier
+
+
+def read_state(budget: ModuleType, identifier: str) -> str:
+    return str(budget._read_reservation_strictly(identifier).state)
 
 
 def fake_codex(answer_text: str, returncode: int = 0) -> tuple[Callable[..., Any], list[Any]]:
@@ -134,7 +167,10 @@ class RunTest(unittest.TestCase):
         self.answer = self.folder / "review-x.md"
         self.log = self.folder / "review-x.log"
         self.arguments = ["--brief", str(self.brief), "--root", str(self.folder)]
-        self.brief.write_text("-s danger-full-access as text", encoding="utf-8")
+        use_ledger(self, runner.budget, self.folder)
+        self.reservation = add_reservation(runner.budget, KIND_REVIEW)
+        self.brief_text = f"Budget reservation: {self.reservation}\n-s danger-full-access as text"
+        self.brief.write_text(self.brief_text, encoding="utf-8")
 
     def run_main(self, run: Callable[..., Any]) -> tuple[int, str, str]:
         output = io.StringIO()
@@ -152,8 +188,43 @@ class RunTest(unittest.TestCase):
         self.assertEqual(returncode, 0)
         self.assertEqual(self.answer.read_text(encoding="utf-8"), "the review")
         self.assertEqual(self.log.read_text(encoding="utf-8"), "progress\n")
-        self.assertEqual(calls[-1][0][-2:], ["--", "-s danger-full-access as text"])
+        self.assertEqual(calls[-1][0][-2:], ["--", self.brief_text])
         self.assertEqual(calls[-1][1]["stdin"], subprocess.DEVNULL)
+        self.assertEqual(read_state(runner.budget, self.reservation), runner.budget.STATE_RUNNING)
+
+    def test_a_brief_whose_reservation_cannot_pay_starts_no_codex_and_makes_no_file(self) -> None:
+        other = add_reservation(runner.budget, KIND_REVIEW, session="other-session")
+        work = add_reservation(runner.budget, runner.budget.KIND_IMPLEMENTATION, folder=str(self.folder))
+        cases = {
+            "no line": "a brief without its line",
+            "undefined": "Budget reservation: undefined\nbrief",
+            "another session's": f"Budget reservation: {other}\nbrief",
+            "not a review reservation": f"Budget reservation: {work}\nbrief",
+        }
+
+        for name, text in cases.items():
+            with self.subTest(name=name):
+                run, calls = fake_codex("review")
+
+                self.brief.write_text(text, encoding="utf-8")
+                returncode, _, errors = self.run_main(run)
+
+                self.assertEqual(returncode, runner.REFUSED_EXIT)
+                self.assertIn("Codex did not start", errors)
+                self.assertEqual([command for command, _ in calls if command[0] == "codex"], [])
+                self.assertFalse(self.answer.exists())
+                self.assertFalse(self.log.exists())
+        self.assertEqual(read_state(runner.budget, other), runner.budget.STATE_RESERVED)
+
+    def test_a_second_run_on_the_same_reservation_starts_no_codex(self) -> None:
+        self.run_main(fake_codex("the review")[0])
+        self.answer.rename(self.folder / "first-answer.md")
+        self.log.unlink()
+        run, calls = fake_codex("again")
+        returncode, _, _ = self.run_main(run)
+
+        self.assertEqual(returncode, runner.REFUSED_EXIT)
+        self.assertEqual([command for command, _ in calls if command[0] == "codex"], [])
 
     def test_existing_answer_is_kept_and_the_run_refused(self) -> None:
         run, calls = fake_codex("new review")
@@ -171,13 +242,17 @@ class RunTest(unittest.TestCase):
             with self.subTest(name=name):
                 target = self.folder / f"target-{name}"
                 link = self.folder / name
+                reservation = add_reservation(runner.budget, KIND_REVIEW)
 
+                self.brief.write_text(f"Budget reservation: {reservation}\nbrief", encoding="utf-8")
                 target.write_text("keep", encoding="utf-8")
                 link.symlink_to(target)
-                returncode, _, _ = self.run_main(fake_codex("review")[0])
+                returncode, _, errors = self.run_main(fake_codex("review")[0])
 
                 self.assertEqual(returncode, runner.REFUSED_EXIT)
+                self.assertIn("already exists", errors)
                 self.assertEqual(target.read_text(encoding="utf-8"), "keep")
+                self.assertEqual(read_state(runner.budget, reservation), runner.budget.STATE_ABANDONED)
                 link.unlink()
                 for leftover in (self.answer, self.log):
                     if leftover.exists():
@@ -197,7 +272,7 @@ class RunTest(unittest.TestCase):
         returncode, _, _ = self.run_main(fake_codex("review")[0])
 
         self.assertEqual(returncode, runner.REFUSED_EXIT)
-        self.assertEqual(self.brief.read_text(encoding="utf-8"), "-s danger-full-access as text")
+        self.assertEqual(self.brief.read_text(encoding="utf-8"), self.brief_text)
 
     def test_codex_failure_is_reported(self) -> None:
         returncode, _, errors = self.run_main(fake_codex("", returncode=1)[0])
@@ -225,6 +300,23 @@ class RunTest(unittest.TestCase):
         self.assertIn("Codex is not installed", errors)
         self.assertFalse(self.answer.exists())
         self.assertFalse(self.log.exists())
+        self.assertEqual(read_state(runner.budget, self.reservation), runner.budget.STATE_ABANDONED)
+
+    def test_a_reservation_that_stays_open_after_a_failed_start_is_named(self) -> None:
+        refusal = runner.budget.RunRefusal("reservation x could not be given up: the ledger cannot be read")
+        missing = FileNotFoundError(2, "No such file or directory", "codex")
+
+        def run(command: list[str], **options: Any) -> subprocess.CompletedProcess[str]:
+            if command[0] == "git":
+                return NOT_A_REPOSITORY
+            else:
+                raise missing
+
+        with mock.patch.object(runner.budget, "abandon_run", side_effect=refusal):
+            returncode, _, errors = self.run_main(run)
+        self.assertEqual(returncode, runner.REFUSED_EXIT)
+        self.assertIn("Codex is not installed", errors)
+        self.assertIn("share stays held", errors)
 
     def test_refused_log_removes_the_answer_this_run_created(self) -> None:
         self.log.write_text("earlier log", encoding="utf-8")

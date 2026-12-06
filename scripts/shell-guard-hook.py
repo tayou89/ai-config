@@ -24,6 +24,11 @@ sh -c, eval, scripts, cd and git -C) and applies these checks:
         fresh checks (user decision, 2026-11-13)
   ask   merging a pull request in any other repository, such as a team's
   ask   pushing the base branch of a pull-request repository
+  deny  a command that may start a Codex model run other than through
+        run-review.py or run-codex.py, which start the brief's
+        reservation first, and one that sets or unsets
+        CLAUDE_CODE_SESSION_ID, which those read as the running session
+        (decision 2026-12-06)
 
 Routine commits and pushes need no approval (user decision, 2026-11-09):
 a push of the current branch to its own remote passes without a prompt.
@@ -88,6 +93,8 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
+from command_calls import add_inner_calls
+from command_reading import hands_codex_over, is_codex_run_start, is_variable_change
 from commit_arguments import CommitArguments, CommitArgumentsError, parse_commit_arguments
 from folder_owner import find_linked_worktree
 from hook_failure import (
@@ -103,6 +110,7 @@ from hook_failure import (
 )
 from secret_files import get_credential_reason, read_file_head
 from session_lineage import (
+    CLI_SESSION_VARIABLE,
     find_brief_mark,
     find_session_record,
     is_archived,
@@ -168,6 +176,7 @@ FAILURE_POLICY = FailurePolicy.blocking(
 GIT_CHECK_FAILURE_REASON = "The shell guard could not finish its {check} check ({{error}}), so it refuses this command rather than let it through unchecked. Retry it; if it keeps failing, tell the user."
 SESSION_START_CHECK_FAILURE_REASON = "셸 감시가 세션 시작 검사를 끝내지 못했습니다({error}). 이 명령이 Orca에서 Claude 세션을 시작하지 않거나, --prompt 첫 줄에 이 세션이 시작했다고 적혀 있을 때만 승인해 주세요."
 SURFACE_CHECK_FAILURE_REASON = "셸 감시가 Orca 탭 종류 검사를 끝내지 못했습니다({error}). 이 명령이 Orca에서 Claude 세션을 시작하지 않거나, --surface terminal로 시작할 때만 승인해 주세요."
+CODEX_START_CHECK_FAILURE_REASON = "The shell guard could not finish its Codex start check ({error}), so it refuses this command rather than let Codex start without its reservation checked. Retry it; if it keeps failing, tell the user."
 PRODUCTION_CHECK_FAILURE_REASON = "셸 감시가 운영 모드 검사를 끝내지 못했습니다({error}). 이 명령이 운영 환경이나 배포 전 시험 환경에서 애플리케이션을 띄우지 않을 때만 승인해 주세요."
 TERMINAL_TOOL = "mcp__terminal__run_in_terminal"
 CONFIG_DIRECTORY_VARIABLE = "CLAUDE_CONFIG_DIR"
@@ -227,6 +236,25 @@ UNREADABLE_BRIEF_REASON = (
     "{top_line} for a session that leads on its own: {command}{origin}."
 )
 SURFACE_REASON = "This starts a Claude session in Orca that the guard cannot tell opens as a terminal tab, and a chat tab runs Claude Code without its terminal features such as code mode: add --surface terminal, give every other option as text, and run it again: {command}{origin}."
+CODEX_START_REASON = (
+    "Start Codex only through run-review.py for a review or run-codex.py for a run the user approved, which check "
+    "that the reservation on the brief's first line is this session's unused one before Codex starts "
+    "(skills/agent-usage/references/codex-implementation.md): {command}{origin}."
+)
+CODEX_NESTING_REASON = (
+    "This command starts programs nested deeper than the guard reads, so it cannot tell whether one starts Codex "
+    "without its reservation checked; run the inner command directly: {command}."
+)
+SESSION_VARIABLE_REASON = (
+    "This command may set, clear, or bind {variable}, which tells the Codex budget tool which session runs it, so a "
+    "run could spend another session's reservation; leave it as Claude Code set it, and if the name is only text, "
+    "write it another way: {command}{origin}."
+)
+CODEX_HANDED_REASON = (
+    "This command gives Codex's name to a program that may start it ({command}{origin}), past the check of the "
+    "reservation on the brief's first line: start Codex only through run-review.py or run-codex.py. If the name is "
+    "only text, such as in a message, write it so no line or option value starts with it."
+)
 UNCHECKED_START_REASON = (
     "Start a Claude session in Orca with orca agent launch or orca worktree create and --prompt, "
     "whose brief's first line the guard can check, so the new session's hooks know which session started it: "
@@ -743,6 +771,15 @@ def _judge_calls(command: str, calls: list[CommandCall], session_id: str | None)
             functools.partial(make_findings, Decision.DENY, functools.partial(find_surface_reasons, calls)),
             Decision.ASK,
             SURFACE_CHECK_FAILURE_REASON,
+        ),
+        Check(
+            functools.partial(
+                make_findings,
+                Decision.DENY,
+                functools.partial(find_codex_start_reasons, command, calls),
+            ),
+            Decision.DENY,
+            CODEX_START_CHECK_FAILURE_REASON,
         ),
     ]
 
@@ -1725,6 +1762,24 @@ def find_brief_reason(call: CommandCall, session_id: str) -> str | None:
         return None
     else:
         return describe_call(STARTER_LINE_REASON, call, **mark_lines)
+
+
+def find_codex_start_reasons(command: str, calls: list[CommandCall]) -> list[str]:
+    """Codex starts only through the two scripts that start its reservation first, and no command names another
+    session for them to read (decision 2026-12-06, after runs started on a refused and on another session's
+    reservation). The calls a package runner or ssh starts count too, a program given Codex's name counts as one that
+    may start it, and a line read only part of the way refuses."""
+    expanded = add_inner_calls(calls)
+    starts = [describe_call(CODEX_START_REASON, call) for call in expanded.calls if is_codex_run_start(call)]
+    handed = [describe_call(CODEX_HANDED_REASON, call) for call in expanded.calls if hands_codex_over(call)]
+    nesting = [] if expanded.is_complete else [CODEX_NESTING_REASON.format(command=command)]
+    variables = [
+        describe_call(SESSION_VARIABLE_REASON, call, variable=CLI_SESSION_VARIABLE)
+        for call in expanded.calls
+        if is_variable_change(call, CLI_SESSION_VARIABLE)
+    ]
+
+    return list(dict.fromkeys([*starts, *handed, *nesting, *variables]))
 
 
 def find_surface_reasons(calls: list[CommandCall]) -> list[str]:
