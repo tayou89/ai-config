@@ -63,6 +63,7 @@ JUDGMENT_PARTS = {
     "skill-gate-hook.py": "handle_event",
     "start-session-hook.py": "make_output",
     "sub-session-question-hook.py": "_make_hook_output",
+    "user-step-hook.py": "_make_output",
     "worktree-guard-hook.py": "decide",
 }
 BACKGROUND_KEYS = ("async", "asyncRewake")
