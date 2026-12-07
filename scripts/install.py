@@ -224,6 +224,8 @@ RUNTIME_SCRIPTS = (
     "session-notes-hook.py",
     "motion_values.py",
     "choice-shown.py",
+    "work_computer.py",
+    "work-computer.py",
     "shell-guard-hook.py",
     "secret-read-guard-hook.py",
     "masked-read.py",

@@ -1594,6 +1594,7 @@ _SAFETY_SCRIPTS = frozenset(
         "tool_protocol",
         "workflow_policy",
         "workflow_rerun",
+        "work_computer",
         "worktree-cleanup",
         "worktree-guard-hook",
     }

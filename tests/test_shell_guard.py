@@ -185,6 +185,23 @@ SESSION_WRITES_SCRIPT = SCRIPTS_DIRECTORY / "session_writes.py"
 RECORD_FORMAT = 2
 OWN_LINES_MODULE = SCRIPTS_DIRECTORY / "own_lines.py"
 OWN_SESSION = "session-own"
+PERMISSION_DECISION_KEY = "permissionDecision"
+CONTEXT_KEY = "additionalContext"
+PLACEMENT_SETTINGS_NAME = "work-computer.json"
+REMOTE_ENVIRONMENT = "laptop-test"
+START_CHECK_WORDS = "Start check (work-computer.py)"
+OTHER_COMPUTER_WORDS = "picked another computer"
+CLAUDE_WORKTREE_START = "orca worktree create --agent claude --surface terminal --prompt '[STARTED BY SESSION session-own]\nx'"
+CLAUDE_LAUNCH_START = "orca agent launch --agent claude --surface terminal --prompt '[STARTED BY SESSION session-own]\nx'"
+IDLE_REMOTE_READING = {
+    "system": "linux",
+    "read_at": 0,
+    "version": 1,
+    "load": 1.0,
+    "threads": 12,
+    "cpu_wait_percent": 3.0,
+    "memory_available_bytes": 20 * 1024**3,
+}
 CONTEXT_COMMAND_PATCH = "*** Begin Patch\n*** Update File: a.txt\n@@\n git commit -m scripted\n-a\n+b\n*** End Patch\n"
 CODEX_COMMIT_LINE = "git commit -m scripted"
 CODEX_TOOL_ARGUMENTS = ("--tool", "codex")
@@ -910,6 +927,19 @@ CASES = [
 ]
 
 
+def read_hook_answer(output: dict[str, Any]) -> tuple[str, str]:
+    """A decision with its reason, or a pass that only adds context, such as the start check's load line."""
+    if PERMISSION_DECISION_KEY in output:
+        return output[PERMISSION_DECISION_KEY], output["permissionDecisionReason"]
+    else:
+        return PASS, output.get(CONTEXT_KEY, "")
+
+
+def write_program(path: Path, body: str) -> None:
+    path.write_text("#!/bin/sh\n" + body, encoding="utf-8")
+    path.chmod(0o755)
+
+
 class GuardFixture:
     def __init__(self) -> None:
         self.directory = tempfile.TemporaryDirectory()
@@ -1052,8 +1082,7 @@ class GuardFixture:
         if result.returncode != 0:
             return f"error {result.returncode}", result.stderr.strip()
         elif result.stdout.strip():
-            output = json.loads(result.stdout)["hookSpecificOutput"]
-            return output["permissionDecision"], output["permissionDecisionReason"]
+            return read_hook_answer(json.loads(result.stdout)["hookSpecificOutput"])
         else:
             return PASS, ""
 
@@ -1150,6 +1179,80 @@ class ShellGuardHookTest(unittest.TestCase):
 
                 self.assertEqual(decision, expected, reason)
                 self.assertEqual([part for part in (brief_reason, surface_reason) if part in reason], reasons, reason)
+
+    def test_a_worktree_on_a_computer_the_start_check_did_not_pick_is_refused_unless_a_reason_is_given(self) -> None:
+        """On a main computer whose remote is idle, the check picks the remote: a new worktree here is refused, one on
+        the remote or with a reason passes with the load line, and a launch into an existing folder only gets the line
+        (plan-work-computer-tool v2, 2026-12-07)."""
+        programs = self.make_placement_programs(json.dumps(IDLE_REMOTE_READING), 0)
+        remote_start = CLAUDE_WORKTREE_START.replace("create", f"create --environment {REMOTE_ENVIRONMENT}")
+        cases = [
+            (CLAUDE_WORKTREE_START, DENY, OTHER_COMPUTER_WORDS),
+            (remote_start, PASS, START_CHECK_WORDS),
+            ("WORK_COMPUTER_REASON='맥 설치 확인' " + CLAUDE_WORKTREE_START, PASS, START_CHECK_WORDS),
+            (CLAUDE_LAUNCH_START, PASS, START_CHECK_WORDS),
+            (CLAUDE_WORKTREE_START.replace("create", "create --environment other-server"), PASS, START_CHECK_WORDS),
+            (CLAUDE_WORKTREE_START.replace("create", 'create --environment "$PLACE"'), PASS, START_CHECK_WORDS),
+            (CLAUDE_WORKTREE_START.replace("create", "create --pairing-code 1234"), PASS, START_CHECK_WORDS),
+            (f"{remote_start}; {CLAUDE_WORKTREE_START}", DENY, OTHER_COMPUTER_WORDS),
+        ]
+
+        for command, expected, words in cases:
+            with self.subTest(command=command):
+                decision, reason = self.fixture.run_hook(GuardCase("placement", command, expected), programs)
+
+                self.assertEqual(decision, expected, reason)
+                self.assertIn(words, reason)
+
+    def test_a_start_on_an_unreachable_remote_passes_with_its_line(self) -> None:
+        """ssh failing is not proof the remote is off, since Orca reaches it another way, so a start aimed there passes
+        and the line says the remote could not be reached."""
+        programs = self.make_placement_programs("", 255)
+        command = CLAUDE_WORKTREE_START.replace("create", f"create --environment {REMOTE_ENVIRONMENT}")
+        decision, reason = self.fixture.run_hook(GuardCase("placement", command, PASS), programs)
+
+        self.assertEqual(decision, PASS, reason)
+        self.assertIn("닿지 않음", reason)
+
+    def test_codex_gets_the_start_check_line_as_context(self) -> None:
+        programs = self.make_placement_programs(json.dumps(IDLE_REMOTE_READING), 0)
+        command = CLAUDE_LAUNCH_START.replace("launch", f"launch --environment {REMOTE_ENVIRONMENT}")
+        environment_path = os.pathsep.join([str(programs), os.environ.get("PATH", "")])
+
+        with mock.patch.dict(os.environ, {"PATH": environment_path}):
+            decision, reason = self.fixture.run_codex_hook(GuardCase("placement", command, PASS))
+
+        self.assertEqual(decision, PASS, reason)
+        self.assertIn(START_CHECK_WORDS, reason)
+
+    def test_a_start_check_that_cannot_read_its_settings_lets_the_start_through(self) -> None:
+        settings_path = self.fixture.config_directory / PLACEMENT_SETTINGS_NAME
+
+        settings_path.write_text("{not json", encoding="utf-8")
+        self.addCleanup(settings_path.unlink)
+        decision, reason = self.fixture.run_hook(GuardCase("placement", CLAUDE_WORKTREE_START, PASS))
+
+        self.assertEqual(decision, PASS, reason)
+        self.assertIn("재지 못했습니다", reason)
+
+    def make_placement_programs(self, ssh_output: str, ssh_exit: int) -> Path:
+        """Settings naming a remote computer, with stand-ins for ssh and Orca, and a log of this test's own."""
+        folder = Path(tempfile.mkdtemp(dir=self.fixture.root))
+        settings_path = self.fixture.config_directory / PLACEMENT_SETTINGS_NAME
+        settings = {
+            "label": "main",
+            "remote": {"label": "remote", "ssh_host": "remote-test", "orca_environment": REMOTE_ENVIRONMENT},
+            "log": str(folder / "placements.jsonl"),
+        }
+        reading = folder / "reading.json"
+        refusal = f'echo "ssh: connect to host remote-test port 22: Connection refused" >&2; exit {ssh_exit}'
+
+        reading.write_text(ssh_output, encoding="utf-8")
+        write_program(folder / "ssh", f'cat "{reading}"\n[ -s "{reading}" ] || {{ {refusal}; }}\n')
+        write_program(folder / "orca", 'echo \'{"result": {"terminals": []}}\'\n')
+        settings_path.write_text(json.dumps(settings), encoding="utf-8")
+        self.addCleanup(settings_path.unlink)
+        return folder
 
     def test_a_claude_terminal_refusal_names_the_resume_route(self) -> None:
         """Each refused Claude terminal is refused by the start check, whose reason also shows how to reopen a tab lost

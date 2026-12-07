@@ -100,6 +100,7 @@ from folder_owner import find_linked_worktree
 from hook_failure import (
     DECISION_KEY,
     OUTPUT_KEY,
+    PRE_TOOL_USE,
     Check,
     Decision,
     FailurePolicy,
@@ -157,6 +158,17 @@ from shell_command import (
     read_gh_alias,
 )
 from tool_calls import SHELL_TOOLS
+from work_computer import (
+    FAILURE_LINE,
+    REASON_VARIABLE,
+    Computer,
+    Settings,
+    StartJudgment,
+    StartRequest,
+    find_target,
+    judge_starts,
+    read_settings,
+)
 from workflow_policy import (
     GitReadError,
     WorkflowMode,
@@ -234,6 +246,21 @@ UNREADABLE_BRIEF_REASON = (
     "This starts a Claude session in Orca with a brief that comes partly from a variable or a "
     "command, which the guard cannot read: give the brief as text in --prompt, whose first line is {line}, or "
     "{top_line} for a session that leads on its own: {command}{origin}."
+)
+EVENT_NAME_KEY = "hookEventName"
+CONTEXT_KEY = "additionalContext"
+PLACEMENT_LINE = "Start check (work-computer.py): {line}"
+PLACEMENT_REFUSAL_REASON = (
+    "The start check (work-computer.py) picked another computer for new sessions now: {line}. Start this worktree on "
+    "{place} instead. Only when the user asked for this computer, a step needs its apps, folders, or secrets, or the "
+    "work will not end today, put WORK_COMPUTER_REASON='<that reason>' before the command and run it again: "
+    "{command}{origin}."
+)
+PLACEMENT_NOWHERE_REASON = (
+    "The start check (work-computer.py) finds no computer for a new worktree now: {line}. Report the remote computer "
+    "as a failure to fix and start on it once it answers. Only when the user asked for this computer, or a step needs "
+    "its apps, folders, or secrets, put WORK_COMPUTER_REASON='<that reason>' before the command and run it again: "
+    "{command}{origin}."
 )
 SURFACE_REASON = "This starts a Claude session in Orca that the guard cannot tell opens as a terminal tab, and a chat tab runs Claude Code without its terminal features such as code mode: add --surface terminal, give every other option as text, and run it again: {command}{origin}."
 CODEX_START_REASON = (
@@ -435,6 +462,9 @@ ORCA_TERMINAL_CREATE = ("terminal", "create")
 ORCA_AGENT_OPTIONS = frozenset({"--agent"})
 ORCA_PROMPT_OPTIONS = frozenset({"--prompt"})
 ORCA_SURFACE_OPTIONS = frozenset({"--surface"})
+ORCA_ENVIRONMENT_OPTIONS = frozenset({"--environment"})
+ORCA_PAIRING_OPTIONS = frozenset({"--pairing-code"})
+ORCA_WORKTREE_STARTS = frozenset({("worktree", "create")})
 ORCA_COMMAND_OPTIONS = frozenset({"--command"})
 ORCA_VALUE_OPTIONS = (
     ORCA_AGENT_OPTIONS
@@ -634,12 +664,14 @@ class IncludeOfferError(Exception):
 
 @dataclass(frozen=True)
 class Judgment:
-    """The answer and the contents each --include-unrecorded dialog in it shows. Judging writes no record, so a test or
-    a replay that judges a command leaves every session's records as they were; the hook keeps the contents once it
-    asks (decision 2026-12-01)."""
+    """The answer, the contents each --include-unrecorded dialog in it shows, and the Claude starts in Orca the start
+    check places. Judging writes no record and measures no computer, so a test or a replay that judges a command leaves
+    every session's records as they were; the hook keeps the contents once it asks (decision 2026-12-01), and runs the
+    start check once no other check answers."""
 
     output: dict[str, Any] | None
     offers: list[IncludeOffer]
+    placed_starts: list[CommandCall]
 
 
 @dataclass
@@ -659,8 +691,16 @@ def main() -> int:
 def make_output(payload: dict[str, Any]) -> dict[str, Any] | None:
     command, cwd = read_tool_command(payload)
     session_id = payload.get(SESSION_KEY) or None
+    judgment = judge(command, cwd, session_id) if command else None
 
-    return store_offers(judge(command, cwd, session_id), session_id) if command and session_id else decide(command, cwd)
+    if judgment is None:
+        return None
+    elif judgment.output is None:
+        return find_placement_answer(judgment.placed_starts)
+    elif session_id:
+        return store_offers(judgment, session_id)
+    else:
+        return judgment.output
 
 
 def store_offers(judgment: Judgment, session_id: str) -> dict[str, Any] | None:
@@ -721,7 +761,7 @@ def judge(command: str, cwd: str | None, session_id: str | None) -> Judgment:
     try:
         calls = expand_command(command, cwd)
     except SecretCodeError as error:
-        return Judgment(make_decision(Decision.DENY, [str(error)]), [])
+        return Judgment(make_decision(Decision.DENY, [str(error)]), [], [])
     else:
         return _judge_calls(command, calls, session_id)
 
@@ -783,7 +823,7 @@ def _judge_calls(command: str, calls: list[CommandCall], session_id: str | None)
         ),
     ]
 
-    return Judgment(judge_checks(checks), offers)
+    return Judgment(judge_checks(checks), offers, [call for call in calls if is_placed_start(call)])
 
 
 def make_git_check(name: str, decision: Decision, find_reasons: Callable[[], list[str]]) -> Check:
@@ -1736,7 +1776,7 @@ def find_session_start_reasons(calls: list[CommandCall], session_id: str | None)
 
 def find_session_start_reason(call: CommandCall, session_id: str) -> str | None:
     subcommands = find_orca_subcommands(call)
-    is_claude_agent = any(is_claude_agent_id(value) for value in find_option_values(call.argv[1:], ORCA_AGENT_OPTIONS))
+    is_claude_agent = names_claude_agent(call)
 
     if is_any_orca_command(subcommands, ORCA_BRIEFED_STARTS) and is_claude_agent:
         return find_brief_reason(call, session_id)
@@ -1746,6 +1786,101 @@ def find_session_start_reason(call: CommandCall, session_id: str) -> str | None:
         return describe_call(TERMINAL_START_REASON, call)
     else:
         return None
+
+
+def names_claude_agent(call: CommandCall) -> bool:
+    return any(is_claude_agent_id(value) for value in find_option_values(call.argv[1:], ORCA_AGENT_OPTIONS))
+
+
+def find_placement_answer(starts: list[CommandCall]) -> dict[str, Any] | None:
+    """The Claude starts in Orca of a line no other check refuses or asks about get the start check's load line, or a
+    refusal for a worktree on a computer the check did not pick (plan-work-computer-tool v2, 2026-12-07). Its failures
+    give a line and never refuse or ask, since the user dropped asking before starts (2026-11-29)."""
+    try:
+        return judge_placements(read_settings(), starts) if starts else None
+    except Exception as error:
+        failure = FAILURE_LINE.format(error=f"{type(error).__name__}: {error}")
+
+        return make_context_answer([PLACEMENT_LINE.format(line=failure)])
+
+
+def is_placed_start(call: CommandCall) -> bool:
+    return is_any_orca_command(find_orca_subcommands(call), ORCA_BRIEFED_STARTS) and names_claude_agent(call)
+
+
+def judge_placements(settings: Settings, starts: list[CommandCall]) -> dict[str, Any] | None:
+    requests = [make_start_request(settings, call) for call in starts]
+    judgments = judge_starts(settings, requests)
+    refusals = [
+        describe_placement_refusal(settings, judgment, call)
+        for call, judgment in zip(starts, judgments)
+        if judgment.refuses
+    ]
+    lines = list(dict.fromkeys(PLACEMENT_LINE.format(line=judgment.line) for judgment in judgments))
+
+    if refusals:
+        return make_decision(Decision.DENY, refusals)
+    else:
+        return make_context_answer(lines)
+
+
+def make_start_request(settings: Settings, call: CommandCall) -> StartRequest:
+    target = find_target(settings, read_start_environment(call))
+
+    return StartRequest(target, read_placement_reason(call), is_worktree_start(call))
+
+
+def make_context_answer(lines: list[str]) -> dict[str, Any] | None:
+    if lines:
+        return {OUTPUT_KEY: {EVENT_NAME_KEY: PRE_TOOL_USE, CONTEXT_KEY: "\n".join(lines)}}
+    else:
+        return None
+
+
+def read_start_environment(call: CommandCall) -> str | None:
+    """The `--environment` value an Orca start names; a value known only at run time, several values, or a pairing code
+    is one the check cannot place, which it marks with an empty name."""
+    values = find_option_items(call, ORCA_ENVIRONMENT_OPTIONS)
+    is_unplaceable = (
+        len(values) > 1
+        or any(is_dynamic for _, is_dynamic in values)
+        or count_option_mentions(call.argv, ORCA_PAIRING_OPTIONS) > 0
+        or len(values) != count_option_mentions(call.argv, ORCA_ENVIRONMENT_OPTIONS)
+    )
+
+    if is_unplaceable:
+        return ""
+    elif values:
+        return values[0][0]
+    else:
+        return None
+
+
+def read_placement_reason(call: CommandCall) -> str:
+    reasons = [value for name, value in call.assignments if name == REASON_VARIABLE and value.strip()]
+
+    return reasons[-1] if reasons else ""
+
+
+def is_worktree_start(call: CommandCall) -> bool:
+    """A word known only at run time may be `worktree create`, as it may be a start (is_placed_start)."""
+    return is_any_orca_command(find_orca_subcommands(call), ORCA_WORKTREE_STARTS)
+
+
+def describe_placement_refusal(settings: Settings, judgment: StartJudgment, call: CommandCall) -> str:
+    if judgment.picked is None:
+        return describe_call(PLACEMENT_NOWHERE_REASON, call, line=judgment.line)
+    else:
+        place = describe_placement_route(settings, judgment.picked)
+
+        return describe_call(PLACEMENT_REFUSAL_REASON, call, line=judgment.line, place=place)
+
+
+def describe_placement_route(settings: Settings, picked: Computer) -> str:
+    if picked == Computer.REMOTE and settings.remote is not None:
+        return f"{settings.remote.label} (--environment {settings.remote.orca_environment})"
+    else:
+        return f"{settings.this_label} (no --environment)"
 
 
 def find_brief_reason(call: CommandCall, session_id: str) -> str | None:
