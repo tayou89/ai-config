@@ -23,6 +23,7 @@ from workflow_world import BASE, PASSED_CHECK, RECORDS_FOLDER, REPOSITORY_ROOT, 
 pr_merge = load_script("pr-merge")
 integration_lock = load_script("integration_lock")
 workflow_rerun = sys.modules[pr_merge.judge_rerun.__module__]
+workflow_policy = sys.modules[pr_merge.PolicyError.__module__]
 
 POLICY = {"mode": "pull-request", "base": BASE, "requiredChecks": ["checks"]}
 EXIT_MERGED = 0
@@ -56,6 +57,17 @@ UNACQUIRED_ANNOTATION = {
 }
 CHECK_RECORD_WORDS = ("check-runs", "check-suites", "annotations")
 HEAD_COMMIT = "head"
+FRESH_CLONE = "fresh-clone"
+RESTORE_COMMAND_SEPARATOR = ": "
+EXECUTABLE_MODE = 0o755
+REFUSE_DELETIONS_HOOK = """#!/bin/sh
+while read -r old new ref; do
+  case "$new" in
+    *[!0]*) ;;
+    *) echo "deleting $ref is refused" >&2; exit 1 ;;
+  esac
+done
+"""
 
 
 def make_check(**values: Any) -> dict[str, Any]:
@@ -195,6 +207,37 @@ def open_task(world: WorkflowWorld, number: int, branch: str, name: str) -> tupl
     return worktree, head
 
 
+def run_restore_command(world: WorkflowWorld, branch: str) -> subprocess.CompletedProcess[str]:
+    """Run the command the restore list gives for a branch deleted on GitHub in a fresh clone, which never held the
+    branch's commits, as another computer would."""
+    lines = [
+        line
+        for path in sorted((world.original / ".git" / workflow_policy.RESTORE_FOLDER).glob("*.txt"))
+        for line in path.read_text(encoding="utf-8").splitlines()
+        if line.startswith(f"{workflow_policy.RestoreSide.REMOTE.value} {branch} ")
+    ]
+    command = lines[-1].split(RESTORE_COMMAND_SEPARATOR, 1)[1]
+    clone = world.root / FRESH_CLONE
+
+    world.git(world.root, "clone", "-q", str(world.remote), str(clone))
+    return subprocess.run(
+        ["bash", "-c", command],
+        cwd=clone,
+        env=world.environment,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+
+
+def refuse_branch_deletions(remote: Path) -> None:
+    """Make the stand-in GitHub refuse every branch deletion, as a protected branch does."""
+    hook = remote / "hooks" / "pre-receive"
+
+    hook.write_text(REFUSE_DELETIONS_HOOK, encoding="utf-8")
+    hook.chmod(EXECUTABLE_MODE)
+
+
 class CheckEvaluationTest(unittest.TestCase):
     def test_passing_check_has_no_problem(self) -> None:
         self.assertEqual(pr_merge.list_check_problems([PASSED_CHECK], ["checks"]), [])
@@ -306,6 +349,25 @@ class MergeTest(unittest.TestCase):
 
     def merge(self, worktree: Any, *arguments: str) -> Any:
         return self.world.run_script("pr-merge", list(arguments), worktree)
+
+    def open_stacked_pull_request(self, number: int, branch: str, base: str) -> None:
+        stacked = self.world.add_worktree(branch)
+
+        self.world.commit_file(stacked, f"{branch}.txt", f"{branch}\n", f"Feat: add {branch}.txt")
+        self.world.open_pull_request(number, branch, stacked)
+        self.change_pull_request(number, base=base)
+
+    def add_pull_request(self, number: int, branch: str, base: str) -> None:
+        state = self.world.load_state()
+
+        state["pulls"][str(number)] = {**state["pulls"]["1"], "head": branch, "base": base}
+        self.world.save_state(state)
+
+    def change_pull_request(self, number: int, **values: Any) -> None:
+        state = self.world.load_state()
+
+        state["pulls"][str(number)].update(values)
+        self.world.save_state(state)
 
     def test_merges_a_ready_pull_request_with_its_exact_head_and_updates_the_original(self) -> None:
         worktree, head = self.make_task(1, "task-a", "a.txt")
@@ -700,12 +762,109 @@ class MergeTest(unittest.TestCase):
         self.assertIn("did not answer JSON", result.stderr)
         self.assertNotIn("Traceback", result.stderr)
 
-    def test_reports_that_github_keeps_merged_branches_while_its_automatic_deletion_is_off(self) -> None:
-        worktree, _ = self.make_task(1, "task-a", "a.txt")
+    def test_deletes_the_merged_head_on_github_after_listing_how_another_clone_brings_it_back(self) -> None:
+        worktree, head = self.make_task(1, "task-a", "a.txt")
+        result = self.merge(worktree)
+        after_merge = self.world.git(self.world.remote, "branch", "--list", "task-a")
+        restored = run_restore_command(self.world, "task-a")
+
+        self.assertEqual(result.returncode, EXIT_MERGED, result.stderr)
+        self.assertIn("Restore list:", result.stdout)
+        self.assertIn("Deleted 1 of 1 branches on origin.", result.stdout)
+        self.assertEqual(after_merge, "")
+        self.assertEqual(restored.returncode, 0, restored.stderr)
+        self.assertEqual(self.world.git(self.world.remote, "rev-parse", "refs/heads/task-a"), head)
+
+    def test_lists_a_head_githubs_own_deletion_removed(self) -> None:
+        worktree, head = self.make_task(1, "task-a", "a.txt")
+        self.world.update_state(deleteBranchOnMerge=True)
+        result = self.merge(worktree)
+        restored = run_restore_command(self.world, "task-a")
+
+        self.assertEqual(result.returncode, EXIT_MERGED, result.stderr)
+        self.assertIn("task-a is already gone from GitHub.", result.stdout)
+        self.assertEqual(restored.returncode, 0, restored.stderr)
+        self.assertEqual(self.world.git(self.world.remote, "rev-parse", "refs/heads/task-a"), head)
+
+    def test_keeps_a_head_branch_that_moved_after_the_merge(self) -> None:
+        worktree, head = self.make_task(1, "task-a", "a.txt")
+        self.world.update_state(moveHeadAfterMerge=True)
+        result = self.merge(worktree)
+        tip = self.world.git(self.world.remote, "rev-parse", "refs/heads/task-a")
+
+        self.assertEqual(result.returncode, EXIT_MERGED, result.stderr)
+        self.assertNotEqual(tip, head)
+        self.assertIn(f"Kept task-a on GitHub: it moved to {tip[:12]} after the merge.", result.stdout)
+
+    def test_keeps_a_head_branch_another_open_pull_request_builds_on(self) -> None:
+        worktree, head = self.make_task(1, "task-a", "a.txt")
+        self.open_stacked_pull_request(2, "task-b", "task-a")
         result = self.merge(worktree)
 
         self.assertEqual(result.returncode, EXIT_MERGED, result.stderr)
-        self.assertIn("GitHub keeps task-a: its automatic deletion of merged branches is off.", result.stdout)
+        self.assertIn("Kept task-a on GitHub: an open pull request's base.", result.stdout)
+        self.assertEqual(self.world.git(self.world.remote, "rev-parse", "refs/heads/task-a"), head)
+
+    def test_keeps_a_head_branch_another_open_pull_request_still_merges_from(self) -> None:
+        worktree, head = self.make_task(1, "task-a", "a.txt")
+        self.add_pull_request(3, "task-a", BASE)
+        result = self.merge(worktree, "1")
+
+        self.assertEqual(result.returncode, EXIT_MERGED, result.stderr)
+        self.assertIn("Kept task-a on GitHub: an open pull request's head.", result.stdout)
+        self.assertEqual(self.world.git(self.world.remote, "rev-parse", "refs/heads/task-a"), head)
+
+    def test_keeps_the_branch_of_a_pull_request_from_another_repository(self) -> None:
+        worktree, head = self.make_task(1, "task-a", "a.txt")
+        self.change_pull_request(1, isCrossRepository=True)
+        result = self.merge(worktree)
+
+        self.assertEqual(result.returncode, EXIT_MERGED, result.stderr)
+        self.assertIn("Kept task-a on GitHub: it lives in the repository pull request #1 came from.", result.stdout)
+        self.assertEqual(self.world.git(self.world.remote, "rev-parse", "refs/heads/task-a"), head)
+
+    def test_a_deletion_github_refuses_leaves_the_merge_done(self) -> None:
+        worktree, head = self.make_task(1, "task-a", "a.txt")
+        refuse_branch_deletions(self.world.remote)
+        result = self.merge(worktree)
+
+        self.assertEqual(result.returncode, EXIT_MERGED, result.stderr)
+        self.assertIn("Kept on origin: !", result.stdout)
+        self.assertIn("Deleted 0 of 1 branches on origin.", result.stdout)
+        self.assertEqual(self.world.git(self.world.remote, "rev-parse", "refs/heads/task-a"), head)
+
+    def test_a_restore_list_that_cannot_be_written_keeps_the_branch_and_the_merge_done(self) -> None:
+        worktree, head = self.make_task(1, "task-a", "a.txt")
+        (self.world.original / ".git" / workflow_policy.RESTORE_FOLDER).write_text("", encoding="utf-8")
+        result = self.merge(worktree)
+
+        self.assertEqual(result.returncode, EXIT_MERGED, result.stderr)
+        self.assertIn("Stopped before deleting anything more", result.stdout)
+        self.assertIn(f"Branch sweep stopped (exit {pr_merge.EXIT_COMMAND_FAILED})", result.stdout)
+        self.assertNotIn("Restore list:", result.stdout)
+        self.assertEqual(self.world.git(self.world.remote, "rev-parse", "refs/heads/task-a"), head)
+
+    def test_a_rerun_after_the_base_left_pull_requests_keeps_the_branch(self) -> None:
+        worktree, head = self.make_task(1, "task-a", "a.txt")
+        self.open_stacked_pull_request(2, "task-b", "task-a")
+        first = self.merge(worktree)
+        self.change_pull_request(2, state="CLOSED")
+        self.world.push_base_commit(workflow_policy.POLICY_FILE, json.dumps({"mode": "direct", "base": BASE}))
+        second = self.merge(worktree)
+
+        self.assertEqual(first.returncode, EXIT_MERGED, first.stderr)
+        self.assertEqual(second.returncode, EXIT_MERGED, second.stderr)
+        self.assertIn("Kept task-a on GitHub: main no longer records the pull-request workflow.", second.stdout)
+        self.assertEqual(self.world.git(self.world.remote, "rev-parse", "refs/heads/task-a"), head)
+
+    def test_a_second_run_after_the_deletion_only_reports_it(self) -> None:
+        worktree, _ = self.make_task(1, "task-a", "a.txt")
+        first = self.merge(worktree)
+        second = self.merge(worktree)
+
+        self.assertEqual(first.returncode, EXIT_MERGED, first.stderr)
+        self.assertEqual(second.returncode, EXIT_MERGED, second.stderr)
+        self.assertIn("task-a is already gone from GitHub.", second.stdout)
 
     def test_a_failed_branch_sweep_leaves_the_merge_done(self) -> None:
         worktree, _ = self.make_task(1, "task-a", "a.txt")
@@ -893,7 +1052,7 @@ class WaitTest(unittest.TestCase):
         self.assertNotEqual(merged_head, head)
         self.assertEqual(self.world.git(worktree, "rev-parse", "HEAD"), merged_head)
         self.assertEqual(self.world.git(self.world.remote, "branch", "--list", "task-a"), "")
-        self.assertIn("GitHub deleted task-a after the merge.", result.stdout)
+        self.assertIn("task-a is already gone from GitHub.", result.stdout)
         self.assertIn("Deleted task-old (merged)", result.stdout)
         self.assertEqual(self.world.git(self.world.original, "branch", "--list", "task-old"), "")
 
@@ -995,7 +1154,7 @@ class LockTest(unittest.TestCase):
         self.addCleanup(world.close)
         with integration_lock.hold_integration_lock(world.original / ".git", 1, lambda: None):
             with mock.patch.object(pr_merge, "SWEEP_LOCK_WAIT_SECONDS", 0.2), contextlib.redirect_stdout(output):
-                pr_merge.run_branch_sweep(world.original)
+                pr_merge.run_branch_sweep(world.original, make_pull_request([], "MERGED"))
         self.assertIn("Branch sweep stopped (exit 5)", output.getvalue())
 
 
