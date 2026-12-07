@@ -39,6 +39,10 @@ This trial applies only to settings management (decision 2026-11-25: “네, 둘
 
 The plan, measurements, stop signals, and rollback steps are in `~/Documents/session-notes/ai-config/structure-trial-2026-11-25.md`.
 
+## Category folders
+
+Give each new task worktree of this repository the Orca parent of the [`areas/`](areas/README.md) folder its work mainly serves, registered on the computer the notes folder's category folders record names, and never set or clear its parent from the worktree's own computer, since that drops a parent on the other computer; the parent only groups the sidebar and changes no field, owner, review, or routing (decision 2026-12-07, the master's reviewed recommendation under the decision of 2026-12-05).
+
 ## Weekly vault results
 
 - On its first turn each Monday, and on the weekly knowledge-vault run's completion notice where it receives one, the master reads every entry added since its last check to ~/Documents/session-notes/second-brain/weekly-results.md and relays unresolved questions and what is left (changed files, unpushed commits, the lock) to the user in a line or two (decision 2026-11-23). A start without a result, a missing run, or a run still waiting is not "no questions": open that run's full record and keep its work open. A replacement master takes over the last-checked entry and, where its tool allows, the completion notice. Report-lesson gaps go to the affected project's sessions, and vault-rule changes to the owner this file's roles and trial name.
