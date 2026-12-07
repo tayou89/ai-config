@@ -22,6 +22,7 @@ The detailed code style remains a personal preference: braces, positive conditio
 | PR prose split by line count | Keep the required plain-language parts (opening, 할 일, checks, risks, undo) and the developer record, but choose paragraphs/lists by meaning under the shared writing principles. |
 | Automatic Claude settings sync, Discord forwarding, session commands | Not migrated: tool-specific behavior and unrelated external actions. No credentials are copied. Codex command rules in `codex/rules/` (one allow rule for the ego browser command, added 2026-11-11) are merged into `~/.codex/rules/` three ways. |
 | `deep-prompt` and `domain-pass` (user-invoked) and `outside-review` (run at review checkpoints) skills (added 2026-11-05) | Not migrated yet: they are written for Claude slash commands and subagents, and `outside-review` calls Codex itself as the other model family. |
+| `raise-effort` (added 2026-12-07), Claude's skill that raises a Claude Code session to xhigh for one turn after a verified failure | Not migrated: Codex skill front matter allows only name, description, license, allowed-tools, and metadata, and `agents/openai.yaml` only display text and invocation policy (codex-cli 0.163.0 skill-creator checker, read 2026-12-07), so no Codex skill can set a turn's effort; a Codex run raised after a failure starts again at the higher row. |
 
 ## Clarified Technical Assumptions
 
