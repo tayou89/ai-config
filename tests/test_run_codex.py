@@ -61,7 +61,7 @@ class RunCodexTest(unittest.TestCase):
 
     def test_an_implementation_run_works_only_in_its_reserved_folder_on_fixed_settings(self) -> None:
         identifier = self.write_brief(IMPLEMENTATION)
-        returncode, calls, _ = self.run_main(["--kind", IMPLEMENTATION, "--work", "edge-cases"])
+        returncode, calls, _ = self.run_main(["--kind", IMPLEMENTATION, "--work", "raised"])
         command = calls[0]
 
         self.assertEqual(returncode, 0)

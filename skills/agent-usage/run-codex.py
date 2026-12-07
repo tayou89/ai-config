@@ -9,7 +9,7 @@ reservation on the brief's first line is this session's unused one of the same k
 message, the run's report, goes to a new file beside the brief and its progress to a log there.
 
 Usage: python3 run-codex.py --brief <folder>/codex-brief-<topic>.md --kind implementation|research
-           --work exact|standard|edge-cases [--search]
+           --work exact|standard|raised [--search]
 The report goes to <folder>/codex-result-<topic>.md and Codex's progress to <folder>/codex-result-<topic>.log.
 """
 
@@ -55,11 +55,11 @@ IMPLEMENTATION_KIND: str = review.budget.KIND_IMPLEMENTATION
 RESEARCH_KIND: str = review.budget.KIND_RESEARCH
 WORK_KINDS = (IMPLEMENTATION_KIND, RESEARCH_KIND)
 # Codex's model and effort per work type (agent-usage section 13): an exact edit already decided or a record count,
-# other code changes and research, and code with many hidden edge cases.
+# other code changes, research, and code with many hidden edge cases, and a `standard` run started again after a verified failure.
 WORK_SETTINGS = {
     "exact": (SMALLER_MODEL, "medium"),
     "standard": (STRONGEST_MODEL, "high"),
-    "edge-cases": (STRONGEST_MODEL, "xhigh"),
+    "raised": (STRONGEST_MODEL, "xhigh"),
 }
 
 
@@ -106,7 +106,7 @@ def parse_arguments(argv: list[str]) -> argparse.Namespace:
 
     parser.add_argument("--brief", required=True, type=Path, help="the brief, codex-brief-<topic>.md")
     parser.add_argument("--kind", required=True, choices=WORK_KINDS, help="the kind its reservation was made for")
-    parser.add_argument("--work", required=True, choices=tuple(WORK_SETTINGS), help="its row in the work-type table")
+    parser.add_argument("--work", required=True, choices=tuple(WORK_SETTINGS), help="its row in the work-type table, or raised for a standard run started again after a verified failure")
     parser.add_argument(SEARCH_OPTION, action="store_true", help="let a research run search the web")
     return parser.parse_args(argv)
 
