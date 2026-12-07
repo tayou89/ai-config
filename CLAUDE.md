@@ -16,7 +16,7 @@ Hooks enforce these and say why when they stop or ask; follow their message, and
 
 Load each skill that this section or `rules/skill-triggers.md` names with the Skill tool before the first action of its task type rather than by reading its file, since only Skill-tool loads are restored after a compaction; read the file only for a skill the Skill tool cannot load (user-invoked only) (decision 2026-11-11).
 
-- **Research access**: Read `research-access` before reading result lists or sources on video sites, review stores, or community sites, or when a search or fetch is refused or returns nothing.
+- **Browser and research**: Read `research-access` before browser work, result lists or sources on video sites, review stores, or community sites, or when a search or fetch is refused or returns nothing.
 - **User-invoked only**: `/deep-prompt` (rewrite a request into a deeper prompt for a new session), `/domain-pass` (sequential subagents, one per relevant field). Run them only when the user invokes them or asks for one in words (then read its skill file).
 
 ## Miscellaneous

@@ -1429,6 +1429,17 @@ class InstallerTest(unittest.TestCase):
         self.assertEqual(settings.read_text(encoding="utf-8"), before)
         self.assertFalse(any(call[0] in ("claude", "codex") for call in self._commands.calls[calls_before:]))
 
+    def test_check_does_not_list_app_skills(self):
+        self._run_installer(apply=True)
+        for name in (install.EGO_SKILL_NAME, install.ASIDE_SKILL_NAME):
+            app_skill = self._platform.claude_home / "skills" / name / "SKILL.md"
+            app_skill.parent.mkdir(parents=True, exist_ok=True)
+            app_skill.write_text("app skill\n", encoding="utf-8")
+        local_only = "\n".join(self._check()[install.LOCAL_ONLY_SECTION])
+
+        self.assertNotIn(install.EGO_SKILL_NAME, local_only)
+        self.assertNotIn(install.ASIDE_SKILL_NAME, local_only)
+
     def test_check_after_install_finds_nothing(self):
         self._run_installer(apply=True)
         sections = self._check()
