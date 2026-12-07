@@ -1,10 +1,16 @@
-"""Run one outside review through the Codex CLI on a fixed model, effort, and read-only sandbox.
+"""Run one outside review read-only on a fixed model: Gemini through the Antigravity CLI by default, Codex on request.
+
+Gemini runs as the read-only reviewer agent `gemini_review.py` describes, after this script reads its remaining share
+and stops when it is low (decision 2026-12-07: reviews move from Codex to Gemini; Codex takes over when Gemini cannot
+run). The answer is the run's final reply; the log keeps its whole event stream, and a file list of the repository goes
+beside the brief, since the reviewer can read a file only by its path.
 
 The checkpoint review runs without asking (`decisions-and-collaboration` "Independent review"), and
-the app's permission rules allow this one script. The script takes only the brief and the project
-root, so the allowed command can start nothing but this review: the brief goes after `--` so its
-text never becomes a Codex option, and the answer and log are new files the script creates beside
-the brief, refusing a name that already exists or is a link, so the command cannot overwrite any
+the app's permission rules allow this one script. The script takes only the brief, the project
+root, and the reviewer, so the allowed command can start nothing but this review: the brief goes
+after `--` for Codex and as the prompt option's value for Gemini, so its text never becomes an
+option, and the answer, log, and Gemini's file list are new files the script creates beside the
+brief, refusing a name that already exists or is a link, so the command cannot overwrite any
 other file. Codex's own command rules and connected tools (such as its browser tool) still apply
 inside the run, as in any review.
 
@@ -13,11 +19,12 @@ it must be this session's own unused review reservation (`agent-usage/codex-budg
 2026-12-06), and a run that never starts gives it up. `agent-usage/run-codex.py` starts the
 approved non-review runs the same way through this script's functions.
 
-Usage: python3 run-review.py --brief <folder>/review-brief-<topic>.md --root <project root>
-The answer goes to <folder>/review-<topic>.md and Codex's progress to <folder>/review-<topic>.log.
+Usage: python3 run-review.py --brief <folder>/review-brief-<topic>.md --root <project root> [--reviewer codex]
+The answer goes to <folder>/review-<topic>.md and the reviewer's progress to <folder>/review-<topic>.log.
 """
 
 import argparse
+import contextlib
 import importlib.util
 import os
 import subprocess
@@ -27,6 +34,10 @@ from dataclasses import dataclass
 from pathlib import Path
 from types import ModuleType
 from typing import Protocol, TextIO
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+
+import gemini_review as gemini
 
 CODEX_PROGRAM = "codex"
 MODEL = "gpt-6-astra"
@@ -45,6 +56,10 @@ REVIEW_LABEL = "Review"
 REVIEW_OUTCOME = "the review did not run"
 READ_ONLY = "read-only"
 SEARCH_OPTION = "--search"
+FILE_LIST_SUFFIX = ".files.txt"
+GEMINI_REVIEWER = "gemini"
+CODEX_REVIEWER = "codex"
+FAILED_REVIEW_EXIT = 1
 _BUDGET_SCRIPT = Path(__file__).resolve().parent.parent / "agent-usage" / "codex-budget.py"
 _BUDGET_MODULE = "codex_budget"
 
@@ -186,10 +201,16 @@ def check_arguments(brief: Path, root: Path) -> None:
 
 
 def parse_arguments(argv: list[str]) -> argparse.Namespace:
-    parser = argparse.ArgumentParser(description="Run one read-only outside review through the Codex CLI.")
+    parser = argparse.ArgumentParser(description="Run one read-only outside review on Gemini, or on Codex.")
 
     parser.add_argument("--brief", required=True, type=Path, help="the review brief, review-brief-<topic>.md")
     parser.add_argument("--root", required=True, type=Path, help="the project root the reviewer reads")
+    parser.add_argument(
+        "--reviewer",
+        choices=(GEMINI_REVIEWER, CODEX_REVIEWER),
+        default=GEMINI_REVIEWER,
+        help="Codex runs on the brief's own reservation",
+    )
     return parser.parse_args(argv)
 
 
@@ -267,14 +288,134 @@ def give_up(identifier: str) -> None:
         print(f"Warning: {refusal}; its share stays held until it expires.", file=sys.stderr)
 
 
-def run_review(brief: Path, root: Path) -> int:
+def run_review(brief: Path, root: Path, reviewer: str = GEMINI_REVIEWER) -> int:
     brief_text = brief.read_text(encoding=ENCODING)
 
     check_brief_text(brief_text)
+    if reviewer == GEMINI_REVIEWER:
+        return run_gemini_review(brief, brief_text, Path(os.path.abspath(root)))
+    else:
+        return run_codex_review(brief, brief_text, root)
+
+
+def run_codex_review(brief: Path, brief_text: str, root: Path) -> int:
     files = RunFiles(brief.parent, answer_name(brief), log_name(brief), REVIEW_LABEL)
     command = build_command(brief_text, root.resolve(), is_inside_repository(root))
 
     return run_on_reservation(brief_text, REVIEW_KIND, files, lambda _: command)
+
+
+def run_gemini_review(brief: Path, brief_text: str, root: Path) -> int:
+    """Gemini keeps no reservation: it runs only reviews, so its remaining share and its read-only agent are checked
+    before each start, and nothing is written when either check or the size of the command refuses."""
+    folder = Path(os.path.abspath(brief.parent))
+    file_list = folder / f"{ANSWER_PREFIX}{topic_of(brief)}{FILE_LIST_SUFFIX}"
+    prompt = _add_reading_note(brief_text, root, file_list)
+
+    gemini.check_argument_size(prompt, "brief")
+    gemini.check_reviewer_agent(Path.home())
+    gemini.check_limits(gemini.read_limits())
+    scanned = [root, folder, *gemini.list_brief_folders(brief_text)]
+    settings = gemini.build_settings(gemini.list_denied_paths(scanned))
+    command = gemini.build_command(prompt, [root.resolve(), folder.resolve()], settings)
+
+    gemini.check_argument_size(settings, "list of refused paths")
+    files = RunFiles(folder, answer_name(brief), log_name(brief), REVIEW_LABEL)
+    folder_descriptor = os.open(folder, os.O_RDONLY)
+
+    try:
+        outcome = _run_gemini_in_new_files(folder_descriptor, file_list.name, files, command, root)
+    finally:
+        os.close(folder_descriptor)
+    return _report_gemini_outcome(outcome, files)
+
+
+def _run_gemini_in_new_files(
+    folder_descriptor: int,
+    file_list: str,
+    files: RunFiles,
+    command: list[str],
+    root: Path,
+) -> gemini.ReviewOutcome:
+    """Remove the files this run created when Gemini never ran, so a failed start leaves no empty answer."""
+    created: list[str] = []
+
+    try:
+        with open_new_file(folder_descriptor, file_list) as listing:
+            created.append(file_list)
+            listing.write(_read_file_names(root))
+        with open_new_file(folder_descriptor, files.answer) as answer:
+            created.append(files.answer)
+            with open_new_file(folder_descriptor, files.log) as log:
+                created.append(files.log)
+                return _run_gemini(command, root, answer, log)
+    except BaseException:
+        for name in created:
+            with contextlib.suppress(OSError):
+                os.unlink(name, dir_fd=folder_descriptor)
+        raise
+
+
+def _run_gemini(command: list[str], root: Path, answer: TextIO, log: TextIO) -> gemini.ReviewOutcome:
+    finished = subprocess.run(
+        command,
+        cwd=root.resolve(),
+        stdin=subprocess.DEVNULL,
+        capture_output=True,
+        text=True,
+        encoding=ENCODING,
+        errors="replace",
+        check=False,
+    )
+    outcome = gemini.read_outcome(finished.stdout.splitlines(), finished.returncode)
+
+    log.write(finished.stdout)
+    log.write(finished.stderr)
+    answer.write(outcome.answer)
+    return outcome
+
+
+def _report_gemini_outcome(outcome: gemini.ReviewOutcome, files: RunFiles) -> int:
+    answer_path = files.folder / files.answer
+    log_path = files.folder / files.log
+
+    if outcome.refused_reads:
+        print(f"Warning: the reviewer could not read {', '.join(outcome.refused_reads)}", file=sys.stderr)
+    if outcome.is_success():
+        print(f"exit 0; answer {answer_path}; log {log_path}")
+        return 0
+    else:
+        print(
+            f"{files.label} failed: Gemini gave no usable answer ({outcome.describe_failure()}); see {log_path}",
+            file=sys.stderr,
+        )
+        return FAILED_REVIEW_EXIT
+
+
+def _read_file_names(root: Path) -> str:
+    """Untracked files are listed too, since a change that adds a file would otherwise hide it from the reviewer."""
+    listed = subprocess.run(
+        ["git", "-C", str(root), "ls-files", "--cached", "--others", "--exclude-standard"],
+        stdin=subprocess.DEVNULL,
+        capture_output=True,
+        text=True,
+        encoding=ENCODING,
+        errors="replace",
+        check=False,
+    )
+
+    return listed.stdout if listed.returncode == 0 else ""
+
+
+def _add_reading_note(brief_text: str, root: Path, file_list: Path) -> str:
+    """The reviewer has no folder listing, search, or Git, and reads only absolute paths."""
+    note = (
+        f"Reading: you can read files only by absolute path, one at a time, and run no commands. The project root is "
+        f"{root}; its tracked files are listed, relative to the root, in {file_list}. Put your whole review in your "
+        "final reply."
+    )
+
+    return f"{note}\n\n{brief_text}"
 
 
 def main(argv: list[str]) -> int:
@@ -282,8 +423,8 @@ def main(argv: list[str]) -> int:
 
     try:
         check_arguments(arguments.brief, arguments.root)
-        return run_review(arguments.brief, arguments.root)
-    except (budget.RunRefusal, OSError, ValueError) as error:
+        return run_review(arguments.brief, arguments.root, arguments.reviewer)
+    except (budget.RunRefusal, gemini.GeminiRefusal, OSError, ValueError) as error:
         print(f"run-review: {describe_failure(error, REVIEW_OUTCOME)}", file=sys.stderr)
         return REFUSED_EXIT
 
@@ -293,6 +434,8 @@ def describe_failure(error: Exception, outcome: str) -> str:
     happen, such as "the review did not run"."""
     if isinstance(error, budget.RunRefusal):
         return f"Codex did not start: {error}."
+    elif isinstance(error, gemini.GeminiRefusal):
+        return f"Gemini did not start: {error}."
     elif isinstance(error, FileExistsError):
         return f"{error.filename} already exists, so {outcome}; give it a new topic."
     elif isinstance(error, FileNotFoundError):
@@ -308,6 +451,8 @@ def describe_failure(error: Exception, outcome: str) -> str:
 def describe_missing(filename: object) -> str:
     if filename == CODEX_PROGRAM:
         return "Codex is not installed"
+    elif filename == gemini.PROGRAM:
+        return "the Antigravity CLI (agy) is not installed"
     else:
         return f"{filename} was not found"
 
