@@ -13,6 +13,7 @@ command these tests cannot read fails them, so a hook cannot drop out of the com
 from __future__ import annotations
 
 import contextlib
+import datetime
 import importlib.util
 import io
 import json
@@ -32,7 +33,9 @@ from unittest import mock
 REPOSITORY_ROOT = Path(__file__).resolve().parent.parent
 SCRIPTS_DIRECTORY = REPOSITORY_ROOT / "scripts"
 SETTINGS_FILE = REPOSITORY_ROOT / "settings.json"
-SCRIPT_COMMAND = re.compile(r'^python3 "\$HOME/\.claude/scripts/([a-z_-]+\.py)"$')
+SCRIPT_COMMAND = re.compile(
+    r'^python3 -S "\$HOME/\.claude/scripts/hook-runner\.py" "\$HOME/\.claude/scripts/([a-z_-]+\.py)"$',
+)
 # Registered commands that run no hook script of this repository: the configuration pull and the compaction text.
 OTHER_COMMAND_STARTS = ("python3 -c ", "cat ")
 UNKNOWN_TOOL = "other-tool"
@@ -192,7 +195,12 @@ def write_answering_files(root: Path) -> None:
     (root / "project" / ".env").write_text("KEY=value\n", encoding="utf-8")
     for path in (root / BULLETIN_FILE, root / REPORT_FILE, checkout / "install.py", root / INSTALL_RECORD_FOLDER):
         path.parent.mkdir(parents=True, exist_ok=True)
-    (root / BULLETIN_FILE).write_text("# Bulletin\n\n- 2026-12-01 10:00 notice for every session\n", encoding="utf-8")
+    # bulletin-hook.py shows only entries dated within its last 7 days, so the fixed 2026-12-01 entry this wrote gave no
+    # answer from 2026-12-08 on.
+    (root / BULLETIN_FILE).write_text(
+        f"# Bulletin\n\n- {datetime.date.today().isoformat()} 10:00 notice for every session\n",
+        encoding="utf-8",
+    )
     (root / REPORT_FILE).write_text("# Report\n\n" + "long opening text " * 200 + "\n", encoding="utf-8")
     (checkout / "install.py").write_text(
         "import sys\nprint('Only on this computer: x')\nsys.exit(7)\n", encoding="utf-8"

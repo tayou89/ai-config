@@ -31,7 +31,9 @@ SCRIPTS_DIRECTORY = REPOSITORY_ROOT / "scripts"
 SETTINGS_FILE = REPOSITORY_ROOT / "settings.json"
 PRE_TOOL_USE = "PreToolUse"
 BLOCKING_EVENTS = frozenset({PRE_TOOL_USE, "PreSkillShellCommand"})
-SCRIPT_COMMAND = re.compile(r'^python3 "\$HOME/\.claude/scripts/([a-z_-]+\.py)"$')
+SCRIPT_COMMAND = re.compile(
+    r'^python3 -S "\$HOME/\.claude/scripts/hook-runner\.py" "\$HOME/\.claude/scripts/([a-z_-]+\.py)"$',
+)
 BLOCK = "block"
 CONTINUE = "continue"
 TOOL_CALL = {"hook_event_name": PRE_TOOL_USE, "tool_name": "Bash", "tool_input": {"command": "true"}}

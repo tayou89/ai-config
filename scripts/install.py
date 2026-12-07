@@ -181,6 +181,7 @@ EXECUTE_BITS = stat.S_IXUSR | stat.S_IXGRP | stat.S_IXOTH
 # Installed in this order, each script after the scripts it imports, so a hook that starts while an install is copying
 # finds the modules it needs at least as new as itself; tests/test_install.py keeps the order.
 RUNTIME_SCRIPTS = (
+    "hook-runner.py",
     "patch_files.py",
     "tool_protocol.py",
     "hook_failure.py",
@@ -321,6 +322,10 @@ HOOK_MATCHER_KEY = "matcher"
 HOOK_ON_FAILURE_KEY = "onFailure"
 BLOCKING_ON_FAILURE = "block"
 HOOK_SCRIPT_PATTERN = re.compile(r"/scripts/([A-Za-z0-9_.-]+\.py)\b")
+# settings.json starts each Python hook through hook-runner.py, which only loads it faster; a Codex line starts the hook
+# directly, as before the runner, since Codex trusts a line by its exact command and skips it once that changes.
+HOOK_RUNNER_PREFIX = 'python3 -S "$HOME/.claude/scripts/hook-runner.py" '
+DIRECT_HOOK_PREFIX = "python3 "
 CODEX_BLOCKING_EXIT = 2
 CODEX_FAILED_CHECK_MESSAGE = "The {check} check could not run, so Codex refuses this call; tell the user."
 LOGIN_SHELL_OPTION = "-lc"
@@ -1048,9 +1053,17 @@ def list_codex_tested_versions(coverage: Mapping[str, Any], environment: str) ->
 
 def find_hook_script(handler: object) -> str:
     """The scripts/ file a settings.json handler runs, or "" when it runs none."""
-    match = HOOK_SCRIPT_PATTERN.search(read_hook_command(handler) or "")
+    match = HOOK_SCRIPT_PATTERN.search(make_direct_command(read_hook_command(handler) or ""))
 
     return match.group(1) if match else ""
+
+
+def make_direct_command(command: str) -> str:
+    """The command starting the hook without hook-runner.py, or the command itself when it does not use the runner."""
+    if command.startswith(HOOK_RUNNER_PREFIX):
+        return DIRECT_HOOK_PREFIX + command[len(HOOK_RUNNER_PREFIX) :]
+    else:
+        return command
 
 
 def make_codex_hook(
@@ -1086,7 +1099,7 @@ def make_codex_command(
     records or gives notices in Codex answers nothing there, so its failed run stays a notice."""
     names = [name for name in script["environment"] if name in variables]
     prefix = "".join(f"{name}={shlex.quote(str(variables[name]))} " for name in names)
-    script_command = str(handler[HOOK_COMMAND_KEY]).replace(CLAUDE_HOME_COMMAND_TEXT, claude_home)
+    script_command = make_direct_command(str(handler[HOOK_COMMAND_KEY])).replace(CLAUDE_HOME_COMMAND_TEXT, claude_home)
     command = f"{prefix}{script_command} {CODEX_TOOL_ARGUMENTS}"
 
     if answers and handler.get(HOOK_ON_FAILURE_KEY) == BLOCKING_ON_FAILURE:
