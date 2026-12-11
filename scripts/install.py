@@ -503,7 +503,8 @@ UNKNOWN_VERSION = "version unknown"
 UNIGNORED_SECTION = "Paths Git should ignore in every repository but does not here"
 MANUAL_STEPS = (
     "Sign in to the Claude app and run `claude` once to sign in there too.",
-    "Sign in to the ChatGPT app and run `codex login`.",
+    "Sign in to `agy` (the Antigravity CLI), which runs outside reviews on Gemini.",
+    "With a Codex subscription, sign in to the ChatGPT app and run `codex login`; without one, Codex rests: skip it.",
     "Run `gh auth login` (HTTPS, store the credential in the system keychain).",
     "In a Claude session, run `/mcp` and authorize the plugin servers you use (for example Figma).",
     "Reinstall plugins a project enables only for itself (installed with --scope local or project).",
