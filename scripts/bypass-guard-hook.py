@@ -1570,6 +1570,7 @@ _SAFETY_SCRIPTS = frozenset(
         "commit_arguments",
         "folder_owner",
         "hook_failure",
+        "hook-runner",
         "install",
         "integration_commands",
         "integration_lock",

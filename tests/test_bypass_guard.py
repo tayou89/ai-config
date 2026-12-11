@@ -90,6 +90,7 @@ PATCH_DELETE = "*** Begin Patch\n*** Delete File: {path}\n*** End Patch"
 HOOKS_OFF = '{{"disableAllHooks": true}}'
 SIBLING_PATH_METHOD = "with_name"
 SAFETY_ENTRY_SCRIPTS = {
+    "hook-runner",
     "shell-guard-hook",
     "worktree-guard-hook",
     "bypass-guard-hook",
@@ -505,7 +506,7 @@ class SkillCommandTest(GuardTestCase):
         self.assertEqual(output[OUTPUT_KEY][DECISION_KEY], ASK)
         self.assertIn("스킬을 불러올 때", output[OUTPUT_KEY][REASON_KEY])
         self.assertEqual([record["event"] for record in records], [SKILL_COMMAND_EVENT])
-        self.assertIn('python3 "$HOME/.claude/scripts/bypass-guard-hook.py"', commands)
+        self.assertTrue(any(command.endswith('/.claude/scripts/bypass-guard-hook.py"') for command in commands))
 
 
 class JudgmentRecordTest(GuardTestCase):

@@ -138,17 +138,17 @@
           },
           {
             "type": "command",
-            "command": "python3 \"$HOME/.claude/scripts/config-sync-hook.py\"",
+            "command": "python3 -S \"$HOME/.claude/scripts/hook-runner.py\" \"$HOME/.claude/scripts/config-sync-hook.py\"",
             "timeout": 30
           },
           {
             "type": "command",
-            "command": "python3 \"$HOME/.claude/scripts/project-goal-hook.py\"",
+            "command": "python3 -S \"$HOME/.claude/scripts/hook-runner.py\" \"$HOME/.claude/scripts/project-goal-hook.py\"",
             "timeout": 10
           },
           {
             "type": "command",
-            "command": "python3 \"$HOME/.claude/scripts/worktree-guard-hook.py\"",
+            "command": "python3 -S \"$HOME/.claude/scripts/hook-runner.py\" \"$HOME/.claude/scripts/worktree-guard-hook.py\"",
             "timeout": 10
           }
         ]
@@ -158,12 +158,12 @@
         "hooks": [
           {
             "type": "command",
-            "command": "python3 \"$HOME/.claude/scripts/reply-language-hook.py\"",
+            "command": "python3 -S \"$HOME/.claude/scripts/hook-runner.py\" \"$HOME/.claude/scripts/reply-language-hook.py\"",
             "timeout": 10
           },
           {
             "type": "command",
-            "command": "python3 \"$HOME/.claude/scripts/main-session-hook.py\"",
+            "command": "python3 -S \"$HOME/.claude/scripts/hook-runner.py\" \"$HOME/.claude/scripts/main-session-hook.py\"",
             "timeout": 10
           }
         ]
@@ -175,7 +175,7 @@
         "hooks": [
           {
             "type": "command",
-            "command": "python3 \"$HOME/.claude/scripts/session-writes-hook.py\"",
+            "command": "python3 -S \"$HOME/.claude/scripts/hook-runner.py\" \"$HOME/.claude/scripts/session-writes-hook.py\"",
             "timeout": 30,
             "onFailure": "continue"
           }
@@ -186,7 +186,7 @@
         "hooks": [
           {
             "type": "command",
-            "command": "python3 \"$HOME/.claude/scripts/shell-guard-hook.py\"",
+            "command": "python3 -S \"$HOME/.claude/scripts/hook-runner.py\" \"$HOME/.claude/scripts/shell-guard-hook.py\"",
             "timeout": 30,
             "onFailure": "block"
           }
@@ -197,7 +197,7 @@
         "hooks": [
           {
             "type": "command",
-            "command": "python3 \"$HOME/.claude/scripts/secret-read-guard-hook.py\"",
+            "command": "python3 -S \"$HOME/.claude/scripts/hook-runner.py\" \"$HOME/.claude/scripts/secret-read-guard-hook.py\"",
             "timeout": 30,
             "onFailure": "block"
           }
@@ -208,7 +208,7 @@
         "hooks": [
           {
             "type": "command",
-            "command": "python3 \"$HOME/.claude/scripts/bypass-guard-hook.py\"",
+            "command": "python3 -S \"$HOME/.claude/scripts/hook-runner.py\" \"$HOME/.claude/scripts/bypass-guard-hook.py\"",
             "timeout": 30,
             "onFailure": "continue"
           }
@@ -219,7 +219,7 @@
         "hooks": [
           {
             "type": "command",
-            "command": "python3 \"$HOME/.claude/scripts/skill-gate-hook.py\"",
+            "command": "python3 -S \"$HOME/.claude/scripts/hook-runner.py\" \"$HOME/.claude/scripts/skill-gate-hook.py\"",
             "timeout": 30,
             "onFailure": "continue"
           }
@@ -230,7 +230,7 @@
         "hooks": [
           {
             "type": "command",
-            "command": "python3 \"$HOME/.claude/scripts/notes-place-hook.py\"",
+            "command": "python3 -S \"$HOME/.claude/scripts/hook-runner.py\" \"$HOME/.claude/scripts/notes-place-hook.py\"",
             "timeout": 30,
             "onFailure": "block"
           }
@@ -241,7 +241,7 @@
         "hooks": [
           {
             "type": "command",
-            "command": "python3 \"$HOME/.claude/scripts/worktree-guard-hook.py\"",
+            "command": "python3 -S \"$HOME/.claude/scripts/hook-runner.py\" \"$HOME/.claude/scripts/worktree-guard-hook.py\"",
             "timeout": 30,
             "onFailure": "block"
           }
@@ -252,7 +252,7 @@
         "hooks": [
           {
             "type": "command",
-            "command": "python3 \"$HOME/.claude/scripts/plan-reminder-hook.py\"",
+            "command": "python3 -S \"$HOME/.claude/scripts/hook-runner.py\" \"$HOME/.claude/scripts/plan-reminder-hook.py\"",
             "timeout": 10,
             "onFailure": "continue"
           }
@@ -263,13 +263,13 @@
         "hooks": [
           {
             "type": "command",
-            "command": "python3 \"$HOME/.claude/scripts/reply-language-hook.py\"",
+            "command": "python3 -S \"$HOME/.claude/scripts/hook-runner.py\" \"$HOME/.claude/scripts/reply-language-hook.py\"",
             "timeout": 10,
             "onFailure": "continue"
           },
           {
             "type": "command",
-            "command": "python3 \"$HOME/.claude/scripts/plain-words-hook.py\"",
+            "command": "python3 -S \"$HOME/.claude/scripts/hook-runner.py\" \"$HOME/.claude/scripts/plain-words-hook.py\"",
             "timeout": 10,
             "onFailure": "continue"
           }
@@ -280,7 +280,7 @@
         "hooks": [
           {
             "type": "command",
-            "command": "python3 \"$HOME/.claude/scripts/start-session-hook.py\"",
+            "command": "python3 -S \"$HOME/.claude/scripts/hook-runner.py\" \"$HOME/.claude/scripts/start-session-hook.py\"",
             "timeout": 10,
             "onFailure": "block"
           }
@@ -291,13 +291,13 @@
         "hooks": [
           {
             "type": "command",
-            "command": "python3 \"$HOME/.claude/scripts/back-reference-hook.py\"",
+            "command": "python3 -S \"$HOME/.claude/scripts/hook-runner.py\" \"$HOME/.claude/scripts/back-reference-hook.py\"",
             "timeout": 10,
             "onFailure": "continue"
           },
           {
             "type": "command",
-            "command": "python3 \"$HOME/.claude/scripts/question-log-hook.py\"",
+            "command": "python3 -S \"$HOME/.claude/scripts/hook-runner.py\" \"$HOME/.claude/scripts/question-log-hook.py\"",
             "timeout": 10,
             "onFailure": "continue"
           }
@@ -308,13 +308,13 @@
         "hooks": [
           {
             "type": "command",
-            "command": "python3 \"$HOME/.claude/scripts/recommendation-change-hook.py\"",
+            "command": "python3 -S \"$HOME/.claude/scripts/hook-runner.py\" \"$HOME/.claude/scripts/recommendation-change-hook.py\"",
             "timeout": 10,
             "onFailure": "continue"
           },
           {
             "type": "command",
-            "command": "python3 \"$HOME/.claude/scripts/user-step-hook.py\"",
+            "command": "python3 -S \"$HOME/.claude/scripts/hook-runner.py\" \"$HOME/.claude/scripts/user-step-hook.py\"",
             "timeout": 10,
             "onFailure": "continue"
           }
@@ -325,7 +325,7 @@
         "hooks": [
           {
             "type": "command",
-            "command": "python3 \"$HOME/.claude/scripts/sub-session-question-hook.py\"",
+            "command": "python3 -S \"$HOME/.claude/scripts/hook-runner.py\" \"$HOME/.claude/scripts/sub-session-question-hook.py\"",
             "timeout": 10,
             "onFailure": "continue"
           }
@@ -336,7 +336,7 @@
         "hooks": [
           {
             "type": "command",
-            "command": "python3 \"$HOME/.claude/scripts/main-session-hook.py\"",
+            "command": "python3 -S \"$HOME/.claude/scripts/hook-runner.py\" \"$HOME/.claude/scripts/main-session-hook.py\"",
             "timeout": 10,
             "onFailure": "continue"
           }
@@ -347,7 +347,7 @@
         "hooks": [
           {
             "type": "command",
-            "command": "python3 \"$HOME/.claude/scripts/session-notes-hook.py\"",
+            "command": "python3 -S \"$HOME/.claude/scripts/hook-runner.py\" \"$HOME/.claude/scripts/session-notes-hook.py\"",
             "timeout": 60,
             "onFailure": "block"
           }
@@ -360,42 +360,42 @@
         "hooks": [
           {
             "type": "command",
-            "command": "python3 \"$HOME/.claude/scripts/question-log-hook.py\"",
+            "command": "python3 -S \"$HOME/.claude/scripts/hook-runner.py\" \"$HOME/.claude/scripts/question-log-hook.py\"",
             "timeout": 10
           },
           {
             "type": "command",
-            "command": "python3 \"$HOME/.claude/scripts/back-reference-hook.py\"",
+            "command": "python3 -S \"$HOME/.claude/scripts/hook-runner.py\" \"$HOME/.claude/scripts/back-reference-hook.py\"",
             "timeout": 10
           },
           {
             "type": "command",
-            "command": "python3 \"$HOME/.claude/scripts/recommendation-change-hook.py\"",
+            "command": "python3 -S \"$HOME/.claude/scripts/hook-runner.py\" \"$HOME/.claude/scripts/recommendation-change-hook.py\"",
             "timeout": 10
           },
           {
             "type": "command",
-            "command": "python3 \"$HOME/.claude/scripts/user-step-hook.py\"",
+            "command": "python3 -S \"$HOME/.claude/scripts/hook-runner.py\" \"$HOME/.claude/scripts/user-step-hook.py\"",
             "timeout": 10
           },
           {
             "type": "command",
-            "command": "python3 \"$HOME/.claude/scripts/plain-words-hook.py\"",
+            "command": "python3 -S \"$HOME/.claude/scripts/hook-runner.py\" \"$HOME/.claude/scripts/plain-words-hook.py\"",
             "timeout": 10
           },
           {
             "type": "command",
-            "command": "python3 \"$HOME/.claude/scripts/reply-language-hook.py\"",
+            "command": "python3 -S \"$HOME/.claude/scripts/hook-runner.py\" \"$HOME/.claude/scripts/reply-language-hook.py\"",
             "timeout": 10
           },
           {
             "type": "command",
-            "command": "python3 \"$HOME/.claude/scripts/sub-session-question-hook.py\"",
+            "command": "python3 -S \"$HOME/.claude/scripts/hook-runner.py\" \"$HOME/.claude/scripts/sub-session-question-hook.py\"",
             "timeout": 10
           },
           {
             "type": "command",
-            "command": "python3 \"$HOME/.claude/scripts/session-notes-hook.py\"",
+            "command": "python3 -S \"$HOME/.claude/scripts/hook-runner.py\" \"$HOME/.claude/scripts/session-notes-hook.py\"",
             "timeout": 60
           }
         ]
@@ -407,7 +407,7 @@
         "hooks": [
           {
             "type": "command",
-            "command": "python3 \"$HOME/.claude/scripts/secret-read-guard-hook.py\"",
+            "command": "python3 -S \"$HOME/.claude/scripts/hook-runner.py\" \"$HOME/.claude/scripts/secret-read-guard-hook.py\"",
             "timeout": 30,
             "onFailure": "block"
           }
@@ -418,7 +418,7 @@
         "hooks": [
           {
             "type": "command",
-            "command": "python3 \"$HOME/.claude/scripts/bypass-guard-hook.py\"",
+            "command": "python3 -S \"$HOME/.claude/scripts/hook-runner.py\" \"$HOME/.claude/scripts/bypass-guard-hook.py\"",
             "timeout": 30,
             "onFailure": "continue"
           }
@@ -431,7 +431,7 @@
         "hooks": [
           {
             "type": "command",
-            "command": "python3 \"$HOME/.claude/scripts/secret-read-guard-hook.py\"",
+            "command": "python3 -S \"$HOME/.claude/scripts/hook-runner.py\" \"$HOME/.claude/scripts/secret-read-guard-hook.py\"",
             "timeout": 10
           }
         ]
@@ -441,7 +441,7 @@
         "hooks": [
           {
             "type": "command",
-            "command": "python3 \"$HOME/.claude/scripts/question-log-hook.py\"",
+            "command": "python3 -S \"$HOME/.claude/scripts/hook-runner.py\" \"$HOME/.claude/scripts/question-log-hook.py\"",
             "timeout": 10
           }
         ]
@@ -451,7 +451,7 @@
         "hooks": [
           {
             "type": "command",
-            "command": "python3 \"$HOME/.claude/scripts/plain-words-hook.py\"",
+            "command": "python3 -S \"$HOME/.claude/scripts/hook-runner.py\" \"$HOME/.claude/scripts/plain-words-hook.py\"",
             "timeout": 10
           }
         ]
@@ -461,7 +461,7 @@
         "hooks": [
           {
             "type": "command",
-            "command": "python3 \"$HOME/.claude/scripts/session-writes-hook.py\"",
+            "command": "python3 -S \"$HOME/.claude/scripts/hook-runner.py\" \"$HOME/.claude/scripts/session-writes-hook.py\"",
             "timeout": 30
           }
         ]
@@ -471,7 +471,7 @@
         "hooks": [
           {
             "type": "command",
-            "command": "python3 \"$HOME/.claude/scripts/worktree-guard-hook.py\"",
+            "command": "python3 -S \"$HOME/.claude/scripts/hook-runner.py\" \"$HOME/.claude/scripts/worktree-guard-hook.py\"",
             "timeout": 30
           }
         ]
@@ -481,7 +481,7 @@
         "hooks": [
           {
             "type": "command",
-            "command": "python3 \"$HOME/.claude/scripts/skill-gate-hook.py\"",
+            "command": "python3 -S \"$HOME/.claude/scripts/hook-runner.py\" \"$HOME/.claude/scripts/skill-gate-hook.py\"",
             "timeout": 10
           }
         ]
@@ -491,7 +491,7 @@
         "hooks": [
           {
             "type": "command",
-            "command": "python3 \"$HOME/.claude/scripts/report-check-hook.py\"",
+            "command": "python3 -S \"$HOME/.claude/scripts/hook-runner.py\" \"$HOME/.claude/scripts/report-check-hook.py\"",
             "timeout": 10
           }
         ]
@@ -501,7 +501,7 @@
         "hooks": [
           {
             "type": "command",
-            "command": "python3 \"$HOME/.claude/scripts/reply-language-hook.py\"",
+            "command": "python3 -S \"$HOME/.claude/scripts/hook-runner.py\" \"$HOME/.claude/scripts/reply-language-hook.py\"",
             "timeout": 10
           }
         ]
@@ -513,17 +513,17 @@
         "hooks": [
           {
             "type": "command",
-            "command": "python3 \"$HOME/.claude/scripts/question-log-hook.py\"",
+            "command": "python3 -S \"$HOME/.claude/scripts/hook-runner.py\" \"$HOME/.claude/scripts/question-log-hook.py\"",
             "timeout": 10
           },
           {
             "type": "command",
-            "command": "python3 \"$HOME/.claude/scripts/bulletin-hook.py\"",
+            "command": "python3 -S \"$HOME/.claude/scripts/hook-runner.py\" \"$HOME/.claude/scripts/bulletin-hook.py\"",
             "timeout": 10
           },
           {
             "type": "command",
-            "command": "python3 \"$HOME/.claude/scripts/main-session-hook.py\"",
+            "command": "python3 -S \"$HOME/.claude/scripts/hook-runner.py\" \"$HOME/.claude/scripts/main-session-hook.py\"",
             "timeout": 10
           }
         ]
@@ -535,7 +535,7 @@
         "hooks": [
           {
             "type": "command",
-            "command": "python3 \"$HOME/.claude/scripts/skill-gate-hook.py\"",
+            "command": "python3 -S \"$HOME/.claude/scripts/hook-runner.py\" \"$HOME/.claude/scripts/skill-gate-hook.py\"",
             "timeout": 10
           }
         ]
@@ -547,7 +547,7 @@
         "hooks": [
           {
             "type": "command",
-            "command": "python3 \"$HOME/.claude/scripts/skill-gate-hook.py\"",
+            "command": "python3 -S \"$HOME/.claude/scripts/hook-runner.py\" \"$HOME/.claude/scripts/skill-gate-hook.py\"",
             "timeout": 10
           },
           {
@@ -564,7 +564,7 @@
         "hooks": [
           {
             "type": "command",
-            "command": "python3 \"$HOME/.claude/scripts/session-writes-hook.py\"",
+            "command": "python3 -S \"$HOME/.claude/scripts/hook-runner.py\" \"$HOME/.claude/scripts/session-writes-hook.py\"",
             "timeout": 30
           }
         ]
