@@ -47,6 +47,9 @@ CODEX_MACOS = "codex-macos"
 CODEX_LINUX = "codex-linux"
 CODEX_VERSION = "0.163.0"
 CLAUDE_CODE_LINE = "Claude Code (installed "
+CODEX_LINE = "Codex CLI (installed "
+ANTIGRAVITY_LINE = "Antigravity CLI (installed "
+INSTALLED_TOOL_COUNT = 3
 PRE_TOOL_USE = "PreToolUse"
 DEFAULT_ON_FAILURE = "default"
 FAILURE_POLICY_PATTERN = re.compile(r"FailurePolicy\.(\w+)\(")
@@ -552,16 +555,19 @@ class ReportTest(unittest.TestCase):
         entries = make_installer(install.SYSTEM_LINUX).list_hook_coverage()
         summaries = [summary for summary, _ in entries]
 
-        self.assertEqual(len(summaries), 2)
-        self.assertTrue(summaries[0].startswith(CLAUDE_CODE_LINE), summaries)
-        self.assertTrue(summaries[1].startswith(f"Codex CLI (installed {CODEX_VERSION}; {CODEX_LINUX}): applied 0,"))
-        self.assertTrue(summaries[1].endswith("; tested as: not tested yet"), summaries)
+        codex = next(summary for summary in summaries if summary.startswith(CODEX_LINE))
+
+        self.assertEqual(len(summaries), INSTALLED_TOOL_COUNT)
+        self.assertTrue(any(summary.startswith(CLAUDE_CODE_LINE) for summary in summaries), summaries)
+        self.assertTrue(any(summary.startswith(ANTIGRAVITY_LINE) for summary in summaries), summaries)
+        self.assertTrue(codex.startswith(f"{CODEX_LINE}{CODEX_VERSION}; {CODEX_LINUX}): applied 0,"), summaries)
+        self.assertTrue(codex.endswith("; tested as: not tested yet"), summaries)
 
     def test_a_system_no_environment_covers_still_gets_a_line_with_every_check_missing(self) -> None:
         entries = make_installer(install.SYSTEM_WINDOWS).list_hook_coverage()
         summaries = [summary for summary, _ in entries]
 
-        self.assertEqual(len(summaries), 2)
+        self.assertEqual(len(summaries), INSTALLED_TOOL_COUNT)
         for summary in summaries:
             with self.subTest(summary=summary):
                 self.assertIn(install.UNLISTED_SYSTEM_PLACE.format(system=install.SYSTEM_WINDOWS), summary)
@@ -577,7 +583,7 @@ class ReportTest(unittest.TestCase):
     def test_a_version_that_cannot_be_read_leaves_the_line(self) -> None:
         summaries = [summary for summary, _ in make_installer(install.SYSTEM_MACOS, fail_version).list_hook_coverage()]
 
-        self.assertEqual(len(summaries), 2)
+        self.assertEqual(len(summaries), INSTALLED_TOOL_COUNT)
         self.assertTrue(all(f"installed {install.UNKNOWN_VERSION};" in summary for summary in summaries), summaries)
 
     def test_a_table_that_cannot_be_read_becomes_a_line_instead_of_an_error(self) -> None:
@@ -597,8 +603,8 @@ class ReportTest(unittest.TestCase):
         with mock.patch.object(install, "load_json", return_value=broken):
             summaries = [summary for summary, _ in installer.list_hook_coverage()]
 
-        self.assertTrue(summaries[0].startswith(CLAUDE_CODE_LINE), summaries)
-        self.assertTrue(summaries[1].startswith(f"{CODEX}: {install.COVERAGE_UNREADABLE}"), summaries)
+        self.assertTrue(any(summary.startswith(CLAUDE_CODE_LINE) for summary in summaries), summaries)
+        self.assertTrue(any(summary.startswith(f"{CODEX}: {install.COVERAGE_UNREADABLE}") for summary in summaries))
 
 
 if __name__ == "__main__":

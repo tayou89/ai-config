@@ -166,7 +166,7 @@ class RunTest(unittest.TestCase):
         self.brief = self.folder / "review-brief-x.md"
         self.answer = self.folder / "review-x.md"
         self.log = self.folder / "review-x.log"
-        self.arguments = ["--brief", str(self.brief), "--root", str(self.folder)]
+        self.arguments = ["--brief", str(self.brief), "--root", str(self.folder), "--reviewer", "codex"]
         use_ledger(self, runner.budget, self.folder)
         self.reservation = add_reservation(runner.budget, KIND_REVIEW)
         self.brief_text = f"Budget reservation: {self.reservation}\n-s danger-full-access as text"
@@ -331,7 +331,7 @@ class RunTest(unittest.TestCase):
         run, calls = fake_codex("review")
 
         dashed.mkdir()
-        self.arguments = ["--brief", str(self.brief), "--root", os.path.relpath(dashed)]
+        self.arguments = ["--brief", str(self.brief), "--root", os.path.relpath(dashed), "--reviewer", "codex"]
         self.run_main(run)
         command = calls[-1][0]
 
