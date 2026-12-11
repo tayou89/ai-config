@@ -76,6 +76,25 @@ SOURCE = _read_register()
 SHARED_READER = _script(SOURCE, "SHARED_READER")
 HISTORY = f"{SHARED_READER}\n\n{_script(SOURCE, 'HISTORY_READER')}"
 CODEX = f"{SHARED_READER}\n\n{_script(SOURCE, 'CODEX_READER')}"
+GEMINI = f"{SHARED_READER}\n\n{_script(SOURCE, 'GEMINI_JOIN')}"
+GEMINI_NAME = _shared_name(SOURCE, "gemini")
+# Stands in for the outside review's reader: the limits a test wrote, else none.
+GEMINI_STUB = """import json
+import os
+import types
+
+
+def read_limits():
+    try:
+        with open(os.path.expanduser("~/limits.json"), encoding="utf-8") as file:
+            loaded = json.load(file)
+    except OSError:
+        return None
+    if loaded == "raise":
+        raise RuntimeError("agy changed its output")
+    else:
+        return types.SimpleNamespace(**loaded)
+"""
 BUSY = _busy_code(SOURCE)
 CODEX_LOCAL_NAME = _shared_name(SOURCE, "codexLocal")
 # The name the band read Codex under before older bands had to be kept apart.
@@ -555,6 +574,59 @@ class SharedReaderTest(unittest.TestCase):
             file.write('{"type":"event_msg","payload":{"type":"irrelevant"}\n')
         self._event(path, "task_complete")
         self.assertEqual(self._read_codex()["records"][0]["state"], "done")
+
+
+class GeminiReaderTest(unittest.TestCase):
+    def setUp(self) -> None:
+        self._home_folder = tempfile.TemporaryDirectory()
+        self._home = self._home_folder.name
+        self._path = os.path.join(self._home, "shared", f"{GEMINI_NAME}.json")
+
+    def tearDown(self) -> None:
+        self._home_folder.cleanup()
+
+    def _install_reader(self) -> None:
+        folder = os.path.join(self._home, ".claude", "skills", "outside-review")
+
+        os.makedirs(folder)
+        with open(os.path.join(folder, "gemini_review.py"), "w", encoding="utf-8") as file:
+            file.write(GEMINI_STUB)
+
+    def _read(self) -> dict[str, Any]:
+        argv = [PYTHON, "-I", "-c", GEMINI, self._path, "", NOW_ONLY, LIMIT_SECONDS]
+        ran = subprocess.run(argv, env={"HOME": self._home}, capture_output=True, text=True, check=False)
+
+        self.assertEqual(ran.returncode, 0, ran.stderr)
+        return json.loads(ran.stdout)["output"]
+
+    def test_remaining_shares_become_used_shares_and_a_missing_reset_is_left_out(self) -> None:
+        limits = {
+            "five_hour_percent": 92,
+            "five_hour_reset": "",
+            "weekly_percent": 100,
+            "weekly_reset": "2026-12-14T09:41:50Z",
+        }
+
+        self._install_reader()
+        with open(os.path.join(self._home, "limits.json"), "w", encoding="utf-8") as file:
+            json.dump(limits, file)
+        self.assertEqual(
+            self._read(),
+            {
+                "limits": [
+                    {"kind": "five_hour", "percentUsed": 8},
+                    {"kind": "seven_day", "percentUsed": 0, "resetsAt": "2026-12-14T09:41:50Z"},
+                ]
+            },
+        )
+
+    def test_an_unread_usage_a_failing_reader_or_a_missing_one_reads_as_an_error(self) -> None:
+        self.assertEqual(self._read(), {"error": "Gemini's limits could not be read"})
+        self._install_reader()
+        self.assertEqual(self._read(), {"error": "Gemini's limits could not be read"})
+        with open(os.path.join(self._home, "limits.json"), "w", encoding="utf-8") as file:
+            json.dump("raise", file)
+        self.assertEqual(self._read(), {"error": "Gemini's limits could not be read"})
 
 
 if __name__ == "__main__":

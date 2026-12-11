@@ -154,6 +154,8 @@ CODEX_SETTINGS_PATH = CODEX_SOURCE_DIRECTORY / "settings.json"
 CLAUDE_INSTRUCTION_FILE = "CLAUDE.md"
 CODEX_INSTRUCTION_FILE = "AGENTS.md"
 CODEX_INSTRUCTION_SOURCE = CODEX_SOURCE_DIRECTORY / "global-instructions.md"
+GEMINI_SOURCE_DIRECTORY = REPOSITORY_ROOT / "gemini"
+GEMINI_HOME_NAME = ".gemini"
 SETTINGS_FILE = "settings.json"
 STATUS_LINE_FILE = "statusline-command.sh"
 CODEX_CONFIG_FILE = "config.toml"
@@ -502,7 +504,8 @@ UNKNOWN_VERSION = "version unknown"
 UNIGNORED_SECTION = "Paths Git should ignore in every repository but does not here"
 MANUAL_STEPS = (
     "Sign in to the Claude app and run `claude` once to sign in there too.",
-    "Sign in to the ChatGPT app and run `codex login`.",
+    "Sign in to `agy` (the Antigravity CLI), which runs outside reviews on Gemini.",
+    "With a Codex subscription, sign in to the ChatGPT app and run `codex login`; without one, Codex rests: skip it.",
     "Run `gh auth login` (HTTPS, store the credential in the system keychain).",
     "In a Claude session, run `/mcp` and authorize the plugin servers you use (for example Figma).",
     "Reinstall plugins a project enables only for itself (installed with --scope local or project).",
@@ -2424,6 +2427,7 @@ class Installer:
         self._install_instruction_files()
         self._install_claude_files()
         self._install_codex_files()
+        self._install_gemini_files()
         self._install_claude_plugins()
         self._install_codex_plugins()
         self._link_ego_skill()
@@ -2438,6 +2442,7 @@ class Installer:
         self._install_instruction_files()
         self._install_claude_files()
         self._install_codex_files()
+        self._install_gemini_files()
         self._link_ego_skill()
         self._find_local_only()
         return {
@@ -2749,6 +2754,14 @@ class Installer:
             self._sync_directory(skill, codex_home / SKILLS_DIRECTORY / skill.name, codex_home, ())
         self._install_codex_config()
         self._install_codex_hooks()
+
+    def _install_gemini_files(self) -> None:
+        """The Antigravity CLI's files, such as the read-only reviewer agent the outside review runs as; files of the
+        user's own there are left alone."""
+        gemini_home = self._platform.home / GEMINI_HOME_NAME
+
+        for source in iterate_files(GEMINI_SOURCE_DIRECTORY):
+            self._sync_file(source, gemini_home / source.relative_to(GEMINI_SOURCE_DIRECTORY), gemini_home)
 
     def _install_codex_hooks(self) -> None:
         """Put our lines in Codex's hooks.json, or take them out with --remove-codex-hooks, and list what keeps them

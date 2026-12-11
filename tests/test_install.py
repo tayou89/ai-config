@@ -1253,6 +1253,23 @@ class InstallerTest(unittest.TestCase):
             list_check_sections(self._platform, self._commands)
         self.assertEqual(fast_forward.call_count, 1)
 
+    def test_gemini_reviewer_agent_is_installed_and_the_user_files_beside_it_stay(self):
+        agents = self._platform.home / ".gemini" / "config" / "agents"
+        own_agent = agents / "my-agent.md"
+
+        agents.mkdir(parents=True)
+        own_agent.write_text("mine", encoding="utf-8")
+        self._run_installer(apply=True)
+        installed = agents / "outside-reviewer.md"
+        source = install.GEMINI_SOURCE_DIRECTORY / "config" / "agents" / "outside-reviewer.md"
+
+        self.assertEqual(installed.read_text(encoding="utf-8"), source.read_text(encoding="utf-8"))
+        self.assertEqual(own_agent.read_text(encoding="utf-8"), "mine")
+        installed.write_text("changed", encoding="utf-8")
+        not_installed = list_check_sections(self._platform, self._commands)[install.NOT_INSTALLED_SECTION]
+
+        self.assertTrue(any("outside-reviewer.md" in line for line in not_installed))
+
     def test_dry_run_writes_nothing(self):
         installer = self._run_installer(apply=False)
 

@@ -44,6 +44,21 @@
         "live"
       ],
       "tested_as": "not tested yet"
+    },
+    "antigravity-cli": {
+      "tool": "agy",
+      "name": "Antigravity CLI",
+      "systems": [
+        "Darwin",
+        "Linux"
+      ],
+      "launch": "outside reviews started through skills/outside-review/run-review.py",
+      "tested": false,
+      "reason": "Used only as the read-only outside reviewer (decision 2026-12-07); the install gives it none of these checks, and its reviewer agent can only read files.",
+      "evidence_kinds": [
+        "live"
+      ],
+      "tested_as": "not tested yet"
     }
   },
   "restrictions": {
@@ -88,6 +103,25 @@
         "kind": "observed",
         "how": "gh api repos/tayou89/ai-config/rules/branches/main",
         "date": "2026-12-01"
+      }
+    },
+    "gemini-review-read-only": {
+      "tools": [
+        "agy"
+      ],
+      "summary": "Reviews started through skills/outside-review/run-review.py run Gemini as the outside-reviewer agent, whose only tool reads files, with rules refusing writes, web, and MCP, and refusing reads of the credential stores, the Antigravity and Codex folders, Git folders, unused personal folders, and the secret-looking files in the folders the review is given; it refuses to start when that agent is missing or widened.",
+      "limits": "file changes, commands, web access, and reading the listed secrets during those reviews",
+      "remains": "reading any other file, such as a secret the scan does not recognize, one created after the run starts, or one in a folder the brief does not name; and everything an Antigravity session started by hand does, since the decision that Gemini runs only reviews (2026-12-07) is a rule Claude sessions follow, not a limit inside Antigravity",
+      "check": {
+        "kind": "suite",
+        "tests": [
+          "tests/test_gemini_review.py::CommandTest.test_settings_refuse_writes_web_and_the_given_paths",
+          "tests/test_gemini_review.py::CommandTest.test_reviewer_agent_has_only_the_read_tool",
+          "tests/test_gemini_review.py::DeniedPathsTest.test_untracked_staged_and_git_folder_are_denied_and_clean_tracked_files_are_not",
+          "tests/test_gemini_review.py::DeniedPathsTest.test_a_link_to_a_secret_and_a_linked_root_deny_both_forms",
+          "tests/test_gemini_review.py::DeniedPathsTest.test_personal_folders_are_denied_except_the_way_to_the_review",
+          "tests/test_gemini_review.py::AgentTest.test_a_missing_linked_or_widened_agent_refuses"
+        ]
       }
     }
   },
@@ -610,6 +644,11 @@
           "codex-review-read-only",
           "ai-config-commit-check",
           "ai-config-main-rules"
+        ],
+        "agy": [
+          "gemini-review-read-only",
+          "ai-config-commit-check",
+          "ai-config-main-rules"
         ]
       },
       "rows": [
@@ -701,6 +740,10 @@
         "codex": [
           "codex-review-read-only",
           "ai-config-main-rules"
+        ],
+        "agy": [
+          "gemini-review-read-only",
+          "ai-config-main-rules"
         ]
       },
       "rows": [
@@ -789,6 +832,9 @@
       "restrictions": {
         "codex": [
           "codex-review-read-only"
+        ],
+        "agy": [
+          "gemini-review-read-only"
         ]
       },
       "rows": [
@@ -822,6 +868,9 @@
       "restrictions": {
         "codex": [
           "codex-review-read-only"
+        ],
+        "agy": [
+          "gemini-review-read-only"
         ]
       },
       "rows": [
@@ -850,7 +899,10 @@
       "action": "block",
       "summary": "Refuses a call that would show a secret file's content: file tools, search, shell commands, and connector inputs naming such a file.",
       "restrictions": {
-        "codex": []
+        "codex": [],
+        "agy": [
+          "gemini-review-read-only"
+        ]
       },
       "rows": [
         {
@@ -939,6 +991,9 @@
       "restrictions": {
         "codex": [
           "codex-review-read-only"
+        ],
+        "agy": [
+          "gemini-review-read-only"
         ]
       },
       "rows": [
@@ -1106,7 +1161,10 @@
       "action": "mask",
       "summary": "Replaces secret values in a tool's result before the conversation record keeps it.",
       "restrictions": {
-        "codex": []
+        "codex": [],
+        "agy": [
+          "gemini-review-read-only"
+        ]
       },
       "rows": [
         {
@@ -1137,6 +1195,9 @@
       "restrictions": {
         "codex": [
           "codex-review-read-only"
+        ],
+        "agy": [
+          "gemini-review-read-only"
         ]
       },
       "rows": [
@@ -1265,6 +1326,9 @@
       "restrictions": {
         "codex": [
           "codex-review-read-only"
+        ],
+        "agy": [
+          "gemini-review-read-only"
         ]
       },
       "rows": [
@@ -1297,6 +1361,9 @@
       "restrictions": {
         "codex": [
           "codex-review-read-only"
+        ],
+        "agy": [
+          "gemini-review-read-only"
         ]
       },
       "rows": [
@@ -1329,6 +1396,9 @@
       "restrictions": {
         "codex": [
           "codex-review-read-only"
+        ],
+        "agy": [
+          "gemini-review-read-only"
         ]
       },
       "rows": [
@@ -1360,6 +1430,9 @@
       "restrictions": {
         "codex": [
           "codex-review-read-only"
+        ],
+        "agy": [
+          "gemini-review-read-only"
         ]
       },
       "rows": [
@@ -1391,6 +1464,9 @@
       "restrictions": {
         "codex": [
           "codex-review-read-only"
+        ],
+        "agy": [
+          "gemini-review-read-only"
         ]
       },
       "rows": [
@@ -1419,7 +1495,10 @@
       "action": "block",
       "summary": "In a session that loaded the screen design skill, refuses a question with two or more choices until each option was recorded as shown or as not about a screen.",
       "restrictions": {
-        "codex": []
+        "codex": [],
+        "agy": [
+          "gemini-review-read-only"
+        ]
       },
       "rows": [
         {
@@ -1448,7 +1527,10 @@
       "action": "record",
       "summary": "Records what it would ask or refuse, in every permission mode, without the command text; it answers nothing while it is not enforcing.",
       "restrictions": {
-        "codex": []
+        "codex": [],
+        "agy": [
+          "gemini-review-read-only"
+        ]
       },
       "rows": [
         {
@@ -1525,6 +1607,9 @@
       "restrictions": {
         "codex": [
           "codex-review-read-only"
+        ],
+        "agy": [
+          "gemini-review-read-only"
         ]
       },
       "rows": [
@@ -1553,7 +1638,10 @@
       "action": "answer-check",
       "summary": "Continues the turn once when the closing message is not in the reply language.",
       "restrictions": {
-        "codex": []
+        "codex": [],
+        "agy": [
+          "gemini-review-read-only"
+        ]
       },
       "rows": [
         {
@@ -1612,7 +1700,12 @@
           "status": "not-applicable",
           "reason": "The task list, next-step box, question dialog, file caption, and session title tools exist only in the Claude desktop app."
         }
-      ]
+      ],
+      "restrictions": {
+        "agy": [
+          "gemini-review-read-only"
+        ]
+      }
     },
     {
       "id": "reply-language.reminders",
@@ -1620,7 +1713,10 @@
       "action": "notice",
       "summary": "Reminds the model when prose between tool calls was in another language, and after a compaction.",
       "restrictions": {
-        "codex": []
+        "codex": [],
+        "agy": [
+          "gemini-review-read-only"
+        ]
       },
       "rows": [
         {
@@ -1649,7 +1745,10 @@
       "action": "answer-check",
       "summary": "Checks plain words in decision questions and continues a closing message that asks a decision without the past-answers search.",
       "restrictions": {
-        "codex": []
+        "codex": [],
+        "agy": [
+          "gemini-review-read-only"
+        ]
       },
       "rows": [
         {
@@ -1695,7 +1794,12 @@
           "status": "not-applicable",
           "reason": "Starting a session with mcp__ccd_session__start_session exists only in the Claude desktop app."
         }
-      ]
+      ],
+      "restrictions": {
+        "agy": [
+          "gemini-review-read-only"
+        ]
+      }
     },
     {
       "id": "back-reference.closing",
@@ -1703,7 +1807,10 @@
       "action": "answer-check",
       "summary": "Sends back a question that points elsewhere in the chat instead of showing it.",
       "restrictions": {
-        "codex": []
+        "codex": [],
+        "agy": [
+          "gemini-review-read-only"
+        ]
       },
       "rows": [
         {
@@ -1731,7 +1838,10 @@
       "action": "record",
       "summary": "Records questions asked and their answers for the past-answers search.",
       "restrictions": {
-        "codex": []
+        "codex": [],
+        "agy": [
+          "gemini-review-read-only"
+        ]
       },
       "rows": [
         {
@@ -1759,7 +1869,10 @@
       "action": "answer-check",
       "summary": "Continues a closing message that changes a recommendation without saying when its evidence appeared.",
       "restrictions": {
-        "codex": []
+        "codex": [],
+        "agy": [
+          "gemini-review-read-only"
+        ]
       },
       "rows": [
         {
@@ -1787,7 +1900,10 @@
       "action": "answer-check",
       "summary": "Continues a closing message that hands the user a step unless the same sentence names what makes it the user's own.",
       "restrictions": {
-        "codex": []
+        "codex": [],
+        "agy": [
+          "gemini-review-read-only"
+        ]
       },
       "rows": [
         {
@@ -1815,7 +1931,10 @@
       "action": "answer-check",
       "summary": "In a session another session started, sends back a question dialog and continues /clear or /compact advice.",
       "restrictions": {
-        "codex": []
+        "codex": [],
+        "agy": [
+          "gemini-review-read-only"
+        ]
       },
       "rows": [
         {
@@ -1860,7 +1979,12 @@
           "status": "not-applicable",
           "reason": "The session notes folders and the session archive tools exist only in the Claude desktop app."
         }
-      ]
+      ],
+      "restrictions": {
+        "agy": [
+          "gemini-review-read-only"
+        ]
+      }
     },
     {
       "id": "main-session.notice",
@@ -1868,7 +1992,10 @@
       "action": "notice",
       "summary": "Tells a main or role session its role, its context size, and decisions handed on.",
       "restrictions": {
-        "codex": []
+        "codex": [],
+        "agy": [
+          "gemini-review-read-only"
+        ]
       },
       "rows": [
         {
@@ -1896,7 +2023,10 @@
       "action": "notice",
       "summary": "Tells a new session when this computer and the shared configuration differ.",
       "restrictions": {
-        "codex": []
+        "codex": [],
+        "agy": [
+          "gemini-review-read-only"
+        ]
       },
       "rows": [
         {
@@ -1935,7 +2065,10 @@
       "action": "notice",
       "summary": "Reminds a new session when its project rules record no goal.",
       "restrictions": {
-        "codex": []
+        "codex": [],
+        "agy": [
+          "gemini-review-read-only"
+        ]
       },
       "rows": [
         {
@@ -1974,7 +2107,10 @@
       "action": "notice",
       "summary": "Shows each session the new lines of the shared session bulletin once.",
       "restrictions": {
-        "codex": []
+        "codex": [],
+        "agy": [
+          "gemini-review-read-only"
+        ]
       },
       "rows": [
         {
@@ -2015,6 +2151,9 @@
       "restrictions": {
         "codex": [
           "codex-review-read-only"
+        ],
+        "agy": [
+          "gemini-review-read-only"
         ]
       },
       "rows": [
