@@ -74,6 +74,8 @@ from command_reading import (
     is_uncertain_call,
     is_unplaced_path,
     join_folder,
+    names_action,
+    read_program,
 )
 from commit_arguments import (
     CommitArguments,
@@ -105,6 +107,7 @@ from folder_owner import (
     list_asked_gaps,
     offer_gaps,
     parse_owner_command,
+    read_content_mark,
     read_current_identity,
     read_gaps,
     read_identity_title,
@@ -114,24 +117,46 @@ from folder_owner import (
     settle_call_gaps,
     take_folder,
 )
+from harmless_calls import is_cache_trashing
 from hook_failure import DECISION_KEY, OUTPUT_KEY, Decision, FailurePolicy, run_hook
+from integration_commands import CommandError, ProcessTable, list_worktree_users, read_process_table
+from orca_calls import (
+    OrcaLookupError,
+    OrcaTerminal,
+    find_launch_folder,
+    find_reopened_session,
+    list_path_words,
+    list_stopped_terminals,
+    list_terminal_holders,
+    stops_terminals,
+    try_expand_command,
+    writes_no_folder,
+)
 from path_listing import list_matching_paths
-from session_lineage import CLI_SESSION_VARIABLE, HOST_SESSION_VARIABLE
+from session_lineage import (
+    CLI_SESSION_VARIABLE,
+    HOST_SESSION_VARIABLE,
+    RunningSession,
+    find_running_session,
+    find_session_transcript,
+    list_session_processes,
+    read_brief_mark,
+)
 from shell_command import (
     DESTINATION_WRITERS,
     EVERY_OPERAND_WRITERS,
     IN_PLACE_EDITORS,
+    LONG_OPTION_PREFIX,
     OPTION_PREFIX,
     TEE_PROGRAM,
     CommandCall,
-    ExpansionLimitError,
     GitCommand,
     expand_shell_command,
     find_literal_folder,
     find_script_index,
-    join_directory,
     parse_git_command,
 )
+from tool_calls import COMMAND_KEY, FILE_PATH_KEYS, SHELL_TOOLS, TERMINAL_TOOL, read_call_folder
 from workflow_policy import (
     GIT_DIRECTORY_NAME,
     GitReadError,
@@ -148,18 +173,33 @@ FAILURE_POLICY = FailurePolicy.blocking(
 )
 _CONFIG_DIRECTORY_VARIABLE = "CLAUDE_CONFIG_DIR"
 _DEFAULT_CONFIG_DIRECTORY = "~/.claude"
-_FILE_PATH_KEYS = {"Edit": "file_path", "Write": "file_path", "NotebookEdit": "notebook_path"}
-_SHELL_TOOLS = frozenset({"Bash", "Monitor", "mcp__terminal__run_in_terminal"})
-_TERMINAL_TOOL = "mcp__terminal__run_in_terminal"
+_DETACHED_TOOLS = frozenset({"Monitor", TERMINAL_TOOL})
+_BACKGROUND_INPUT_KEY = "run_in_background"
+_BACKGROUND_TASK_KEY = "backgroundTaskId"
+_BACKGROUND_AMPERSAND = re.compile(r"(?<![&>|<])&(?![&>])")
+_DETACHING_WORDS = re.compile(r"\b(?:nohup|setsid|disown|daemonize|screen|tmux|coproc|systemd-run)\b")
+_SCHEDULING_PROGRAMS = frozenset({"at", "batch"})
+_SSH_PROGRAM = "ssh"
+_SSH_BACKGROUND_SWITCH = "f"
+_CONTAINER_PROGRAMS = frozenset({"docker", "podman"})
+_CONTAINER_DETACH_OPTION = "--detach"
+_CONTAINER_DETACH_SWITCH = "d"
+_LATER_RUNNING_ACTIONS = (
+    ("orca", "agent", "launch"),
+    ("orca", "automations", "run"),
+    ("orca", "orchestration", "worker-start"),
+    ("orca", "terminal", "create"),
+    ("orca", "terminal", "send"),
+    ("orca", "terminal", "split"),
+    ("orca", "worktree", "create"),
+)
 _ENTER_WORKTREE_TOOL = "EnterWorktree"
-_COMMAND_KEY = "command"
 _EVENT_KEY = "hook_event_name"
 _SESSION_KEY = "session_id"
 _TOOL_NAME_KEY = "tool_name"
 _TOOL_INPUT_KEY = "tool_input"
 _TOOL_RESPONSE_KEY = "tool_response"
 _CWD_KEY = "cwd"
-_TAB_KEY = "tab_id"
 _TOOL_USE_KEY = "tool_use_id"
 _SESSION_ARGUMENT = "session"
 _SCRIPTS_DIRECTORY = Path(__file__).resolve().parent
@@ -169,6 +209,12 @@ _PENDING_PATTERN = "*.json"
 _PENDING_LIFETIME_SECONDS = 24 * 60 * 60
 _PRE_TOOL_USE = "PreToolUse"
 _POST_TOOL_USE = "PostToolUse"
+_POST_TOOL_USE_FAILURE = "PostToolUseFailure"
+# PostToolUseFailure follows a call that ran and failed, so it gets the same after-step as PostToolUse. Claude Code
+# 2.1.337 sends neither for a call its permission step turned down, so a refused call never takes a folder;
+# PermissionDenied fires only when auto mode refuses a call (binary read 2026-12-06).
+_AFTER_CALL_EVENTS = frozenset({_POST_TOOL_USE, _POST_TOOL_USE_FAILURE})
+_TRANSCRIPT_KEY = "transcript_path"
 _SESSION_START = "SessionStart"
 _WRITING_GIT_SUBCOMMANDS = frozenset(
     {
@@ -206,6 +252,8 @@ _WORKTREE_ADD_OPTIONS_WITH_VALUE = frozenset({"-b", "-B", "--reason"})
 _UNGUARDED_WORKTREE_ACTIONS = frozenset({"remove", "move"})
 _COMMIT_WRAPPER_NAME = "claude-commit.py"
 _FOLDER_OWNER_NAME = "folder_owner.py"
+_CLEANUP_SCRIPT_NAME = "worktree-cleanup.py"
+_CLEANUP_PROVING_OPTIONS = frozenset({"--check"})
 _ADOPT_COMMAND = "adopt"
 _READING_OWNER_COMMANDS = frozenset({SHOW_COMMAND, HAND_OVER_COMMAND})
 _ABSOLUTE_PATH_PATTERN = re.compile(r"""(?:^|(?<=[\s'"=(:]))((?:/|~/)[^\s'"<>|;&()`$]+)""")
@@ -240,6 +288,38 @@ _OTHERS_FOLDER_REASON = (
     "`python3 ~/.claude/scripts/folder_owner.py hand-over --to {me}`; if it has ended or the user wants you to take "
     "over, run `python3 ~/.claude/scripts/folder_owner.py take --from {owner_id} {root}`, which asks the user first."
 )
+_STOP_BUSY_QUESTION = (
+    "이 명령은 터미널을 닫아, 그 안에서 돌고 있는 것을 멈춥니다: {terminals}\n"
+    "개발 서버나 다른 세션이 돌고 있을 수 있어 여쭙니다. 사용자가 쓰는 앱이나 세션을 멈출지는 사용자만 정할 수 있습니다. "
+    "승인하시면 닫히고, 다시 쓰려면 그 터미널을 새로 열어야 합니다. 거절하시면 이 명령은 실행되지 않습니다.\n하려던 일: {what}"
+)
+_STOP_UNKNOWN_QUESTION = (
+    "이 명령이 닫을 터미널에서 무엇이 돌고 있는지 확인하지 못했습니다({error}).\n"
+    "개발 서버나 다른 세션일 수 있어 여쭙니다. 사용자가 쓰는 앱이나 세션을 멈출지는 사용자만 정할 수 있습니다. "
+    "승인하시면 닫히고, 거절하시면 이 명령은 실행되지 않습니다.\n하려던 일: {what}"
+)
+_REOPEN_RUNNING_REASON = (
+    "Conversation {session} is still running in process {pid}, so opening it in a new terminal would run one "
+    "conversation in two places, whose replies and file writes would clash ({what}). Send it a message with "
+    "`orca orchestration send` instead, or reopen it once that process has ended."
+)
+_REOPEN_UNKNOWN_QUESTION = (
+    "이 명령은 대화 하나를 새 터미널에서 다시 엽니다. 그 대화가 다른 곳에서 아직 돌고 있는지 확인하지 못했습니다({error}).\n"
+    "돌고 있다면 같은 대화가 두 곳에서 돌아 답과 파일 쓰기가 엉킬 수 있어 여쭙니다. 사용자가 쓰는 세션을 겹쳐 열지는 사용자만 정할 수 "
+    "있습니다. 승인하시면 열리고, 거절하시면 이 명령은 실행되지 않습니다.\n하려던 일: {what}"
+)
+_REOPEN_NAMED_QUESTION = (
+    "이 명령은 대화 하나를 새 터미널에서 다시 엽니다. 실행 중인 프로그램(프로세스 {processes})의 명령줄에 그 대화 번호가 있어, "
+    "그 대화가 이미 다른 곳에서 돌고 있을 수 있습니다.\n"
+    "돌고 있다면 같은 대화가 두 곳에서 돌아 답과 파일 쓰기가 엉킬 수 있어 여쭙니다. 사용자가 쓰는 세션을 겹쳐 열지는 사용자만 정할 수 "
+    "있습니다. 승인하시면 열리고, 거절하시면 이 명령은 실행되지 않습니다.\n하려던 일: {what}"
+)
+_LAUNCH_UNKNOWN_QUESTION = (
+    "이 명령은 에이전트를 작업 폴더 하나에 띄웁니다. 그 폴더가 어디인지 확인하지 못했습니다({error}).\n"
+    "다른 세션이 쓰는 폴더라면 두 세션이 같은 파일을 고쳐 작업이 엉킬 수 있어 여쭙니다. "
+    "승인하시면 띄우고, 거절하시면 이 명령은 실행되지 않습니다.\n하려던 일: {what}"
+)
+_UNKNOWN_FOLDER = "폴더 모름"
 _OWNER_OPEN_STATE = "is still open"
 _OWNER_UNKNOWN_STATE = "may still be open (its state is unknown)"
 _SESSION_IDENTITY_REASON = (
@@ -297,12 +377,23 @@ _IdentityReader = Callable[[], "SessionIdentity | None"]
 
 @dataclass(frozen=True)
 class _FolderUse:
-    """A task worktree a call writes, and what the call does there, for messages."""
+    """A task worktree a call writes, and what the call does there, for messages; `checks_saved_work` marks a program
+    that itself refuses to touch unsaved or merged-not-yet work, so a folder whose owner left is not asked about."""
 
     worktree: LinkedWorktree
     what: str
     is_guessed: bool = False
     may_take_left: bool = True
+    checks_saved_work: bool = False
+
+
+@dataclass(frozen=True)
+class _PendingCall:
+    """The call a pending gap notes, and the transcript of the session that asks to run it, which tells whether it
+    ran."""
+
+    call_id: str | None
+    transcript: str | None
 
 
 @dataclass(frozen=True)
@@ -341,7 +432,7 @@ def main() -> int:
 def decide(payload: dict[str, Any]) -> dict[str, Any] | None:
     event = payload.get(_EVENT_KEY) or _PRE_TOOL_USE
 
-    if event == _POST_TOOL_USE:
+    if event in _AFTER_CALL_EVENTS:
         _record_owners_after_call(payload)
         return None
     elif event == _SESSION_START:
@@ -353,10 +444,11 @@ def decide(payload: dict[str, Any]) -> dict[str, Any] | None:
 
 def _decide_before_call(payload: dict[str, Any]) -> dict[str, Any] | None:
     identity = _make_identity_reader(payload)
-    decision = _settle_verdict(judge_before_call(payload, identity), identity, _read_tool_use_id(payload))
+    call = _PendingCall(_read_tool_use_id(payload), _read_transcript_path(payload))
+    decision = _settle_verdict(judge_before_call(payload, identity), identity, call)
     is_refused = decision is not None and decision[OUTPUT_KEY][DECISION_KEY] == _DENY
 
-    if _read_tool_name(payload) in _SHELL_TOOLS and not is_refused:
+    if _read_tool_name(payload) in SHELL_TOOLS and not is_refused:
         _note_folders_to_add(payload)
     return decision
 
@@ -367,17 +459,17 @@ def judge_before_call(payload: dict[str, Any], identity: _IdentityReader) -> _Ve
     tool_name = _read_tool_name(payload)
     tool_input = _read_tool_input(payload)
     cwd = _read_call_folder(payload)
-    file_path = tool_input.get(_FILE_PATH_KEYS.get(tool_name, ""))
+    file_path = tool_input.get(FILE_PATH_KEYS.get(tool_name, ""))
 
     if isinstance(file_path, str) and file_path:
         return _judge_file_tool(_join(cwd, file_path), f"{tool_name} {os.path.basename(file_path)}", identity)
-    elif tool_name in _SHELL_TOOLS:
-        return _judge_command(str(tool_input.get(_COMMAND_KEY) or ""), cwd, _read_folder_guess(payload), identity)
+    elif tool_name in SHELL_TOOLS:
+        return _judge_command(str(tool_input.get(COMMAND_KEY) or ""), cwd, _read_folder_guess(payload), identity)
     else:
         return _NO_VERDICT
 
 
-def _settle_verdict(verdict: _Verdict, identity: _IdentityReader, call_id: str | None) -> dict[str, Any] | None:
+def _settle_verdict(verdict: _Verdict, identity: _IdentityReader, call: _PendingCall) -> dict[str, Any] | None:
     """Refuse, ask, or claim the folders the call takes and let it through. A folder may change between the judgment
     and the claim: another session's claim refuses, and new uncommitted changes ask first. Before asking, the call is
     noted as a pending gap in every folder it takes that is not claimed yet, the ones it asks about and the ones it
@@ -394,17 +486,28 @@ def _settle_verdict(verdict: _Verdict, identity: _IdentityReader, call_id: str |
     elif verdict.ask or claimed.ask:
         for worktree, gaps in verdict.offered_gaps:
             offer_gaps(worktree, gaps)
-        _add_pending_gaps([*verdict.pending, *unclaimed, *claimed.pending], identity, call_id)
+        _add_pending_gaps([*verdict.pending, *unclaimed, *claimed.pending], identity, call)
         return _make_decision(_ASK, [*verdict.ask, *claimed.ask])
     else:
         return None
 
 
-def _add_pending_gaps(uses: list[_FolderUse], identity: _IdentityReader, call_id: str | None) -> None:
+def _add_pending_gaps(uses: list[_FolderUse], identity: _IdentityReader, call: _PendingCall) -> None:
+    """A guessed use also notes what a commit in the folder could take in before the call, so the step after it
+    records a write only when that changed."""
     for use in uses:
         text = _PENDING_GUESSED_GAP if use.is_guessed else _PENDING_TAKE_GAP
+        mark = _try_read_content_mark(use.worktree) if use.is_guessed else None
 
-        add_gap(use.worktree, identity(), text.format(what=use.what), call_id)
+        add_gap(use.worktree, identity(), text.format(what=use.what), call.call_id, call.transcript, mark)
+
+
+def _try_read_content_mark(worktree: LinkedWorktree) -> str | None:
+    """None when the folder cannot be read, which leaves the step after the call recording the write as before."""
+    try:
+        return read_content_mark(worktree)
+    except (GitReadError, OSError):
+        return None
 
 
 def _judge_file_tool(path: Path, what: str, identity: _IdentityReader) -> _Verdict:
@@ -487,7 +590,7 @@ def _judge_guessed_call(call: CommandCall, folder: str, identity: _IdentityReade
     work_dir = (git_command.work_dir if git_command else None) or folder
     what = f"{_describe_call(call)}{_GUESSED_SUFFIX}"
     relative = _list_relative_written_paths(call)
-    named = [] if is_reading_call(call) or _is_file_command(call) else _list_relative_named_paths(placed)
+    named = [] if _changes_no_folder(call) else _list_relative_named_paths(placed)
     folders = [_resolve(work_dir)] if _may_write_in_folder(call) else []
     paths = [*folders, *(_join(folder, path) for path in relative), *named]
     uses = [_FolderUse(worktree, what, True) for worktree in _find_worktrees(paths)]
@@ -500,7 +603,13 @@ def _judge_guessed_call(call: CommandCall, folder: str, identity: _IdentityReade
 def _may_write_in_folder(call: CommandCall) -> bool:
     """Whether a call may write in the folder it runs in: a relative path it writes, or a program not known to only
     read, Git's writing commands included."""
-    return bool(_list_relative_written_paths(call)) or not (is_reading_call(call) or _is_file_command(call))
+    return bool(_list_relative_written_paths(call)) or not _changes_no_folder(call)
+
+
+def _changes_no_folder(call: CommandCall) -> bool:
+    """A program known to only read, a file command judged by the paths it names, or an Orca call that writes no
+    folder."""
+    return is_reading_call(call) or _is_file_command(call) or writes_no_folder(call)
 
 
 def _list_relative_written_paths(call: CommandCall) -> list[str]:
@@ -534,6 +643,7 @@ def _judge_call(call: CommandCall, identity: _IdentityReader) -> _Verdict:
     is_owner_command = owner_command is not None and owner_command.command is not None
     what = _describe_call(call)
     uses = _list_folder_uses(written_paths, what) if is_owner_command else _list_call_uses(call, written_paths)
+    kept_uses = [] if is_cache_trashing(call) else uses
     owner_verdict = _judge_owner_command(call, owner_command, identity) if owner_command is not None else _NO_VERDICT
 
     if protected:
@@ -546,11 +656,176 @@ def _judge_call(call: CommandCall, identity: _IdentityReader) -> _Verdict:
         return _merge_verdicts(
             [
                 _Verdict(_list_original_reasons(call), [], []),
-                _judge_uses(uses, identity),
+                _judge_uses(kept_uses, identity),
+                _judge_terminal_stops(call, identity),
+                _judge_reopenings(call),
+                _judge_launch_folder(call),
                 owner_verdict,
                 _judge_gap_acceptance(call),
             ],
         )
+
+
+def _judge_terminal_stops(call: CommandCall, identity: _IdentityReader) -> _Verdict:
+    """Closing or stopping terminals writes no file but ends what runs in them, so the user is asked when Orca lists a
+    terminal the call would end, other than the caller's own terminal and those in its own task worktree, in which,
+    or in whose folder, a process is at work besides idle shells, or whose processes cannot be seen; the user is asked
+    too when the terminals or processes cannot be listed (reviews, 2026-12-07). Orca's list covers a terminal named by
+    its handle and every workspace selector, which the folder's owner record did not, and sees the dev servers and
+    shells that no owner record names."""
+    if stops_terminals(call):
+        return _ask_terminal_stops(call, identity)
+    else:
+        return _NO_VERDICT
+
+
+def _ask_terminal_stops(call: CommandCall, identity: _IdentityReader) -> _Verdict:
+    what = _describe_call(call)
+
+    try:
+        busy = _list_busy_terminals(call, identity)
+    except (OrcaLookupError, CommandError) as error:
+        return _Verdict([], [_STOP_UNKNOWN_QUESTION.format(what=what, error=error)], [])
+    else:
+        questions = [_STOP_BUSY_QUESTION.format(what=what, terminals=_describe_terminals(busy))] if busy else []
+
+        return _Verdict([], questions, [])
+
+
+def _judge_reopenings(call: CommandCall) -> _Verdict:
+    """Reopening a conversation that still runs elsewhere would run it twice, so it is refused, and the user is asked
+    when its running state cannot be read, or when a process with no running-session file names it on its command
+    line (review, 2026-12-07); one that ended, as after a restart, reopens without a question (decision 2026-12-07:
+    "그리고 작업탭은 당연히 자동으로 열어야지 왜 확인창이 필요한거지?", for the rule text that checks the conversation
+    runs nowhere else first)."""
+    what = _describe_call(call)
+
+    try:
+        session = find_reopened_session(call)
+        running = find_running_session(session) if session is not None else None
+        holders = list_session_processes(session) if session is not None and running is None else []
+    except (OrcaLookupError, OSError, CommandError) as error:
+        return _Verdict([], [_REOPEN_UNKNOWN_QUESTION.format(error=error, what=what)], [])
+    else:
+        return _judge_running_conversation(session, running, holders, what)
+
+
+def _judge_launch_folder(call: CommandCall) -> _Verdict:
+    """The user is asked when the folder an Orca launch starts its agent in cannot be read, since another open
+    session's folder would pass unseen; the call's own folder then counts as for any program (review, 2026-12-11)."""
+    try:
+        find_launch_folder(call)
+    except OrcaLookupError as error:
+        return _Verdict([], [_LAUNCH_UNKNOWN_QUESTION.format(error=error, what=_describe_call(call))], [])
+    else:
+        return _NO_VERDICT
+
+
+def _judge_running_conversation(
+    session: str | None,
+    running: RunningSession | None,
+    holders: list[int],
+    what: str,
+) -> _Verdict:
+    if running is not None:
+        return _Verdict([_REOPEN_RUNNING_REASON.format(session=session, pid=running.pid, what=what)], [], [])
+    elif holders:
+        processes = ", ".join(str(pid) for pid in holders)
+
+        return _Verdict([], [_REOPEN_NAMED_QUESTION.format(processes=processes, what=what)], [])
+    else:
+        return _NO_VERDICT
+
+
+@dataclass(frozen=True)
+class _TerminalWork:
+    """What runs where, read once for the terminals a call would close: the processes in each terminal, those
+    working in each folder, and the processes of the caller's children waiting between turns, which do not count."""
+
+    processes: ProcessTable
+    in_terminals: dict[str, set[int]]
+    in_folders: dict[Path, set[int]]
+    waiting: set[int]
+
+    def is_busy(self, terminal: OrcaTerminal) -> bool:
+        """A terminal on another computer, one in no known folder, and one Orca holds a process for while no process
+        holds its handle, as when Orca gave the terminal a new handle, cannot be seen, so they count as busy."""
+        inside = self.in_terminals.get(terminal.handle, set())
+        in_folder = self.in_folders.get(terminal.folder, set()) if terminal.folder is not None else set()
+        is_unseen = terminal.is_remote or terminal.folder is None or (terminal.is_connected and not inside)
+
+        return is_unseen or bool(self.processes.list_busy(inside | in_folder) - self.waiting)
+
+
+def _list_busy_terminals(call: CommandCall, identity: _IdentityReader) -> list[OrcaTerminal]:
+    """The listed terminals outside the caller's own task worktree whose closing would stop something: a process at
+    work besides idle shells among those holding the terminal's handle and those under them, wherever they work, or
+    among those working in its folder (review, 2026-12-07: a program outside the folder was missed). A session the
+    caller started, as the first line of its brief names its starter, that waits for its next message is the
+    caller's to close: its Claude Code process and those above it, such as its shell, do not count, but programs it
+    started still do, such as a dev server or a test run it left in the background (review, 2026-12-07). The folders'
+    users and the terminals' holders are read before the process table, so that one starting between the readings is
+    still in the table (review, 2026-12-08)."""
+    terminals = list_stopped_terminals(call)
+    current = _require_identity(identity)
+    folders = {terminal.folder for terminal in terminals if terminal.folder is not None}
+    accesses = {folder: _list_folder_accesses(folder, current) for folder in folders}
+    own = {folder for folder, found in accesses.items() if _is_own_folder(found)}
+    judged = [terminal for terminal in terminals if terminal.folder not in own]
+    users = {folder: set(list_worktree_users(folder)) for folder in folders - own}
+    holders = list_terminal_holders([terminal.handle for terminal in judged])
+    processes = read_process_table()
+    work = _TerminalWork(
+        processes,
+        {handle: processes.list_tree(found) for handle, found in holders.items()},
+        users,
+        {pid for found in accesses.values() for pid in _list_waiting_children(found, current, processes)},
+    )
+
+    return [terminal for terminal in judged if work.is_busy(terminal)]
+
+
+def _list_folder_accesses(folder: Path, current: SessionIdentity) -> list[FolderAccess]:
+    return [judge_access(worktree, current) for worktree in _find_worktrees([folder])]
+
+
+def _is_own_folder(accesses: list[FolderAccess]) -> bool:
+    return bool(accesses) and all(access.kind == AccessKind.OWN for access in accesses)
+
+
+def _list_waiting_children(
+    accesses: list[FolderAccess], current: SessionIdentity, processes: ProcessTable
+) -> list[int]:
+    """The Claude Code process of each session owning the folder that the caller started and that runs now between
+    turns, with the processes above it (review, 2026-12-07: a child in the middle of a turn was closed without a
+    question); a session whose state cannot be read counts as at work."""
+    sessions = [access.owner.owner.cli_session for access in accesses if access.owner is not None]
+    callers = {name for name in (current.cli_session, current.app_session) if name}
+    started = [session for session in sessions if session and _is_started_by(session, callers)]
+    waiting = [running for running in map(_find_waiting_session, started) if running is not None]
+
+    return [pid for running in waiting for pid in processes.list_ancestors(running.pid)]
+
+
+def _is_started_by(session: str, callers: set[str]) -> bool:
+    mark = read_brief_mark(find_session_transcript(session))
+
+    return mark is not None and mark.starter_id in callers
+
+
+def _find_waiting_session(session: str) -> RunningSession | None:
+    try:
+        running = find_running_session(session)
+    except OSError:
+        return None
+    else:
+        return running if running is not None and running.is_idle else None
+
+
+def _describe_terminals(terminals: list[OrcaTerminal]) -> str:
+    names = [f"'{terminal.title or terminal.handle}' ({terminal.folder or _UNKNOWN_FOLDER})" for terminal in terminals]
+
+    return ", ".join(names)
 
 
 def _list_call_uses(call: CommandCall, written_paths: list[Path]) -> list[_FolderUse]:
@@ -561,9 +836,15 @@ def _list_call_uses(call: CommandCall, written_paths: list[Path]) -> list[_Folde
     not known to read or write once took nine such folders without a question (2026-12-05)."""
     what = _describe_call(call)
     git_command = parse_git_command(call.argv, call.cwd)
+    cleanup_folders = _list_cleanup_folders(call)
 
-    if is_reading_call(call) or _is_file_command(call):
+    if _changes_no_folder(call):
         return _list_folder_uses(written_paths, what)
+    elif cleanup_folders is not None:
+        named = _list_folder_uses(cleanup_folders, what, False)
+        checked = [dataclasses.replace(use, is_guessed=True, checks_saved_work=True) for use in named]
+
+        return [*_list_folder_uses(written_paths, what), *checked]
     elif git_command is not None:
         is_known_write = git_command.subcommand in _WRITING_GIT_SUBCOMMANDS
         named = [*_list_work_dirs(call), *_list_named_paths(call)]
@@ -573,13 +854,40 @@ def _list_call_uses(call: CommandCall, written_paths: list[Path]) -> list[_Folde
         return _list_program_uses(call, written_paths, what)
 
 
+def _list_cleanup_folders(call: CommandCall) -> list[Path] | None:
+    """The folders a call of the installed cleanup tool acts on, its working folder and its operands, when it runs in a
+    mode that proves the work kept; None for any other call. The tool removes a worktree only once its branch is merged
+    and nothing in it is unsaved or in use, so a folder whose owner left is not asked about and an open session's stays
+    refused; `--abandoned`, which skips the merge proof for a task the user gave up, stays judged as any program
+    (decision 2026-12-06)."""
+    index = _find_installed_script(call, _CLEANUP_SCRIPT_NAME)
+    arguments = call.argv[index + 1 :] if index >= 0 else []
+    options = {word for word in arguments if word.startswith(OPTION_PREFIX)}
+    operands = [_join(call.cwd, word) for word in arguments if not word.startswith(OPTION_PREFIX)]
+    is_proving = index >= 0 and options <= _CLEANUP_PROVING_OPTIONS and not is_uncertain_call(call)
+
+    return [*_list_work_dirs(call), *operands] if is_proving else None
+
+
 def _list_program_uses(call: CommandCall, written_paths: list[Path], what: str) -> list[_FolderUse]:
-    known = [*_list_folder_uses(written_paths, what), *_list_folder_uses(_list_work_dirs(call), what, False)]
+    """A program's folder counts, except for an Orca launch that starts its agent in another workspace, whose folder
+    counts instead."""
+    launch_folder = _read_launch_folder(call)
+    work_dirs = [Path(launch_folder)] if launch_folder is not None else _list_work_dirs(call)
+    known = [*_list_folder_uses(written_paths, what), *_list_folder_uses(work_dirs, what, False)]
     known_worktrees = [use.worktree for use in known]
     named = _list_folder_uses(_list_named_paths(call), what)
     guessed = [dataclasses.replace(use, is_guessed=True) for use in named if use.worktree not in known_worktrees]
 
     return [*known, *guessed]
+
+
+def _read_launch_folder(call: CommandCall) -> str | None:
+    """A launch whose folder cannot be read counts where it runs, and _judge_launch_folder asks about it."""
+    try:
+        return find_launch_folder(call)
+    except OrcaLookupError:
+        return None
 
 
 def _list_work_dirs(call: CommandCall) -> list[Path]:
@@ -593,7 +901,7 @@ def _find_call_work_dir(call: CommandCall) -> str | None:
 
 
 def _list_named_paths(call: CommandCall) -> list[Path]:
-    """Every path the call's words or variables name, such as Git's GIT_WORK_TREE."""
+    """Every path the call's words or variables name, such as Git's GIT_WORK_TREE, but not the text Orca passes on."""
     return [_join(call.cwd, candidate) for candidate in _list_named_candidates(call)]
 
 
@@ -604,7 +912,7 @@ def _list_relative_named_paths(call: CommandCall) -> list[Path]:
 
 
 def _list_named_candidates(call: CommandCall) -> list[str]:
-    words = [*call.argv[1:], *(value for _, value in call.assignments)]
+    words = [*list_path_words(call), *(value for _, value in call.assignments)]
 
     return [candidate for word in words for candidate in _list_path_candidates(word)]
 
@@ -629,7 +937,8 @@ def _judge_uses(uses: list[_FolderUse], identity: _IdentityReader) -> _Verdict:
         current = _require_identity(identity)
         accesses = [_judge_use_access(use, current) for use in uses]
         takeable = [(use, access) for use, access in accesses if not use.is_guessed]
-        guessed_asking = [(use, access) for use, access in accesses if use.is_guessed and access.kind.is_asking]
+        asking = [(use, access) for use, access in accesses if access.kind.is_asking and not use.checks_saved_work]
+        guessed_asking = [(use, access) for use, access in asking if use.is_guessed]
         questions = [
             *(_make_take_question(use, access, current) for use, access in takeable if access.kind.is_asking),
             *(_make_guessed_write_question(use, access, current) for use, access in guessed_asking),
@@ -639,7 +948,7 @@ def _judge_uses(uses: list[_FolderUse], identity: _IdentityReader) -> _Verdict:
             [_make_others_reason(use, access, current) for use, access in accesses if access.kind == AccessKind.OTHERS],
             questions,
             [use for use, access in takeable if access.kind in (AccessKind.CLAIM, AccessKind.TAKE)],
-            [use for use, access in accesses if access.kind.is_asking],
+            [use for use, _ in asking],
             [
                 (use.worktree, access.owner, current)
                 for use, access in accesses
@@ -730,17 +1039,19 @@ def _record_call_owners(payload: dict[str, Any], identity: SessionIdentity) -> N
     tool_name = _read_tool_name(payload)
     tool_input = _read_tool_input(payload)
     cwd = _read_call_folder(payload)
-    file_path = tool_input.get(_FILE_PATH_KEYS.get(tool_name, ""))
+    file_path = tool_input.get(FILE_PATH_KEYS.get(tool_name, ""))
     call_id = _read_tool_use_id(payload)
+    is_finished = _has_finished(tool_name, tool_input, payload.get(_TOOL_RESPONSE_KEY))
 
     if tool_name == _ENTER_WORKTREE_TOOL:
         _claim_created([*_list_response_paths(payload.get(_TOOL_RESPONSE_KEY)), *_optional_path(cwd)], identity)
     elif isinstance(file_path, str) and file_path:
-        _take_after_call(_list_folder_uses([_join(cwd, file_path)], tool_name), identity, call_id)
-    elif tool_name in _SHELL_TOOLS:
+        _take_after_call(_list_folder_uses([_join(cwd, file_path)], tool_name), identity, call_id, is_finished)
+    elif tool_name in SHELL_TOOLS:
         added = _read_added_folders(payload)
+        command = str(tool_input.get(COMMAND_KEY) or "")
 
-        _record_command_owners(str(tool_input.get(_COMMAND_KEY) or ""), cwd, identity, added, call_id)
+        _record_command_owners(command, cwd, identity, added, call_id, is_finished)
 
 
 def _record_command_owners(
@@ -749,15 +1060,58 @@ def _record_command_owners(
     identity: SessionIdentity,
     added: list[Path],
     call_id: str | None,
+    is_finished: bool,
 ) -> None:
     """Own the worktrees this call made, which the step before it found missing, and take those it wrote after the
     user approved."""
-    calls = _try_expand(command, cwd)
-    writing = [call for call in calls if _read_owner_command(call) is None]
+    calls = try_expand_command(command, cwd)
+    writing = [call for call in calls if _read_owner_command(call) is None and not is_cache_trashing(call)]
     uses = [use for call in writing for use in _list_call_uses(call, _list_written_absolute_paths(call))]
+    has_ended = is_finished and not _may_keep_running(command, calls)
 
     _claim_created(added, identity)
-    _take_after_call(uses, identity, call_id)
+    _take_after_call(uses, identity, call_id, has_ended)
+
+
+def _has_finished(tool_name: str, tool_input: dict[str, Any], response: Any) -> bool:
+    """Whether the step after the call can see all it wrote: not a call Claude Code moved to the background, nor a
+    tool that keeps running, such as a monitor or a terminal (review, 2026-12-07)."""
+    in_background = tool_input.get(_BACKGROUND_INPUT_KEY) is True or (
+        isinstance(response, dict) and _BACKGROUND_TASK_KEY in response
+    )
+
+    return tool_name not in _DETACHED_TOOLS and not in_background
+
+
+def _may_keep_running(command: str, calls: list[CommandCall]) -> bool:
+    """A line with a background job or a detaching program, a job scheduled for later, an ssh or container run left in
+    the background, or a call that runs a command in another terminal, may write after its step; a quoted `&` counts
+    too, which only records the call as before."""
+    is_detached = bool(_BACKGROUND_AMPERSAND.search(command) or _DETACHING_WORDS.search(command))
+    runs_later = any(names_action(call, action) for call in calls for action in _LATER_RUNNING_ACTIONS)
+
+    return is_detached or runs_later or any(_leaves_background_job(call) for call in calls)
+
+
+def _leaves_background_job(call: CommandCall) -> bool:
+    """`at` and `batch` run their job later, `ssh -f` goes to the background once connected, and a container started
+    with `-d` or `--detach` runs on after its command returns; a short-option cluster such as `-fN` counts, and
+    an option value read as one only records the call as before."""
+    program = read_program(call)
+    switches = {letter for word in call.argv[1:] if _is_short_cluster(word) for letter in word[1:]}
+
+    if program in _SCHEDULING_PROGRAMS:
+        return True
+    elif program == _SSH_PROGRAM:
+        return _SSH_BACKGROUND_SWITCH in switches
+    elif program in _CONTAINER_PROGRAMS:
+        return _CONTAINER_DETACH_OPTION in call.argv or _CONTAINER_DETACH_SWITCH in switches
+    else:
+        return False
+
+
+def _is_short_cluster(word: str) -> bool:
+    return word.startswith(OPTION_PREFIX) and not word.startswith(LONG_OPTION_PREFIX) and len(word) > 1
 
 
 def _claim_created(paths: Iterable[Path], identity: SessionIdentity) -> None:
@@ -766,13 +1120,18 @@ def _claim_created(paths: Iterable[Path], identity: SessionIdentity) -> None:
             claim_folder(worktree, identity, read_identity_title(identity), ClaimMethod.CREATED)
 
 
-def _take_after_call(uses: list[_FolderUse], identity: SessionIdentity, call_id: str | None) -> None:
+def _take_after_call(
+    uses: list[_FolderUse],
+    identity: SessionIdentity,
+    call_id: str | None,
+    is_finished: bool,
+) -> None:
     """Take the folders a call wrote after the user approved taking them. When another session took one first, the
     call wrote in that session's folder, so the folder records a gap, which its owner's commit asks about. The pending
     gap the step before the call noted is settled only after that, so a failure here leaves it to be asked about."""
     for judged, access in (_judge_use_access(use, identity) for use in uses):
         if judged.is_guessed:
-            _note_guessed_use(judged, access, identity)
+            _note_guessed_use(judged, access, identity, call_id, is_finished)
         else:
             _take_known_use(judged, access, identity)
         if call_id is not None:
@@ -786,10 +1145,28 @@ def _take_known_use(use: _FolderUse, access: FolderAccess, identity: SessionIden
         add_gap(use.worktree, identity, _LOST_AFTER_CALL_GAP.format(owner=owner.describe(), what=use.what), None)
 
 
-def _note_guessed_use(use: _FolderUse, access: FolderAccess, identity: SessionIdentity) -> None:
-    """A guessed use never takes a folder; one the user was asked about records the write as a gap."""
-    if access.kind.is_asking:
+def _note_guessed_use(
+    use: _FolderUse,
+    access: FolderAccess,
+    identity: SessionIdentity,
+    call_id: str | None,
+    is_finished: bool,
+) -> None:
+    """A guessed use never takes a folder; one the user was asked about records the write as a gap, unless the call
+    has finished and what a commit there could take in is what the pending gap noted before the call, since then the
+    call changed nothing the owner's commit would take in (proposal from another project's sessions, adopted
+    2026-12-06). A call that may go on writing after its step, in the background or another terminal, is recorded as
+    before (review, 2026-12-07)."""
+    is_unchanged = is_finished and _is_left_unchanged(use.worktree, call_id)
+
+    if access.kind.is_asking and not use.checks_saved_work and not is_unchanged:
         add_gap(use.worktree, identity, _GUESSED_WRITE_GAP.format(what=use.what), None)
+
+
+def _is_left_unchanged(worktree: LinkedWorktree, call_id: str | None) -> bool:
+    marks = [gap.mark for gap in read_gaps(worktree) if call_id is not None and gap.call_id == call_id and gap.mark]
+
+    return bool(marks) and _try_read_content_mark(worktree) in marks
 
 
 def _claim_app_worktree(payload: dict[str, Any]) -> None:
@@ -920,8 +1297,9 @@ def _note_folders_to_add(payload: dict[str, Any]) -> None:
     after it owns only a worktree this call made, never one a skipped command named. A failure here raises, so the
     failure policy refuses the call rather than leave the new worktree to whichever session writes there first."""
     tool_use_id = payload.get(_TOOL_USE_KEY)
-    command = str(_read_tool_input(payload).get(_COMMAND_KEY) or "")
-    calls = _try_expand(command, _read_call_folder(payload)) if isinstance(tool_use_id, str) and tool_use_id else []
+    command = str(_read_tool_input(payload).get(COMMAND_KEY) or "")
+    has_id = isinstance(tool_use_id, str) and bool(tool_use_id)
+    calls = try_expand_command(command, _read_call_folder(payload)) if has_id else []
     missing = [path for call in calls if (path := _read_added_worktree(call)) is not None and not os.path.exists(path)]
 
     if missing and isinstance(tool_use_id, str):
@@ -968,16 +1346,21 @@ def _list_response_paths(response: Any) -> list[Path]:
 
 def _make_others_reason(use: _FolderUse, access: FolderAccess, identity: SessionIdentity) -> str:
     owner = access.owner
-    is_open = owner is not None and read_owner_state(owner) == OwnerState.ACTIVE
 
     return _OTHERS_FOLDER_REASON.format(
         root=use.worktree.root,
         owner=owner.describe() if owner is not None else UNKNOWN_NAME,
-        state=_OWNER_OPEN_STATE if is_open else _OWNER_UNKNOWN_STATE,
+        state=_describe_owner_state(owner),
         what=use.what,
         me=identity.name,
         owner_id=owner.owner.name if owner is not None else UNKNOWN_NAME,
     )
+
+
+def _describe_owner_state(owner: FolderOwner | None) -> str:
+    is_open = owner is not None and read_owner_state(owner) == OwnerState.ACTIVE
+
+    return _OWNER_OPEN_STATE if is_open else _OWNER_UNKNOWN_STATE
 
 
 def _make_guessed_write_question(use: _FolderUse, access: FolderAccess, identity: SessionIdentity) -> str:
@@ -1053,19 +1436,9 @@ def _make_decision(decision: str, reasons: list[str]) -> dict[str, Any]:
 
 
 def _read_call_folder(payload: dict[str, Any]) -> str | None:
-    """The call's folder: a new terminal tab's `cwd` from the session's folder; an existing tab's is unknown, since
-    the tab may have moved."""
-    tool_input = _read_tool_input(payload)
     cwd = payload.get(_CWD_KEY)
-    is_terminal = _read_tool_name(payload) == _TERMINAL_TOOL
-    tab_folder = tool_input.get(_CWD_KEY)
 
-    if not isinstance(cwd, str) or (is_terminal and tool_input.get(_TAB_KEY)):
-        return None
-    elif is_terminal and isinstance(tab_folder, str) and tab_folder:
-        return join_directory(cwd, tab_folder)
-    else:
-        return cwd
+    return read_call_folder(_read_tool_name(payload), _read_tool_input(payload), cwd if isinstance(cwd, str) else None)
 
 
 def _read_folder_guess(payload: dict[str, Any]) -> str | None:
@@ -1078,6 +1451,12 @@ def _read_folder_guess(payload: dict[str, Any]) -> str | None:
 
 def _read_tool_name(payload: dict[str, Any]) -> str:
     return str(payload.get(_TOOL_NAME_KEY) or "")
+
+
+def _read_transcript_path(payload: dict[str, Any]) -> str | None:
+    path = payload.get(_TRANSCRIPT_KEY)
+
+    return path if isinstance(path, str) and path else None
 
 
 def _read_tool_use_id(payload: dict[str, Any]) -> str | None:
@@ -1224,13 +1603,6 @@ def _run_git(root: Path, arguments: list[str]) -> subprocess.CompletedProcess[st
         timeout=_GIT_TIMEOUT_SECONDS,
         check=False,
     )
-
-
-def _try_expand(command: str, cwd: str | None) -> list[CommandCall]:
-    try:
-        return expand_shell_command(command, cwd, _get_config_directory())
-    except ExpansionLimitError:
-        return []
 
 
 def _write_pending_adds(tool_use_id: str, paths: list[Path]) -> None:

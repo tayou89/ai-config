@@ -5520,7 +5520,7 @@ class CommandExpander:
 
             return self._expand_text(" ".join(rest), nested)
         elif git_command.subcommand == "rebase":
-            texts = _find_option_values(arguments, GIT_REBASE_EXEC_OPTIONS)
+            texts = find_option_values(arguments, GIT_REBASE_EXEC_OPTIONS)
             nested = dataclasses.replace(
                 child.enter("git rebase --exec", f"git-nested:{state.depth}"),
                 last_part_in_subshell=True,
@@ -8426,7 +8426,7 @@ def _list_read_targets(words: list[str]) -> list[str]:
     (their operands, and `REPLY` for `read` without one), `printf` and zsh's `print` set (their `-v` names), and
     `-v` or `-a` names, as the line writes them, an array element with its subscript."""
     name = os.path.basename(words[0]) if words else ""
-    named = _find_option_values(words[1:], VARIABLE_NAME_OPTIONS)
+    named = find_option_values(words[1:], VARIABLE_NAME_OPTIONS)
     operands = _list_reader_operands(words[1:], READER_OPTIONS_WITH_VALUE.get(name, VARIABLE_NAME_OPTIONS))
 
     if name in LOOP_KEYWORDS:
@@ -8517,17 +8517,26 @@ def _split_words(text: str) -> list[str]:
         return text.split()
 
 
-def _find_option_values(arguments: list[str], options: frozenset[str]) -> list[str]:
-    values: list[str] = []
+def find_option_values(arguments: list[str], options: frozenset[str]) -> list[str]:
+    return [value for _, value in find_option_positions(arguments, options)]
+
+
+def count_option_mentions(arguments: list[str], options: frozenset[str]) -> int:
+    return sum(1 for argument in arguments if argument.partition(_OPTION_VALUE_SEPARATOR)[0] in options)
+
+
+def find_option_positions(arguments: list[str], options: frozenset[str]) -> list[tuple[int, str]]:
+    """Each value given to the options, with its position in `arguments`."""
+    positions: list[tuple[int, str]] = []
 
     for index, argument in enumerate(arguments):
         option, separator, inline_value = argument.partition("=")
 
         if option in options and separator:
-            values.append(inline_value)
+            positions.append((index, inline_value))
         elif argument in options and index + 1 < len(arguments):
-            values.append(arguments[index + 1])
-    return values
+            positions.append((index + 1, arguments[index + 1]))
+    return positions
 
 
 def _find_options_end(arguments: list[_Argument], options_with_argument: frozenset[str], bare_option: str = "") -> int:
