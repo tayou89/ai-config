@@ -726,6 +726,14 @@ def windows(rate):
 def reading(at, rate):
     return {'at': at, 'limits': windows(rate), **({'plan': rate.get('planType') or rate.get('plan_type')} if (rate.get('planType') or rate.get('plan_type')) else {})}
 
+# macOS keeps lsof in /usr/sbin and Linux in /usr/bin; a path that is not there
+# made every process read fail, so every run turned unknown.
+def lsof_path():
+    for p in ('/usr/sbin/lsof', '/usr/bin/lsof'):
+        if os.access(p, os.X_OK):
+            return p
+    return shutil.which('lsof') or 'lsof'
+
 def codex_path():
     for p in (os.path.join(HOME, '.local/bin/codex'), '/opt/homebrew/bin/codex', '/usr/local/bin/codex'):
         if os.access(p, os.X_OK):
@@ -1013,7 +1021,7 @@ def read_codex(arguments, kept):
         return present({'limits': limits, 'configured': configured, 'error': error}), {}
     else:
         records = {}
-        command = arguments[1:] or ['/usr/sbin/lsof', '-nP', '-w', '-Fpn', '-c', 'codex']
+        command = arguments[1:] or [lsof_path(), '-nP', '-w', '-Fpn', '-c', 'codex']
         opened, failed = open_records(command)
         ledger = reservation_owners(kept.get(LEDGER_KEY))
         now = time.time() * 1000
@@ -3933,9 +3941,10 @@ export const register: Register = on => {
       </Box>
     ) : null
     // A run this session started shows even before any Codex reading came, and
-    // while the line is hidden and the run open; a line shown with nothing read
-    // yet says so.
-    const hasOpenCodexRun = openCodexWorks.length > 0
+    // while the line is hidden and the run open and confirmed, since one whose
+    // state could not be read may have ended long ago; a line shown with
+    // nothing read yet says so.
+    const hasOpenCodexRun = openCodexWorks.some(w => w.state !== 'unknown')
     const pressCodexSwitch = (): void => void codexSwitcher?.(!isCodexShown)
     const switchButton = (label: string): RenderChildren =>
       slot(SWITCH_KEY, <Button key={SWITCH_KEY} label={label} plain dimColor onPress={pressCodexSwitch} />)
@@ -3947,7 +3956,7 @@ export const register: Register = on => {
         </Text>,
       )
     // Shown: as before the switch, its readings or this session's last run.
-    // Hidden: only this session's run that is still open.
+    // Hidden: only this session's run that is still open and confirmed.
     const isCodexLineDrawn = isCodexShown
       ? hasCodex(codexState) || latestWork(ownWorks, 'codex') !== undefined
       : hasOpenCodexRun
