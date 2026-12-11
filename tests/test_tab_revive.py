@@ -416,7 +416,8 @@ class TabReviveTest(unittest.TestCase):
         self.assertTrue(command.startswith(f"cd -- '{WORKTREE}/sub dir' && claude --resume s1 "))
 
     def test_install_units_writes_and_enables_the_units_and_uninstalling_twice_works(self) -> None:
-        tab_revive._install_units()
+        with mock.patch.object(tab_revive.sys, "platform", "linux"):
+            tab_revive._install_units()
         calls = self.world.read_lines("systemctl.jsonl")
         installed = sorted(path.name for path in (self.world.root / "units").iterdir())
 
@@ -427,6 +428,14 @@ class TabReviveTest(unittest.TestCase):
         self.assertEqual(tab_revive._uninstall_units(), 0)
         self.assertIn(["--user", "disable", "--now", "tab-revive.service"], self.world.read_lines("systemctl.jsonl"))
         self.assertEqual(list((self.world.root / "units").iterdir()), [])
+
+    def test_install_units_writes_nothing_outside_linux(self) -> None:
+        with mock.patch.object(tab_revive.sys, "platform", "darwin"):
+            exit_code = tab_revive._install_units()
+
+        self.assertEqual(exit_code, 1)
+        self.assertFalse((self.world.root / "units").exists())
+        self.assertFalse((self.world.root / "systemctl.jsonl").exists())
 
     def test_record_skips_empty_and_scripted_conversations(self) -> None:
         self.world.add_tab("empty", handle="term_e", written=False)
