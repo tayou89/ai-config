@@ -130,9 +130,10 @@ export type CodexRunState = 'running' | 'done' | 'stopped' | 'unknown'
 export type CodexWorkState = CodexRunState | 'starting'
 export type CodexRecord = CodexWork & { finishedAt?: number }
 
-// The model and reasoning effort a Codex run works with, as Codex spells them.
-// No `effort` when Codex leaves it to the model's own default.
-export type CodexSetting = { model: string; effort?: string }
+// The model and reasoning effort a run works with, as its tool spells them.
+// No `effort` when the tool leaves it to the model's own default.
+export type ModelSetting = { model: string; effort?: string }
+export type CodexSetting = ModelSetting
 
 // What the reader script reads from the run records alone.
 export type CodexLocalOutput = {
@@ -170,11 +171,14 @@ export type Gemini = {
   limits: Limit[]
   limitsAt?: number
   readAt?: number
+  // The model and thinking level the outside review starts Gemini with.
+  setting?: ModelSetting
 }
 
 // What the shared Gemini reader prints: the limits as used shares, or why none.
 export type GeminiOutput = {
   limits?: Limit[]
+  setting?: ModelSetting
   error?: string
 }
 
