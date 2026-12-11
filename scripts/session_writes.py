@@ -57,8 +57,10 @@ from enum import Enum
 from pathlib import Path
 from typing import Any, BinaryIO
 
+from command_reading import CLEANUP_SCRIPT_NAME, JOBS_NAME, is_cleanup_preview, is_jobs_listing
 from folder_owner import FROM_OPTION, TAKE_COMMAND, find_linked_worktree
 from folder_owner import main as run_folder_owner
+from orca_calls import is_orca_call, writes_no_folder
 from own_lines import (
     CommitPoint,
     ContestedLine,
@@ -69,7 +71,15 @@ from own_lines import (
 )
 from path_listing import list_matching_paths
 from session_lineage import CLI_SESSION_VARIABLE, find_session_record, read_cli_session_id
-from shell_command import GH_CONFIG_VARIABLES, CommandCall, GitCommand, expand_shell_command, parse_git_command
+from shell_command import (
+    GH_CONFIG_VARIABLES,
+    PYTHON_PATTERN,
+    CommandCall,
+    GitCommand,
+    expand_shell_command,
+    find_script_index,
+    parse_git_command,
+)
 from workflow_policy import GitReadError, has_git_location_variable, list_filter_drivers
 from workflow_policy import find_repository_root as find_marked_repository
 
@@ -136,7 +146,6 @@ _EXIT_USAGE = 4
 _SCRIPTS_DIRECTORY = Path(__file__).resolve().parent
 _COMMIT_WRAPPER_NAME = "claude-commit.py"
 _SESSION_WRITES_NAME = "session_writes.py"
-_PYTHON_NAMES = frozenset({"python", "python3"})
 _NEVER_RAN_RESULT_PATTERN = re.compile(
     r"PreToolUse:\S+ hook error|The user doesn't want to proceed with this tool use"
     r"|Tool permission request aborted|The server-side auto mode classifier gave no verdict"
@@ -1865,10 +1874,16 @@ def _is_tree_keeping_program(call: CommandCall) -> bool:
         return _is_tree_keeping_git(git_command) and os.sep not in argv[0]
     elif argv[0] == _GH_PROGRAM:
         return _is_tree_keeping_gh(call)
+    elif is_orca_call(call) and os.sep not in argv[0]:
+        return writes_no_folder(call)
+    elif argv[0] == JOBS_NAME:
+        return is_jobs_listing(call)
     elif script == _COMMIT_WRAPPER_NAME:
         return cwd is not None
     elif script == _SESSION_WRITES_NAME:
         return script_arguments[:1] in ([_REPORT_COMMAND], [_ADOPT_COMMAND])
+    elif script == CLEANUP_SCRIPT_NAME:
+        return is_cleanup_preview(call)
     else:
         return os.sep not in argv[0] and argv[0] in _TREE_KEEPING_PROGRAMS
 
@@ -2036,14 +2051,25 @@ def _split_variable(argument: str) -> tuple[str, str]:
     return name, value
 
 
+def _find_script_position(argv: list[str]) -> int:
+    """Where the script a call runs sits: the program itself, or the first word after a Python interpreter's flags,
+    as `python3 -u <script>` or `/usr/bin/python3.12 <script>` (review, 2026-12-12)."""
+    is_interpreted = bool(PYTHON_PATTERN.match(os.path.basename(argv[0])))
+    positions = (
+        index for index in range(1, len(argv)) if find_script_index(argv, os.path.basename(argv[index])) == index
+    )
+
+    return next(positions, 0) if is_interpreted else 0
+
+
 def _read_installed_script(argv: list[str], cwd: str | None) -> tuple[str, list[str]]:
     """The installed script beside this module that a call runs, directly or as `python3 <script>`, and its arguments.
 
     Any other program, or a relative path from an unknown folder, gives an empty name.
     """
-    is_interpreted = argv[0] in _PYTHON_NAMES and len(argv) > 1
-    script = os.path.expanduser(argv[1] if is_interpreted else argv[0])
-    arguments = argv[2:] if is_interpreted else argv[1:]
+    position = _find_script_position(argv)
+    script = os.path.expanduser(argv[position])
+    arguments = argv[position + 1 :]
     is_located = os.sep in script and (os.path.isabs(script) or cwd is not None)
     location = Path(cwd or "", script).resolve().parent if is_located else None
 

@@ -461,6 +461,11 @@ ENV_DIRECTORY_OPTIONS = frozenset({"-C", "--chdir"})
 ENV_SHORT_SPLIT_OPTION = "-S"
 ENV_SPLIT_OPTIONS = frozenset({ENV_SHORT_SPLIT_OPTION, "--split-string"})
 ENV_IGNORE_ENVIRONMENT = "-"
+ENV_LONG_UNSET_OPTION = "--unset"
+ENV_CLEAR_OPTIONS = frozenset({"-i", "--ignore-environment", ENV_IGNORE_ENVIRONMENT})
+ENV_UNSET_LETTER = "u"
+ENV_CLEAR_LETTER = "i"
+ENV_SWITCH_LETTERS = frozenset("0iv")
 ENV_VARIABLE_START = "${"
 ENV_ALL_OPTIONS_WITH_ARGUMENT = ENV_OPTIONS_WITH_ARGUMENT | ENV_DIRECTORY_OPTIONS | ENV_SPLIT_OPTIONS
 XARGS_OPTIONS_WITH_ARGUMENT = frozenset({
@@ -4851,16 +4856,18 @@ class CommandExpander:
         stdin_texts: list[_Argument],
         state: _ExpansionState,
     ) -> list[CommandCall]:
-        end = _find_options_end(arguments, ENV_ALL_OPTIONS_WITH_ARGUMENT, ENV_IGNORE_ENVIRONMENT)
+        end = _find_options_end(arguments, ENV_ALL_OPTIONS_WITH_ARGUMENT, ENV_IGNORE_ENVIRONMENT, _takes_env_value)
         work_dir = state.cwd
         work_dir_text = ""
         split_text = ""
         split_dynamic = False
+        cleared: list[str] = []
 
-        for index in range(1, end):
+        for index in _list_env_option_indexes(arguments, end):
             text = arguments[index].text
             option, _, inline_value = text.partition("=")
 
+            cleared.extend(_list_env_cleared(arguments, index, state.environment))
             if option in ENV_DIRECTORY_OPTIONS:
                 work_dir = _option_directory(arguments, index, inline_value, work_dir)
                 work_dir_text = os.path.join(work_dir_text, inline_value or _text_at(arguments, index + 1))
@@ -4874,7 +4881,11 @@ class CommandExpander:
         rest = arguments[_skip_option_end(arguments, end):]
         words = [*_make_env_split_arguments(split_text, split_dynamic), *rest]
         count = _count_leading_assignments([word.text for word in words])
-        given = [*assignments, *(_split_assignment(word.text) for word in words[:count])]
+        given = [
+            *assignments,
+            *((name, "") for name in cleared),
+            *(_split_assignment(word.text) for word in words[:count]),
+        ]
         variables = {**state.variables, **state.command_variables, **dict(map(_split_assigned_argument, words[:count]))}
         child = dataclasses.replace(
             state,
@@ -8539,11 +8550,67 @@ def find_option_positions(arguments: list[str], options: frozenset[str]) -> list
     return positions
 
 
-def _find_options_end(arguments: list[_Argument], options_with_argument: frozenset[str], bare_option: str = "") -> int:
+def _list_env_cleared(arguments: list[_Argument], index: int, environment: Mapping[str, str]) -> list[str]:
+    """The variables an env option clears: `-u NAME`, `-uNAME`, `--unset[=]NAME`, and every variable for `-i`,
+    `--ignore-environment`, or `-`, also inside a group of short switches such as `-iu NAME` (GNU env manual; review,
+    2026-12-12)."""
+    text = arguments[index].text
+    option, _, inline_value = text.partition("=")
+    group = _split_env_switch_group(text)
+
+    if text in ENV_CLEAR_OPTIONS:
+        return list(environment)
+    elif option == ENV_LONG_UNSET_OPTION:
+        return [inline_value or _text_at(arguments, index + 1)]
+    elif group is not None:
+        switches, has_unset, name = group
+        unset = [name or _text_at(arguments, index + 1)] if has_unset else []
+
+        return [*(environment if ENV_CLEAR_LETTER in switches else []), *unset]
+    else:
+        return []
+
+
+def _split_env_switch_group(text: str) -> tuple[str, bool, str] | None:
+    """A group of env's short switches, as `-iu`, `-uNAME`, or `-0i`: the switches before `u`, whether `u` follows,
+    and the name attached to it; None for any other word."""
+    is_short = text.startswith(OPTION_PREFIX) and not text.startswith(LONG_OPTION_PREFIX)
+    switches, unset_letter, name = text[1:].partition(ENV_UNSET_LETTER)
+
+    return (switches, bool(unset_letter), name) if is_short and set(switches) <= ENV_SWITCH_LETTERS else None
+
+
+def _list_env_option_indexes(arguments: list[_Argument], end: int) -> list[int]:
+    """The positions of env's options before its command, without the words they take as values, so `env -C -i` reads
+    `-i` as a folder (review, 2026-12-12)."""
+    indexes: list[int] = []
+    index = 1
+
+    while index < end:
+        indexes.append(index)
+        index += 2 if _takes_env_value(arguments[index].text) else 1
+    return indexes
+
+
+def _takes_env_value(text: str) -> bool:
+    """Whether an env option takes the next word: the listed options, and a switch group ending in `u`, as `-iu NAME`."""
+    group = _split_env_switch_group(text)
+
+    return text in ENV_ALL_OPTIONS_WITH_ARGUMENT or (group is not None and group[1] and not group[2])
+
+
+def _find_options_end(
+    arguments: list[_Argument],
+    options_with_argument: frozenset[str],
+    bare_option: str = "",
+    takes_value: Callable[[str], bool] | None = None,
+) -> int:
     index = 1
 
     while index < len(arguments) and _is_wrapper_option(arguments[index].text, bare_option):
-        index += 2 if arguments[index].text in options_with_argument else 1
+        text = arguments[index].text
+
+        index += 2 if text in options_with_argument or (takes_value is not None and takes_value(text)) else 1
     return min(index, len(arguments))
 
 

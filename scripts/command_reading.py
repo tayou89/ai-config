@@ -12,7 +12,7 @@ import re
 from collections.abc import Sequence
 from pathlib import Path
 
-from orca_calls import writes_no_folder
+from orca_calls import ORCA_ROUTING_VARIABLES, is_orca_call, writes_no_folder
 from shell_command import (
     OPTION_END,
     OPTION_PREFIX,
@@ -75,6 +75,9 @@ _PROGRAM_RUNNING_VARIABLES = frozenset(
         "LESSCLOSE",
         "LESSOPEN",
         "PAGER",
+        "PYTHONHOME",
+        "PYTHONPATH",
+        "PYTHONUSERBASE",
         "SSH_ASKPASS",
         "VISUAL",
     },
@@ -131,6 +134,11 @@ _RG_PROGRAM = "rg"
 _RG_PROGRAM_OPTIONS = ("--pre",)
 WORKTREE_SUBCOMMAND = "worktree"
 SESSION_WRITES_NAME = "session_writes.py"
+CLEANUP_SCRIPT_NAME = "worktree-cleanup.py"
+_CLEANUP_CHECK_OPTION = "--check"
+_CLEANUP_PREVIEW_WORD_LIMIT = 2
+JOBS_NAME = "jobs"
+_JOBS_LISTING_LETTERS = frozenset("lnprs")
 _REPORT_COMMAND = "report"
 _READING_PROGRAMS = frozenset(
     {
@@ -425,8 +433,35 @@ def is_reading_call(call: CommandCall) -> bool:
         return not _runs_given_code(call, program)
     elif program == SET_NAME:
         return _is_reading_set(call)
+    elif program == JOBS_NAME:
+        return is_jobs_listing(call)
     else:
         return program in _READING_PROGRAMS
+
+
+def is_cleanup_preview(call: CommandCall) -> bool:
+    """Whether a call of the cleanup tool only asks what it would remove: `--check` exits before removing anything
+    (worktree-cleanup.py, read 2026-12-11), while `--` would make `--check` a folder to remove, any other option may
+    remove, and a word known only when the line runs or a variable that runs another program may do either (reviews,
+    2026-12-11 and 2026-12-12)."""
+    index = find_script_index(call.argv, CLEANUP_SCRIPT_NAME)
+    arguments = call.argv[index + 1 :]
+    options = [argument for argument in arguments if argument.startswith(OPTION_PREFIX)]
+    runs_program = any(_is_program_running_variable(name) for name, _ in call.assignments)
+    is_known = not call.dynamic_words and not call.unknown_arguments and not runs_program
+
+    return (
+        index >= 0 and is_known and options == [_CLEANUP_CHECK_OPTION] and len(arguments) <= _CLEANUP_PREVIEW_WORD_LIMIT
+    )
+
+
+def is_jobs_listing(call: CommandCall) -> bool:
+    """Whether a `jobs` call only lists the shell's jobs: `-x` runs the command after it (Bash manual), so only the
+    listing switches count, and a word known only when the line runs may be `-x` (review, 2026-12-11)."""
+    options = [argument for argument in call.argv[1:] if argument.startswith(OPTION_PREFIX)]
+    lists_only = all(len(option) > 1 and set(option[1:]) <= _JOBS_LISTING_LETTERS for option in options)
+
+    return lists_only and not call.dynamic_words and not call.unknown_arguments
 
 
 def _runs_given_code(call: CommandCall, program: str) -> bool:
@@ -686,6 +721,17 @@ def is_variable_change(call: CommandCall, name: str) -> bool:
         return _binds_unknown_reference(call, program) or (mentions and not _only_shows(program, words))
     else:
         return mentions and not is_reading_call(call)
+
+
+def is_orca_rerouted(calls: Sequence[CommandCall]) -> bool:
+    """Whether a line runs Orca and also changes a variable Orca reads to choose the computer or workspace, so where
+    the Orca call acts is unknown; Orca's own words, such as a message body, change no variable."""
+    changes_routing = any(
+        not is_orca_call(call) and any(is_variable_change(call, name) for name in ORCA_ROUTING_VARIABLES)
+        for call in calls
+    )
+
+    return changes_routing and any(is_orca_call(call) for call in calls)
 
 
 def _is_codex_program(word: str) -> bool:

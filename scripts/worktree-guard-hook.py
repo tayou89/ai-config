@@ -67,9 +67,12 @@ from pathlib import Path
 from typing import Any
 
 from command_reading import (
+    CLEANUP_SCRIPT_NAME,
     SESSION_WRITES_NAME,
     VALUE_SEPARATOR,
     WORKTREE_SUBCOMMAND,
+    is_cleanup_preview,
+    is_orca_rerouted,
     is_reading_call,
     is_uncertain_call,
     is_unplaced_path,
@@ -125,6 +128,7 @@ from orca_calls import (
     OrcaTerminal,
     find_launch_folder,
     find_reopened_session,
+    is_orca_call,
     list_path_words,
     list_stopped_terminals,
     list_terminal_holders,
@@ -252,8 +256,6 @@ _WORKTREE_ADD_OPTIONS_WITH_VALUE = frozenset({"-b", "-B", "--reason"})
 _UNGUARDED_WORKTREE_ACTIONS = frozenset({"remove", "move"})
 _COMMIT_WRAPPER_NAME = "claude-commit.py"
 _FOLDER_OWNER_NAME = "folder_owner.py"
-_CLEANUP_SCRIPT_NAME = "worktree-cleanup.py"
-_CLEANUP_PROVING_OPTIONS = frozenset({"--check"})
 _ADOPT_COMMAND = "adopt"
 _READING_OWNER_COMMANDS = frozenset({SHOW_COMMAND, HAND_OVER_COMMAND})
 _ABSOLUTE_PATH_PATTERN = re.compile(r"""(?:^|(?<=[\s'"=(:]))((?:/|~/)[^\s'"<>|;&()`$]+)""")
@@ -292,6 +294,12 @@ _STOP_BUSY_QUESTION = (
     "이 명령은 터미널을 닫아, 그 안에서 돌고 있는 것을 멈춥니다: {terminals}\n"
     "개발 서버나 다른 세션이 돌고 있을 수 있어 여쭙니다. 사용자가 쓰는 앱이나 세션을 멈출지는 사용자만 정할 수 있습니다. "
     "승인하시면 닫히고, 다시 쓰려면 그 터미널을 새로 열어야 합니다. 거절하시면 이 명령은 실행되지 않습니다.\n하려던 일: {what}"
+)
+_NO_OPERATION_PROGRAM = "true"
+_ORCA_ROUTING_QUESTION = (
+    "이 명령은 Orca가 어느 컴퓨터·어느 폴더에서 움직일지 정하는 설정을 같은 줄에서 바꾼 뒤 Orca를 부릅니다.\n"
+    "그래서 Orca가 다른 컴퓨터나 다른 폴더의 탭을 닫거나 열지 미리 알 수 없어 여쭙니다. "
+    "승인하시면 실행되고, 거절하시면 실행되지 않습니다.\n하려던 일: {what}"
 )
 _STOP_UNKNOWN_QUESTION = (
     "이 명령이 닫을 터미널에서 무엇이 돌고 있는지 확인하지 못했습니다({error}).\n"
@@ -530,17 +538,39 @@ def _judge_command(command: str, cwd: str | None, guess: str | None, identity: _
     call whose folder the line hides is also judged in each folder it most likely runs in, or refused where it may
     write and nothing can be guessed."""
     calls = expand_shell_command(command, cwd, _get_config_directory(), cwd_guess=guess)
+    placed = _place_calls(calls)
     is_uncertain = any(is_uncertain_call(call) for call in calls)
     fallback = _judge_uncertain_command(command, cwd, identity) if is_uncertain else _NO_VERDICT
 
     return _merge_verdicts(
         [
-            *(_judge_call(call, identity) for call in calls),
-            *(_judge_hidden_folder(call, identity) for call in calls),
+            *(_judge_call(call, identity) for call in placed),
+            *(_judge_hidden_folder(call, identity) for call in placed),
             fallback,
             _judge_hidden_writes(calls),
+            _judge_orca_routing(command, calls),
         ],
     )
+
+
+def _place_calls(calls: list[CommandCall]) -> list[CommandCall]:
+    """The calls as they act on this computer: on a line that changes where Orca acts, an Orca call acts elsewhere, so
+    only its redirections, which the shell opens here, count, judged as a call that only reads, and the same reading
+    serves the check before the call and the record after it (review, 2026-12-12)."""
+    is_rerouted = is_orca_rerouted(calls)
+
+    return [
+        dataclasses.replace(call, argv=[_NO_OPERATION_PROGRAM]) if is_rerouted and is_orca_call(call) else call
+        for call in calls
+    ]
+
+
+def _judge_orca_routing(command: str, calls: list[CommandCall]) -> _Verdict:
+    """A line that changes where Orca acts before calling it is asked about whole, since the call's own reading would
+    look at this computer and this folder (review, 2026-12-11)."""
+    questions = [_ORCA_ROUTING_QUESTION.format(what=command)] if is_orca_rerouted(calls) else []
+
+    return _Verdict([], questions, [])
 
 
 def _judge_uncertain_command(command: str, cwd: str | None, identity: _IdentityReader) -> _Verdict:
@@ -609,7 +639,7 @@ def _may_write_in_folder(call: CommandCall) -> bool:
 def _changes_no_folder(call: CommandCall) -> bool:
     """A program known to only read, a file command judged by the paths it names, or an Orca call that writes no
     folder."""
-    return is_reading_call(call) or _is_file_command(call) or writes_no_folder(call)
+    return is_reading_call(call) or _is_file_command(call) or writes_no_folder(call) or _is_cleanup_preview(call)
 
 
 def _list_relative_written_paths(call: CommandCall) -> list[str]:
@@ -854,17 +884,28 @@ def _list_call_uses(call: CommandCall, written_paths: list[Path]) -> list[_Folde
         return _list_program_uses(call, written_paths, what)
 
 
+def _is_cleanup_preview(call: CommandCall) -> bool:
+    return _read_cleanup_arguments(call) is not None and is_cleanup_preview(call) and not is_uncertain_call(call)
+
+
+def _read_cleanup_arguments(call: CommandCall) -> list[str] | None:
+    """The arguments a call gives the installed cleanup tool, or None when it runs another program."""
+    index = _find_installed_script(call, CLEANUP_SCRIPT_NAME)
+
+    return call.argv[index + 1 :] if index >= 0 else None
+
+
 def _list_cleanup_folders(call: CommandCall) -> list[Path] | None:
-    """The folders a call of the installed cleanup tool acts on, its working folder and its operands, when it runs in a
-    mode that proves the work kept; None for any other call. The tool removes a worktree only once its branch is merged
-    and nothing in it is unsaved or in use, so a folder whose owner left is not asked about and an open session's stays
-    refused; `--abandoned`, which skips the merge proof for a task the user gave up, stays judged as any program
-    (decision 2026-12-06)."""
-    index = _find_installed_script(call, _CLEANUP_SCRIPT_NAME)
-    arguments = call.argv[index + 1 :] if index >= 0 else []
-    options = {word for word in arguments if word.startswith(OPTION_PREFIX)}
-    operands = [_join(call.cwd, word) for word in arguments if not word.startswith(OPTION_PREFIX)]
-    is_proving = index >= 0 and options <= _CLEANUP_PROVING_OPTIONS and not is_uncertain_call(call)
+    """The folders a call of the installed cleanup tool acts on, its working folder and its operands, when it runs with
+    no option, which proves the work kept; None for any other call, `--check` only reading (_is_cleanup_preview). The
+    tool removes a worktree only once its branch is merged and nothing in it is unsaved or in use, so a folder whose
+    owner left is not asked about and an open session's stays refused; `--abandoned`, which skips the merge proof for a
+    task the user gave up, stays judged as any program (decision 2026-12-06)."""
+    arguments = _read_cleanup_arguments(call)
+    words = arguments or []
+    options = {word for word in words if word.startswith(OPTION_PREFIX)}
+    operands = [_join(call.cwd, word) for word in words if not word.startswith(OPTION_PREFIX)]
+    is_proving = arguments is not None and not options and not is_uncertain_call(call)
 
     return [*_list_work_dirs(call), *operands] if is_proving else None
 
@@ -1065,7 +1106,8 @@ def _record_command_owners(
     """Own the worktrees this call made, which the step before it found missing, and take those it wrote after the
     user approved."""
     calls = try_expand_command(command, cwd)
-    writing = [call for call in calls if _read_owner_command(call) is None and not is_cache_trashing(call)]
+    placed = _place_calls(calls)
+    writing = [call for call in placed if _read_owner_command(call) is None and not is_cache_trashing(call)]
     uses = [use for call in writing for use in _list_call_uses(call, _list_written_absolute_paths(call))]
     has_ended = is_finished and not _may_keep_running(command, calls)
 
