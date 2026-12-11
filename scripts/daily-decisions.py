@@ -29,9 +29,12 @@ manual run and a scheduled one cannot report the same items twice, and mark rele
 the run can read at once (128 items, about 130,000 characters, on 2026-12-11), so pending --save prints a summary,
 show prints the saved list in numbered slices, and mark records it only when told every item was judged.
 
-exists is the scheduled run's precheck: it exits 10 when nothing is new and no file or decision row became unreadable
-since the last check, and 0 otherwise, a failure included; the precheck command turns only 10 into a skip, so a crash,
-which Python reports as 1, still lets the run go on and show it.
+exists exits 10 when nothing is new and no file or decision row became unreadable since the last check, and 0
+otherwise, a failure included; precheck, the scheduled run's precheck, does the same and on a day with nothing new
+sends the no-decisions mail, so a day without any mail means a failed or skipped run, and exits 0 when that mail could
+not go out, so the run opens and tells the settings master. The precheck command turns only 10 into a skip, so a
+crash, which Python reports as 1, still lets the run go on and show it. mail sends the run's summary mail through
+decision_mail, and mail-setup enrolls this computer's key with the web app once (decision 2026-12-11).
 """
 
 from __future__ import annotations
@@ -42,7 +45,6 @@ import json
 import os
 import re
 import sys
-import tempfile
 from collections.abc import Callable, Iterator
 from contextlib import AbstractContextManager
 from dataclasses import asdict, dataclass, replace
@@ -50,6 +52,26 @@ from enum import Enum
 from pathlib import Path
 from typing import Any
 
+from atomic_write import replace_file
+from decision_mail import (
+    Mail,
+    MailKind,
+    MailLimitError,
+    MailNotSetUpError,
+    MailSendError,
+    MailSetupError,
+    MailSummaryError,
+    compose_failed,
+    compose_nothing,
+    compose_report,
+    compose_test,
+    enroll_secret,
+    is_set_up,
+    read_recent_mails,
+    read_settings,
+    read_summary,
+    send_mail,
+)
 from handed_decisions import (
     DecisionRow,
     MarkdownHeading,
@@ -163,6 +185,12 @@ _RESULT_NOTHING = "nothing"
 _EXIT_SUCCESS = 0
 _EXIT_RECORD_FAILURE = 2
 _EXIT_LEASE_HELD = 3
+_EXIT_MAIL_NOT_SET_UP = 4
+_EXIT_SUMMARY_REJECTED = 5
+_SETUP_RETRY_HINT = (
+    "If the request timed out or its answer could not be read, the web app may have stored the key: delete the script"
+    " property secret_sha256 in the project's settings before running mail-setup again."
+)
 _EXIT_NOTHING = 10
 _STATE_TEXT = "{word} {date}"
 _BELOW_LOWEST_HEADING_LEVEL = 7
@@ -323,11 +351,14 @@ def _make_parser() -> argparse.ArgumentParser:
     commands = parser.add_subparsers(required=True)
     pending = commands.add_parser("pending", help="print the items not yet reported as JSON")
     exists = commands.add_parser("exists", help="exit 10 when nothing is to be reported, else 0, a failure included")
+    precheck = commands.add_parser("precheck", help="exists, sending the no-decisions mail on a day with nothing new")
+    mail = commands.add_parser("mail", help="send the morning mail: exit 4 when not set up, 5 for a rejected summary")
+    mail_setup = commands.add_parser("mail-setup", help="enroll a new key with the web app whose address is on stdin")
     show = commands.add_parser("show", help="print a numbered slice of a run file's items as JSON")
     mark = commands.add_parser("mark", help="record the items of a run file as reported and end the run's lease")
     baseline = commands.add_parser("baseline", help="write the first record before the first run")
 
-    for command in (pending, exists, mark, baseline):
+    for command in (pending, exists, precheck, mark, baseline, mail, mail_setup):
         command.add_argument("--notes", type=Path, default=NOTES_ROOT, help="the notes root folder")
         command.add_argument("--state-dir", type=Path, default=STATE_DIRECTORY, help="where the record is kept")
     pending.add_argument(
@@ -345,6 +376,9 @@ def _make_parser() -> argparse.ArgumentParser:
         required=True,
         help="how many of the run file's items the run judged; nothing is recorded unless it is all of them",
     )
+    mail.add_argument("kind", choices=[kind.value for kind in MailKind], help="which mail to send")
+    mail.add_argument("--summary", type=Path, help="report only: the run's summary file in the state folder's runs")
+    mail.add_argument("--saved", type=Path, help="report only: the run file pending --save wrote")
     baseline.add_argument(
         "--floor",
         type=datetime.date.fromisoformat,
@@ -353,6 +387,9 @@ def _make_parser() -> argparse.ArgumentParser:
     )
     pending.set_defaults(run=_run_pending)
     exists.set_defaults(run=_run_exists)
+    precheck.set_defaults(run=_run_precheck)
+    mail.set_defaults(run=_run_mail)
+    mail_setup.set_defaults(run=_run_mail_setup)
     show.set_defaults(run=_run_show)
     mark.set_defaults(run=_run_mark)
     baseline.set_defaults(run=_run_baseline)
@@ -384,6 +421,50 @@ def _run_pending(options: argparse.Namespace) -> int:
     except RunLeaseError as error:
         print(str(error), file=sys.stderr)
         return _EXIT_LEASE_HELD
+
+
+def _run_precheck(options: argparse.Namespace) -> int:
+    exit_code = _run_exists(options)
+
+    if exit_code == _EXIT_NOTHING:
+        return _send_nothing_mail(options.state_dir)
+    else:
+        return exit_code
+
+
+def _run_mail(options: argparse.Namespace) -> int:
+    try:
+        now = datetime.datetime.now().astimezone()
+        mail = _compose_mail(options, now)
+
+        is_sent = send_mail(options.state_dir, mail, now)
+
+        print(f"Sent the {mail.kind.value} mail: {mail.subject}" if is_sent else "Today's mail went out already.")
+        return _EXIT_SUCCESS
+    except MailNotSetUpError as error:
+        print(f"No mail was sent; the mail is not set up on this computer: {error}", file=sys.stderr)
+        return _EXIT_MAIL_NOT_SET_UP
+    except MailSummaryError as error:
+        print(f"No mail was sent; the summary file does not match the run: {error}", file=sys.stderr)
+        return _EXIT_SUMMARY_REJECTED
+    except (MailLimitError, MailSendError, LockTimeoutError, OSError) as error:
+        print(f"No mail was sent: {type(error).__name__}: {error}", file=sys.stderr)
+        return _EXIT_RECORD_FAILURE
+
+
+def _run_mail_setup(options: argparse.Namespace) -> int:
+    """The address comes on standard input, so it stays out of the command line and the conversation."""
+    try:
+        enroll_secret(options.state_dir, sys.stdin.readline().strip())
+        print("The key is set up: the web app took it, and this computer keeps it in its state folder.")
+        return _EXIT_SUCCESS
+    except (MailSetupError, LockTimeoutError) as error:
+        print(f"Nothing was set up: {type(error).__name__}: {error}", file=sys.stderr)
+        return _EXIT_RECORD_FAILURE
+    except (MailSendError, OSError) as error:
+        print(f"Nothing was set up: {type(error).__name__}: {error}", file=sys.stderr)
+        print(_SETUP_RETRY_HINT, file=sys.stderr)
+        return _EXIT_RECORD_FAILURE
 
 
 def _run_exists(options: argparse.Namespace) -> int:
@@ -475,6 +556,61 @@ def _run_baseline(options: argparse.Namespace) -> int:
         return _EXIT_RECORD_FAILURE
 
 
+def _send_nothing_mail(state_directory: Path) -> int:
+    """Auxiliary to the precheck: not set up, or the day's mail already sent, keeps the skip; a mail that could not
+    go out opens the run instead, since a skipped run would tell no one, and so does a crash here, which exits 1."""
+    try:
+        now = datetime.datetime.now().astimezone()
+
+        if is_set_up(state_directory):
+            send_mail(state_directory, compose_nothing(now.date()), now)
+        return _EXIT_NOTHING
+    except (MailNotSetUpError, MailLimitError, MailSendError, LockTimeoutError, OSError) as error:
+        print(f"The no-decisions mail did not go out: {type(error).__name__}: {error}", file=sys.stderr)
+        return _EXIT_SUCCESS
+
+
+def _compose_mail(options: argparse.Namespace, now: datetime.datetime) -> Mail:
+    kind = MailKind(options.kind)
+
+    if kind == MailKind.REPORT:
+        return _compose_report_mail(options)
+    elif kind == MailKind.NOTHING:
+        return compose_nothing(now.date())
+    elif kind == MailKind.FAILED:
+        return compose_failed(now.date())
+    else:
+        return compose_test(now.date())
+
+
+def _compose_report_mail(options: argparse.Namespace) -> Mail:
+    """Only a run file and a summary in this computer's runs folder, the default notes with the default state folder,
+    and a note in the report folder, so another session cannot mail text or settings of its own through this command."""
+    state_directory: Path = options.state_dir
+
+    _check_default_notes(state_directory, options.notes)
+    _check_run_folder_file(state_directory, options.saved)
+    _check_run_folder_file(state_directory, options.summary)
+    run_items = _read_run_items(options.saved)
+    summary = read_summary(options.summary, run_items)
+    report_folder = options.notes / REPORT_FOLDER_NAME
+
+    _check_note_exists(report_folder, summary.note)
+    return compose_report(summary, len(run_items), read_settings(report_folder))
+
+
+def _read_run_items(saved: Path) -> list[dict[str, Any]]:
+    try:
+        items = json.loads(saved.read_text(encoding=_ENCODING))[_ITEMS_KEY]
+
+        if isinstance(items, list):
+            return items
+        else:
+            raise MailSummaryError(f"{saved} has no item list")
+    except (OSError, ValueError, KeyError, TypeError) as error:
+        raise MailSummaryError(f"{saved}: {type(error).__name__}: {error}") from error
+
+
 def _start_run(state_directory: Path, run: str, items: tuple[Item, ...], now: datetime.datetime) -> ReportedRecord:
     """Reads the record, or makes a first run's, before taking the lease, so a broken record never leaves one."""
     with _hold_lock(state_directory):
@@ -540,6 +676,7 @@ def _make_listing(
         "unreadable_rows": list(collection.unreadable_rows),
         "answer_logs": [{"path": path, "last_date": last} for path, last in collection.answer_logs],
         "recent_checks": checks,
+        "recent_mails": read_recent_mails(state_directory),
         _ITEMS_KEY: [asdict(item) for item in select_pending(collection.items, record)],
     }
 
@@ -582,7 +719,7 @@ def _take_lease(state_directory: Path, run: str, now: datetime.datetime) -> None
     else:
         lease = {_RUN_KEY: run, _STARTED_KEY: now.isoformat(), _EXPIRES_KEY: (now + _LEASE_LIFETIME).isoformat()}
 
-        _replace_file(lease_path, json.dumps(lease))
+        replace_file(lease_path, json.dumps(lease))
 
 
 def _release_lease(state_directory: Path, run: str) -> None:
@@ -629,7 +766,7 @@ def _write_mirror(state_directory: Path, notes_root: Path) -> None:
         if report_folder.is_dir() and _is_default_state(state_directory):
             text = (state_directory / _RECORD_FILE_NAME).read_text(encoding=_ENCODING)
 
-            _replace_file(report_folder / _MIRROR_FILE_NAME, text)
+            replace_file(report_folder / _MIRROR_FILE_NAME, text)
     except (OSError, ValueError) as error:
         print(f"The reading copy in the report folder was not updated: {error}", file=sys.stderr)
 
@@ -676,7 +813,7 @@ def _write_record(record_path: Path, record: ReportedRecord) -> None:
         _ITEMS_KEY: {item_id: asdict(value) for item_id, value in record.items.items()},
     }
 
-    _replace_file(record_path, json.dumps(data, ensure_ascii=False, indent=1, sort_keys=True))
+    replace_file(record_path, json.dumps(data, ensure_ascii=False, indent=1, sort_keys=True))
 
 
 def _add_check(state_directory: Path, result: str, unreadable: list[str]) -> None:
@@ -690,7 +827,7 @@ def _add_check(state_directory: Path, result: str, unreadable: list[str]) -> Non
         }
         checks = [*_read_checks(state_directory), check][-_CHECK_HISTORY_LENGTH:]
 
-        _replace_file(state_directory / _LAST_CHECK_FILE_NAME, json.dumps({_CHECKS_KEY: checks}, ensure_ascii=False))
+        replace_file(state_directory / _LAST_CHECK_FILE_NAME, json.dumps({_CHECKS_KEY: checks}, ensure_ascii=False))
     except OSError:
         pass
 
@@ -717,6 +854,24 @@ def _check_judged_count(listing: dict[str, Any], judged: int) -> None:
         raise UnjudgedItemsError(f"The run judged {judged} of {total} items; read the rest with show, then mark.")
 
 
+def _check_default_notes(state_directory: Path, notes_root: Path) -> None:
+    """The real key mails only the real notes, so other notes cannot bring settings that show more titles."""
+    if _is_default_state(state_directory) and notes_root.expanduser().resolve() != NOTES_ROOT.resolve():
+        raise MailSummaryError(f"the default state folder mails only notes from {NOTES_ROOT}")
+
+
+def _check_run_folder_file(state_directory: Path, path: Path | None) -> None:
+    runs = (state_directory / _RUNS_FOLDER_NAME).resolve()
+
+    if path is None or path.resolve().parent != runs:
+        raise MailSummaryError(f"a report mail needs --summary and --saved files in {runs}")
+
+
+def _check_note_exists(report_folder: Path, note: str) -> None:
+    if not (report_folder / note).is_file():
+        raise MailSummaryError(f"{report_folder / note} does not exist; the summary names the note this run wrote")
+
+
 def _check_no_record(state_directory: Path) -> None:
     record_path = state_directory / _RECORD_FILE_NAME
 
@@ -735,34 +890,6 @@ def _read_json(path: Path) -> dict[str, Any] | None:
         return data if isinstance(data, dict) else None
     except (OSError, ValueError):
         return None
-
-
-def _replace_file(path: Path, text: str) -> None:
-    """Writes beside the target and renames over it, so a reader never sees half a file."""
-    path.parent.mkdir(parents=True, exist_ok=True)
-    descriptor, temporary = tempfile.mkstemp(dir=path.parent, prefix=f".{path.name}.", suffix=".tmp")
-
-    try:
-        with os.fdopen(descriptor, "w", encoding=_ENCODING) as handle:
-            handle.write(text)
-            handle.flush()
-            os.fsync(handle.fileno())
-        os.replace(temporary, path)
-        _sync_folder(path.parent)
-    except BaseException:
-        Path(temporary).unlink(missing_ok=True)
-        raise
-
-
-def _sync_folder(folder: Path) -> None:
-    """Makes the rename durable too, so a crash right after it leaves the new file rather than an empty one, which
-    once emptied a synced record (2026-12-06)."""
-    descriptor = os.open(folder, os.O_RDONLY)
-
-    try:
-        os.fsync(descriptor)
-    finally:
-        os.close(descriptor)
 
 
 def _write_new_file(path: Path, text: str) -> None:
