@@ -2700,6 +2700,30 @@ test('a Codex run this session starts shows its line while the line is hidden', 
   expect(codexReads).not.toContain('server')
 })
 
+test('a hidden Codex line stays hidden once its run can no longer be confirmed', async ($, on) => {
+  const output: CodexLocalOutput = { working: [], running: 0 }
+
+  storeSeed.next = {}
+  const clock = engine(on, [], undefined, [], true, [], output)
+
+  await $.session.start({ cwd: '/', surface: 'desktop', isInteractive: true })
+  await clock.advance(1)
+  const record = codexRecord('state', clock.now())
+
+  await publishCodex(output, [record], clock)
+  await $.tool.call({ tool: ESTIMATE, maker: 'codex', minutes: 10 })
+  const running = await $.ui.mount({ ...ABOVE, surface: 'desktop' })
+
+  expect(await running.find({ key: 'codex' })).toBeDefined()
+  await running.unmount()
+  await publishCodex(output, [{ ...record, state: 'unknown' }], clock)
+  const unknown = await $.ui.mount({ ...ABOVE, surface: 'desktop' })
+
+  expect(await unknown.find({ key: 'codex' })).toBeUndefined()
+  expect(await unknown.find({ key: 'codex-switch' })).toBeDefined()
+  await unknown.unmount()
+})
+
 test('a session takes the Gemini reading another made and reads anew once it is ten minutes old', async ($, on) => {
   const clock = engine(on)
   const unread = { at: Math.floor(clock.now()) - 9 * 60_000, output: { error: "Gemini's limits could not be read" } }

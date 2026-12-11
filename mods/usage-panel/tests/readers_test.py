@@ -10,6 +10,7 @@ import fcntl
 import json
 import os
 import re
+import shutil
 import subprocess
 import tempfile
 import time
@@ -227,6 +228,15 @@ class SharedReaderTest(unittest.TestCase):
         output: dict[str, Any] = json.loads(ran.stdout)["output"]
 
         return output
+
+    @unittest.skipUnless(shutil.which("lsof", path="/usr/sbin:/usr/bin"), "lsof is not installed")
+    def test_the_default_process_reader_finds_lsof_where_this_system_keeps_it(self) -> None:
+        path = os.path.join(self._shared, f"{CODEX_LOCAL_NAME}.json")
+        argv = [PYTHON, "-I", "-c", CODEX, path, "", NOW_ONLY, LIMIT_SECONDS, *LOCAL]
+        ran = subprocess.run(argv, env={"HOME": self._home}, capture_output=True, text=True, check=False)
+
+        self.assertEqual(ran.returncode, 0, ran.stderr)
+        self.assertFalse(json.loads(ran.stdout)["output"].get("isProcessReadFailed"))
 
     def test_the_busy_code_is_the_one_the_mod_waits_for(self) -> None:
         self.assertIn(f"\nBUSY = {BUSY}\n", SHARED_READER)
