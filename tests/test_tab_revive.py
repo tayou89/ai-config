@@ -2,6 +2,9 @@
 
 from __future__ import annotations
 
+import contextlib
+import fcntl
+import io
 import json
 import os
 import shlex
@@ -411,7 +414,9 @@ class TabReviveTest(unittest.TestCase):
             model="",
             effort="",
         )
-        command = tab_revive._build_claude_command(tab, datetime(2026, 12, 12, 4, 20))
+        command = tab_revive._build_claude_command(
+            tab, tab_revive._build_boot_notice(tab, datetime(2026, 12, 12, 4, 20))
+        )
 
         self.assertTrue(command.startswith(f"cd -- '{WORKTREE}/sub dir' && claude --resume s1 "))
 
@@ -487,6 +492,159 @@ class TabReviveTest(unittest.TestCase):
         self.assertEqual(len(tab_revive._list_snapshots()), tab_revive._KEPT_BOOTS)
         self.assertEqual(tab_revive._list_snapshots()[0].boot_id, "boot-02")
 
+    def test_reopen_opens_a_tab_closed_earlier_in_this_boot_with_its_options_and_own_notice(self) -> None:
+        flags = "--dangerously-skip-permissions --model m1 --effort xhigh"
+        process_id = self.world.add_tab("s1", handle=REAL_HANDLE, flags=flags)
+
+        tab_revive._record_tabs()
+        self.world.remove_process(process_id)
+        tab_revive._record_tabs()
+        self._start_conversations_on_create()
+        code, output, _ = self._reopen("s1")
+        words = shlex.split(self.world.read_lines(STARTED_FILE)[0]["command"])
+
+        self.assertEqual((code, output.strip()), (0, "term_new"))
+        self.assertEqual(
+            words[:7], ["claude", "--dangerously-skip-permissions", "--model", "m1", "--effort", "xhigh", "--resume"]
+        )
+        self.assertEqual(words[7], "s1")
+        self.assertIn(REAL_HANDLE, words[8])
+        self.assertIn("tab-revive.py reopen", words[8])
+        self.assertNotIn("다시 켜져", words[8])
+        self.assertFalse(question_log.is_human_text(words[8]))
+        self.assertEqual(tab_revive._read_catalog()["s1"].tab.terminal_handle, "term_new")
+
+    def test_reopen_finds_the_conversation_by_its_old_handle_and_takes_given_options(self) -> None:
+        process_id = self.world.add_tab("s1", handle="term_old", flags="--dangerously-skip-permissions --effort xhigh")
+
+        tab_revive._record_tabs()
+        self.world.remove_process(process_id)
+        self._start_conversations_on_create()
+        code, _, _ = self._reopen("term_old", "--no-bypass", "--effort", "low")
+        words = shlex.split(self.world.read_lines(STARTED_FILE)[0]["command"])
+
+        self.assertEqual(code, 0)
+        self.assertEqual(words[:5], ["claude", "--effort", "low", "--resume", "s1"])
+
+    def test_reopen_lists_the_conversations_of_a_handle_used_twice_and_opens_none(self) -> None:
+        for session_id in ("s1", "s2"):
+            process_id = self.world.add_tab(session_id, handle="term_x")
+
+            tab_revive._record_tabs()
+            self.world.remove_process(process_id)
+        code, _, errors = self._reopen("term_x")
+
+        self.assertEqual(code, tab_revive._REOPEN_NOT_OPENED_EXIT)
+        self.assertIn("s1\ns2", errors)
+        self.assertEqual(self.world.read_lines(STARTED_FILE), [])
+
+    def test_reopen_refuses_at_once_a_conversation_a_session_file_shows_running(self) -> None:
+        tab_process_id = self.world.add_tab("s1", handle="term_s1")
+
+        tab_revive._record_tabs()
+        self.world.remove_process(tab_process_id)
+        picker_process_id = self.world.add_process("claude", 1, "claude\0--continue\0", {})
+        session = {"pid": picker_process_id, "sessionId": "s1", "procStart": str(picker_process_id * 7)}
+
+        (self.world.sessions / f"{picker_process_id}.json").write_text(json.dumps(session))
+        code, _, errors = self._reopen("s1")
+
+        self.assertEqual(code, tab_revive._REOPEN_RUNNING_EXIT)
+        self.assertIn(tab_revive._RUNNING_OUTSIDE_TABS, errors)
+        self.assertEqual(self.world.read_lines(STARTED_FILE), [])
+
+    def test_reopen_waits_for_no_boot_revive(self) -> None:
+        self.world.state.mkdir()
+        with (self.world.state / tab_revive._LOCK_FILE).open("w") as lock:
+            fcntl.flock(lock, fcntl.LOCK_EX)
+            code, _, errors = self._reopen("s1")
+        self.assertEqual((code, errors.strip()), (tab_revive._REOPEN_BUSY_EXIT, tab_revive._REOPEN_BUSY))
+
+    def test_reopen_of_an_unrecorded_conversation_needs_every_option(self) -> None:
+        (self.world.projects / "folder" / "s9.jsonl").write_text("{}\n")
+        self._start_conversations_on_create()
+        missing_code, _, errors = self._reopen("s9", "--model", "m1")
+        code, _, _ = self._reopen("s9", "--cwd", "/work/x", "--no-bypass", "--model", "m1", "--effort", "high")
+        started = self.world.read_lines(STARTED_FILE)
+
+        self.assertEqual(missing_code, tab_revive._REOPEN_NOT_OPENED_EXIT)
+        self.assertIn("--cwd, --bypass/--no-bypass, --effort", errors)
+        self.assertEqual(code, 0)
+        self.assertEqual(started[0]["worktree"], "path:/work/x")
+        self.assertEqual(
+            shlex.split(started[0]["command"])[:6], ["claude", "--model", "m1", "--effort", "high", "--resume"]
+        )
+
+    def test_reopen_without_proc_takes_the_session_file_and_orca_handle_as_the_start(self) -> None:
+        (self.world.projects / "folder" / "s9.jsonl").write_text("{}\n")
+        original = tab_revive._run_orca
+
+        def run_and_write_session(arguments: list[str], timeout_seconds: float) -> dict[str, Any] | None:
+            answer: dict[str, Any] | None = original(arguments, timeout_seconds)
+            session = {"pid": os.getpid(), "sessionId": "s9"}
+
+            if answer and arguments[:2] == ["terminal", "create"]:
+                (self.world.sessions / "1.json").write_text(json.dumps(session))
+            return answer
+
+        with mock.patch.object(tab_revive, "_PROC_ROOT", self.world.root / "no-proc"):
+            with mock.patch.object(tab_revive, "_run_orca", run_and_write_session):
+                code, output, _ = self._reopen(
+                    "s9", "--cwd", "/work/x", "--bypass", "--model", "m1", "--effort", "high"
+                )
+        self.assertEqual((code, output.strip()), (0, "term_new"))
+
+    def test_the_conversation_list_keeps_closed_tabs_and_drops_ones_older_than_claude_keeps(self) -> None:
+        process_id = self.world.add_tab("s1", handle="term_s1")
+
+        with mock.patch.object(tab_revive.time, "time", return_value=1000.0):
+            tab_revive._record_tabs()
+        self.world.remove_process(process_id)
+        with mock.patch.object(tab_revive.time, "time", return_value=1001.0):
+            tab_revive._record_tabs()
+        self.assertEqual(list(tab_revive._read_catalog()), ["s1"])
+        with mock.patch.object(tab_revive.time, "time", return_value=1001.0 + tab_revive._CATALOG_KEPT_SECONDS):
+            tab_revive._record_tabs()
+        self.assertEqual(tab_revive._read_catalog(), {})
+
+    def test_reopen_by_an_old_handle_takes_the_newest_options_its_conversation_ran_with(self) -> None:
+        old_process_id = self.world.add_tab("s1", handle="term_old", flags="--effort xhigh")
+
+        with mock.patch.object(tab_revive, "_read_boot_id", return_value="boot-old"):
+            tab_revive._record_tabs()
+        self.world.remove_process(old_process_id)
+        new_process_id = self.world.add_tab("s1", handle="term_new", flags="--effort low")
+        tab_revive._record_tabs()
+        self.world.remove_process(new_process_id)
+        self._start_conversations_on_create()
+        code, _, _ = self._reopen("term_old")
+        words = shlex.split(self.world.read_lines(STARTED_FILE)[0]["command"])
+
+        self.assertEqual(code, 0)
+        self.assertEqual(words[:3], ["claude", "--effort", "low"])
+
+    def test_a_damaged_conversation_list_is_left_as_it_is(self) -> None:
+        catalog = self.world.state / tab_revive._CATALOG_FILE
+
+        catalog.parent.mkdir(parents=True, exist_ok=True)
+        catalog.write_text("{damaged")
+        self.world.add_tab("s1", handle="term_s1")
+        tab_revive._record_tabs()
+        self.assertEqual(catalog.read_text(), "{damaged")
+
+    def test_reopen_says_a_missing_transcript_first_and_counts_an_empty_option_as_missing(self) -> None:
+        (self.world.projects / "folder" / "s9.jsonl").write_text("{}\n")
+        missing_code, _, missing_errors = self._reopen("s8")
+        empty_code, _, empty_errors = self._reopen(
+            "s9", "--cwd", "/work/x", "--no-bypass", "--model", "", "--effort", "high"
+        )
+
+        self.assertEqual(missing_code, tab_revive._REOPEN_NOT_OPENED_EXIT)
+        self.assertIn("s8", missing_errors)
+        self.assertNotIn("--cwd", missing_errors)
+        self.assertEqual(empty_code, tab_revive._REOPEN_NOT_OPENED_EXIT)
+        self.assertIn("--model", empty_errors)
+
     def _record_old_boot(self, *session_ids: str) -> list[int]:
         self.world.set_boot(OLD_BOOT)
         pids = [self.world.add_tab(session_id, handle=f"term_{session_id}") for session_id in session_ids]
@@ -496,6 +654,15 @@ class TabReviveTest(unittest.TestCase):
             self.world.remove_process(pid)
         self.world.set_boot(NEW_BOOT)
         return pids
+
+    def _reopen(self, *arguments: str) -> tuple[int, str, str]:
+        output = io.StringIO()
+        errors = io.StringIO()
+
+        (self.world.orca_folder / "reachable").touch()
+        with contextlib.redirect_stdout(output), contextlib.redirect_stderr(errors):
+            code = tab_revive.main(["reopen", *arguments])
+        return code, output.getvalue(), errors.getvalue()
 
     def _revive(self) -> int:
         (self.world.orca_folder / "reachable").touch()

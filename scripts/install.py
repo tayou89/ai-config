@@ -193,6 +193,8 @@ RUNTIME_SCRIPTS = (
     "secret_text.py",
     "secret_paths.py",
     "shell_command.py",
+    "integration_commands.py",
+    "orca_calls.py",
     "command_reading.py",
     "secret_reads.py",
     "tool_calls.py",
@@ -202,11 +204,11 @@ RUNTIME_SCRIPTS = (
     "own_lines.py",
     "session_lineage.py",
     "path_listing.py",
-    "integration_commands.py",
     "workflow_policy.py",
     "bypass-guard-hook.py",
     "integration_lock.py",
     "folder_owner.py",
+    "harmless_calls.py",
     "session_writes.py",
     "session_commits.py",
     "claude-commit.py",
@@ -248,6 +250,7 @@ RUNTIME_SCRIPTS = (
     "notes-place-hook.py",
     "plan-reminder-hook.py",
     "tab-revive.py",
+    "orca-tab-sweep.py",
 )
 MAINTENANCE_SCRIPTS = (
     "install.py",
@@ -260,11 +263,17 @@ MAINTENANCE_SCRIPTS = (
 HOOKS_PATH_KEY = "core.hooksPath"
 EXCLUDES_FILE_KEY = "core.excludesFile"
 # Each line every repository must ignore, with the paths Git checks to confirm it: claude-plans/ for the plans the
-# worktree guard lets sessions write in an original checkout, and the folder Claude Code stages its file writes in, at a
-# repository's top and below it.
+# worktree guard lets sessions write in an original checkout, the folder Claude Code stages its file writes in, at a
+# repository's top and below it, and the caches that Python tools and macOS make again on their own, so a task folder
+# holding only them reads as clean to the cleanup and the commit check (decision 2026-12-06).
 GLOBAL_GIT_IGNORE = {
     "claude-plans/": ("claude-plans/plan-example.md",),
     "**/.claude/.cc-writes/": (".claude/.cc-writes/staged-file", "project/.claude/.cc-writes/staged-file"),
+    "__pycache__/": ("__pycache__/module.cpython-312.pyc", "package/__pycache__/module.cpython-312.pyc"),
+    ".mypy_cache/": (".mypy_cache/CACHEDIR.TAG", "package/.mypy_cache/CACHEDIR.TAG"),
+    ".ruff_cache/": (".ruff_cache/CACHEDIR.TAG", "package/.ruff_cache/CACHEDIR.TAG"),
+    ".pytest_cache/": (".pytest_cache/CACHEDIR.TAG", "package/.pytest_cache/CACHEDIR.TAG"),
+    ".DS_Store": (".DS_Store", "folder/.DS_Store"),
 }
 GLOBAL_GIT_IGNORE_HEADER = "# Paths every repository ignores, from ai-config scripts/install.py; lines below this block can override them"
 GLOBAL_GIT_IGNORE_BACKUP = "global-git-ignore"

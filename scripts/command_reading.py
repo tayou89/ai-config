@@ -12,6 +12,7 @@ import re
 from collections.abc import Sequence
 from pathlib import Path
 
+from orca_calls import writes_no_folder
 from shell_command import (
     OPTION_END,
     OPTION_PREFIX,
@@ -49,6 +50,12 @@ _READING_GIT_SUBCOMMANDS = frozenset(
     },
 )
 _PROGRAM_RUNNING_GIT_OPTIONS = ("--output", "--ext-diff", "--textconv", "--open-files-in-pager", "-O")
+_CACHE_NAMES = frozenset({"__pycache__", ".mypy_cache", ".ruff_cache", ".pytest_cache", ".DS_Store"})
+_CACHE_TRASHING_PROGRAMS = frozenset({"trash", "trash-put"})
+_TRASH_OPTIONS = frozenset({"-d", "--directory", "-f", "--force", "-r", "-R", "--recursive", "-v", "--verbose"})
+_GIO_PROGRAM = "gio"
+_GIO_TRASH_ACTION = "trash"
+_GIO_TRASH_OPTIONS = frozenset({"-f", "--force"})
 _SAFE_GIT_CONFIG_PREFIXES = ("core.quotepath", "color.")
 _GIT_CONFIG_OPTION = "-c"
 _GIT_LOCATION_VARIABLES = frozenset({"GIT_DIR", "GIT_WORK_TREE", "GIT_INDEX_FILE", "GIT_COMMON_DIR"})
@@ -245,6 +252,7 @@ _SUBSTITUTION_MARKS = ("$(", "`")
 _CALLBACK_READERS = frozenset({"mapfile", "readarray"})
 _CALLBACK_OPTION_LETTER = "C"
 _LONG_OPTION_PREFIX = "--"
+_SINGLE_SWITCH_LENGTH = 2
 _GH_PROGRAM = "gh"
 _READING_GH_COMMANDS = {
     "pr": frozenset({"view", "list", "checks", "status", "diff"}),
@@ -793,8 +801,10 @@ def list_assigned_names(call: CommandCall) -> list[str]:
 
 
 def is_uncertain_call(call: CommandCall) -> bool:
-    """Whether a call that may write hides where: a word only known when it runs, or a folder the hook cannot see."""
-    may_write = bool(call.write_targets) or not is_reading_call(call)
+    """Whether a call that may write hides where: a word only known when it runs, or a folder the hook cannot see. An
+    Orca call that writes no folder hides at most a value Orca passes on, such as a message body read from a file
+    with `$(cat …)`, so the paths elsewhere in its line are no use of their folders (2026-12-11)."""
+    may_write = bool(call.write_targets) or not (is_reading_call(call) or writes_no_folder(call))
     moves_git = any(name in _GIT_LOCATION_VARIABLES for name, _ in call.assignments)
 
     hides_place = call.hides_words or call.unknown_arguments or call.runs_unread_code or call.cwd is None
@@ -804,6 +814,54 @@ def is_uncertain_call(call: CommandCall) -> bool:
 
 def _is_program_running_variable(name: str) -> bool:
     return name in _PROGRAM_RUNNING_VARIABLES or name.startswith(_GIT_CONFIG_VARIABLE_PREFIX)
+
+
+def list_trashed_caches(call: CommandCall) -> list[str] | None:
+    """The paths a call moves to the Trash when each is a cache that tools make again on their own, a path with a part
+    in _CACHE_NAMES once `..` and links are resolved, and the call writes nothing else; None for any other call, one
+    whose words are known only when it runs, and one that deletes for good, such as `rm`, since the decision answered
+    a dialog about the Trash and permanent deletion stays the user's (decision 2026-12-06: "그런건 알아서 하면되는거
+    아닌가?"; review, 2026-12-07). Whether Git tracks a file there is the caller's check, since a repository may keep
+    such a file."""
+    operands = _list_trash_operands(call)
+    paths = [join_cwd(call, operand) for operand in operands or []]
+    writes_more = bool(call.write_targets or call.dynamic_write_targets or call.dynamic_words)
+    is_cache_only = bool(paths) and not writes_more and not is_uncertain_call(call) and all(map(_is_cache_path, paths))
+
+    return paths if is_cache_only else None
+
+
+def _is_cache_path(path: str) -> bool:
+    """Whether a path is or lies in a cache, judged as written and with its links resolved before any `..` after them,
+    so a link named like a cache, or one inside a cache followed by `..`, cannot stand for another folder."""
+    normal = os.path.normpath(path)
+    forms = (normal, os.path.realpath(path))
+
+    return not is_unplaced_path(normal) and all(_CACHE_NAMES & set(Path(form).parts) for form in forms)
+
+
+def _list_trash_operands(call: CommandCall) -> list[str] | None:
+    """The operands of `trash`, `trash-put`, and `gio trash`, every word after `--` included, when every option only
+    changes how they move what they name; None for another program and for an option such as `--trash-dir`, which
+    picks where the files go, `trash -e`, which empties the Trash, or `gio trash --empty`."""
+    program = read_program(call)
+    is_gio_trash = program == _GIO_PROGRAM and call.argv[1:2] == [_GIO_TRASH_ACTION]
+    arguments = call.argv[2:] if is_gio_trash else call.argv[1:]
+    end = arguments.index(OPTION_END) if OPTION_END in arguments else len(arguments)
+    options = {option for word in arguments[:end] if word.startswith(OPTION_PREFIX) for option in _split_switches(word)}
+    operands = [word for word in arguments[:end] if not word.startswith(OPTION_PREFIX)] + arguments[end + 1 :]
+    allowed = _GIO_TRASH_OPTIONS if is_gio_trash else _TRASH_OPTIONS
+    is_known = (is_gio_trash or program in _CACHE_TRASHING_PROGRAMS) and options <= allowed
+
+    return operands if is_known else None
+
+
+def _split_switches(word: str) -> list[str]:
+    """A cluster of one-letter switches, such as `-rv`, as the switches it holds; a long option stays whole."""
+    if word.startswith(_LONG_OPTION_PREFIX) or len(word) <= _SINGLE_SWITCH_LENGTH:
+        return [word]
+    else:
+        return [f"{OPTION_PREFIX}{letter}" for letter in word[1:]]
 
 
 def is_unplaced_path(path: str) -> bool:

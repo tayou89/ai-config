@@ -8,7 +8,8 @@ import os
 import re
 import subprocess
 import sys
-from collections.abc import Sequence
+from collections.abc import Collection, Sequence
+from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Literal, overload
 
@@ -25,6 +26,12 @@ BRANCH_REF_PREFIX = "refs/heads/"
 PULL_HEAD_REF = "refs/pull/{number}/head"
 _PROCESS_FIELD = "p"
 _NAME_FIELD = "n"
+_SHELL_PROGRAMS = frozenset({"bash", "dash", "fish", "sh", "zsh"})
+_LOGIN_SHELL_MARK = "-"
+_PROCESS_FOLDER = Path("/proc")
+_ENVIRONMENT_FILE = "environ"
+_ENVIRONMENT_SEPARATOR = b"\0"
+_VARIABLE_SEPARATOR = "="
 _DELETED_TIP = re.compile(r"\(was ([0-9a-f]+)\)")
 
 
@@ -152,6 +159,125 @@ def list_worktree_users(worktree: Path) -> list[int]:
     return sorted(inside - _list_own_processes(parents, inside))
 
 
+@dataclass(frozen=True)
+class ProcessTable:
+    """The processes running at one moment, each with its parent and its program name."""
+
+    parents: dict[int, int]
+    programs: dict[int, str]
+
+    def list_ancestors(self, pid: int) -> list[int]:
+        """The process and its ancestors, nearest first."""
+        return _list_ancestors(self.parents, pid)
+
+    def list_tree(self, roots: Collection[int]) -> set[int]:
+        """The running processes among the roots and every process under them, however deep."""
+        children: dict[int, list[int]] = {}
+        found = {pid for pid in roots if pid in self.parents}
+        waiting = list(found)
+
+        for pid, parent in self.parents.items():
+            children.setdefault(parent, []).append(pid)
+        while waiting:
+            below = [child for child in children.get(waiting.pop(), []) if child not in found]
+
+            found.update(below)
+            waiting.extend(below)
+        return found
+
+    def list_busy(self, pids: Collection[int]) -> set[int]:
+        """The running processes among these other than idle shells: a shell with no process under it, such as the
+        prompt a terminal shows once its program ended, runs nothing that closing its terminal would end."""
+        parents = set(self.parents.values())
+
+        return {pid for pid in pids if pid in self.parents and not self._is_idle_shell(pid, parents)}
+
+    def _is_idle_shell(self, pid: int, parents: set[int]) -> bool:
+        return _is_shell_program(self.programs.get(pid, "")) and pid not in parents
+
+
+def read_process_table() -> ProcessTable:
+    """Raises CommandError when the processes cannot be listed."""
+    table = [_parse_program_line(line) for line in run_required(["ps", "-axo", "pid=,ppid=,comm="]).splitlines()]
+
+    return ProcessTable({pid: parent for pid, parent, _ in table}, {pid: program for pid, _, program in table})
+
+
+def list_processes_naming(pattern: re.Pattern[str]) -> list[int]:
+    """The running processes, other than this one and those above it, whose command line the pattern finds. Raises
+    CommandError when the processes cannot be listed."""
+    rows = [_parse_command_line(line) for line in run_required(["ps", "-axww", "-o", "pid=,ppid=,args="]).splitlines()]
+    own = _list_ancestors({pid: parent for pid, parent, _ in rows}, os.getpid())
+
+    return [pid for pid, _, command in rows if pid not in own and pattern.search(command)]
+
+
+def is_linux() -> bool:
+    return sys.platform.startswith("linux")
+
+
+def read_process_variable(name: str) -> dict[int, str]:
+    """Each process's value of one environment variable as the process started with it, for the processes this user
+    may read that have it: Linux's /proc/<pid>/environ, and elsewhere `ps -E`, which adds the environment to the
+    command it shows (macOS, need to verify there). A process that ended or that belongs to another user is left out.
+    Raises CommandError when `ps` cannot list the processes."""
+    if is_linux():
+        return _read_proc_variable(name.encode(ENCODING) + _VARIABLE_SEPARATOR.encode(ENCODING))
+    else:
+        return _read_ps_variable(re.compile(rf"(?:^|\s){re.escape(name)}{_VARIABLE_SEPARATOR}(\S+)"))
+
+
+def _read_proc_variable(prefix: bytes) -> dict[int, str]:
+    found = {}
+
+    for folder in _PROCESS_FOLDER.iterdir():
+        value = _read_environment_value(folder / _ENVIRONMENT_FILE, prefix) if folder.name.isdigit() else None
+
+        if value is not None:
+            found[int(folder.name)] = value
+    return found
+
+
+def _read_environment_value(path: Path, prefix: bytes) -> str | None:
+    try:
+        entries = path.read_bytes().split(_ENVIRONMENT_SEPARATOR)
+    except OSError:
+        return None
+    else:
+        values = [entry[len(prefix) :] for entry in entries if entry.startswith(prefix)]
+
+        return values[0].decode(ENCODING, errors="replace") if values else None
+
+
+def _read_ps_variable(pattern: re.Pattern[str]) -> dict[int, str]:
+    """`ps -E` adds the environment after the command's own words, so the last match is the environment's rather than
+    a word of the command that only looks like it (review, 2026-12-08)."""
+    found = {}
+
+    for line in run_required(["ps", "-axww", "-E", "-o", "pid=,command="]).splitlines():
+        process, _, command = line.strip().partition(" ")
+        matches = pattern.findall(command)
+
+        if matches:
+            found[_parse_process_id(process)] = matches[-1]
+    return found
+
+
+def _parse_program_line(line: str) -> tuple[int, int, str]:
+    """A `ps -o pid=,ppid=,comm=` line as the process, its parent, and its program name, which may hold spaces."""
+    fields = line.split(maxsplit=2)
+
+    if len(fields) == 3:
+        return _parse_process_id(fields[0]), _parse_process_id(fields[1]), fields[2]
+    else:
+        raise CommandError(f"a process listing holds {line!r} where a process, its parent, and its program belong")
+
+
+def _is_shell_program(program: str) -> bool:
+    """A login shell shows its name with a leading dash, and macOS shows the program's path."""
+    return program.lstrip(_LOGIN_SHELL_MARK).rsplit("/", 1)[-1] in _SHELL_PROGRAMS
+
+
 def _parse_process_folders(output: str) -> list[tuple[int, Path]]:
     """Pairs of process ID and current folder from `lsof -F pn`, whose lines start with their field letter."""
     pairs = []
@@ -167,6 +293,16 @@ def _parse_process_folders(output: str) -> list[tuple[int, Path]]:
 
 def _parse_parent_processes(output: str) -> dict[int, int]:
     return dict(_parse_parent_line(line) for line in output.splitlines())
+
+
+def _parse_command_line(line: str) -> tuple[int, int, str]:
+    """A `ps -o pid=,ppid=,args=` line as the process, its parent, and its command line."""
+    fields = line.split(maxsplit=2)
+
+    if len(fields) >= 2:
+        return _parse_process_id(fields[0]), _parse_process_id(fields[1]), fields[2] if len(fields) > 2 else ""
+    else:
+        raise CommandError(f"a process listing holds {line!r} where a process and its command belong")
 
 
 def _parse_parent_line(line: str) -> tuple[int, int]:
@@ -223,7 +359,8 @@ def _run_process(
 
 
 def _run_process(arguments: Sequence[str], cwd: Path | None, text: bool) -> subprocess.CompletedProcess[Any]:
-    """Text output is decoded as UTF-8; bytes output stays as the command wrote it."""
+    """Text output is decoded as UTF-8, and output that is not raises CommandError, so the caller asks rather than the
+    hook failing (review, 2026-12-11); bytes output stays as the command wrote it."""
     try:
         return subprocess.run(
             list(arguments),
@@ -234,7 +371,7 @@ def _run_process(arguments: Sequence[str], cwd: Path | None, text: bool) -> subp
             timeout=COMMAND_TIMEOUT_SECONDS,
             check=False,
         )
-    except (OSError, subprocess.TimeoutExpired) as error:
+    except (OSError, subprocess.TimeoutExpired, UnicodeDecodeError) as error:
         raise CommandError(f"`{' '.join(arguments)}` could not run: {error}") from error
 
 

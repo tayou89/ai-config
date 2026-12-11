@@ -13,6 +13,7 @@ import tempfile
 import unittest
 from pathlib import Path
 from typing import Any
+from unittest import mock
 
 REPOSITORY_ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(REPOSITORY_ROOT / "scripts"))
@@ -79,6 +80,13 @@ class QuestionLogTest(unittest.TestCase):
 
     def tearDown(self) -> None:
         self._home.cleanup()
+
+    def test_questions_made_at_the_same_moment_get_different_ids(self) -> None:
+        with mock.patch.object(question_log.time, "time", return_value=1.0):
+            first = question_log._make_question_entry(SESSION, "dialog", "첫 질문인가요?", "")
+            second = question_log._make_question_entry(SESSION, "dialog", "둘째 질문인가요?", "")
+
+        self.assertNotEqual(first["id"], second["id"])
 
     def test_records_dialog_question_with_its_answer(self) -> None:
         self._answer_dialog("배포 스크립트를 지금 돌릴까요?", "아니요, 내일")

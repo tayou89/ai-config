@@ -59,6 +59,13 @@ _DURATION_KEY = r"(?<![A-Za-z0-9_-])[\"']?(?:duration|delay|easing)[\"']?\s*[:=]
 _IN_PLACE_DETAIL = rf"{_TIME_VALUE}|(?<![A-Za-z0-9_-])ease-(?:in-out|in|out)(?![A-Za-z0-9_-])|cubic-bezier|steps\("
 _SENTENCE_BREAK = r"(?<=[.!?])\s+|\n"
 _LINE = r"[^\n]+"
+# A character that opens a quoted string when it comes after one of these, so "it's" does not.
+_QUOTE_OPENERS = " \t:=,[{("
+_QUOTE_MARKS = "\"'"
+_ENTRY_SEPARATORS = ",{["
+# Box drawing, block, and braille spinner characters, which a terminal capture holds and a token value does not.
+_TERMINAL_DRAWING = r"[\u2500-\u259f\u2800-\u28ff]"
+_TIMING_KEYS = r"duration|delay|easing|timing"
 _SPACES = re.compile(r"\s+")
 _SPACE = " "
 _MOTION_WINDOW = 80
@@ -100,6 +107,9 @@ class _Patterns:
     in_place_detail: re.Pattern[str]
     sentence_break: re.Pattern[str]
     line: re.Pattern[str]
+    terminal_drawing: re.Pattern[str]
+    easing: re.Pattern[str]
+    motion_scope: re.Pattern[str]
 
 
 @functools.cache
@@ -112,6 +122,9 @@ def _get_patterns() -> _Patterns:
         in_place_detail=re.compile(_IN_PLACE_DETAIL),
         sentence_break=re.compile(_SENTENCE_BREAK),
         line=re.compile(_LINE),
+        terminal_drawing=re.compile(_TERMINAL_DRAWING),
+        easing=re.compile(_EASING_VALUE),
+        motion_scope=re.compile(f"{_MOTION_WORDS}|{_TIMING_KEYS}", re.IGNORECASE),
     )
 
 
@@ -200,12 +213,74 @@ def _follows_continuation(text: str, index: int) -> bool:
 
 
 def _list_token_units(text: str) -> list[_Unit]:
-    """In a token file that names motion anywhere, each line with a duration, delay, easing, or time."""
+    """In a token file that names motion anywhere, each line with a motion detail outside free text."""
     patterns = _get_patterns()
-    lines = [match for match in patterns.line.finditer(text) if patterns.motion_detail.search(match.group())]
+    lines = [match for match in patterns.line.finditer(text) if _has_token_motion(match.group())]
     names_motion = bool(patterns.motion_words.search(text))
 
     return [_Unit(line.start(), line.end(), line.group().strip()) for line in lines] if names_motion else []
+
+
+def _has_token_motion(line: str) -> bool:
+    """Whether a motion detail stands outside a captured screen line.
+
+    A quoted string is a captured screen line, as in measurement data (2026-12-07), when the key just before it names
+    no motion or timing and the string holds terminal drawing characters and no easing or motion word. The key is
+    the text after the last entry separator, or the one string just before, so the scan stays linear.
+    """
+    patterns = _get_patterns()
+    free_text_spans = []
+    previous_start = previous_end = 0
+
+    for start, end in _find_quoted_spans(line):
+        gap = line[previous_end:start]
+        cut = max(gap.rfind(separator) for separator in _ENTRY_SEPARATORS)
+        key = gap[cut + 1 :] if cut >= 0 else line[previous_start:start]
+
+        if not patterns.motion_scope.search(key) and _is_free_text(line[start:end]):
+            free_text_spans.append((start, end))
+        previous_start, previous_end = start, end
+    return bool(patterns.motion_detail.search(_blank_spans(line, free_text_spans)))
+
+
+def _find_quoted_spans(line: str) -> list[tuple[int, int]]:
+    """Closed quoted strings in one pass, so a line of many escapes or an unclosed quote stays linear."""
+    spans = []
+    start: int | None = None
+    is_escaped = False
+
+    for index, character in enumerate(line):
+        if start is None:
+            if character in _QUOTE_MARKS and (index == 0 or line[index - 1] in _QUOTE_OPENERS):
+                start = index
+        elif is_escaped:
+            is_escaped = False
+        elif character == _ESCAPE:
+            is_escaped = True
+        elif character == line[start]:
+            spans.append((start, index + 1))
+            start = None
+    return spans
+
+
+def _blank_spans(line: str, spans: list[tuple[int, int]]) -> str:
+    pieces = []
+    previous_end = 0
+
+    for start, end in spans:
+        pieces += [line[previous_end:start], _SPACE * (end - start)]
+        previous_end = end
+    return "".join([*pieces, line[previous_end:]])
+
+
+def _is_free_text(quoted: str) -> bool:
+    patterns = _get_patterns()
+
+    return (
+        bool(patterns.terminal_drawing.search(quoted))
+        and not patterns.easing.search(quoted)
+        and not patterns.motion_words.search(quoted)
+    )
 
 
 def _list_sentence_units(text: str) -> list[_Unit]:

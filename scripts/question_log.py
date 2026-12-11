@@ -29,6 +29,7 @@ import secrets
 import socket
 import tempfile
 import time
+import uuid
 from collections.abc import Iterator
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -388,7 +389,7 @@ def _remove_entries_before(path: Path, cutoff: datetime.date) -> None:
 def _make_question_entry(session: str, channel: str, question: str, transcript: str) -> dict[str, Any]:
     return {
         _KIND: KIND_QUESTION,
-        "id": f"{session}:{time.time():.6f}",
+        "id": f"{session}:{uuid.uuid4().hex}",
         _KEY: make_question_key(question),
         _SESSION: session,
         _CHANNEL: channel,
