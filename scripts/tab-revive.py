@@ -1,0 +1,1093 @@
+#!/usr/bin/env python3
+"""Reopen the Claude Code conversations that ran in Orca terminal tabs before this Linux computer restarted.
+
+The laptop restarts most nights without a clean shutdown, and Orca reopens at most the tab the Mac window shows (none on
+2026-12-10), so 20 tabs stayed closed for three days (2026-12-08 to 12-11). The Mac starts this computer's Orca server
+over ssh, so nothing here can reopen a tab before it answers. A timer runs "record" every two minutes and writes the
+open Claude tabs (workspace, folder, conversation, permission mode, model and effort arguments, tab title) for this boot;
+at boot, "revive" waits until the Orca server answers, then reopens each conversation of the last boot that no Claude
+process runs yet, one at a time, with "orca terminal create" and "claude --resume". It writes a table of each tab's old
+and new handle beside the shared bulletin and a one-line bulletin entry pointing to it, since a reopened tab cannot
+reply on its old message threads and the laptop cannot start one to a Mac tab. Tabs the revive has not settled stay in
+this boot's record, so a second restart during the revive loses none (two boots two minutes apart on 2026-12-10).
+"""
+
+from __future__ import annotations
+
+import argparse
+import fcntl
+import json
+import os
+import re
+import shlex
+import subprocess
+import sys
+import time
+from collections import Counter
+from collections.abc import Iterable, Sequence
+from dataclasses import asdict, dataclass, field, replace
+from datetime import datetime
+from enum import StrEnum
+from pathlib import Path
+from typing import Any
+
+_HOME = Path.home()
+_DEFAULT_STATE_DIRECTORY = _HOME / ".local/state/tab-revive"
+_DEFAULT_BULLETIN_FILE = _HOME / "Library/Application Support/Claude/side-session-notes/bulletin.md"
+_STATE_DIRECTORY = Path(os.environ.get("TAB_REVIVE_STATE_DIR", _DEFAULT_STATE_DIRECTORY))
+_PROC_ROOT = Path(os.environ.get("TAB_REVIVE_PROC", "/proc"))
+_CLAUDE_SESSIONS_DIRECTORY = Path(os.environ.get("TAB_REVIVE_CLAUDE_SESSIONS", _HOME / ".claude/sessions"))
+_CLAUDE_PROJECTS_DIRECTORY = Path(os.environ.get("TAB_REVIVE_CLAUDE_PROJECTS", _HOME / ".claude/projects"))
+_ORCA_COMMAND = os.environ.get("TAB_REVIVE_ORCA", str(_HOME / ".orca/cli/bin/orca"))
+_BULLETIN_FILE = Path(os.environ.get("TAB_REVIVE_BULLETIN", _DEFAULT_BULLETIN_FILE))
+_SYSTEMD_USER_DIRECTORY = Path(os.environ.get("TAB_REVIVE_SYSTEMD_DIR", _HOME / ".config/systemd/user"))
+_SYSTEMCTL_COMMAND = os.environ.get("TAB_REVIVE_SYSTEMCTL", "systemctl")
+_REPORT_DIRECTORY_NAME = "tab-revive"
+_ENCODING = "utf-8"
+_NULL_SEPARATOR = "\0"
+_ASSIGNMENT_MARK = "="
+_SESSION_ID_KEY = "sessionId"
+_RESULTS_KEY = "results"
+_TABS_KEY = "tabs"
+_BOOT_ID_KEY = "boot_id"
+_SEQUENCE_KEY = "sequence"
+_WRITTEN_AT_KEY = "written_at"
+_TERMINAL_COMMAND = "terminal"
+_BULLETIN_HEADLINE = "노트북 재시작({boot_time}) 뒤 탭 되살리기"
+_DETAIL_REFERENCE = "자세히: python3 ~/.claude/scripts/tab-revive.py status"
+_COMMAND_LINE_FILE = "cmdline"
+_STAT_FILE = "stat"
+_NAME_FILE = "comm"
+_ENVIRONMENT_FILE = "environ"
+_BOOT_ID_FILE = "sys/kernel/random/boot_id"
+_UPTIME_FILE = "uptime"
+_SNAPSHOT_PREFIX = "snapshot-"
+_REVIVE_PREFIX = "revive-"
+_JSON_SUFFIX = ".json"
+_TRANSCRIPT_SUFFIX = ".jsonl"
+_REPORT_SUFFIX = ".md"
+_SKIP_NEXT_FILE = "skip-next"
+_LOCK_FILE = "revive.lock"
+_FORMAT_VERSION = 3
+_KEPT_BOOTS = 10
+_CLAUDE_PROCESS_NAME = "claude"
+_ORCA_SERVER_PATTERN = re.compile(r"/orcad[^/\0]*\.js")
+_ORCA_SHELL_MARK = "/.orca/shell-wrappers/"
+_WORKTREE_SEPARATOR = "::"
+_TERMINAL_HANDLE_VARIABLE = "ORCA_TERMINAL_HANDLE"
+_WORKTREE_VARIABLE = "ORCA_WORKTREE_ID"
+_BYPASS_OPTION = "--dangerously-skip-permissions"
+_PERMISSION_MODE_OPTION = "--permission-mode"
+_BYPASS_MODE = "bypassPermissions"
+_MODEL_OPTION = "--model"
+_EFFORT_OPTION = "--effort"
+_RESUME_OPTION = "--resume"
+_OPTIONS_END = "--"
+_JSON_OPTION = "--json"
+_USER_OPTION = "--user"
+_TAB_ID_KEY = "tabId"
+_INTERACTIVE_KIND = "interactive"
+_COMMAND_LINE_ENTRYPOINT = "cli"
+_BACKGROUND_TAB_PREFIX = "pty:"
+_MASTER_WORD = "마스터"
+_SHORT_TIME_FORMAT = "%m-%d %H:%M"
+_REPORT_NAME_TIME_FORMAT = "%Y%m%d-%H%M"
+_BOOT_ID_SHOWN_LENGTH = 8
+_ERROR_TEXT_LIMIT = 120
+_ORCA_TIMEOUT_SECONDS = 60
+_CREATE_TIMEOUT_SECONDS = 180
+_RUNTIME_POLL_SECONDS = 20
+_RUNTIME_WAIT_LIMIT_SECONDS = 24 * 60 * 60
+_SETTLE_SECONDS = 60
+_LAUNCH_GAP_SECONDS = 20
+_LOAD_WAIT_LIMIT_SECONDS = 90
+_LOAD_POLL_SECONDS = 5
+_CONVERSATION_POLL_SECONDS = 3
+_CONVERSATION_WAIT_LIMIT_SECONDS = 120
+_CONVERSATION_NOT_STARTED = "터미널은 열렸지만 대화가 2분 안에 시작되지 않음"
+_TERMINAL_NOT_OPENED = "Orca가 터미널을 열지 못함"
+_RUNNING_OUTSIDE_TABS = "Orca 탭 밖의 Claude가 이미 이 대화를 열고 있음"
+_RECORD_UNIT = "tab-revive-record"
+_REVIVE_UNIT = "tab-revive"
+_INSTALLED_SCRIPT = "%h/.claude/scripts/tab-revive.py"
+# The tag marks the text as the machine's, so the question log never takes it for the user's answer to a question.
+_NOTICE = "<tab-revive>노트북이 {boot_time}에 다시 켜져, 이 탭을 같은 대화로 저절로 다시 열었습니다. 탭 손잡이가 {old_handle}에서 바뀌어 예전 메시지 스레드로는 답할 수 없습니다. 지금 할 일: 새 손잡이(ORCA_TERMINAL_HANDLE 값)와 하던 일의 상태를 기억 파일에 적고, 누구의 답도 기다리지 않는 이미 승인된 일만 이어 가세요. 합치기·설치·푸시와 다른 탭에 알려야 하는 일은, 시작한 마스터가 새 손잡이로 메시지를 보낼 때까지 미루고 그 메시지에 답장으로 알리세요.</tab-revive>"
+_TO_DO = [
+    "각 탭을 시작한 마스터는 새 손잡이로 메시지 한 통을 보내 답장 길을 다시 엽니다(옛 스레드로는 답할 수 없음).",
+    "맥 Orca에 남은 옛 탭은 같은 대화를 한 번 더 여니 누르지 말고 닫습니다.",
+    "실패한 탭은 먼저 탭 목록에서 그 대화가 돌고 있는지 보고, 없을 때만 대화 번호로 엽니다.",
+]
+_UNIT_FILES = {
+    f"{_RECORD_UNIT}.service": f"""[Unit]
+Description=Record the Claude tabs open in Orca so a restart can reopen them (ai-config tab-revive.py)
+
+[Service]
+Type=oneshot
+ExecStart=/usr/bin/python3 -I {_INSTALLED_SCRIPT} record
+TimeoutStartSec=2min
+Nice=10
+""",
+    f"{_RECORD_UNIT}.timer": """[Unit]
+Description=Record the Claude tabs open in Orca every two minutes (ai-config tab-revive.py)
+
+[Timer]
+OnBootSec=1min
+# Counted from the end of the last run, whether it succeeded or failed, so a slow or failed run never stops the timer.
+OnUnitInactiveSec=2min
+AccuracySec=15s
+
+[Install]
+WantedBy=timers.target
+""",
+    f"{_REVIVE_UNIT}.service": f"""[Unit]
+Description=Reopen the Claude tabs that ran in Orca before this computer restarted (ai-config tab-revive.py)
+
+[Service]
+# exec, not oneshot: the run waits for the Mac to start the Orca server, and default.target must not wait for it.
+Type=exec
+ExecStart=/usr/bin/python3 -I {_INSTALLED_SCRIPT} revive
+Nice=5
+
+[Install]
+WantedBy=default.target
+""",
+}
+
+
+class _Command(StrEnum):
+    RECORD = "record"
+    REVIVE = "revive"
+    STATUS = "status"
+    INSTALL_UNITS = "install-units"
+    UNINSTALL_UNITS = "uninstall-units"
+
+
+class _Outcome(StrEnum):
+    OPENED = "opened"
+    ALREADY_RUNNING = "already-running"
+    FAILED = "failed"
+    SKIPPED = "skipped"
+
+
+_OUTCOME_LABELS = {
+    _Outcome.OPENED: "다시 열림",
+    _Outcome.ALREADY_RUNNING: "이미 열려 있었음",
+    _Outcome.FAILED: "실패",
+    _Outcome.SKIPPED: "건너뜀",
+}
+
+
+# A field added later needs a default, so records written before it still read and their tabs reopen.
+@dataclass(frozen=True)
+class _Tab:
+    session_id: str
+    worktree_id: str
+    worktree_path: str
+    working_directory: str
+    terminal_handle: str
+    title: str
+    bypass_permissions: bool
+    model: str
+    effort: str
+
+
+@dataclass(frozen=True)
+class _Snapshot:
+    boot_id: str
+    sequence: int
+    written_at: float
+    tabs: tuple[_Tab, ...]
+
+
+@dataclass(frozen=True)
+class _SnapshotFile:
+    boot_id: str
+    modified_at: float
+    snapshot: _Snapshot | None
+
+
+@dataclass(frozen=True)
+class _TabResult:
+    outcome: _Outcome
+    at: float
+    terminal_handle: str = ""
+    tab_id: str = ""
+    in_background: bool = False
+    detail: str = ""
+    late: bool = False
+
+
+@dataclass
+class _ReviveRecord:
+    boot_id: str
+    source_boot_id: str
+    started_at: float
+    results: dict[str, _TabResult] = field(default_factory=dict)
+    finished_at: float | None = None
+
+
+@dataclass(frozen=True)
+class _Timing:
+    runtime_poll: float = _RUNTIME_POLL_SECONDS
+    runtime_wait_limit: float = _RUNTIME_WAIT_LIMIT_SECONDS
+    settle: float = _SETTLE_SECONDS
+    launch_gap: float = _LAUNCH_GAP_SECONDS
+    load_wait_limit: float = _LOAD_WAIT_LIMIT_SECONDS
+    conversation_wait_limit: float = _CONVERSATION_WAIT_LIMIT_SECONDS
+
+
+def main(arguments: Sequence[str]) -> int:
+    options = _parse_arguments(arguments)
+
+    if options.command == _Command.RECORD:
+        return _record_tabs()
+    elif options.command == _Command.REVIVE:
+        return _run_revive_command(options)
+    elif options.command == _Command.STATUS:
+        return _show_status()
+    elif options.command == _Command.INSTALL_UNITS:
+        return _install_units()
+    else:
+        return _uninstall_units()
+
+
+def _run_revive_command(options: argparse.Namespace) -> int:
+    if options.dry_run:
+        return _show_planned_tabs(options.boot_id)
+    else:
+        return _revive_reporting_errors(_build_timing(options), options.boot_id)
+
+
+def _read_boot_id() -> str:
+    return (_PROC_ROOT / _BOOT_ID_FILE).read_text(encoding=_ENCODING).strip()
+
+
+def _read_boot_time() -> datetime:
+    uptime_seconds = float((_PROC_ROOT / _UPTIME_FILE).read_text(encoding=_ENCODING).split()[0])
+
+    return datetime.fromtimestamp(time.time() - uptime_seconds)
+
+
+def _read_process_text(process_directory: Path, name: str) -> str:
+    return (process_directory / name).read_bytes().decode(_ENCODING, errors="replace")
+
+
+def _read_stat_fields(process_directory: Path) -> list[str]:
+    """The /proc stat fields after the process name, which may itself hold spaces and parentheses."""
+    return _read_process_text(process_directory, _STAT_FILE).rsplit(")", 1)[1].split()
+
+
+def _read_environment(process_directory: Path) -> dict[str, str]:
+    text = _read_process_text(process_directory, _ENVIRONMENT_FILE)
+    pairs = (item.split(_ASSIGNMENT_MARK, 1) for item in text.split(_NULL_SEPARATOR) if _ASSIGNMENT_MARK in item)
+
+    return {name: value for name, value in pairs}
+
+
+def _read_arguments(process_directory: Path) -> list[str]:
+    return _read_process_text(process_directory, _COMMAND_LINE_FILE).split(_NULL_SEPARATOR)
+
+
+def _list_options(arguments: Sequence[str]) -> list[str]:
+    """The words Claude's option parser reads as options: none after the end-of-options mark."""
+    return list(arguments[: arguments.index(_OPTIONS_END)]) if _OPTIONS_END in arguments else list(arguments)
+
+
+def _read_option_value(arguments: Sequence[str], option: str) -> str:
+    """The last value given, as the option parser keeps the last one."""
+    options = _list_options(arguments)
+    value = ""
+
+    for index, argument in enumerate(options):
+        if argument == option and index + 1 < len(options):
+            value = options[index + 1]
+        elif argument.startswith(f"{option}{_ASSIGNMENT_MARK}"):
+            value = argument.split(_ASSIGNMENT_MARK, 1)[1]
+    return value
+
+
+def _list_process_directories() -> list[Path]:
+    return sorted((path for path in _PROC_ROOT.iterdir() if path.name.isdigit()), key=lambda path: int(path.name))
+
+
+def _to_mapping(value: object) -> dict[str, Any]:
+    """A JSON object, or an empty one where Orca or Claude wrote null or a list instead."""
+    return value if isinstance(value, dict) else {}
+
+
+def _has_transcript(session_id: str) -> bool:
+    """A conversation Claude has written to; an empty one Orca opened on its own has none and is not worth reopening."""
+    return any(_CLAUDE_PROJECTS_DIRECTORY.glob(f"*/{session_id}{_TRANSCRIPT_SUFFIX}"))
+
+
+def _read_claude_session(process_directory: Path) -> dict[str, Any] | None:
+    session_file = _CLAUDE_SESSIONS_DIRECTORY / f"{process_directory.name}{_JSON_SUFFIX}"
+    session = _to_mapping(json.loads(session_file.read_text(encoding=_ENCODING)))
+    is_same_process = str(session.get("procStart", "")) == _read_stat_fields(process_directory)[19]
+    is_typed_session = (
+        session.get("kind") == _INTERACTIVE_KIND and session.get("entrypoint") == _COMMAND_LINE_ENTRYPOINT
+    )
+
+    if is_same_process and is_typed_session and session.get(_SESSION_ID_KEY):
+        return session
+    else:
+        return None
+
+
+def _read_tab(process_directory: Path) -> _Tab | None:
+    """The Claude conversation an Orca tab runs in this process, or None for any other process or one that ended."""
+    try:
+        return _build_tab(process_directory)
+    except (OSError, ValueError, IndexError):
+        return None
+
+
+def _build_tab(process_directory: Path) -> _Tab | None:
+    is_claude = _read_process_text(process_directory, _NAME_FILE).strip() == _CLAUDE_PROCESS_NAME
+    environment = _read_environment(process_directory) if is_claude else {}
+    is_tab = _TERMINAL_HANDLE_VARIABLE in environment and _is_orca_tab_process(process_directory)
+    session = _read_claude_session(process_directory) if is_tab else None
+    arguments = _read_arguments(process_directory) if session else []
+    worktree_id = environment.get(_WORKTREE_VARIABLE, "")
+    worktree_path = worktree_id.split(_WORKTREE_SEPARATOR, 1)[1] if _WORKTREE_SEPARATOR in worktree_id else ""
+    working_directory = str(session.get("cwd") or "") if session else ""
+
+    if session is not None and (worktree_path or working_directory):
+        return _Tab(
+            session_id=str(session[_SESSION_ID_KEY]),
+            worktree_id=worktree_id,
+            worktree_path=worktree_path or working_directory,
+            working_directory=working_directory or worktree_path,
+            terminal_handle=environment[_TERMINAL_HANDLE_VARIABLE],
+            title=str(session.get("name") or ""),
+            bypass_permissions=_is_bypass(arguments),
+            model=_read_option_value(arguments, _MODEL_OPTION),
+            effort=_read_option_value(arguments, _EFFORT_OPTION),
+        )
+    else:
+        return None
+
+
+def _list_live_tabs() -> list[_Tab]:
+    tabs: dict[str, _Tab] = {}
+
+    for process_directory in _list_process_directories():
+        tab = _read_tab(process_directory)
+
+        if tab is not None:
+            tabs.setdefault(tab.session_id, tab)
+    return list(tabs.values())
+
+
+def _run_orca(arguments: Sequence[str], timeout_seconds: float) -> dict[str, Any] | None:
+    """Orca's JSON answer, or None when the CLI fails, times out, or prints no JSON (the server is not up)."""
+    try:
+        completed = subprocess.run(
+            [_ORCA_COMMAND, *arguments],
+            capture_output=True,
+            text=True,
+            timeout=timeout_seconds,
+            check=False,
+        )
+        answer = _to_mapping(json.loads(completed.stdout)) if completed.returncode == 0 else {}
+
+        return answer if answer.get("ok") is True else None
+    except (OSError, subprocess.TimeoutExpired, ValueError):
+        return None
+
+
+def _extract_result(answer: dict[str, Any] | None) -> dict[str, Any]:
+    return _to_mapping(answer.get("result")) if answer else {}
+
+
+def _read_titles() -> dict[str, str]:
+    terminals = _extract_result(_run_orca([_TERMINAL_COMMAND, "list", _JSON_OPTION], _ORCA_TIMEOUT_SECONDS)).get(
+        "terminals"
+    )
+    items = terminals if isinstance(terminals, list) else []
+
+    return {str(item.get("handle")): str(item.get("title") or "") for item in items if isinstance(item, dict)}
+
+
+def _is_runtime_ready() -> bool:
+    answer = _run_orca(["status", _JSON_OPTION], _ORCA_TIMEOUT_SECONDS) if _is_orca_server_running() else None
+
+    return _to_mapping(_extract_result(answer).get("runtime")).get("reachable") is True
+
+
+def _snapshot_path(boot_id: str) -> Path:
+    return _STATE_DIRECTORY / f"{_SNAPSHOT_PREFIX}{boot_id}{_JSON_SUFFIX}"
+
+
+def _revive_path(boot_id: str) -> Path:
+    return _STATE_DIRECTORY / f"{_REVIVE_PREFIX}{boot_id}{_JSON_SUFFIX}"
+
+
+def _write_durably(path: Path, text: str) -> None:
+    """Flushed to the disk before the rename: Windows restarts the laptop without a clean shutdown, and an unflushed
+    file can come back empty."""
+    temporary = path.with_name(f".{path.name}.{os.getpid()}.tmp")
+
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with temporary.open("w", encoding=_ENCODING) as output:
+        output.write(text)
+        output.flush()
+        os.fsync(output.fileno())
+    os.replace(temporary, path)
+    _sync_directory(path.parent)
+
+
+def _sync_directory(directory: Path) -> None:
+    descriptor = os.open(directory, os.O_RDONLY)
+
+    try:
+        os.fsync(descriptor)
+    finally:
+        os.close(descriptor)
+
+
+def _write_json(path: Path, content: object) -> None:
+    _write_durably(path, json.dumps(content, ensure_ascii=False, indent=2) + "\n")
+
+
+def _read_snapshot(path: Path) -> _Snapshot | None:
+    try:
+        content = _to_mapping(json.loads(path.read_text(encoding=_ENCODING)))
+        tabs = tuple(_Tab(**item) for item in content[_TABS_KEY])
+
+        return _Snapshot(
+            boot_id=str(content[_BOOT_ID_KEY]),
+            sequence=int(content[_SEQUENCE_KEY]),
+            written_at=float(content[_WRITTEN_AT_KEY]),
+            tabs=tabs,
+        )
+    except (OSError, ValueError, KeyError, TypeError) as error:
+        print(f"Could not read the tab record {path}: {error}", file=sys.stderr)
+        return None
+
+
+def _read_modified_at(path: Path) -> float:
+    try:
+        return path.stat().st_mtime
+    except OSError:
+        return 0.0
+
+
+def _read_snapshot_file(path: Path) -> _SnapshotFile:
+    boot_id = path.name.removeprefix(_SNAPSHOT_PREFIX).removesuffix(_JSON_SUFFIX)
+
+    return _SnapshotFile(boot_id=boot_id, modified_at=_read_modified_at(path), snapshot=_read_snapshot(path))
+
+
+def _list_snapshot_files() -> list[_SnapshotFile]:
+    paths = sorted(_STATE_DIRECTORY.glob(f"{_SNAPSHOT_PREFIX}*{_JSON_SUFFIX}")) if _STATE_DIRECTORY.is_dir() else []
+
+    return [_read_snapshot_file(path) for path in paths]
+
+
+def _get_snapshot_sequence(snapshot_file: _SnapshotFile) -> int:
+    return snapshot_file.snapshot.sequence if snapshot_file.snapshot else 0
+
+
+def _list_snapshots() -> list[_Snapshot]:
+    files = sorted(_list_snapshot_files(), key=_get_snapshot_sequence)
+
+    return [snapshot_file.snapshot for snapshot_file in files if snapshot_file.snapshot is not None]
+
+
+def _find_source_file(boot_id: str) -> _SnapshotFile | None:
+    """The record of the boot before this one, ordered by boot sequence rather than the clock, which can step back."""
+    readable = [item for item in _list_snapshot_files() if item.boot_id != boot_id and item.snapshot is not None]
+
+    return max(readable, key=_get_snapshot_sequence, default=None)
+
+
+def _list_damaged_boots(boot_id: str, source: _SnapshotFile | None) -> list[str]:
+    """Earlier boots whose record cannot be read and was written after the readable one, which is then stale."""
+    readable_at = source.modified_at if source else 0.0
+
+    return [
+        item.boot_id
+        for item in _list_snapshot_files()
+        if item.boot_id != boot_id and item.snapshot is None and item.modified_at > readable_at
+    ]
+
+
+def _find_source_snapshot(boot_id: str) -> _Snapshot | None:
+    """None also when a newer record is damaged, so the tabs of an older boot never reopen in its place."""
+    source = _find_source_file(boot_id)
+
+    return source.snapshot if source and not _list_damaged_boots(boot_id, source) else None
+
+
+def _read_tab_result(content: object) -> _TabResult:
+    item = _to_mapping(content)
+
+    return _TabResult(**{**item, "outcome": _Outcome(item["outcome"])})
+
+
+def _read_revive_record(boot_id: str) -> _ReviveRecord | None:
+    try:
+        path = _revive_path(boot_id)
+        content = _to_mapping(json.loads(path.read_text(encoding=_ENCODING))) if path.exists() else {}
+        results = {key: _read_tab_result(value) for key, value in _to_mapping(content.get(_RESULTS_KEY)).items()}
+
+        return _ReviveRecord(**{**content, _RESULTS_KEY: results}) if content else None
+    except (OSError, ValueError, KeyError, TypeError) as error:
+        print(f"Could not read the revive record of boot {boot_id}: {error}", file=sys.stderr)
+        return None
+
+
+def _list_pending_tabs(source: _Snapshot | None, record: _ReviveRecord | None) -> list[_Tab]:
+    """The earlier boot's tabs this boot's revive has not tried yet, masters first."""
+    tried = set(record.results) if record else set()
+
+    return _order_tabs(tab for tab in (source.tabs if source else ()) if tab.session_id not in tried)
+
+
+def _list_remaining_tabs(boot_id: str, live_session_ids: Iterable[str]) -> list[_Tab]:
+    """Tabs of the earlier boot that no tab runs and this boot's revive has not settled, kept so a restart loses none.
+
+    A failed open settles a tab only once the revive has finished and reported it; until then the next boot tries it again.
+    """
+    source = _find_source_snapshot(boot_id)
+    record = _read_revive_record(boot_id)
+    is_finished = record is not None and record.finished_at is not None
+    results = record.results if record else {}
+    settled = {key for key, result in results.items() if is_finished or result.outcome != _Outcome.FAILED}
+    running = set(live_session_ids)
+
+    return [tab for tab in source.tabs if tab.session_id not in settled | running] if source else []
+
+
+def _remove_old_records() -> None:
+    """Keep the newest boots' records, and damaged ones only while they are newer than the oldest kept."""
+    files = _list_snapshot_files()
+    readable = sorted((item for item in files if item.snapshot is not None), key=_get_snapshot_sequence)
+    kept_since = readable[-_KEPT_BOOTS].modified_at if len(readable) >= _KEPT_BOOTS else 0.0
+    damaged = [item for item in files if item.snapshot is None and item.modified_at < kept_since]
+
+    for item in [*readable[:-_KEPT_BOOTS], *damaged]:
+        _snapshot_path(item.boot_id).unlink(missing_ok=True)
+        _revive_path(item.boot_id).unlink(missing_ok=True)
+
+
+def _record_tabs() -> int:
+    boot_id = _read_boot_id()
+    snapshots = _list_snapshots()
+    previous = next((snapshot for snapshot in snapshots if snapshot.boot_id == boot_id), None)
+    sequence = previous.sequence if previous else max((snapshot.sequence for snapshot in snapshots), default=0) + 1
+    previous_titles = {tab.session_id: tab.title for tab in previous.tabs} if previous else {}
+    live_tabs = [tab for tab in _list_live_tabs() if _has_transcript(tab.session_id)]
+    titles = _read_titles() if live_tabs and _is_orca_server_running() else {}
+    named_tabs = [replace(tab, title=_choose_title(tab, titles, previous_titles)) for tab in live_tabs]
+    carried_tabs = _list_remaining_tabs(boot_id, (tab.session_id for tab in live_tabs))
+    tabs = (*named_tabs, *carried_tabs)
+    content = {
+        "version": _FORMAT_VERSION,
+        _BOOT_ID_KEY: boot_id,
+        _SEQUENCE_KEY: sequence,
+        _WRITTEN_AT_KEY: time.time(),
+        _TABS_KEY: [asdict(tab) for tab in tabs],
+    }
+
+    _write_json(_snapshot_path(boot_id), content)
+    _remove_old_records()
+    if previous is None or previous.tabs != tabs:
+        print(f"Recorded {len(named_tabs)} open tabs and {len(carried_tabs)} not yet reopened.")
+    return 0
+
+
+def _choose_title(tab: _Tab, titles: dict[str, str], previous_titles: dict[str, str]) -> str:
+    return titles.get(tab.terminal_handle) or tab.title or previous_titles.get(tab.session_id, "")
+
+
+def _order_tabs(tabs: Iterable[_Tab]) -> list[_Tab]:
+    return sorted(tabs, key=lambda tab: _MASTER_WORD not in tab.title)
+
+
+def _build_tab_label(tab: _Tab) -> str:
+    return tab.title or tab.session_id
+
+
+def _build_claude_command(tab: _Tab, boot_time: datetime) -> str:
+    notice = _NOTICE.format(boot_time=boot_time.strftime(_SHORT_TIME_FORMAT), old_handle=tab.terminal_handle)
+    words = [
+        _CLAUDE_PROCESS_NAME,
+        *([_BYPASS_OPTION] if tab.bypass_permissions else []),
+        *([_MODEL_OPTION, tab.model] if tab.model else []),
+        *([_EFFORT_OPTION, tab.effort] if tab.effort else []),
+        _RESUME_OPTION,
+        tab.session_id,
+        notice,
+    ]
+    is_elsewhere = bool(tab.working_directory) and tab.working_directory != tab.worktree_path
+    change_directory = f"cd -- {shlex.quote(tab.working_directory)} && " if is_elsewhere else ""
+
+    return change_directory + shlex.join(words)
+
+
+def _build_worktree_selector(tab: _Tab) -> str:
+    """Orca's own workspace id when the tab had one, since a folder path can belong to more than one workspace."""
+    return f"id:{tab.worktree_id}" if _WORKTREE_SEPARATOR in tab.worktree_id else f"path:{tab.worktree_path}"
+
+
+def _find_text_value(content: object, key: str) -> str:
+    """The first text under this key anywhere in Orca's answer, whose nesting differs between commands."""
+    if isinstance(content, dict):
+        found = content.get(key)
+        values = [
+            found if isinstance(found, str) else "",
+            *(_find_text_value(value, key) for value in content.values()),
+        ]
+    elif isinstance(content, list):
+        values = [_find_text_value(value, key) for value in content]
+    else:
+        values = []
+    return next((value for value in values if value), "")
+
+
+def _find_running_handle(session_id: str) -> str:
+    return next((live.terminal_handle for live in _list_live_tabs() if live.session_id == session_id), "")
+
+
+def _wait_for_conversation(session_id: str, wait_limit: float) -> str:
+    """The handle of the tab that runs this conversation once it starts, or "" when it does not start in time."""
+    deadline = time.monotonic() + wait_limit
+    handle = ""
+
+    while not handle and time.monotonic() < deadline:
+        time.sleep(_CONVERSATION_POLL_SECONDS)
+        handle = _find_running_handle(session_id)
+    return handle
+
+
+def _reopen_tab(tab: _Tab, boot_time: datetime, timing: _Timing) -> _TabResult:
+    """Open the tab unless a Claude process already runs its conversation, since a second one would write it twice.
+
+    A process given the conversation counts even before it writes its session file, as when Orca restores a pane.
+    """
+    handle = _find_running_handle(tab.session_id)
+
+    if handle:
+        return _TabResult(outcome=_Outcome.ALREADY_RUNNING, at=time.time(), terminal_handle=handle)
+    elif _is_conversation_running(tab.session_id):
+        started_handle = _wait_for_conversation(tab.session_id, timing.conversation_wait_limit)
+        detail = "" if started_handle else _RUNNING_OUTSIDE_TABS
+
+        return _TabResult(_Outcome.ALREADY_RUNNING, time.time(), terminal_handle=started_handle, detail=detail)
+    else:
+        return _open_tab(tab, boot_time, timing)
+
+
+def _open_tab(tab: _Tab, boot_time: datetime, timing: _Timing) -> _TabResult:
+    arguments = [
+        _TERMINAL_COMMAND,
+        "create",
+        "--worktree",
+        _build_worktree_selector(tab),
+        "--command",
+        _build_claude_command(tab, boot_time),
+        *(["--title", tab.title] if tab.title else []),
+        _JSON_OPTION,
+    ]
+    answer = _run_orca(arguments, _CREATE_TIMEOUT_SECONDS)
+    handle = _wait_for_conversation(tab.session_id, timing.conversation_wait_limit) if answer else ""
+    tab_id = _find_text_value(answer, _TAB_ID_KEY)
+    in_background = tab_id.startswith(_BACKGROUND_TAB_PREFIX)
+
+    if handle:
+        return _TabResult(_Outcome.OPENED, time.time(), handle, tab_id, in_background)
+    elif answer:
+        return _TabResult(_Outcome.FAILED, time.time(), "", tab_id, in_background, _CONVERSATION_NOT_STARTED)
+    else:
+        return _TabResult(_Outcome.FAILED, time.time(), detail=_TERMINAL_NOT_OPENED)
+
+
+def _wait_for_runtime(timing: _Timing, deadline: float) -> bool:
+    is_ready = _is_runtime_ready()
+
+    while not is_ready and time.monotonic() < deadline:
+        time.sleep(timing.runtime_poll)
+        is_ready = _is_runtime_ready()
+    return is_ready
+
+
+def _wait_for_load(timing: _Timing) -> None:
+    time.sleep(timing.launch_gap)
+    _wait_while_busy(time.monotonic() + timing.load_wait_limit)
+
+
+def _wait_while_busy(deadline: float) -> None:
+    processor_count = os.cpu_count() or 1
+
+    while os.getloadavg()[0] >= processor_count and time.monotonic() < deadline:
+        time.sleep(_LOAD_POLL_SECONDS)
+
+
+def _save_revive_record(record: _ReviveRecord) -> None:
+    _write_json(_revive_path(record.boot_id), asdict(record))
+
+
+def _reopen_tabs(
+    record: _ReviveRecord, tabs: Sequence[_Tab], timing: _Timing, boot_time: datetime, deadline: float
+) -> None:
+    """One tab at a time. An open that failed because the Orca server went away is tried again once it answers, until
+    the deadline; tabs left then stay untried for the next boot."""
+    remaining = list(tabs)
+
+    while remaining and _wait_for_runtime(timing, deadline):
+        tab = remaining[0]
+        result = _reopen_tab(tab, boot_time, timing)
+        is_server_lost = result.detail == _TERMINAL_NOT_OPENED and not _is_runtime_ready()
+
+        if is_server_lost:
+            print(f"{_build_tab_label(tab)}: the Orca server stopped answering; trying again once it answers.")
+        else:
+            record.results[tab.session_id] = result
+            _save_revive_record(record)
+            print(f"{_build_tab_label(tab)}: {result.outcome}")
+            remaining.pop(0)
+        if remaining and result.outcome != _Outcome.ALREADY_RUNNING:
+            _wait_for_load(timing)
+
+
+def _recheck_failures(record: _ReviveRecord) -> None:
+    """A tab slow to start under load may have started after its wait ended; opening it by hand again would double it."""
+    for session_id, result in record.results.items():
+        handle = _find_running_handle(session_id) if result.outcome == _Outcome.FAILED else ""
+
+        if handle:
+            record.results[session_id] = replace(result, outcome=_Outcome.OPENED, terminal_handle=handle, late=True)
+
+
+def _skip_tabs(record: _ReviveRecord, tabs: Sequence[_Tab]) -> None:
+    for tab in tabs:
+        record.results[tab.session_id] = _TabResult(_Outcome.SKIPPED, time.time())
+    (_STATE_DIRECTORY / _SKIP_NEXT_FILE).unlink()
+    _save_revive_record(record)
+
+
+def _build_headline(boot_time: datetime) -> str:
+    return _BULLETIN_HEADLINE.format(boot_time=boot_time.strftime(_SHORT_TIME_FORMAT))
+
+
+def _format_home_path(path: Path) -> str:
+    """The path from the home folder, which names the same synced file on the Mac."""
+    return f"~/{path.relative_to(_HOME)}" if path.is_relative_to(_HOME) else str(path)
+
+
+def _escape_cell(text: str) -> str:
+    return text.replace("|", "/")
+
+
+def _describe_result(result: _TabResult) -> str:
+    label = _OUTCOME_LABELS[result.outcome]
+    hidden = ", 숨은 탭" if result.in_background else ""
+
+    return f"{label}{hidden}: {result.detail}" if result.detail else f"{label}{hidden}"
+
+
+def _build_report(record: _ReviveRecord, source: _Snapshot, boot_time: datetime, unopened: Sequence[_Tab]) -> str:
+    tabs = {tab.session_id: tab for tab in source.tabs}
+    rows = [
+        f"| {_escape_cell(_build_tab_label(tabs[key]))} | {_describe_result(result)} | {tabs[key].terminal_handle} | "
+        f"{result.terminal_handle or '-'} | {key} | {tabs[key].worktree_path} |"
+        for key, result in record.results.items()
+        if key in tabs
+    ]
+    unopened_rows = [
+        f"| {_escape_cell(_build_tab_label(tab))} | 아직 안 열림(다음 부팅에 다시 시도) | {tab.terminal_handle} | - | "
+        f"{tab.session_id} | {tab.worktree_path} |"
+        for tab in unopened
+    ]
+    to_do = [f"- {item}" for item in _TO_DO]
+    lines = [
+        f"# {_build_headline(boot_time)}",
+        "",
+        _count_results(record, len(unopened)),
+        "",
+        "## 할 일",
+        "",
+        *to_do,
+        "",
+        "## 탭마다 옛 손잡이와 새 손잡이",
+        "",
+        "| 탭 | 결과 | 옛 손잡이 | 새 손잡이 | 대화 | 작업 폴더 |",
+        "| --- | --- | --- | --- | --- | --- |",
+        *rows,
+        *unopened_rows,
+        "",
+        f"노트북에서 자세히: {_DETAIL_REFERENCE}",
+        "",
+    ]
+
+    return "\n".join(lines)
+
+
+def _count_results(record: _ReviveRecord, unopened_count: int) -> str:
+    counts = Counter(result.outcome for result in record.results.values())
+    parts = [f"{counts[outcome]}개 {label}" for outcome, label in _OUTCOME_LABELS.items()]
+    unopened = [f"{unopened_count}개는 Orca 서버가 도중에 끊겨 못 엶(다음 부팅에 다시 시도)"] if unopened_count else []
+
+    return ", ".join([*parts, *unopened])
+
+
+def _write_report(record: _ReviveRecord, source: _Snapshot, boot_time: datetime, unopened: Sequence[_Tab]) -> str:
+    """Auxiliary: the table masters need to message each reopened tab; where it went, or how to see it if not written."""
+    try:
+        name = f"{boot_time:{_REPORT_NAME_TIME_FORMAT}}-{record.boot_id[:_BOOT_ID_SHOWN_LENGTH]}{_REPORT_SUFFIX}"
+        path = _BULLETIN_FILE.parent / _REPORT_DIRECTORY_NAME / name
+
+        _write_durably(path, _build_report(record, source, boot_time, unopened))
+        return _format_home_path(path)
+    except OSError as error:
+        print(f"Could not write the revive table: {error}", file=sys.stderr)
+        return f"노트북에서 {_DETAIL_REFERENCE}"
+
+
+def _append_bulletin(line: str) -> None:
+    """Auxiliary: the masters read the bulletin; a failure to write it must not undo the reopened tabs.
+
+    One entry is one line of the Markdown list, so the line is joined and starts on a line of its own.
+    """
+    try:
+        existing = _BULLETIN_FILE.read_bytes() if _BULLETIN_FILE.is_file() else b""
+        line_break = "\n" if existing and not existing.endswith(b"\n") else ""
+        entry = f"{line_break}- {datetime.now():%Y-%m-%d %H:%M} · {' '.join(line.split())}\n"
+
+        _BULLETIN_FILE.parent.mkdir(parents=True, exist_ok=True)
+        with _BULLETIN_FILE.open("a", encoding=_ENCODING) as bulletin:
+            bulletin.write(entry)
+            bulletin.flush()
+            os.fsync(bulletin.fileno())
+    except OSError as error:
+        print(f"Could not add the bulletin line: {error}", file=sys.stderr)
+
+
+def _finish_revive(record: _ReviveRecord, source: _Snapshot, boot_time: datetime) -> int:
+    """Report the revive; one cut short by the Orca server stays unfinished, so its failures are tried at the next boot."""
+    unopened = _list_pending_tabs(source, record)
+    report = _write_report(record, source, boot_time, unopened)
+
+    record.finished_at = None if unopened else time.time()
+    _save_revive_record(record)
+    _append_bulletin(
+        f"{_build_headline(boot_time)}: {_count_results(record, len(unopened))} · 표: {report} · 할 일: 각 마스터는 표에서 자기 탭의 새 손잡이를 찾아 메시지를 보낼 것(옛 스레드로는 답할 수 없음)"
+    )
+    return 1 if unopened else 0
+
+
+def _revive_tabs(timing: _Timing, boot_id_override: str) -> int:
+    boot_id = boot_id_override or _read_boot_id()
+    source_file = _find_source_file(boot_id)
+    damaged_boots = _list_damaged_boots(boot_id, source_file)
+    source = source_file.snapshot if source_file and not damaged_boots else None
+    record = _read_revive_record(boot_id) or _ReviveRecord(boot_id, source.boot_id if source else "", time.time())
+    pending = _list_pending_tabs(source, record)
+    boot_time = _read_boot_time()
+    deadline = time.monotonic() + timing.runtime_wait_limit
+    damaged_names = ", ".join(damaged[:_BOOT_ID_SHOWN_LENGTH] for damaged in damaged_boots)
+
+    if damaged_boots:
+        _append_bulletin(
+            f"{_build_headline(boot_time)} 멈춤: 직전 부팅의 탭 기록({damaged_names})을 읽을 수 없어, 더 오래된 기록으로 탭을 열지 않음 · 할 일: 설정 관리 마스터는 노트북 탭을 직접 다시 열 것 · 자세히: {_DETAIL_REFERENCE}"
+        )
+        return 1
+    elif source is None or not pending:
+        print("Nothing to reopen.")
+        return 0
+    elif (_STATE_DIRECTORY / _SKIP_NEXT_FILE).exists():
+        _skip_tabs(record, pending)
+        print(f"Skipped {len(pending)} tabs, as the skip-next file asked.")
+        return 0
+    elif _wait_for_runtime(timing, deadline):
+        time.sleep(timing.settle)
+        _reopen_tabs(record, pending, timing, boot_time, deadline)
+        _recheck_failures(record)
+        return _finish_revive(record, source, boot_time)
+    else:
+        _append_bulletin(
+            f"{_build_headline(boot_time)} 실패: Orca 서버가 {timing.runtime_wait_limit / 3600:.0f}시간 동안 응답하지 않아 탭 {len(pending)}개를 열지 못함(다음 부팅에 다시 시도) · 할 일: 설정 관리 마스터는 맥 Orca가 노트북에 붙는지 볼 것 · 자세히: {_DETAIL_REFERENCE}"
+        )
+        return 1
+
+
+def _revive_with_lock(timing: _Timing, boot_id_override: str) -> int:
+    _STATE_DIRECTORY.mkdir(parents=True, exist_ok=True)
+    with (_STATE_DIRECTORY / _LOCK_FILE).open("w") as lock:
+        try:
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            print("Another revive is running.", file=sys.stderr)
+            return 1
+        else:
+            return _revive_tabs(timing, boot_id_override)
+
+
+def _revive_reporting_errors(timing: _Timing, boot_id_override: str) -> int:
+    """The revive runs unattended at boot, so an unexpected error must reach the bulletin rather than only the journal."""
+    try:
+        return _revive_with_lock(timing, boot_id_override)
+    except Exception as error:
+        _append_bulletin(
+            f"노트북 재시작 뒤 탭 되살리기가 오류로 멈춤({type(error).__name__}: {str(error)[:_ERROR_TEXT_LIMIT]}) · 할 일: 설정 관리 마스터는 노트북에서 journalctl --user -u {_REVIVE_UNIT}를 볼 것 · 자세히: {_DETAIL_REFERENCE}"
+        )
+        raise
+
+
+def _show_planned_tabs(boot_id_override: str) -> int:
+    """A dry run: reads the records only, takes no lock, and opens nothing, so it works beside a running revive."""
+    boot_id = boot_id_override or _read_boot_id()
+    pending = _list_pending_tabs(_find_source_snapshot(boot_id), _read_revive_record(boot_id))
+    boot_time = _read_boot_time()
+
+    for tab in pending:
+        print(
+            f"Would reopen {_build_tab_label(tab)} with {_build_worktree_selector(tab)}: {_build_claude_command(tab, boot_time)}"
+        )
+    if not pending:
+        print("Nothing to reopen.")
+    return 0
+
+
+def _read_unit_states() -> dict[str, str]:
+    states = {}
+
+    for unit in (f"{_RECORD_UNIT}.timer", f"{_REVIVE_UNIT}.service"):
+        completed = subprocess.run(
+            [_SYSTEMCTL_COMMAND, _USER_OPTION, "is-enabled", unit],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+
+        states[unit] = completed.stdout.strip() or completed.stderr.strip()
+    return states
+
+
+def _show_status() -> int:
+    boot_id = _read_boot_id()
+    current = next((snapshot for snapshot in _list_snapshots() if snapshot.boot_id == boot_id), None)
+    source_file = _find_source_file(boot_id)
+    record = _read_revive_record(boot_id)
+    report = {
+        "boot_id": boot_id,
+        "units": _read_unit_states(),
+        "recorded_tabs": [asdict(tab) for tab in current.tabs] if current else [],
+        "earlier_boot": source_file.boot_id if source_file else None,
+        "damaged_earlier_boots": _list_damaged_boots(boot_id, source_file),
+        "revive": asdict(record) if record else None,
+    }
+
+    print(json.dumps(report, ensure_ascii=False, indent=2))
+    return 0
+
+
+def _run_systemctl(arguments: Sequence[str]) -> None:
+    subprocess.run([_SYSTEMCTL_COMMAND, _USER_OPTION, *arguments], check=True)
+
+
+def _disable_unit(unit: str) -> None:
+    """Also stops it; disabling a unit already gone fails, and uninstalling twice must still remove the rest."""
+    subprocess.run([_SYSTEMCTL_COMMAND, _USER_OPTION, "disable", "--now", unit], check=False)
+
+
+def _install_units() -> int:
+    if sys.platform.startswith("linux"):
+        for name, content in _UNIT_FILES.items():
+            target = _SYSTEMD_USER_DIRECTORY / name
+
+            target.parent.mkdir(parents=True, exist_ok=True)
+            target.write_text(content, encoding=_ENCODING)
+        _run_systemctl(["daemon-reload"])
+        _run_systemctl(["enable", "--now", f"{_RECORD_UNIT}.timer"])
+        _run_systemctl(["enable", f"{_REVIVE_UNIT}.service"])
+        print("Installed: the record timer runs every two minutes, and the revive runs at each boot.")
+        return 0
+    else:
+        print("These are systemd units for Linux; nothing was installed on this computer.", file=sys.stderr)
+        return 1
+
+
+def _uninstall_units() -> int:
+    _disable_unit(f"{_RECORD_UNIT}.timer")
+    _disable_unit(f"{_REVIVE_UNIT}.service")
+    for name in _UNIT_FILES:
+        (_SYSTEMD_USER_DIRECTORY / name).unlink(missing_ok=True)
+    _run_systemctl(["daemon-reload"])
+    print(f"Removed the units; the records stay in {_STATE_DIRECTORY}.")
+    return 0
+
+
+def _build_timing(options: argparse.Namespace) -> _Timing:
+    return _Timing(
+        runtime_poll=options.runtime_poll_seconds,
+        runtime_wait_limit=options.runtime_wait_seconds,
+        settle=options.settle_seconds,
+        launch_gap=options.launch_gap_seconds,
+        load_wait_limit=options.load_wait_seconds,
+    )
+
+
+def _parse_arguments(arguments: Sequence[str]) -> argparse.Namespace:
+    parser = argparse.ArgumentParser(description=__doc__.splitlines()[0] if __doc__ else None)
+    commands = parser.add_subparsers(dest="command", required=True)
+    revive = commands.add_parser(_Command.REVIVE, help="reopen the earlier boot's tabs once the Orca server answers")
+
+    commands.add_parser(_Command.RECORD, help="record the Claude tabs open now")
+    commands.add_parser(_Command.STATUS, help="show the units, this boot's record, and its revive")
+    commands.add_parser(_Command.INSTALL_UNITS, help="install and enable the systemd user units (Linux)")
+    commands.add_parser(_Command.UNINSTALL_UNITS, help="stop, disable, and remove the systemd user units")
+    revive.add_argument("--dry-run", action="store_true", help="print what would reopen without waiting or opening")
+    revive.add_argument("--boot-id", default="", help="treat this as the current boot (to try a dry run now)")
+    revive.add_argument("--settle-seconds", type=float, default=_SETTLE_SECONDS)
+    revive.add_argument("--launch-gap-seconds", type=float, default=_LAUNCH_GAP_SECONDS)
+    revive.add_argument("--runtime-poll-seconds", type=float, default=_RUNTIME_POLL_SECONDS)
+    revive.add_argument("--runtime-wait-seconds", type=float, default=_RUNTIME_WAIT_LIMIT_SECONDS)
+    revive.add_argument("--load-wait-seconds", type=float, default=_LOAD_WAIT_LIMIT_SECONDS)
+    return parser.parse_args(arguments)
+
+
+def _is_bypass(arguments: Sequence[str]) -> bool:
+    is_bypass_mode = _read_option_value(arguments, _PERMISSION_MODE_OPTION) == _BYPASS_MODE
+
+    return _BYPASS_OPTION in _list_options(arguments) or is_bypass_mode
+
+
+def _is_orca_tab_process(process_directory: Path) -> bool:
+    parent_directory = process_directory.parent / _read_stat_fields(process_directory)[1]
+
+    return _ORCA_SHELL_MARK in _read_process_text(parent_directory, _COMMAND_LINE_FILE)
+
+
+def _is_orca_server_running() -> bool:
+    """Checked before asking the CLI, so polling does not start a Node process every time while the Mac is away."""
+    return any(_is_orca_server_process(process_directory) for process_directory in _list_process_directories())
+
+
+def _is_orca_server_process(process_directory: Path) -> bool:
+    try:
+        return _ORCA_SERVER_PATTERN.search(_read_process_text(process_directory, _COMMAND_LINE_FILE)) is not None
+    except OSError:
+        return False
+
+
+def _is_conversation_running(session_id: str) -> bool:
+    """Any Claude process given this conversation, also one outside the Orca tabs or not yet in its session file."""
+    return any(
+        _is_claude_process_given(process_directory, session_id) for process_directory in _list_process_directories()
+    )
+
+
+def _is_claude_process_given(process_directory: Path, session_id: str) -> bool:
+    try:
+        is_claude = _read_process_text(process_directory, _NAME_FILE).strip() == _CLAUDE_PROCESS_NAME
+
+        return is_claude and session_id in _read_arguments(process_directory)
+    except OSError:
+        return False
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))

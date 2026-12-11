@@ -243,6 +243,7 @@ RUNTIME_SCRIPTS = (
     "worktree-guard-hook.py",
     "notes-place-hook.py",
     "plan-reminder-hook.py",
+    "tab-revive.py",
 )
 MAINTENANCE_SCRIPTS = (
     "install.py",
