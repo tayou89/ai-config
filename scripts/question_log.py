@@ -50,6 +50,7 @@ SOURCE_DECISION = "decision"
 SOURCE_OBSERVATION = "observation"
 SOURCE_INDEX = "notes index"
 SOURCE_MEMORY = "memory"
+_READING_LABEL = "recorder's own reading, not the user's words:"
 RELATION_WITHDRAW = "withdraw"
 RELATIONS = ("approve", "decline", "hold", "ask-back", "partial", RELATION_WITHDRAW)
 SCOPES = ("once", "way-of-working")
@@ -204,8 +205,19 @@ def mark_checked(session: str, key: str) -> bool:
             return True
 
 
-def add_decision(target: str, answer: str, relation: str, scope: str, source: str, conditions: str) -> str | None:
-    """Record the decision here, then refresh the notes copy; a failed copy keeps the decision and is described."""
+def add_decision(
+    target: str,
+    answer: str,
+    relation: str,
+    scope: str,
+    source: str,
+    conditions: str,
+    reading: str = "",
+) -> str | None:
+    """Record the decision here, then refresh the notes copy; a failed copy keeps the decision and is described.
+
+    `conditions` holds only limits the user stated; `reading` holds the recording session's own narrower reading,
+    which a search shows apart so it never reads as the user's limit (decision 2026-12-11)."""
     entry = {
         "target": mask_secrets(target),
         "answer": mask_secrets(answer),
@@ -215,6 +227,8 @@ def add_decision(target: str, answer: str, relation: str, scope: str, source: st
         "source": mask_secrets(source),
     }
 
+    if reading:
+        entry["reading"] = mask_secrets(reading)
     with _lock():
         _append(LOG_DIRECTORY / DECISIONS_FILE_NAME, entry)
         return _write_export_reporting_failure()
@@ -373,6 +387,9 @@ def _list_decisions(search: Search) -> Iterator[Match]:
         latest[_SPACES.sub(" ", str(entry.get("target", ""))).strip().casefold()] = entry
     for entry in latest.values():
         conditions = str(entry.get("conditions", ""))
+        reading = str(entry.get("reading", ""))
+        limits = f"; only {conditions}" if conditions else ""
+        recorder_reading = f"; {_READING_LABEL} {reading}" if reading else ""
 
         yield Match(
             SOURCE_DECISION,
@@ -380,7 +397,7 @@ def _list_decisions(search: Search) -> Iterator[Match]:
             str(entry.get("time", "")),
             f"{entry.get('target', '')} → {entry.get('answer', '')}",
             str(entry.get("source", "")),
-            f"[{entry.get('relation', '')}, {entry.get('scope', '')}{'; only ' + conditions if conditions else ''}]",
+            f"[{entry.get('relation', '')}, {entry.get('scope', '')}{limits}{recorder_reading}]",
         )
 
 
