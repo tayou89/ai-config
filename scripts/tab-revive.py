@@ -10,6 +10,10 @@ process runs yet, one at a time, with "orca terminal create" and "claude --resum
 and new handle beside the shared bulletin and a one-line bulletin entry pointing to it, since a reopened tab cannot
 reply on its old message threads and the laptop cannot start one to a Mac tab. Tabs the revive has not settled stay in
 this boot's record, so a second restart during the revive loses none (two boots two minutes apart on 2026-12-10).
+
+"reopen" reopens one tab now with the options it ran with, since a reopen written by hand left out the bypass option
+(2026-12-11). The record also keeps every conversation a tab ran in a list that outlives the tab, and a conversation no
+record has, as on the Mac, opens only with every option given.
 """
 
 from __future__ import annotations
@@ -24,7 +28,7 @@ import subprocess
 import sys
 import time
 from collections import Counter
-from collections.abc import Iterable, Sequence
+from collections.abc import Callable, Iterable, Sequence
 from dataclasses import asdict, dataclass, field, replace
 from datetime import datetime
 from enum import Enum
@@ -68,6 +72,15 @@ _TRANSCRIPT_SUFFIX = ".jsonl"
 _REPORT_SUFFIX = ".md"
 _SKIP_NEXT_FILE = "skip-next"
 _LOCK_FILE = "revive.lock"
+_CATALOG_FILE = "conversations.json"
+_CATALOG_LOCK_FILE = "conversations.lock"
+_CATALOG_KEY = "conversations"
+_UPDATED_AT_KEY = "updated_at"
+# This repository's settings keep conversations 90 days (cleanupPeriodDays), after which they cannot be reopened anyway.
+_CATALOG_KEPT_SECONDS = 90 * 24 * 60 * 60
+# An open tab's entry is renewed once a day, so a tab open for weeks is kept from when it closes at the cost of one write.
+_CATALOG_RENEW_SECONDS = 24 * 60 * 60
+_CATALOG_ERRORS = (OSError, ValueError, KeyError, TypeError)
 _FORMAT_VERSION = 3
 _KEPT_BOOTS = 10
 _CLAUDE_PROCESS_NAME = "claude"
@@ -81,11 +94,18 @@ _PERMISSION_MODE_OPTION = "--permission-mode"
 _BYPASS_MODE = "bypassPermissions"
 _MODEL_OPTION = "--model"
 _EFFORT_OPTION = "--effort"
+_CWD_OPTION = "--cwd"
+_WORKTREE_OPTION = "--worktree"
+_BYPASS_CHOICE_OPTION = "--bypass"
+_NO_BYPASS_OPTION = "--no-bypass"
 _RESUME_OPTION = "--resume"
 _OPTIONS_END = "--"
 _JSON_OPTION = "--json"
 _USER_OPTION = "--user"
 _TAB_ID_KEY = "tabId"
+_HANDLE_KEY = "handle"
+_PROCESS_ID_KEY = "pid"
+_PROCESS_START_KEY = "procStart"
 _INTERACTIVE_KIND = "interactive"
 _COMMAND_LINE_ENTRYPOINT = "cli"
 _BACKGROUND_TAB_PREFIX = "pty:"
@@ -107,11 +127,24 @@ _CONVERSATION_WAIT_LIMIT_SECONDS = 120
 _CONVERSATION_NOT_STARTED = "터미널은 열렸지만 대화가 2분 안에 시작되지 않음"
 _TERMINAL_NOT_OPENED = "Orca가 터미널을 열지 못함"
 _RUNNING_OUTSIDE_TABS = "Orca 탭 밖의 Claude가 이미 이 대화를 열고 있음"
+_RUNNING_ELSEWHERE = "다른 Claude가 이미 이 대화를 열고 있음"
+_REOPEN_NOT_FOUND = "기록에 없는 대화입니다. 옵션을 모르니 --cwd, --bypass 또는 --no-bypass, --model, --effort를 모두 적어 다시 실행하세요. 빠진 것: {missing}"
+_REOPEN_NO_TRANSCRIPT = "이 컴퓨터에 대화 기록이 없어 다시 열 수 없습니다: {session_id}"
+_REOPEN_AMBIGUOUS = "이 손잡이는 여러 대화에 쓰였습니다. 대화 번호로 다시 실행하세요:"
+_REOPEN_RUNNING = "이미 열려 있습니다: {where}"
+_REOPEN_BUSY = "부팅 뒤 탭 되살리기나 다른 다시 열기가 도는 중입니다. 끝난 뒤 다시 실행하세요."
+_REOPEN_FAILED = "다시 열지 못했습니다: {detail}"
+_UNKNOWN_HANDLE = "알 수 없는 손잡이"
+_REOPEN_NOT_OPENED_EXIT = 1
+_REOPEN_RUNNING_EXIT = 2
+_REOPEN_BUSY_EXIT = 3
 _RECORD_UNIT = "tab-revive-record"
 _REVIVE_UNIT = "tab-revive"
 _INSTALLED_SCRIPT = "%h/.claude/scripts/tab-revive.py"
 # The tag marks the text as the machine's, so the question log never takes it for the user's answer to a question.
 _NOTICE = "<tab-revive>노트북이 {boot_time}에 다시 켜져, 이 탭을 같은 대화로 저절로 다시 열었습니다. 탭 손잡이가 {old_handle}에서 바뀌어 예전 메시지 스레드로는 답할 수 없습니다. 지금 할 일: 새 손잡이(ORCA_TERMINAL_HANDLE 값)와 하던 일의 상태를 기억 파일에 적고, 누구의 답도 기다리지 않는 이미 승인된 일만 이어 가세요. 합치기·설치·푸시와 다른 탭에 알려야 하는 일은, 시작한 마스터가 새 손잡이로 메시지를 보낼 때까지 미루고 그 메시지에 답장으로 알리세요.</tab-revive>"
+_REOPEN_HELP = "reopen one Claude tab now with the options it ran with; waits up to two minutes for it to start"
+_REOPEN_NOTICE = "<tab-revive>이 탭을 같은 대화로 다시 열었습니다(tab-revive.py reopen). 탭 손잡이가 {old_handle}에서 바뀌어 예전 메시지 스레드로는 답할 수 없습니다. 새 손잡이(ORCA_TERMINAL_HANDLE 값)를 기억 파일에 적고 하던 일을 이어 가세요.</tab-revive>"
 _TO_DO = [
     "각 탭을 시작한 마스터는 새 손잡이로 메시지 한 통을 보내 답장 길을 다시 엽니다(옛 스레드로는 답할 수 없음).",
     "맥 Orca에 남은 옛 탭은 같은 대화를 한 번 더 여니 누르지 말고 닫습니다.",
@@ -159,6 +192,7 @@ class _Command(str, Enum):
     RECORD = "record"
     REVIVE = "revive"
     STATUS = "status"
+    REOPEN = "reopen"
     INSTALL_UNITS = "install-units"
     UNINSTALL_UNITS = "uninstall-units"
 
@@ -190,6 +224,12 @@ class _Tab:
     bypass_permissions: bool
     model: str
     effort: str
+
+
+@dataclass(frozen=True)
+class _CatalogEntry:
+    tab: _Tab
+    updated_at: float
 
 
 @dataclass(frozen=True)
@@ -246,6 +286,8 @@ def main(arguments: Sequence[str]) -> int:
         return _run_revive_command(options)
     elif options.command == _Command.STATUS:
         return _show_status()
+    elif options.command == _Command.REOPEN:
+        return _reopen_with_lock(options)
     elif options.command == _Command.INSTALL_UNITS:
         return _install_units()
     else:
@@ -308,7 +350,10 @@ def _read_option_value(arguments: Sequence[str], option: str) -> str:
 
 
 def _list_process_directories() -> list[Path]:
-    return sorted((path for path in _PROC_ROOT.iterdir() if path.name.isdigit()), key=lambda path: int(path.name))
+    """Empty on macOS, which has no /proc; there the Claude session files alone show which conversations run."""
+    paths = _PROC_ROOT.iterdir() if _PROC_ROOT.is_dir() else iter(())
+
+    return sorted((path for path in paths if path.name.isdigit()), key=lambda path: int(path.name))
 
 
 def _to_mapping(value: object) -> dict[str, Any]:
@@ -324,7 +369,7 @@ def _has_transcript(session_id: str) -> bool:
 def _read_claude_session(process_directory: Path) -> dict[str, Any] | None:
     session_file = _CLAUDE_SESSIONS_DIRECTORY / f"{process_directory.name}{_JSON_SUFFIX}"
     session = _to_mapping(json.loads(session_file.read_text(encoding=_ENCODING)))
-    is_same_process = str(session.get("procStart", "")) == _read_stat_fields(process_directory)[19]
+    is_same_process = _is_same_process(process_directory, session)
     is_typed_session = (
         session.get("kind") == _INTERACTIVE_KIND and session.get("entrypoint") == _COMMAND_LINE_ENTRYPOINT
     )
@@ -573,6 +618,71 @@ def _remove_old_records() -> None:
         _revive_path(item.boot_id).unlink(missing_ok=True)
 
 
+def _catalog_path() -> Path:
+    return _STATE_DIRECTORY / _CATALOG_FILE
+
+
+def _read_catalog_entry(content: object) -> _CatalogEntry:
+    item = _to_mapping(content)
+    tab = _Tab(**{key: value for key, value in item.items() if key != _UPDATED_AT_KEY})
+
+    return _CatalogEntry(tab=tab, updated_at=float(item[_UPDATED_AT_KEY]))
+
+
+def _load_catalog() -> dict[str, _CatalogEntry]:
+    path = _catalog_path()
+    content = _to_mapping(json.loads(path.read_text(encoding=_ENCODING))) if path.exists() else {}
+
+    return {key: _read_catalog_entry(value) for key, value in _to_mapping(content.get(_CATALOG_KEY)).items()}
+
+
+def _read_catalog() -> dict[str, _CatalogEntry]:
+    try:
+        return _load_catalog()
+    except _CATALOG_ERRORS as error:
+        print(f"Could not read the conversation list {_catalog_path()}: {error}", file=sys.stderr)
+        return {}
+
+
+def _update_catalog(tabs: Sequence[_Tab]) -> None:
+    """Every conversation a tab ran, kept after its tab closes so it can be reopened later in the same boot.
+
+    Written only when something changed, since the record runs every two minutes; an entry no tab changed for as long as
+    Claude Code keeps a conversation goes. A failure is only reported, since the tab record or the reopen it follows
+    already succeeded, and a damaged list is left as it is rather than replaced by the tabs open now.
+    """
+    try:
+        _STATE_DIRECTORY.mkdir(parents=True, exist_ok=True)
+        with (_STATE_DIRECTORY / _CATALOG_LOCK_FILE).open("w") as lock:
+            fcntl.flock(lock, fcntl.LOCK_EX)
+            entries = _load_catalog()
+            now = time.time()
+            changed = {
+                tab.session_id: _CatalogEntry(tab, now)
+                for tab in tabs
+                if tab.session_id not in entries
+                or entries[tab.session_id].tab != tab
+                or now - entries[tab.session_id].updated_at > _CATALOG_RENEW_SECONDS
+            }
+            kept = {
+                session_id: entry
+                for session_id, entry in {**entries, **changed}.items()
+                if now - entry.updated_at <= _CATALOG_KEPT_SECONDS
+            }
+            content = {
+                "version": _FORMAT_VERSION,
+                _CATALOG_KEY: {
+                    session_id: {**asdict(entry.tab), _UPDATED_AT_KEY: entry.updated_at}
+                    for session_id, entry in kept.items()
+                },
+            }
+
+            if kept != entries:
+                _write_json(_catalog_path(), content)
+    except _CATALOG_ERRORS as error:
+        print(f"Could not update the conversation list {_catalog_path()}, left as it is: {error}", file=sys.stderr)
+
+
 def _record_tabs() -> int:
     boot_id = _read_boot_id()
     snapshots = _list_snapshots()
@@ -594,6 +704,7 @@ def _record_tabs() -> int:
 
     _write_json(_snapshot_path(boot_id), content)
     _remove_old_records()
+    _update_catalog(named_tabs)
     if previous is None or previous.tabs != tabs:
         print(f"Recorded {len(named_tabs)} open tabs and {len(carried_tabs)} not yet reopened.")
     return 0
@@ -611,8 +722,11 @@ def _build_tab_label(tab: _Tab) -> str:
     return tab.title or tab.session_id
 
 
-def _build_claude_command(tab: _Tab, boot_time: datetime) -> str:
-    notice = _NOTICE.format(boot_time=boot_time.strftime(_SHORT_TIME_FORMAT), old_handle=tab.terminal_handle)
+def _build_boot_notice(tab: _Tab, boot_time: datetime) -> str:
+    return _NOTICE.format(boot_time=boot_time.strftime(_SHORT_TIME_FORMAT), old_handle=tab.terminal_handle)
+
+
+def _build_claude_command(tab: _Tab, notice: str) -> str:
     words = [
         _CLAUDE_PROCESS_NAME,
         *([_BYPASS_OPTION] if tab.bypass_permissions else []),
@@ -652,14 +766,24 @@ def _find_running_handle(session_id: str) -> str:
     return next((live.terminal_handle for live in _list_live_tabs() if live.session_id == session_id), "")
 
 
-def _wait_for_conversation(session_id: str, wait_limit: float) -> str:
+def _find_started_handle(session_id: str, created_handle: str) -> str:
+    """Without /proc (macOS) the conversation's session file shows it started, and Orca's answer names the tab."""
+    if _PROC_ROOT.is_dir():
+        return _find_running_handle(session_id)
+    elif _is_session_file_running(session_id):
+        return created_handle or _UNKNOWN_HANDLE
+    else:
+        return ""
+
+
+def _wait_for_conversation(session_id: str, wait_limit: float, created_handle: str) -> str:
     """The handle of the tab that runs this conversation once it starts, or "" when it does not start in time."""
     deadline = time.monotonic() + wait_limit
     handle = ""
 
     while not handle and time.monotonic() < deadline:
         time.sleep(_CONVERSATION_POLL_SECONDS)
-        handle = _find_running_handle(session_id)
+        handle = _find_started_handle(session_id, created_handle)
     return handle
 
 
@@ -673,27 +797,28 @@ def _reopen_tab(tab: _Tab, boot_time: datetime, timing: _Timing) -> _TabResult:
     if handle:
         return _TabResult(outcome=_Outcome.ALREADY_RUNNING, at=time.time(), terminal_handle=handle)
     elif _is_conversation_running(tab.session_id):
-        started_handle = _wait_for_conversation(tab.session_id, timing.conversation_wait_limit)
+        started_handle = _wait_for_conversation(tab.session_id, timing.conversation_wait_limit, "")
         detail = "" if started_handle else _RUNNING_OUTSIDE_TABS
 
         return _TabResult(_Outcome.ALREADY_RUNNING, time.time(), terminal_handle=started_handle, detail=detail)
     else:
-        return _open_tab(tab, boot_time, timing)
+        return _open_tab(tab, _build_boot_notice(tab, boot_time), timing)
 
 
-def _open_tab(tab: _Tab, boot_time: datetime, timing: _Timing) -> _TabResult:
+def _open_tab(tab: _Tab, notice: str, timing: _Timing) -> _TabResult:
     arguments = [
         _TERMINAL_COMMAND,
         "create",
         "--worktree",
         _build_worktree_selector(tab),
         "--command",
-        _build_claude_command(tab, boot_time),
+        _build_claude_command(tab, notice),
         *(["--title", tab.title] if tab.title else []),
         _JSON_OPTION,
     ]
     answer = _run_orca(arguments, _CREATE_TIMEOUT_SECONDS)
-    handle = _wait_for_conversation(tab.session_id, timing.conversation_wait_limit) if answer else ""
+    created_handle = _find_text_value(answer, _HANDLE_KEY)
+    handle = _wait_for_conversation(tab.session_id, timing.conversation_wait_limit, created_handle) if answer else ""
     tab_id = _find_text_value(answer, _TAB_ID_KEY)
     in_background = tab_id.startswith(_BACKGROUND_TAB_PREFIX)
 
@@ -914,16 +1039,120 @@ def _revive_tabs(timing: _Timing, boot_id_override: str) -> int:
         return 1
 
 
-def _revive_with_lock(timing: _Timing, boot_id_override: str) -> int:
+def _run_holding_revive_lock(action: Callable[[], int], busy_message: str, busy_exit: int) -> int:
+    """One opener at a time: a boot revive and a single reopen must not both open the same conversation."""
     _STATE_DIRECTORY.mkdir(parents=True, exist_ok=True)
     with (_STATE_DIRECTORY / _LOCK_FILE).open("w") as lock:
         try:
             fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
         except BlockingIOError:
-            print("Another revive is running.", file=sys.stderr)
-            return 1
+            print(busy_message, file=sys.stderr)
+            return busy_exit
         else:
-            return _revive_tabs(timing, boot_id_override)
+            return action()
+
+
+def _revive_with_lock(timing: _Timing, boot_id_override: str) -> int:
+    return _run_holding_revive_lock(lambda: _revive_tabs(timing, boot_id_override), "Another revive is running.", 1)
+
+
+def _reopen_with_lock(options: argparse.Namespace) -> int:
+    return _run_holding_revive_lock(lambda: _reopen_one(options), _REOPEN_BUSY, _REOPEN_BUSY_EXIT)
+
+
+def _reopen_one(options: argparse.Namespace) -> int:
+    """A handle that several conversations used opens none, since a guess could open the wrong conversation."""
+    candidates = _find_recorded_tabs(options.target)
+    session_ids = sorted({tab.session_id for tab in candidates})
+
+    if len(session_ids) > 1:
+        print(_REOPEN_AMBIGUOUS, *session_ids, sep="\n", file=sys.stderr)
+        return _REOPEN_NOT_OPENED_EXIT
+    elif candidates:
+        newest = _find_recorded_tabs(session_ids[0])[0]
+
+        return _open_one_tab(_apply_overrides(newest, options))
+    else:
+        return _open_unrecorded_tab(options)
+
+
+def _find_recorded_tabs(target: str) -> list[_Tab]:
+    """Newest first: the conversation list, then every kept boot record, matched by conversation id or old handle."""
+    entries = sorted(_read_catalog().values(), key=lambda entry: entry.updated_at, reverse=True)
+    snapshot_tabs = [tab for snapshot in reversed(_list_snapshots()) for tab in snapshot.tabs]
+    tabs = [*(entry.tab for entry in entries), *snapshot_tabs]
+
+    return [tab for tab in tabs if target in (tab.session_id, tab.terminal_handle)]
+
+
+def _apply_overrides(tab: _Tab, options: argparse.Namespace) -> _Tab:
+    return replace(
+        tab,
+        bypass_permissions=tab.bypass_permissions if options.bypass is None else options.bypass,
+        model=options.model or tab.model,
+        effort=options.effort or tab.effort,
+    )
+
+
+def _open_unrecorded_tab(options: argparse.Namespace) -> int:
+    """A conversation no record has, as on macOS or for a tab closed within two minutes: every option must be given."""
+    given = {
+        _CWD_OPTION: options.cwd,
+        f"{_BYPASS_CHOICE_OPTION}/{_NO_BYPASS_OPTION}": options.bypass,
+        _MODEL_OPTION: options.model,
+        _EFFORT_OPTION: options.effort,
+    }
+    missing = [name for name, value in given.items() if value is None or value == ""]
+    has_transcript = _has_transcript(options.target)
+    tab = _Tab(
+        session_id=options.target,
+        worktree_id="",
+        worktree_path=options.worktree or options.cwd or "",
+        working_directory=options.cwd or "",
+        terminal_handle="",
+        title="",
+        bypass_permissions=options.bypass is True,
+        model=options.model or "",
+        effort=options.effort or "",
+    )
+
+    if has_transcript and missing:
+        print(_REOPEN_NOT_FOUND.format(missing=", ".join(missing)), file=sys.stderr)
+        return _REOPEN_NOT_OPENED_EXIT
+    elif has_transcript:
+        return _open_one_tab(tab)
+    else:
+        print(_REOPEN_NO_TRANSCRIPT.format(session_id=tab.session_id), file=sys.stderr)
+        return _REOPEN_NOT_OPENED_EXIT
+
+
+def _open_one_tab(tab: _Tab) -> int:
+    running_handle = _find_running_handle(tab.session_id)
+
+    if running_handle or _is_conversation_running(tab.session_id):
+        elsewhere = _RUNNING_OUTSIDE_TABS if _PROC_ROOT.is_dir() else _RUNNING_ELSEWHERE
+
+        print(_REOPEN_RUNNING.format(where=running_handle or elsewhere), file=sys.stderr)
+        return _REOPEN_RUNNING_EXIT
+    elif _has_transcript(tab.session_id):
+        notice = _REOPEN_NOTICE.format(old_handle=tab.terminal_handle or _UNKNOWN_HANDLE)
+
+        return _report_reopen(tab, _open_tab(tab, notice, _Timing()))
+    else:
+        print(_REOPEN_NO_TRANSCRIPT.format(session_id=tab.session_id), file=sys.stderr)
+        return _REOPEN_NOT_OPENED_EXIT
+
+
+def _report_reopen(tab: _Tab, result: _TabResult) -> int:
+    if result.outcome == _Outcome.OPENED:
+        known_handle = "" if result.terminal_handle == _UNKNOWN_HANDLE else result.terminal_handle
+
+        _update_catalog([replace(tab, terminal_handle=known_handle)])
+        print(result.terminal_handle)
+        return 0
+    else:
+        print(_REOPEN_FAILED.format(detail=result.detail), file=sys.stderr)
+        return _REOPEN_NOT_OPENED_EXIT
 
 
 def _revive_reporting_errors(timing: _Timing, boot_id_override: str) -> int:
@@ -944,9 +1173,9 @@ def _show_planned_tabs(boot_id_override: str) -> int:
     boot_time = _read_boot_time()
 
     for tab in pending:
-        print(
-            f"Would reopen {_build_tab_label(tab)} with {_build_worktree_selector(tab)}: {_build_claude_command(tab, boot_time)}"
-        )
+        command = _build_claude_command(tab, _build_boot_notice(tab, boot_time))
+
+        print(f"Would reopen {_build_tab_label(tab)} with {_build_worktree_selector(tab)}: {command}")
     if not pending:
         print("Nothing to reopen.")
     return 0
@@ -1040,6 +1269,7 @@ def _parse_arguments(arguments: Sequence[str]) -> argparse.Namespace:
 
     commands.add_parser(_Command.RECORD.value, help="record the Claude tabs open now")
     commands.add_parser(_Command.STATUS.value, help="show the units, this boot's record, and its revive")
+    _add_reopen_parser(commands.add_parser(_Command.REOPEN.value, help=_REOPEN_HELP))
     commands.add_parser(_Command.INSTALL_UNITS.value, help="install and enable the systemd user units (Linux)")
     commands.add_parser(_Command.UNINSTALL_UNITS.value, help="stop, disable, and remove the systemd user units")
     revive.add_argument("--dry-run", action="store_true", help="print what would reopen without waiting or opening")
@@ -1050,6 +1280,22 @@ def _parse_arguments(arguments: Sequence[str]) -> argparse.Namespace:
     revive.add_argument("--runtime-wait-seconds", type=float, default=_RUNTIME_WAIT_LIMIT_SECONDS)
     revive.add_argument("--load-wait-seconds", type=float, default=_LOAD_WAIT_LIMIT_SECONDS)
     return parser.parse_args(arguments)
+
+
+def _add_reopen_parser(reopen: argparse.ArgumentParser) -> None:
+    permission = reopen.add_mutually_exclusive_group()
+
+    reopen.add_argument("target", help="the conversation id, or the tab's old terminal handle")
+    reopen.add_argument(_MODEL_OPTION, help="open with this model instead of the recorded one")
+    reopen.add_argument(_EFFORT_OPTION, help="open with this effort instead of the recorded one")
+    reopen.add_argument(_CWD_OPTION, help="the folder the conversation ran in, needed when no record has it")
+    reopen.add_argument(
+        _WORKTREE_OPTION, help="the Orca workspace folder when it is not --cwd, for a conversation no record has"
+    )
+    permission.add_argument(
+        _BYPASS_CHOICE_OPTION, dest="bypass", action="store_const", const=True, help="open in bypass mode"
+    )
+    permission.add_argument(_NO_BYPASS_OPTION, dest="bypass", action="store_const", const=False, help="open without it")
 
 
 def _is_bypass(arguments: Sequence[str]) -> bool:
@@ -1077,10 +1323,65 @@ def _is_orca_server_process(process_directory: Path) -> bool:
 
 
 def _is_conversation_running(session_id: str) -> bool:
-    """Any Claude process given this conversation, also one outside the Orca tabs or not yet in its session file."""
-    return any(
+    """Any Claude process given this conversation, also one outside the Orca tabs or not yet in its session file, and
+    any whose session file names it, as one opened by a picker or with --resume=<id> does."""
+    is_given = any(
         _is_claude_process_given(process_directory, session_id) for process_directory in _list_process_directories()
     )
+
+    return is_given or _is_session_file_running(session_id)
+
+
+def _is_session_file_running(session_id: str) -> bool:
+    """A live Claude process wrote this conversation in its session file, however its arguments named it."""
+    return any(
+        session.get(_SESSION_ID_KEY) == session_id and _is_session_process_alive(session)
+        for session in _list_session_files()
+    )
+
+
+def _list_session_files() -> list[dict[str, Any]]:
+    """Only the .json files: the folder also holds key files, which this never reads."""
+    directory = _CLAUDE_SESSIONS_DIRECTORY
+    paths = sorted(directory.glob(f"*{_JSON_SUFFIX}")) if directory.is_dir() else []
+
+    return [session for session in map(_read_session_file, paths) if session]
+
+
+def _read_session_file(path: Path) -> dict[str, Any]:
+    try:
+        return _to_mapping(json.loads(path.read_text(encoding=_ENCODING)))
+    except (OSError, ValueError):
+        return {}
+
+
+def _is_session_process_alive(session: dict[str, Any]) -> bool:
+    """Matched by start time where /proc has it, since a session file outlives its process and the pid comes back."""
+    process_id = str(session.get(_PROCESS_ID_KEY, ""))
+
+    if process_id.isdigit() and int(process_id) > 0 and _PROC_ROOT.is_dir():
+        return _is_same_process(_PROC_ROOT / process_id, session)
+    elif process_id.isdigit() and int(process_id) > 0:
+        return _is_process_alive(int(process_id))
+    else:
+        return False
+
+
+def _is_same_process(process_directory: Path, session: dict[str, Any]) -> bool:
+    try:
+        return str(session.get(_PROCESS_START_KEY, "")) == _read_stat_fields(process_directory)[19]
+    except (OSError, IndexError):
+        return False
+
+
+def _is_process_alive(process_id: int) -> bool:
+    """A process this user may not signal belongs to another user, so it is not this user's Claude."""
+    try:
+        os.kill(process_id, 0)
+    except (ProcessLookupError, PermissionError):
+        return False
+    else:
+        return True
 
 
 def _is_claude_process_given(process_directory: Path, session_id: str) -> bool:

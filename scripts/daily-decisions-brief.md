@@ -74,4 +74,4 @@ The body, in Korean: two or three lines summarizing that project's section (the 
 
 ## 8. End
 
-End with two Korean lines: where the note is, and how many masters received it. Then close this session's own terminal with `orca terminal close --terminal "$ORCA_TERMINAL_HANDLE"`, so finished runs do not pile up.
+End with two Korean lines: where the note is, and how many masters received it. Leave this terminal open: Orca records the run as completed only when this turn ends, and closes finished run terminals itself, keeping each automation's three newest and closing older ones ten minutes after they finish (Orca 1.4.283 run-terminal sweep, read 2026-12-11). Closing it from inside the run, as this step once did, ended the first run before Orca saw it finish, so Orca recorded a delivered report as failed (2026-12-11).

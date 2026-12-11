@@ -359,6 +359,18 @@ class FolderOwnerTest(unittest.TestCase):
 
         self.assertEqual([gap.call_id for gap in gaps], ["toolu_a", "toolu_b", None, None])
 
+    def test_a_gap_field_of_another_type_reads_as_missing(self) -> None:
+        """A damaged line still counts as a gap, and the readers of its call, which take text, never trip on it
+        (review, 2026-12-07)."""
+        line = {"time": 1.0, "session": 7, "what": "Bash: OSError: x", "call": ["toolu_a"], "transcript": {}, "mark": 2}
+
+        self.worktree.gaps_file.write_text(json.dumps(line) + "\n", encoding=ENCODING)
+        gap = folder_owner.read_gaps(self.worktree)[0]
+
+        self.assertEqual(
+            (gap.session, gap.what, gap.call_id, gap.transcript, gap.mark), (None, "Bash: OSError: x", None, None, None)
+        )
+
     def test_an_unreadable_gap_record_raises_rather_than_reads_as_one_gap(self) -> None:
         """A dialog could not show what such a record holds, so its approval must not cover it (user decision,
         2026-11-24)."""
@@ -381,6 +393,23 @@ class FolderOwnerTest(unittest.TestCase):
         os.utime(self.worktree_path / "README.md", (1, 1))
         self.assertTrue(folder_owner.has_uncommitted_changes(self.worktree))
         self.assertFalse(marker.exists())
+
+    def test_content_mark_changes_only_with_what_a_commit_could_take(self) -> None:
+        self.world.write(self.worktree_path, ".gitignore", "build/\n")
+        self.world.write(self.worktree_path, "changed.txt", "one\n")
+        start = folder_owner.read_content_mark(self.worktree)
+
+        self.assertEqual(folder_owner.read_content_mark(self.worktree), start)
+        self.world.write(self.worktree_path, "build/out.txt", "ignored\n")
+        self.assertEqual(folder_owner.read_content_mark(self.worktree), start)
+        self.world.write(self.worktree_path, "changed.txt", "two\n")
+        edited = folder_owner.read_content_mark(self.worktree)
+        self.assertNotEqual(edited, start)
+        self.world.git(self.worktree_path, "add", "changed.txt")
+        staged = folder_owner.read_content_mark(self.worktree)
+        self.assertNotEqual(staged, edited)
+        self.world.write(self.worktree_path, "README.md", "edited\n")
+        self.assertNotEqual(folder_owner.read_content_mark(self.worktree), staged)
 
     def test_owner_file_names_are_protected(self) -> None:
         owner_file = self.world.owner_file(self.worktree_path)
