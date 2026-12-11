@@ -29,6 +29,8 @@ import type {
   CodexServerOutput,
   CodexSetting,
   CodexTotals,
+  Gemini,
+  GeminiOutput,
   Helper,
   History,
   Insight,
@@ -77,6 +79,7 @@ type CacheView = { kind: 'warm'; until: string } | { kind: 'soon'; minutes: numb
 type SharedOutputs = {
   [SHARED_NAME.codexLocal]: CodexLocalOutput
   [SHARED_NAME.codexServer]: CodexServerOutput
+  [SHARED_NAME.gemini]: GeminiOutput
   [SHARED_NAME.history]: History
   [SHARED_NAME.sessionStates]: SessionStates
 }
@@ -179,6 +182,29 @@ const CODEX_MODE = { local: 'local', server: 'server' } as const
 const CODEX_READ_FAILED = 'Codex 사용량을 읽지 못했어요'
 const CLAUDE_NAME = 'Claude'
 const CODEX_NAME = 'Codex'
+// Codex's line stays hidden while there is no Codex subscription (user,
+// 2026-12-11), and no session asks the Codex server meanwhile. A button on the
+// Gemini line shows it again for every session through the store, which tells
+// no session of a change, so each looks at it every minute.
+const codexShown = atom({ plugin: 'usage-panel', key: 'codexShown' } as const, false, { shape: 'codex-shown-1' })
+const CODEX_SHOWN_KEY = 'codexLineShown'
+// Gemini's limits come from `agy usage`, which starts a server of its own each
+// time (about 6 s, 1.4 s of processor and 250 MB, measured 2026-12-11), so one
+// session reads every ten minutes and the others take its reading.
+const INITIAL_GEMINI: Gemini = { limits: [] }
+const gemini = atom({ plugin: 'usage-panel', key: 'gemini' } as const, { ...INITIAL_GEMINI }, { shape: 'gemini-1' })
+const GEMINI_EVERY_MS = 10 * 60 * 1000
+const GEMINI_CHECK_MS = 60 * 1000
+const SWITCH_CHECK_MS = 60 * 1000
+// Above the reader's alarm (75 s), which is above `agy usage`'s own 60 s.
+const GEMINI_READ_MS = 80 * 1000
+const GEMINI_NAME = 'Gemini'
+const UNKNOWN_TEXT = '모름'
+// The switch sits at the end of the line it changes: on the Codex line to hide
+// it, on the Gemini line, under which it comes, to show it.
+const SWITCH_KEY = 'codex-switch'
+const SHOW_CODEX_LABEL = 'Codex 보기'
+const HIDE_CODEX_LABEL = 'Codex 숨기기'
 // Every session here reads the one account's Claude limits, but only from its
 // own replies, so an idle one would keep the reading of its last reply. The
 // sessions pass the newest reading through one file outside the mod's folder,
@@ -200,6 +226,7 @@ const SHARED_NAME = {
   codexServer: 'codex-server',
   history: 'history',
   sessionStates: 'session-states',
+  gemini: 'gemini',
 } as const
 const SHARED_BUSY = 75
 // A shared reader stops itself this long before its call times out.
@@ -1036,6 +1063,55 @@ def read_codex(arguments, kept):
 run_shared(read_codex)
 `
 
+// Gemini's limits through the outside review's own reader, turned into used
+// shares as the other lines show them. `agy` sits in a user folder the app's
+// PATH may lack. An install without that reader, or a reader that fails, reads
+// as unknown and is shared, so no other session tries again before its time.
+const GEMINI_JOIN = String.raw`
+sys.path.insert(0, os.path.expanduser("~/.claude/skills/outside-review"))
+_FOLDERS = [os.path.expanduser("~/.local/bin"), "/opt/homebrew/bin", "/usr/local/bin"]
+os.environ["PATH"] = os.pathsep.join(
+    [*_FOLDERS, *(folder for folder in os.environ.get("PATH", "").split(os.pathsep) if folder)]
+)
+
+try:
+    from gemini_review import read_limits
+except Exception:
+    read_limits = None
+
+UNREAD = {"error": "Gemini's limits could not be read"}
+
+
+def _to_used_share(kind: str, remaining: int, reset: str) -> Json:
+    share = {"kind": kind, "percentUsed": 100 - remaining}
+
+    return {**share, "resetsAt": reset} if reset else share
+
+
+def _read_limits() -> Any:
+    try:
+        return read_limits() if read_limits else None
+    except Exception:
+        return None
+
+
+def read_gemini(arguments: list[str], scans: Json) -> tuple[Json, Json]:
+    limits = _read_limits()
+
+    if limits is None:
+        return UNREAD, {}
+    else:
+        used = [
+            _to_used_share("five_hour", limits.five_hour_percent, limits.five_hour_reset),
+            _to_used_share("seven_day", limits.weekly_percent, limits.weekly_reset),
+        ]
+
+        return {"limits": used}, {}
+
+
+run_shared(read_gemini)
+`
+
 const SESSION_STATES_JOIN = String.raw`
 sys.path.insert(0, os.path.expanduser('~/.claude/scripts'))
 from session_states import read_shared_states
@@ -1050,6 +1126,7 @@ const SHARED_READERS = {
   [SHARED_NAME.codexServer]: { script: CODEX_READER, timeoutMs: CODEX_READ_MS },
   [SHARED_NAME.history]: { script: HISTORY_READER, timeoutMs: RECOUNT_READ_MS },
   [SHARED_NAME.sessionStates]: { script: SESSION_STATES_JOIN, timeoutMs: SESSIONS_READ_MS },
+  [SHARED_NAME.gemini]: { script: GEMINI_JOIN, timeoutMs: GEMINI_READ_MS },
 } as const
 
 // This session's newest reply and the life of the cache it wrote.
@@ -1272,6 +1349,30 @@ function isCountDue(counted: History | null, now: number): boolean {
 
 function isCodexServerDue(state: Codex, now: number): boolean {
   return now - (state.serverAt ?? 0) >= CODEX_SERVER_EVERY_MS
+}
+
+function isGeminiDue(state: Gemini, now: number): boolean {
+  return now - (state.readAt ?? 0) >= GEMINI_EVERY_MS
+}
+
+// A failed reading keeps the last limits, which turn grey with their time.
+function mergeGemini(before: Gemini, shared: Shared<GeminiOutput>): Gemini {
+  if (shared.output.limits) {
+    return { limits: shared.output.limits, limitsAt: shared.at, readAt: shared.at }
+  } else {
+    return { ...before, readAt: shared.at }
+  }
+}
+
+// A read that failed here waits ten minutes like one that read nothing.
+async function recordGeminiFailure($: EngineInterface): Promise<void> {
+  try {
+    const now = await $.clock.now()
+
+    await update($, gemini, before => ({ ...before, readAt: now }))
+  } catch {
+    // The next minute tries again.
+  }
 }
 
 function hasCodex(state: Codex): boolean {
@@ -1962,9 +2063,12 @@ const CACHE_SVG =
   '<svg xmlns="http://www.w3.org/2000/svg" width="12" height="12" viewBox="0 0 16 16"><g fill="none" stroke="#8A877F" stroke-width="1.4" stroke-linecap="round"><circle cx="8" cy="8" r="6"/><path d="M8 4.8V8l2.2 1.4"/></g></svg>'
 
 // Each usage line starts with its maker's mark, as the place line starts with
-// a folder: a four-point spark for Claude, a prompt for Codex. Neither is a logo.
+// a folder: a four-point spark for Claude, a prompt for Codex, a diamond for
+// Gemini. None is a logo.
 const CLAUDE_SVG =
   '<svg xmlns="http://www.w3.org/2000/svg" width="12" height="12" viewBox="0 0 16 16"><path d="M8 1.5v13M1.5 8h13M3.4 3.4l9.2 9.2M12.6 3.4l-9.2 9.2" fill="none" stroke="#8A877F" stroke-width="1.4" stroke-linecap="round"/></svg>'
+const GEMINI_SVG =
+  '<svg xmlns="http://www.w3.org/2000/svg" width="12" height="12" viewBox="0 0 16 16"><path d="M8 1.5 14.5 8 8 14.5 1.5 8z" fill="none" stroke="#8A877F" stroke-width="1.4" stroke-linejoin="round"/></svg>'
 const CODEX_SVG =
   '<svg xmlns="http://www.w3.org/2000/svg" width="12" height="12" viewBox="0 0 16 16"><g fill="none" stroke="#8A877F" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round"><rect x="1.5" y="2.5" width="13" height="11" rx="1.5"/><path d="M4.5 6l2 2-2 2M8.5 10.5h3"/></g></svg>'
 
@@ -2923,6 +3027,7 @@ export const register: Register = on => {
   let relocater: (() => Promise<void>) | undefined
   let rehelp: (() => Promise<void>) | undefined
   let codexReader: ((isServerRead: boolean) => Promise<void>) | undefined
+  let codexSwitcher: ((isShown: boolean) => Promise<void>) | undefined
   // Writes this session's work file, one write at a time, the last with all.
   let ownWorksSaver: (() => Promise<void>) | undefined
   let cacheReader: (() => Promise<void>) | undefined
@@ -3033,6 +3138,24 @@ export const register: Register = on => {
     rehelp = helperList.refresh
     await helperList.tick()
 
+    // The switch is read before any Codex reading, which it gates. A press made
+    // while a read is out wins over what that read found.
+    let switchPresses = 0
+    const readCodexShown = async (): Promise<void> => {
+      try {
+        const presses = switchPresses
+        const isShown = (await $.store.get(CODEX_SHOWN_KEY)) === true
+
+        if (presses === switchPresses) {
+          await update($, codexShown, () => isShown)
+        }
+      } catch {
+        // The next minute reads it again.
+      }
+    }
+
+    await readCodexShown()
+
     // Every session takes the newest shared reading of the run records, and
     // the newest server reading made for its own folder. Each returns when the
     // reading it took was made, none when it took none. Until this copy of the
@@ -3075,25 +3198,30 @@ export const register: Register = on => {
               await settleCodex?.()
             }
           }
-          await alertLimits($, merged.limits, CODEX_NAME)
+          if (await read($, codexShown)) {
+            await alertLimits($, merged.limits, CODEX_NAME)
+          }
         }
         return shared?.at
       } catch {
         codexState = await recordCodexReadFailure($, rememberWorks)
       }
     }
-    // The folder is read at each call: a session's folder can change.
+    // The folder is read at each call: a session's folder can change. Every
+    // caller passes here, so a hidden line asks no Codex server from anywhere.
     const readCodexServer = async (since: number): Promise<void> => {
       try {
-        const cwd = await $.session.cwd()
-        const request = { name: SHARED_NAME.codexServer, key: cwd, since, arguments: [CODEX_MODE.server, cwd] }
-        const shared = await readShared($, request)
+        if (await read($, codexShown)) {
+          const cwd = await $.session.cwd()
+          const request = { name: SHARED_NAME.codexServer, key: cwd, since, arguments: [CODEX_MODE.server, cwd] }
+          const shared = await readShared($, request)
 
-        if (shared) {
-          const merged = mergeCodexServer(codexState ?? await read($, codex), shared)
+          if (shared) {
+            const merged = mergeCodexServer(codexState ?? await read($, codex), shared)
 
-          codexState = await update($, codex, () => merged)
-          await alertLimits($, merged.limits, CODEX_NAME)
+            codexState = await update($, codex, () => merged)
+            await alertLimits($, merged.limits, CODEX_NAME)
+          }
         }
       } catch {
         codexState = await recordCodexServerFailure($)
@@ -3161,6 +3289,46 @@ export const register: Register = on => {
       }
     }
     codexReader = readCodex
+    // A press writes the switch for every session; showing reads Codex at once.
+    codexSwitcher = async (isShown: boolean): Promise<void> => {
+      switchPresses += 1
+      try {
+        await $.store.set(CODEX_SHOWN_KEY, isShown)
+        await update($, codexShown, () => isShown)
+        if (isShown) {
+          await readCodex(true)
+        }
+      } catch {
+        // The store's lock stayed busy: nothing changed, and a press again tries anew.
+      }
+    }
+    // Gemini's limits once the last reading, made here or in another session,
+    // is ten minutes old; checked each minute.
+    const readGemini = async (): Promise<void> => {
+      try {
+        const now = await $.clock.now()
+        const before = await read($, gemini)
+
+        if (isGeminiDue(before, now)) {
+          const since = now - GEMINI_EVERY_MS
+          const request = { name: SHARED_NAME.gemini, key: SHARED_ANY_FOLDER, since, arguments: [] }
+          const shared = await readShared($, request)
+
+          if (shared) {
+            const merged = mergeGemini(before, shared)
+
+            await update($, gemini, () => merged)
+            await alertLimits($, merged.limits, GEMINI_NAME)
+          }
+        }
+      } catch {
+        await recordGeminiFailure($)
+      }
+    }
+    const geminiRead = runOneAtATime(readGemini)
+    const switchRead = runOneAtATime(readCodexShown)
+
+    void geminiRead.refresh()
     if (isCodexServerDue(await read($, codex), await $.clock.now())) {
       void readCodexOnStart()
     }
@@ -3354,6 +3522,8 @@ export const register: Register = on => {
       { busyMs: WHERE_EVERY_MS, ...pacedRuns(relocation) },
       { busyMs: HELPERS_EVERY_MS, ...pacedRuns(helperList) },
       { busyMs: CODEX_TICK_MS, idleMs: CODEX_IDLE_TICK_MS, ...pacedRuns(codexTicks) },
+      { busyMs: GEMINI_CHECK_MS, idleMs: GEMINI_CHECK_MS, ...pacedRuns(geminiRead) },
+      { busyMs: SWITCH_CHECK_MS, idleMs: SWITCH_CHECK_MS, ...pacedRuns(switchRead) },
       // The details may stay open on an idle session and show other sessions' work.
       { busyMs: WORK_EVERY_MS, idleMs: WORK_EVERY_MS, ...pacedRuns(workHistoryRead) },
       { busyMs: CODEX_TICK_MS, ...pacedRuns(codexWorkSettle) },
@@ -3405,6 +3575,8 @@ export const register: Register = on => {
     const place = await read($, where)
     const busy = await read($, helpers)
     const codexState = await read($, codex)
+    const isCodexShown = await read($, codexShown)
+    const geminiState = await read($, gemini)
     const heavy = await read($, note)
     const ownWorks = await read($, works)
     const pastWorks = await read($, workHistory)
@@ -3694,8 +3866,12 @@ export const register: Register = on => {
     const limitItems = (prefix: string, limits: readonly Limit[], at: number | undefined) => {
       const isOld = isReadingOld(at, now)
       const asOf = at === undefined ? '' : local(at, offset).hm
-      const afterText = (l: Limit): string =>
-        l.kind === WEEK_LIMIT && isCompact ? '' : `↻${resetAt(l.resetsAt, now, offset)}`
+      // A limit with no reset time, such as an unused Gemini window, shows none.
+      const afterText = (l: Limit): string => {
+        const reset = resetAt(l.resetsAt, now, offset)
+
+        return (l.kind === WEEK_LIMIT && isCompact) || !reset ? '' : `↻${reset}`
+      }
 
       return limits.map(l => {
         const p = isOld ? undefined : pace(l, now)
@@ -3756,15 +3932,50 @@ export const register: Register = on => {
         ) : null}
       </Box>
     ) : null
-    // A run this session started shows even before any Codex reading came.
-    const codexLine = hasCodex(codexState) || latestWork(ownWorks, 'codex') ? (
-      <Box key="codex" flexDirection="row" flexWrap="wrap" alignItems="center" columnGap="md">
-        {mark('codex-mark', CODEX_SVG, CODEX_NAME)}
-        {limitItems('codex-', codexState.limits, codexState.limitsAt)}
-        {codexSettingItem ? codexWorkItem : null}
-        {lineEnd('codex-end', codexSettingItem ?? codexWorkItem, 'codex-details')}
+    // A run this session started shows even before any Codex reading came, and
+    // while the line is hidden and the run open; a line shown with nothing read
+    // yet says so.
+    const hasOpenCodexRun = openCodexWorks.length > 0
+    const pressCodexSwitch = (): void => void codexSwitcher?.(!isCodexShown)
+    const switchButton = (label: string): RenderChildren =>
+      slot(SWITCH_KEY, <Button key={SWITCH_KEY} label={label} plain dimColor onPress={pressCodexSwitch} />)
+    const unknownItem = (key: string): RenderChildren =>
+      slot(
+        key,
+        <Text size="caption" dimColor>
+          {UNKNOWN_TEXT}
+        </Text>,
+      )
+    // Shown: as before the switch, its readings or this session's last run.
+    // Hidden: only this session's run that is still open.
+    const isCodexLineDrawn = isCodexShown
+      ? hasCodex(codexState) || latestWork(ownWorks, 'codex') !== undefined
+      : hasOpenCodexRun
+    const codexLine =
+      isCodexLineDrawn ? (
+        <Box key="codex" flexDirection="row" flexWrap="wrap" alignItems="center" columnGap="md">
+          {mark('codex-mark', CODEX_SVG, CODEX_NAME)}
+          {limitItems('codex-', codexState.limits, codexState.limitsAt)}
+          {codexSettingItem ? codexWorkItem : null}
+          {lineEnd('codex-end', codexSettingItem ?? codexWorkItem, 'codex-details')}
+          {isCodexShown ? switchButton(HIDE_CODEX_LABEL) : null}
+        </Box>
+      ) : isCodexShown ? (
+        <Box key="codex" flexDirection="row" flexWrap="wrap" alignItems="center" columnGap="md">
+          {mark('codex-mark', CODEX_SVG, CODEX_NAME)}
+          {unknownItem('codex-unknown')}
+          {switchButton(HIDE_CODEX_LABEL)}
+        </Box>
+      ) : null
+    const geminiLine = (
+      <Box key="gemini" flexDirection="row" flexWrap="wrap" alignItems="center" columnGap="md">
+        {mark('gemini-mark', GEMINI_SVG, GEMINI_NAME)}
+        {geminiState.limits.length > 0
+          ? limitItems('gemini-', geminiState.limits, geminiState.limitsAt)
+          : unknownItem('gemini-unknown')}
+        {isCodexShown ? null : switchButton(SHOW_CODEX_LABEL)}
       </Box>
-    ) : null
+    )
     const claudeWorkItem = workItem('claude')
     const contextItem = item('context', state.contextPercent ?? 0, 'Context', '', contextLevel(state.contextPercent ?? 0))
     const claudeSettingItem = claudeSetting.model ? (
@@ -3790,6 +4001,7 @@ export const register: Register = on => {
         {/* A short phone screen scrolls the band from its top: the limits go first there. */}
         {isCompact ? null : placeLine}
         {usageLine}
+        {geminiLine}
         {codexLine}
         {isCompact ? placeLine : null}
       </Box>
@@ -4045,7 +4257,8 @@ export const register: Register = on => {
     const list = await read($, turns)
     const past = await read($, history)
     const status = await read($, recount)
-    const codexState = await read($, codex)
+    // The details keep Codex out while its line is hidden, as the band does.
+    const codexState = (await read($, codexShown)) ? await read($, codex) : INITIAL_CODEX
     const sessionStart = (await $.session.usage().catch(() => undefined))?.startedAt
     const isClaudeLimitsOld = isReadingOld(state.limitsAt, now)
     const claudeAsOf = state.limitsAt === undefined ? '' : local(state.limitsAt, offset).hm
