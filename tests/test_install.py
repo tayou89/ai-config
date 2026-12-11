@@ -182,6 +182,9 @@ SPECIFICATION = importlib.util.spec_from_file_location("install", INSTALL_SCRIPT
 install = importlib.util.module_from_spec(SPECIFICATION)
 sys.modules[SPECIFICATION.name] = install
 SPECIFICATION.loader.exec_module(install)
+PLANS_IGNORE_LINE = "claude-plans/"
+OTHER_IGNORE_LINES = [line for line in install.GLOBAL_GIT_IGNORE if line != PLANS_IGNORE_LINE]
+OTHER_IGNORE_TEXT = "".join(f"{line}\n" for line in OTHER_IGNORE_LINES)
 
 
 class StubCommands:
@@ -518,19 +521,17 @@ class GlobalGitIgnoreTextTest(unittest.TestCase):
     def test_adds_into_an_existing_block_and_keeps_line_endings(self):
         text = f"{install.GLOBAL_GIT_IGNORE_HEADER}\r\nclaude-plans/\r\n*.log"
         merged = install.add_ignore_lines(text, install.list_missing_ignore_lines(text))
+        added = "".join(f"{line}\r\n" for line in OTHER_IGNORE_LINES)
 
-        self.assertEqual(
-            merged,
-            f"{install.GLOBAL_GIT_IGNORE_HEADER}\r\n**/.claude/.cc-writes/\r\nclaude-plans/\r\n*.log\r\n",
-        )
+        self.assertEqual(merged, f"{install.GLOBAL_GIT_IGNORE_HEADER}\r\n{added}claude-plans/\r\n*.log\r\n")
 
     def test_lines_anywhere_count_as_present(self):
-        text = "*.log\nclaude-plans/  \n**/.claude/.cc-writes/\n"
+        text = "*.log\nclaude-plans/  \n" + "".join(f"{line}\n" for line in OTHER_IGNORE_LINES)
 
         self.assertEqual(install.list_missing_ignore_lines(text), [])
 
     def test_a_leading_space_makes_another_line(self):
-        text = "  claude-plans/\n**/.claude/.cc-writes/\n"
+        text = "  claude-plans/\n" + "".join(f"{line}\n" for line in OTHER_IGNORE_LINES)
 
         self.assertEqual(install.list_missing_ignore_lines(text), ["claude-plans/"])
 
@@ -538,7 +539,7 @@ class GlobalGitIgnoreTextTest(unittest.TestCase):
         merged = install.add_ignore_lines("\ufeffsecret/\n", ["claude-plans/"])
 
         self.assertEqual(merged, f"\ufeff{install.GLOBAL_GIT_IGNORE_HEADER}\nclaude-plans/\nsecret/\n")
-        self.assertEqual(install.list_missing_ignore_lines("\ufeffclaude-plans/\n"), ["**/.claude/.cc-writes/"])
+        self.assertEqual(install.list_missing_ignore_lines("\ufeffclaude-plans/\n"), OTHER_IGNORE_LINES)
 
     def test_lines_for_a_folder_the_user_names_are_left_to_them(self):
         every_line = list(install.GLOBAL_GIT_IGNORE)
@@ -546,6 +547,12 @@ class GlobalGitIgnoreTextTest(unittest.TestCase):
 
         self.assertEqual(install.list_user_managed_ignore_lines(named, every_line), ["claude-plans/"])
         self.assertEqual(install.list_user_managed_ignore_lines("# claude-plans/\n", every_line), [])
+
+    def test_every_cache_the_install_skips_is_ignored_everywhere(self):
+        """The caches the install leaves out of copies are the ones every repository ignores (decision 2026-12-06)."""
+        ignored = {line.rstrip("/") for line in install.GLOBAL_GIT_IGNORE}
+
+        self.assertLessEqual(set(install.IGNORED_NAMES), ignored)
 
     def test_a_file_name_keeps_its_spaces(self):
         answer = subprocess.CompletedProcess([], 0, stdout="/tmp/ignore \n", stderr="")
@@ -1306,7 +1313,7 @@ class InstallerTest(unittest.TestCase):
         self.assertTrue(link.is_symlink())
         self.assertEqual(
             configured.read_text(encoding="utf-8"),
-            f"{install.GLOBAL_GIT_IGNORE_HEADER}\n**/.claude/.cc-writes/\n*.swp\nclaude-plans/\n",
+            f"{install.GLOBAL_GIT_IGNORE_HEADER}\n{OTHER_IGNORE_TEXT}*.swp\nclaude-plans/\n",
         )
         self.assertEqual([backup.read_text(encoding="utf-8") for backup in backups], ["*.swp\nclaude-plans/\n"])
         self.assertFalse(self._platform.git_ignore_default.exists())
@@ -1335,7 +1342,7 @@ class InstallerTest(unittest.TestCase):
 
         self.assertEqual(
             configured.read_text(encoding="utf-8"),
-            f"{install.GLOBAL_GIT_IGNORE_HEADER}\n**/.claude/.cc-writes/\n!claude-plans/keep.md\n",
+            f"{install.GLOBAL_GIT_IGNORE_HEADER}\n{OTHER_IGNORE_TEXT}!claude-plans/keep.md\n",
         )
         self.assertEqual(len(installer._unignored), 1)
         self.assertIn("left claude-plans/ out", installer._unignored[0])

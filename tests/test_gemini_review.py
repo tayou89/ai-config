@@ -3,10 +3,13 @@ runner's Gemini path end to end with `agy` and Git answered by a stand-in."""
 
 from __future__ import annotations
 
+import contextlib
 import io
 import json
 import os
+import re
 import shutil
+import signal
 import subprocess
 import sys
 import tempfile
@@ -31,6 +34,7 @@ USAGE = (
 )
 SECRET_LINE = "API_KEY=FAKEKEY0123456789ABCDEF0123456789\n"
 ENV_NAME = "." + "env"
+FAKE_PID = 4242
 
 
 def result_line(status: object, response: object, denied: list[object] | None = None) -> str:
@@ -75,15 +79,35 @@ class LimitsTest(unittest.TestCase):
         self.assertIsNone(gemini.parse_limits(USAGE.replace("92%", "\u00b2%")))
 
     def test_low_five_hour_share_refuses_with_its_reset(self) -> None:
-        with self.assertRaisesRegex(gemini.GeminiRefusal, "until 2026-12-07T14:41:50Z; use Codex"):
+        expected = "at 9% until 2026-12-07T14:41:50Z, under the 10% a start needs (reviews already running here: 0); "
+
+        with self.assertRaisesRegex(gemini.GeminiRefusal, re.escape(expected + gemini.FALLBACK_STEP)):
             gemini.check_limits(gemini.Limits(9, "2026-12-07T14:41:50Z", 50, "w"))
 
     def test_used_up_week_refuses(self) -> None:
-        with self.assertRaisesRegex(gemini.GeminiRefusal, "weekly share is used up"):
+        expected = "weekly share is at 0% until w, under the 1% a start needs (reviews already running here: 0); "
+
+        with self.assertRaisesRegex(gemini.GeminiRefusal, re.escape(expected + gemini.FALLBACK_STEP)):
             gemini.check_limits(gemini.Limits(80, "f", 0, "w"))
 
+    def test_floors_rise_with_each_review_already_running(self) -> None:
+        gemini.check_limits(gemini.Limits(20, "f", 4, "w"), running=1)
+        with self.assertRaisesRegex(
+            gemini.GeminiRefusal,
+            re.escape("under the 20% a start needs (reviews already running here: 1)"),
+        ):
+            gemini.check_limits(gemini.Limits(19, "f", 50, "w"), running=1)
+        with self.assertRaisesRegex(
+            gemini.GeminiRefusal,
+            re.escape("under the 4% a start needs (reviews already running here: 1)"),
+        ):
+            gemini.check_limits(gemini.Limits(80, "f", 3, "w"), running=1)
+
     def test_unreadable_limits_refuse(self) -> None:
-        with self.assertRaisesRegex(gemini.GeminiRefusal, "could not be read"):
+        with self.assertRaisesRegex(
+            gemini.GeminiRefusal,
+            re.escape("could not be read (not signed in, or agy is missing); " + gemini.FALLBACK_STEP),
+        ):
             gemini.check_limits(None)
 
     def test_enough_share_passes(self) -> None:
@@ -97,11 +121,32 @@ class LimitsTest(unittest.TestCase):
 class LimitsScriptTest(unittest.TestCase):
     script = ROOT / "skills" / "outside-review" / "gemini-limits.py"
 
-    def test_unknown_share_prints_known_false(self) -> None:
+    def test_unknown_share_prints_known_false_with_the_model_and_running_reviews(self) -> None:
         with tempfile.TemporaryDirectory() as folder:
-            printed = self._run_script({"PATH": folder})
+            printed = self._run_script({"PATH": folder, "HOME": folder})
 
-        self.assertEqual(json.loads(printed), {"known": False})
+        self.assertEqual(
+            json.loads(printed),
+            {
+                "known": False,
+                "model": gemini.MODEL_NAME,
+                "effort": gemini.EFFORT,
+                "running_reviews": 0,
+                "running": [],
+                "five_hour_floor": 10,
+                "weekly_floor": 1,
+            },
+        )
+
+    def test_running_only_counts_slots_without_asking_agy(self) -> None:
+        with tempfile.TemporaryDirectory() as folder:
+            slot = gemini.take_review_slot(Path(folder), "plan")
+            printed = self._run_script({"PATH": folder, "HOME": folder}, "--running-only")
+            slot.close()
+
+        self.assertEqual(json.loads(printed)["running_reviews"], 1)
+        self.assertTrue(json.loads(printed)["running"][0].startswith("plan since "))
+        self.assertNotIn("known", json.loads(printed))
 
     def test_read_share_prints_its_numbers(self) -> None:
         with tempfile.TemporaryDirectory() as folder:
@@ -115,9 +160,9 @@ class LimitsScriptTest(unittest.TestCase):
         self.assertEqual(json.loads(printed)["five_hour_percent"], 92)
         self.assertTrue(json.loads(printed)["known"])
 
-    def _run_script(self, environment: dict[str, str]) -> str:
+    def _run_script(self, environment: dict[str, str], *arguments: str) -> str:
         finished = subprocess.run(
-            [sys.executable, str(self.script)],
+            [sys.executable, str(self.script), *arguments],
             capture_output=True,
             text=True,
             env={**os.environ, **environment},
@@ -154,7 +199,10 @@ class AgentTest(unittest.TestCase):
                 self.agent.unlink(missing_ok=True)
                 if content is not None:
                     self.agent.write_text(content, encoding="utf-8")
-                with self.assertRaises(gemini.GeminiRefusal):
+                with self.assertRaisesRegex(
+                    gemini.GeminiRefusal,
+                    re.escape("run install.py --apply, or else " + gemini.FALLBACK_STEP),
+                ):
                     gemini.check_reviewer_agent(self.home)
         self.agent.unlink(missing_ok=True)
         self.agent.symlink_to(AGENT_SOURCE)
@@ -334,6 +382,129 @@ class DeniedPathsTest(unittest.TestCase):
         self.assertFalse([folder for folder in folders if "missing" in str(folder)])
 
 
+class SlotTest(unittest.TestCase):
+    def setUp(self) -> None:
+        folder = tempfile.TemporaryDirectory()
+
+        self.home = Path(folder.name)
+        self.addCleanup(folder.cleanup)
+
+    def test_two_slots_then_a_refusal_naming_the_running_reviews(self) -> None:
+        first = gemini.take_review_slot(self.home, "plan")
+        second = gemini.take_review_slot(self.home, "code")
+
+        self.addCleanup(second.close)
+        self.assertEqual(len(second.others), 1)
+        self.assertTrue(second.others[0].startswith("plan since "))
+        with self.assertRaisesRegex(
+            gemini.GeminiRefusal,
+            "plan since .*code since .*instead of using another reviewer",
+        ):
+            gemini.take_review_slot(self.home, "third")
+        first.close()
+        third = gemini.take_review_slot(self.home, "third")
+
+        self.addCleanup(third.close)
+        self.assertEqual(len(third.others), 1)
+        self.assertEqual(len(gemini.list_running_reviews(self.home)), 2)
+
+    def test_closed_slots_count_as_free_and_forget_their_holder(self) -> None:
+        slot = gemini.take_review_slot(self.home, "plan")
+        path = self.home / gemini.SLOT_FOLDER / gemini.SLOT_NAME.format(index=0)
+
+        self.assertTrue(path.read_text(encoding="utf-8").startswith("plan since "))
+        slot.close()
+        self.assertEqual(path.read_text(encoding="utf-8"), "")
+        self.assertEqual(gemini.list_running_reviews(self.home), [])
+
+    def test_a_look_at_the_slots_leaves_both_free_for_the_next_start(self) -> None:
+        first = gemini.take_review_slot(self.home, "plan")
+
+        self.addCleanup(first.close)
+        self.assertEqual(len(gemini.list_running_reviews(self.home)), 1)
+        second = gemini.take_review_slot(self.home, "code")
+
+        self.addCleanup(second.close)
+        self.assertEqual(len(second.others), 1)
+
+    def test_a_failure_after_the_lock_frees_the_slot(self) -> None:
+        with mock.patch.object(gemini, "_write_holder", side_effect=OSError("disk full")), self.assertRaises(OSError):
+            gemini.take_review_slot(self.home, "plan")
+        self.assertEqual(gemini.list_running_reviews(self.home), [])
+        gemini.take_review_slot(self.home, "plan").close()
+
+
+class ReadingListTest(unittest.TestCase):
+    def test_paths_count_once_whatever_line_range_names_them(self) -> None:
+        brief = (
+            "## Read first\n- /a/x.py#L1-L9, /a/x.py:33, /a/x.py:33:5 and file:///a/x.py#L4\n- /a/y.md\n"
+            "## Open when needed\n- /a/z.md\n"
+        )
+
+        self.assertEqual(runner.list_read_first_paths(brief), ({"/a/x.py", "/a/y.md"}, True))
+
+    def test_a_brief_without_the_heading_counts_every_path(self) -> None:
+        self.assertEqual(runner.list_read_first_paths("check /a/x.py and /b/y.py"), ({"/a/x.py", "/b/y.py"}, False))
+
+    def test_the_korean_heading_starts_the_part_too(self) -> None:
+        brief = "intro /c/w.md\n### 먼저 읽을 것\n- /a/x.py\n### 열어 볼 것\n- /a/z.md\n"
+
+        self.assertEqual(runner.list_read_first_paths(brief), ({"/a/x.py"}, True))
+
+    def test_only_a_heading_starts_the_part_and_its_subheadings_stay_inside(self) -> None:
+        brief = (
+            "- Read first only the diff, as decided\n**Read first**\n## Read first\n- /a/x.py\n### Changed files\n"
+            "- /a/y.py\n### Open when needed\n- /a/z.py\n## Goal\n- /a/w.py\n"
+        )
+
+        self.assertEqual(runner.list_read_first_paths(brief), ({"/a/x.py", "/a/y.py"}, True))
+
+    def test_a_comment_in_a_code_block_does_not_end_the_part(self) -> None:
+        brief = "## Read first\n```sh\n# run this\ncat /a/x.py\n```\n- /a/y.py\n## Goal\n- /a/w.py\n"
+
+        self.assertEqual(runner.list_read_first_paths(brief), ({"/a/x.py", "/a/y.py"}, True))
+
+    def test_the_large_brief_placeholder_does_not_pass(self) -> None:
+        paths = "\n".join(f"- /a/file{index}.py" for index in range(runner.MAXIMUM_READ_FIRST_PATHS + 1))
+
+        with self.assertRaisesRegex(ValueError, "names 13 files"):
+            runner.check_reading_list(f"Large brief: <reason>\n## Read first\n{paths}\n")
+
+    def test_web_addresses_and_slash_commands_are_not_files(self) -> None:
+        brief = (
+            "## Read first\n- https://www.figma.com/design/abc and http://localhost:3000/board\n"
+            "- run `/outside-review`\n"
+        )
+
+        self.assertEqual(runner.list_read_first_paths(brief), (set(), True))
+
+    def test_more_than_twelve_first_files_refuse_unless_the_brief_says_why(self) -> None:
+        paths = "\n".join(f"- /a/file{index}.py" for index in range(runner.MAXIMUM_READ_FIRST_PATHS + 1))
+        brief = f"## Read first\n{paths}\n"
+
+        with self.assertRaisesRegex(ValueError, "'Read first' part names 13 files, more than 12"):
+            runner.check_reading_list(brief)
+        with self.assertRaisesRegex(ValueError, "no 'Read first' heading and names 13 files"):
+            runner.check_reading_list(paths)
+        with self.assertRaisesRegex(ValueError, "names 13 files"):
+            runner.check_reading_list(f"Large brief:\n{brief}")
+        runner.check_reading_list(f"Large brief: the rename touches every hook\n{brief}")
+        runner.check_reading_list(brief.replace("/a/file12.py", "/a/file0.py#L3"))
+
+    def test_a_codex_brief_over_the_limit_refuses_before_its_reservation_starts(self) -> None:
+        with tempfile.TemporaryDirectory() as folder:
+            brief = Path(folder) / "review-brief-x.md"
+            paths = "\n".join(f"- {folder}/file{index}.py" for index in range(runner.MAXIMUM_READ_FIRST_PATHS + 1))
+
+            brief.write_text(f"Budget reservation: r1\n## Read first\n{paths}\n", encoding="utf-8")
+            with mock.patch.object(runner.budget, "start_run") as start, redirect_stderr(io.StringIO()) as errors:
+                returncode = runner.main(["--brief", str(brief), "--root", folder, "--reviewer", "codex"])
+
+        self.assertEqual(returncode, runner.REFUSED_EXIT)
+        self.assertIn("names 13 files", errors.getvalue())
+        start.assert_not_called()
+
+
 class GeminiRunTest(unittest.TestCase):
     def setUp(self) -> None:
         folder = tempfile.TemporaryDirectory()
@@ -350,6 +521,10 @@ class GeminiRunTest(unittest.TestCase):
         self.stream = [result_line("SUCCESS", "the review")]
         self.agy_exit = 0
         self.agy_error: OSError | None = None
+        self.agy_timed_out = False
+        self.agy_interrupted = False
+        self.agy_stuck = False
+        self.timeouts: list[float | None] = []
 
         self.addCleanup(folder.cleanup)
         for path in (self.home / gemini.AGENT_FILE.parent, self.root, self.notes):
@@ -374,20 +549,51 @@ class GeminiRunTest(unittest.TestCase):
     def run_main(self, *extra: str) -> tuple[int, str]:
         errors = io.StringIO()
         real_run = subprocess.run
+        real_popen = subprocess.Popen
+        test = self
 
         def run(command: list[str], **options: Any) -> Any:
             if command[0] != gemini.PROGRAM:
                 return real_run(command, **options)
             self.calls.append((command, options))
-            if self.agy_error is not None and command[1] != "usage":
-                raise self.agy_error
-            output = self.usage if command[1] == "usage" else "\n".join(self.stream)
+            return subprocess.CompletedProcess(command, 0, self.usage, "err\n")
 
-            return subprocess.CompletedProcess(command, self.agy_exit if command[1] != "usage" else 0, output, "err\n")
+        class Review(contextlib.AbstractContextManager["Review"]):
+            """Stands in for the review's agy process, which the runner waits on with its outer time limit."""
 
-        with mock.patch.object(subprocess, "run", side_effect=run), redirect_stdout(io.StringIO()), redirect_stderr(
-            errors
-        ):
+            pid = FAKE_PID
+
+            def __init__(self, command: list[str], **options: Any) -> None:
+                test.calls.append((command, options))
+                if test.agy_error is not None:
+                    raise test.agy_error
+                self.command = command
+                self.returncode = test.agy_exit
+                self.waits = 0
+
+            def __exit__(self, *details: object) -> None:
+                return None
+
+            def communicate(self, timeout: float | None = None) -> tuple[str, str]:
+                test.timeouts.append(timeout)
+                self.waits += 1
+                if test.agy_interrupted:
+                    raise KeyboardInterrupt
+                elif test.agy_stuck and self.waits == 2:
+                    raise subprocess.TimeoutExpired(self.command, timeout or 0, b"partial stream", b"partial errors")
+                elif (test.agy_timed_out or test.agy_stuck) and self.waits == 1:
+                    raise subprocess.TimeoutExpired(self.command, timeout or 0)
+                else:
+                    return "\n".join(test.stream), "err\n"
+
+        def popen(command: list[str], **options: Any) -> Any:
+            if command[0] != gemini.PROGRAM:
+                return real_popen(command, **options)
+            return Review(command, **options)
+
+        with mock.patch.object(subprocess, "run", side_effect=run), mock.patch.object(
+            subprocess, "Popen", side_effect=popen
+        ), redirect_stdout(io.StringIO()), redirect_stderr(errors):
             returncode = runner.main(["--brief", str(self.brief), "--root", str(self.root), *extra])
         return returncode, errors.getvalue()
 
@@ -405,6 +611,52 @@ class GeminiRunTest(unittest.TestCase):
         self.assertIn(f"read_file({self.root / ENV_NAME})", settings["permissions"]["deny"])
         self.assertEqual(options["cwd"], self.root)
         self.assertEqual(options["stdin"], subprocess.DEVNULL)
+
+    def test_an_interrupted_run_stops_its_process_group_before_the_slot_frees(self) -> None:
+        self.agy_interrupted = True
+        with mock.patch.object(os, "killpg") as stop, self.assertRaises(KeyboardInterrupt):
+            self.run_main()
+
+        stop.assert_called_once_with(FAKE_PID, signal.SIGKILL)
+        self.assertEqual(gemini.list_running_reviews(self.home), [])
+
+    def test_a_run_that_holds_its_output_after_the_stop_keeps_what_it_printed(self) -> None:
+        self.agy_stuck = True
+        with mock.patch.object(os, "killpg"):
+            returncode, _ = self.run_main()
+
+        self.assertEqual(returncode, runner.FAILED_REVIEW_EXIT)
+        self.assertIn("partial stream", self.log.read_text(encoding="utf-8"))
+        self.assertIn("partial errors", self.log.read_text(encoding="utf-8"))
+
+    def test_the_run_holds_the_slot_lock_too(self) -> None:
+        self.run_main()
+
+        self.assertEqual(len(self.calls[-1][1]["pass_fds"]), 1)
+
+    def test_a_run_past_the_outer_limit_stops_its_process_group_fails_and_frees_its_slot(self) -> None:
+        self.agy_timed_out = True
+        with mock.patch.object(os, "killpg") as stop:
+            returncode, errors = self.run_main()
+
+        self.assertEqual(returncode, runner.FAILED_REVIEW_EXIT)
+        self.assertIn("run-review stopped agy after 62 minutes", errors)
+        self.assertIn("stopped agy after 62 minutes", self.log.read_text(encoding="utf-8"))
+        self.assertEqual(self.timeouts, [gemini.OUTER_TIMEOUT_SECONDS, runner.STOPPED_OUTPUT_WAIT_SECONDS])
+        stop.assert_called_once_with(FAKE_PID, signal.SIGKILL)
+        self.assertTrue(self.calls[-1][1]["start_new_session"])
+        self.assertEqual(gemini.list_running_reviews(self.home), [])
+
+    def test_two_running_reviews_refuse_a_third_before_any_check(self) -> None:
+        slots = [gemini.take_review_slot(self.home, topic) for topic in ("plan", "code")]
+        returncode, errors = self.run_main()
+
+        for slot in slots:
+            slot.close()
+        self.assertEqual(returncode, runner.REFUSED_EXIT)
+        self.assertIn("wait until one finishes", errors)
+        self.assertEqual([command[1] for command, _ in self.calls], [])
+        self.assertEqual(sorted(path.name for path in self.notes.iterdir()), [self.brief.name])
 
     def test_failed_runs_exit_one_with_their_reason(self) -> None:
         cases = {

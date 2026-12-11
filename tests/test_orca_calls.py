@@ -1,0 +1,500 @@
+#!/usr/bin/env python3
+"""Tests for scripts/orca_calls.py: which Orca calls write no file in the folder they name, which terminals a close
+ends, and which conversation a new terminal reopens."""
+
+from __future__ import annotations
+
+import json
+import os
+import subprocess
+import tempfile
+import unittest
+from pathlib import Path
+from unittest import mock
+
+from workflow_world import load_script
+
+integration_commands = load_script("integration_commands")
+orca_calls = load_script("orca_calls")
+FOLDER = "path:/work/task"
+RESUMED_SESSION = "3f2b9c1e-0d4a-4b7e-9f10-2a3b4c5d6e7f"
+PLUGIN_FOLDER = "/home/user/.orca/claude-agent-view/54750e2410c362736f11/orca-agent-view"
+MAC_PLUGIN_FOLDER = (
+    "/Users/user/Library/Application Support/orca/claude-agent-view/6de969e792c52ed046dd/orca-agent-view"
+)
+PLUGIN_VARIABLE = "ORCA_CLAUDE_AGENT_VIEW_PLUGIN_DIR"
+PLUGIN_LAUNCH = f"claude --plugin-dir {PLUGIN_FOLDER} --model m 'brief'"
+CONFIG_VARIABLE = "CLAUDE_CONFIG_DIR"
+
+
+def setUpModule() -> None:
+    """The reader takes shell aliases from the Claude folder's shell snapshots, so an empty folder keeps the aliases of
+    the computer running the tests, such as macOS's `ls -G`, out of what a line runs (seen on the Mac, 2026-12-11)."""
+    folder = tempfile.TemporaryDirectory()
+    configuration = mock.patch.dict(os.environ, {CONFIG_VARIABLE: folder.name})
+
+    unittest.addModuleCleanup(folder.cleanup)
+    configuration.start()
+    unittest.addModuleCleanup(configuration.stop)
+
+
+def judge(command: str) -> list[bool]:
+    return [orca_calls.writes_no_folder(call) for call in orca_calls.expand_command(command, "/work", environment={})]
+
+
+class WritesNoFolderTest(unittest.TestCase):
+    def test_message_terminal_and_listing_calls_write_no_folder(self) -> None:
+        commands = [
+            "orca orchestration send --to term_x --subject s --body 'see /work/task/a.md'",
+            "orca orchestration reply --id msg_1 --body done",
+            "orca orchestration check --terminal term_x",
+            "orca orchestration inbox --terminal term_x --json",
+            f"orca terminal close --worktree '{FOLDER}' --all",
+            "orca terminal list --json",
+            "orca terminal read --terminal term_x --screen",
+            "orca terminal rename --terminal term_x --title t",
+            "orca terminal wait --terminal term_x",
+            f"orca worktree show --worktree '{FOLDER}' --json",
+            "orca worktree list --json",
+        ]
+
+        for command in commands:
+            with self.subTest(command=command):
+                self.assertEqual(judge(command), [True])
+
+    def test_a_terminal_that_only_reopens_a_conversation_writes_no_folder(self) -> None:
+        command = (
+            f"orca terminal create --worktree '{FOLDER}' --command \"claude --resume {RESUMED_SESSION} 'go on'\" --json"
+        )
+
+        self.assertEqual(judge(command), [True])
+
+    def test_calls_that_run_remove_or_type_something_are_judged_as_before(self) -> None:
+        commands = [
+            f"orca terminal create --worktree '{FOLDER}' --command 'rm -rf src'",
+            f"orca terminal create --worktree '{FOLDER}' --title t --keep-open --json",
+            f"orca terminal create --worktree '{FOLDER}' --command \"{PLUGIN_LAUNCH}\"",
+            f"orca terminal create --worktree '{FOLDER}' --command \"claude --settings s.json -p 'brief'\"",
+            f"orca terminal create --worktree '{FOLDER}' --command \"claude 'x' > /work/task/out.txt\"",
+            f"orca terminal create --worktree '{FOLDER}' --command \"claude 'x'; rm /work/task/a\"",
+            f"orca terminal create --worktree '{FOLDER}' --command \"$LAUNCH\"",
+            f"orca terminal create --worktree '{FOLDER}' --command claude --command 'rm a'",
+            "orca terminal send --terminal term_x --text 'rm a'",
+            f"orca worktree rm --worktree '{FOLDER}'",
+            "orca worktree create --name task-b",
+        ]
+
+        for command in commands:
+            with self.subTest(command=command):
+                self.assertEqual(judge(command), [False])
+
+    def test_only_closing_or_stopping_terminals_stops_them(self) -> None:
+        """A command word known only when the line runs may be close, so it counts (review, 2026-12-07)."""
+        stopping = [
+            f"orca terminal close --worktree '{FOLDER}' --all",
+            "orca terminal stop --terminal term_x",
+            'orca terminal "$VERB" --terminal term_x',
+        ]
+        others = ["orca terminal create --json", "orca terminal list", "orca orchestration send --to t --body b", "ls"]
+
+        for command in stopping + others:
+            with self.subTest(command=command):
+                calls = orca_calls.expand_command(command, "/work", environment={})
+                self.assertEqual([orca_calls.stops_terminals(call) for call in calls], [command in stopping])
+
+    def test_other_programs_and_hidden_orca_commands_are_not_folderless(self) -> None:
+        self.assertEqual(judge("cat /work/task/a.md"), [False])
+        self.assertEqual(judge('orca "$ACTION" close --all'), [False])
+
+
+def read_last_call(command: str) -> object:
+    """The call a line runs last, which for an Orca call with a substitution in its words is Orca's own."""
+    return orca_calls.expand_command(command, "/work", environment={})[-1]
+
+
+class OrcaTextTest(unittest.TestCase):
+    """Orca passes a prompt, a message's subject and body, a comment, a task's spec, notes, and titles, and the like on
+    as text, never opening a path in them, while a terminal's command runs (Orca 1.4.283 command help, read
+    2026-12-11)."""
+
+    def test_the_text_orca_passes_on_is_left_out_of_the_path_words(self) -> None:
+        cases = {
+            "orca agent launch --agent claude --worktree path:/w/x --prompt 'read /w/y/a.md'": [
+                "agent",
+                "launch",
+                "--agent",
+                "claude",
+                "--worktree",
+                "path:/w/x",
+                "--prompt",
+            ],
+            "orca orchestration send --to t --subject 'about /w/y' --body='see /w/y'": [
+                "orchestration",
+                "send",
+                "--to",
+                "t",
+                "--subject",
+            ],
+            "orca worktree create --name n --comment /w/y --phase /w/z": [
+                "worktree",
+                "create",
+                "--name",
+                "n",
+                "--comment",
+                "--phase",
+            ],
+            "orca orchestration task-create --spec 'read /w/y' --task-title /w/z --display-name /w/z": [
+                "orchestration",
+                "task-create",
+                "--spec",
+                "--task-title",
+                "--display-name",
+            ],
+            "orca terminal create --title /w/y --command 'ls /w/z'": [
+                "terminal",
+                "create",
+                "--title",
+                "--command",
+                "ls /w/z",
+            ],
+            "orca agent launch --prompt --worktree=path:/w/x": ["agent", "launch", "--prompt", "--worktree=path:/w/x"],
+            "ls --prompt /w/y": ["--prompt", "/w/y"],
+        }
+
+        for command, words in cases.items():
+            with self.subTest(command=command):
+                self.assertEqual(orca_calls.list_path_words(read_last_call(command)), words)
+
+    def test_a_launch_starts_its_agent_in_the_last_workspace_it_names(self) -> None:
+        """Orca keeps an option's last value and reads `current` and `active`, like no --worktree, as the workspace of
+        the call's folder; `path:` and `id:` name a folder outright (Orca 1.4.283, read 2026-12-11)."""
+        cases = {
+            "orca agent launch --agent claude --worktree path:/w/x --prompt p": "/w/x",
+            "orca agent launch --agent claude --worktree=id:1::/w/x --prompt p": "/w/x",
+            "orca agent launch --agent claude --worktree path:sub/x --prompt p": "/work/sub/x",
+            "orca agent launch --agent claude --worktree current --worktree path:/w/x": "/w/x",
+            "orca agent launch --agent claude --worktree path:/w/x --worktree current": None,
+            "orca agent launch --agent claude --worktree active --prompt p": None,
+            "orca agent launch --agent claude --prompt p": None,
+            "orca agent launch --agent claude --worktree --prompt p": None,
+            'orca agent launch --agent claude --worktree path:/w/x "$(pick)"': None,
+            "orca worktree create --name n --agent claude --prompt p": None,
+            "orca terminal create --worktree path:/w/x": None,
+        }
+
+        for command, expected in cases.items():
+            with self.subTest(command=command), mock.patch.object(orca_calls.subprocess, "run") as run:
+                self.assertEqual(orca_calls.find_launch_folder(read_last_call(command)), expected)
+                run.assert_not_called()
+
+    def test_any_other_selector_is_placed_by_orca(self) -> None:
+        command = "orca agent launch --agent claude --worktree name:task-a --prompt p"
+
+        with mock.patch.object(orca_calls.subprocess, "run", return_value=shown("local", "/w/a")) as run:
+            self.assertEqual(orca_calls.find_launch_folder(read_last_call(command)), "/w/a")
+        self.assertEqual(run.call_args.args[0][1:5], ["worktree", "show", "--worktree", "name:task-a"])
+
+    def test_a_launch_whose_folder_cannot_be_read_raises(self) -> None:
+        """A word known only when the line runs, a selector Orca does not place, or variables that send the launch to
+        another computer or workspace (review, 2026-12-11)."""
+        commands = [
+            'orca agent launch --agent claude --worktree "$W" --prompt p',
+            "orca agent launch --agent claude --worktree name:task-a --prompt p",
+            "orca agent launch --agent claude --environment mac --prompt p",
+            "ORCA_ENVIRONMENT=mac orca agent launch --agent claude --prompt p",
+            "ORCA_PAIRING_CODE=x orca agent launch --agent claude --worktree current",
+            "ORCA_WORKTREE_ID=x orca agent launch --agent claude --prompt p",
+        ]
+
+        for command in commands:
+            with (
+                self.subTest(command=command),
+                mock.patch.object(orca_calls.subprocess, "run", return_value=shown("local")),
+                self.assertRaises(orca_calls.OrcaLookupError),
+            ):
+                orca_calls.find_launch_folder(read_last_call(command))
+        with (
+            mock.patch.dict(orca_calls.os.environ, {"ORCA_ENVIRONMENT": "mac"}),
+            self.assertRaises(orca_calls.OrcaLookupError),
+        ):
+            orca_calls.find_launch_folder(read_last_call("orca agent launch --agent claude --prompt p"))
+
+    def test_a_value_known_only_when_the_line_runs_stays_a_value_of_any_option_that_takes_one(self) -> None:
+        """A message's recipient or a reply's id from a variable left the message unread as one that writes no folder,
+        and its text was then searched for folders (review, 2026-12-11); a value after a switch may still be an option."""
+        cases = {
+            'orca orchestration send --to "$TO" --subject s --body b': True,
+            'orca orchestration reply --id "$ID" --body b': True,
+            'orca terminal read --terminal "$T" --screen': True,
+            'orca orchestration send --json "$X" --to t --subject s': False,
+            "orca agent list --worktree path:/w/x --json": True,
+            "orca orchestration worker-read --dispatch d --limit 20": True,
+            "orca orchestration task-create --spec s": False,
+        }
+
+        for command, expected in cases.items():
+            with self.subTest(command=command):
+                self.assertEqual(orca_calls.writes_no_folder(read_last_call(command)), expected)
+
+
+class ReopenedSessionTest(unittest.TestCase):
+    def reopened(self, command: str, host: str = "local") -> list[str | None]:
+        calls = orca_calls.expand_command(command, "/work", environment={})
+
+        with mock.patch.object(orca_calls.subprocess, "run", return_value=shown(host)) as run:
+            found = [orca_calls.find_reopened_session(call) for call in calls]
+        self.lookups = [call.args[0] for call in run.call_args_list]
+        return found
+
+    def test_a_terminal_that_only_resumes_a_conversation_names_it(self) -> None:
+        command = f"orca terminal create --worktree '{FOLDER}' --command \"claude --resume {RESUMED_SESSION} 'go on'\""
+
+        self.assertEqual(self.reopened(command), [RESUMED_SESSION])
+        self.assertEqual(self.lookups, [["orca", "worktree", "show", "--worktree", FOLDER, "--json"]])
+
+    def test_the_callers_own_workspace_needs_no_lookup(self) -> None:
+        """With no workspace named, or `current`, Orca opens the terminal where the call runs, on this computer."""
+        for workspace in ("", "--worktree current "):
+            command = f'orca terminal create {workspace}--command "claude --resume {RESUMED_SESSION}"'
+
+            with self.subTest(command=command):
+                self.assertEqual(self.reopened(command), [RESUMED_SESSION])
+                self.assertEqual(self.lookups, [])
+
+    def test_a_workspace_that_runs_elsewhere_or_cannot_be_told_raises(self) -> None:
+        """A workspace over SSH opens the terminal on that computer, whose running conversations this one cannot
+        list (review, 2026-12-07)."""
+        command = f"orca terminal create --worktree '{FOLDER}' --command \"claude --resume {RESUMED_SESSION}\""
+        dynamic = f'orca terminal create --worktree "$W" --command "claude --resume {RESUMED_SESSION}"'
+
+        for check in (lambda: self.reopened(command, "ssh-laptop"), lambda: self.reopened(dynamic)):
+            with self.subTest(check=check), self.assertRaises(orca_calls.OrcaLookupError):
+                check()
+        with (
+            mock.patch.object(orca_calls.subprocess, "run", return_value=subprocess.CompletedProcess([], 1, "", "x")),
+            self.assertRaises(orca_calls.OrcaLookupError),
+        ):
+            orca_calls.find_reopened_session(orca_calls.expand_command(command, "/work", environment={})[0])
+
+    def test_only_orcas_own_plugins_keep_a_reopening(self) -> None:
+        """A plugin outside the folder Orca gives its tabs runs code of its own when the conversation starts, which
+        no guard judges, so the call is judged as a new start (review, 2026-12-07). Orca keeps that folder in its data
+        folder, which differs between the laptop, the Mac, and a data folder of Orca's own choosing, as the caller's
+        terminal shows it (review, 2026-12-08)."""
+        own_data = "/srv/orca-data/claude-agent-view/0123456789abcdef0123/orca-agent-view"
+        kept = [PLUGIN_FOLDER, MAC_PLUGIN_FOLDER, own_data]
+        refused = [
+            "/tmp/p",
+            "/tmp/.orca/claude-agent-view/54750e2410c362736f11/orca-agent-view",
+            "/home/user/.orca/claude-agent-view/x/orca-agent-view",
+            "/home/user/.orca/claude-agent-view/54750e2410c362736f11/other",
+            "/home/user/.orca/claude-agent-view/../../p",
+            "/srv/other/claude-agent-view/0123456789abcdef0123/orca-agent-view",
+        ]
+        other_plugin = f'orca terminal create --command "claude --plugin-dir /tmp/p --resume {RESUMED_SESSION}"'
+
+        with mock.patch.dict(orca_calls.os.environ, {PLUGIN_VARIABLE: own_data}):
+            for folder in [*kept, *refused]:
+                command = (
+                    f"orca terminal create --command \"claude --plugin-dir='{folder}' --resume {RESUMED_SESSION}\""
+                )
+                expected = [RESUMED_SESSION] if folder in kept else [None]
+
+                with self.subTest(folder=folder):
+                    self.assertEqual(self.reopened(command), expected)
+        self.assertEqual(judge(other_plugin), [False])
+
+    def test_other_calls_reopen_nothing(self) -> None:
+        commands = [
+            f"orca terminal create --worktree '{FOLDER}' --command \"claude 'brief'\"",
+            f"orca terminal send --terminal term_x --text 'claude --resume {RESUMED_SESSION}'",
+            f"claude --resume {RESUMED_SESSION}",
+        ]
+
+        for command in commands:
+            with self.subTest(command=command):
+                self.assertEqual(self.reopened(command), [None])
+
+    def test_a_reopening_on_another_computer_raises(self) -> None:
+        """By its option or by the variables Orca reads for one (review, 2026-12-11)."""
+        resume = f"--command \"claude --resume {RESUMED_SESSION} 'go on'\""
+        commands = [
+            f"orca terminal create --environment mac {resume}",
+            f"ORCA_ENVIRONMENT=mac orca terminal create {resume}",
+            f"ORCA_WORKTREE_ID=x orca terminal create {resume}",
+        ]
+
+        for command in commands:
+            with self.subTest(command=command), self.assertRaises(orca_calls.OrcaLookupError):
+                self.reopened(command)
+
+
+class TryExpandCommandTest(unittest.TestCase):
+    def test_a_line_too_deep_to_follow_reads_as_no_calls(self) -> None:
+        too_deep = orca_calls.ExpansionLimitError("too deep")
+
+        with mock.patch.object(orca_calls, "expand_shell_command", side_effect=too_deep):
+            self.assertEqual(orca_calls.try_expand_command("ls", "/work"), [])
+        self.assertEqual([call.argv for call in orca_calls.try_expand_command("ls -a", "/work", {})], [["ls", "-a"]])
+
+
+def listed(rows: list[dict[str, object]], **fields: object) -> subprocess.CompletedProcess[str]:
+    return subprocess.CompletedProcess([], 0, json.dumps({"result": {"terminals": rows, **fields}}), "")
+
+
+def row(
+    handle: str,
+    folder: str = "/work/task",
+    connected: bool = True,
+    agent: str | None = None,
+    tab: str | None = None,
+    orphaned: bool = False,
+    host: str = "local",
+) -> dict[str, object]:
+    return {
+        "handle": handle,
+        "title": handle,
+        "worktreePath": folder,
+        "connected": connected,
+        "orphaned": orphaned,
+        "agentIdentity": agent,
+        "tabId": f"pty:{handle}" if orphaned else tab or f"tab-{handle}",
+        "executionHostId": host,
+    }
+
+
+def shown(host: str, path: str | None = None) -> subprocess.CompletedProcess[str]:
+    worktree = {"hostId": host, **({"path": path} if path is not None else {})}
+
+    return subprocess.CompletedProcess([], 0, json.dumps({"result": {"worktree": worktree}}), "")
+
+
+class ListStoppedTerminalsTest(unittest.TestCase):
+    """Which live terminals a close would end, as Orca lists them (review, 2026-12-07)."""
+
+    def stopped(self, command: str, result: subprocess.CompletedProcess[str], own: str = "") -> list[str]:
+        calls = orca_calls.expand_command(command, "/work", environment={})
+
+        with (
+            mock.patch.object(orca_calls.subprocess, "run", return_value=result) as run,
+            mock.patch.dict(orca_calls.os.environ, {orca_calls.ORCA_HANDLE_VARIABLE: own}),
+        ):
+            found = [terminal.handle for call in calls for terminal in orca_calls.list_stopped_terminals(call)]
+        self.arguments = run.call_args.args[0] if run.call_args else []
+        self.folder = run.call_args.kwargs.get("cwd") if run.call_args else None
+        return found
+
+    def test_a_handle_picks_its_terminal(self) -> None:
+        rows = [row("term_a"), row("term_b"), row("term_gone", connected=False)]
+
+        self.assertEqual(self.stopped("orca terminal close --terminal term_a", listed(rows)), ["term_a"])
+        self.assertEqual(self.stopped("orca terminal close --terminal term_gone", listed(rows)), ["term_gone"])
+
+    def test_terminals_whose_pane_is_gone_are_listed_too(self) -> None:
+        """Orca marks a terminal orphaned when no pane holds it while its process runs, and closing the workspace's
+        terminals ends it too (Orca 1.4.283 server, read 2026-12-07; review, 2026-12-07)."""
+        rows = [row("term_a", orphaned=True), row("term_b")]
+
+        self.assertEqual(
+            self.stopped(f"orca terminal close --worktree '{FOLDER}' --all", listed(rows)), ["term_a", "term_b"]
+        )
+        self.assertEqual(self.stopped("orca terminal close --terminal term_a", listed(rows)), ["term_a"])
+
+    def test_a_workspace_selector_lists_through_orca(self) -> None:
+        rows = [row("term_a", agent="claude"), row("term_b")]
+
+        found = self.stopped(f"orca terminal close --worktree '{FOLDER}' --all", listed(rows))
+
+        self.assertEqual(found, ["term_a", "term_b"])
+        self.assertIn("--worktree", self.arguments)
+
+    def test_closing_a_tab_ends_every_terminal_in_it(self) -> None:
+        rows = [row("term_a", tab="tab-1"), row("term_b", tab="tab-1"), row("term_c", tab="tab-2")]
+        whole_tab = self.stopped("orca terminal close --terminal term_a --tab", listed(rows))
+
+        self.assertEqual(whole_tab, ["term_a", "term_b"])
+        self.assertEqual(self.stopped("orca terminal close --terminal term_a", listed(rows)), ["term_a"])
+
+    def test_a_close_with_no_handle_counts_every_terminal_where_it_runs(self) -> None:
+        """Orca closes the active pane of the workspace that holds the call's folder, which the hook cannot tell
+        (Orca 1.4.283 close handler, read 2026-12-07)."""
+        rows = [row("term_a"), row("term_b")]
+
+        self.assertEqual(self.stopped("orca terminal close", listed(rows)), ["term_a", "term_b"])
+        self.assertEqual(self.arguments[-3:], ["--worktree", "current", "--json"])
+        self.assertEqual(self.folder, "/work")
+
+    def test_the_callers_own_terminal_is_left_out(self) -> None:
+        found = self.stopped("orca terminal close --terminal term_a", listed([row("term_a")]), own="term_a")
+
+        self.assertEqual(found, [])
+
+    def test_the_terminals_folder_computer_and_connection_are_read(self) -> None:
+        calls = orca_calls.expand_command("orca terminal close --terminal term_a", "/work", environment={})
+        rows = [row("term_a", host="ssh-laptop", connected=False)]
+
+        with mock.patch.object(orca_calls.subprocess, "run", return_value=listed(rows)):
+            terminal = orca_calls.list_stopped_terminals(calls[0])[0]
+        self.assertEqual(
+            (terminal.folder, terminal.is_remote, terminal.is_connected), (Path("/work/task"), True, False)
+        )
+
+    def test_what_cannot_be_listed_raises(self) -> None:
+        failed = subprocess.CompletedProcess([], 1, "", "selector_not_found")
+        cases = [
+            ("orca terminal close --terminal term_a", failed),
+            ("orca terminal close --terminal term_a", subprocess.CompletedProcess([], 0, "not json", "")),
+            ("orca terminal close --terminal term_a", subprocess.CompletedProcess([], 0, '{"result": {}}', "")),
+            ("orca terminal close --environment mac --terminal term_a", listed([row("term_a")])),
+            ("ORCA_ENVIRONMENT=mac orca terminal close --terminal term_a", listed([row("term_a")])),
+            ("ORCA_WORKSPACE_ID=x orca terminal close", listed([row("term_a")])),
+            ('orca terminal close --terminal "$HANDLE"', listed([row("term_a")])),
+            ("orca terminal close --terminal term_a", listed([row("term_a")], truncated=True)),
+            ("orca terminal close --terminal term_a", listed([row("term_a")], totalCount=2)),
+        ]
+
+        for command, result in cases:
+            with self.subTest(command=command), self.assertRaises(orca_calls.OrcaLookupError):
+                self.stopped(command, result)
+
+    def test_a_call_with_no_known_folder_raises(self) -> None:
+        call = orca_calls.expand_command("orca terminal close --terminal term_a", None, environment={})[0]
+
+        with self.assertRaises(orca_calls.OrcaLookupError):
+            orca_calls.list_stopped_terminals(call)
+
+    def test_the_holders_of_each_terminal_are_the_processes_holding_its_handle(self) -> None:
+        holders = {10: "term_a", 11: "term_a", 20: "term_b"}
+
+        with mock.patch.object(orca_calls, "read_process_variable", return_value=holders):
+            found = orca_calls.list_terminal_holders(["term_a", "term_b", "term_c"])
+        self.assertEqual(found, {"term_a": {10, 11}, "term_b": {20}, "term_c": set()})
+
+    def test_on_macos_a_handle_is_read_from_the_environment_ps_adds_last(self) -> None:
+        """`ps -E` adds the environment after the command's own words, so a word of the command that looks like the
+        handle does not count (review, 2026-12-08)."""
+        listing = (
+            "  101 node app.js ORCA_TERMINAL_HANDLE=term_other HOME=/Users/u ORCA_TERMINAL_HANDLE=term_real\n"
+            "  102 -zsh HOME=/Users/u ORCA_TERMINAL_HANDLE=term_b\n"
+            "  103 /usr/sbin/syslogd"
+        )
+
+        with (
+            mock.patch.object(integration_commands.sys, "platform", "darwin"),
+            mock.patch.object(integration_commands, "run_required", return_value=listing),
+        ):
+            found = integration_commands.read_process_variable(orca_calls.ORCA_HANDLE_VARIABLE)
+        self.assertEqual(found, {101: "term_real", 102: "term_b"})
+
+    def test_orca_that_cannot_start_raises(self) -> None:
+        calls = orca_calls.expand_command("orca terminal close --terminal term_a", "/work", environment={})
+
+        with (
+            mock.patch.object(orca_calls.subprocess, "run", side_effect=OSError("no orca")),
+            self.assertRaises(orca_calls.OrcaLookupError),
+        ):
+            orca_calls.list_stopped_terminals(calls[0])
+
+
+if __name__ == "__main__":
+    unittest.main()

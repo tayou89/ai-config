@@ -25,13 +25,19 @@ a session whose app record exists is judged by that record alone.
 from __future__ import annotations
 
 import datetime
+import functools
+import glob
 import json
 import os
 import re
+import subprocess
+from collections.abc import Collection
 from dataclasses import dataclass
 from enum import Enum
 from pathlib import Path
 from typing import Any
+
+from integration_commands import is_linux, list_processes_naming
 
 HOST_SESSION_VARIABLE = "CLAUDE_CODE_HOST_SESSION_ID"
 CLI_SESSION_VARIABLE = "CLAUDE_CODE_SESSION_ID"
@@ -63,12 +69,43 @@ _TRANSCRIPT_PATTERN = "projects/*/*.jsonl"
 _ENTRY_TYPE_KEY = "type"
 _USER_TYPE = "user"
 _META_KEY = "isMeta"
+_TOOL_RESULT_TYPE = "tool_result"
+_TOOL_USE_ID_KEY = "tool_use_id"
+_PERMISSION_DECISION_KEY = "permissionDecision"
+_DECISION_KEY = "decision"
+_REJECT_DECISION = "reject"
+_SESSION_TRANSCRIPT_PATTERN = "projects/*/{name}.jsonl"
 _MESSAGE_KEY = "message"
 _CONTENT_KEY = "content"
 _TEXT_KEY = "text"
 _TIMESTAMP_KEY = "timestamp"
 _UTC_SUFFIX = "Z"
 _UTC_OFFSET = "+00:00"
+_TOOL_USE_TYPE = "tool_use"
+_ID_KEY = "id"
+_NAME_KEY = "name"
+_INPUT_KEY = "input"
+_CWD_KEY = "cwd"
+_RUNNING_SESSIONS_FOLDER = "sessions"
+_RUNNING_FILE_SUFFIX = ".json"
+_PID_KEY = "pid"
+_PROCESS_START_KEY = "procStart"
+_STATUS_KEY = "status"
+_PROC_STAT_PATH = "/proc/{pid}/stat"
+_PROC_STAT_END = ")"
+_PROC_STAT_START_FIELD = 19
+_PS_PROGRAM = "/bin/ps"
+_PS_TIMEOUT_SECONDS = 5
+_PS_ENVIRONMENT = {"TZ": "UTC", "LC_ALL": "C"}
+_PID_DOMAIN_KEY = "pidDomain"
+_LINUX_DOMAIN = "linux"
+_DOMAIN_SEPARATOR = ":"
+_MACHINE_ID_PATH = Path("/etc/machine-id")
+_PID_NAMESPACE_PATH = "/proc/self/ns/pid"
+_IDLE_STATUS = "idle"
+_DENIAL_AFTER_RUN_KEY = "toolDenialAfterRun"
+_SESSION_WORD_EDGE = "0-9A-Za-z-"
+_SHORT_RESUME_OPTION = "-r"
 
 
 @dataclass(frozen=True)
@@ -77,6 +114,38 @@ class BriefMark:
 
     starter_id: str
     is_top_level: bool
+
+
+@dataclass(frozen=True)
+class RecordedCall:
+    """A tool call as the transcript records it: the tool's name, its input, and the folder the session worked in."""
+
+    name: str
+    tool_input: dict[str, Any]
+    cwd: str | None
+
+
+@dataclass(frozen=True)
+class CallOutcome:
+    """What a transcript records of one call: whether its permission step turned it down before it ran, and the call
+    itself, None when no line holds it."""
+
+    turned_down: bool
+    recorded: RecordedCall | None
+
+
+@dataclass(frozen=True)
+class RunningSession:
+    """A Claude Code process running a conversation now: its process id and its status, such as "idle" between turns,
+    "busy" during one, and "waiting" or "shell" at other times (files read 2026-12-07)."""
+
+    pid: int
+    status: str
+
+    @property
+    def is_idle(self) -> bool:
+        """Between turns, waiting for its next message."""
+        return self.status == _IDLE_STATUS
 
 
 class LineageSource(str, Enum):
@@ -122,6 +191,69 @@ def read_brief_mark(transcript_path: str | None) -> BriefMark | None:
     prompt = _find_first_prompt(head) if head is not None else None
 
     return find_brief_mark(prompt) if prompt else None
+
+
+def read_call_outcomes(transcript_path: str, call_ids: Collection[str]) -> dict[str, CallOutcome]:
+    """What the transcript records of each call, read in one pass, since a transcript can hold hundreds of megabytes
+    (review, 2026-12-07: 0.7–0.9 s for one of 181 MB). A call was turned down when its permission step said no before
+    it ran: the user's no, a dialog closed unanswered, or a hook's or a setting's refusal, each of which Claude Code
+    2.1.337 writes on the line holding the call's result as permissionDecision with decision "reject" (transcripts
+    read 2026-12-06 and 2026-12-07). The call itself is its tool use, an inner call of a script included. Only lines
+    that name one of the calls are parsed. A transcript that cannot be read raises OSError."""
+    wanted = sorted(set(call_ids))
+
+    if wanted:
+        return _read_outcomes(Path(transcript_path), wanted)
+    else:
+        return {}
+
+
+def find_running_session(session_id: str) -> RunningSession | None:
+    """The Claude Code process running the conversation now, from the file each one keeps in the config folder's
+    sessions folder while it runs, named after its process id (Claude Code 2.1.337, files read 2026-12-07), or None
+    when none runs it. A file whose process ended, or whose process id the system gave to a program that started at
+    another moment, as after a restart, names no running session. Raises OSError when the folder cannot be listed,
+    when a file whose process still runs cannot be read, since it may name the conversation, and when a file naming
+    the conversation was written where process ids differ from here, as in a container sharing the config folder,
+    which Claude Code itself counts as running and this computer cannot check (review, 2026-12-07)."""
+    folder = _get_config_directory() / _RUNNING_SESSIONS_FOLDER
+
+    try:
+        paths = sorted(folder.iterdir())
+    except FileNotFoundError:
+        return None
+    else:
+        rows = [_read_running_file(path) for path in paths if path.suffix == _RUNNING_FILE_SUFFIX]
+        named = [row for row in rows if row is not None and _is_same_session(row.get(_SESSION_ID_KEY), session_id)]
+        sessions = [_prove_running(row) for row in named]
+
+        return next((session for session in sessions if session is not None), None)
+
+
+def _is_same_session(recorded: object, session_id: str) -> bool:
+    """Claude Code checks a session id in any case (`/…/i`, binary read 2026-12-07), and a file system that ignores
+    case, as the Mac's does, finds the same transcript for it (review, 2026-12-08)."""
+    return isinstance(recorded, str) and recorded.casefold() == session_id.casefold()
+
+
+def list_session_processes(session_id: str) -> list[int]:
+    """The processes, other than this one and those above it, whose command line names the conversation by its id,
+    as a Claude Code process resuming it does (`--resume <id>`), one that keeps no running-session file included,
+    since Claude Code 2.1.337 writes that file only for some kinds of run (binary read 2026-12-07). The id may follow
+    `-r` in one word, and it matches in any case, as Claude Code reads it (review, 2026-12-08). Raises CommandError
+    when the processes cannot be listed."""
+    start = rf"(?:(?<![{_SESSION_WORD_EDGE}])|(?<=\s{_SHORT_RESUME_OPTION}))"
+    pattern = re.compile(rf"{start}{re.escape(session_id)}(?![{_SESSION_WORD_EDGE}])", re.IGNORECASE)
+
+    return list_processes_naming(pattern)
+
+
+def find_session_transcript(session_id: str) -> str | None:
+    """The transcript of the Claude Code session with this id in any project folder, or None when none is there."""
+    pattern = _SESSION_TRANSCRIPT_PATTERN.format(name=glob.escape(session_id))
+    found = sorted(_get_config_directory().glob(pattern))
+
+    return str(found[0]) if found else None
 
 
 def count_brief_started_sessions(session_id: str | None, transcript_path: str | None) -> int:
@@ -335,6 +467,187 @@ def _parse_time(stamp: str) -> float | None:
 
 def _is_prompt_entry(entry: Any) -> bool:
     return isinstance(entry, dict) and entry.get(_ENTRY_TYPE_KEY) == _USER_TYPE and entry.get(_META_KEY) is not True
+
+
+def _list_result_parts(entry: dict[str, Any]) -> list[dict[str, Any]]:
+    return [part for part in _list_content_parts(entry) if part.get(_ENTRY_TYPE_KEY) == _TOOL_RESULT_TYPE]
+
+
+def _find_recorded_call(entry: Any, call_id: str) -> RecordedCall | None:
+    uses = [part for part in _list_content_parts(entry) if _is_call_part(part, call_id)]
+    cwd = entry.get(_CWD_KEY) if uses else None
+    folder = cwd if isinstance(cwd, str) else None
+
+    return RecordedCall(uses[0][_NAME_KEY], uses[0][_INPUT_KEY], folder) if uses else None
+
+
+def _list_content_parts(entry: Any) -> list[dict[str, Any]]:
+    message = entry.get(_MESSAGE_KEY) if isinstance(entry, dict) else None
+    content = message.get(_CONTENT_KEY) if isinstance(message, dict) else None
+    parts = content if isinstance(content, list) else []
+
+    return [part for part in parts if isinstance(part, dict)]
+
+
+def _read_outcomes(path: Path, call_ids: list[str]) -> dict[str, CallOutcome]:
+    """The longest ids come first in the pattern, since a regular expression takes the first alternative that matches
+    and an id that begins another would hide it (2026-12-11)."""
+    longest_first = sorted(call_ids, key=len, reverse=True)
+    pattern = re.compile(b"|".join(re.escape(call_id.encode(_ENCODING)) for call_id in longest_first))
+    turned_down: set[str] = set()
+    recorded: dict[str, RecordedCall] = {}
+
+    with path.open("rb") as stream:
+        for line in stream:
+            named = {match.decode(_ENCODING) for match in pattern.findall(line)}
+            entry = _read_json_line(line) if named else None
+
+            turned_down.update(call_id for call_id in named if _is_turned_down_result(entry, call_id))
+            recorded.update(_find_new_calls(entry, named - recorded.keys()))
+    return {call_id: CallOutcome(call_id in turned_down, recorded.get(call_id)) for call_id in call_ids}
+
+
+def _find_new_calls(entry: Any, call_ids: set[str]) -> dict[str, RecordedCall]:
+    found = {call_id: _find_recorded_call(entry, call_id) for call_id in call_ids}
+
+    return {call_id: call for call_id, call in found.items() if call is not None}
+
+
+def _read_running_file(path: Path) -> dict[str, Any] | None:
+    """A running-session file's fields, or None for one that is gone, or that cannot be read while no process of its
+    name runs, as one a process left when it ended. One that cannot be read while that process runs raises OSError."""
+    try:
+        value = json.loads(path.read_text(encoding=_ENCODING))
+    except FileNotFoundError:
+        return None
+    except (OSError, RecursionError, ValueError):
+        value = None
+    if isinstance(value, dict) and isinstance(value.get(_PID_KEY), int):
+        return value
+    elif _is_named_process_running(path):
+        raise OSError(f"the running-session file {path} cannot be read while its process runs")
+    else:
+        return None
+
+
+def _is_named_process_running(path: Path) -> bool:
+    return path.stem.isdigit() and _is_process_running(int(path.stem))
+
+
+def _prove_running(row: dict[str, Any]) -> RunningSession | None:
+    pid = row[_PID_KEY]
+    status = row.get(_STATUS_KEY)
+    domain = row.get(_PID_DOMAIN_KEY)
+
+    if domain is not None and domain != _read_pid_domain():
+        raise OSError(f"process {pid} recorded the conversation where process ids differ from this computer's")
+    elif _is_process_running(pid) and _is_recorded_start(pid, row.get(_PROCESS_START_KEY)):
+        return RunningSession(pid, status if isinstance(status, str) else "")
+    else:
+        return None
+
+
+@functools.cache
+def _read_pid_domain() -> str:
+    """The process-id space this process sees, built as Claude Code 2.1.337 builds the pidDomain of its
+    running-session files (binary read 2026-12-07): on Linux the machine id and the pid namespace, each empty when it
+    cannot be read, and "linux" on macOS. A value built otherwise makes every file with one count as foreign, which
+    asks rather than passes."""
+    if is_linux():
+        return _DOMAIN_SEPARATOR.join([_LINUX_DOMAIN, _read_machine_id(), _read_pid_namespace()])
+    else:
+        return _LINUX_DOMAIN
+
+
+def _read_machine_id() -> str:
+    try:
+        return _MACHINE_ID_PATH.read_text(encoding=_ENCODING).strip()
+    except OSError:
+        return ""
+
+
+def _read_pid_namespace() -> str:
+    try:
+        return os.readlink(_PID_NAMESPACE_PATH)
+    except OSError:
+        return ""
+
+
+def _is_recorded_start(pid: int, recorded: object) -> bool:
+    """Whether the process started when the file records, in Claude Code's form: boot ticks on Linux, `ps`'s start
+    time in UTC on macOS. A start that is missing or cannot be read counts as the same, since taking a running session
+    for an ended one would run its conversation twice."""
+    actual = _read_process_start(pid) if isinstance(recorded, str) else None
+
+    return actual is None or " ".join(str(recorded).split()) == actual
+
+
+def _is_process_running(pid: int) -> bool:
+    try:
+        os.kill(pid, 0)
+    except PermissionError:
+        return True
+    except OSError:
+        return False
+    else:
+        return True
+
+
+def _read_process_start(pid: int) -> str | None:
+    if is_linux():
+        return _read_boot_ticks(pid)
+    else:
+        return _read_ps_start(pid)
+
+
+def _read_boot_ticks(pid: int) -> str | None:
+    try:
+        stat = Path(_PROC_STAT_PATH.format(pid=pid)).read_text(encoding=_ENCODING)
+    except OSError:
+        return None
+    else:
+        fields = stat.rpartition(_PROC_STAT_END)[2].split()
+
+        return fields[_PROC_STAT_START_FIELD] if len(fields) > _PROC_STAT_START_FIELD else None
+
+
+def _read_ps_start(pid: int) -> str | None:
+    command = [_PS_PROGRAM, "-o", "lstart=", "-p", str(pid)]
+
+    try:
+        result = subprocess.run(
+            command,
+            capture_output=True,
+            text=True,
+            env={**os.environ, **_PS_ENVIRONMENT},
+            timeout=_PS_TIMEOUT_SECONDS,
+            check=False,
+        )
+    except (OSError, subprocess.TimeoutExpired):
+        return None
+    else:
+        start = " ".join(result.stdout.split())
+
+        return start if result.returncode == 0 and start else None
+
+
+def _is_call_part(part: dict[str, Any], call_id: str) -> bool:
+    is_call = part.get(_ENTRY_TYPE_KEY) == _TOOL_USE_TYPE and part.get(_ID_KEY) == call_id
+
+    return is_call and isinstance(part.get(_NAME_KEY), str) and isinstance(part.get(_INPUT_KEY), dict)
+
+
+def _is_turned_down_result(entry: Any, call_id: str) -> bool:
+    """A refusal Claude Code marks as coming after the call ran, as it marks the result of a script whose earlier calls
+    may have run (binary read 2026-12-07), is not a call that never ran."""
+    decision = entry.get(_PERMISSION_DECISION_KEY) if isinstance(entry, dict) else None
+    is_rejected = (
+        isinstance(decision, dict)
+        and decision.get(_DECISION_KEY) == _REJECT_DECISION
+        and not entry.get(_DENIAL_AFTER_RUN_KEY)
+    )
+
+    return is_rejected and any(part.get(_TOOL_USE_ID_KEY) == call_id for part in _list_result_parts(entry))
 
 
 def _read_message_text(entry: dict[str, Any]) -> str:

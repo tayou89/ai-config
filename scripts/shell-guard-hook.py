@@ -88,7 +88,7 @@ import os
 import re
 import subprocess
 import sys
-from collections.abc import Callable, Mapping, Sequence
+from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -107,6 +107,22 @@ from hook_failure import (
     judge_checks,
     make_decision,
     run_hook,
+)
+from orca_calls import (
+    ORCA_AGENT_OPTIONS,
+    ORCA_BRIEFED_STARTS,
+    ORCA_PROMPT_OPTIONS,
+    ORCA_SURFACE_OPTIONS,
+    ORCA_TERMINAL_CREATE,
+    ORCA_TERMINAL_SURFACE,
+    ORCA_UNCHECKED_STARTS,
+    expand_command,
+    find_option_items,
+    find_orca_subcommands,
+    has_loose_dynamic_words,
+    is_any_orca_command,
+    is_claude_agent_id,
+    starts_claude_conversation,
 )
 from secret_files import get_credential_reason, read_file_head
 from session_lineage import (
@@ -142,12 +158,12 @@ from shell_command import (
     GIT_BUILTIN_COMMANDS,
     GIT_CONFIG_SUBCOMMAND,
     GIT_EXECUTABLES,
-    OPTION_PREFIX,
     UNKNOWN_TEXT_START,
     CommandCall,
     GitCommand,
     SecretCodeError,
-    expand_shell_command,
+    count_option_mentions,
+    find_option_values,
     find_script_index,
     is_gh_help_call,
     join_directory,
@@ -156,7 +172,7 @@ from shell_command import (
     parse_git_command,
     read_gh_alias,
 )
-from tool_calls import SHELL_TOOLS
+from tool_calls import SHELL_TOOLS, read_call_folder
 from workflow_policy import (
     GitReadError,
     WorkflowMode,
@@ -178,9 +194,6 @@ SESSION_START_CHECK_FAILURE_REASON = "셸 감시가 세션 시작 검사를 끝�
 SURFACE_CHECK_FAILURE_REASON = "셸 감시가 Orca 탭 종류 검사를 끝내지 못했습니다({error}). 이 명령이 Orca에서 Claude 세션을 시작하지 않거나, --surface terminal로 시작할 때만 승인해 주세요."
 CODEX_START_CHECK_FAILURE_REASON = "The shell guard could not finish its Codex start check ({error}), so it refuses this command rather than let Codex start without its reservation checked. Retry it; if it keeps failing, tell the user."
 PRODUCTION_CHECK_FAILURE_REASON = "셸 감시가 운영 모드 검사를 끝내지 못했습니다({error}). 이 명령이 운영 환경이나 배포 전 시험 환경에서 애플리케이션을 띄우지 않을 때만 승인해 주세요."
-TERMINAL_TOOL = "mcp__terminal__run_in_terminal"
-CONFIG_DIRECTORY_VARIABLE = "CLAUDE_CONFIG_DIR"
-DEFAULT_CONFIG_DIRECTORY = "~/.claude"
 SESSION_KEY = "session_id"
 MAX_SHOWN_INCLUDE_LINES = 8
 MAX_SHOWN_LINE_LENGTH = 160
@@ -264,9 +277,10 @@ TERMINAL_START_REASON = (
     "This starts Claude in an Orca terminal, where the guard cannot check a new session's brief: start a new session "
     "with orca agent launch or orca worktree create and --prompt, so its hooks know which session started it. To "
     "reopen a conversation instead, make --command one claude call, written out word by word, that resumes it by its "
-    "full session id with no options other than --plugin-dir, --effort, --model, --dangerously-skip-permissions, and "
-    "--verbose and at most one notice that is not a single bare word, as in claude --resume <id> '<notice>'; the guard "
-    "could not show that this one only reopens a conversation: {command}{origin}."
+    "full session id with no options other than --effort, --model, --dangerously-skip-permissions, --verbose, and "
+    "--plugin-dir naming the plugin folder Orca gives its tabs (claude-agent-view/<hash>/orca-agent-view in Orca's "
+    "data folder), and at most one notice that is not a single bare word, as in claude --resume <id> '<notice>'; "
+    "the guard could not show that this one only reopens a conversation: {command}{origin}."
 )
 MERGE_TOOL_REASON = (
     "This repository merges pull requests through ~/.claude/scripts/pr-merge.py "
@@ -427,48 +441,6 @@ CONFIG_INCLUDE_KEY_PATTERN = re.compile(r"^include(?:if)?\.", re.IGNORECASE)
 GIT_CONFIG_LOCATION_VARIABLES = frozenset({"HOME", "XDG_CONFIG_HOME"})
 GIT_CONFIG_VARIABLE_PREFIX = "GIT_CONFIG"
 GIT_CONFIG_FILE_SUFFIXES = ("/.gitconfig", "/.git/config", "/git/config")
-DYNAMIC_MARKER = "$"
-ORCA_PROGRAM = "orca"
-ORCA_BRIEFED_STARTS = frozenset({("agent", "launch"), ("worktree", "create")})
-ORCA_UNCHECKED_STARTS = frozenset({("orchestration", "worker-start")})
-ORCA_TERMINAL_CREATE = ("terminal", "create")
-ORCA_AGENT_OPTIONS = frozenset({"--agent"})
-ORCA_PROMPT_OPTIONS = frozenset({"--prompt"})
-ORCA_SURFACE_OPTIONS = frozenset({"--surface"})
-ORCA_COMMAND_OPTIONS = frozenset({"--command"})
-ORCA_VALUE_OPTIONS = (
-    ORCA_AGENT_OPTIONS
-    | ORCA_PROMPT_OPTIONS
-    | ORCA_SURFACE_OPTIONS
-    | ORCA_COMMAND_OPTIONS
-    | frozenset(
-        {
-            "--base-branch",
-            "--branch",
-            "--comment",
-            "--effort",
-            "--environment",
-            "--host",
-            "--model",
-            "--name",
-            "--pairing-code",
-            "--project",
-            "--repo",
-            "--spec",
-            "--worktree",
-        }
-    )
-)
-ORCA_TERMINAL_SURFACE = "terminal"
-CLAUDE_AGENT = "claude"
-CLAUDE_AGENT_PREFIX = "claude-"
-CLAUDE_SHORT_RESUME_OPTION = "-r"
-CLAUDE_LONG_RESUME_OPTION = "--resume"
-CLAUDE_RESUME_OPTIONS = frozenset({CLAUDE_SHORT_RESUME_OPTION, CLAUDE_LONG_RESUME_OPTION})
-CLAUDE_VALUE_OPTIONS = frozenset({"--plugin-dir", "--effort", "--model"})
-CLAUDE_SWITCHES = frozenset({"--dangerously-skip-permissions", "--verbose"})
-CLAUDE_SESSION_ID_PATTERN = re.compile(r"[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}", re.IGNORECASE)
-CLAUDE_COMMAND_WORD_PATTERN = re.compile(r"[A-Za-z0-9_-]+")
 COMMIT_SUBCOMMAND = "commit"
 PUSH_SUBCOMMAND = "push"
 STAGE_SUBCOMMANDS = frozenset({"add", "stage"})
@@ -611,12 +583,6 @@ COMPOSE_OPTIONS_WITH_ARGUMENT = frozenset({
 
 
 @dataclass(frozen=True)
-class ClaudeReading:
-    resume_values: tuple[str, ...]
-    prompts: tuple[str, ...]
-
-
-@dataclass(frozen=True)
 class IncludeOffer:
     """The contents a --include-unrecorded dialog shows: `paths` in the repository at `root`, in the command's order,
     as the Git objects they make, and `contents` as the guard read the files a call stages, which the hook stores
@@ -702,12 +668,9 @@ def read_tool_command(payload: dict) -> tuple[str, str | None]:
     tool_input = payload.get("tool_input") or {}
     command = tool_input.get("command") if tool_name in SHELL_TOOLS else None
     cwd = payload.get("cwd")
+    folder = read_call_folder(str(tool_name or ""), tool_input, cwd if isinstance(cwd, str) else None)
 
-    if tool_name == TERMINAL_TOOL and tool_input.get("tab_id"):
-        cwd = None
-    elif tool_name == TERMINAL_TOOL and tool_input.get("cwd"):
-        cwd = join_directory(cwd, tool_input["cwd"])
-    return (command if isinstance(command, str) else ""), cwd
+    return (command if isinstance(command, str) else ""), folder
 
 
 def decide(command: str, cwd: str | None, session_id: str | None = None) -> dict[str, Any] | None:
@@ -809,12 +772,6 @@ def make_merge_finding(call: CommandCall) -> Finding:
         return Finding(Decision.DENY, describe_call(MERGE_TOOL_REASON, call))
     else:
         return Finding(Decision.ASK, describe_call(MERGE_APPROVAL_REASON, call))
-
-
-def expand_command(command: str, cwd: str | None, environment: Mapping[str, str] | None = None) -> list[CommandCall]:
-    config_directory = Path(os.path.expanduser(os.environ.get(CONFIG_DIRECTORY_VARIABLE) or DEFAULT_CONFIG_DIRECTORY))
-
-    return expand_shell_command(command, cwd, config_directory, environment)
 
 
 def find_git_commands(calls: list[CommandCall]) -> list[tuple[CommandCall, GitCommand]]:
@@ -1819,171 +1776,6 @@ def is_terminal_surface(call: CommandCall) -> bool:
     )
 
 
-def find_option_items(call: CommandCall, options: frozenset[str]) -> list[tuple[str, bool]]:
-    """Each value given to the options, with whether it depends on something the line does not show."""
-    positions = find_option_positions(call.argv, options)
-
-    return [(value, is_dynamic_argument(call, index)) for index, value in positions]
-
-
-def find_orca_subcommands(call: CommandCall) -> frozenset[tuple[str, ...]]:
-    """The command Orca runs, read once with each option it does not know taking a value and once without, since
-    Orca reads options before, between, and after the command words and gives a value to every option it does not
-    count as a switch (Orca 1.4.283 parseArgs, read 2026-12-01)."""
-    name = os.path.basename(call.argv[0]) if call.argv else ""
-
-    if name == ORCA_PROGRAM:
-        return frozenset(find_orca_command_words(call, gives_unknown_value) for gives_unknown_value in (True, False))
-    else:
-        return frozenset()
-
-
-def find_orca_command_words(call: CommandCall, gives_unknown_value: bool) -> tuple[str, ...]:
-    """The first two command words, a word known only when the line runs written as the dynamic marker."""
-    words: list[str] = []
-    index = 1
-
-    while index < len(call.argv) and len(words) < 2:
-        argument = call.argv[index]
-        is_option = argument.startswith(LONG_OPTION_PREFIX)
-        has_value_next = index + 1 < len(call.argv) and not call.argv[index + 1].startswith(LONG_OPTION_PREFIX)
-        takes_value = has_value_next and (argument in ORCA_VALUE_OPTIONS or gives_unknown_value)
-
-        if is_option and takes_value and OPTION_VALUE_SEPARATOR not in argument:
-            index += 2
-        elif is_option:
-            index += 1
-        else:
-            words.append(DYNAMIC_MARKER if is_dynamic_argument(call, index) else argument)
-            index += 1
-    return tuple(words)
-
-
-def is_any_orca_command(subcommands: frozenset[tuple[str, ...]], commands: frozenset[tuple[str, ...]]) -> bool:
-    """A command word known only when the line runs may be any word, so it matches every command."""
-    return any(
-        len(words) == len(command) and all(word in (part, DYNAMIC_MARKER) for word, part in zip(words, command))
-        for words in subcommands
-        for command in commands
-    )
-
-
-def has_loose_dynamic_words(call: CommandCall) -> bool:
-    """A word known only when the line runs can become an option such as --surface=chat, unless it is the value of an
-    option that takes one."""
-    return any(not is_orca_option_value(call.argv, index) for index in call.dynamic_words if index > 0)
-
-
-def is_orca_option_value(argv: list[str], index: int) -> bool:
-    option, separator, _ = argv[index].partition(OPTION_VALUE_SEPARATOR)
-
-    return (bool(separator) and option in ORCA_VALUE_OPTIONS) or argv[index - 1] in ORCA_VALUE_OPTIONS
-
-
-def is_dynamic_argument(call: CommandCall, index: int) -> bool:
-    return index in call.dynamic_words
-
-
-def is_claude_agent_id(agent_id: str) -> bool:
-    return agent_id == CLAUDE_AGENT or agent_id.startswith(CLAUDE_AGENT_PREFIX)
-
-
-def starts_claude_conversation(call: CommandCall) -> bool:
-    """A terminal created to run Claude Code, judged by the programs its --command line runs, other than one that only
-    reopens a conversation by its session id."""
-    commands = find_option_values(call.argv[1:], ORCA_COMMAND_OPTIONS)
-    inner_calls = [inner for command in commands for inner in expand_command(command, call.cwd)]
-    runs_claude = any(is_claude_program(inner) for inner in inner_calls)
-
-    return runs_claude and not is_claude_reopening(call)
-
-
-def is_claude_reopening(call: CommandCall) -> bool:
-    """The terminal's one --command is literal text that, read with no variables of this computer, since it may run on
-    another, runs one call and nothing else, and that call resumes a conversation by its session id."""
-    commands = find_option_items(call, ORCA_COMMAND_OPTIONS)
-    inner_calls = [inner for command, _ in commands for inner in expand_command(command, call.cwd, environment={})]
-    is_literal = len(commands) == 1 and not any(is_dynamic for _, is_dynamic in commands)
-
-    return is_literal and len(inner_calls) == 1 and is_claude_resume(inner_calls[0])
-
-
-def is_claude_resume(call: CommandCall) -> bool:
-    """A call of `claude`, named without a folder since a file of that name in the working folder could run anything,
-    written out word by word and not through an alias, a function, or an assignment, that resumes one conversation by
-    its full session id, which Claude Code 2.1.337 reopens under the same id and transcript, stopping when none has
-    it, while a name or no value picks one from a list (code read 2026-12-06). It has at most one prompt, and that
-    prompt is not a bare word, since Claude Code runs one of its own commands, such as `attach`, for a bare word in
-    that place. A plain wrapper such as exec or nohup, which runs the same words, or a redirection leaves it as it
-    is."""
-    reading = read_claude_arguments(call.argv[1:])
-    is_bare_claude = bool(call.argv) and call.argv[0] == CLAUDE_AGENT
-    is_written_out = not (
-        call.unknown_arguments or call.dynamic_name or call.dynamic_words or call.assignments or call.origin
-    )
-
-    if is_bare_claude and is_written_out and reading is not None:
-        return is_session_resume(reading)
-    else:
-        return False
-
-
-def is_session_resume(reading: ClaudeReading) -> bool:
-    values = reading.resume_values
-    names_session = len(values) == 1 and bool(CLAUDE_SESSION_ID_PATTERN.fullmatch(values[0]))
-    has_plain_prompt = len(reading.prompts) <= 1 and not any(
-        CLAUDE_COMMAND_WORD_PATTERN.fullmatch(prompt) for prompt in reading.prompts
-    )
-
-    return names_session and has_plain_prompt
-
-
-def read_claude_arguments(arguments: list[str]) -> ClaudeReading | None:
-    """How Claude Code reads the words after `claude` when every option among them is one a reopened tab uses, by
-    each option's arity in its parser (commander, Claude Code 2.1.337, read 2026-12-06): a value option takes the next
-    word or the text after its `=`, `-r` its value from the rest of its word or the next word, and `--resume` the next
-    word, or the text after its `=`, only when that word does not start with `-`. None for any other word that starts
-    with `-`, `--` included, and for an option value that does, since an option this reading does not know may take
-    the words after it and Claude Code also reads some options from the raw words before its parser."""
-    resume_values: list[str] = []
-    prompts: list[str] = []
-    index = 0
-
-    while index < len(arguments):
-        word = arguments[index]
-        name, separator, value = word.partition(OPTION_VALUE_SEPARATOR)
-        has_next_value = index + 1 < len(arguments) and not is_option_word(arguments[index + 1])
-
-        if not is_option_word(word):
-            prompts.append(word)
-            index += 1
-        elif word in CLAUDE_SWITCHES or (name in CLAUDE_VALUE_OPTIONS and separator and not is_option_word(value)):
-            index += 1
-        elif word in CLAUDE_VALUE_OPTIONS and has_next_value:
-            index += 2
-        elif name == CLAUDE_LONG_RESUME_OPTION and separator:
-            resume_values.append(value)
-            index += 1
-        elif word in CLAUDE_RESUME_OPTIONS:
-            resume_values.append(arguments[index + 1] if has_next_value else "")
-            index += 2 if has_next_value else 1
-        elif word.startswith(CLAUDE_SHORT_RESUME_OPTION):
-            resume_values.append(word.removeprefix(CLAUDE_SHORT_RESUME_OPTION))
-            index += 1
-        else:
-            return None
-    return ClaudeReading(tuple(resume_values), tuple(prompts))
-
-
-def is_claude_program(call: CommandCall) -> bool:
-    return bool(call.argv) and os.path.basename(call.argv[0]) == CLAUDE_AGENT
-
-
-def is_option_word(word: str) -> bool:
-    """A word Claude Code's parser reads as an option: one that starts with `-` and is not `-` alone."""
-    return len(word) > 1 and word.startswith(OPTION_PREFIX)
-
-
 def describe_call(template: str, call: CommandCall, **fields: str) -> str:
     origin = show_origin(call)
     korean_origin = show_korean_origin(call)
@@ -2151,28 +1943,6 @@ def list_positionals(arguments: list[str], options_with_argument: frozenset[str]
             positionals.append(argument)
             index += 1
     return positionals
-
-
-def find_option_values(arguments: list[str], options: frozenset[str]) -> list[str]:
-    return [value for _, value in find_option_positions(arguments, options)]
-
-
-def count_option_mentions(arguments: list[str], options: frozenset[str]) -> int:
-    return sum(1 for argument in arguments if argument.partition(OPTION_VALUE_SEPARATOR)[0] in options)
-
-
-def find_option_positions(arguments: list[str], options: frozenset[str]) -> list[tuple[int, str]]:
-    """Each value given to the options, with its position in `arguments`."""
-    positions: list[tuple[int, str]] = []
-
-    for index, argument in enumerate(arguments):
-        option, separator, inline_value = argument.partition("=")
-
-        if option in options and separator:
-            positions.append((index, inline_value))
-        elif argument in options and index + 1 < len(arguments):
-            positions.append((index + 1, arguments[index + 1]))
-    return positions
 
 
 def collect_flags(arguments: list[str]) -> set[str]:

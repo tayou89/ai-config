@@ -12,17 +12,35 @@ from typing import Any
 
 from command_reading import join_cwd, join_folder
 from patch_files import PATCH_TOOL, PatchFile, read_patch
-from shell_command import CommandCall, expand_shell_command
+from shell_command import CommandCall, expand_shell_command, join_directory
 from skill_gate_records import get_config_directory
 
 FILE_PATH_KEYS = {"Edit": "file_path", "Write": "file_path", "NotebookEdit": "notebook_path"}
-SHELL_TOOLS = frozenset({"Bash", "Monitor", "mcp__terminal__run_in_terminal"})
+TERMINAL_TOOL = "mcp__terminal__run_in_terminal"
+SHELL_TOOLS = frozenset({"Bash", "Monitor", TERMINAL_TOOL})
 COMMAND_KEY = "command"
+_TAB_KEY = "tab_id"
+_TAB_FOLDER_KEY = "cwd"
 
 
 def list_line_calls(command: str, cwd: str | None) -> list[CommandCall]:
     """The calls the command line makes itself, not what a script file on disk runs; a line too large raises."""
     return [call for call in expand_shell_command(command, cwd, get_config_directory()) if not call.is_from_script_file]
+
+
+def read_call_folder(tool_name: str, tool_input: dict[str, Any], cwd: str | None) -> str | None:
+    """The folder a shell call runs in: a new terminal tab's `cwd` placed in the session's folder, and none for an
+    existing tab, which may have moved; the folder guard and the reader of its old gaps share this, since the reader
+    once placed a tab's call in the session's folder (review, 2026-12-11)."""
+    tab_folder = tool_input.get(_TAB_FOLDER_KEY)
+    is_terminal = tool_name == TERMINAL_TOOL
+
+    if cwd is None or (is_terminal and tool_input.get(_TAB_KEY)):
+        return None
+    elif is_terminal and isinstance(tab_folder, str) and tab_folder:
+        return join_directory(cwd, tab_folder)
+    else:
+        return cwd
 
 
 def list_written_files(tool_name: str, tool_input: dict[str, Any], cwd: str | None) -> list[str]:

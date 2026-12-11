@@ -10,6 +10,7 @@ action ends it with no answer, so an empty answer, a refused action, or a failed
 
 from __future__ import annotations
 
+import contextlib
 import functools
 import glob
 import json
@@ -17,9 +18,14 @@ import os
 import re
 import subprocess
 import sys
+import time
 from collections.abc import Iterable, Iterator
 from dataclasses import dataclass
 from pathlib import Path
+from typing import TextIO
+
+if sys.platform != "win32":
+    import fcntl
 
 _SCRIPTS = Path(__file__).resolve().parent.parent.parent / "scripts"
 
@@ -34,18 +40,30 @@ from secret_paths import (
 )
 
 PROGRAM = "agy"
-MODEL = "gemini-4-carbon-high"
+# Antigravity names a model with its thinking level, as `agy models` lists them (2026-12-11).
+MODEL_NAME = "gemini-4-carbon"
+EFFORT = "high"
+MODEL = f"{MODEL_NAME}-{EFFORT}"
 AGENT = "outside-reviewer"
 AGENT_FILE = Path(".gemini") / "config" / "agents" / f"{AGENT}.md"
 AGENT_TOOLS_LINE = "tools:"
 AGENT_LIST_ITEM = "- "
 AGENT_REQUIRED_LINES = ('commandExecutionPolicy: "off"', "subagent: false")
 FRONT_MATTER_MARK = "---"
-PRINT_TIMEOUT = "60m"
+PRINT_TIMEOUT_MINUTES = 60
+PRINT_TIMEOUT = f"{PRINT_TIMEOUT_MINUTES}m"
+OUTER_TIMEOUT_SECONDS = (PRINT_TIMEOUT_MINUTES + 2) * 60
+WINDOWS = "win32"
 ENCODING = "utf-8"
 MAXIMUM_ARGUMENT_BYTES = 100 * 1024
 MINIMUM_FIVE_HOUR_PERCENT = 10
 MINIMUM_WEEKLY_PERCENT = 1
+WEEKLY_PERCENT_PER_RUNNING_REVIEW = 3
+SLOT_FOLDER = Path(".gemini") / "outside-review-slots"
+SLOT_COUNT = 2
+SLOT_NAME = "slot-{index}.lock"
+SLOT_TABLE_NAME = "slots.lock"
+SLOT_TIME_FORMAT = "%Y-%m-%d %H:%M"
 SUCCESS = "SUCCESS"
 RESULT_EVENT = "result"
 STEP_EVENT = "step_update"
@@ -69,6 +87,7 @@ MAXIMUM_SCANNED_FILES = 50_000
 EXTRA_DENIED = ("~/.gemini", "~/.codex")
 PERSONAL_FOLDERS = ("~/Desktop", "~/Documents", "~/Downloads", "~/Movies", "~/Music", "~/Pictures")
 UNSCANNED_FOLDERS = ("/", "~", "/tmp", "/private/tmp", "/var", "/private/var")
+FALLBACK_STEP = "use Codex (--reviewer codex) if the user subscribes to it, or use a same-family reviewer if not"
 ALWAYS_DENIED = ("write_file(*)", "read_url(*)", "execute_url(*)", "mcp(*)")
 ABSOLUTE_PATH = re.compile(r"(?<![\w.~])(/[^\s`\"'<>()\[\]{}|,;]+)")
 PATH_TRAILING_MARKS = ".:"
@@ -89,9 +108,12 @@ class ReviewOutcome:
     denied_actions: tuple[str, ...]
     refused_reads: tuple[str, ...]
     returncode: int
+    timed_out: bool = False
 
     def describe_failure(self) -> str:
-        if self.returncode != 0:
+        if self.timed_out:
+            return f"run-review stopped agy after {OUTER_TIMEOUT_SECONDS // 60} minutes"
+        elif self.returncode != 0:
             return f"agy ended with exit {self.returncode}"
         elif not self.status:
             return "agy gave no result"
@@ -103,7 +125,13 @@ class ReviewOutcome:
             return "the answer is empty"
 
     def is_success(self) -> bool:
-        return self.returncode == 0 and self.status == SUCCESS and bool(self.answer.strip()) and not self.denied_actions
+        return (
+            self.returncode == 0
+            and not self.timed_out
+            and self.status == SUCCESS
+            and bool(self.answer.strip())
+            and not self.denied_actions
+        )
 
 
 class GeminiRefusal(Exception):
@@ -175,15 +203,157 @@ def check_argument_size(text: str, label: str) -> None:
         )
 
 
-def check_limits(limits: Limits | None) -> None:
+def find_start_floors(running: int) -> tuple[int, int]:
+    """The five-hour and weekly shares a start needs while `running` reviews already run here: each running review takes
+    its own share out of what remains, and a review cut off by the limit wastes what it already spent (2026-12-11:
+    twelve reviews averaged about 2.5% of the week)."""
+    return (
+        MINIMUM_FIVE_HOUR_PERCENT * (running + 1),
+        MINIMUM_WEEKLY_PERCENT + WEEKLY_PERCENT_PER_RUNNING_REVIEW * running,
+    )
+
+
+def check_limits(limits: Limits | None, running: int = 0) -> None:
+    five_hour_floor, weekly_floor = find_start_floors(running)
+
     if limits is None:
-        raise GeminiRefusal("Gemini's remaining share could not be read (not signed in, or agy is missing); use Codex (--reviewer codex)")
-    elif limits.five_hour_percent < MINIMUM_FIVE_HOUR_PERCENT:
         raise GeminiRefusal(
-            f"Gemini's five-hour share is at {limits.five_hour_percent}% until {limits.five_hour_reset}; use Codex (--reviewer codex)"
+            f"Gemini's remaining share could not be read (not signed in, or agy is missing); {FALLBACK_STEP}",
         )
-    elif limits.weekly_percent < MINIMUM_WEEKLY_PERCENT:
-        raise GeminiRefusal(f"Gemini's weekly share is used up until {limits.weekly_reset}; use Codex (--reviewer codex)")
+    elif limits.five_hour_percent < five_hour_floor:
+        raise GeminiRefusal(
+            f"Gemini's five-hour share is at {limits.five_hour_percent}% until {limits.five_hour_reset}, under the "
+            f"{five_hour_floor}% a start needs (reviews already running here: {running}); {FALLBACK_STEP}"
+        )
+    elif limits.weekly_percent < weekly_floor:
+        raise GeminiRefusal(
+            f"Gemini's weekly share is at {limits.weekly_percent}% until {limits.weekly_reset}, under the "
+            f"{weekly_floor}% a start needs (reviews already running here: {running}); {FALLBACK_STEP}"
+        )
+
+
+@dataclass
+class ReviewSlot:
+    """One of this computer's review slots, held by its open file's lock until the run closes it; the system drops the
+    lock when the run ends in any way, so a run that crashes or is killed frees its slot."""
+
+    handle: TextIO
+    others: tuple[str, ...]
+
+    def list_inherited_descriptors(self) -> tuple[int, ...]:
+        """agy gets the slot's open file too, so the lock lasts as long as the run, also when this script is killed
+        without the chance to stop it; Windows can pass no such file and has no lock."""
+        if sys.platform == WINDOWS:
+            return ()
+        else:
+            return (self.handle.fileno(),)
+
+    def close(self) -> None:
+        """Clear the holder before the lock goes, so a later look never names a finished review."""
+        try:
+            self.handle.seek(0)
+            self.handle.truncate()
+            self.handle.flush()
+        finally:
+            self.handle.close()
+
+
+def take_review_slot(home: Path, topic: str) -> ReviewSlot:
+    """Reviews that start together, as many tabs do at their checkpoints, spend the share at once, so at most
+    SLOT_COUNT run on one computer; the slot is taken before the slow checks, so two starts cannot both pass them.
+    Taking and looking happen under one short table lock, since a look tries each free slot's lock for a moment and
+    would otherwise turn a start away."""
+    folder = home / SLOT_FOLDER
+
+    with _lock_slot_table(folder):
+        return _take_free_slot(folder, topic)
+
+
+def list_running_reviews(home: Path) -> list[str]:
+    """The reviews holding this computer's slots, each as its topic and start time."""
+    folder = home / SLOT_FOLDER
+    holders: list[str] = []
+
+    if folder.is_dir():
+        with _lock_slot_table(folder):
+            for index in range(SLOT_COUNT):
+                path = folder / SLOT_NAME.format(index=index)
+
+                if path.is_file():
+                    with open(path, encoding=ENCODING) as handle:
+                        _note_holder(handle, holders)
+    return holders
+
+
+@contextlib.contextmanager
+def _lock_slot_table(folder: Path) -> Iterator[None]:
+    """Held only while slots are taken or looked at, never for a run, so a waiting start blocks for a moment at most."""
+    folder.mkdir(parents=True, exist_ok=True)
+    with open(folder / SLOT_TABLE_NAME, "a+", encoding=ENCODING) as table:
+        if sys.platform != WINDOWS:
+            fcntl.flock(table.fileno(), fcntl.LOCK_EX)
+        yield
+
+
+def _take_free_slot(folder: Path, topic: str) -> ReviewSlot:
+    taken: TextIO | None = None
+    others: list[str] = []
+
+    try:
+        for index in range(SLOT_COUNT):
+            handle = _open_slot(folder, index)
+
+            if taken is None and _lock_slot(handle):
+                taken = handle
+                _write_holder(handle, topic)
+            else:
+                with handle:
+                    _note_holder(handle, others)
+    except BaseException:
+        if taken is not None:
+            taken.close()
+        raise
+    if taken is None:
+        raise GeminiRefusal(
+            f"{SLOT_COUNT} Gemini reviews already run on this computer ({'; '.join(others)}); wait until one finishes, "
+            "as 'python3 ~/.claude/skills/outside-review/gemini-limits.py --running-only' shows, then start this one "
+            "again instead of using another reviewer"
+        )
+    else:
+        return ReviewSlot(taken, tuple(others))
+
+
+def _open_slot(folder: Path, index: int) -> TextIO:
+    """The slot file is only ever appended to or rewritten whole by its holder, so opening it never clears it."""
+    return open(folder / SLOT_NAME.format(index=index), "a+", encoding=ENCODING)
+
+
+def _lock_slot(handle: TextIO) -> bool:
+    """Windows has no such lock, so every run there gets a slot and nothing limits how many run at once."""
+    if sys.platform == WINDOWS:
+        return True
+    else:
+        try:
+            fcntl.flock(handle.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            return False
+        else:
+            return True
+
+
+def _note_holder(handle: TextIO, holders: list[str]) -> None:
+    """Add the slot's holder when another run has it locked; a free slot's lock lasts only until the caller closes the
+    file, and the table lock keeps that moment from turning a start away."""
+    if not _lock_slot(handle):
+        handle.seek(0)
+        holders.append(handle.read().strip() or "a review whose start is not recorded yet")
+
+
+def _write_holder(handle: TextIO, topic: str) -> None:
+    handle.seek(0)
+    handle.truncate()
+    handle.write(f"{topic} since {time.strftime(SLOT_TIME_FORMAT)}")
+    handle.flush()
 
 
 def check_reviewer_agent(home: Path) -> None:
@@ -192,9 +362,11 @@ def check_reviewer_agent(home: Path) -> None:
     agent = home / AGENT_FILE
 
     if agent.is_symlink() or not agent.is_file():
-        raise GeminiRefusal(f"the read-only reviewer agent {agent} is not installed; run install.py --apply or use Codex")
+        raise GeminiRefusal(
+            f"the read-only reviewer agent {agent} is not installed; run install.py --apply, or else {FALLBACK_STEP}",
+        )
     elif not _is_read_only_agent(agent.read_text(encoding=ENCODING)):
-        raise GeminiRefusal(f"{agent} allows more than reading files; run install.py --apply or use Codex")
+        raise GeminiRefusal(f"{agent} allows more than reading files; run install.py --apply, or else {FALLBACK_STEP}")
 
 
 def read_limits() -> Limits | None:
@@ -230,7 +402,7 @@ def parse_limits(text: str) -> Limits | None:
         return None
 
 
-def read_outcome(stream: Iterable[str], returncode: int) -> ReviewOutcome:
+def read_outcome(stream: Iterable[str], returncode: int, timed_out: bool = False) -> ReviewOutcome:
     """The answer is the final result event's response; reads that failed are tool steps that ended in an error."""
     result: dict[str, object] = {}
     failed_reads: list[str] = []
@@ -249,6 +421,7 @@ def read_outcome(stream: Iterable[str], returncode: int) -> ReviewOutcome:
         tuple(_describe_denied(result.get("denied_actions"))),
         tuple(failed_reads),
         returncode,
+        timed_out,
     )
 
 
