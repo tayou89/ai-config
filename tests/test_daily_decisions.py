@@ -3,8 +3,10 @@
 
 from __future__ import annotations
 
+import contextlib
 import datetime
 import importlib.util
+import io
 import json
 import os
 import subprocess
@@ -15,6 +17,8 @@ import unittest
 from pathlib import Path
 from types import ModuleType
 from typing import Any
+
+from mail_web_app_double import FakeWebApp, allow_local_web_app
 
 REPOSITORY_ROOT = Path(__file__).resolve().parent.parent
 SCRIPTS_DIRECTORY = REPOSITORY_ROOT / "scripts"
@@ -30,6 +34,8 @@ EXIT_SUCCESS = 0
 EXIT_NOTHING = 10
 EXIT_RECORD_FAILURE = 2
 EXIT_LEASE_HELD = 3
+EXIT_MAIL_NOT_SET_UP = 4
+EXIT_SUMMARY_REJECTED = 5
 ITEMS = "items"
 KIND = "kind"
 LEAD = "lead"
@@ -48,7 +54,9 @@ def load_module() -> ModuleType:
     return module
 
 
-class DailyDecisionsTest(unittest.TestCase):
+class DailyDecisionsCase(unittest.TestCase):
+    """The notes and state folders of one test, and the tool runs the tests share."""
+
     def setUp(self) -> None:
         self.folder = tempfile.TemporaryDirectory()
         self.root = Path(self.folder.name)
@@ -121,6 +129,8 @@ class DailyDecisionsTest(unittest.TestCase):
     def leads(self, listing: dict[str, Any]) -> list[str]:
         return [item[LEAD] for item in listing[ITEMS]]
 
+
+class DailyDecisionsTest(DailyDecisionsCase):
     def test_first_run_lists_only_recent_items_and_mark_empties_the_list(self) -> None:
         self.write("p/old.md", "## 먼저 정한 것\n\n- **옛 결정**: 오래됨\n", OLD_SECONDS)
         self.write("p/new.md", NEW_DECISION)
@@ -462,6 +472,146 @@ class DailyDecisionsTest(unittest.TestCase):
 
         self.assertEqual(module._drop_old_excerpt(old, oldest_kept).excerpt, "")
         self.assertEqual(module._drop_old_excerpt(recent, oldest_kept).excerpt, "새 발췌")
+
+
+class MorningMailTest(DailyDecisionsCase):
+    """The mail steps of the morning report: the precheck's no-decisions mail and the run's summary mail."""
+
+    def setUp(self) -> None:
+        super().setUp()
+        self.module = load_module()
+        self.mail = sys.modules["decision_mail"]
+        self.note = f"{TODAY_TEXT}.md"
+
+    def write_key(self, address: str) -> None:
+        self.state.mkdir(parents=True, exist_ok=True)
+        (self.state / self.mail.SECRET_FILE_NAME).write_text(
+            json.dumps({"webhook_secret": address, "secret": "s" * 43}),
+            encoding=ENCODING,
+        )
+
+    def write_summary(
+        self,
+        name: str = "run-1",
+        project: str = "p",
+        note: str | None = None,
+        state: Path | None = None,
+    ) -> str:
+        summary = (state or self.state) / "runs" / f"{name}.mail.json"
+        entry = {"project": project, "items": [1], "title": "새 결정", "decided_for_you": True, "first_look": None}
+
+        summary.write_text(json.dumps({"note": note or self.note, "decisions": [entry]}), encoding=ENCODING)
+        return str(summary)
+
+    def start_web_app(self) -> FakeWebApp:
+        app = FakeWebApp()
+
+        self.addCleanup(app.close)
+        allow_local_web_app(self, self.mail)
+        self.mail.enroll_secret(self.state, app.address)
+        return app
+
+    def run_in_process(self, *arguments: str) -> int:
+        with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
+            exit_code: int = self.module.main([*arguments, "--notes", str(self.notes), "--state-dir", str(self.state)])
+
+        return exit_code
+
+    def test_precheck_without_mail_setup_skips_and_sends_nothing(self) -> None:
+        self.report("run-1")
+
+        self.assertEqual(self.run_tool("precheck").returncode, EXIT_NOTHING)
+        self.assertEqual(self.pending()["recent_mails"], [])
+
+    def test_precheck_opens_the_run_when_the_no_decisions_mail_fails(self) -> None:
+        self.report("run-1")
+        self.write_key("https://example.com/macros/s/x/exec")
+
+        self.assertEqual(self.run_tool("precheck").returncode, EXIT_SUCCESS)
+        self.assertEqual(self.pending()["recent_mails"][-1]["result"], "failed: not-web-app-address")
+
+    def test_precheck_sends_one_no_decisions_mail_a_day(self) -> None:
+        self.report("run-1")
+        app = self.start_web_app()
+
+        self.assertEqual(self.run_in_process("precheck"), EXIT_NOTHING)
+        self.assertEqual(self.run_in_process("precheck"), EXIT_NOTHING)
+        self.assertEqual([request["action"] for request in app.requests], ["enroll", "send"])
+        self.assertTrue(app.requests[-1]["subject"].endswith("새 결정 없음"))
+
+    def test_report_mail_needs_files_of_this_run_and_a_matching_summary(self) -> None:
+        """A state folder of its own, since the default one, which the tests share with the tool, mails only the
+        default notes."""
+        trial = self.root / "trial"
+        saved = str(trial / "runs" / "run-1.json")
+        outside = self.root / "summary.json"
+
+        self.write("p/new.md", NEW_DECISION)
+        self.assertEqual(self.run_tool("pending", "--save", saved, state=trial).returncode, EXIT_SUCCESS)
+        self.write(f"daily-decisions/{self.note}", "# 아침 결정 보고\n")
+        outside.write_text("{}", encoding=ENCODING)
+        cases = [
+            (["--summary", str(outside), "--saved", saved], EXIT_SUMMARY_REJECTED),
+            (
+                ["--summary", self.write_summary("other", project="q", state=trial), "--saved", saved],
+                EXIT_SUMMARY_REJECTED,
+            ),
+            (
+                ["--summary", self.write_summary("missing", note="2026-01-01.md", state=trial), "--saved", saved],
+                EXIT_SUMMARY_REJECTED,
+            ),
+            (["--summary", self.write_summary(state=trial), "--saved", saved], EXIT_MAIL_NOT_SET_UP),
+        ]
+        for arguments, expected in cases:
+            with self.subTest(arguments=arguments):
+                self.assertEqual(self.run_tool("mail", "report", *arguments, state=trial).returncode, expected)
+
+    def test_the_default_state_folder_mails_only_the_default_notes(self) -> None:
+        self.write("p/new.md", NEW_DECISION)
+        self.pending("run-1")
+        self.write(f"daily-decisions/{self.note}", "# 아침 결정 보고\n")
+        result = self.run_tool("mail", "report", "--summary", self.write_summary(), "--saved", self.run_file("run-1"))
+
+        self.assertEqual(result.returncode, EXIT_SUMMARY_REJECTED)
+        self.assertIn("mails only notes from", result.stderr)
+
+    def test_mail_setup_refuses_an_address_off_the_web_app_without_the_retry_hint(self) -> None:
+        result = subprocess.run(
+            [sys.executable, str(SCRIPT), "mail-setup", "--notes", str(self.notes), "--state-dir", str(self.state)],
+            input="https://example.com/macros/s/x/exec\n",
+            capture_output=True,
+            text=True,
+            encoding=ENCODING,
+            check=False,
+        )
+
+        self.assertEqual(result.returncode, EXIT_RECORD_FAILURE)
+        self.assertIn("MailSetupError", result.stderr)
+        self.assertNotIn("secret_sha256", result.stderr)
+
+    def test_report_mail_goes_out_with_titles_only_where_the_settings_allow(self) -> None:
+        self.write("p/new.md", NEW_DECISION)
+        self.pending("run-1")
+        self.write(f"daily-decisions/{self.note}", "# 아침 결정 보고\n")
+        self.write(
+            "daily-decisions/mail-settings.json", json.dumps({"projects": {"p": {"name": "피", "detail": "titles"}}})
+        )
+        app = self.start_web_app()
+        arguments = ["--summary", self.write_summary(), "--saved", self.run_file("run-1")]
+
+        self.assertEqual(self.run_in_process("mail", "report", *arguments), EXIT_SUCCESS)
+        self.assertIn("- 새 결정", app.requests[-1]["body"])
+        self.assertEqual(self.pending()["recent_mails"][-1]["kind"], "report")
+
+
+class BriefTest(unittest.TestCase):
+    def test_the_brief_never_closes_its_own_terminal(self) -> None:
+        """A run that closed its terminal ended before Orca saw it finish, so Orca marked a delivered report failed."""
+        brief = (SCRIPTS_DIRECTORY / "daily-decisions-brief.md").read_text(encoding=ENCODING).lower()
+
+        self.assertNotIn("close the terminal", brief)
+        self.assertNotIn("orca terminal close", brief)
+        self.assertIn("leave this terminal open", brief)
 
 
 if __name__ == "__main__":
