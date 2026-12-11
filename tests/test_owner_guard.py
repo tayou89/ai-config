@@ -9,42 +9,81 @@ it holds uncommitted changes.
 
 from __future__ import annotations
 
+import functools
 import json
 import os
 import shlex
 import subprocess
+import sys
 import unittest
+from pathlib import Path
 
 from owner_world import (
     ASK,
+    BACKGROUND_PROGRAM,
     COMMIT_MESSAGE,
     DENY,
     FOLDER_OWNER_COMMAND,
     FOURTH,
     GAPS_EXIT,
     GAPS_FILE_NAME,
+    IDLE_SHELL,
     OTHER,
     OWNER,
     PASS,
     POST_TOOL_USE,
     SESSION_START,
     SESSION_WRITES_COMMAND,
+    SHOWS_SHELL_HANDLES,
     TERMINAL,
     THIRD,
+    WORKING_PROGRAM,
     OwnerWorld,
     Session,
     ended_process_start,
+    terminal_row,
+    working_process,
 )
-from workflow_world import BASE, ENCODING
+from workflow_world import BASE, ENCODING, SCRIPTS_DIRECTORY
 
 NESTED_SHELLS = 14
+# A terminal whose only process is an idle shell is seen and closed without a question where the shell's environment
+# shows its handle; macOS hides it, so there the terminal cannot be seen and is asked about (Mac probe, 2026-12-11).
+IDLE_SHELL_DECISION = PASS if SHOWS_SHELL_HANDLES else ASK
 PENDING_TAKE_NOTE = "was asked to take the folder"
 PENDING_GUESSED_NOTE = "was asked to run where it may write in this folder"
 GUESSED_WRITE_NOTE = "named this folder and may have written in it"
 LEFT_FILE = "left.txt"
+RESUMED_SESSION = "3f2b9c1e-0d4a-4b7e-9f10-2a3b4c5d6e7f"
+OTHER_CALL = "call-other"
+SETTLED_GAPS_FILE_NAME = "claude-owner-gaps-settled.jsonl"
+POST_TOOL_USE_FAILURE = "PostToolUseFailure"
+REJECT = {"decision": "reject", "source": "user_abort", "reasonCode": "unknown"}
+ACCEPT = {"decision": "accept", "source": "user_temporary", "grantScope": "once"}
 ACCEPT_GAPS_COMMAND = f"python3 ~/.claude/scripts/claude-commit.py --accept-gaps 'Fix: x' {LEFT_FILE}"
 LONG_NAME_PROGRAM = "import json\nprint(" + "1" * 300 + " / 60)\n"
 LONG_PATH_PROGRAM = "".join(f"print({'2' * 150} / 3)\n" for _ in range(8))
+
+
+def write_result_line(transcript: Path, call_id: str, decision: dict[str, str]) -> None:
+    """The line Claude Code writes for a call's result, with how its permission step ended."""
+    entry = {
+        "type": "user",
+        "message": {"role": "user", "content": [{"type": "tool_result", "tool_use_id": call_id, "content": ""}]},
+        "permissionDecision": decision,
+    }
+
+    with transcript.open("a", encoding=ENCODING) as stream:
+        stream.write(json.dumps(entry) + "\n")
+
+
+def write_call_line(transcript: Path, call_id: str, command: str, cwd: Path) -> None:
+    """The line Claude Code writes for a shell call the session made, with the folder it worked in."""
+    part = {"type": "tool_use", "id": call_id, "name": "Bash", "input": {"command": command}}
+    entry = {"type": "assistant", "cwd": str(cwd), "message": {"role": "assistant", "content": [part]}}
+
+    with transcript.open("a", encoding=ENCODING) as stream:
+        stream.write(json.dumps(entry) + "\n")
 
 
 def nest(command: str) -> str:
@@ -167,6 +206,342 @@ class OwnerGuardTest(unittest.TestCase):
         self.assertEqual(self.world.decide(OTHER, "mcp__terminal__run_in_terminal", tool_input, self.world.root), DENY)
         self.assertEqual(self.world.decide(OTHER, "mcp__terminal__run_in_terminal", reading, self.world.root), PASS)
         self.assertEqual(self.world.decide(OWNER, "mcp__terminal__run_in_terminal", tool_input, self.world.root), PASS)
+
+    def test_orca_calls_that_write_no_folder_pass_a_folder_another_session_owns(self) -> None:
+        """Orca's message, terminal, and folder listing calls write no file in the folder they name, a message whose
+        text names a folder with uncommitted changes included (2026-12-06 22:11), and a terminal that only reopens a
+        conversation leaves its writes to that session's own guard (decision 2026-12-06)."""
+        folder = f"path:{self.worktree}"
+        commands = [
+            f"orca terminal create --worktree '{folder}' --command \"claude --resume {RESUMED_SESSION} 'go on'\" --json",
+            f"orca orchestration send --to term_x --subject s --body 'see {self.worktree}/a.md'",
+            f"orca orchestration send --to term_x --subject s --body '{self.worktree} 폴더에 바뀐 파일이 있습니다'",
+            f"orca worktree show --worktree '{folder}' --json",
+        ]
+
+        self.world.write(self.worktree, LEFT_FILE, "left behind\n")
+
+        for command in commands:
+            with self.subTest(command=command):
+                self.assertEqual(self.world.bash(OTHER, command, self.world.root), PASS)
+        self.assertEqual(self.world.read_owner_cli(self.worktree), OWNER.cli)
+
+    def test_a_brief_naming_another_sessions_folder_is_not_a_use_of_it(self) -> None:
+        """A new agent's prompt and a worktree's comment are text Orca passes on, and a launch given --worktree starts
+        its agent only there, so a brief naming a folder another session owns passes, while starting an agent in that
+        folder, by --worktree or from inside it, stays refused (2026-12-11, cases from two project masters; a body
+        quoting a review command stalled two sends for two hours the same day)."""
+        elsewhere = f"path:{self.world.root}"
+        brief = f"read {self.worktree}/a.md"
+        review = (
+            f"python3 ~/.claude/skills/outside-review/run-review.py --brief {self.worktree}/b.md --root {self.worktree}"
+        )
+        passing = [
+            f"orca agent launch --agent claude --worktree '{elsewhere}' --surface terminal --prompt '{brief}'",
+            f"orca worktree create --name n --agent claude --surface terminal --prompt '{brief}' --comment '{brief}'",
+            f"orca orchestration send --to term_x --subject '{brief}' --body \"$(cat notes.md)\"",
+            f"orca orchestration send --to term_x --subject s --body 'run {review} then reply'",
+        ]
+        relative = os.path.relpath(self.worktree, self.world.root)
+        refused = [
+            (f"orca agent launch --agent claude --worktree 'path:{self.worktree}' --prompt p", self.world.root),
+            (f"orca agent launch --agent claude --worktree 'id:repo::{self.worktree}' --prompt p", self.world.root),
+            (f"orca agent launch --agent claude --worktree 'path:{relative}' --prompt p", self.world.root),
+            ("orca agent launch --agent claude --worktree name:task-a --prompt p", self.world.root),
+            ("orca agent launch --agent claude --prompt p", self.worktree),
+            ("orca agent launch --agent claude --worktree current --prompt p", self.worktree),
+            ("orca agent launch --agent claude --worktree active --prompt p", self.worktree),
+            (f"orca agent launch --agent claude --worktree '{elsewhere}' --worktree current --prompt p", self.worktree),
+        ]
+
+        self.world.show_workspace_folder("name:task-a", self.worktree)
+        self.world.write(self.worktree, LEFT_FILE, "left behind\n")
+
+        for command in passing:
+            with self.subTest(command=command):
+                self.assertEqual(self.world.bash(OTHER, command, self.world.root), PASS)
+        for command, cwd in refused:
+            with self.subTest(command=command, cwd=cwd):
+                self.assertEqual(self.world.bash(OTHER, command, cwd), DENY)
+        self.assertEqual(self.world.read_owner_cli(self.worktree), OWNER.cli)
+
+    def test_a_launch_whose_folder_cannot_be_read_is_asked(self) -> None:
+        """A workspace named by a word known only when the line runs, a selector Orca cannot place, or a launch that
+        variables send to another computer or workspace may start the agent in another session's folder, so the user
+        is asked (review, 2026-12-11)."""
+        commands = [
+            'orca agent launch --agent claude --worktree "$W" --prompt p',
+            "orca agent launch --agent claude --worktree name:unknown --prompt p",
+            "ORCA_ENVIRONMENT=mac orca agent launch --agent claude --prompt p",
+            "ORCA_WORKTREE_ID=other orca agent launch --agent claude --worktree current --prompt p",
+        ]
+
+        for command in commands:
+            with self.subTest(command=command):
+                self.assertEqual(self.world.bash(OTHER, command, self.world.root), ASK)
+
+    def terminal(self, name: str) -> str:
+        """A terminal handle no other test's world uses, since the guard reads the handles of every process here."""
+        return f"term_{name}_{self.world.root.name}"
+
+    def test_closing_terminals_where_a_program_works_asks_others(self) -> None:
+        """A terminal in which, or in whose folder, a program is at work, such as a dev server or a session, is asked
+        about whether the call names its folder, its handle, or neither, when Orca closes the active pane of the
+        workspace it runs in, which may be any of its terminals; the folder's own session closes its terminals as
+        before (review, 2026-12-07)."""
+        dev = self.terminal("dev")
+        commands = [
+            f"orca terminal close --worktree 'path:{self.worktree}' --all",
+            f"orca terminal stop --worktree 'path:{self.worktree}'",
+            f"orca terminal close --terminal {dev} --tab",
+            f"cd {self.worktree} && orca terminal close",
+            f"cd {self.worktree} && orca terminal close --worktree current --all",
+        ]
+
+        self.world.show_terminals([terminal_row(dev, self.worktree)])
+        with working_process(WORKING_PROGRAM, self.worktree, dev):
+            for command in commands:
+                with self.subTest(command=command):
+                    self.assertEqual(self.world.bash(OTHER, command, self.world.root), ASK)
+                    self.assertEqual(self.world.bash(OWNER, command, self.world.root), PASS)
+
+    def test_closing_a_terminal_that_shows_only_an_idle_shell_passes(self) -> None:
+        """A tab whose program ended leaves its shell waiting with nothing under it, so closing it stops nothing; on macOS,
+        which hides the shell's handle, the tab cannot be seen and is asked about."""
+        lost = self.terminal("lost")
+        command = f"orca terminal close --worktree 'path:{self.worktree}' --all"
+
+        self.world.show_terminals([terminal_row(lost, self.worktree)])
+        with working_process(IDLE_SHELL, self.worktree, lost):
+            self.assertEqual(self.world.bash(OTHER, command, self.world.root), IDLE_SHELL_DECISION)
+
+    def test_a_terminal_whose_pane_is_gone_while_its_program_runs_is_asked_about(self) -> None:
+        """Orca lists a terminal as orphaned when its pane is gone while its process still runs, as after its window
+        restarts, and closing the workspace's terminals ends it too (review, 2026-12-07: such a terminal was skipped)."""
+        dev = self.terminal("dev")
+        commands = [
+            f"orca terminal close --worktree 'path:{self.worktree}' --all",
+            f"orca terminal close --terminal {dev}",
+        ]
+
+        self.world.show_terminals([terminal_row(dev, self.worktree, orphaned=True)])
+        with working_process(WORKING_PROGRAM, self.world.root, dev):
+            for command in commands:
+                with self.subTest(command=command):
+                    self.assertEqual(self.world.bash(OTHER, command, self.world.root), ASK)
+        with working_process(IDLE_SHELL, self.world.root, dev):
+            self.assertEqual(self.world.bash(OTHER, commands[0], self.world.root), IDLE_SHELL_DECISION)
+
+    def test_a_program_that_works_outside_its_terminals_folder_is_still_seen(self) -> None:
+        """A terminal's programs hold its handle wherever they work, as a server started after `cd /tmp` does (review,
+        2026-12-07: such a server was closed without a question)."""
+        dev = self.terminal("dev")
+        command = f"orca terminal close --terminal {dev}"
+
+        self.world.show_terminals([terminal_row(dev, self.worktree)])
+        with working_process(WORKING_PROGRAM, self.world.root, dev):
+            self.assertEqual(self.world.bash(OTHER, command, self.world.root), ASK)
+        with working_process(IDLE_SHELL, self.world.root, dev):
+            self.assertEqual(self.world.bash(OTHER, command, self.world.root), IDLE_SHELL_DECISION)
+
+    def test_a_terminal_whose_programs_cannot_be_seen_is_asked_about(self) -> None:
+        """A terminal on another computer, and one Orca holds a process for while no process here holds its handle,
+        cannot be seen; one Orca holds no process for has nothing to stop (review, 2026-12-07)."""
+        gone = self.terminal("gone")
+        command = f"orca terminal close --terminal {gone}"
+        cases = [
+            (terminal_row(gone, self.worktree), ASK),
+            (terminal_row(gone, self.worktree, host="ssh-laptop"), ASK),
+            (terminal_row(gone, self.worktree, connected=False), PASS),
+        ]
+
+        for row, expected in cases:
+            with self.subTest(row=row):
+                self.world.show_terminals([row])
+                self.assertEqual(self.world.bash(OTHER, command, self.world.root), expected)
+
+    def test_a_parent_closes_its_childs_tab_without_asking_only_while_the_child_waits(self) -> None:
+        """The session whose brief names the caller as its starter is the caller's to close while its Claude Code
+        process waits between turns and nothing it started still runs; in the middle of a turn, with a program it left
+        in the background, or when its state cannot be read, the caller asks, and so does another session (reviews,
+        2026-12-07: a child at work, and a waiting child's background program, were closed without a question)."""
+        child_terminal = self.terminal("child")
+        command = f"orca terminal close --terminal {child_terminal}"
+
+        self.world.show_terminals([terminal_row(child_terminal, self.worktree, agent="claude")])
+        self.world.write_brief(OWNER, OTHER)
+        with working_process(WORKING_PROGRAM, self.worktree, child_terminal) as child:
+            self.assertEqual(self.world.bash(OTHER, command, self.world.root), ASK)
+            running = self.world.write_running_session(OWNER.cli, "idle", child.pid)
+            self.assertEqual(self.world.bash(OTHER, command, self.world.root), PASS)
+            self.assertEqual(self.world.bash(THIRD, command, self.world.root), ASK)
+            self.world.write_running_session(OWNER.cli, "busy", child.pid)
+            self.assertEqual(self.world.bash(OTHER, command, self.world.root), ASK)
+            running.write_text("{not json", encoding=ENCODING)
+            self.assertEqual(self.world.bash(OTHER, command, self.world.root), ASK)
+        with working_process(BACKGROUND_PROGRAM, self.worktree, child_terminal) as child:
+            self.world.write_running_session(OWNER.cli, "idle", child.pid)
+            self.assertEqual(self.world.bash(OTHER, command, self.world.root), ASK)
+
+    def test_closing_the_callers_own_terminal_passes(self) -> None:
+        """Closing the caller's own terminal by its handle, or with no handle when it is the only one where the call
+        runs, ends only the caller."""
+        own = self.terminal("self")
+        dev = self.terminal("dev")
+
+        self.world.show_terminals([terminal_row(own, self.worktree)])
+        self.world.terminal_handle = own
+        with working_process(WORKING_PROGRAM, self.worktree, own):
+            self.assertEqual(self.world.bash(OTHER, f"orca terminal close --terminal {own}", self.world.root), PASS)
+            self.assertEqual(self.world.bash(OTHER, "orca terminal close", self.worktree), PASS)
+            rows = [terminal_row(own, self.worktree), terminal_row(dev, self.worktree)]
+
+            self.world.show_terminals(rows)
+            self.assertEqual(self.world.bash(OTHER, "orca terminal close", self.worktree), ASK)
+
+    def test_closing_terminals_orca_cannot_list_asks(self) -> None:
+        """Not knowing what a close would stop must not read as harmless: Orca not running, a call on another
+        computer, a list Orca cut short, a command word known only when the line runs, or no workspace where it runs."""
+        idle = self.terminal("idle")
+        commands = [
+            f"orca terminal close --terminal {idle}",
+            "orca terminal close --worktree 'name:task-a' --all",
+            f"orca terminal close --environment mac --terminal {idle}",
+        ]
+        closing_all = f"orca terminal close --worktree 'path:{self.worktree}' --all"
+
+        self.world.break_orca()
+        for command in commands:
+            with self.subTest(command=command):
+                self.assertEqual(self.world.bash(OTHER, command, self.world.root), ASK)
+        self.world.show_terminals([terminal_row(idle, self.worktree)], truncated=True)
+        self.assertEqual(self.world.bash(OWNER, closing_all, self.world.root), ASK)
+        self.world.show_terminals([terminal_row(idle, self.worktree)])
+        for command in (f'orca terminal "$(cat verb.txt)" --terminal {idle}', "orca terminal close"):
+            with self.subTest(command=command):
+                self.assertEqual(self.world.bash(OWNER, command, self.world.root), ASK)
+
+    def test_reopening_a_conversation_runs_it_only_once(self) -> None:
+        """A conversation whose process still runs is refused, since it would run in two places; one whose state
+        cannot be read, recorded where process ids differ from here, named on a running program's command line, or
+        opening on another computer, is asked about; one that ended reopens without a question (decision 2026-12-07:
+        "그리고 작업탭은 당연히 자동으로 열어야지 왜 확인창이 필요한거지?"; review, 2026-12-07)."""
+        reopen = f"orca terminal create --worktree 'path:{self.worktree}' --command \"claude --resume {RESUMED_SESSION} 'go on'\""
+        remote = f"orca terminal create --environment mac --command \"claude --resume {RESUMED_SESSION} 'go on'\""
+        holder = [sys.executable, "-c", "import time; time.sleep(60)", "--resume", RESUMED_SESSION]
+        ended = subprocess.Popen(["true"])
+
+        ended.wait()
+        self.assertEqual(self.world.bash(OTHER, reopen, self.world.root), PASS)
+        left = self.world.write_running_session(RESUMED_SESSION, "idle", ended.pid)
+        self.assertEqual(self.world.bash(OTHER, reopen, self.world.root), PASS)
+        left.unlink()
+        running = self.world.write_running_session(RESUMED_SESSION, "idle")
+        self.assertEqual(self.world.bash(OTHER, reopen, self.world.root), DENY)
+        running.write_text("{not json", encoding=ENCODING)
+        self.assertEqual(self.world.bash(OTHER, reopen, self.world.root), ASK)
+        running.unlink()
+        self.assertEqual(self.world.bash(OTHER, remote, self.world.root), ASK)
+        foreign = self.world.write_running_session(RESUMED_SESSION, "busy", ended.pid, pid_domain="linux:other:pid:[1]")
+        self.assertEqual(self.world.bash(OTHER, reopen, self.world.root), ASK)
+        foreign.unlink()
+        with working_process(holder, self.world.root):
+            self.assertEqual(self.world.bash(OTHER, reopen, self.world.root), ASK)
+        self.world.show_workspace_host(self.worktree, "ssh-laptop")
+        self.assertEqual(self.world.bash(OTHER, reopen, self.world.root), ASK)
+
+    def test_orca_calls_that_run_other_programs_in_the_folder_are_still_judged(self) -> None:
+        folder = f"path:{self.worktree}"
+        commands = [
+            f"orca terminal create --worktree '{folder}' --command 'rm -rf src'",
+            f"orca terminal create --worktree '{folder}' --title t --keep-open --json",
+            f"orca terminal create --worktree '{folder}' --command \"claude --settings s.json -p 'brief'\"",
+            f"orca terminal create --worktree '{folder}' --command \"claude 'x' > {self.worktree}/out.txt\"",
+            f"orca terminal create --worktree '{folder}' --command \"claude 'x'; rm {self.worktree}/a\"",
+            f"orca worktree rm --worktree '{folder}'",
+        ]
+
+        for command in commands:
+            with self.subTest(command=command):
+                self.assertEqual(self.world.bash(OTHER, command, self.world.root), DENY)
+
+    def test_trashing_caches_in_another_sessions_folder_passes(self) -> None:
+        """Caches that tools make again change nothing a session keeps, so moving them to the Trash is not a use of
+        the folder (decision 2026-12-06: "그런건 알아서 하면되는거 아닌가?"); deleting them for good stays judged, since
+        that decision answered a dialog about the Trash (review, 2026-12-07)."""
+        (self.worktree / "pkg" / "__pycache__").mkdir(parents=True)
+        (self.worktree / ".DS_Store").write_text("x", encoding=ENCODING)
+        commands = [
+            f"trash {self.worktree}/pkg/__pycache__",
+            f"gio trash {self.worktree}/pkg/__pycache__ {self.worktree}/.DS_Store",
+            f"trash-put -- {self.worktree}/.pytest_cache",
+            f"cd {self.worktree} && trash-put -rv pkg/__pycache__",
+        ]
+        deleting = [f"rm -rf {self.worktree}/pkg/__pycache__", f"cd {self.worktree} && rm -rf pkg/__pycache__"]
+
+        for command in commands:
+            with self.subTest(command=command):
+                self.assertEqual(self.world.bash(OTHER, command, self.world.root), PASS)
+        for command in deleting:
+            with self.subTest(command=command):
+                self.assertEqual(self.world.bash(OTHER, command, self.world.root), DENY)
+        self.assertEqual(self.world.read_owner_cli(self.worktree), OWNER.cli)
+
+    def test_removing_anything_besides_caches_is_still_judged(self) -> None:
+        """A file the folder keeps, a cache Git tracks, reached through a link or with its deletion already staged
+        (review, 2026-12-11), a link named like a cache or one inside a cache followed by `..`, a call that writes more than caches or picks where the Trash is, or one whose paths only the shell's
+        expansion decides stays the owner's."""
+        kept = self.worktree / "kept" / "__pycache__"
+        staged = self.worktree / "staged" / "__pycache__"
+        link = self.worktree / "link"
+        cache = self.worktree / "pkg" / "__pycache__"
+
+        kept.mkdir(parents=True)
+        staged.mkdir(parents=True)
+        (kept / "keep.pyc").write_text("x", encoding=ENCODING)
+        (staged / "keep.pyc").write_text("x", encoding=ENCODING)
+        self.world.git(self.worktree, "add", "kept/__pycache__/keep.pyc", "staged/__pycache__/keep.pyc")
+        self.world.git(self.worktree, "commit", "-q", "-m", "Chore: keep two cache files")
+        self.world.git(self.worktree, "rm", "-q", "--cached", "staged/__pycache__/keep.pyc")
+        (self.worktree / "alias").symlink_to(self.worktree / "kept")
+        (self.worktree / "src" / "deep").mkdir(parents=True)
+        link.mkdir()
+        (link / "__pycache__").symlink_to(self.worktree / "src")
+        cache.mkdir(parents=True)
+        (cache / "out").symlink_to(self.worktree / "src" / "deep")
+        commands = [
+            f"rm {self.worktree}/.env",
+            f"trash-put {self.worktree}/__pycache__/../src",
+            f"trash {self.worktree}/kept/__pycache__",
+            f"trash {self.worktree}/alias/__pycache__",
+            f"trash {staged}",
+            f"trash-put {self.worktree}/link/__pycache__/",
+            f"trash-put {cache}/out/..",
+            f"trash-put {self.worktree}/__pycache__ > {self.worktree}/out.txt",
+            f"gio trash --empty {self.worktree}/__pycache__",
+            f"trash-put --trash-dir {self.worktree}/src {self.worktree}/__pycache__",
+            f"trash-put --trash-dir={self.worktree}/src {self.worktree}/__pycache__",
+            f"cd {self.worktree} && trash-put */__pycache__",
+        ]
+
+        for command in commands:
+            with self.subTest(command=command):
+                self.assertEqual(self.world.bash(OTHER, command, self.world.root), DENY)
+
+    def test_the_cleanup_tool_is_not_asked_about_a_folder_whose_owner_left(self) -> None:
+        """The cleanup tool removes a worktree only once its branch is merged and nothing in it is unsaved or in use, so
+        the guard leaves a left folder to its checks; an open session's folder and a task given up stay the guard's
+        (decision 2026-12-06)."""
+        cleanup = f"python3 {SCRIPTS_DIRECTORY / 'worktree-cleanup.py'}"
+
+        self.world.write(self.worktree, LEFT_FILE, "left behind\n")
+        self.assertEqual(self.world.bash(OTHER, f"{cleanup} {self.worktree}", self.world.root), DENY)
+        self.world.archive(OWNER)
+        for command in (f"{cleanup} {self.worktree}", f"{cleanup} {self.worktree} --check"):
+            with self.subTest(command=command):
+                self.assertEqual(self.world.bash(OTHER, command, self.world.root), PASS)
+        self.assertNotEqual(self.world.bash(OTHER, f"{cleanup} {self.worktree} --abandoned", self.world.root), PASS)
+        self.assertEqual(self.world.read_owner_cli(self.worktree), OWNER.cli)
 
     def test_a_command_the_guard_cannot_follow_is_refused(self) -> None:
         cases = [
@@ -412,14 +787,175 @@ class OwnerClaimTest(unittest.TestCase):
     def test_a_program_naming_a_folder_whose_owner_left_changes_asks_without_taking_it(self) -> None:
         command = f"python3 -c \"open('{self.worktree}/x.txt', 'w').write('x')\""
         gaps = self.world.git_directory(self.worktree) / GAPS_FILE_NAME
+        write_file = functools.partial(self.world.write, self.worktree, "x.txt", "x")
+
+        self.world.write_owner(self.worktree, OWNER)
+        self.world.archive(OWNER)
+        self.world.write(self.worktree, LEFT_FILE, "left behind\n")
+        self.assertEqual(self.world.bash(OTHER, command, self.world.root, write_file), ASK)
+        self.assertEqual(self.world.read_owner_cli(self.worktree), OWNER.cli)
+        self.assertIn(GUESSED_WRITE_NOTE, gaps.read_text(encoding=ENCODING))
+        self.assertNotIn(PENDING_GUESSED_NOTE, gaps.read_text(encoding=ENCODING))
+
+    def test_an_approved_program_that_may_go_on_writing_still_leaves_a_gap(self) -> None:
+        """A call in the background or in another terminal may write after its step, so a folder unchanged at that
+        step proves nothing about it (review, 2026-12-07)."""
+        reading = f"python3 -c \"print(open('{self.worktree}/left.txt').read())\""
+        tool_input = {"command": reading}
+        gaps = self.world.git_directory(self.worktree) / GAPS_FILE_NAME
+        cases = [
+            ({"command": f"{reading} &"}, {}),
+            ({"command": f"nohup {reading}"}, {}),
+            ({"command": f"ssh -fN host cat {self.worktree}/left.txt"}, {}),
+            ({"command": f"docker run -d image cat {self.worktree}/left.txt"}, {}),
+            ({"command": f"at -f {self.worktree}/left.txt now"}, {}),
+            ({**tool_input, "run_in_background": True}, {}),
+            (tool_input, {"backgroundTaskId": "task-1"}),
+        ]
+
+        self.world.write_owner(self.worktree, OWNER)
+        self.world.archive(OWNER)
+        self.world.write(self.worktree, LEFT_FILE, "left behind\n")
+        for index, (call_input, response) in enumerate(cases):
+            with self.subTest(call_input=call_input, response=response):
+                call_id = f"{OTHER_CALL}-{index}"
+                before = self.world.run_guard(OTHER, "Bash", call_input, self.world.root, tool_use_id=call_id)
+                self.world.run_guard(OTHER, "Bash", call_input, self.world.root, POST_TOOL_USE, response, call_id)
+
+                self.assertIn('"ask"', before.stdout)
+                self.assertEqual(gaps.read_text(encoding=ENCODING).count(GUESSED_WRITE_NOTE), index + 1)
+
+    def test_an_approved_program_that_changed_nothing_a_commit_takes_leaves_no_gap(self) -> None:
+        command = f"python3 -c \"print(open('{self.worktree}/left.txt').read())\""
+        gaps = self.world.git_directory(self.worktree) / GAPS_FILE_NAME
 
         self.world.write_owner(self.worktree, OWNER)
         self.world.archive(OWNER)
         self.world.write(self.worktree, LEFT_FILE, "left behind\n")
         self.assertEqual(self.world.bash(OTHER, command, self.world.root), ASK)
+        self.assertNotIn(GUESSED_WRITE_NOTE, gaps.read_text(encoding=ENCODING) if gaps.exists() else "")
+        self.assertNotIn(PENDING_GUESSED_NOTE, gaps.read_text(encoding=ENCODING) if gaps.exists() else "")
+
+    def test_a_failed_call_settles_its_note_like_a_finished_one(self) -> None:
+        """Claude Code runs PostToolUseFailure, not PostToolUse, after a call that fails (2.1.337)."""
+        gaps = self.world.git_directory(self.worktree) / GAPS_FILE_NAME
+
+        self.world.write(self.worktree, LEFT_FILE, "left behind\n")
+        before = self.world.run_guard(OTHER, "Write", self.write_input, self.world.root)
+        self.world.run_guard(OTHER, "Write", self.write_input, self.world.root, POST_TOOL_USE_FAILURE, {})
+
+        self.assertEqual(json.loads(before.stdout)["hookSpecificOutput"]["permissionDecision"], ASK)
+        self.assertNotIn(PENDING_TAKE_NOTE, gaps.read_text(encoding=ENCODING) if gaps.exists() else "")
+        self.assertEqual(self.world.read_owner_cli(self.worktree), OTHER.cli)
+
+    def test_a_call_the_transcript_shows_turned_down_is_not_asked_about_at_the_commit(self) -> None:
+        """A call whose dialog got no, timed out, or a hook's refusal never ran, and Claude Code records that on its
+        result line (2.1.337, transcripts read 2026-12-06)."""
+        transcript = self.world.root / "other.jsonl"
+
+        self.world.write(self.worktree, LEFT_FILE, "left behind\n")
+        self.world.run_guard(
+            OTHER, "Write", self.write_input, self.world.root, tool_use_id=OTHER_CALL, transcript=transcript
+        )
+        write_result_line(transcript, OTHER_CALL, REJECT)
+        self.assertEqual(self.world.decide(THIRD, "Write", self.write_input, self.world.root), ASK)
+        committed = self.world.run_commit(THIRD, self.worktree, COMMIT_MESSAGE, LEFT_FILE)
+
+        self.assertEqual(committed.returncode, 0, committed.stdout + committed.stderr)
+
+    def test_a_turned_down_gap_moves_to_the_settled_record_with_its_reason(self) -> None:
+        """Once read, the fact stays: a transcript removed later cannot make the gap ask again (review, 2026-12-07)."""
+        transcript = self.world.root / "other.jsonl"
+        settled = self.world.git_directory(self.worktree) / SETTLED_GAPS_FILE_NAME
+
+        self.world.write(self.worktree, LEFT_FILE, "left behind\n")
+        self.world.run_guard(
+            OTHER, "Write", self.write_input, self.world.root, tool_use_id=OTHER_CALL, transcript=transcript
+        )
+        write_result_line(transcript, OTHER_CALL, REJECT)
+        self.assertEqual(self.world.decide(THIRD, "Write", self.write_input, self.world.root), ASK)
+        self.world.run_commit(THIRD, self.worktree, COMMIT_MESSAGE, LEFT_FILE)
+        transcript.unlink()
+
+        gaps = self.world.git_directory(self.worktree) / GAPS_FILE_NAME
+
+        self.assertIn("turned down before it ran", settled.read_text(encoding=ENCODING))
+        self.assertNotIn(OTHER_CALL, gaps.read_text(encoding=ENCODING) if gaps.exists() else "")
+
+    def test_an_old_gap_whose_command_reads_again_as_harmless_is_not_asked_about(self) -> None:
+        """Gaps noted before today's readers are read again from the transcript: a command that only reads, writes no
+        folder, or removes caches Git does not track no longer asks (request of 2026-12-06)."""
+        commands = [
+            "orca orchestration send --to term_x --body 'see {folder}/a.md'",
+            "cat {folder}/" + LEFT_FILE,
+            "gio trash {folder}/__pycache__",
+            "ls {folder}",
+            "git -C {folder} status",
+            "git -C {folder} log -1",
+            "git -C {folder} diff",
+        ]
+
+        for index, command in enumerate(commands):
+            with self.subTest(command=command):
+                committed = self.commit_over_old_gap(index, command)
+
+                self.assertEqual(committed.returncode, 0, committed.stdout + committed.stderr)
+
+    def test_an_old_gap_whose_command_writes_still_asks(self) -> None:
+        commands = [
+            "cp {folder}/" + LEFT_FILE + " {folder}/copy.txt",
+            "cat {folder}/" + LEFT_FILE + " > {folder}/copy.txt",
+            "rm {folder}/.env",
+            "python3 build.py",
+        ]
+
+        for index, command in enumerate(commands):
+            with self.subTest(command=command):
+                committed = self.commit_over_old_gap(index, command)
+
+                self.assertEqual(committed.returncode, GAPS_EXIT, committed.stdout + committed.stderr)
+
+    def commit_over_old_gap(self, index: int, command: str) -> subprocess.CompletedProcess[str]:
+        """A third session's commit over the gap another session's call left, whose command the transcript records."""
+        worktree = self.world.add_worktree(f"task-old-{index}")
+        write_input = {"file_path": str(worktree / "x.txt")}
+        transcript = self.world.root / "other.jsonl"
+        call_id = f"{OTHER_CALL}-{index}"
+
+        self.world.write(worktree, LEFT_FILE, "left behind\n")
+        self.world.run_guard(OTHER, "Write", write_input, self.world.root, tool_use_id=call_id, transcript=transcript)
+        write_call_line(transcript, call_id, command.format(folder=worktree), self.world.root)
+        self.assertEqual(self.world.decide(THIRD, "Write", write_input, self.world.root), ASK)
+        return self.world.run_commit(THIRD, worktree, COMMIT_MESSAGE, LEFT_FILE)
+
+    def test_a_call_the_transcript_shows_approved_is_still_asked_about_at_the_commit(self) -> None:
+        transcript = self.world.root / "other.jsonl"
+
+        self.world.write(self.worktree, LEFT_FILE, "left behind\n")
+        self.world.run_guard(
+            OTHER, "Write", self.write_input, self.world.root, tool_use_id=OTHER_CALL, transcript=transcript
+        )
+        write_result_line(transcript, OTHER_CALL, ACCEPT)
+        self.assertEqual(self.world.decide(THIRD, "Write", self.write_input, self.world.root), ASK)
+        committed = self.world.run_commit(THIRD, self.worktree, COMMIT_MESSAGE, LEFT_FILE)
+
+        self.assertEqual(committed.returncode, GAPS_EXIT, committed.stdout + committed.stderr)
+
+    def test_reopening_a_tab_whose_session_ended_neither_asks_nor_takes_the_folder(self) -> None:
+        """Closing a lost tab and opening it again with the same conversation harms no one (decisions 2026-12-06)."""
+        folder = f"path:{self.worktree}"
+        command = (
+            f"orca terminal close --worktree '{folder}' --all && orca terminal create --worktree '{folder}' "
+            f"--keep-open --command \"claude --resume {RESUMED_SESSION} 'go on'\" --json"
+        )
+        gaps = self.world.git_directory(self.worktree) / GAPS_FILE_NAME
+
+        self.world.write_owner(self.worktree, OWNER)
+        self.world.archive(OWNER)
+        self.world.write(self.worktree, LEFT_FILE, "left behind\n")
+        self.assertEqual(self.world.bash(OTHER, command, self.world.root), PASS)
         self.assertEqual(self.world.read_owner_cli(self.worktree), OWNER.cli)
-        self.assertIn(GUESSED_WRITE_NOTE, gaps.read_text(encoding=ENCODING))
-        self.assertNotIn(PENDING_GUESSED_NOTE, gaps.read_text(encoding=ENCODING))
+        self.assertFalse(gaps.exists() and gaps.read_text(encoding=ENCODING).strip())
 
     def test_a_program_naming_a_clean_folder_whose_owner_left_neither_asks_nor_takes_it(self) -> None:
         command = f"python3 -c \"print(open('{self.worktree}/README.md').read())\""
@@ -615,8 +1151,8 @@ class ReviewedBypassTest(unittest.TestCase):
     def test_commands_that_hide_where_they_write_are_refused_when_they_name_the_folder(self) -> None:
         git_folder = shlex.quote(str(self.world.git_directory(self.worktree)))
         commands = [
-            (f"out={self.folder}/a; echo x > \"$out\"", self.world.root),
-            (f"cd \"$(printf {self.folder})\"; touch a", self.world.root),
+            (f'out={self.folder}/a; echo x > "$out"', self.world.root),
+            (f'cd "$(printf {self.folder})"; touch a', self.world.root),
             (f"GIT_WORK_TREE={self.folder} GIT_DIR={git_folder} git reset --hard", self.world.root),
             ("(cd /tmp); touch a", self.worktree),
         ]

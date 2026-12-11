@@ -9,9 +9,12 @@ the session running the tests.
 
 from __future__ import annotations
 
+import contextlib
 import json
+import os
 import subprocess
 import sys
+from collections.abc import Callable, Iterator
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -44,6 +47,105 @@ NOT_OWNER_EXIT = 12
 GAPS_EXIT = 13
 PS_START = "Thu Jan  1 00:00:00 1970"
 BOOT_ID_FILE = Path("/proc/sys/kernel/random/boot_id")
+ORCA_HANDLE_VARIABLE = "ORCA_TERMINAL_HANDLE"
+TERMINALS_FILE_NAME = "orca-terminals.json"
+STARTER_LINE = "[STARTED BY SESSION {session}]"
+FAKE_ORCA = '''#!/usr/bin/env python3
+"""Orca's terminal list for the tests: the rows in the world's file, or those of one workspace, named by a path: selector
+or, as current, by the folder Orca runs in, which Orca 1.4.283 reports as selector_not_found outside any workspace."""
+import json
+import os
+import sys
+from pathlib import Path
+
+world = Path(__file__).resolve().parent.parent
+rows_file = world / "orca-terminals.json"
+hosts_file = world / "orca-hosts.json"
+paths_file = world / "orca-paths.json"
+arguments = sys.argv[1:]
+selector = arguments[arguments.index("--worktree") + 1] if "--worktree" in arguments else "path:"
+if arguments[:2] == ["worktree", "show"] and (world / "orca-stopped").exists():
+    sys.exit(1)
+elif arguments[:2] == ["worktree", "show"]:
+    hosts = json.loads(hosts_file.read_text(encoding="utf-8")) if hosts_file.exists() else {}
+    paths = json.loads(paths_file.read_text(encoding="utf-8")) if paths_file.exists() else {}
+    shown = {"hostId": hosts.get(selector, "local"), **({"path": paths[selector]} if selector in paths else {})}
+    print(json.dumps({"result": {"worktree": shown}}))
+    sys.exit(0)
+elif arguments[:2] != ["terminal", "list"] or not rows_file.exists():
+    sys.exit(1)
+listing = json.loads(rows_file.read_text(encoding="utf-8"))
+here = Path(os.getcwd()).resolve()
+folders = [Path(row["worktreePath"]) for row in listing["terminals"]]
+current = next((folder for folder in folders if folder == here or folder in here.parents), None)
+if selector == "current" and current is not None:
+    folder = str(current)
+elif selector.startswith("path:"):
+    folder = selector[len("path:"):]
+else:
+    sys.exit(1)
+kept = [row for row in listing["terminals"] if not folder or Path(row["worktreePath"]) == Path(folder).resolve()]
+print(json.dumps({"result": {**listing, "terminals": kept}}))
+'''
+HOSTS_FILE_NAME = "orca-hosts.json"
+PATHS_FILE_NAME = "orca-paths.json"
+STOPPED_ORCA_FILE_NAME = "orca-stopped"
+# Programs at work in a terminal run on Python rather than `sleep` or `sh`, since macOS hides the environment, and so
+# the terminal handle, of Apple-signed programs such as sleep, sh, zsh, and their copies from `ps -E` while it shows
+# Python's (Mac probe, macOS 27.0.1, 2026-12-11).
+WORKING_PROGRAM = [sys.executable, "-c", "import time; time.sleep(60)"]
+BACKGROUND_PROGRAM = [sys.executable, "-c", "import subprocess; subprocess.run(['sleep', '60'])"]
+IDLE_SHELL = ["sh"]
+SHOWS_SHELL_HANDLES = sys.platform.startswith("linux")
+RUNNING_SESSIONS_FOLDER = "sessions"
+
+
+def terminal_row(
+    handle: str,
+    folder: Path,
+    agent: str | None = None,
+    tab: str | None = None,
+    orphaned: bool = False,
+    connected: bool = True,
+    host: str = "local",
+) -> dict[str, Any]:
+    """A terminal as `orca terminal list --json` shows it; an orphaned one has lost its pane while its process runs."""
+    return {
+        "handle": handle,
+        "title": handle,
+        "worktreePath": str(folder.resolve()),
+        "connected": connected,
+        "orphaned": orphaned,
+        "agentIdentity": agent,
+        "tabId": f"pty:{handle}" if orphaned else tab or f"tab-{handle}",
+        "executionHostId": host,
+    }
+
+
+@contextlib.contextmanager
+def working_process(argv: list[str], folder: Path, handle: str | None = None) -> Iterator[subprocess.Popen[bytes]]:
+    """A program working in the folder for the length of the block, as a dev server, a session, or a shell would; with
+    a handle, it runs in that Orca terminal, as every program a terminal starts holds its handle."""
+    environment = {name: value for name, value in os.environ.items() if name != ORCA_HANDLE_VARIABLE}
+
+    if handle is not None:
+        environment[ORCA_HANDLE_VARIABLE] = handle
+    process = subprocess.Popen(
+        argv,
+        cwd=folder,
+        env=environment,
+        stdin=subprocess.PIPE,
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+    )
+
+    try:
+        yield process
+    finally:
+        process.kill()
+        process.wait()
+        if process.stdin is not None:
+            process.stdin.close()
 
 
 def ended_process_start() -> str:
@@ -84,6 +186,12 @@ class OwnerWorld:
         (self.home / RECORDS_PATH / "group" / "folder").mkdir(parents=True)
         for session in (OWNER, OTHER, THIRD, FOURTH):
             self.write_app_record(session)
+        self.bin = self.root / "orca-bin"
+        self.bin.mkdir()
+        (self.bin / "orca").write_text(FAKE_ORCA, encoding=ENCODING)
+        (self.bin / "orca").chmod(0o755)
+        self.terminal_handle: str | None = None
+        self.show_terminals([])
         self.clock = SteadyClock()
         self.clock.update_environment(self.world.environment)
         self.clock.start()
@@ -150,11 +258,64 @@ class OwnerWorld:
     def archive(self, session: Session) -> None:
         self.write_app_record(session, isArchived=True)
 
+    def show_terminals(self, rows: list[dict[str, Any]], truncated: bool = False) -> None:
+        """The terminals the world's Orca lists; a truncated list holds only part of them, as with --limit."""
+        listing = {"terminals": rows, "totalCount": len(rows) + int(truncated), "truncated": truncated}
+
+        (self.root / TERMINALS_FILE_NAME).write_text(json.dumps(listing), encoding=ENCODING)
+
+    def show_workspace_host(self, folder: Path, host: str) -> None:
+        """The computer that runs the workspace at the folder, as `orca worktree show` reports it."""
+        (self.root / HOSTS_FILE_NAME).write_text(json.dumps({f"path:{folder}": host}), encoding=ENCODING)
+
+    def show_workspace_folder(self, selector: str, folder: Path) -> None:
+        """The folder of the workspace a selector names, as `orca worktree show` reports it."""
+        (self.root / PATHS_FILE_NAME).write_text(json.dumps({selector: str(folder)}), encoding=ENCODING)
+
+    def write_running_session(
+        self,
+        session_id: str,
+        status: str,
+        pid: int | None = None,
+        pid_domain: str | None = None,
+    ) -> Path:
+        """The file Claude Code keeps while a process runs the conversation, here the test's own process, which runs as
+        long as the test; a file without a start time counts as the same process, and one without a process-id space
+        as written here."""
+        process = os.getpid() if pid is None else pid
+        record = {"pid": process, "sessionId": session_id, "status": status, "kind": "interactive"}
+
+        if pid_domain is not None:
+            record["pidDomain"] = pid_domain
+        path = self.config_directory / RUNNING_SESSIONS_FOLDER / f"{process}.json"
+
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(json.dumps(record), encoding=ENCODING)
+        return path
+
+    def break_orca(self) -> None:
+        """Orca can no longer list terminals or show workspaces, as when it is not running."""
+        (self.root / TERMINALS_FILE_NAME).unlink()
+        (self.root / STOPPED_ORCA_FILE_NAME).touch()
+
+    def write_brief(self, session: Session, starter: Session) -> None:
+        """A transcript whose first prompt is a brief that names the session that started this one."""
+        text = f"{STARTER_LINE.format(session=starter.cli)}\nbrief"
+        entry = {"type": "user", "message": {"role": "user", "content": text}}
+        path = self.config_directory / "projects" / "world" / f"{session.cli}.jsonl"
+
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(json.dumps(entry) + "\n", encoding=ENCODING)
+
     def environment(self, session: Session | None) -> dict[str, str]:
-        removed = (HOST_SESSION_VARIABLE, CLI_SESSION_VARIABLE, INDEX_VARIABLE)
+        removed = (HOST_SESSION_VARIABLE, CLI_SESSION_VARIABLE, INDEX_VARIABLE, ORCA_HANDLE_VARIABLE)
         environment = {name: value for name, value in self.world.environment.items() if name not in removed}
+        search_path = f"{self.bin}{os.pathsep}{environment.get('PATH', os.defpath)}"
 
         environment.update({"HOME": str(self.home), CONFIG_DIRECTORY_VARIABLE: str(self.config_directory)})
+        environment["PATH"] = search_path
+        if self.terminal_handle is not None:
+            environment[ORCA_HANDLE_VARIABLE] = self.terminal_handle
         if session is not None:
             environment[CLI_SESSION_VARIABLE] = session.cli
         if session is not None and session.app is not None:
@@ -170,6 +331,7 @@ class OwnerWorld:
         event: str = PRE_TOOL_USE,
         tool_response: dict[str, Any] | None = None,
         tool_use_id: str = TOOL_USE_ID,
+        transcript: Path | None = None,
     ) -> subprocess.CompletedProcess[str]:
         payload = {
             "hook_event_name": event,
@@ -182,6 +344,8 @@ class OwnerWorld:
 
         if tool_response is not None:
             payload["tool_response"] = tool_response
+        if transcript is not None:
+            payload["transcript_path"] = str(transcript)
         return subprocess.run(
             [sys.executable, str(GUARD_SCRIPT)],
             input=json.dumps(payload),
@@ -192,8 +356,16 @@ class OwnerWorld:
             check=False,
         )
 
-    def decide(self, session: Session, tool_name: str, tool_input: dict[str, Any], cwd: Path) -> str:
-        """The guard's PreToolUse decision; a call it lets through runs, so its PostToolUse step runs too."""
+    def decide(
+        self,
+        session: Session,
+        tool_name: str,
+        tool_input: dict[str, Any],
+        cwd: Path,
+        run: Callable[[], object] | None = None,
+    ) -> str:
+        """The guard's PreToolUse decision; a call it lets through runs, doing what `run` does to the files, so its
+        PostToolUse step runs too."""
         result = self.run_guard(session, tool_name, tool_input, cwd)
         decision = json.loads(result.stdout)["hookSpecificOutput"]["permissionDecision"] if result.stdout.strip() else PASS
 
@@ -202,6 +374,8 @@ class OwnerWorld:
         elif decision == DENY:
             return decision
         else:
+            if run is not None:
+                run()
             self.run_guard(session, tool_name, tool_input, cwd, POST_TOOL_USE, {})
             return decision
 
@@ -210,8 +384,8 @@ class OwnerWorld:
 
         return json.loads(result.stdout)["hookSpecificOutput"]["permissionDecisionReason"]
 
-    def bash(self, session: Session, command: str, cwd: Path) -> str:
-        return self.decide(session, "Bash", {"command": command}, cwd)
+    def bash(self, session: Session, command: str, cwd: Path, run: Callable[[], object] | None = None) -> str:
+        return self.decide(session, "Bash", {"command": command}, cwd, run)
 
     def run_commit(
         self, session: Session | None, worktree: Path, *arguments: str

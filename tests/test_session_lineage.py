@@ -1,0 +1,282 @@
+#!/usr/bin/env python3
+"""Tests for the readers in scripts/session_lineage.py that tell, from a transcript, whether a call never ran because
+its permission step turned it down and what a recorded call ran, and, from the files Claude Code keeps while it runs,
+whether a conversation runs now."""
+
+from __future__ import annotations
+
+import json
+import os
+import subprocess
+import sys
+import tempfile
+import unittest
+from pathlib import Path
+from typing import Any
+from unittest.mock import patch
+
+from workflow_world import ENCODING, load_script
+
+integration_commands = load_script("integration_commands")
+session_lineage = load_script("session_lineage")
+CALL_ID = "toolu_turned_down"
+APPROVED_CALL_ID = "toolu_approved"
+PLAIN_CALL_ID = "toolu_plain"
+INNER_CALL_ID = "repl_inner_1"
+SESSION_ID = "6b1d0c2e-1f3a-4c5d-8e9f-0a1b2c3d4e5f"
+CONFIG_VARIABLE = "CLAUDE_CONFIG_DIR"
+REJECTIONS = [
+    {"decision": "reject", "source": "user_reject", "reasonCode": "user_reject"},
+    {"decision": "reject", "source": "user_abort", "reasonCode": "user_abort"},
+    {"decision": "reject", "source": "hook", "reasonCode": "hook"},
+    {"decision": "reject", "source": "config", "reasonCode": "rule"},
+]
+ACCEPT = {"decision": "accept", "source": "config", "reasonCode": "rule"}
+
+
+def make_result(call_id: str, decision: dict[str, str] | None = None, text: str = "") -> dict[str, Any]:
+    part = {"type": "tool_result", "tool_use_id": call_id, "content": text}
+    entry: dict[str, Any] = {"type": "user", "message": {"role": "user", "content": [part]}}
+
+    if decision is not None:
+        entry["permissionDecision"] = decision
+    return entry
+
+
+def make_use(call_id: str, command: str, cwd: str = "/work") -> dict[str, Any]:
+    part = {"type": "tool_use", "id": call_id, "name": "Bash", "input": {"command": command}}
+
+    return {"type": "assistant", "cwd": cwd, "message": {"role": "assistant", "content": [part]}}
+
+
+class CallOutcomesTest(unittest.TestCase):
+    def setUp(self) -> None:
+        directory = tempfile.TemporaryDirectory()
+        self.addCleanup(directory.cleanup)
+        self.root = Path(directory.name)
+        self.transcript = self.root / "transcript.jsonl"
+
+    def write(self, *entries: dict[str, Any]) -> None:
+        self.transcript.write_text("".join(json.dumps(entry) + "\n" for entry in entries), encoding=ENCODING)
+
+    def outcomes(self, *call_ids: str) -> dict[str, Any]:
+        return session_lineage.read_call_outcomes(str(self.transcript), call_ids)
+
+    def test_a_transcript_that_cannot_be_read_raises(self) -> None:
+        with self.assertRaises(OSError):
+            session_lineage.read_call_outcomes(str(self.root / "missing.jsonl"), [CALL_ID])
+
+    def test_no_calls_read_nothing(self) -> None:
+        self.assertEqual(session_lineage.read_call_outcomes(str(self.root / "missing.jsonl"), []), {})
+
+    def test_each_way_a_permission_step_says_no_counts_as_turned_down(self) -> None:
+        """The user's no, a dialog closed unanswered, a hook's refusal, and a setting's refusal, as Claude Code 2.1.337
+        writes them (transcripts read 2026-12-06 and 2026-12-07)."""
+        for rejection in REJECTIONS:
+            with self.subTest(source=rejection["source"]):
+                self.write(make_use(CALL_ID, "rm a"), make_result(CALL_ID, rejection))
+                self.assertTrue(self.outcomes(CALL_ID)[CALL_ID].turned_down)
+
+    def test_a_refusal_marked_as_after_the_call_ran_is_not_a_call_that_never_ran(self) -> None:
+        """Claude Code marks the result of a script whose earlier calls may have run this way (binary read
+        2026-12-07)."""
+        after_run = {**make_result(CALL_ID, REJECTIONS[0]), "toolDenialAfterRun": True}
+
+        self.write(after_run)
+        self.assertFalse(self.outcomes(CALL_ID)[CALL_ID].turned_down)
+
+    def test_only_a_rejected_result_of_the_same_call_counts(self) -> None:
+        self.write(
+            make_result(APPROVED_CALL_ID, REJECTIONS[0], text=f"mentions {CALL_ID} and {PLAIN_CALL_ID}"),
+            make_result(CALL_ID, REJECTIONS[0]),
+            make_result(APPROVED_CALL_ID, ACCEPT),
+            make_result(PLAIN_CALL_ID),
+        )
+        found = self.outcomes(CALL_ID, PLAIN_CALL_ID, "toolu_never_written")
+
+        self.assertTrue(found[CALL_ID].turned_down)
+        self.assertFalse(found[PLAIN_CALL_ID].turned_down)
+        self.assertEqual(found["toolu_never_written"], session_lineage.CallOutcome(False, None))
+
+    def test_recorded_calls_are_read_with_their_input_and_folder_in_one_pass(self) -> None:
+        inner = {"type": "tool_use", "id": INNER_CALL_ID, "name": "Bash", "input": {"command": "ls"}}
+        other = {"type": "tool_use", "id": PLAIN_CALL_ID, "name": "Bash", "input": "not a mapping"}
+        entry = {"type": "assistant", "cwd": "/work", "message": {"role": "assistant", "content": [other, inner]}}
+
+        opened: list[Path] = []
+        real_open = Path.open
+
+        def count_open(path: Path, *arguments: Any, **options: Any) -> Any:
+            opened.append(path)
+            return real_open(path, *arguments, **options)
+
+        self.write(make_result(CALL_ID, ACCEPT), make_use(CALL_ID, "git status", "/task"), entry)
+        with patch.object(Path, "open", count_open):
+            found = self.outcomes(CALL_ID, INNER_CALL_ID, PLAIN_CALL_ID)
+
+        recorded = session_lineage.RecordedCall
+
+        self.assertEqual(opened, [self.transcript])
+        self.assertEqual(found[CALL_ID].recorded, recorded("Bash", {"command": "git status"}, "/task"))
+        self.assertEqual(found[INNER_CALL_ID].recorded, recorded("Bash", {"command": "ls"}, "/work"))
+        self.assertIsNone(found[PLAIN_CALL_ID].recorded)
+
+    def test_an_id_that_begins_another_hides_neither(self) -> None:
+        longer = f"{PLAIN_CALL_ID}_2"
+
+        self.write(make_use(longer, "ls", "/task"), make_use(PLAIN_CALL_ID, "pwd", "/task"))
+        found = self.outcomes(PLAIN_CALL_ID, longer)
+        recorded = session_lineage.RecordedCall
+
+        self.assertEqual(found[longer].recorded, recorded("Bash", {"command": "ls"}, "/task"))
+        self.assertEqual(found[PLAIN_CALL_ID].recorded, recorded("Bash", {"command": "pwd"}, "/task"))
+
+    def test_session_transcript_is_found_in_any_project_folder_by_its_exact_id(self) -> None:
+        project = self.root / "projects" / "-home-user-project"
+        found = project / f"{SESSION_ID}.jsonl"
+
+        project.mkdir(parents=True)
+        found.write_text("", encoding=ENCODING)
+        with patch.dict(os.environ, {CONFIG_VARIABLE: str(self.root)}):
+            self.assertEqual(session_lineage.find_session_transcript(SESSION_ID), str(found))
+            self.assertIsNone(session_lineage.find_session_transcript("*"))
+            self.assertIsNone(session_lineage.find_session_transcript("local_missing"))
+
+
+class RunningSessionTest(unittest.TestCase):
+    """The files Claude Code 2.1.337 keeps in its config folder's sessions folder while a process runs a conversation,
+    named after the process id (files read 2026-12-07)."""
+
+    def setUp(self) -> None:
+        directory = tempfile.TemporaryDirectory()
+        self.addCleanup(directory.cleanup)
+        self.root = Path(directory.name)
+        self.folder = self.root / "sessions"
+        patcher = patch.dict(os.environ, {CONFIG_VARIABLE: str(self.root)})
+        patcher.start()
+        self.addCleanup(patcher.stop)
+
+    def write(self, pid: int, **fields: Any) -> Path:
+        path = self.folder / f"{pid}.json"
+        record = {"pid": pid, "sessionId": SESSION_ID, "status": "idle", **fields}
+
+        self.folder.mkdir(exist_ok=True)
+        path.write_text(json.dumps(record), encoding=ENCODING)
+        return path
+
+    def ended_pid(self) -> int:
+        process = subprocess.Popen(["true"])
+
+        process.wait()
+        return process.pid
+
+    def test_the_conversation_is_found_by_its_id_in_any_case(self) -> None:
+        """Claude Code reads a session id in any case (review, 2026-12-08)."""
+        self.write(os.getpid())
+
+        self.assertIsNotNone(session_lineage.find_running_session(SESSION_ID.upper()))
+
+    def test_no_folder_or_no_file_names_no_running_session(self) -> None:
+        self.assertIsNone(session_lineage.find_running_session(SESSION_ID))
+        self.write(os.getpid(), sessionId="another")
+        self.assertIsNone(session_lineage.find_running_session(SESSION_ID))
+
+    def test_a_file_whose_process_runs_names_it_with_its_status(self) -> None:
+        expected = session_lineage.RunningSession(os.getpid(), "busy")
+
+        self.write(os.getpid(), status="busy")
+        self.assertEqual(session_lineage.find_running_session(SESSION_ID), expected)
+
+    def test_a_file_whose_process_ended_names_none(self) -> None:
+        self.write(self.ended_pid())
+
+        self.assertIsNone(session_lineage.find_running_session(SESSION_ID))
+
+    def test_a_process_id_given_to_a_program_started_at_another_moment_names_none(self) -> None:
+        """After a restart the system can give the same id to another program, whose start differs."""
+        with patch.object(session_lineage, "_read_process_start", return_value="12345"):
+            self.write(os.getpid(), procStart="999")
+            self.assertIsNone(session_lineage.find_running_session(SESSION_ID))
+            self.write(os.getpid(), procStart="12345")
+            self.assertIsNotNone(session_lineage.find_running_session(SESSION_ID))
+
+    def test_a_start_that_cannot_be_read_counts_as_the_same_process(self) -> None:
+        with patch.object(session_lineage, "_read_process_start", return_value=None):
+            self.write(os.getpid(), procStart="999")
+            self.assertIsNotNone(session_lineage.find_running_session(SESSION_ID))
+
+    def test_the_start_is_read_as_claude_code_writes_it(self) -> None:
+        start = session_lineage._read_process_start(os.getpid())
+
+        self.assertTrue(start)
+        self.assertEqual(start, session_lineage._read_process_start(os.getpid()))
+
+    def test_a_status_between_turns_is_idle(self) -> None:
+        self.assertTrue(session_lineage.RunningSession(1, "idle").is_idle)
+        for status in ("busy", "waiting", "shell", ""):
+            with self.subTest(status=status):
+                self.assertFalse(session_lineage.RunningSession(1, status).is_idle)
+
+    def test_a_file_written_where_process_ids_differ_raises(self) -> None:
+        """Claude Code counts a session recorded in another process-id space, such as a container sharing the config
+        folder, as running, and this computer cannot check its process (review, 2026-12-07)."""
+        here = session_lineage._read_pid_domain()
+
+        self.write(os.getpid(), pidDomain=here, status="busy")
+        self.assertEqual(
+            session_lineage.find_running_session(SESSION_ID), session_lineage.RunningSession(os.getpid(), "busy")
+        )
+        self.write(self.ended_pid(), pidDomain=f"{here}-elsewhere")
+        with self.assertRaises(OSError):
+            session_lineage.find_running_session(SESSION_ID)
+
+    def test_the_process_id_space_is_read_as_claude_code_builds_it(self) -> None:
+        domain = session_lineage._read_pid_domain()
+
+        if sys.platform.startswith("linux"):
+            machine = Path("/etc/machine-id").read_text(encoding=ENCODING).strip()
+
+            self.assertEqual(domain, f"linux:{machine}:{os.readlink('/proc/self/ns/pid')}")
+        else:
+            self.assertEqual(domain, "linux")
+
+    def test_an_unreadable_file_raises_only_while_its_process_runs(self) -> None:
+        self.folder.mkdir()
+        (self.folder / f"{self.ended_pid()}.json").write_text("{not json", encoding=ENCODING)
+        self.assertIsNone(session_lineage.find_running_session(SESSION_ID))
+        (self.folder / f"{os.getpid()}.json").write_text("{not json", encoding=ENCODING)
+        with self.assertRaises(OSError):
+            session_lineage.find_running_session(SESSION_ID)
+
+
+class SessionProcessesTest(unittest.TestCase):
+    """Processes whose command line names a conversation, as a Claude Code process resuming it does even when it
+    keeps no running-session file (review, 2026-12-07)."""
+
+    def start(self, *words: str) -> subprocess.Popen[bytes]:
+        process = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(60)", *words])
+
+        self.addCleanup(process.wait)
+        self.addCleanup(process.kill)
+        return process
+
+    def test_a_running_program_that_names_the_conversation_is_found(self) -> None:
+        """Also as `-r<id>` in one word and in upper case, as Claude Code reads them (review, 2026-12-08)."""
+        holders = [self.start("--resume", SESSION_ID), self.start(f"-r{SESSION_ID}"), self.start(SESSION_ID.upper())]
+        longer = self.start(f"{SESSION_ID}-x")
+        found = session_lineage.list_session_processes(SESSION_ID)
+
+        self.assertEqual([holder.pid in found for holder in holders], [True, True, True])
+        self.assertNotIn(longer.pid, found)
+        self.assertNotIn(os.getpid(), found)
+
+    def test_processes_that_cannot_be_listed_raise(self) -> None:
+        with (
+            patch.object(integration_commands.subprocess, "run", side_effect=OSError("no ps")),
+            self.assertRaises(integration_commands.CommandError),
+        ):
+            session_lineage.list_session_processes(SESSION_ID)
+
+
+if __name__ == "__main__":
+    unittest.main()
