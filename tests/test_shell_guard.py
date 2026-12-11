@@ -4246,6 +4246,24 @@ class CommandScopeTest(unittest.TestCase):
 
         self.assertEqual({command: self.find_roots_in(repository, command) for command in kept}, dict.fromkeys(kept, []))
 
+    def test_orca_calls_that_use_no_folder_take_no_snapshot(self) -> None:
+        """Reading Orca messages or closing one's own tab changes no working tree, so another session's write meanwhile
+        does not stop a commit; a local program named orca, and Orca calls that open a folder, keep it (review,
+        2026-12-11)."""
+        repository = self.make_push_repository("plain")
+        kept = [
+            "orca orchestration check --terminal term_a",
+            "orca --json orchestration check",
+            'orca terminal close --terminal "$ORCA_TERMINAL_HANDLE"',
+        ]
+        snapshotted = ["./orca orchestration check", "orca worktree create --name task-a"]
+        found = {command: self.find_roots_in(repository, command) for command in kept}
+
+        self.assertEqual(found, {command: [] for command in kept})
+        for command in snapshotted:
+            with self.subTest(command=command):
+                self.assertNotEqual(self.find_roots_in(repository, command), [])
+
     def test_push_or_gh_call_that_may_run_a_program_keeps_its_snapshot(self) -> None:
         cases = {
             "pre-push hook": ("git push", ["hook", "pre-push"]),
