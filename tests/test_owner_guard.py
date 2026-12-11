@@ -344,6 +344,29 @@ class OwnerGuardTest(unittest.TestCase):
         with working_process(IDLE_SHELL, self.world.root, dev):
             self.assertEqual(self.world.bash(OTHER, command, self.world.root), IDLE_SHELL_DECISION)
 
+    def test_a_close_that_may_reach_another_computer_is_asked_about(self) -> None:
+        """A handle this computer's Orca does not list, and a close after the line changes where Orca acts, were let
+        through as nothing to close before (review, 2026-12-11)."""
+        dev = self.terminal("dev")
+        commands = [
+            "orca terminal close --terminal term_elsewhere",
+            f"export ORCA_ENVIRONMENT=laptop; orca terminal close --terminal {dev}",
+            f"env -u ORCA_WORKTREE_ID orca terminal close --terminal {dev}",
+            f"orca --terminal terminal close --terminal {dev}",
+            f"ORCA_CLI_CWD=/elsewhere orca terminal close --terminal {dev}",
+            f"orca terminal close --host mac --terminal {dev}",
+            "orca-ide terminal close --terminal term_elsewhere",
+            f"orca terminal close --terminal {dev} --terminal --tab",
+        ]
+
+        self.world.show_terminals([terminal_row(dev, self.worktree, connected=False)])
+        for command in commands:
+            with self.subTest(command=command):
+                self.assertEqual(self.world.bash(OTHER, command, self.world.root), ASK)
+        self.assertEqual(
+            self.world.bash(OTHER, f"orca terminal close --environment local --terminal {dev}", self.world.root), PASS
+        )
+
     def test_a_terminal_whose_programs_cannot_be_seen_is_asked_about(self) -> None:
         """A terminal on another computer, and one Orca holds a process for while no process here holds its handle,
         cannot be seen; one Orca holds no process for has nothing to stop (review, 2026-12-07)."""
@@ -542,6 +565,27 @@ class OwnerGuardTest(unittest.TestCase):
                 self.assertEqual(self.world.bash(OTHER, command, self.world.root), PASS)
         self.assertNotEqual(self.world.bash(OTHER, f"{cleanup} {self.worktree} --abandoned", self.world.root), PASS)
         self.assertEqual(self.world.read_owner_cli(self.worktree), OWNER.cli)
+
+    def test_reading_jobs_and_the_cleanup_preview_pass_in_an_open_sessions_folder(self) -> None:
+        """Listing jobs and the cleanup tool's `--check` only read, while `jobs -x` runs a command and `--` or another
+        option may let the tool remove (review, 2026-12-11)."""
+        cleanup = f"python3 {SCRIPTS_DIRECTORY / 'worktree-cleanup.py'}"
+        reading = ["jobs", "jobs -lp", f"{cleanup} --check {self.worktree}", f"{cleanup} {self.worktree} --check"]
+        other = [
+            f"jobs -x touch {self.worktree}/a.txt",
+            f"{cleanup} -- --check",
+            f"{cleanup} --check --abandoned {self.worktree}",
+            f"GIT_SSH_COMMAND=sh {cleanup} --check {self.worktree}",
+            f"PYTHONPATH=/tmp {cleanup} --check {self.worktree}",
+            f"{cleanup} $(cat args) --check",
+        ]
+
+        for command in reading:
+            with self.subTest(command=command):
+                self.assertEqual(self.world.bash(OTHER, command, self.worktree), PASS)
+        for command in other:
+            with self.subTest(command=command):
+                self.assertNotEqual(self.world.bash(OTHER, command, self.worktree), PASS)
 
     def test_a_command_the_guard_cannot_follow_is_refused(self) -> None:
         cases = [

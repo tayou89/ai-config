@@ -24,6 +24,7 @@ from shell_command import (
     OPTION_PREFIX,
     CommandCall,
     ExpansionLimitError,
+    count_option_mentions,
     expand_shell_command,
     find_option_positions,
     find_option_values,
@@ -32,6 +33,7 @@ from skill_gate_records import get_config_directory
 
 _DYNAMIC_MARKER = "$"
 _ORCA_PROGRAM = "orca"
+_ORCA_PROGRAM_NAMES = frozenset({_ORCA_PROGRAM, "orca-ide", "orca-dev"})
 _ORCA_AGENT_LAUNCH = ("agent", "launch")
 ORCA_BRIEFED_STARTS = frozenset({_ORCA_AGENT_LAUNCH, ("worktree", "create")})
 ORCA_UNCHECKED_STARTS = frozenset({("orchestration", "worker-start")})
@@ -57,8 +59,12 @@ _SELECTOR_SEPARATOR = ":"
 _ORCA_ID_PATH_SEPARATOR = "::"
 _ORCA_PATH_KIND = "path"
 _ORCA_ID_KIND = "id"
-_ORCA_REMOTE_VARIABLES = frozenset({"ORCA_ENVIRONMENT", "ORCA_PAIRING_CODE", "ORCA_REMOTE_PAIRING"})
-_ORCA_WORKSPACE_VARIABLES = frozenset({"ORCA_WORKSPACE_ID", "ORCA_WORKTREE_ID"})
+_ORCA_REMOTE_VARIABLES = frozenset({"ORCA_CLI_CWD", "ORCA_ENVIRONMENT", "ORCA_PAIRING_CODE", "ORCA_REMOTE_PAIRING"})
+ORCA_HANDLE_VARIABLE = "ORCA_TERMINAL_HANDLE"
+_ORCA_WORKSPACE_VARIABLES = frozenset(
+    {"ORCA_AGENT_LAUNCH_TOKEN", "ORCA_PANE_KEY", ORCA_HANDLE_VARIABLE, "ORCA_WORKSPACE_ID", "ORCA_WORKTREE_ID"},
+)
+ORCA_ROUTING_VARIABLES = _ORCA_REMOTE_VARIABLES | _ORCA_WORKSPACE_VARIABLES
 _ORCA_ROW_HANDLE_KEY = "handle"
 _ORCA_ROW_TITLE_KEY = "title"
 _ORCA_ROW_FOLDER_KEY = "worktreePath"
@@ -66,8 +72,94 @@ _ORCA_ROW_TAB_KEY = "tabId"
 _ORCA_ROW_CONNECTED_KEY = "connected"
 _ORCA_ROW_HOST_KEY = "executionHostId"
 _ORCA_LOCAL_HOST = "local"
-_ORCA_REMOTE_OPTIONS = frozenset({"--environment", "--pairing-code"})
-ORCA_HANDLE_VARIABLE = "ORCA_TERMINAL_HANDLE"
+# Options Orca 1.4.283 always reads without a value, unless a command names one as taking a value (CLI parser, read
+# 2026-12-12), so a word after them is the next command word.
+_ORCA_SWITCHES = frozenset(
+    {
+        "--accept-changed-state",
+        "--activate",
+        "--agent-wait",
+        "--all",
+        "--allow-failed-archive-hook",
+        "--allow-public",
+        "--allow-system-shortcut",
+        "--annotate",
+        "--attachments",
+        "--check",
+        "--children",
+        "--comments",
+        "--compact",
+        "--connect",
+        "--current",
+        "--current-json",
+        "--current-sqlite",
+        "--debug",
+        "--delete-branch",
+        "--delta",
+        "--dry-run",
+        "--enter",
+        "--focus",
+        "--grant-desktop-control",
+        "--force",
+        "--fresh",
+        "--full",
+        "--full-tree",
+        "--help",
+        "--if-changed",
+        "--inject",
+        "--include-archived",
+        "--include-remote",
+        "--include-visual-layouts",
+        "--index-status",
+        "--interactive",
+        "--interrupt",
+        "--join",
+        "--keep-open",
+        "--json",
+        "--latest-json",
+        "--local",
+        "--messages",
+        "--me",
+        "--mobile",
+        "--mobile-pairing",
+        "--no-pairing",
+        "--screen",
+        "--parent-current",
+        "--provision",
+        "--ready",
+        "--recipe-json",
+        "--refuse-public",
+        "--reclaim-stale-lock",
+        "--references",
+        "--relations",
+        "--relay",
+        "--remove",
+        "--removed",
+        "--reinstall",
+        "--restore-window",
+        "--return-preamble",
+        "--rotate",
+        "--run-hooks",
+        "--run-setup",
+        "--show-profile",
+        "--staged",
+        "--supervise",
+        "--switch",
+        _ORCA_TAB_SWITCH,
+        "--takeover-legacy",
+        "--tasks",
+        "--text-stdin",
+        "--unread",
+        "--urls",
+        "--value-stdin",
+        "--wait",
+        "--yes",
+    },
+)
+_ORCA_ENVIRONMENT_OPTIONS = frozenset({"--environment"})
+_ORCA_REMOTE_OPTIONS = _ORCA_ENVIRONMENT_OPTIONS | {"--host", "--pairing-code"}
+_ORCA_LOCAL_ENVIRONMENT = "local"
+_ORCA_COMMAND_READINGS = ((True, False), (False, False), (False, True))
 _ORCA_TIMEOUT_SECONDS = 15
 _ORCA_ERROR_LIMIT = 200
 _ORCA_DATA_FOLDERS = (
@@ -243,16 +335,20 @@ def find_option_items(call: CommandCall, options: frozenset[str]) -> list[tuple[
 
 
 def find_orca_subcommands(call: CommandCall) -> frozenset[tuple[str, ...]]:
-    """The command Orca runs, read once with each option it does not know taking a value and once without, since
-    Orca reads options before, between, and after the command words and gives a value to every option it does not
-    count as a switch (Orca 1.4.283 parseArgs, read 2026-12-01)."""
-    if _is_orca_call(call):
-        return frozenset(_find_orca_command_words(call, gives_unknown_value) for gives_unknown_value in (True, False))
+    """The command Orca runs, read once with each option it does not know taking a value, once without, and once with
+    the options before the first command word as switches, since Orca reads options before, between, and after the
+    command words, gives a value to every option it does not count as a switch, and makes a value option right before
+    the command words a switch, so `orca --terminal terminal close` closes (Orca 1.4.283 parseArgs, read 2026-12-01
+    and 2026-12-12)."""
+    if is_orca_call(call):
+        return frozenset(_find_orca_command_words(call, *reading) for reading in _ORCA_COMMAND_READINGS)
     else:
         return frozenset()
 
 
-def _find_orca_command_words(call: CommandCall, gives_unknown_value: bool) -> tuple[str, ...]:
+def _find_orca_command_words(
+    call: CommandCall, gives_unknown_value: bool, leads_with_switches: bool
+) -> tuple[str, ...]:
     """The first two command words, a word known only when the line runs written as the dynamic marker."""
     words: list[str] = []
     index = 1
@@ -261,7 +357,14 @@ def _find_orca_command_words(call: CommandCall, gives_unknown_value: bool) -> tu
         argument = call.argv[index]
         is_option = argument.startswith(LONG_OPTION_PREFIX)
         has_value_next = _has_value_next(call.argv, index)
-        takes_value = has_value_next and (argument in _ORCA_VALUE_OPTIONS or gives_unknown_value)
+        is_switch = argument in _ORCA_SWITCHES and argument not in _ORCA_VALUE_OPTIONS
+        is_leading_switch = leads_with_switches and not words
+        takes_value = (
+            has_value_next
+            and not is_switch
+            and not is_leading_switch
+            and (argument in _ORCA_VALUE_OPTIONS or gives_unknown_value)
+        )
 
         if is_option and takes_value and _OPTION_VALUE_SEPARATOR not in argument:
             index += 2
@@ -386,7 +489,7 @@ def list_path_words(call: CommandCall) -> list[str]:
     2026-12-11), since a brief naming
     another session's folder read as a use of that folder (2026-12-11). A word Orca would read as an option rather
     than as that value stays."""
-    text_indexes = _list_text_indexes(call.argv) if _is_orca_call(call) else set()
+    text_indexes = _list_text_indexes(call.argv) if is_orca_call(call) else set()
 
     return [word for index, word in enumerate(call.argv) if index > 0 and index not in text_indexes]
 
@@ -401,12 +504,16 @@ def find_launch_folder(call: CommandCall) -> str | None:
     names, or when Orca cannot say where a selector points, since a launch into another session's folder would pass
     unseen (review, 2026-12-11)."""
     subcommands = find_orca_subcommands(call)
-    is_launch = bool(subcommands) and all(words == _ORCA_AGENT_LAUNCH for words in subcommands)
+    is_launch = _ORCA_AGENT_LAUNCH in subcommands
     is_plain = is_launch and not call.unknown_arguments and not has_loose_dynamic_words(call)
     items = find_option_items(call, _ORCA_WORKTREE_OPTIONS) if is_plain else []
     named = [(value, is_dynamic) for value, is_dynamic in items if not value.startswith(LONG_OPTION_PREFIX)]
 
     if not is_plain:
+        return None
+    elif len(subcommands) > 1:
+        raise OrcaLookupError("Orca may read the options before the command words otherwise")
+    elif _is_last_mention_valueless(call.argv[1:], _ORCA_WORKTREE_OPTIONS):
         return None
     elif _is_remote_call(call):
         raise OrcaLookupError("the launch runs on another computer or in a workspace a variable names")
@@ -417,7 +524,14 @@ def find_launch_folder(call: CommandCall) -> str | None:
 
 
 def _is_remote_call(call: CommandCall) -> bool:
-    return bool(find_option_values(call.argv[1:], _ORCA_REMOTE_OPTIONS)) or _is_routed_by_variables(call)
+    """Orca keeps the last `--environment` and runs on this computer for `local` (Orca 1.4.283, read 2026-12-11); a
+    pairing code, an option without a value, or a value known only when the line runs counts as another computer."""
+    mentions = count_option_mentions(call.argv[1:], _ORCA_REMOTE_OPTIONS)
+    environments = find_option_items(call, _ORCA_ENVIRONMENT_OPTIONS)
+    names_here = mentions == len(environments) and environments[-1:] == [(_ORCA_LOCAL_ENVIRONMENT, False)]
+    names_elsewhere = mentions > 0 and not names_here
+
+    return names_elsewhere or _is_routed_by_variables(call)
 
 
 def _is_routed_by_variables(call: CommandCall) -> bool:
@@ -426,7 +540,7 @@ def _is_routed_by_variables(call: CommandCall) -> bool:
     assigned = {name for name, _ in call.assignments}
     is_remote_here = any(os.environ.get(name, "").strip() for name in _ORCA_REMOTE_VARIABLES)
 
-    return bool(assigned & (_ORCA_REMOTE_VARIABLES | _ORCA_WORKSPACE_VARIABLES)) or is_remote_here
+    return bool(assigned & ORCA_ROUTING_VARIABLES) or is_remote_here
 
 
 def _find_workspace_folder(selector: str, is_dynamic: bool, cwd: str | None) -> str:
@@ -454,8 +568,10 @@ def _read_workspace_path(selector: str, cwd: str | None) -> str:
         raise OrcaLookupError("Orca did not say which folder the workspace is")
 
 
-def _is_orca_call(call: CommandCall) -> bool:
-    return bool(call.argv) and os.path.basename(call.argv[0]) == _ORCA_PROGRAM
+def is_orca_call(call: CommandCall) -> bool:
+    """Orca's command under each name its install gives it: `orca-ide` runs the same command line (~/.orca/cli/bin, read
+    2026-12-12)."""
+    return bool(call.argv) and os.path.basename(call.argv[0]) in _ORCA_PROGRAM_NAMES
 
 
 def _list_text_indexes(argv: list[str]) -> set[int]:
@@ -624,10 +740,11 @@ def list_stopped_terminals(call: CommandCall) -> list[OrcaTerminal]:
     arguments = call.argv[1:]
     handles = set(find_option_values(arguments, _ORCA_TERMINAL_OPTIONS))
     selectors = find_option_values(arguments, _ORCA_WORKTREE_OPTIONS)
+    lacks_value = _has_valueless_option(arguments, _ORCA_TERMINAL_OPTIONS | _ORCA_WORKTREE_OPTIONS)
     is_remote = _is_remote_call(call)
     cwd = call.cwd
 
-    if is_remote or call.unknown_arguments or call.dynamic_words or cwd is None:
+    if is_remote or lacks_value or call.unknown_arguments or call.dynamic_words or cwd is None:
         raise OrcaLookupError("the call runs elsewhere, holds words known only when it runs, or has no folder")
     else:
         named = _list_named_terminals(handles, _ORCA_TAB_SWITCH in arguments, cwd) if handles else []
@@ -639,12 +756,37 @@ def list_stopped_terminals(call: CommandCall) -> list[OrcaTerminal]:
         return [terminal for terminal in [*named, *selected] if terminal.handle != own]
 
 
+def _has_valueless_option(arguments: list[str], options: frozenset[str]) -> bool:
+    """Whether a mention of the options gets no value as Orca reads it: Orca makes an option followed by `--...` or by
+    nothing a switch, which overrides an earlier value, and an empty value names nothing (Orca 1.4.283 parseArgs, read
+    2026-12-12)."""
+    values = find_option_values(arguments, options)
+    given = [value for value in values if value and not value.startswith(LONG_OPTION_PREFIX)]
+
+    return count_option_mentions(arguments, options) != len(given)
+
+
+def _is_last_mention_valueless(arguments: list[str], options: frozenset[str]) -> bool:
+    """Whether the mention whose value Orca keeps, the last, gets none, so an earlier value no longer counts and Orca
+    acts in the call's own workspace (Orca 1.4.283 parseArgs, read 2026-12-12)."""
+    mentions = [index for index, argument in enumerate(arguments) if argument.partition("=")[0] in options]
+    last = mentions[-1] if mentions else -1
+    _, separator, inline_value = arguments[last].partition("=") if mentions else ("", "", "")
+    value = inline_value if separator else (arguments[last + 1] if 0 <= last < len(arguments) - 1 else "")
+
+    return bool(mentions) and (not value or value.startswith(LONG_OPTION_PREFIX))
+
+
 def _list_named_terminals(handles: set[str], closes_tab: bool, cwd: str) -> list[OrcaTerminal]:
     """The terminals named by handle and, when the call closes their tab, every terminal of the same tab."""
     listed = _list_terminals([], cwd)
+    missing = handles - {terminal.handle for terminal in listed}
     tabs = {terminal.tab for terminal in listed if terminal.handle in handles and terminal.tab} if closes_tab else set()
 
-    return [terminal for terminal in listed if terminal.handle in handles or terminal.tab in tabs]
+    if missing:
+        raise OrcaLookupError("a terminal the call names is not in this computer's list, so it may be another's")
+    else:
+        return [terminal for terminal in listed if terminal.handle in handles or terminal.tab in tabs]
 
 
 def _list_terminals(arguments: list[str], cwd: str) -> list[OrcaTerminal]:
