@@ -405,6 +405,8 @@ WINDOWS_HOOK_COMMANDS = ("python3", "bash")
 MACOS_APPLICATIONS_DIRECTORY = Path("/Applications")
 MACOS_APPLICATIONS = ("Claude", "ChatGPT", "Figma", "Google Chrome", "ego lite")
 EGO_SKILL_NAME = "ego-browser"
+# Added by the Aside app on the computers that have it; the shared rules decide when it is used.
+ASIDE_SKILL_NAME = "aside-browser"
 EGO_SKILL_SOURCE = Path(".local") / "share" / "ego" / "ego-skills"
 CODEX_INSTALLED_STATUS = "installed"
 CODEX_PLUGIN_LINE = re.compile(r"^(\S+@\S+)\s+(not installed|installed)")
@@ -3100,7 +3102,7 @@ class Installer:
                 self._local_only.append(f"{path} (not in the repository)")
 
     def _list_config_owners(self) -> Dict[Path, Set[str]]:
-        """Map each folder that holds configuration to the names the repository or this script puts there."""
+        """Map each folder that holds configuration to the names the repository, this script, or an app puts there."""
         claude_home = self._platform.claude_home
         codex_home = self._platform.codex_home
         owners = {claude_home / name: list_entry_names(REPOSITORY_ROOT / name) for name in CLAUDE_CONFIG_DIRECTORIES}
@@ -3108,7 +3110,12 @@ class Installer:
             codex_home / name: list_entry_names(CODEX_SOURCE_DIRECTORY / name) for name in CODEX_CONFIG_DIRECTORIES
         }
 
-        owners[claude_home / SKILLS_DIRECTORY] |= {EGO_SKILL_NAME, ACCOUNT_SKILLS_NAME, CLAUDE_TRASH_NAME}
+        owners[claude_home / SKILLS_DIRECTORY] |= {
+            EGO_SKILL_NAME,
+            ASIDE_SKILL_NAME,
+            ACCOUNT_SKILLS_NAME,
+            CLAUDE_TRASH_NAME,
+        }
         owners[claude_home / SCRIPTS_DIRECTORY] = set(RUNTIME_SCRIPTS) | set(MAINTENANCE_SCRIPTS)
         codex_owners[codex_home / SKILLS_DIRECTORY] |= {CODEX_SYSTEM_SKILLS_NAME}
         return {**owners, **codex_owners}

@@ -596,6 +596,7 @@
     "anthropic-skills:morning": "name-only",
     "anthropic-skills:setup-claude": "name-only",
     "anthropic-skills:skill-creator": "name-only",
+    "aside-browser": "name-only",
     "code-review": "name-only",
     "fewer-permission-prompts": "name-only",
     "init": "name-only",
