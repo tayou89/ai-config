@@ -5,6 +5,7 @@ import type {
   CacheOutput,
   CodexLocalOutput,
   CodexRecord,
+  GeminiOutput,
   ListedSession,
   SessionState,
   SessionStates,
@@ -89,6 +90,19 @@ const CLAUDE_SHARED = '/Users/t/Library/Caches/usage-panel/claude-limits.json'
 // released (a read still going).
 const SHARED = '/Users/t/Library/Caches/usage-panel/'
 const SESSION_STATES_FILE = '/session-states.json'
+const GEMINI_FILE = '/gemini.json'
+// What `agy usage` reads as used shares, and how often the band asked for it.
+const GEMINI_USAGE = {
+  limits: [
+    { kind: 'five_hour', percentUsed: 3, resetsAt: '2026-11-04T11:00:00Z' },
+    { kind: 'seven_day', percentUsed: 8, resetsAt: '2026-11-07T09:00:00Z' },
+  ],
+}
+const geminiReader: { output: GeminiOutput; reads: number } = { output: GEMINI_USAGE, reads: 0 }
+// The store a test starts with: the Codex line shown, as before it could hide,
+// unless a test sets another before its engine starts.
+const SHOWN_STORE = { codexLineShown: true }
+const storeSeed = { next: SHOWN_STORE as Record<string, boolean> }
 const sharedFiles: Record<string, string> = {}
 const sharedReader = { isBusy: false, hold: undefined as Promise<void> | undefined, calls: 0 }
 const LOCAL_KEYS = ['snapshot', 'last', 'working', 'finished', 'running', 'records', 'isProcessReadFailed']
@@ -202,12 +216,21 @@ const readShared = async (
   } else if (kept && kept.at > since) {
     return { exitCode: 0, stdout: JSON.stringify(kept), stderr: '' }
   } else {
-    const output = path.endsWith(SESSION_STATES_FILE) ? app.output : sharedOutput(mode, codexOutput, now)
+    const output = path.endsWith(SESSION_STATES_FILE)
+      ? app.output
+      : path.endsWith(GEMINI_FILE)
+        ? geminiOutput()
+        : sharedOutput(mode, codexOutput, now)
     const shared = { at: Math.floor(now), output }
 
     sharedFiles[path] = JSON.stringify({ entries: { ...file.entries, [key]: shared } })
     return { exitCode: 0, stdout: JSON.stringify(shared), stderr: '' }
   }
+}
+
+const geminiOutput = (): GeminiOutput => {
+  geminiReader.reads += 1
+  return geminiReader.output
 }
 
 // What the reader writes for each mode, counting the reads it makes.
@@ -235,7 +258,10 @@ const engine = (
 ) => {
   // The engine's clock reads fractions of a millisecond.
   const clock = mock.clock(on, { now: Date.parse('2026-11-04T07:00:00Z') + 0.25 })
-  mock.store(on)
+  mock.store(on, { ...storeSeed.next })
+  storeSeed.next = SHOWN_STORE
+  geminiReader.output = GEMINI_USAGE
+  geminiReader.reads = 0
   codexDisk.recordAt = 0
   codexDisk.configAt = 0
   claudeShared.text = undefined
@@ -899,7 +925,8 @@ test('the Codex line names the model and effort the next run takes, just before 
       ((await ui.find({ key }))?.children ?? []).map(child => (child as { props?: { key?: string } }).props?.key)
 
     expect((await ui.find({ key: 'codex-setting' }))?.text).toBe('gpt-6-astra xhigh')
-    expect((await keysIn('codex')).slice(-1)).toEqual(['codex-end'])
+    // The switch that hides the line comes after the details, at its very end.
+    expect((await keysIn('codex')).slice(-2)).toEqual(['codex-end', 'codex-switch'])
     expect(await keysIn('codex-end')).toEqual(['codex-setting', 'codex-details'])
     await ui.unmount()
   }
@@ -2589,4 +2616,121 @@ test('a reload starts the band at work and finds the idle minute again', async (
 
   await clock.advance(IDLE_MS)
   expect(ticksBetween(idleAt, clock.now()).helpers).toBe(0)
+})
+
+test('with the Codex line hidden, a Gemini line follows Claude and no Codex server is asked', async ($, on) => {
+  storeSeed.next = {}
+  const clock = engine(on, [], undefined, [], true, [], CODEX)
+
+  codexReads.length = 0
+  await $.session.start({ cwd: '/', surface: 'desktop', isInteractive: true })
+  await clock.advance(1)
+  for (const surface of ['terminal', 'desktop'] as const) {
+    const ui = await $.ui.mount({ ...ABOVE, surface })
+
+    if (surface === 'terminal') {
+      expect(await textOf(ui, /^Gemini$/)).toBe('Gemini')
+    }
+    expect(await textOf(ui, /^5h 3%$/)).toBe('5h 3%')
+    expect(await textOf(ui, /^Week 8%$/)).toBe('Week 8%')
+    expect(await textOf(ui, /^5h 52%$/)).toBeUndefined()
+    expect(await ui.find({ key: 'codex-details' })).toBeUndefined()
+    expect((await ui.find({ key: 'codex-switch' }))?.text).toBe('Codex 보기')
+    await ui.unmount()
+  }
+  await clock.advance(6 * 60_000)
+  expect(codexReads).not.toContain('server')
+})
+
+test('the switch shows the Codex line for every session and reads Codex at once', async ($, on) => {
+  storeSeed.next = {}
+  const clock = engine(on, [], undefined, [], true, [], CODEX)
+
+  await $.session.start({ cwd: '/', surface: 'desktop', isInteractive: true })
+  await clock.advance(1)
+  codexReads.length = 0
+  const hidden = await $.ui.mount({ ...ABOVE, surface: 'desktop' })
+
+  await hidden.press({ key: 'codex-switch' })
+  await hidden.unmount()
+  await clock.advance(1)
+  expect(codexReads).toContain('server')
+  const shown = await $.ui.mount({ ...ABOVE, surface: 'desktop' })
+
+  expect(await textOf(shown, /^5h 52%$/)).toBe('5h 52%')
+  expect((await shown.find({ key: 'codex-switch' }))?.text).toBe('Codex 숨기기')
+  await shown.press({ key: 'codex-switch' })
+  await shown.unmount()
+  await clock.advance(1)
+  const again = await $.ui.mount({ ...ABOVE, surface: 'desktop' })
+
+  expect((await again.find({ key: 'codex-switch' }))?.text).toBe('Codex 보기')
+  expect(await textOf(again, /^5h 52%$/)).toBeUndefined()
+  await again.unmount()
+})
+
+test('a shown Codex line with nothing read yet says it does not know', async ($, on) => {
+  const clock = engine(on)
+
+  await $.session.start({ cwd: '/', surface: 'desktop', isInteractive: true })
+  await clock.advance(1)
+  const ui = await $.ui.mount({ ...ABOVE, surface: 'desktop' })
+
+  expect((await ui.find({ key: 'codex-unknown' }))?.text).toBe('모름')
+  await ui.unmount()
+})
+
+test('a Codex run this session starts shows its line while the line is hidden', async ($, on) => {
+  storeSeed.next = {}
+  const clock = engine(on, [], undefined, [], true, [], { running: 0 })
+
+  on('tool.call', () => ({ result: { text: 'OK', isError: false } }))
+  seedPastWork()
+  await $.session.start({ cwd: '/', surface: 'desktop', isInteractive: true })
+  await clock.advance(1)
+  codexReads.length = 0
+  await $.tool.call({ tool: ESTIMATE, maker: 'codex', minutes: 15 })
+  await $.tool.call({ tool: 'Bash', command: 'codex exec "review"' })
+  await clock.advance(1)
+  const ui = await $.ui.mount({ ...ABOVE, surface: 'desktop' })
+
+  expect(await ui.find({ key: 'codex-details' })).toBeDefined()
+  expect(await textOf(ui, /까지/)).toBe('16:15까지 15분')
+  await ui.unmount()
+  expect(codexReads).not.toContain('server')
+})
+
+test('a session takes the Gemini reading another made and reads anew once it is ten minutes old', async ($, on) => {
+  const clock = engine(on)
+  const unread = { at: Math.floor(clock.now()) - 9 * 60_000, output: { error: "Gemini's limits could not be read" } }
+
+  sharedFiles[`${SHARED}gemini.json`] = JSON.stringify({ entries: { '': unread } })
+  await $.session.start({ cwd: '/', surface: 'desktop', isInteractive: true })
+  await clock.advance(1)
+  const unknown = await $.ui.mount({ ...ABOVE, surface: 'desktop' })
+
+  expect((await unknown.find({ key: 'gemini-unknown' }))?.text).toBe('모름')
+  await unknown.unmount()
+  expect(geminiReader.reads).toBe(0)
+  await clock.advance(61_000)
+  expect(geminiReader.reads).toBe(1)
+  const known = await $.ui.mount({ ...ABOVE, surface: 'desktop' })
+
+  expect(await textOf(known, /^5h 3%$/)).toBe('5h 3%')
+  await known.unmount()
+})
+
+test('a hidden Codex line raises no Codex toast, and a full Gemini window raises its own', async ($, on) => {
+  const fiveHour = { kind: 'five_hour', percentUsed: 96, resetsAt: '2026-11-04T09:10:00Z' }
+  const full = { limits: { at: Date.parse('2026-11-04T06:59:00Z'), limits: [fiveHour] }, running: 0 }
+  const toasts: string[] = []
+
+  storeSeed.next = {}
+  const clock = engine(on, [], undefined, [], true, [], full)
+
+  geminiReader.output = { limits: [{ kind: 'five_hour', percentUsed: 96, resetsAt: '2026-11-04T11:00:00Z' }] }
+  on('ui.toast', (_, e) => (toasts.push(String(e.text ?? e)), { value: undefined }))
+  await $.session.start({ cwd: '/', surface: 'desktop', isInteractive: true })
+  await clock.advance(1)
+  expect(toasts).toEqual(['Gemini 5h limit 96% · resets 20:00'])
 })
