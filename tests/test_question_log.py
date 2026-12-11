@@ -4,19 +4,23 @@
 from __future__ import annotations
 
 import datetime
-import importlib.util
 import json
 import os
+import random
 import subprocess
 import sys
 import tempfile
 import unittest
 from pathlib import Path
-from types import ModuleType
 from typing import Any
 from unittest import mock
 
 REPOSITORY_ROOT = Path(__file__).resolve().parent.parent
+sys.path.insert(0, str(REPOSITORY_ROOT / "scripts"))
+
+import question_log
+from secret_fakes import FAKE, FAKE_SHORT, make_fake
+
 HOOK_SCRIPT = REPOSITORY_ROOT / "scripts" / "question-log-hook.py"
 ANSWERS_SCRIPT = REPOSITORY_ROOT / "scripts" / "past-answers.py"
 QUESTION_TOOL = "AskUserQuestion"
@@ -27,6 +31,44 @@ BLOCKING_EXIT_CODE = 2
 INCOMPLETE_EXIT_CODE = 3
 DEPLOY_TARGET = "설정 저장소 규칙 변경 커밋과 푸시"
 DEPLOY_QUESTION = "설정 저장소 규칙 변경을 커밋하고 푸시할까요?"
+KEY_BLOCK_START = "-----BEGIN RSA " + "PRIVATE KEY-----"
+KEY_BLOCK_END = "-----END RSA " + "PRIVATE KEY-----"
+KEY_BLOCK = f"{KEY_BLOCK_START}\nabc\n{KEY_BLOCK_END}"
+SPAN_FRAGMENTS = (
+    "token",
+    "password",
+    "비밀번호는",
+    "api_key",
+    "Bearer ",
+    "basic ",
+    "sk-",
+    "ghp_",
+    "AKIA",
+    "=",
+    ":",
+    '"',
+    "'",
+    " ",
+    "\n",
+    ",",
+    "+",
+    "은",
+    "a",
+    question_log.MASK,
+    "https://user:pass@host/",
+    "/path/to/file",
+    KEY_BLOCK_START,
+    KEY_BLOCK_END,
+    KEY_BLOCK,
+    FAKE,
+    FAKE_SHORT,
+    make_fake(20, 5),
+    make_fake(16).upper(),
+    "0123456789abcdef" * 3,
+)
+SPAN_SAMPLE_COUNT = 3000
+SPAN_SAMPLE_SEED = 11
+SPAN_SAMPLE_MAX_FRAGMENTS = 16
 
 
 class QuestionLogTest(unittest.TestCase):
@@ -40,8 +82,6 @@ class QuestionLogTest(unittest.TestCase):
         self._home.cleanup()
 
     def test_questions_made_at_the_same_moment_get_different_ids(self) -> None:
-        question_log = _load_question_log()
-
         with mock.patch.object(question_log.time, "time", return_value=1.0):
             first = question_log._make_question_entry(SESSION, "dialog", "첫 질문인가요?", "")
             second = question_log._make_question_entry(SESSION, "dialog", "둘째 질문인가요?", "")
@@ -363,19 +403,82 @@ class QuestionLogTest(unittest.TestCase):
         return [json.loads(line) for line in lines if line.strip()]
 
 
+class SecretSpansTest(unittest.TestCase):
+    def test_spans_mark_what_each_pattern_in_turn_hides(self) -> None:
+        sampler = random.Random(SPAN_SAMPLE_SEED)
 
-def _load_question_log() -> ModuleType:
-    path = REPOSITORY_ROOT / "scripts" / "question_log.py"
-    specification = importlib.util.spec_from_file_location("question_log", path)
+        for _ in range(SPAN_SAMPLE_COUNT):
+            count = sampler.randint(0, SPAN_SAMPLE_MAX_FRAGMENTS)
+            text = "".join(sampler.choice(SPAN_FRAGMENTS) for _ in range(count))
+            spans = question_log.find_secret_spans(text)
 
-    if specification and specification.loader:
-        module = importlib.util.module_from_spec(specification)
+            self.assertEqual(question_log.mask_secrets(text), _mask_each_pattern_in_turn(text), text)
+            self.assertEqual(_mask_by_spans(text, spans), _mask_each_pattern_in_turn(text), text)
+            self.assertTrue(_are_ordered_apart(spans), (text, spans))
 
-        sys.modules["question_log"] = module
-        specification.loader.exec_module(module)
-        return module
-    else:
-        raise ImportError("cannot load question_log")
+    def test_span_holds_the_quote_marks_the_masking_takes(self) -> None:
+        text = f'"password": "{FAKE_SHORT}" 다음'
+        spans = question_log.find_secret_spans(text)
+
+        self.assertEqual(spans, [(1, text.index(f'{FAKE_SHORT}"') + len(FAKE_SHORT))])
+        self.assertEqual(text[spans[0][0] : spans[0][1]].count('"'), 2)
+
+    def test_later_match_over_marks_takes_every_hidden_part(self) -> None:
+        one_mark = f"password=Bearer {FAKE_SHORT} 끝"
+        two_marks = f"password=sk-{make_fake(20, 5)}+ghp_{make_fake(20, 9)} 끝"
+
+        self.assertEqual(question_log.find_secret_spans(one_mark), [(0, one_mark.index(" 끝"))])
+        self.assertEqual(question_log.find_secret_spans(two_marks), [(0, two_marks.index(" 끝"))])
+
+    def test_touching_secrets_stay_two_spans(self) -> None:
+        secret = f"password={FAKE_SHORT}"
+        text = f"{KEY_BLOCK}{secret}"
+
+        self.assertEqual(question_log.find_secret_spans(text), [(0, len(KEY_BLOCK)), (len(KEY_BLOCK), len(text))])
+        self.assertEqual(question_log.mask_secrets(text), question_log.MASK * 2)
+
+    def test_mark_already_in_the_text_is_not_a_span_until_a_pattern_takes_it(self) -> None:
+        secret = f"password={FAKE_SHORT}"
+        text = f"앞 {question_log.MASK} 뒤 {secret}"
+        labelled = f"password={question_log.MASK}"
+
+        self.assertEqual(question_log.find_secret_spans(f"앞 {question_log.MASK} 뒤"), [])
+        self.assertEqual(question_log.find_secret_spans(text), [(text.index(secret), len(text))])
+        self.assertEqual(question_log.find_secret_spans(labelled), [(0, len(labelled))])
+
+    def test_same_words_inside_and_after_a_secret_give_exact_spans(self) -> None:
+        first = f'{KEY_BLOCK_START}\n" 구분 "\n{KEY_BLOCK_END}'
+        second = f'"password": "{FAKE_SHORT}"'
+        text = f'{first}" 구분 "{second}'
+        second_start = text.index(second) + 1
+
+        self.assertEqual(question_log.find_secret_spans(text), [(0, len(first)), (second_start, len(text) - 1)])
+
+    def test_text_without_secrets_has_no_spans(self) -> None:
+        self.assertEqual(question_log.find_secret_spans(""), [])
+        self.assertEqual(question_log.find_secret_spans("평범한 문장입니다."), [])
+
+
+def _mask_each_pattern_in_turn(text: str) -> str:
+    masked = text
+
+    for pattern in question_log._SECRET_PATTERNS:
+        masked = pattern.sub(question_log.MASK, masked)
+    return masked
+
+
+def _mask_by_spans(text: str, spans: list[tuple[int, int]]) -> str:
+    ends = [0, *(end for _, end in spans)]
+    starts = [*(start for start, _ in spans), len(text)]
+
+    return question_log.MASK.join(text[end:start] for end, start in zip(ends, starts))
+
+
+def _are_ordered_apart(spans: list[tuple[int, int]]) -> bool:
+    is_each_nonempty = all(start < end for start, end in spans)
+    is_each_after_the_last = all(spans[index][1] <= spans[index + 1][0] for index in range(len(spans) - 1))
+
+    return is_each_nonempty and is_each_after_the_last
 
 
 if __name__ == "__main__":
