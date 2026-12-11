@@ -39,6 +39,7 @@ import type {
   LimitStep,
   ListedSession,
   Live,
+  ModelSetting,
   Reading,
   Segment,
   SessionCounts,
@@ -1072,9 +1073,10 @@ run_shared(read_codex)
 `
 
 // Gemini's limits through the outside review's own reader, turned into used
-// shares as the other lines show them. `agy` sits in a user folder the app's
-// PATH may lack. An install without that reader, or a reader that fails, reads
-// as unknown and is shared, so no other session tries again before its time.
+// shares as the other lines show them, with the model and thinking level its
+// reviews start with. `agy` sits in a user folder the app's PATH may lack. An
+// install without that reader, or a reader that fails, reads as unknown and is
+// shared, so no other session tries again before its time.
 const GEMINI_JOIN = String.raw`
 sys.path.insert(0, os.path.expanduser("~/.claude/skills/outside-review"))
 _FOLDERS = [os.path.expanduser("~/.local/bin"), "/opt/homebrew/bin", "/usr/local/bin"]
@@ -1083,9 +1085,9 @@ os.environ["PATH"] = os.pathsep.join(
 )
 
 try:
-    from gemini_review import read_limits
+    import gemini_review
 except Exception:
-    read_limits = None
+    gemini_review = None
 
 UNREAD = {"error": "Gemini's limits could not be read"}
 
@@ -1098,23 +1100,31 @@ def _to_used_share(kind: str, remaining: int, reset: str) -> Json:
 
 def _read_limits() -> Any:
     try:
-        return read_limits() if read_limits else None
+        return gemini_review.read_limits() if gemini_review else None
     except Exception:
         return None
+
+
+# An older reader names only the whole model id, so no setting is shown then.
+def _read_setting() -> Json:
+    model = getattr(gemini_review, "MODEL_NAME", None)
+    effort = getattr(gemini_review, "EFFORT", None)
+
+    return {"setting": {"model": model, "effort": effort}} if model and effort else {}
 
 
 def read_gemini(arguments: list[str], scans: Json) -> tuple[Json, Json]:
     limits = _read_limits()
 
     if limits is None:
-        return UNREAD, {}
+        return {**UNREAD, **_read_setting()}, {}
     else:
         used = [
             _to_used_share("five_hour", limits.five_hour_percent, limits.five_hour_reset),
             _to_used_share("seven_day", limits.weekly_percent, limits.weekly_reset),
         ]
 
-        return {"limits": used}, {}
+        return {"limits": used, **_read_setting()}, {}
 
 
 run_shared(read_gemini)
@@ -1365,10 +1375,12 @@ function isGeminiDue(state: Gemini, now: number): boolean {
 
 // A failed reading keeps the last limits, which turn grey with their time.
 function mergeGemini(before: Gemini, shared: Shared<GeminiOutput>): Gemini {
+  const setting = shared.output.setting ?? before.setting
+
   if (shared.output.limits) {
-    return { limits: shared.output.limits, limitsAt: shared.at, readAt: shared.at }
+    return { limits: shared.output.limits, limitsAt: shared.at, readAt: shared.at, setting }
   } else {
-    return { ...before, readAt: shared.at }
+    return { ...before, readAt: shared.at, setting }
   }
 }
 
@@ -1392,7 +1404,7 @@ function hasCodex(state: Codex): boolean {
   )
 }
 
-function settingText(setting: CodexSetting): string {
+function settingText(setting: ModelSetting): string {
   return setting.effort ? `${setting.model} ${setting.effort}` : setting.model
 }
 
@@ -3927,12 +3939,16 @@ export const register: Register = on => {
         {shown.isGuessed ? <Text size="caption" dimColor> · 추정</Text> : null}
       </Box>
     ) : null
+    // The model in bold and its thinking level, as the Codex and Gemini lines show them.
+    const settingLabel = (setting: ModelSetting, isOld: boolean): RenderChildren => (
+      <Text size="caption" dimColor={isOld}>
+        <Text bold>{setting.model}</Text>
+        {setting.effort ? ` ${setting.effort}` : ''}
+      </Text>
+    )
     const codexSettingItem = codexSetting ? (
       <Box key="codex-setting" flexDirection="row" alignItems="center" alignSelf="center" gap="xs">
-        <Text size="caption" dimColor={isCodexSettingOld}>
-          <Text bold>{codexSetting.model}</Text>
-          {codexSetting.effort ? ` ${codexSetting.effort}` : ''}
-        </Text>
+        {settingLabel(codexSetting, isCodexSettingOld)}
         {isCodexSettingOld ? (
           <Text size="caption" dimColor>
             {`·${codexSettingAsOf} 기준`}
@@ -3976,12 +3992,19 @@ export const register: Register = on => {
           {switchButton(HIDE_CODEX_LABEL)}
         </Box>
       ) : null
+    // The model and thinking level every review on this computer starts with.
+    const geminiSettingItem = geminiState.setting ? (
+      <Box key="gemini-setting" flexDirection="row" alignItems="center" alignSelf="center" gap="xs">
+        {settingLabel(geminiState.setting, false)}
+      </Box>
+    ) : null
     const geminiLine = (
       <Box key="gemini" flexDirection="row" flexWrap="wrap" alignItems="center" columnGap="md">
         {mark('gemini-mark', GEMINI_SVG, GEMINI_NAME)}
         {geminiState.limits.length > 0
           ? limitItems('gemini-', geminiState.limits, geminiState.limitsAt)
           : unknownItem('gemini-unknown')}
+        {geminiSettingItem}
         {isCodexShown ? null : switchButton(SHOW_CODEX_LABEL)}
       </Box>
     )
