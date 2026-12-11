@@ -464,5 +464,15 @@ class DailyDecisionsTest(unittest.TestCase):
         self.assertEqual(module._drop_old_excerpt(recent, oldest_kept).excerpt, "새 발췌")
 
 
+class BriefTest(unittest.TestCase):
+    def test_the_brief_never_closes_its_own_terminal(self) -> None:
+        """A run that closed its terminal ended before Orca saw it finish, so Orca marked a delivered report failed."""
+        brief = (SCRIPTS_DIRECTORY / "daily-decisions-brief.md").read_text(encoding=ENCODING).lower()
+
+        self.assertNotIn("close the terminal", brief)
+        self.assertNotIn("orca terminal close", brief)
+        self.assertIn("leave this terminal open", brief)
+
+
 if __name__ == "__main__":
     unittest.main()
