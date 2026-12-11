@@ -18,6 +18,7 @@ are unconfirmed.
 
 from __future__ import annotations
 
+import bisect
 import datetime
 import fcntl
 import hashlib
@@ -83,7 +84,7 @@ _LOCK_WAIT_SECONDS = 3.0
 _LOCK_RETRY_SECONDS = 0.05
 _FILE_MODE = 0o600
 _DIRECTORY_MODE = 0o700
-_MASK = "[masked]"
+MASK = "[masked]"
 _SECRET_WORDS = (
     r"password|passwd|passphrase|pwd|secret|token|api[_ -]?key|access[_ -]?key|client[_ -]?secret|"
     r"private[_ -]?key|authorization|otp|비밀번호|비번|암호|토큰|비밀값|비밀\s?키|접속\s?키|인증\s?번호|인증\s?코드"
@@ -146,12 +147,46 @@ class Search:
     failures: list[str] = field(default_factory=list)
 
 
-def mask_secrets(text: str) -> str:
-    masked = text
+@dataclass(frozen=True)
+class _ShownPart:
+    """A run of the masked text: kept text, or a mark that stands for text[start:end] of the original."""
 
-    for pattern in _SECRET_PATTERNS:
-        masked = pattern.sub(_MASK, masked)
-    return masked
+    shown_start: int
+    start: int
+    end: int
+    is_mark: bool
+
+
+@dataclass(frozen=True)
+class _ShownText:
+    text: str
+    parts: list[_ShownPart]
+    shown_starts: list[int]
+
+    def find_start(self, shown: int) -> int:
+        part = self._find_part(shown)
+
+        return part.start if part.is_mark else part.start + shown - part.shown_start
+
+    def find_end(self, shown: int) -> int:
+        part = self._find_part(shown - 1)
+
+        return part.end if part.is_mark else part.start + shown - part.shown_start
+
+    def _find_part(self, shown: int) -> _ShownPart:
+        return self.parts[bisect.bisect_right(self.shown_starts, shown) - 1]
+
+
+def find_secret_spans(text: str) -> list[tuple[int, int]]:
+    """Where `mask_secrets` puts its marks: sorted (start, end) ranges of the text that never overlap, though two may
+    touch. Each pattern runs on the text the patterns before it masked, as the masking does, and a match that reaches
+    into a mark takes the whole part that mark hid, so a caller can keep what it needs from a hidden part (a quote
+    mark, a line break) without guessing which part of the text each mark replaced."""
+    return [(part.start, part.end) for part in _mask_in_turn(text).parts if part.is_mark]
+
+
+def mask_secrets(text: str) -> str:
+    return _mask_in_turn(text).text
 
 
 def make_question_key(text: str) -> str:
@@ -567,3 +602,53 @@ def _shift_month(month: datetime.date, months: int) -> datetime.date:
     index = month.year * 12 + month.month - 1 + months
 
     return datetime.date(index // 12, index % 12 + 1, 1)
+
+
+def _mask_in_turn(text: str) -> _ShownText:
+    """Text without secrets is copied once; the masked text is rebuilt only after a pattern finds something."""
+    shown = _show_spans(text, [])
+    spans: list[tuple[int, int]] = []
+
+    for pattern in _SECRET_PATTERNS:
+        found = [
+            (shown.find_start(match.start()), shown.find_end(match.end()))
+            for match in pattern.finditer(shown.text)
+            if match.start() < match.end()
+        ]
+
+        if found:
+            spans = _merge_spans([*spans, *found])
+            shown = _show_spans(text, spans)
+    return shown
+
+
+def _merge_spans(spans: list[tuple[int, int]]) -> list[tuple[int, int]]:
+    """Overlapping ranges join, so no part of the text is shown twice; touching ranges stay two marks, as the masking
+    writes them."""
+    merged: list[tuple[int, int]] = []
+
+    for start, end in sorted(spans):
+        if merged and start < merged[-1][1]:
+            merged[-1] = (merged[-1][0], max(merged[-1][1], end))
+        else:
+            merged.append((start, end))
+    return merged
+
+
+def _show_spans(text: str, spans: list[tuple[int, int]]) -> _ShownText:
+    pieces: list[str] = []
+    parts: list[_ShownPart] = []
+    shown_at = 0
+    kept_from = 0
+
+    for start, end in [*spans, (len(text), len(text))]:
+        if kept_from < start:
+            parts.append(_ShownPart(shown_at, kept_from, start, False))
+            pieces.append(text[kept_from:start])
+            shown_at += start - kept_from
+        if start < end:
+            parts.append(_ShownPart(shown_at, start, end, True))
+            pieces.append(MASK)
+            shown_at += len(MASK)
+        kept_from = end
+    return _ShownText("".join(pieces), parts, [part.shown_start for part in parts])
