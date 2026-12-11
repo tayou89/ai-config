@@ -212,6 +212,8 @@ RUNTIME_SCRIPTS = (
     "claude-commit.py",
     "config-sync-hook.py",
     "handed_decisions.py",
+    "daily-decisions.py",
+    "daily-decisions-brief.md",
     "project_rules.py",
     "main-session-hook.py",
     "compaction-instructions.txt",

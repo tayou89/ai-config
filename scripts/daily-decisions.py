@@ -1,0 +1,1275 @@
+#!/usr/bin/env python3
+"""Find the decisions recorded in the notes folders and not yet reported, for the morning decision report.
+
+Each morning a scheduled run on the main computer writes one note of the decisions every project recorded since the
+last report and sends each project master its section (decisions-and-collaboration "Handling decision status",
+decision 2026-12-07); the run follows daily-decisions-brief.md beside this file. This tool decides which recorded items
+are new, so the run neither repeats nor drops one; the run judges which of them are decisions and writes the note.
+
+It reads five things in every project folder of the notes root: the decision rows of INDEX.md (through
+handed_decisions, which owns that table's shape), the bullets and paragraphs of every "먼저 정한 것" section, whether a
+heading, a bold label, a bullet, a quote, or a callout starts it (the record work-principles 2 asks each task to keep),
+the summary of daily field reports (daily-reports/<date>/<field>.md), the user's recorded answers each computer copies
+to .question-log/decisions-<computer>.jsonl, and any other line that names "먼저 정한 것", so a section in a shape this
+tool does not know still reaches the run. Sections of plan versions marked SUPERSEDED are history and are left out.
+
+The notes sync keeps each file's original modification time (unison "times = true"), so a decision written on another
+computer can arrive after a later report; the tool therefore reads every file on each run, about 1,780 files on
+2026-12-11, and filters by the items already reported rather than by time. Time is used once, for the first record:
+baseline --floor writes it with every item dated before a chosen day counted as reported, so a schedule set up days
+later still reports the decisions since that day, and a first pending --save without one counts items dated before
+yesterday, so older records never flood a report (a 72-hour start listed 352 items on 2026-12-07, this one 271).
+Later runs compare item ids and fingerprints only, and an item under a new id whose fingerprint was reported under
+another, as after a file moved, counts as reported.
+
+The record of reported items stays in this computer's Claude folder, since the notes sync spreads a deletion or an
+emptied file to both computers; mark leaves a copy in the report folder for reading, only for the default record, so
+a trial against a temporary one never writes into the synced notes. pending --save takes a lease for the run, so a
+manual run and a scheduled one cannot report the same items twice, and mark releases it. A day's list runs past what
+the run can read at once (128 items, about 130,000 characters, on 2026-12-11), so pending --save prints a summary,
+show prints the saved list in numbered slices, and mark records it only when told every item was judged.
+
+exists is the scheduled run's precheck: it exits 10 when nothing is new and no file or decision row became unreadable
+since the last check, and 0 otherwise, a failure included; the precheck command turns only 10 into a skip, so a crash,
+which Python reports as 1, still lets the run go on and show it.
+"""
+
+from __future__ import annotations
+
+import argparse
+import datetime
+import json
+import os
+import re
+import sys
+import tempfile
+from collections.abc import Callable, Iterator
+from contextlib import AbstractContextManager
+from dataclasses import asdict, dataclass, replace
+from enum import Enum
+from pathlib import Path
+from typing import Any
+
+from handed_decisions import (
+    DecisionRow,
+    MarkdownHeading,
+    list_code_line_numbers,
+    list_decision_rows,
+    list_markdown_headings,
+)
+from integration_lock import LockTimeoutError, hold_file_lock
+
+
+class ItemKind(str, Enum):
+    DECISION_ROW = "decision-row"
+    DECIDED_FIRST = "decided-first"
+    DAILY_REPORT = "daily-report"
+    ANSWER = "answer"
+    MENTION = "mention"
+
+
+class ItemStatus(str, Enum):
+    NEW = "new"
+    CHANGED = "changed"
+
+
+class ReportedRecordError(Exception):
+    """The record of reported items is missing or cannot be read, so nothing may be reported or recorded against
+    it."""
+
+
+class RunLeaseError(Exception):
+    """Another run holds an unexpired lease, so this one must not report the same items."""
+
+
+class UnjudgedItemsError(Exception):
+    """The run did not judge every item of its list, so recording it would count unseen items as reported."""
+
+
+NOTES_ROOT = Path.home() / "Documents" / "session-notes"
+REPORT_FOLDER_NAME = "daily-decisions"
+STATE_DIRECTORY = Path(os.environ.get("CLAUDE_CONFIG_DIR", Path.home() / ".claude")).expanduser() / "daily-decisions"
+_RECORD_FILE_NAME = "reported.json"
+_MIRROR_FILE_NAME = ".reported-mirror.json"
+_LOCK_FILE_NAME = "records.lock"
+_LEASE_FILE_NAME = "run-lease.json"
+_LAST_CHECK_FILE_NAME = "last-check.json"
+_RUNS_FOLDER_NAME = "runs"
+_RUN_FILE_PATTERN = "*.json"
+_INDEX_FILE_NAME = "INDEX.md"
+_ANSWER_FOLDER_NAME = ".question-log"
+_ANSWER_FILE_PATTERN = "decisions-*.jsonl"
+_MARKDOWN_PATTERN = "*.md"
+_SKIPPED_FOLDER_NAMES = frozenset({"extracted", "backups", "versions"})
+_HIDDEN_PREFIX = "."
+_DAILY_REPORT_FOLDER_NAME = "daily-reports"
+_DECIDED_FIRST_WORDS = "먼저 정한 것"
+_SUMMARY_TITLE_STARTS = ("요약", "Summary")
+_SUPERSEDED_MARK = "SUPERSEDED"
+_DONE_SUFFIXES = ((".done.md", ".md"), (".md.done", ".md"))
+_QUOTE_PREFIX = re.compile(r"^(?:[ \t]*>[ \t]?)+")
+_CALLOUT_MARKER = re.compile(r"^\[![\w-]+\][-+]?[ \t]*")
+_LABEL_DECORATION = re.compile(r"^[#*_ \t]+")
+_LABEL_REST = re.compile(r"^[ \t]*(?:\([^)]*\))?[*_ \t]*(?P<colon>[:：])?(?P<rest>.*)$")
+_LABEL_TRIM = "*_ \t"
+_BULLET = re.compile(r"^(?:[-*+]|\d+[.)])[ \t]+(?P<text>.*)$")
+_HEADING_START = "#"
+_BOLD_START = re.compile(r"^\*\*(?P<text>[^*]+)\*\*")
+_MASTER_DECISION_PREFIX = re.compile(r"^마스터 결정[ \t]*\([^)]*\)[ \t]*[:：][ \t]*")
+_SPACES = re.compile(r"\s+")
+_DATE_FOLDER = re.compile(r"^\d{4}-\d{2}-\d{2}$")
+_ENCODING = "utf-8"
+_ID_SEPARATOR = " | "
+_CELL_SEPARATOR = " | "
+_DETAIL_SEPARATOR = " · "
+_LEAD_LENGTH = 60
+_WORDS_LENGTH = 80
+_SAME_WORDS_LENGTH = 20
+_EXCERPT_LENGTH = 400
+_FIRST_RUN_WINDOW = datetime.timedelta(hours=24)
+_EXCERPT_LIFETIME = datetime.timedelta(days=30)
+_CHECK_HISTORY_LENGTH = 30
+_SHOW_COUNT = 20
+_NO_SUMMARY_LEAD = "요약 없는 보고"
+_ANSWERS_LABEL = "(answers)"
+_LEASE_LIFETIME = datetime.timedelta(hours=3)
+_RUN_FILE_LIFETIME = datetime.timedelta(days=30)
+_RECORD_VERSION = 1
+_LOCK_WAIT_SECONDS = 30.0
+_LOCK_POLL_SECONDS = 0.1
+_TIME_KEY = "time"
+_TARGET_KEY = "target"
+_ANSWER_KEY = "answer"
+_SOURCE_KEY = "source"
+_SCOPE_KEY = "scope"
+_RELATION_KEY = "relation"
+_CONDITIONS_KEY = "conditions"
+_READING_KEY = "reading"
+_REPORTED_ON_KEY = "reported_on"
+_CHECKS_KEY = "checks"
+_UNREADABLE_KEY = "unreadable"
+_VERSION_KEY = "version"
+_FLOOR_KEY = "floor"
+_ITEMS_KEY = "items"
+_ITEM_ID_KEY = "item_id"
+_FINGERPRINT_KEY = "fingerprint"
+_EXCERPT_KEY = "excerpt"
+_RUN_KEY = "run"
+_STARTED_KEY = "started"
+_EXPIRES_KEY = "expires"
+_RESULT_KEY = "result"
+_RESULT_ITEMS = "items"
+_RESULT_NOTHING = "nothing"
+_EXIT_SUCCESS = 0
+_EXIT_RECORD_FAILURE = 2
+_EXIT_LEASE_HELD = 3
+_EXIT_NOTHING = 10
+_STATE_TEXT = "{word} {date}"
+_BELOW_LOWEST_HEADING_LEVEL = 7
+_INDEX_PATH_PARTS = 2
+_DAILY_REPORT_PATH_PARTS = 4
+
+
+@dataclass(frozen=True)
+class Item:
+    """One recorded item that may be a decision: where it is, what the report needs to judge it, and how it compares
+    with what was reported."""
+
+    item_id: str
+    fingerprint: str
+    status: ItemStatus
+    kind: ItemKind
+    project: str
+    path: str
+    line: int
+    heading: str
+    lead: str
+    excerpt: str
+    date: str
+    owner: str = ""
+    state: str = ""
+    words: str = ""
+    reading: str = ""
+    previous_excerpt: str = ""
+    same_as: tuple[str, ...] = ()
+
+
+@dataclass(frozen=True)
+class Collection:
+    items: tuple[Item, ...]
+    files_read: int
+    unreadable_files: tuple[str, ...]
+    unreadable_rows: tuple[str, ...]
+    answer_logs: tuple[tuple[str, str], ...]
+
+
+@dataclass(frozen=True)
+class ReportedItem:
+    """The excerpt only shows what a changed item said before, so it is dropped a month after the item was reported,
+    keeping the record from growing by every excerpt ever reported."""
+
+    fingerprint: str
+    excerpt: str
+    reported_on: str = ""
+
+
+@dataclass(frozen=True)
+class ReportedRecord:
+    floor: datetime.date
+    items: dict[str, ReportedItem]
+
+
+@dataclass(frozen=True)
+class _Note:
+    """A Markdown file read once: its lines, the 1-based numbers of lines inside code, and its headings."""
+
+    lines: list[str]
+    code: frozenset[int]
+    headings: tuple[MarkdownHeading, ...]
+    heading_lines: frozenset[int]
+
+
+@dataclass(frozen=True)
+class _Section:
+    heading: str
+    covered: range
+    blocks: list[tuple[int, str]]
+
+
+@dataclass(frozen=True)
+class _Label:
+    rest: str
+    is_bullet: bool
+    is_quoted: bool
+
+
+@dataclass(frozen=True)
+class _FileReading:
+    items: list[Item]
+    unreadable_rows: list[str]
+
+
+def main(arguments: list[str]) -> int:
+    options = _make_parser().parse_args(arguments)
+    run: Callable[[argparse.Namespace], int] = options.run
+
+    return run(options)
+
+
+def collect_items(notes_root: Path, today: datetime.date) -> Collection:
+    """Every item the notes hold now, before any filtering, with what could not be read."""
+    items: list[Item] = []
+    unreadable_files: list[str] = []
+    unreadable_rows: list[str] = []
+    answer_logs: list[tuple[str, str]] = []
+    files_read = 0
+
+    for path in _list_markdown_files(notes_root):
+        dated_text = _read_dated_text(path, unreadable_files)
+
+        if dated_text is not None:
+            reading = _read_markdown(notes_root, path, dated_text, today)
+            files_read += 1
+            items.extend(reading.items)
+            unreadable_rows.extend(reading.unreadable_rows)
+    for path in sorted((notes_root / _ANSWER_FOLDER_NAME).glob(_ANSWER_FILE_PATTERN)):
+        text = _read_text(path, unreadable_files)
+
+        if text is not None:
+            answers = _read_answers(notes_root, path, text, unreadable_files)
+            files_read += 1
+            items.extend(answers)
+            answer_logs.append((str(path), max((item.date for item in answers), default="")))
+    return Collection(
+        _link_same_answers(items),
+        files_read,
+        tuple(unreadable_files),
+        tuple(unreadable_rows),
+        tuple(answer_logs),
+    )
+
+
+def select_pending(items: tuple[Item, ...], record: ReportedRecord) -> tuple[Item, ...]:
+    """Items never reported, and reported items whose fingerprint changed since, with the excerpt last reported; an
+    item under a new id whose fingerprint was reported under another, as after its file moved, counts as reported.
+    Answers, which a file across computers groups, come after the notes, which come by project, file, and line, so
+    the run reads each file's items together."""
+    reported_fingerprints = {reported.fingerprint for reported in record.items.values() if reported.fingerprint}
+    pending: list[Item] = []
+
+    for item in items:
+        reported = record.items.get(item.item_id)
+
+        if reported is None and item.fingerprint not in reported_fingerprints:
+            pending.append(item)
+        elif reported is not None and reported.fingerprint != item.fingerprint:
+            pending.append(replace(item, status=ItemStatus.CHANGED, previous_excerpt=reported.excerpt))
+    return tuple(sorted(pending, key=_make_reading_order))
+
+
+def make_first_record(items: tuple[Item, ...], floor: datetime.date, today: datetime.date) -> ReportedRecord:
+    """A first record: every item dated before the floor counted as already reported."""
+    baseline = {
+        item.item_id: ReportedItem(item.fingerprint, item.excerpt, today.isoformat())
+        for item in items
+        if item.date < floor.isoformat()
+    }
+
+    return ReportedRecord(floor, baseline)
+
+
+def _make_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(description=(__doc__ or "").splitlines()[0])
+    commands = parser.add_subparsers(required=True)
+    pending = commands.add_parser("pending", help="print the items not yet reported as JSON")
+    exists = commands.add_parser("exists", help="exit 10 when nothing is to be reported, else 0, a failure included")
+    show = commands.add_parser("show", help="print a numbered slice of a run file's items as JSON")
+    mark = commands.add_parser("mark", help="record the items of a run file as reported and end the run's lease")
+    baseline = commands.add_parser("baseline", help="write the first record before the first run")
+
+    for command in (pending, exists, mark, baseline):
+        command.add_argument("--notes", type=Path, default=NOTES_ROOT, help="the notes root folder")
+        command.add_argument("--state-dir", type=Path, default=STATE_DIRECTORY, help="where the record is kept")
+    pending.add_argument(
+        "--save",
+        type=Path,
+        help="start a run: take its lease, write the list to this new file, and print only a summary",
+    )
+    show.add_argument("saved", type=Path, help="the run file pending --save wrote")
+    show.add_argument("--start", type=int, default=1, help="the number of the first item to print, from 1")
+    show.add_argument("--count", type=int, default=_SHOW_COUNT, help="how many items to print")
+    mark.add_argument("saved", type=Path, help="the run file pending --save wrote")
+    mark.add_argument(
+        "--judged",
+        type=int,
+        required=True,
+        help="how many of the run file's items the run judged; nothing is recorded unless it is all of them",
+    )
+    baseline.add_argument(
+        "--floor",
+        type=datetime.date.fromisoformat,
+        required=True,
+        help="the first day (YYYY-MM-DD) whose items the first report lists; earlier ones count as reported",
+    )
+    pending.set_defaults(run=_run_pending)
+    exists.set_defaults(run=_run_exists)
+    show.set_defaults(run=_run_show)
+    mark.set_defaults(run=_run_mark)
+    baseline.set_defaults(run=_run_baseline)
+    return parser
+
+
+def _run_pending(options: argparse.Namespace) -> int:
+    try:
+        now = datetime.datetime.now().astimezone()
+        state_directory: Path = options.state_dir
+        saved: Path | None = options.save
+        collection = collect_items(options.notes, now.date())
+        record = (
+            _read_record_or_first(state_directory, collection.items, now)
+            if saved is None
+            else _start_run(state_directory, saved.stem, collection.items, now)
+        )
+        listing = _make_listing(state_directory, collection, record, now)
+
+        if saved is None:
+            print(_dump_json(listing))
+        else:
+            _write_run_file(state_directory, saved, _dump_json(listing))
+            print(_dump_json(_make_run_summary(saved, listing)))
+        return _EXIT_SUCCESS
+    except (ReportedRecordError, LockTimeoutError, OSError) as error:
+        print(f"Nothing was listed: {type(error).__name__}: {error}", file=sys.stderr)
+        return _EXIT_RECORD_FAILURE
+    except RunLeaseError as error:
+        print(str(error), file=sys.stderr)
+        return _EXIT_LEASE_HELD
+
+
+def _run_exists(options: argparse.Namespace) -> int:
+    """Any failure lets the run go on, so the run itself writes the failure where the user sees it; files or decision
+    rows that became unreadable start it too, so a changed table shape shows on a day with nothing new."""
+    unreadable: list[str] = []
+
+    try:
+        now = datetime.datetime.now().astimezone()
+        collection = collect_items(options.notes, now.date())
+        record = _read_record_or_first(options.state_dir, collection.items, now)
+        unreadable = sorted(collection.unreadable_files + collection.unreadable_rows)
+        has_new_unreadable = bool(unreadable) and unreadable != _read_last_unreadable(options.state_dir)
+        has_items = bool(select_pending(collection.items, record)) or has_new_unreadable
+        result = _RESULT_ITEMS if has_items else _RESULT_NOTHING
+    except Exception as error:
+        has_items = True
+        result = f"failed: {type(error).__name__}: {error}"
+    _add_check(options.state_dir, result, unreadable)
+    return _EXIT_SUCCESS if has_items else _EXIT_NOTHING
+
+
+def _run_show(options: argparse.Namespace) -> int:
+    try:
+        items = json.loads(options.saved.read_text(encoding=_ENCODING))[_ITEMS_KEY]
+        start = max(options.start, 1)
+        chosen = items[start - 1 : start - 1 + max(options.count, 0)]
+        page = {
+            "total": len(items),
+            "start": start,
+            "end": start + len(chosen) - 1,
+            _ITEMS_KEY: [{"number": start + offset, **item} for offset, item in enumerate(chosen)],
+        }
+
+        print(_dump_json(page))
+        return _EXIT_SUCCESS
+    except (OSError, ValueError, KeyError, TypeError) as error:
+        print(f"Nothing was shown: {type(error).__name__}: {error}", file=sys.stderr)
+        return _EXIT_RECORD_FAILURE
+
+
+def _run_mark(options: argparse.Namespace) -> int:
+    """Adds the run's items to the record under the lock, so a second run marking at the same time loses nothing, and
+    only when the run judged all of them, so an item it never read is not counted as reported."""
+    state_directory: Path = options.state_dir
+
+    try:
+        listing = json.loads(options.saved.read_text(encoding=_ENCODING))
+        now = datetime.datetime.now().astimezone()
+
+        _check_judged_count(listing, options.judged)
+        with _hold_lock(state_directory):
+            _add_reported_items(state_directory, listing, now.date())
+            _release_lease(state_directory, options.saved.stem)
+            _write_mirror(state_directory, options.notes)
+        _remove_old_runs(state_directory, now)
+        print(f"Recorded {len(listing[_ITEMS_KEY])} items as reported in {state_directory / _RECORD_FILE_NAME}")
+        return _EXIT_SUCCESS
+    except (
+        ReportedRecordError,
+        UnjudgedItemsError,
+        LockTimeoutError,
+        OSError,
+        ValueError,
+        KeyError,
+        TypeError,
+    ) as error:
+        print(f"Nothing was recorded: {type(error).__name__}: {error}", file=sys.stderr)
+        return _EXIT_RECORD_FAILURE
+
+
+def _run_baseline(options: argparse.Namespace) -> int:
+    """The first record from a chosen day rather than the first run's time, made once before the schedule starts."""
+    state_directory: Path = options.state_dir
+
+    try:
+        today = datetime.datetime.now().astimezone().date()
+        collection = collect_items(options.notes, today)
+        record = make_first_record(collection.items, options.floor, today)
+        remaining = len(select_pending(collection.items, record))
+
+        with _hold_lock(state_directory):
+            _check_no_record(state_directory)
+            _write_record(state_directory / _RECORD_FILE_NAME, record)
+        print(f"Recorded {len(record.items)} items dated before {options.floor} as reported; {remaining} remain.")
+        return _EXIT_SUCCESS
+    except (ReportedRecordError, LockTimeoutError, OSError) as error:
+        print(f"Nothing was recorded: {type(error).__name__}: {error}", file=sys.stderr)
+        return _EXIT_RECORD_FAILURE
+
+
+def _start_run(state_directory: Path, run: str, items: tuple[Item, ...], now: datetime.datetime) -> ReportedRecord:
+    """Reads the record, or makes a first run's, before taking the lease, so a broken record never leaves one."""
+    with _hold_lock(state_directory):
+        record_path = state_directory / _RECORD_FILE_NAME
+        is_first = not record_path.exists()
+        record = (
+            make_first_record(items, _make_default_floor(now), now.date()) if is_first else _parse_record(record_path)
+        )
+
+        _take_lease(state_directory, run, now)
+        if is_first:
+            _write_first_record(state_directory, run, record)
+        return record
+
+
+def _write_first_record(state_directory: Path, run: str, record: ReportedRecord) -> None:
+    try:
+        _write_record(state_directory / _RECORD_FILE_NAME, record)
+    except BaseException:
+        _release_lease(state_directory, run)
+        raise
+
+
+def _write_run_file(state_directory: Path, saved: Path, text: str) -> None:
+    """A run whose list could not be saved cannot be marked, so it gives up its lease at once."""
+    try:
+        _write_new_file(saved, text)
+    except BaseException:
+        with _hold_lock(state_directory):
+            _release_lease(state_directory, saved.stem)
+        raise
+
+
+def _read_record_or_first(state_directory: Path, items: tuple[Item, ...], now: datetime.datetime) -> ReportedRecord:
+    record_path = state_directory / _RECORD_FILE_NAME
+
+    if record_path.exists():
+        return _parse_record(record_path)
+    else:
+        return make_first_record(items, _make_default_floor(now), now.date())
+
+
+def _make_default_floor(now: datetime.datetime) -> datetime.date:
+    return (now - _FIRST_RUN_WINDOW).date()
+
+
+def _make_listing(
+    state_directory: Path,
+    collection: Collection,
+    record: ReportedRecord,
+    now: datetime.datetime,
+) -> dict[str, Any]:
+    checks = [
+        {_TIME_KEY: check.get(_TIME_KEY), _RESULT_KEY: check.get(_RESULT_KEY)}
+        for check in _read_checks(state_directory)
+    ]
+
+    return {
+        "generated_at": now.isoformat(timespec="seconds"),
+        _FLOOR_KEY: record.floor.isoformat(),
+        "files_read": collection.files_read,
+        "unreadable_files": list(collection.unreadable_files),
+        "unreadable_rows": list(collection.unreadable_rows),
+        "answer_logs": [{"path": path, "last_date": last} for path, last in collection.answer_logs],
+        "recent_checks": checks,
+        _ITEMS_KEY: [asdict(item) for item in select_pending(collection.items, record)],
+    }
+
+
+def _make_run_summary(saved: Path, listing: dict[str, Any]) -> dict[str, Any]:
+    """What the run needs before reading its items with show: everything but the items, and their counts."""
+    counts: dict[str, dict[str, int]] = {}
+
+    for item in listing[_ITEMS_KEY]:
+        kinds = counts.setdefault(item["project"] or _ANSWERS_LABEL, {})
+
+        kinds[item["kind"]] = kinds.get(item["kind"], 0) + 1
+    return {
+        **{key: value for key, value in listing.items() if key != _ITEMS_KEY},
+        "run_file": str(saved),
+        "item_count": len(listing[_ITEMS_KEY]),
+        "item_counts": counts,
+    }
+
+
+def _make_reading_order(item: Item) -> tuple[bool, str, str, int]:
+    return (item.kind == ItemKind.ANSWER, item.project, item.path, item.line)
+
+
+def _dump_json(data: dict[str, Any]) -> str:
+    return json.dumps(data, ensure_ascii=False, indent=2)
+
+
+def _hold_lock(state_directory: Path) -> AbstractContextManager[None]:
+    state_directory.mkdir(parents=True, exist_ok=True)
+    return hold_file_lock(state_directory / _LOCK_FILE_NAME, _LOCK_WAIT_SECONDS, _LOCK_POLL_SECONDS)
+
+
+def _take_lease(state_directory: Path, run: str, now: datetime.datetime) -> None:
+    lease_path = state_directory / _LEASE_FILE_NAME
+    lease = _read_json(lease_path) if lease_path.exists() else None
+
+    if lease is not None and lease.get(_RUN_KEY) != run and _is_lease_alive(lease, now):
+        raise RunLeaseError(f"Run {lease.get(_RUN_KEY)} started {lease.get(_STARTED_KEY)} still holds the lease.")
+    else:
+        lease = {_RUN_KEY: run, _STARTED_KEY: now.isoformat(), _EXPIRES_KEY: (now + _LEASE_LIFETIME).isoformat()}
+
+        _replace_file(lease_path, json.dumps(lease))
+
+
+def _release_lease(state_directory: Path, run: str) -> None:
+    lease_path = state_directory / _LEASE_FILE_NAME
+
+    if lease_path.exists() and (_read_json(lease_path) or {}).get(_RUN_KEY) == run:
+        lease_path.unlink()
+
+
+def _add_reported_items(state_directory: Path, listing: dict[str, Any], today: datetime.date) -> None:
+    """pending --save always writes the record first, so a missing one was lost and is not silently restarted
+    without its first-run baseline."""
+    record_path = state_directory / _RECORD_FILE_NAME
+
+    if record_path.exists():
+        record = _parse_record(record_path)
+        oldest_kept = (today - _EXCERPT_LIFETIME).isoformat()
+        items = {item_id: _drop_old_excerpt(reported, oldest_kept) for item_id, reported in record.items.items()}
+
+        for entry in listing[_ITEMS_KEY]:
+            items[str(entry[_ITEM_ID_KEY])] = ReportedItem(
+                str(entry[_FINGERPRINT_KEY]),
+                str(entry[_EXCERPT_KEY]),
+                today.isoformat(),
+            )
+        _write_record(record_path, ReportedRecord(record.floor, items))
+    else:
+        raise ReportedRecordError(f"{record_path} is missing; pending --save makes it before any run can be marked")
+
+
+def _drop_old_excerpt(reported: ReportedItem, oldest_kept: str) -> ReportedItem:
+    if reported.excerpt and reported.reported_on and reported.reported_on < oldest_kept:
+        return replace(reported, excerpt="")
+    else:
+        return reported
+
+
+def _write_mirror(state_directory: Path, notes_root: Path) -> None:
+    """Auxiliary to mark: a reading copy of the default record only, so a trial against a temporary record never
+    writes into the synced notes; its failure is reported and never undoes the mark."""
+    try:
+        report_folder = notes_root / REPORT_FOLDER_NAME
+
+        if report_folder.is_dir() and _is_default_state(state_directory):
+            text = (state_directory / _RECORD_FILE_NAME).read_text(encoding=_ENCODING)
+
+            _replace_file(report_folder / _MIRROR_FILE_NAME, text)
+    except (OSError, ValueError) as error:
+        print(f"The reading copy in the report folder was not updated: {error}", file=sys.stderr)
+
+
+def _remove_old_runs(state_directory: Path, now: datetime.datetime) -> None:
+    """Auxiliary cleanup after the record is written, so its failure is reported and never undoes the mark."""
+    try:
+        deadline = (now - _RUN_FILE_LIFETIME).timestamp()
+
+        for path in (state_directory / _RUNS_FOLDER_NAME).glob(_RUN_FILE_PATTERN):
+            if path.stat().st_mtime < deadline:
+                path.unlink()
+    except OSError as error:
+        print(f"Old run files were not all removed: {error}", file=sys.stderr)
+
+
+def _parse_record(record_path: Path) -> ReportedRecord:
+    try:
+        data = json.loads(record_path.read_text(encoding=_ENCODING))
+        items = data[_ITEMS_KEY]
+
+        if data.get(_VERSION_KEY) == _RECORD_VERSION and isinstance(items, dict):
+            return ReportedRecord(
+                datetime.date.fromisoformat(data[_FLOOR_KEY]),
+                {
+                    str(key): ReportedItem(
+                        str(value[_FINGERPRINT_KEY]),
+                        str(value[_EXCERPT_KEY]),
+                        str(value.get(_REPORTED_ON_KEY, "")),
+                    )
+                    for key, value in items.items()
+                },
+            )
+        else:
+            raise ReportedRecordError(f"{record_path} is not version {_RECORD_VERSION} with an item map")
+    except (OSError, ValueError, KeyError, TypeError) as error:
+        raise ReportedRecordError(f"{record_path}: {type(error).__name__}: {error}") from error
+
+
+def _write_record(record_path: Path, record: ReportedRecord) -> None:
+    data = {
+        _VERSION_KEY: _RECORD_VERSION,
+        _FLOOR_KEY: record.floor.isoformat(),
+        _ITEMS_KEY: {item_id: asdict(value) for item_id, value in record.items.items()},
+    }
+
+    _replace_file(record_path, json.dumps(data, ensure_ascii=False, indent=1, sort_keys=True))
+
+
+def _add_check(state_directory: Path, result: str, unreadable: list[str]) -> None:
+    """Auxiliary to the precheck, whose exit code alone decides the run, so its own failure is ignored. The last
+    checks stay, so the report can tell a day with nothing new from a day the check never ran."""
+    try:
+        check = {
+            _TIME_KEY: datetime.datetime.now().astimezone().isoformat(timespec="seconds"),
+            _RESULT_KEY: result,
+            _UNREADABLE_KEY: unreadable,
+        }
+        checks = [*_read_checks(state_directory), check][-_CHECK_HISTORY_LENGTH:]
+
+        _replace_file(state_directory / _LAST_CHECK_FILE_NAME, json.dumps({_CHECKS_KEY: checks}, ensure_ascii=False))
+    except OSError:
+        pass
+
+
+def _read_checks(state_directory: Path) -> list[dict[str, Any]]:
+    path = state_directory / _LAST_CHECK_FILE_NAME
+    data = _read_json(path) if path.exists() else None
+    checks = data.get(_CHECKS_KEY) if data is not None else None
+
+    return [check for check in checks if isinstance(check, dict)] if isinstance(checks, list) else []
+
+
+def _read_last_unreadable(state_directory: Path) -> list[str]:
+    checks = _read_checks(state_directory)
+    unreadable = checks[-1].get(_UNREADABLE_KEY) if checks else None
+
+    return [str(entry) for entry in unreadable] if isinstance(unreadable, list) else []
+
+
+def _check_judged_count(listing: dict[str, Any], judged: int) -> None:
+    total = len(listing[_ITEMS_KEY])
+
+    if judged != total:
+        raise UnjudgedItemsError(f"The run judged {judged} of {total} items; read the rest with show, then mark.")
+
+
+def _check_no_record(state_directory: Path) -> None:
+    record_path = state_directory / _RECORD_FILE_NAME
+
+    if record_path.exists():
+        raise ReportedRecordError(f"{record_path} exists already; a baseline is only for the first record")
+
+
+def _is_default_state(state_directory: Path) -> bool:
+    return state_directory.expanduser().resolve() == STATE_DIRECTORY.resolve()
+
+
+def _read_json(path: Path) -> dict[str, Any] | None:
+    try:
+        data = json.loads(path.read_text(encoding=_ENCODING))
+
+        return data if isinstance(data, dict) else None
+    except (OSError, ValueError):
+        return None
+
+
+def _replace_file(path: Path, text: str) -> None:
+    """Writes beside the target and renames over it, so a reader never sees half a file."""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    descriptor, temporary = tempfile.mkstemp(dir=path.parent, prefix=f".{path.name}.", suffix=".tmp")
+
+    try:
+        with os.fdopen(descriptor, "w", encoding=_ENCODING) as handle:
+            handle.write(text)
+            handle.flush()
+            os.fsync(handle.fileno())
+        os.replace(temporary, path)
+        _sync_folder(path.parent)
+    except BaseException:
+        Path(temporary).unlink(missing_ok=True)
+        raise
+
+
+def _sync_folder(folder: Path) -> None:
+    """Makes the rename durable too, so a crash right after it leaves the new file rather than an empty one, which
+    once emptied a synced record (2026-12-06)."""
+    descriptor = os.open(folder, os.O_RDONLY)
+
+    try:
+        os.fsync(descriptor)
+    finally:
+        os.close(descriptor)
+
+
+def _write_new_file(path: Path, text: str) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with open(path, "x", encoding=_ENCODING) as handle:
+        handle.write(text)
+
+
+def _list_markdown_files(notes_root: Path) -> Iterator[Path]:
+    """Markdown files of the project folders, leaving out the report folder, hidden folders, and unpacked, backup, or
+    version copies, whose decisions are already in their originals."""
+    projects = sorted(entry for entry in notes_root.iterdir() if _is_project_folder(entry))
+
+    for project in projects:
+        for path in sorted(project.rglob(_MARKDOWN_PATTERN)):
+            if _is_read_path(path.relative_to(notes_root)) and path.is_file():
+                yield path
+
+
+def _read_text(path: Path, unreadable: list[str]) -> str | None:
+    try:
+        return path.read_text(encoding=_ENCODING)
+    except (OSError, UnicodeDecodeError) as error:
+        unreadable.append(f"{path}: {type(error).__name__}")
+        return None
+
+
+def _read_markdown(notes_root: Path, path: Path, dated_text: tuple[str, str], today: datetime.date) -> _FileReading:
+    text, date = dated_text
+    relative = path.relative_to(notes_root)
+    project = relative.parts[0]
+    note = _read_note(text)
+    sections = _list_decided_first_sections(note)
+    reading = _FileReading(_make_block_items(ItemKind.DECIDED_FIRST, relative, project, sections, date), [])
+
+    reading.items.extend(_read_mentions(relative, project, note, sections, date))
+    if path.name == _INDEX_FILE_NAME and len(relative.parts) == _INDEX_PATH_PARTS:
+        _read_decision_rows(relative, project, text, today, reading)
+    if _is_daily_report(relative):
+        _read_daily_report(relative, project, note, reading)
+    return reading
+
+
+def _read_note(text: str) -> _Note:
+    headings = list_markdown_headings(text)
+
+    return _Note(
+        text.splitlines(),
+        list_code_line_numbers(text),
+        headings,
+        frozenset(heading.line_number for heading in headings),
+    )
+
+
+def _read_dated_text(path: Path, unreadable: list[str]) -> tuple[str, str] | None:
+    """The text with the day it last changed, read in one guard, since the notes sync can remove a file between the
+    listing and the read, and one vanished file must not stop the whole listing."""
+    try:
+        date = datetime.datetime.fromtimestamp(path.stat().st_mtime).date().isoformat()
+
+        return path.read_text(encoding=_ENCODING), date
+    except (OSError, UnicodeDecodeError) as error:
+        unreadable.append(f"{path}: {type(error).__name__}")
+        return None
+
+
+def _read_decision_rows(
+    relative: Path,
+    project: str,
+    text: str,
+    today: datetime.date,
+    reading: _FileReading,
+) -> None:
+    """Rows sharing a decided date and the start of the user's words, as when one answer settles several items, are
+    told apart by their order; a row keeps its id while its state, owner, or later words change, and while a master's
+    decision loses its "마스터 결정(사용자 확인 전, …):" mark once the user confirms it."""
+    rows = list_decision_rows(text, today)
+    seen: dict[str, int] = {}
+
+    reading.unreadable_rows.extend(f"{relative}:{line}: {content}" for line, content in rows.unreadable_lines)
+    for row in rows.rows:
+        words = _MASTER_DECISION_PREFIX.sub("", _normalize(row.words))
+        base = _join_parts(
+            ItemKind.DECISION_ROW.value, _make_path_key(relative), _normalize(row.decided), words[:_WORDS_LENGTH]
+        )
+        occurrence = seen.get(base, 0)
+
+        seen[base] = occurrence + 1
+        reading.items.append(_make_decision_row_item(relative, project, row, _join_parts(base, str(occurrence))))
+
+
+def _make_decision_row_item(relative: Path, project: str, row: DecisionRow, item_id: str) -> Item:
+    state = _STATE_TEXT.format(word=row.state_word, date=row.state_on.isoformat())
+    words = _normalize(row.words)
+
+    return Item(
+        item_id=item_id,
+        fingerprint=_join_parts(words, state, _normalize(row.owner)),
+        status=ItemStatus.NEW,
+        kind=ItemKind.DECISION_ROW,
+        project=project,
+        path=str(relative),
+        line=row.line_number,
+        heading="",
+        lead=words[:_WORDS_LENGTH],
+        excerpt=_shorten(_CELL_SEPARATOR.join(row.cells.values()), _EXCERPT_LENGTH),
+        date=row.state_on.isoformat(),
+        owner=row.owner,
+        state=state,
+        words=words,
+    )
+
+
+def _read_daily_report(relative: Path, project: str, note: _Note, reading: _FileReading) -> None:
+    """A report without a summary heading is one item for the run to read whole, so its decisions are not lost, and
+    like any item it is listed again only when its text changes."""
+    sections = _list_heading_sections(note, _is_summary_title)
+    date = relative.parts[-2]
+
+    if sections:
+        reading.items.extend(_make_block_items(ItemKind.DAILY_REPORT, relative, project, sections, date))
+    else:
+        text = _normalize(" ".join(note.lines))
+
+        reading.items.append(
+            Item(
+                item_id=_join_parts(ItemKind.DAILY_REPORT.value, _make_path_key(relative), _NO_SUMMARY_LEAD),
+                fingerprint=text,
+                status=ItemStatus.NEW,
+                kind=ItemKind.DAILY_REPORT,
+                project=project,
+                path=str(relative),
+                line=1,
+                heading="",
+                lead=_NO_SUMMARY_LEAD,
+                excerpt=_shorten(text, _EXCERPT_LENGTH),
+                date=date,
+            )
+        )
+
+
+def _make_block_items(
+    kind: ItemKind,
+    relative: Path,
+    project: str,
+    sections: list[_Section],
+    date: str,
+) -> list[Item]:
+    items: dict[str, Item] = {}
+
+    for section in sections:
+        for line, block in section.blocks:
+            _add_block_item(items, _make_block_item(kind, relative, project, section.heading, line, block, date))
+    return list(items.values())
+
+
+def _add_block_item(items: dict[str, Item], item: Item) -> None:
+    """A block repeating an earlier one of the file, such as the same decision in another section, is the same item;
+    another block with the same lead, such as a second table under the same header, gets the next number."""
+    item_id = item.item_id
+    occurrence = 1
+
+    while item_id in items and items[item_id].fingerprint != item.fingerprint:
+        occurrence += 1
+        item_id = _join_parts(item.item_id, str(occurrence))
+    items.setdefault(item_id, replace(item, item_id=item_id))
+
+
+def _list_decided_first_sections(note: _Note) -> list[_Section]:
+    """Sections under a heading that names the words, and blocks a label line starts: a bold label, a bullet label,
+    a quote, or a callout title. Plan versions marked SUPERSEDED are left out."""
+    headed = [
+        section
+        for section in _list_heading_sections(note, _is_decided_first_title)
+        if not _is_superseded(note, section.covered.start - 1)
+    ]
+    labelled = []
+
+    for number, line in enumerate(note.lines, start=1):
+        label = _read_label(line) if number not in note.code and number not in note.heading_lines else None
+
+        if label is not None and not _is_superseded(note, number):
+            labelled.append(_read_label_section(note, number, label))
+    return headed + labelled
+
+
+def _is_decided_first_title(title: str) -> bool:
+    return _DECIDED_FIRST_WORDS in title
+
+
+def _is_summary_title(title: str) -> bool:
+    return title.startswith(_SUMMARY_TITLE_STARTS)
+
+
+def _is_superseded(note: _Note, line: int) -> bool:
+    """Whether the line sits under a heading marked SUPERSEDED, at any enclosing level, or in a quote or callout whose
+    first line is marked so, as a plan's folded history of earlier versions is."""
+    return _is_under_superseded_heading(note.headings, line) or _is_in_superseded_quote(note.lines, line)
+
+
+def _is_under_superseded_heading(headings: tuple[MarkdownHeading, ...], line: int) -> bool:
+    level = _BELOW_LOWEST_HEADING_LEVEL
+
+    for heading in reversed([heading for heading in headings if heading.line_number <= line]):
+        if heading.level < level:
+            level = heading.level
+            if _SUPERSEDED_MARK in heading.title:
+                return True
+    return False
+
+
+def _is_in_superseded_quote(lines: list[str], number: int) -> bool:
+    first = number
+
+    while first > 1 and _QUOTE_PREFIX.match(lines[first - 2]):
+        first -= 1
+    return bool(_QUOTE_PREFIX.match(lines[number - 1])) and _SUPERSEDED_MARK in lines[first - 1]
+
+
+def _read_label(line: str) -> _Label | None:
+    """A "먼저 정한 것" label that starts a line, or its first bullet, and ends at a colon or the line's end; a
+    sentence that only mentions the words is no label."""
+    inner = _CALLOUT_MARKER.sub("", _QUOTE_PREFIX.sub("", line))
+    bullet = _BULLET.match(inner)
+    bare = _LABEL_DECORATION.sub("", bullet.group("text") if bullet is not None else inner)
+    match = _LABEL_REST.match(bare[len(_DECIDED_FIRST_WORDS) :]) if bare.startswith(_DECIDED_FIRST_WORDS) else None
+
+    if match is not None and (match.group("colon") or not match.group("rest").strip(_LABEL_TRIM)):
+        return _Label(
+            _normalize(match.group("rest").strip(_LABEL_TRIM)),
+            bullet is not None,
+            _QUOTE_PREFIX.match(line) is not None,
+        )
+    else:
+        return None
+
+
+def _read_label_section(note: _Note, start: int, label: _Label) -> _Section:
+    """A label's text, then the bullets or paragraphs after it: a bullet label takes its indented lines, and other
+    labels run to a heading, the end of their quote, or the first line after a blank line that is not a bullet."""
+    body: list[tuple[int, str]] = []
+    opening = (start, label.rest) if label.rest else None
+
+    for number in range(start + 1, len(note.lines) + 1):
+        line = note.lines[number - 1]
+        inner = _QUOTE_PREFIX.sub("", line)
+
+        if _is_label_end(note, number, label, inner, body, opening is not None):
+            break
+        else:
+            body.append((number, inner))
+    blocks = _list_blocks(_remove_indent(body) if label.is_bullet else body, opening)
+
+    return _Section(_DECIDED_FIRST_WORDS, range(start, start + len(body) + 1), blocks)
+
+
+def _is_label_end(
+    note: _Note,
+    number: int,
+    label: _Label,
+    inner: str,
+    body: list[tuple[int, str]],
+    has_label_text: bool,
+) -> bool:
+    line = note.lines[number - 1]
+    is_quoted = _QUOTE_PREFIX.match(line) is not None
+
+    return (
+        number in note.code
+        or number in note.heading_lines
+        or inner.lstrip().startswith(_HEADING_START)
+        or (is_quoted != label.is_quoted and bool(line.strip()))
+        or (label.is_quoted and not line.strip())
+        or (label.is_bullet and not inner[:1].isspace())
+        or _is_paragraph_after_blank(inner, body, has_label_text)
+    )
+
+
+def _is_paragraph_after_blank(inner: str, body: list[tuple[int, str]], has_label_text: bool) -> bool:
+    has_text = has_label_text or any(text.strip() for _, text in body)
+
+    return (
+        bool(inner.strip())
+        and has_text
+        and bool(body)
+        and not body[-1][1].strip()
+        and _BULLET.match(inner) is None
+        and not inner[:1].isspace()
+    )
+
+
+def _remove_indent(body: list[tuple[int, str]]) -> list[tuple[int, str]]:
+    indents = [len(text) - len(text.lstrip()) for _, text in body if text.strip()]
+    indent = min(indents, default=0)
+
+    return [(number, text[indent:]) for number, text in body]
+
+
+def _list_heading_sections(note: _Note, is_wanted: Callable[[str], bool]) -> list[_Section]:
+    """Each wanted heading's section, to the next heading of the same or a higher level, outside code."""
+    sections = []
+
+    for position, heading in enumerate(note.headings):
+        if is_wanted(heading.title):
+            later = (other.line_number for other in note.headings[position + 1 :] if other.level <= heading.level)
+            end = next(later, len(note.lines) + 1)
+            body = [
+                (number, _QUOTE_PREFIX.sub("", note.lines[number - 1]))
+                for number in range(heading.line_number + 1, end)
+                if number not in note.code and number not in note.heading_lines
+            ]
+
+            sections.append(_Section(heading.title, range(heading.line_number, end), _list_blocks(body, None)))
+    return sections
+
+
+def _list_blocks(body: list[tuple[int, str]], opening: tuple[int, str] | None) -> list[tuple[int, str]]:
+    """Top-level bullets, numbered items, and paragraphs, each with its continuation lines joined; indented lines
+    belong to the block above them even after a blank line."""
+    blocks: list[tuple[int, list[str]]] = [(opening[0], [opening[1]])] if opening is not None else []
+    is_open = opening is not None
+
+    for number, text in body:
+        bullet = _BULLET.match(text)
+
+        if bullet is not None:
+            blocks.append((number, [bullet.group("text")]))
+            is_open = True
+        elif not text.strip():
+            is_open = False
+        elif blocks and (is_open or text[:1].isspace()):
+            blocks[-1][1].append(text.strip())
+        else:
+            blocks.append((number, [text.strip()]))
+            is_open = True
+    return [(number, _normalize(" ".join(parts))) for number, parts in blocks if _normalize(" ".join(parts))]
+
+
+def _read_mentions(relative: Path, project: str, note: _Note, sections: list[_Section], date: str) -> list[Item]:
+    """Lines naming the words outside every section read, so a record in a shape this tool misses still reaches the
+    run, which leaves plain mentions out."""
+    covered = {number for section in sections for number in section.covered}
+    items: dict[str, Item] = {}
+
+    for number, line in enumerate(note.lines, start=1):
+        if _is_mention(note, covered, number, line):
+            _add_block_item(items, _make_block_item(ItemKind.MENTION, relative, project, "", number, line, date))
+    return list(items.values())
+
+
+def _is_mention(note: _Note, covered: set[int], number: int, line: str) -> bool:
+    return (
+        _DECIDED_FIRST_WORDS in line
+        and number not in covered
+        and number not in note.code
+        and not _is_superseded(note, number)
+    )
+
+
+def _make_block_item(
+    kind: ItemKind,
+    relative: Path,
+    project: str,
+    heading: str,
+    line: int,
+    block: str,
+    date: str,
+) -> Item:
+    """The id is the kind of section and the bold text that starts the block, or its start when there is none, so a
+    renamed heading or a reworded rest of the bullet is the same item, reported again as changed."""
+    bold = _BOLD_START.match(block)
+    lead = _normalize(bold.group("text")) if bold is not None else _shorten(block, _LEAD_LENGTH)
+
+    return Item(
+        item_id=_join_parts(kind.value, _make_path_key(relative), lead),
+        fingerprint=_normalize(block),
+        status=ItemStatus.NEW,
+        kind=kind,
+        project=project,
+        path=str(relative),
+        line=line,
+        heading=heading,
+        lead=lead,
+        excerpt=_shorten(block, _EXCERPT_LENGTH),
+        date=date,
+    )
+
+
+def _read_answers(notes_root: Path, path: Path, text: str, unreadable: list[str]) -> list[Item]:
+    """The user's recorded answers; the report finds each one's project from its source text."""
+    items = []
+
+    for number, line in enumerate(text.splitlines(), start=1):
+        entry = _parse_answer(line)
+
+        if entry is not None:
+            items.append(_make_answer_item(notes_root, path, number, entry))
+        elif line.strip():
+            unreadable.append(f"{path}:{number}: not an answer entry")
+    return items
+
+
+def _parse_answer(line: str) -> dict[str, str] | None:
+    try:
+        entry = json.loads(line)
+
+        return (
+            {key: str(value) for key, value in entry.items()}
+            if isinstance(entry, dict) and entry.get(_TIME_KEY) and entry.get(_TARGET_KEY)
+            else None
+        )
+    except ValueError:
+        return None
+
+
+def _make_answer_item(notes_root: Path, path: Path, number: int, entry: dict[str, str]) -> Item:
+    target = _shorten(entry[_TARGET_KEY], _WORDS_LENGTH)
+    details = (
+        entry.get(_RELATION_KEY, ""),
+        entry.get(_SCOPE_KEY, ""),
+        entry.get(_CONDITIONS_KEY, ""),
+        entry.get(_ANSWER_KEY, ""),
+        entry.get(_SOURCE_KEY, ""),
+    )
+
+    return Item(
+        item_id=_join_parts(ItemKind.ANSWER.value, entry[_TIME_KEY], target),
+        fingerprint="",
+        status=ItemStatus.NEW,
+        kind=ItemKind.ANSWER,
+        project="",
+        path=str(path.relative_to(notes_root)),
+        line=number,
+        heading="",
+        lead=target,
+        excerpt=_shorten(_DETAIL_SEPARATOR.join(part for part in details if part), _EXCERPT_LENGTH),
+        date=entry[_TIME_KEY][:10],
+        state=entry.get(_RELATION_KEY, ""),
+        words=_normalize(entry.get(_ANSWER_KEY, "")),
+        reading=_normalize(entry.get(_READING_KEY, "")),
+    )
+
+
+def _link_same_answers(items: list[Item]) -> tuple[Item, ...]:
+    """An answer whose words a decision row quotes names that row, so the report writes the decision once."""
+    rows = [item for item in items if item.kind == ItemKind.DECISION_ROW]
+
+    return tuple(_link_answer(item, rows) if item.kind == ItemKind.ANSWER else item for item in items)
+
+
+def _link_answer(answer: Item, rows: list[Item]) -> Item:
+    start = answer.words[:_SAME_WORDS_LENGTH]
+    same = (
+        tuple(f"{row.path}:{row.line}" for row in rows if start in row.words)
+        if len(start) == _SAME_WORDS_LENGTH
+        else ()
+    )
+
+    return replace(answer, same_as=same) if same else answer
+
+
+def _make_path_key(relative: Path) -> str:
+    """A plan renamed when it is done keeps its items."""
+    text = str(relative)
+
+    for suffix, plain in _DONE_SUFFIXES:
+        text = text[: -len(suffix)] + plain if text.endswith(suffix) else text
+    return text
+
+
+def _join_parts(*parts: str) -> str:
+    """Item ids and fingerprints are readable text rather than hashes, since the secret read guard refuses to show a
+    file of random-looking values and the run reads its own lists."""
+    return _ID_SEPARATOR.join(parts)
+
+
+def _normalize(text: str) -> str:
+    return _SPACES.sub(" ", text).strip()
+
+
+def _shorten(text: str, length: int) -> str:
+    return _normalize(text)[:length]
+
+
+def _is_project_folder(entry: Path) -> bool:
+    return entry.is_dir() and not entry.name.startswith(_HIDDEN_PREFIX) and entry.name != REPORT_FOLDER_NAME
+
+
+def _is_read_path(relative: Path) -> bool:
+    return not any(part.startswith(_HIDDEN_PREFIX) or part in _SKIPPED_FOLDER_NAMES for part in relative.parts[:-1])
+
+
+def _is_daily_report(relative: Path) -> bool:
+    return (
+        len(relative.parts) >= _DAILY_REPORT_PATH_PARTS
+        and relative.parts[-3] == _DAILY_REPORT_FOLDER_NAME
+        and bool(_DATE_FOLDER.match(relative.parts[-2]))
+    )
+
+
+def _is_lease_alive(lease: dict[str, Any], now: datetime.datetime) -> bool:
+    """A lease whose expiry cannot be read counts as expired, so a broken file never blocks every later run."""
+    try:
+        return datetime.datetime.fromisoformat(str(lease.get(_EXPIRES_KEY, ""))) > now
+    except (ValueError, TypeError):
+        return False
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))
