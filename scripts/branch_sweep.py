@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Delete local branches no session uses once their work is merged, after each guarded merge or on request.
+"""Delete branches no session uses once their work is merged, after each guarded merge or on request.
 
 pr-merge.py runs it with --after-merge after every merge; by hand it deletes only what a saved preview listed, so the
 user sees each branch before it goes:
@@ -17,8 +17,13 @@ branch and its worktree together while other tools make the branch first. A merg
 request used waits the same hour, since a session may have just made it at a merged head. It deletes with
 `git branch -D` (integration_commands.delete_local_branch). Before deleting it writes each name, tip, and restore
 command to branch-sweep/ in the repository's Git folder; the desktop app opens a session whose branch is gone in the
-original checkout, so restore a branch before reopening its session. --remote also deletes merged branches on GitHub,
-each with a lease on its tip, only when the user asks.
+original checkout, so restore a branch before reopening its session.
+
+After a merge, pr-merge.py names the pull request it merged, and the sweep deletes that pull request's head branch on
+GitHub, as GitHub's own automatic deletion does, whatever that repository setting says (user decision, 2026-12-06). It
+keeps a branch from another repository, one that moved after the merge, and one an open pull request uses, and lists
+it for restoring first. --remote also deletes the other merged branches on GitHub, each with a lease on its tip, only
+when the user asks.
 """
 
 from __future__ import annotations
@@ -60,6 +65,7 @@ from workflow_policy import (
     RestoreSide,
     WorkflowMode,
     format_restore_line,
+    read_committed_policy,
     read_common_git_directory,
     read_original_checkout,
     read_original_policy,
@@ -77,6 +83,17 @@ _RECORD_RETRY_SECONDS = 1.0
 _SEARCH_DAY_FORMAT = "%Y-%m-%d"
 _PULL_FIELDS = "number,headRefName,headRefOid"
 _OPEN_FIELDS = "headRefName,baseRefName"
+_MERGED_HEAD_FIELDS = "number,state,baseRefName,headRefName,headRefOid,isCrossRepository"
+_FIELD_SEPARATOR = ","
+_FIELD_TYPES: dict[str, type] = {
+    "number": int,
+    "state": str,
+    "baseRefName": str,
+    "headRefName": str,
+    "headRefOid": str,
+    "isCrossRepository": bool,
+}
+_MERGED_STATE = "MERGED"
 _WORKTREE_PREFIX = "worktree "
 _HEAD_PREFIX = "HEAD "
 _BRANCH_PREFIX = "branch "
@@ -94,7 +111,6 @@ _REF_FIELD_SEPARATOR = " "
 _FETCH_PRUNE = ("fetch", "--quiet", "--prune", REMOTE)
 _SEEN_FORMAT = 1
 _ENCODING = "utf-8"
-_DELETED_MARK = "-"
 _REJECTED_MARK = "!"
 _MERGED_REASON = "its commits are in merged pull requests"
 _UNMERGED_REASON = "has commits no merged pull request holds"
@@ -102,6 +118,9 @@ _UNTIMED_EMPTY_REASON = "has no commits of its own, and the sweep cannot tell wh
 _IDLE_EMPTY_REASON = "has no commits of its own and has sat at this tip for an hour"
 _RECENT_EMPTY_REASON = "has no commits of its own but has sat at this tip for less than an hour"
 _RECENT_MERGED_REASON = "its commits are merged under another branch's name, and it sat at this tip under an hour"
+_OPEN_BASE_REASON = "an open pull request's base"
+_OPEN_HEAD_REASON = "an open pull request's head"
+_MERGED_HEAD_REASON = "the head of the pull request the merge tool just merged"
 
 
 class _BranchKind(str, Enum):
@@ -160,6 +179,7 @@ class _SweepOptions:
     save_preview: Path | None
     from_preview: Path | None
     lock_wait: float
+    merged_pull: int | None
 
 
 def main(arguments: Sequence[str]) -> int:
@@ -195,6 +215,7 @@ def _parse_options(arguments: Sequence[str]) -> _SweepOptions:
     parser.add_argument("--from-preview", type=Path, help="with --apply, the preview --save-preview wrote")
     parser.add_argument("--after-merge", action="store_true", help=argparse.SUPPRESS)
     parser.add_argument("--lock-wait", type=float, help=argparse.SUPPRESS)
+    parser.add_argument("--merged-pull", type=int, help=argparse.SUPPRESS)
     parsed = parser.parse_args(arguments)
 
     _check_options(parser, parsed)
@@ -205,19 +226,23 @@ def _parse_options(arguments: Sequence[str]) -> _SweepOptions:
         save_preview=parsed.save_preview,
         from_preview=parsed.from_preview,
         lock_wait=parsed.lock_wait if parsed.lock_wait is not None else DEFAULT_WAIT_SECONDS,
+        merged_pull=parsed.merged_pull,
     )
 
 
 def _check_options(parser: argparse.ArgumentParser, parsed: argparse.Namespace) -> None:
-    """--after-merge is pr-merge.py's own run, passing its lock wait; every other deletion needs a saved preview."""
+    """--after-merge is pr-merge.py's own run, passing its lock wait and the pull request it merged; every other
+    deletion needs a saved preview."""
     if parsed.apply and parsed.from_preview is None:
         parser.error("--apply deletes only a saved preview's list: run --save-preview <file> first and show it")
     elif parsed.from_preview is not None and not parsed.apply:
         parser.error("--from-preview needs --apply")
     elif parsed.after_merge and (parsed.apply or parsed.remote or parsed.save_preview is not None):
-        parser.error("--after-merge is the merge tool's own run and takes only --lock-wait")
+        parser.error("--after-merge is the merge tool's own run and takes only --lock-wait and --merged-pull")
     elif parsed.after_merge and parsed.lock_wait is None:
         parser.error("--after-merge needs --lock-wait")
+    elif parsed.merged_pull is not None and not parsed.after_merge:
+        parser.error("--merged-pull is the merge tool's own run and comes with --after-merge")
 
 
 def _sweep(options: _SweepOptions) -> None:
@@ -228,7 +253,8 @@ def _sweep(options: _SweepOptions) -> None:
 
     git(root, *_FETCH_PRUNE)
     worktrees = _list_worktrees(root)
-    kept = _list_kept_branches(root, base, worktrees)
+    open_uses = _list_open_pull_uses(root)
+    kept = _list_kept_branches(root, base, worktrees, open_uses)
     branches = [_read_side_branches(root, side, base_ref) for side in sides]
     pulls = _list_merged_pulls(root, base, _list_candidate_commits(branches, kept))
     merged_commits = _list_merged_commits(root, pulls, base_ref)
@@ -243,8 +269,10 @@ def _sweep(options: _SweepOptions) -> None:
     if options.save_preview is not None:
         _write_preview(options.save_preview, deleting)
     if options.apply and deleting:
-        print(f"Restore list: {_write_restore_list(root, deleting)}")
+        _print_restore_list(root, deleting)
         _delete_branches(root, deleting)
+    if options.merged_pull is not None:
+        _delete_merged_head(root, base, options.merged_pull)
 
 
 def _read_base(root: Path) -> str:
@@ -279,13 +307,24 @@ def _list_merged_pulls(root: Path, base: str, commits: Sequence[str]) -> tuple[_
         return ()
 
 
-def _read_merged_records(root: Path, base: str, narrowing: Sequence[str]) -> list[Any]:
+def _read_merged_records(root: Path, base: str, narrowing: Sequence[str]) -> list[dict[str, Any]]:
     limit = [] if narrowing else ["--limit", str(_FULL_LIST_LIMIT)]
-    arguments = ["--state", "merged", "--base", base, "--json", _PULL_FIELDS, *limit, *narrowing]
-    records: list[Any] = read_json(["gh", "pr", "list", *arguments], root)
+    arguments = ["--state", "merged", "--base", base, *limit, *narrowing]
+    records = _read_pull_records(root, arguments, _PULL_FIELDS)
 
     _check_listing_complete(records, narrowing)
     return records
+
+
+def _read_pull_records(root: Path, arguments: Sequence[str], fields: str) -> list[dict[str, Any]]:
+    """GitHub's listing of pull requests; an answer of any other shape is a failure, never fewer pull requests, since a
+    missing open pull request would let the sweep delete a branch it uses."""
+    records = read_json(["gh", "pr", "list", *arguments, "--json", fields], root)
+
+    if isinstance(records, list) and all(_is_pull_record(record, fields) for record in records):
+        return records
+    else:
+        raise CommandError(f"GitHub listed pull requests in a shape the sweep cannot read: {records!r:.200}")
 
 
 def _list_candidate_commits(branches: Sequence[_SideBranches], kept: dict[str, str]) -> list[str]:
@@ -296,15 +335,27 @@ def _list_candidate_commits(branches: Sequence[_SideBranches], kept: dict[str, s
     return sorted({own[-1] for own in owned})
 
 
-def _list_kept_branches(root: Path, base: str, worktrees: Sequence[_WorktreeEntry]) -> dict[str, str]:
-    """Each branch a session may still use, with the reason; the same names are kept locally and on GitHub."""
-    arguments = ["--state", "open", "--limit", str(_FULL_LIST_LIMIT), "--json", _OPEN_FIELDS]
-    open_pulls: list[Any] = read_json(["gh", "pr", "list", *arguments], root)
-    kept = {name: "an open pull request's base" for name in (record["baseRefName"] for record in open_pulls)}
+def _list_open_pull_uses(root: Path) -> dict[str, str]:
+    """Each branch an open pull request uses, with the reason; deleting one on GitHub closes or retargets that pull
+    request."""
+    open_pulls = _read_pull_records(root, ["--state", "open", "--limit", str(_FULL_LIST_LIMIT)], _OPEN_FIELDS)
+    uses = {record["baseRefName"]: _OPEN_BASE_REASON for record in open_pulls}
 
     _check_listing_complete(open_pulls, [])
-    kept.update({name: "a desktop app session that is not archived names it" for name in _list_app_branches()})
-    kept.update({record["headRefName"]: "an open pull request's head" for record in open_pulls})
+    uses.update({record["headRefName"]: _OPEN_HEAD_REASON for record in open_pulls})
+    return uses
+
+
+def _list_kept_branches(
+    root: Path,
+    base: str,
+    worktrees: Sequence[_WorktreeEntry],
+    open_uses: dict[str, str],
+) -> dict[str, str]:
+    """Each branch a session may still use, with the reason; a --remote sweep keeps the same names on GitHub."""
+    kept = {name: "a desktop app session that is not archived names it" for name in _list_app_branches()}
+
+    kept.update(open_uses)
     for entry in worktrees:
         kept.update(_list_worktree_branches(root, entry))
     kept[base] = "the base branch"
@@ -652,21 +703,120 @@ def _delete_local_branch(root: Path, verdict: _BranchVerdict) -> bool:
         return True
 
 
+def _delete_merged_head(root: Path, base: str, number: int) -> None:
+    """As GitHub's own automatic deletion does, so finished branches stop piling up where that setting is off (user
+    decision, 2026-12-06). Only a branch of this repository goes, and only while the freshly fetched base still records
+    pull requests, which a re-run after the repository changed its workflow would not otherwise check."""
+    record = _read_merged_pull(root, base, number)
+    head = _BranchVerdict(
+        side=RestoreSide.REMOTE,
+        name=record["headRefName"],
+        tip=record["headRefOid"],
+        kind=_BranchKind.MERGED,
+        reason=_MERGED_HEAD_REASON,
+        pull_number=number,
+    )
+
+    if record["isCrossRepository"]:
+        _report_kept_head(head, f"it lives in the repository pull request #{number} came from")
+    elif _is_guarded_base(root, base):
+        _delete_unused_head(root, head)
+    else:
+        _report_kept_head(head, f"{base} no longer records the pull-request workflow")
+
+
+def _delete_unused_head(root: Path, head: _BranchVerdict) -> None:
+    """Open pull requests are read again right before GitHub's tip, so only one opened in the seconds before the push
+    goes unseen; the restore list brings its branch back."""
+    open_uses = _list_open_pull_uses(root)
+    tip = _read_github_tips(root, [head.name]).get(head.name, "")
+
+    if not tip:
+        _print_restore_list(root, [head])
+        print(f"{head.name} is already gone from GitHub.")
+    elif tip != head.tip:
+        _report_kept_head(head, f"it moved to {tip[:12]} after the merge")
+    elif head.name in open_uses:
+        _report_kept_head(head, open_uses[head.name])
+    else:
+        _print_restore_list(root, [head])
+        _delete_remote_branches(root, [head])
+
+
+def _report_kept_head(head: _BranchVerdict, reason: str) -> None:
+    print(f"Kept {head.name} on GitHub: {reason}.")
+
+
+def _print_restore_list(root: Path, verdicts: Sequence[_BranchVerdict]) -> None:
+    print(f"Restore list: {_write_restore_list(root, verdicts)}")
+
+
+def _read_merged_pull(root: Path, base: str, number: int) -> dict[str, Any]:
+    """The pull request the merge tool names, only as a merge into this repository's base in the shape the sweep reads;
+    anything else stops the sweep before it deletes on GitHub."""
+    record: dict[str, Any] = read_json(["gh", "pr", "view", str(number), "--json", _MERGED_HEAD_FIELDS], root)
+
+    if _is_merged_into(record, base):
+        return record
+    else:
+        raise CommandError(
+            f"pull request #{number} is not one merged into {base} that the sweep can read: {record!r:.200}"
+        )
+
+
+def _is_guarded_base(root: Path, base: str) -> bool:
+    policy = read_committed_policy(root, REMOTE_REF_PREFIX + base)
+
+    return policy is not None and policy.mode == WorkflowMode.PULL_REQUEST and policy.base == base
+
+
+def _read_github_tips(root: Path, names: Sequence[str]) -> dict[str, str]:
+    """Each named branch's tip on GitHub as of now; a branch that is gone has none."""
+    listing = git(root, "ls-remote", REMOTE, *(BRANCH_REF_PREFIX + name for name in names))
+    rows = [line.split() for line in listing.splitlines()]
+
+    return {ref.removeprefix(BRANCH_REF_PREFIX): commit for commit, ref in rows}
+
+
 def _delete_remote_branches(root: Path, verdicts: Sequence[_BranchVerdict]) -> None:
-    """One push for all, each deletion leased on the tip the sweep saw, so a branch pushed meanwhile stays."""
+    """One push for all, each deletion leased on the tip the sweep saw, so a branch pushed meanwhile stays. GitHub is
+    read again afterwards, since a lost answer says nothing about what it did."""
     leases = [f"--force-with-lease={BRANCH_REF_PREFIX}{verdict.name}:{verdict.tip}" for verdict in verdicts]
     refspecs = [f":{BRANCH_REF_PREFIX}{verdict.name}" for verdict in verdicts]
     result = run_command(["git", "-C", str(root), "push", "--porcelain", REMOTE, *leases, *refspecs])
-    lines = [line for line in result.stdout.splitlines() if line.startswith((_DELETED_MARK, _REJECTED_MARK))]
-    deleted = sum(1 for line in lines if line.startswith(_DELETED_MARK))
 
-    print(f"Deleted {deleted} of {len(verdicts)} branches on {REMOTE}.")
-    for line in lines:
+    for line in result.stdout.splitlines():
         if line.startswith(_REJECTED_MARK):
             print(f"Kept on {REMOTE}: {line}")
     if result.returncode != 0:
-        print(f"Some branches on {REMOTE} were kept: {result.stderr.strip()}")
+        print(f"The push to {REMOTE} did not finish cleanly: {result.stderr.strip()}")
+    _report_remote_deletions(root, verdicts)
     git(root, *_FETCH_PRUNE)
+
+
+def _report_remote_deletions(root: Path, verdicts: Sequence[_BranchVerdict]) -> None:
+    try:
+        remaining = _read_github_tips(root, [verdict.name for verdict in verdicts])
+    except CommandError as error:
+        print(f"Could not read {REMOTE} again to see which branches are gone ({error}); the restore list has them all.")
+    else:
+        deleted = [verdict for verdict in verdicts if verdict.name not in remaining]
+
+        print(f"Deleted {len(deleted)} of {len(verdicts)} branches on {REMOTE}.")
+
+
+def _is_pull_record(record: Any, fields: str) -> bool:
+    names = fields.split(_FIELD_SEPARATOR)
+
+    return isinstance(record, dict) and all(isinstance(record.get(name), _FIELD_TYPES[name]) for name in names)
+
+
+def _is_merged_into(record: Any, base: str) -> bool:
+    return (
+        _is_pull_record(record, _MERGED_HEAD_FIELDS)
+        and record["state"] == _MERGED_STATE
+        and record["baseRefName"] == base
+    )
 
 
 def _check_listing_complete(records: Sequence[Any], narrowing: Sequence[str]) -> None:

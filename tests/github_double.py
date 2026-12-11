@@ -20,7 +20,7 @@ GITHUB_DOUBLE_STATE at a folder holding state.json:
      "runCountSequence": [<total_count of each run listing page>, ...], "pageSize": <entries per page>,
      "actionsReadable": true, "checksReadable": false,
      "mergeDelaySeconds": 0,
-     "deleteBranchOnMerge": false,
+     "deleteBranchOnMerge": false, "moveHeadAfterMerge": false,
      "jobs": {"<job id>": <REST job>}, "annotations": {"<job id>": [<annotations>]},
      "runs": {"<run id>": <REST workflow run>},
      "afterRerun": {"jobs": [[<jobs>], ...]},
@@ -58,7 +58,8 @@ and update-branch really merges the base into the head, so a test sees both
 branches move exactly as GitHub would. Before each call it points
 refs/pull/<number>/head at each open pull request's head, as GitHub keeps it
 for every pull request, and a merge with deleteBranchOnMerge deletes the head
-branch after that ref holds it. Each call is appended to calls.jsonl.
+branch after that ref holds it, while moveHeadAfterMerge adds a commit to the
+head branch right after the merge, as a push that lands then does. Each call is appended to calls.jsonl.
 A job re-run (POST actions/jobs/<id>/rerun) raises its run's attempt, keeps the
 job among the head's earlier jobs, and makes afterRerun's jobs the head's
 check sequence; "refused" fails without doing that, "lost" does it and still
@@ -99,6 +100,9 @@ COMPARE_PATH = "repos/{owner}/{repo}/compare/"
 PULLS_PATH = "repos/{owner}/{repo}/pulls/"
 REPOSITORY_PATH = "repos/{owner}/{repo}"
 AUTO_DELETE_KEY = "deleteBranchOnMerge"
+MOVE_HEAD_KEY = "moveHeadAfterMerge"
+MOVED_HEAD_MESSAGE = "Chore: push after the merge"
+DOUBLE_IDENTITY = ["-c", "user.name=github-double", "-c", "user.email=double@example.invalid"]
 MERGED_SINCE_PREFIX = "merged:>="
 MERGED_DAY_FORMAT = "%Y-%m-%d"
 PULL_HEAD_REF = "refs/pull/{number}/head"
@@ -243,7 +247,17 @@ def merge_pull_request(state: dict[str, Any], arguments: list[str]) -> int:
         run_git(state["remote"], ["update-ref", PULL_HEAD_REF.format(number=number), head])
         if state.get(AUTO_DELETE_KEY, False):
             run_git(state["remote"], ["update-ref", "-d", f"refs/heads/{pull['head']}", head])
+        if state.get(MOVE_HEAD_KEY, False):
+            move_branch_tip(state["remote"], pull["head"], head)
         return 0
+
+
+def move_branch_tip(remote: str, branch: str, tip: str) -> None:
+    """Add an empty commit on top of the branch, as a push that lands right after the merge does."""
+    arguments = [*DOUBLE_IDENTITY, "commit-tree", f"{tip}^{{tree}}", "-p", tip, "-m", MOVED_HEAD_MESSAGE]
+    moved = run_git(remote, arguments)
+
+    run_git(remote, ["update-ref", f"refs/heads/{branch}", moved, tip])
 
 
 def answer_api(state: dict[str, Any], path: str, options: list[str]) -> int:
@@ -261,9 +275,6 @@ def answer_api(state: dict[str, Any], path: str, options: list[str]) -> int:
         return compare_commits(state["remote"], base, head, options)
     elif path.startswith(PULLS_PATH) and path.endswith(UPDATE_BRANCH_SUFFIX):
         return update_pull_branch(state, path[len(PULLS_PATH) : -len(UPDATE_BRANCH_SUFFIX)], options)
-    elif path == REPOSITORY_PATH and options == ["--jq", ".delete_branch_on_merge"]:
-        print(json.dumps(bool(state.get(AUTO_DELETE_KEY, False))))
-        return 0
     elif path == REPOSITORY_PATH and not options:
         owner = {"type": state.get("ownerType", "User")}
         deletes = bool(state.get(AUTO_DELETE_KEY, False))
@@ -636,6 +647,7 @@ def describe_pull_request(state: dict[str, Any], number: str) -> dict[str, Any]:
         "headRefName": pull["head"],
         "headRefOid": head,
         "mergeCommit": merge_commit,
+        "isCrossRepository": pull.get("isCrossRepository", False),
     }
 
 

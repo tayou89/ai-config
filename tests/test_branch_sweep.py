@@ -3,6 +3,8 @@
 
 from __future__ import annotations
 
+import contextlib
+import io
 import json
 import os
 import subprocess
@@ -10,11 +12,13 @@ import time
 import unittest
 from pathlib import Path
 from typing import Any
+from unittest import mock
 
 from workflow_world import BASE, RECORDS_FOLDER, WorkflowWorld, load_script
 
 folder_owner = load_script("folder_owner")
 integration_commands = load_script("integration_commands")
+branch_sweep = load_script("branch_sweep")
 
 POLICY = {"mode": "pull-request", "base": BASE, "requiredChecks": ["checks"]}
 EXIT_DONE = 0
@@ -27,6 +31,15 @@ SEARCH_LIMIT = 1000
 EMPTY_COMMIT = "0" * 40
 UPDATE_BRANCH_CALL = ["api", "repos/{owner}/{repo}/pulls/2/update-branch", "--method", "PUT"]
 ENCODING = "utf-8"
+MALFORMED_LISTINGS = (None, {}, [{}], {"message": "Not Found"}, [{"headRefName": 2, "baseRefName": BASE}])
+MERGED_RECORD = {
+    "number": 1,
+    "state": "MERGED",
+    "baseRefName": BASE,
+    "headRefName": "task-a",
+    "headRefOid": "a" * 40,
+    "isCrossRepository": False,
+}
 
 
 def open_task(world: WorkflowWorld, number: int, branch: str, commits: int = 1) -> tuple[Path, str]:
@@ -86,6 +99,19 @@ def run_gh(world: WorkflowWorld, arguments: list[str]) -> str:
     )
 
     return result.stdout.strip()
+
+
+def make_remote_verdict(name: str, tip: str, number: int) -> Any:
+    """The sweep's verdict to delete a merged branch on GitHub; the script is loaded at run time, so its type is not
+    known statically."""
+    return branch_sweep._BranchVerdict(
+        side=branch_sweep.RestoreSide.REMOTE,
+        name=name,
+        tip=tip,
+        kind=branch_sweep._BranchKind.MERGED,
+        reason="merged",
+        pull_number=number,
+    )
 
 
 def write_app_record(world: WorkflowWorld, session: str, **fields: Any) -> None:
@@ -326,6 +352,79 @@ class SweepTest(unittest.TestCase):
 
         self.assertEqual(result.returncode, EXIT_DONE, result.stderr)
         self.assertTrue(self.has_branch("side"))
+
+    def test_a_branch_pushed_after_the_sweep_read_it_stays_on_github(self) -> None:
+        seen_tip = make_merged_branch(self.world, 1, "task-a")
+        pushed_tip = self.world.remote_tip()
+        output = io.StringIO()
+
+        self.world.git(self.world.remote, "update-ref", "refs/heads/task-a", pushed_tip)
+        with mock.patch.dict(os.environ, self.world.environment), contextlib.redirect_stdout(output):
+            branch_sweep._delete_remote_branches(self.world.original, [make_remote_verdict("task-a", seen_tip, 1)])
+        self.assertIn("Kept on origin: !", output.getvalue())
+        self.assertIn("Deleted 0 of 1 branches on origin.", output.getvalue())
+        self.assertEqual(self.world.git(self.world.remote, "rev-parse", "refs/heads/task-a"), pushed_tip)
+
+
+class PullRecordTest(unittest.TestCase):
+    """An odd answer from GitHub stops the sweep instead of reading as fewer pull requests, which would let it delete a
+    branch an open pull request uses."""
+
+    def test_refuses_pull_request_listings_of_any_other_shape(self) -> None:
+        for answer in MALFORMED_LISTINGS:
+            with self.subTest(answer=answer), mock.patch.object(branch_sweep, "read_json", return_value=answer):
+                self.assertRaises(branch_sweep.CommandError, branch_sweep._list_open_pull_uses, Path.cwd())
+
+    def test_reads_a_pull_request_merged_into_the_base(self) -> None:
+        with mock.patch.object(branch_sweep, "read_json", return_value=MERGED_RECORD):
+            self.assertEqual(branch_sweep._read_merged_pull(Path.cwd(), BASE, 1), MERGED_RECORD)
+
+    def test_refuses_a_merged_pull_request_of_another_shape_state_or_base(self) -> None:
+        answers = (
+            None,
+            {},
+            {**MERGED_RECORD, "state": "OPEN"},
+            {**MERGED_RECORD, "baseRefName": "other"},
+            {**MERGED_RECORD, "isCrossRepository": None},
+        )
+
+        for answer in answers:
+            with self.subTest(answer=answer), mock.patch.object(branch_sweep, "read_json", return_value=answer):
+                self.assertRaises(branch_sweep.CommandError, branch_sweep._read_merged_pull, Path.cwd(), BASE, 1)
+
+
+class MergedHeadTest(unittest.TestCase):
+    """Edges of the step that deletes the merged head on GitHub that the stand-in GitHub cannot reach."""
+
+    def test_the_merged_pull_request_comes_only_with_the_merge_tools_run(self) -> None:
+        with contextlib.redirect_stderr(io.StringIO()), self.assertRaises(SystemExit):
+            branch_sweep._parse_options(["--merged-pull", "1"])
+
+    def test_an_unreadable_github_tip_deletes_nothing(self) -> None:
+        stand_ins = {
+            "_read_merged_pull": mock.Mock(return_value=MERGED_RECORD),
+            "_is_guarded_base": mock.Mock(return_value=True),
+            "_list_open_pull_uses": mock.Mock(return_value={}),
+            "_read_github_tips": mock.Mock(side_effect=branch_sweep.CommandError("ls-remote failed")),
+            "_delete_remote_branches": mock.Mock(),
+        }
+
+        with mock.patch.multiple(branch_sweep, **stand_ins):
+            self.assertRaises(branch_sweep.CommandError, branch_sweep._delete_merged_head, Path.cwd(), BASE, 1)
+        stand_ins["_delete_remote_branches"].assert_not_called()
+
+    def test_a_failed_second_read_points_to_the_restore_list(self) -> None:
+        output = io.StringIO()
+        verdict = make_remote_verdict(MERGED_RECORD["headRefName"], MERGED_RECORD["headRefOid"], 1)
+        failure = branch_sweep.CommandError("offline")
+
+        with (
+            mock.patch.object(branch_sweep, "_read_github_tips", side_effect=failure),
+            contextlib.redirect_stdout(output),
+        ):
+            branch_sweep._report_remote_deletions(Path.cwd(), [verdict])
+        self.assertIn("Could not read origin again", output.getvalue())
+        self.assertIn("the restore list has them all", output.getvalue())
 
 
 if __name__ == "__main__":
