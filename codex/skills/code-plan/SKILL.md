@@ -3,7 +3,7 @@ name: code-plan
 description: Prepare evidence-based plans for substantial features, structural changes, complex fixes, or operational changes (settings, scheduled jobs, access, data moves), have them reviewed, and carry them out on your recommendation; skip trivial edits and already settled planning.
 ---
 
-<!-- Adapted from skills/code-plan/SKILL.md at 9420b9f26ad7de098611b71e5c666f09d180942d -->
+<!-- Adapted from skills/code-plan/SKILL.md at 9ad2947c67fc2b89740a9383b439d23bd509ef00 -->
 <!-- Left out or changed on purpose (audited 2026-11-24):
 - The opening authorization line, and sections 7 and 9 reuse existing answers instead of asking again: Codex permissions (codex/MIGRATION.md, "Repeated plan/build/commit approvals"). Section 10 also asks to confirm the commit is your own and unpushed before amending, which Claude's commit wrapper checks.
 - Section 1 uses the project's plan folder or plans/ and leaves global Git ignore settings to the shared install: codex/MIGRATION.md, "claude-plans/ plus global Git ignore changes".
@@ -147,7 +147,7 @@ Before the plan's review, audit every diff block line-by-line against every rule
 
 ## 7. Review, Show, and Go On
 
-Have the plan independently reviewed as `decisions-and-collaboration` "Plans and recommendations" sets, show a concrete plan, and begin without waiting for approval, as Core Work Principles item 2 sets (decision 2026-12-05). No implementation before that review. The plan lists what still waits on the user (the `collaboration-core` "Tools and permissions" asks it needs and decisions the user kept), each rule change as one plain line, and the prerequisite designs; only the steps that depend on a waiting ask wait for its answer. An answer already given for the same plan or concrete implementation remains valid, whether given in this session or relayed as `session-management` "Working alongside other sessions" describes; record it and continue (decision 2026-11-30). Do not turn routine implementation choices or fixes into repeated approval gates. In a project whose rules adopt `milestone-delivery`, that skill sets which steps of a milestone wait on the user.
+Have the plan independently reviewed as `decisions-and-collaboration` "Plans and recommendations" sets, show a concrete plan, and begin without waiting for approval, as Core Work Principles item 2 sets (decision 2026-12-05). No implementation before that review. The plan lists what still waits on the user (the questions `decisions-and-collaboration` leaves to the user, such as the `collaboration-core` "Tools and permissions" asks it needs and decisions the user kept, never a question you can decide on your recommendation, which goes under "먼저 정한 것"; decision 2026-12-11), each rule change as one plain line, and the prerequisite designs; only the steps that depend on a waiting ask wait for its answer. An answer already given for the same plan or concrete implementation remains valid, whether given in this session or relayed as `session-management` "Working alongside other sessions" describes; record it and continue (decision 2026-11-30). Do not turn routine implementation choices or fixes into repeated approval gates. In a project whose rules adopt `milestone-delivery`, that skill sets which steps of a milestone wait on the user.
 
 ## 8. After Review
 

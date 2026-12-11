@@ -85,6 +85,11 @@ _SAME_WINDOW_SECONDS = 60
 _CLAUDE_CACHE_MAX_AGE_MINUTES = 30
 _MINIMUM_ELAPSED_WORKDAYS = 0.5
 _CACHED_INPUT_WEIGHT = 0.1
+# A free plan, or a free workspace, has no subscription share to review on, so its run is refused and the review
+# goes to Claude, even when Codex reports a weekly window for it.
+_FREE_PLAN = "free"
+_FREE_PLAN_PREFIX = "free_"
+_NO_SUBSCRIPTION = "Codex has no subscription (free plan), so it is not used"
 _OUTPUT_WEIGHT = 8
 _DEFAULT_PERCENT_PER_WEIGHT = 1.37e-6
 _EVENT_RESERVE = "reserve"
@@ -211,12 +216,20 @@ class BudgetStatus:
     report: dict[str, object]
 
 
+def _is_free_plan(plan: object) -> bool:
+    normalized = plan.strip().lower() if isinstance(plan, str) else ""
+
+    return normalized == _FREE_PLAN or normalized.startswith(_FREE_PLAN_PREFIX)
+
+
 def parse_codex_limits(answer: object) -> CodexLimits:
     try:
         if not isinstance(answer, dict):
             return CodexLimits(0.0, None, "codex-limits.py printed no JSON object")
         elif "error" in answer:
             return CodexLimits(0.0, None, str(answer["error"]))
+        elif _is_free_plan(answer.get("plan")):
+            return CodexLimits(0.0, None, _NO_SUBSCRIPTION)
         elif "seven_day" not in answer or "seven_day_resets" not in answer:
             return CodexLimits(0.0, None, "Codex did not report its weekly window")
         else:

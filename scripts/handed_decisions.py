@@ -58,6 +58,7 @@ _WORD_GROUP = "word"
 _MONTH_GROUP = "month"
 _DAY_GROUP = "day"
 _STATE_HEADERS = ("상태", "State")
+_DECIDED_HEADERS = ("정한 날", "정한 날짜", "Date decided")
 _OWNER_HEADERS = ("맡은 세션", "Owner session")
 _WORDS_HEADERS = ("사용자 말과 날짜", "사용자 말(날짜)", "User's words with their date")
 _STEP_HEADERS = ("할 일", "Step")
@@ -145,6 +146,37 @@ class HandedTablesReading:
 
 
 @dataclass(frozen=True)
+class DecisionRow:
+    """A readable row of a decision table: its 1-based line, its cells by column header, its decided date as written,
+    the user's words, its owner, and its state."""
+
+    line_number: int
+    cells: dict[str, str]
+    decided: str
+    words: str
+    owner: str
+    state_word: str
+    state_on: datetime.date
+
+
+@dataclass(frozen=True)
+class DecisionRows:
+    """The readable rows of a notes index's decision tables, and the lines that look like rows but cannot be read."""
+
+    rows: tuple[DecisionRow, ...]
+    unreadable_lines: tuple[tuple[int, str], ...]
+
+
+@dataclass(frozen=True)
+class MarkdownHeading:
+    """A heading outside code: its 1-based line, its level (the number of #), and its title."""
+
+    line_number: int
+    level: int
+    title: str
+
+
+@dataclass(frozen=True)
 class _Section:
     start: int
     end: int
@@ -212,6 +244,40 @@ def read_handed_tables(text: str, today: datetime.date) -> HandedTablesReading:
         tuple(sorted(unreadable)),
         not readable and any(_mentions_handed_word(line) for number, line in enumerate(lines) if number not in code),
     )
+
+
+def list_decision_rows(text: str, today: datetime.date) -> DecisionRows:
+    """Every readable row of the decision tables, for a reader that reports decisions rather than chases them, with the
+    lines read_handed_tables cannot read, so a renamed heading or column is named rather than silently dropped."""
+    lines = text.splitlines()
+    code = _list_code_lines(lines)
+    sections = [section for section in _list_handed_sections(lines, code) if section.kind == TableKind.DECISION]
+    tables = [table for section in sections for table in _list_tables(lines, code, section)]
+    rows = (
+        _read_decision_row(table, line_number, cells, today)
+        for table in tables
+        if _has_required_columns(table)
+        for line_number, cells in table.rows
+    )
+
+    return DecisionRows(
+        tuple(row for row in rows if row is not None),
+        read_handed_tables(text, today).unreadable_lines,
+    )
+
+
+def list_markdown_headings(text: str) -> tuple[MarkdownHeading, ...]:
+    lines = text.splitlines()
+
+    return tuple(
+        MarkdownHeading(number + 1, len(match.group(_LEVEL_GROUP)), match.group("title"))
+        for number, match in _list_headings(lines, _list_code_lines(lines))
+    )
+
+
+def list_code_line_numbers(text: str) -> frozenset[int]:
+    """1-based numbers of the lines inside fenced or indented code."""
+    return frozenset(number + 1 for number in _list_code_lines(text.splitlines()))
 
 
 def _list_code_lines(lines: list[str]) -> set[int]:
@@ -370,6 +436,34 @@ def _make_row(
     )
 
 
+def _read_decision_row(
+    table: _Table,
+    line_number: int,
+    cells: list[str],
+    today: datetime.date,
+) -> DecisionRow | None:
+    state = (
+        _parse_state(cells[_find_column(table.header, _STATE_HEADERS)], today, table.kind)
+        if len(cells) == len(table.header)
+        else None
+    )
+
+    if state is not None:
+        decided_column = _find_optional_column(table.header, _DECIDED_HEADERS)
+
+        return DecisionRow(
+            line_number=line_number,
+            cells=dict(zip(table.header, cells)),
+            decided=cells[decided_column] if decided_column is not None else "",
+            words=cells[_find_column(table.header, _WORDS_HEADERS)],
+            owner=cells[_find_column(table.header, _OWNER_HEADERS)],
+            state_word=state[0],
+            state_on=state[1],
+        )
+    else:
+        return None
+
+
 def _list_stray_lines(
     lines: list[str],
     code: set[int],
@@ -486,6 +580,10 @@ def _is_overdue(handed_on: datetime.date, today: datetime.date) -> bool:
 
 def _find_column(header: list[str], names: tuple[str, ...]) -> int:
     return next(number for number, cell in enumerate(header) if cell in names)
+
+
+def _find_optional_column(header: list[str], names: tuple[str, ...]) -> int | None:
+    return next((number for number, cell in enumerate(header) if cell in names), None)
 
 
 def _has_required_columns(table: _Table) -> bool:
