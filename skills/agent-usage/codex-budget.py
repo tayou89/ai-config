@@ -627,7 +627,8 @@ def _read_claude_cache(now: datetime) -> ClaudeLimits:
         percent = float(weekly["percentUsed"])
     except (OSError, ValueError, KeyError, StopIteration, TypeError, AttributeError):
         return ClaudeLimits(None, None)
-    if now - measured > timedelta(minutes=_CLAUDE_CACHE_MAX_AGE_MINUTES) or resets <= now:
+    # clock-order: fresh only within the age either way; the panel wrote "at" on its own clock
+    if abs(now - measured) > timedelta(minutes=_CLAUDE_CACHE_MAX_AGE_MINUTES) or resets <= now:
         return ClaudeLimits(None, None)
     else:
         return ClaudeLimits(percent, resets)

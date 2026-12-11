@@ -250,6 +250,7 @@ RUNTIME_SCRIPTS = (
     "notes-place-hook.py",
     "plan-reminder-hook.py",
     "tab-revive.py",
+    "orca-tab-sweep.py",
 )
 MAINTENANCE_SCRIPTS = (
     "install.py",
