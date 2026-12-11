@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import datetime
+import importlib.util
 import json
 import os
 import subprocess
@@ -11,7 +12,9 @@ import sys
 import tempfile
 import unittest
 from pathlib import Path
+from types import ModuleType
 from typing import Any
+from unittest import mock
 
 REPOSITORY_ROOT = Path(__file__).resolve().parent.parent
 HOOK_SCRIPT = REPOSITORY_ROOT / "scripts" / "question-log-hook.py"
@@ -35,6 +38,15 @@ class QuestionLogTest(unittest.TestCase):
 
     def tearDown(self) -> None:
         self._home.cleanup()
+
+    def test_questions_made_at_the_same_moment_get_different_ids(self) -> None:
+        question_log = _load_question_log()
+
+        with mock.patch.object(question_log.time, "time", return_value=1.0):
+            first = question_log._make_question_entry(SESSION, "dialog", "첫 질문인가요?", "")
+            second = question_log._make_question_entry(SESSION, "dialog", "둘째 질문인가요?", "")
+
+        self.assertNotEqual(first["id"], second["id"])
 
     def test_records_dialog_question_with_its_answer(self) -> None:
         self._answer_dialog("배포 스크립트를 지금 돌릴까요?", "아니요, 내일")
@@ -349,6 +361,21 @@ class QuestionLogTest(unittest.TestCase):
         lines = [line for path in paths for line in path.read_text(encoding="utf-8").splitlines()]
 
         return [json.loads(line) for line in lines if line.strip()]
+
+
+
+def _load_question_log() -> ModuleType:
+    path = REPOSITORY_ROOT / "scripts" / "question_log.py"
+    specification = importlib.util.spec_from_file_location("question_log", path)
+
+    if specification and specification.loader:
+        module = importlib.util.module_from_spec(specification)
+
+        sys.modules["question_log"] = module
+        specification.loader.exec_module(module)
+        return module
+    else:
+        raise ImportError("cannot load question_log")
 
 
 if __name__ == "__main__":
