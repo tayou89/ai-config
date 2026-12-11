@@ -229,6 +229,36 @@ class DecisionTableTest(unittest.TestCase):
         self.assertEqual((len(reading.due_rows), reading.unreadable_lines, reading.is_table_missing), (1, (), False))
 
 
+class DecisionRowListTest(unittest.TestCase):
+    def test_rows_of_every_state_are_listed_with_their_cells(self) -> None:
+        text = make_index(make_row("끝남 11-30"), make_row(HANDED_TWO_DAYS_AGO, owner="설정 탭"))
+        rows = handed_decisions.list_decision_rows(text, TODAY).rows
+
+        self.assertEqual(
+            [(row.line_number, row.owner, row.state_word) for row in rows],
+            [(9, "깃 가지 정리", "끝남"), (10, "설정 탭", "맡김")],
+        )
+        self.assertEqual(rows[0].decided, "11-29")
+        self.assertEqual(rows[0].words, '"네"(11-29)')
+        self.assertEqual(rows[0].state_on, datetime.date(2026, 11, 30))
+
+    def test_unreadable_rows_are_returned_apart(self) -> None:
+        reading = handed_decisions.list_decision_rows(make_index(make_row("고민 중")), TODAY)
+
+        self.assertEqual(reading.rows, ())
+        self.assertEqual([line for line, _ in reading.unreadable_lines], [FIRST_ROW_LINE])
+
+    def test_headings_and_code_lines(self) -> None:
+        text = "# 하나\n\n## 둘\n\n\x60\x60\x60\n## 코드 안\n\x60\x60\x60\n"
+        headings = handed_decisions.list_markdown_headings(text)
+
+        self.assertEqual(
+            [(heading.line_number, heading.level, heading.title) for heading in headings],
+            [(1, 1, "하나"), (3, 2, "둘")],
+        )
+        self.assertEqual(handed_decisions.list_code_line_numbers(text), frozenset({5, 6, 7}))
+
+
 class FollowUpTableTest(unittest.TestCase):
     def test_follow_up_handed_on_two_days_ago_is_due(self) -> None:
         reading = read(make_follow_up_index(make_follow_up_row(HANDED_TWO_DAYS_AGO, check="")))
