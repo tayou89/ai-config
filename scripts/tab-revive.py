@@ -27,7 +27,7 @@ from collections import Counter
 from collections.abc import Iterable, Sequence
 from dataclasses import asdict, dataclass, field, replace
 from datetime import datetime
-from enum import StrEnum
+from enum import Enum
 from pathlib import Path
 from typing import Any
 
@@ -154,7 +154,8 @@ WantedBy=default.target
 }
 
 
-class _Command(StrEnum):
+# A str mix-in rather than StrEnum, which needs Python 3.11: the macOS system Python that installs this is 3.9.
+class _Command(str, Enum):
     RECORD = "record"
     REVIVE = "revive"
     STATUS = "status"
@@ -162,7 +163,7 @@ class _Command(StrEnum):
     UNINSTALL_UNITS = "uninstall-units"
 
 
-class _Outcome(StrEnum):
+class _Outcome(str, Enum):
     OPENED = "opened"
     ALREADY_RUNNING = "already-running"
     FAILED = "failed"
@@ -746,7 +747,7 @@ def _reopen_tabs(
         else:
             record.results[tab.session_id] = result
             _save_revive_record(record)
-            print(f"{_build_tab_label(tab)}: {result.outcome}")
+            print(f"{_build_tab_label(tab)}: {result.outcome.value}")
             remaining.pop(0)
         if remaining and result.outcome != _Outcome.ALREADY_RUNNING:
             _wait_for_load(timing)
@@ -1033,12 +1034,14 @@ def _build_timing(options: argparse.Namespace) -> _Timing:
 def _parse_arguments(arguments: Sequence[str]) -> argparse.Namespace:
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0] if __doc__ else None)
     commands = parser.add_subparsers(dest="command", required=True)
-    revive = commands.add_parser(_Command.REVIVE, help="reopen the earlier boot's tabs once the Orca server answers")
+    revive = commands.add_parser(
+        _Command.REVIVE.value, help="reopen the earlier boot's tabs once the Orca server answers"
+    )
 
-    commands.add_parser(_Command.RECORD, help="record the Claude tabs open now")
-    commands.add_parser(_Command.STATUS, help="show the units, this boot's record, and its revive")
-    commands.add_parser(_Command.INSTALL_UNITS, help="install and enable the systemd user units (Linux)")
-    commands.add_parser(_Command.UNINSTALL_UNITS, help="stop, disable, and remove the systemd user units")
+    commands.add_parser(_Command.RECORD.value, help="record the Claude tabs open now")
+    commands.add_parser(_Command.STATUS.value, help="show the units, this boot's record, and its revive")
+    commands.add_parser(_Command.INSTALL_UNITS.value, help="install and enable the systemd user units (Linux)")
+    commands.add_parser(_Command.UNINSTALL_UNITS.value, help="stop, disable, and remove the systemd user units")
     revive.add_argument("--dry-run", action="store_true", help="print what would reopen without waiting or opening")
     revive.add_argument("--boot-id", default="", help="treat this as the current boot (to try a dry run now)")
     revive.add_argument("--settle-seconds", type=float, default=_SETTLE_SECONDS)
