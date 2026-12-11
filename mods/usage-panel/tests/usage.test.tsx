@@ -97,6 +97,7 @@ const GEMINI_USAGE = {
     { kind: 'five_hour', percentUsed: 3, resetsAt: '2026-11-04T11:00:00Z' },
     { kind: 'seven_day', percentUsed: 8, resetsAt: '2026-11-07T09:00:00Z' },
   ],
+  setting: { model: 'gemini-4-carbon', effort: 'high' },
 }
 const geminiReader: { output: GeminiOutput; reads: number } = { output: GEMINI_USAGE, reads: 0 }
 // The store a test starts with: the Codex line shown, as before it could hide,
@@ -2633,6 +2634,7 @@ test('with the Codex line hidden, a Gemini line follows Claude and no Codex serv
     }
     expect(await textOf(ui, /^5h 3%$/)).toBe('5h 3%')
     expect(await textOf(ui, /^Week 8%$/)).toBe('Week 8%')
+    expect((await ui.find({ key: 'gemini-setting' }))?.text).toBe('gemini-4-carbon high')
     expect(await textOf(ui, /^5h 52%$/)).toBeUndefined()
     expect(await ui.find({ key: 'codex-details' })).toBeUndefined()
     expect((await ui.find({ key: 'codex-switch' }))?.text).toBe('Codex 보기')
@@ -2734,6 +2736,7 @@ test('a session takes the Gemini reading another made and reads anew once it is 
   const unknown = await $.ui.mount({ ...ABOVE, surface: 'desktop' })
 
   expect((await unknown.find({ key: 'gemini-unknown' }))?.text).toBe('모름')
+  expect(await unknown.find({ key: 'gemini-setting' })).toBeUndefined()
   await unknown.unmount()
   expect(geminiReader.reads).toBe(0)
   await clock.advance(61_000)
@@ -2741,6 +2744,7 @@ test('a session takes the Gemini reading another made and reads anew once it is 
   const known = await $.ui.mount({ ...ABOVE, surface: 'desktop' })
 
   expect(await textOf(known, /^5h 3%$/)).toBe('5h 3%')
+  expect((await known.find({ key: 'gemini-setting' }))?.text).toBe('gemini-4-carbon high')
   await known.unmount()
 })
 

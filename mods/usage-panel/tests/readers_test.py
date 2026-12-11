@@ -595,12 +595,12 @@ class GeminiReaderTest(unittest.TestCase):
     def tearDown(self) -> None:
         self._home_folder.cleanup()
 
-    def _install_reader(self) -> None:
+    def _install_reader(self, extra: str = "") -> None:
         folder = os.path.join(self._home, ".claude", "skills", "outside-review")
 
         os.makedirs(folder)
         with open(os.path.join(folder, "gemini_review.py"), "w", encoding="utf-8") as file:
-            file.write(GEMINI_STUB)
+            file.write(GEMINI_STUB + extra)
 
     def _read(self) -> dict[str, Any]:
         argv = [PYTHON, "-I", "-c", GEMINI, self._path, "", NOW_ONLY, LIMIT_SECONDS]
@@ -629,6 +629,15 @@ class GeminiReaderTest(unittest.TestCase):
                 ]
             },
         )
+
+    def test_a_reader_naming_its_model_and_thinking_level_adds_them_read_or_not(self) -> None:
+        self._install_reader('\nMODEL_NAME = "gemini-4-carbon"\nEFFORT = "high"\n')
+        setting = {"model": "gemini-4-carbon", "effort": "high"}
+
+        self.assertEqual(self._read(), {"error": "Gemini's limits could not be read", "setting": setting})
+        with open(os.path.join(self._home, "limits.json"), "w", encoding="utf-8") as file:
+            json.dump({"five_hour_percent": 90, "five_hour_reset": "", "weekly_percent": 70, "weekly_reset": ""}, file)
+        self.assertEqual(self._read()["setting"], setting)
 
     def test_an_unread_usage_a_failing_reader_or_a_missing_one_reads_as_an_error(self) -> None:
         self.assertEqual(self._read(), {"error": "Gemini's limits could not be read"})
