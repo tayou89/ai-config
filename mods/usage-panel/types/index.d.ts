@@ -163,6 +163,21 @@ export type Shared<T> = { at: number; output: T }
 // for, or none (the empty key) for a reading that is the same in every folder.
 export type SharedFile<T> = { entries?: Record<string, Shared<T>> }
 
+// Gemini's limits as the band shows them, from `agy usage` through the outside
+// review's reader; `readAt` is when the reading this session last took was
+// made, here or in another session, or when its own read failed.
+export type Gemini = {
+  limits: Limit[]
+  limitsAt?: number
+  readAt?: number
+}
+
+// What the shared Gemini reader prints: the limits as used shares, or why none.
+export type GeminiOutput = {
+  limits?: Limit[]
+  error?: string
+}
+
 export type Codex = {
   limits: Limit[]
   limitsAt?: number
@@ -322,6 +337,8 @@ declare module 'claude-code' {
       where: Shaped<Where | null>
       helpers: Shaped<Helper[]>
       codex: Shaped<Codex>
+      gemini: Shaped<Gemini>
+      codexShown: Shaped<boolean>
       insights: Shaped<Insight[]>
       note: Shaped<Insight | null>
       tick: Shaped<number>
