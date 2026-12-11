@@ -34,13 +34,13 @@ from owner_world import (
     POST_TOOL_USE,
     SESSION_START,
     SESSION_WRITES_COMMAND,
-    SHOWS_SHELL_HANDLES,
     TERMINAL,
     THIRD,
     WORKING_PROGRAM,
     OwnerWorld,
     Session,
     ended_process_start,
+    shows_shell_handles,
     terminal_row,
     working_process,
 )
@@ -48,8 +48,8 @@ from workflow_world import BASE, ENCODING, SCRIPTS_DIRECTORY
 
 NESTED_SHELLS = 14
 # A terminal whose only process is an idle shell is seen and closed without a question where the shell's environment
-# shows its handle; macOS hides it, so there the terminal cannot be seen and is asked about (Mac probe, 2026-12-11).
-IDLE_SHELL_DECISION = PASS if SHOWS_SHELL_HANDLES else ASK
+# shows its handle; macOS 27 hides it, so there the terminal cannot be seen and is asked about (Mac probe, 2026-12-11).
+IDLE_SHELL_DECISION = PASS if shows_shell_handles() else ASK
 PENDING_TAKE_NOTE = "was asked to take the folder"
 PENDING_GUESSED_NOTE = "was asked to run where it may write in this folder"
 GUESSED_WRITE_NOTE = "named this folder and may have written in it"

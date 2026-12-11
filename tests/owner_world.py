@@ -10,6 +10,7 @@ the session running the tests.
 from __future__ import annotations
 
 import contextlib
+import functools
 import json
 import os
 import subprocess
@@ -20,7 +21,7 @@ from pathlib import Path
 from typing import Any
 
 from steady_clock import SteadyClock
-from workflow_world import BASE, ENCODING, SCRIPTS_DIRECTORY, WorkflowWorld
+from workflow_world import BASE, ENCODING, SCRIPTS_DIRECTORY, WorkflowWorld, load_script
 
 POLICY = {"mode": "pull-request", "base": BASE, "requiredChecks": ["checks"]}
 HOST_SESSION_VARIABLE = "CLAUDE_CODE_HOST_SESSION_ID"
@@ -96,8 +97,30 @@ STOPPED_ORCA_FILE_NAME = "orca-stopped"
 WORKING_PROGRAM = [sys.executable, "-c", "import time; time.sleep(60)"]
 BACKGROUND_PROGRAM = [sys.executable, "-c", "import subprocess; subprocess.run(['sleep', '60'])"]
 IDLE_SHELL = ["sh"]
-SHOWS_SHELL_HANDLES = sys.platform.startswith("linux")
+SHELL_PROBE_VARIABLE = "OWNER_WORLD_SHELL_PROBE"
+integration_commands = load_script("integration_commands")
+SHELL_PROBE_SCRIPT = "echo started; read line"
 RUNNING_SESSIONS_FOLDER = "sessions"
+
+
+@functools.cache
+def shows_shell_handles() -> bool:
+    """Whether the guard can read an idle shell's terminal handle on this computer: macOS 27.0.1 hides the environment
+    of Apple-signed programs such as sh from `ps -E` (Mac probe, 2026-12-11) while GitHub's macOS runners show it, so
+    the computer running the tests is asked rather than guessed from its system. The shell says it started before it is
+    read, since before that the process still holds this one's environment."""
+    marker = str(os.getpid())
+    environment = {**os.environ, SHELL_PROBE_VARIABLE: marker}
+    shell = subprocess.Popen(
+        ["sh", "-c", SHELL_PROBE_SCRIPT], stdin=subprocess.PIPE, stdout=subprocess.PIPE, env=environment
+    )
+
+    try:
+        shell.stdout.readline()
+        return integration_commands.read_process_variable(SHELL_PROBE_VARIABLE).get(shell.pid) == marker
+    finally:
+        shell.kill()
+        shell.wait()
 
 
 def terminal_row(
