@@ -36,6 +36,7 @@ TERMINALS_FILE = "terminals.json"
 MIDDLE_BOOT = "22222222-middle"
 SECOND_BOOT = "33333333-second"
 FOURTH_BOOT = "44444444-third"
+BYPASS = "--dangerously-skip-permissions"
 NO_WAIT = tab_revive._Timing(
     runtime_poll=0,
     runtime_wait_limit=0,
@@ -644,6 +645,434 @@ class TabReviveTest(unittest.TestCase):
         self.assertNotIn("--cwd", missing_errors)
         self.assertEqual(empty_code, tab_revive._REOPEN_NOT_OPENED_EXIT)
         self.assertIn("--model", empty_errors)
+
+    def test_revive_restarts_a_pane_orca_restored_without_the_recorded_bypass(
+        self,
+    ) -> None:
+        self._record_old_boot_with("s1", BYPASS)
+        self.world.add_tab("s1", handle="term_orca")
+        self._list_terminals(("term_orca", "tab-1"))
+        calls = self._answer_wait_and_close()
+        self._start_conversations_on_create()
+        self.assertEqual(self._revive(), 0)
+        result = tab_revive._read_revive_record(NEW_BOOT).results["s1"]
+
+        self.assertEqual(result.outcome, tab_revive._Outcome.RESTARTED)
+        self.assertEqual([call[:2] for call in calls], [["terminal", "wait"], ["terminal", "close"]])
+        self.assertIn("--tab", calls[1])
+        self.assertIn(BYPASS, self.world.read_lines(STARTED_FILE)[0]["command"])
+        self.assertIn("옵션 되살려 다시 엶", self.world.read_report())
+        self.assertFalse(
+            (self.world.state / "repairing.json").exists()
+            and json.loads((self.world.state / "repairing.json").read_text())
+        )
+
+    def test_a_restart_closes_only_the_pane_when_its_tab_holds_another(self) -> None:
+        self._record_old_boot_with("s1", BYPASS)
+        self.world.add_tab("s1", handle="term_orca")
+        self._list_terminals(("term_orca", "tab-1"), ("term_other", "tab-1"))
+        calls = self._answer_wait_and_close()
+        self._start_conversations_on_create()
+        self._revive()
+
+        self.assertNotIn("--tab", calls[1])
+
+    def test_a_busy_or_unlisted_pane_is_left_running_and_its_options_kept(self) -> None:
+        self._record_old_boot_with("s1", BYPASS)
+        self.world.add_tab("s1", handle="term_orca")
+        self._list_terminals(("term_orca", "tab-1"))
+        calls = self._answer_wait_and_close(wait_succeeds=False)
+        self.assertEqual(self._revive(), 0)
+        result = tab_revive._read_revive_record(NEW_BOOT).results["s1"]
+
+        self.assertEqual(
+            (result.outcome, result.repair_pending),
+            (tab_revive._Outcome.ALREADY_RUNNING, True),
+        )
+        self.assertIn(tab_revive._TAB_BUSY, result.detail)
+        self.assertEqual([call[:2] for call in calls], [["terminal", "wait"]])
+        self.assertEqual(self.world.read_lines(STARTED_FILE), [])
+        tab_revive._record_tabs()
+        self.assertTrue(tab_revive._list_snapshots()[-1].tabs[0].bypass_permissions)
+
+    def test_a_truncated_tab_list_closes_nothing(self) -> None:
+        self._record_old_boot_with("s1", BYPASS)
+        self.world.add_tab("s1", handle="term_orca")
+        listed = {
+            "ok": True,
+            "result": {
+                "terminals": [{"handle": "term_orca", "tabId": "tab-1"}],
+                "truncated": True,
+            },
+        }
+        (self.world.orca_folder / TERMINALS_FILE).write_text(json.dumps(listed))
+        calls = self._answer_wait_and_close()
+        self._revive()
+
+        self.assertEqual(calls, [])
+        self.assertIn(
+            tab_revive._TAB_LIST_UNREADABLE,
+            tab_revive._read_revive_record(NEW_BOOT).results["s1"].detail,
+        )
+
+    def test_a_tab_closed_for_a_restart_that_does_not_open_is_carried_on(self) -> None:
+        self._record_old_boot_with("s1", BYPASS)
+        self.world.add_tab("s1", handle="term_orca")
+        self._list_terminals(("term_orca", "tab-1"))
+        self._answer_wait_and_close()
+        self._revive()
+        tab_revive._record_tabs()
+
+        self.assertEqual(
+            tab_revive._read_revive_record(NEW_BOOT).results["s1"].outcome,
+            tab_revive._Outcome.FAILED,
+        )
+        self.assertEqual([tab.session_id for tab in tab_revive._list_snapshots()[-1].tabs], ["s1"])
+        self.assertTrue(tab_revive._list_snapshots()[-1].tabs[0].bypass_permissions)
+
+    def test_record_writes_what_a_tab_runs_once_no_revive_is_repairing_it(self) -> None:
+        self._record_old_boot_with("s1", BYPASS + " --model opus")
+        self.world.add_tab("s1", handle="term_orca")
+        tab_revive._record_tabs()
+        unrepaired_by_nobody = tab_revive._list_snapshots()[-1].tabs[0]
+
+        self._hold_revive_lock()
+        tab_revive._record_tabs()
+        restored_during_revive = tab_revive._list_snapshots()[-1].tabs[0]
+
+        self.assertEqual(
+            (unrepaired_by_nobody.bypass_permissions, unrepaired_by_nobody.model),
+            (False, ""),
+        )
+        self.assertEqual(
+            (restored_during_revive.bypass_permissions, restored_during_revive.model),
+            (True, "opus"),
+        )
+
+    def test_a_tab_closing_itself_is_marked_and_its_old_pane_waking_is_told_once(
+        self,
+    ) -> None:
+        pid = self.world.add_tab("s1", handle="term_a")
+
+        tab_revive._record_tabs()
+        self._write_transcript("s1", 'orca terminal close --terminal "$ORCA_TERMINAL_HANDLE"')
+        self.world.remove_process(pid)
+        tab_revive._record_tabs()
+        closed = tab_revive._read_catalog()["s1"]
+
+        self.assertEqual(closed.closed_by, "self")
+        self.world.add_tab("s1", handle="term_old")
+        tab_revive._record_tabs()
+        tab_revive._record_tabs()
+        lines = [line for line in self.world.bulletin.read_text().splitlines() if "되살아난 탭" in line]
+
+        self.assertEqual(len(lines), 1)
+        self.assertIn("스스로 닫음", lines[0])
+        self.assertLessEqual(len(lines[0]), BULLETIN_ENTRY_LIMIT)
+        self.assertIsNone(tab_revive._read_catalog()["s1"].closed_at)
+
+    def test_a_close_is_told_from_the_last_turn_only(self) -> None:
+        quoted_rule = "closes its own terminal last: orca terminal close --terminal $ORCA_TERMINAL_HANDLE"
+        cases = {
+            "quoted": [("user", quoted_rule), ("assistant", "git status")],
+            "earlier": [
+                ("assistant", "orca terminal close --terminal $ORCA_TERMINAL_HANDLE"),
+                ("user", "다시"),
+                ("assistant", "ls"),
+            ],
+            "other tab": [
+                ("user", "닫아"),
+                ("assistant", "orca terminal close --terminal term_other"),
+            ],
+            "own pane": [
+                ("user", "닫아"),
+                ("assistant", "orca-ide terminal close --json"),
+            ],
+        }
+        found = {}
+
+        for name, turns in cases.items():
+            self._write_turns(name, turns)
+            found[name] = tab_revive._detect_closed_by(tab_revive._Tab(name, "", "", "", "term_a", "", False, "", ""))
+        self.assertEqual(
+            found,
+            {
+                "quoted": tab_revive._ClosedBy.OTHER,
+                "earlier": tab_revive._ClosedBy.OTHER,
+                "other tab": tab_revive._ClosedBy.OTHER,
+                "own pane": tab_revive._ClosedBy.SELF,
+            },
+        )
+
+    def test_a_tab_moving_to_another_conversation_or_a_running_revive_marks_no_close(
+        self,
+    ) -> None:
+        pid = self.world.add_tab("s1", handle="term_a")
+
+        tab_revive._record_tabs()
+        self.world.remove_process(pid)
+        self.world.add_tab("s2", handle="term_a")
+        tab_revive._record_tabs()
+        self.assertIsNone(tab_revive._read_catalog()["s1"].closed_at)
+        self._hold_revive_lock()
+        self.world.add_tab("s3", handle="term_c")
+        tab_revive._record_tabs()
+        self.world.remove_process(self.world.next_pid - 1)
+        tab_revive._record_tabs()
+        self.assertIsNone(tab_revive._read_catalog()["s3"].closed_at)
+
+    def test_one_conversation_in_two_tabs_is_told_once(self) -> None:
+        self.world.add_tab("s1", handle="term_a")
+        self.world.add_tab("s1", handle="term_b")
+        tab_revive._record_tabs()
+        tab_revive._record_tabs()
+        lines = [line for line in self.world.bulletin.read_text().splitlines() if "같은 대화 두 탭" in line]
+
+        self.assertEqual(len(lines), 1)
+        self.assertLessEqual(len(lines[0]), BULLETIN_ENTRY_LIMIT)
+
+    def test_reopen_repairs_a_running_tab_without_bypass_and_refuses_one_already_right(
+        self,
+    ) -> None:
+        self.world.add_tab("s1", handle="term_a")
+        self.world.add_tab("s2", handle="term_b", flags=BYPASS)
+        tab_revive._record_tabs()
+        self._list_terminals(("term_a", "tab-1"), ("term_b", "tab-2"))
+        calls = self._answer_wait_and_close()
+        self._start_conversations_on_create()
+        refused = self._reopen("s2", "--bypass")
+        repaired = self._reopen("s1", "--bypass")
+
+        self.assertEqual(repaired[0], 0)
+        self.assertEqual(refused[0], tab_revive._REOPEN_RUNNING_EXIT)
+        self.assertEqual([call[:2] for call in calls], [["terminal", "wait"], ["terminal", "close"]])
+        self.assertIn(BYPASS, self.world.read_lines(STARTED_FILE)[0]["command"])
+
+    def test_reopen_that_cannot_close_the_running_tab_opens_nothing(self) -> None:
+        self.world.add_tab("s1", handle="term_a")
+        tab_revive._record_tabs()
+        self._list_terminals(("term_a", "tab-1"))
+        self._answer_wait_and_close(close_succeeds=False)
+        code, _, errors = self._reopen("s1", "--bypass")
+
+        self.assertEqual(code, tab_revive._REOPEN_NOT_OPENED_EXIT)
+        self.assertIn(tab_revive._CLOSE_FAILED, errors)
+        self.assertEqual(self.world.read_lines(STARTED_FILE), [])
+
+    def test_dry_run_shows_a_tab_it_would_restart(self) -> None:
+        self._record_old_boot_with("s1", BYPASS)
+        self.world.add_tab("s1", handle="term_orca")
+        output = io.StringIO()
+
+        with contextlib.redirect_stdout(output):
+            tab_revive._show_planned_tabs("")
+        self.assertIn(f"Would restart title s1 (term_orca, missing: {BYPASS})", output.getvalue())
+
+    def test_a_list_written_before_closed_marks_still_reads(self) -> None:
+        tab = {key: "" for key in tab_revive._TAB_FIELDS} | {
+            "session_id": "s1",
+            "bypass_permissions": True,
+        }
+        (self.world.state).mkdir(parents=True, exist_ok=True)
+        (self.world.state / "conversations.json").write_text(
+            json.dumps({"version": 1, "conversations": {"s1": {**tab, "updated_at": 1.0}}})
+        )
+
+        self.assertIsNone(tab_revive._read_catalog()["s1"].closed_at)
+
+    def test_only_a_close_call_of_this_tab_counts_as_closing_itself(self) -> None:
+        cases = {
+            'rg "orca terminal close" scripts': False,
+            "git commit -m 'Fix orca terminal close'": False,
+            "orca terminal close --terminal=term_other --json": False,
+            "orca terminal close --terminal term_other": False,
+            "orca terminal close --terminal=term_me --json": True,
+            "echo done; orca terminal close": True,
+            'orca-dev terminal close --terminal "$ORCA_TERMINAL_HANDLE"': True,
+            "HOME=/tmp orca terminal close --tab": True,
+            "cd /work\norca terminal close --terminal term_me": True,
+        }
+        found = {command: tab_revive._is_self_close(command, "term_me") for command in cases}
+
+        self.assertEqual(found, cases)
+
+    def test_a_reopen_holding_the_lock_keeps_no_recorded_options(self) -> None:
+        self._record_old_boot_with("s1", BYPASS)
+        self.world.add_tab("s1", handle="term_orca")
+        self._hold_revive_lock(tab_revive._REOPEN_HOLDER)
+        tab_revive._record_tabs()
+        self.assertFalse(tab_revive._list_snapshots()[-1].tabs[0].bypass_permissions)
+
+    def test_a_tab_waiting_to_close_for_a_repair_stays_in_the_repair_list(self) -> None:
+        self._record_old_boot_with("s1", BYPASS)
+        wanted = tab_revive._find_source_snapshot(NEW_BOOT).tabs[0]
+
+        self.world.add_tab("s1", handle="term_orca")
+        tab_revive._add_repairing(wanted, NEW_BOOT)
+        tab_revive._record_tabs()
+        self.assertEqual(list(tab_revive._read_repairing_tabs()), ["s1"])
+        self.assertTrue(tab_revive._list_snapshots()[-1].tabs[0].bypass_permissions)
+        self._end_pane("term_orca")
+        self.world.add_tab("s1", handle="term_new", flags=BYPASS)
+        tab_revive._record_tabs()
+        self.assertEqual(tab_revive._read_repairing_tabs(), {})
+
+    def test_a_tab_closed_for_a_repair_reopens_at_the_next_boot_with_its_options(self) -> None:
+        self._record_old_boot_with("s2", "")
+        source = tab_revive._find_source_snapshot(NEW_BOOT)
+        wanted = tab_revive.replace(source.tabs[0], session_id="s1", bypass_permissions=True)
+
+        tab_revive._add_repairing(wanted, OLD_BOOT)
+        pending = {tab.session_id: tab.bypass_permissions for tab in tab_revive._list_pending_tabs(source, None)}
+
+        self.assertEqual(pending, {"s1": True, "s2": False})
+
+    def test_a_damaged_repair_list_does_not_stop_the_record(self) -> None:
+        path = self.world.state / tab_revive._REPAIRING_FILE
+
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(json.dumps({"s1": {"tab": None}, "s2": "damaged"}))
+        self.assertEqual(tab_revive._record_tabs(), 0)
+        self.assertEqual(json.loads(path.read_text()), {})
+
+    def test_a_slow_exit_after_the_close_keeps_the_tab_in_the_repair_list(self) -> None:
+        self._record_old_boot_with("s1", BYPASS)
+        self.world.add_tab("s1", handle="term_orca")
+        self._list_terminals(("term_orca", "tab-1"))
+        self._answer_wait_and_close(ends_pane=False)
+        timing = tab_revive.replace(NO_WAIT, close_wait_limit=0.1)
+        (self.world.orca_folder / "reachable").touch()
+        self.assertEqual(tab_revive._revive_with_lock(timing, ""), 0)
+        result = tab_revive._read_revive_record(NEW_BOOT).results["s1"]
+
+        self.assertIn(tab_revive._STILL_RUNNING, result.detail)
+        self.assertIn("--bypass", result.detail)
+        self.assertEqual(list(tab_revive._read_repairing_tabs()), ["s1"])
+
+    def test_the_idle_wait_asks_orca_for_an_ended_turn_within_its_limit(self) -> None:
+        calls: list[tuple[list[str], float]] = []
+        timing = tab_revive._Timing()
+
+        with mock.patch.object(tab_revive, "_run_orca", lambda arguments, timeout: calls.append((arguments, timeout))):
+            tab_revive._wait_for_idle("term_x", timing)
+        expected = [
+            "terminal",
+            "wait",
+            "--terminal",
+            "term_x",
+            "--for",
+            "tui-idle",
+            "--timeout-ms",
+            str(int(timing.idle_wait_limit * 1000)),
+            "--json",
+        ]
+
+        self.assertEqual(calls, [(expected, timing.idle_wait_limit + 15)])
+
+    def test_notices_stay_short_with_long_titles_and_real_handles(self) -> None:
+        tab = tab_revive._Tab(
+            session_id="s1",
+            worktree_id=f"repo::{WORKTREE}",
+            worktree_path=WORKTREE,
+            working_directory=WORKTREE,
+            terminal_handle=REAL_HANDLE,
+            title="긴 제목 " * 30,
+            bypass_permissions=False,
+            model="",
+            effort="",
+        )
+        handles = [f"{REAL_HANDLE[:-1]}{index}" for index in range(4)]
+        lives = [tab_revive._LiveTab(tab_revive.replace(tab, terminal_handle=handle), False, 0) for handle in handles]
+        entry = tab_revive._CatalogEntry(tab, 1.0, closed_at=1.0, closed_by="newer-kind")
+        notices = [
+            tab_revive._build_resurrection_notice(entry, lives[0]),
+            tab_revive._build_duplicate_notice(lives, handles),
+        ]
+
+        self.assertTrue(
+            all(len(notice) <= BULLETIN_ENTRY_LIMIT for notice in notices), [len(notice) for notice in notices]
+        )
+        self.assertIn(tab_revive._CLOSED_BY_LABELS[tab_revive._ClosedBy.OTHER], notices[0])
+
+    def _record_old_boot_with(self, session_id: str, flags: str) -> None:
+        self.world.set_boot(OLD_BOOT)
+        pid = self.world.add_tab(session_id, handle=f"term_{session_id}", flags=flags)
+
+        tab_revive._record_tabs()
+        self.world.remove_process(pid)
+        self.world.set_boot(NEW_BOOT)
+
+    def _list_terminals(self, *panes: tuple[str, str]) -> None:
+        terminals = [{"handle": handle, "tabId": tab_id} for handle, tab_id in panes]
+
+        (self.world.orca_folder / TERMINALS_FILE).write_text(
+            json.dumps({"ok": True, "result": {"terminals": terminals}})
+        )
+
+    def _hold_revive_lock(self, holder: str = tab_revive._REVIVE_HOLDER) -> None:
+        lock = self.world.state / tab_revive._LOCK_FILE
+
+        lock.parent.mkdir(parents=True, exist_ok=True)
+        lock.write_text(holder)
+        (self.world.proc / "locks").write_text(f"1: FLOCK  ADVISORY  WRITE 99 00:2f:{lock.stat().st_ino} 0 EOF\n")
+
+    def _write_turns(self, session_id: str, turns: list[tuple[str, str]]) -> None:
+        lines = [
+            {"type": "user", "message": {"content": text}}
+            if role == "user"
+            else {
+                "type": "assistant",
+                "message": {"content": [{"type": "tool_use", "name": "Bash", "input": {"command": text}}]},
+            }
+            for role, text in turns
+        ]
+
+        (self.world.projects / "folder" / f"{session_id}.jsonl").write_text(
+            "".join(json.dumps(line) + "\n" for line in lines)
+        )
+
+    def _write_transcript(self, session_id: str, command: str) -> None:
+        self._write_turns(session_id, [("user", "끝났으면 닫아 주세요"), ("assistant", command)])
+
+    def _answer_wait_and_close(
+        self,
+        *,
+        wait_succeeds: bool = True,
+        close_succeeds: bool = True,
+        ends_pane: bool = True,
+    ) -> list[list[str]]:
+        """Answer Orca's wait and close as Orca does, a close ending the Claude that ran in the pane."""
+        calls: list[list[str]] = []
+        original = tab_revive._run_orca
+
+        def run(arguments: list[str], timeout_seconds: float) -> dict[str, Any] | None:
+            is_close = arguments[:2] == ["terminal", "close"]
+
+            if arguments[:2] == ["terminal", "wait"] or is_close:
+                calls.append(list(arguments))
+            if arguments[:2] == ["terminal", "wait"]:
+                return {"ok": True, "result": {}} if wait_succeeds else None
+            elif is_close and close_succeeds:
+                if ends_pane:
+                    self._end_pane(arguments[arguments.index("--terminal") + 1])
+                return {"ok": True, "result": {}}
+            elif is_close:
+                return None
+            else:
+                return original(arguments, timeout_seconds)
+
+        patcher = mock.patch.object(tab_revive, "_run_orca", run)
+
+        patcher.start()
+        self.addCleanup(patcher.stop)
+        return calls
+
+    def _end_pane(self, handle: str) -> None:
+        for folder in list(self.world.proc.iterdir()):
+            environment = folder / "environ"
+
+            if environment.exists() and f"ORCA_TERMINAL_HANDLE={handle}\0" in environment.read_text():
+                self.world.remove_process(int(folder.name))
 
     def _record_old_boot(self, *session_ids: str) -> list[int]:
         self.world.set_boot(OLD_BOOT)
