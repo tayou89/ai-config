@@ -168,6 +168,11 @@ class PullRequestCleanupTest(unittest.TestCase):
 
         self.assertEqual(result.returncode, 0, result.stderr)
 
+    def merge_keeping_head(self, worktree: Path, tip: str) -> None:
+        """A merge on GitHub's website leaves the head branch there, which the merge tool deletes."""
+        self.merge(worktree)
+        self.world.git(self.world.remote, "branch", "task-a", tip)
+
     def test_squash_merged_branch_is_removed_on_the_pull_request_record_not_on_ancestry(self) -> None:
         worktree, tip = self.cleanup_world.make_task(1, "task-a")
         self.merge(worktree)
@@ -185,8 +190,8 @@ class PullRequestCleanupTest(unittest.TestCase):
         self.assertFalse(self.cleanup_world.has_remote_branch("task-a"))
 
     def test_remote_branch_that_moved_after_the_merge_is_kept(self) -> None:
-        worktree, _ = self.cleanup_world.make_task(1, "task-a")
-        self.merge(worktree)
+        worktree, tip = self.cleanup_world.make_task(1, "task-a")
+        self.merge_keeping_head(worktree, tip)
         helper = self.world.root / "mover"
         self.world.git(self.world.root, "clone", "-q", "--branch", "task-a", str(self.world.remote), str(helper))
         moved = self.world.commit_file(helper, "later.txt", "later\n", "Feat: add work after the merge")
@@ -377,7 +382,7 @@ class PullRequestCleanupTest(unittest.TestCase):
 
     def test_removal_writes_the_restore_list_before_deleting(self) -> None:
         worktree, tip = self.cleanup_world.make_task(1, "task-a")
-        self.merge(worktree)
+        self.merge_keeping_head(worktree, tip)
         result = self.cleanup_world.cleanup(worktree)
         restore = _read_restore_list(result)
         lines = restore.read_text(encoding="utf-8")
@@ -417,11 +422,11 @@ class PullRequestCleanupTest(unittest.TestCase):
     def test_no_remote_line_for_a_remote_branch_the_removal_leaves(self) -> None:
         worktree, tip = self.cleanup_world.make_task(1, "task-a")
         self.merge(worktree)
-        self.world.git(self.world.remote, "branch", "-D", "task-a")
         result = self.cleanup_world.cleanup(worktree)
         restore = _read_restore_list(result)
 
         self.assertEqual(result.returncode, EXIT_DONE, result.stderr)
+        self.assertNotIn(tip, self.world.git(self.world.remote, "branch", "--list", "task-a"))
         self.assertNotIn("remote task-a", restore.read_text(encoding="utf-8"))
 
     def test_a_tracking_ref_that_differs_from_origin_keeps_the_worktree(self) -> None:

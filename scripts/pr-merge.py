@@ -48,10 +48,11 @@ After the merge it waits until the fetched base branch contains the merge
 commit and fast-forwards the original checkout when that checkout is clean
 and on the base branch, and it fast-forwards the task branch to the merged
 head, fetched from the pull request's own ref since GitHub may have deleted
-the branch, so the sweep and worktree-cleanup.py find it merged. It says
-whether GitHub keeps merged head branches, then runs branch_sweep.py, which
-deletes this computer's merged and idle empty branches that no session uses
-and never fails the merge. Run again after an interruption: a pull request
+the branch, so the sweep and worktree-cleanup.py find it merged. It then
+runs branch_sweep.py with the pull request's number, which deletes this
+computer's merged and idle empty branches that no session uses and that
+pull request's head branch on GitHub (user decision, 2026-12-06), and never
+fails the merge. Run again after an interruption: a pull request
 already merged is only finished, never merged twice. It does not remove the
 worktree; worktree-cleanup.py does that as its own step.
 
@@ -106,7 +107,6 @@ from pathlib import Path
 from typing import Any
 
 from integration_commands import (
-    BRANCH_REF_PREFIX,
     EXIT_COMMAND_FAILED,
     EXIT_DONE,
     EXIT_LOCK_TIMEOUT,
@@ -162,9 +162,6 @@ CONFIRM_ATTEMPTS = 6
 CONFIRM_DELAY_SECONDS = 2.0
 MERGEABLE = "MERGEABLE"
 UPDATE_BRANCH_PATH = "repos/{{owner}}/{{repo}}/pulls/{number}/update-branch"
-REPOSITORY_PATH = "repos/{owner}/{repo}"
-AUTO_DELETE_FIELD = ".delete_branch_on_merge"
-AUTO_DELETE_ON = "true"
 SWEEP_SCRIPT = Path(__file__).resolve().with_name("branch_sweep.py")
 SWEEP_LOCK_WAIT_SECONDS = 60.0
 DEFAULT_WAIT_MINUTES = 60.0
@@ -321,8 +318,7 @@ def main(arguments: Sequence[str]) -> int:
             update_original_checkout(root, result.pull_request.base, result.merge_commit)
             update_task_branch(root, result.pull_request)
         print(f"Merged {result.pull_request.url} into {result.pull_request.base} as {shorten_commit(result.merge_commit)}.")
-        report_head_branch(result.pull_request)
-        run_branch_sweep(root)
+        run_branch_sweep(root, result.pull_request)
         print("Remove the worktree with worktree-cleanup.py once nothing in it is still needed.")
         return EXIT_DONE
     except NotReadyError as error:
@@ -1133,52 +1129,35 @@ def read_remote_branch_tip(branch: str) -> str:
     return run_required(["gh", "api", f"repos/{{owner}}/{{repo}}/git/ref/heads/{branch}", "--jq", ".object.sha"])
 
 
-def report_head_branch(pull_request: PullRequest) -> None:
-    """Say whether GitHub keeps the merged head branch, since only a sweep the user asks for deletes it there.
-
-    GitHub's documentation does not say whether its automatic deletion runs for
-    merges through the API (read 2026-11-30), and it deletes after the merge, so
-    this line shows what happened; only the repository's admins read the setting.
-    """
-    branch = pull_request.head_branch
-
-    try:
-        setting = run_required(["gh", "api", REPOSITORY_PATH, "--jq", AUTO_DELETE_FIELD])
-
-        if setting == AUTO_DELETE_ON:
-            report_automatic_deletion(branch)
-        elif setting:
-            print(f"GitHub keeps {branch}: its automatic deletion of merged branches is off.")
-        else:
-            print(f"GitHub keeps {branch} unless its automatic deletion is on, which only the repository's admins see.")
-    except CommandError as error:
-        print(f"Could not read whether GitHub keeps {pull_request.head_branch} ({error}); the merge is done.")
-
-
-def report_automatic_deletion(branch: str) -> None:
-    if is_remote_branch_present(branch):
-        print(f"GitHub still had {branch} right after the merge; its automatic deletion may come a moment later.")
-    else:
-        print(f"GitHub deleted {branch} after the merge.")
-
-
-def run_branch_sweep(root: Path) -> None:
+def run_branch_sweep(root: Path, pull_request: PullRequest) -> None:
     """The merge's last step, in a process of its own under the command deadline, so a missing, broken, failing, or
-    stuck sweep never changes the merge's result or exit code."""
-    arguments = [sys.executable, str(SWEEP_SCRIPT), "--after-merge", "--lock-wait", str(SWEEP_LOCK_WAIT_SECONDS)]
+    stuck sweep never changes the merge's result or exit code; it also deletes the merged head branch on GitHub."""
+    arguments = [
+        sys.executable,
+        str(SWEEP_SCRIPT),
+        "--after-merge",
+        "--lock-wait",
+        str(SWEEP_LOCK_WAIT_SECONDS),
+        "--merged-pull",
+        str(pull_request.number),
+    ]
 
     try:
         result = run_command(arguments, root)
     except CommandError as error:
-        print(f"Branch sweep stopped ({error}); the next merge sweeps again.")
+        report_sweep_stop(str(error), pull_request.head_branch)
     else:
         print(result.stdout + result.stderr, end="")
         if result.returncode != EXIT_DONE:
-            print(f"Branch sweep stopped (exit {result.returncode}); the next merge sweeps again.")
+            report_sweep_stop(f"exit {result.returncode}", pull_request.head_branch)
 
 
-def is_remote_branch_present(branch: str) -> bool:
-    return bool(run_required(["git", "ls-remote", REMOTE, BRANCH_REF_PREFIX + branch]))
+def report_sweep_stop(reason: str, head_branch: str) -> None:
+    """Only the merge tool names a merged head, so a later merge sweeps this computer's branches but not this one."""
+    print(
+        f"Branch sweep stopped ({reason}). The next merge sweeps this computer's branches again; if {head_branch} is "
+        "still on GitHub, branch_sweep.py --save-preview and then --apply --remote delete it."
+    )
 
 
 def read_check_name(entry: dict[str, Any]) -> str:
