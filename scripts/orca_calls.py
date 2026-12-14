@@ -534,13 +534,21 @@ def _is_remote_call(call: CommandCall) -> bool:
     return names_elsewhere or _is_routed_by_variables(call)
 
 
+def is_routing_assigned(call: CommandCall) -> bool:
+    """Whether the call's own assignments may set a variable Orca reads to choose the computer or workspace: one by
+    name, or one whose name is known only when the line runs."""
+    assigned = {name for name, _ in call.assignments}
+    names_unknown = any(_DYNAMIC_MARKER in name for name in assigned)
+
+    return bool(assigned & ORCA_ROUTING_VARIABLES) or names_unknown
+
+
 def _is_routed_by_variables(call: CommandCall) -> bool:
     """Whether variables Orca reads send the call to another computer or name its workspace: set on the call, or, for
     another computer, in this session's own variables (Orca 1.4.283 client and selector reader, read 2026-12-11)."""
-    assigned = {name for name, _ in call.assignments}
     is_remote_here = any(os.environ.get(name, "").strip() for name in _ORCA_REMOTE_VARIABLES)
 
-    return bool(assigned & ORCA_ROUTING_VARIABLES) or is_remote_here
+    return is_routing_assigned(call) or is_remote_here
 
 
 def _find_workspace_folder(selector: str, is_dynamic: bool, cwd: str | None) -> str:

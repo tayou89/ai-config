@@ -26,6 +26,12 @@ MAC_PLUGIN_FOLDER = (
 PLUGIN_VARIABLE = "ORCA_CLAUDE_AGENT_VIEW_PLUGIN_DIR"
 PLUGIN_LAUNCH = f"claude --plugin-dir {PLUGIN_FOLDER} --model m 'brief'"
 CONFIG_VARIABLE = "CLAUDE_CONFIG_DIR"
+MAC_ORCA_LAUNCHER = """#!/usr/bin/env bash
+set -euo pipefail
+APP_ROOT="$(cd "$(dirname "$0")/../.." && pwd)"
+ORCA_BIN="$APP_ROOT/Contents/MacOS/Orca"
+ELECTRON_RUN_AS_NODE=1 "$ORCA_BIN" "$APP_ROOT/Contents/Resources/app.asar.unpacked/out/cli/index.js" "$@"
+"""
 
 
 def setUpModule() -> None:
@@ -41,6 +47,40 @@ def setUpModule() -> None:
 
 def judge(command: str) -> list[bool]:
     return [orca_calls.writes_no_folder(call) for call in orca_calls.expand_command(command, "/work", environment={})]
+
+
+class RestingProcessTest(unittest.TestCase):
+    def test_resident_helpers_and_quiet_shells_are_not_busy(self) -> None:
+        """An idle child's terminal on the Mac held the prompt's gitstatusd and Git's file-change monitor under a
+        watcher shell, which made its close ask (2026-12-14); a dev server or a push under a shell stays busy."""
+        parents = {10: 1, 11: 10, 12: 10, 13: 12, 14: 12, 20: 1, 21: 20, 30: 1, 31: 30, 40: 1, 41: 40, 42: 40}
+        programs = {
+            10: "-/bin/zsh",
+            11: "/Users/user/.cache/gitstatus/gitstatusd-darwin-arm64",
+            12: "/bin/sh",
+            13: "/usr/bin/git",
+            14: "/bin/sh",
+            20: "bash",
+            21: "node",
+            30: "zsh",
+            31: "/usr/bin/git",
+            40: "/bin/sh",
+            41: "node",
+            42: "/usr/bin/git",
+        }
+        commands = {
+            13: "/usr/bin/git fsmonitor--daemon run --detach",
+            21: "node server.js",
+            31: "git push origin main",
+            40: "/bin/sh -c npm run dev & git fsmonitor--daemon run",
+            41: "npm run dev",
+            42: "git fsmonitor--daemon run",
+        }
+        table = integration_commands.ProcessTable(parents, programs, commands)
+
+        self.assertEqual(table.list_busy([10, 11, 12, 13, 14]), set())
+        self.assertEqual(table.list_busy([20, 21, 30, 31]), {20, 21, 30, 31})
+        self.assertEqual(table.list_busy([40, 41, 42]), {40, 41})
 
 
 class WritesNoFolderTest(unittest.TestCase):
@@ -398,6 +438,84 @@ class OrcaRoutingTest(unittest.TestCase):
         for command in commands:
             with self.subTest(command=command):
                 self.assertFalse(self.is_rerouted(command))
+
+    def test_words_handed_to_a_program_the_shell_starts_change_no_routing(self) -> None:
+        """A program the shell starts gets a copy of the variables, so a routing variable's name in its words, or in a
+        value a builtin gives another name, changes nothing (2026-12-14, after such lines asked on 2026-12-12 and
+        2026-12-14)."""
+        commands = [
+            "git commit -m 'use $ORCA_TERMINAL_HANDLE' && orca terminal list",
+            "python3 -c 'print(1)' '$ORCA_TERMINAL_HANDLE'; orca terminal list",
+            "export BODY='use $ORCA_TERMINAL_HANDLE'; orca terminal list",
+            "local note='ORCA_ENVIRONMENT is set'; orca terminal list",
+            'export PATH="$HOME/bin:$PATH"; orca terminal list',
+            "ORCA_ENVIRONMENT_NOTE=x python3 x.py; orca terminal list",
+            "printf '%s' \"$BODY\" > f; orca orchestration send --to term_a --body-file f",
+            "print -r -- 'use $ORCA_TERMINAL_HANDLE'; orca terminal list",
+            "printf -v BODY '%s' 'use $ORCA_TERMINAL_HANDLE'; orca terminal list",
+            "sh -c 'export ORCA_ENVIRONMENT=x'; sh -c 'orca terminal list'",
+        ]
+
+        for command in commands:
+            with self.subTest(command=command):
+                self.assertFalse(self.is_rerouted(command))
+
+    def test_the_shell_binding_a_name_it_learns_or_running_unread_code_reroutes(self) -> None:
+        """The shell itself may set a routing variable through a name known only when the line runs, code the hook
+        could not read, a function body, a trap, a reference, or math (2026-12-14)."""
+        commands = [
+            'unset "$V"; orca terminal list',
+            'read -r "$V" < f; orca terminal list',
+            'declare "$N"=x; orca terminal list',
+            'printf -v "$V" x; orca terminal list',
+            'eval "$X"; orca terminal list',
+            "source ./missing.sh; orca terminal list",
+            "builtin export ORCA_ENVIRONMENT=x; orca terminal list",
+            "f() { export ORCA_ENVIRONMENT=x; }; f; orca terminal list",
+            "trap 'export ORCA_ENVIRONMENT=x' EXIT; orca terminal list",
+            "f() { :; }; ORCA_ENVIRONMENT=mac f; orca terminal list",
+            "vared ORCA_ENVIRONMENT; orca terminal list",
+            "print -v ORCA_ENVIRONMENT mac; orca terminal list",
+            "declare -n ref=ORCA_ENVIRONMENT; ref=x; orca terminal list",
+            "let ORCA_ENVIRONMENT++; orca terminal list",
+            '"$CMD" ORCA_ENVIRONMENT=x; orca terminal list',
+            "declare -i n='ORCA_WORKTREE_ID=0'; orca terminal list",
+            "export 'a[x=1,ORCA_ENVIRONMENT=2]=3'; orca terminal list",
+            "declare 'a[x=1,ORCA_ENVIRONMENT=2]=3'; orca terminal list",
+            "local 'a=([ORCA_WORKTREE_ID=0]=1)'; orca terminal list",
+            'integer "$V"=1; orca terminal list',
+            'private "$V"=x; orca terminal list',
+            'vared "$V"; orca terminal list',
+            'print -v "$V" mac; orca terminal list',
+        ]
+
+        for command in commands:
+            with self.subTest(command=command):
+                self.assertTrue(self.is_rerouted(command))
+
+    def test_a_change_inside_another_process_reaches_only_the_orca_calls_it_runs(self) -> None:
+        """On the Mac, Orca's command is a bash script that starts Orca under a name known only when it runs, with the
+        line's words, so the guard read the message text as a change and asked on every such line; a change inside
+        another process reaches only the Orca calls that process runs (2026-12-14)."""
+        with tempfile.TemporaryDirectory() as folder:
+            launcher = Path(folder) / "orca"
+            launcher.write_text(MAC_ORCA_LAUNCHER, encoding="utf-8")
+            launcher.chmod(0o755)
+            harmless = [
+                f"{launcher} orchestration send --to term_a --body 'close: orca terminal close --terminal \"$ORCA_TERMINAL_HANDLE\"'",
+                f"sh -c 'export ORCA_ENVIRONMENT=x'; {launcher} terminal list",
+            ]
+            rerouting = [
+                f"export ORCA_ENVIRONMENT=laptop; {launcher} terminal list",
+                f"bash -c 'export ORCA_ENVIRONMENT=x; {launcher} terminal list'",
+            ]
+
+            for command in harmless:
+                with self.subTest(command=command):
+                    self.assertFalse(self.is_rerouted(command))
+            for command in rerouting:
+                with self.subTest(command=command):
+                    self.assertTrue(self.is_rerouted(command))
 
     def test_env_clearing_a_variable_counts_as_setting_it_on_the_call(self) -> None:
         """`env -u` and `env -i` change what Orca reads although they set no value (review, 2026-12-11)."""

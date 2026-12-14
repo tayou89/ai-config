@@ -352,6 +352,7 @@ class OwnerGuardTest(unittest.TestCase):
             "orca terminal close --terminal term_elsewhere",
             f"export ORCA_ENVIRONMENT=laptop; orca terminal close --terminal {dev}",
             f"env -u ORCA_WORKTREE_ID orca terminal close --terminal {dev}",
+            f'env -u "$X" orca terminal close --terminal {dev}',
             f"orca --terminal terminal close --terminal {dev}",
             f"ORCA_CLI_CWD=/elsewhere orca terminal close --terminal {dev}",
             f"orca terminal close --host mac --terminal {dev}",
@@ -366,6 +367,21 @@ class OwnerGuardTest(unittest.TestCase):
         self.assertEqual(
             self.world.bash(OTHER, f"orca terminal close --environment local --terminal {dev}", self.world.root), PASS
         )
+
+    def test_a_routing_name_in_another_programs_words_is_not_asked_about(self) -> None:
+        """A routing variable's name in a program's argument, or in a value given to another name, changes nothing, so
+        the Orca call beside it is judged on its own (2026-12-14, after such lines stalled a master tab on 2026-12-12
+        and 2026-12-14)."""
+        commands = [
+            "python3 -c 'print(1)' '$ORCA_TERMINAL_HANDLE'; orca terminal list --json",
+            "export BODY='use $ORCA_TERMINAL_HANDLE'; orca terminal list --json",
+        ]
+        rerouting = "export ORCA_ENVIRONMENT=laptop; orca terminal list --json"
+
+        for command in commands:
+            with self.subTest(command=command):
+                self.assertEqual(self.world.bash(OTHER, command, self.world.root), PASS)
+        self.assertEqual(self.world.bash(OTHER, rerouting, self.world.root), ASK)
 
     def test_a_terminal_whose_programs_cannot_be_seen_is_asked_about(self) -> None:
         """A terminal on another computer, and one Orca holds a process for while no process here holds its handle,
