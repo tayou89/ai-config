@@ -238,7 +238,15 @@ class RunningSessionTest(unittest.TestCase):
 
             self.assertEqual(domain, f"linux:{machine}:{os.readlink('/proc/self/ns/pid')}")
         else:
-            self.assertEqual(domain, "linux")
+            self.assertEqual(domain, sys.platform)
+
+    def test_a_mac_reads_its_process_id_space_as_its_files_record_it(self) -> None:
+        """Every running-session file on the Mac records "darwin" (Claude Code 2.1.332 to 2.1.346, read 2026-12-14),
+        and "linux" there made every close of a child's terminal ask (2026-12-14)."""
+        session_lineage._read_pid_domain.cache_clear()
+        self.addCleanup(session_lineage._read_pid_domain.cache_clear)
+        with patch.object(session_lineage, "is_linux", return_value=False), patch.object(sys, "platform", "darwin"):
+            self.assertEqual(session_lineage._read_pid_domain(), "darwin")
 
     def test_an_unreadable_file_raises_only_while_its_process_runs(self) -> None:
         self.folder.mkdir()

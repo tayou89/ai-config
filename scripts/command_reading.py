@@ -12,8 +12,9 @@ import re
 from collections.abc import Sequence
 from pathlib import Path
 
-from orca_calls import ORCA_ROUTING_VARIABLES, is_orca_call, writes_no_folder
+from orca_calls import ORCA_ROUTING_VARIABLES, is_orca_call, is_routing_assigned, writes_no_folder
 from shell_command import (
+    ANY_SHELL_BUILTIN_NAMES,
     OPTION_END,
     OPTION_PREFIX,
     ORIGIN_SEPARATOR,
@@ -355,13 +356,22 @@ _CODEX_PLAIN_DEBUG_COMMANDS = frozenset({"models", "prompt-input", "help"})
 _CODEX_SANDBOX = "sandbox"
 _EXPORT_PROGRAMS = frozenset({"export", "declare", "typeset", "readonly", "local", "read", "unset", "setenv"})
 # Builtins that bind a name among their words to a value, or, with `-n`, to another variable.
-_PRINT_PROGRAM = "printf"
-_NAME_BINDERS = frozenset({*_EXPORT_PROGRAMS, _PRINT_PROGRAM, "getopts", "mapfile", "readarray", "let"})
+_PRINT_PROGRAMS = frozenset({"printf", "print"})
+# Builtins that read each value as math, which may assign any name in it, as `declare -i` does too.
+_MATH_BINDERS = frozenset({"let", "integer", "float"})
+_ZSH_NAME_BINDERS = frozenset({"private", "vared", "getln"})
+_NAME_BINDERS = frozenset(
+    {*_EXPORT_PROGRAMS, *_PRINT_PROGRAMS, *_MATH_BINDERS, *_ZSH_NAME_BINDERS, "getopts", "mapfile", "readarray"}
+)
+_INTEGER_LETTER = "i"
+_COMPOUND_VALUE_START = "("
+_SUBSCRIPT_START = "["
 _LOOP_PROGRAMS = frozenset({"for", "select"})
 _REFERENCE_PROGRAMS = frozenset({"declare", "typeset", "local"})
+_INTEGER_ATTRIBUTE_PROGRAMS = frozenset({*_REFERENCE_PROGRAMS, "private"})
 _SHOW_PROGRAMS = frozenset({"declare", "typeset"})
 _SHOW_OPTION = "-p"
-_PRINT_TO_VARIABLE_OPTION = "-v"
+_PRINT_TO_VARIABLE_LETTER = "v"
 _REFERENCE_LETTER = "n"
 _COMMAND_SEPARATORS = re.compile(r"[;&|()\n]+")
 _ASSIGNMENT_WORD = re.compile(r"[A-Za-z_][A-Za-z0-9_]*=")
@@ -708,7 +718,8 @@ def is_variable_change(call: CommandCall, name: str) -> bool:
     """Whether a call may set, clear, or bind the variable: an assignment to it, a builtin that binds it by name or
     through a reference (`declare -n`) whose target the line does not show, or a program that is not a known reader
     given its name, which may set it for the programs it starts. Showing it (`declare -p`, `printf` without
-    `-v`) or searching for it does not (review of the code, 2026-12-06)."""
+    `-v`) or searching for it does not (review of the code, 2026-12-06), nor a value a builtin gives another name, as
+    in `export BODY='use $ORCA_TERMINAL_HANDLE'` (2026-12-14)."""
     program = read_program(call)
     words = call.argv[1:]
     mentions = any(name in word for word in words)
@@ -718,20 +729,54 @@ def is_variable_change(call: CommandCall, name: str) -> bool:
     elif program in _LOOP_PROGRAMS:
         return any(name in word for word in words[:1])
     elif program in _NAME_BINDERS:
-        return _binds_unknown_reference(call, program) or (mentions and not _only_shows(program, words))
+        return _binds_unknown_reference(call, program) or _binds_name(program, words, name)
     else:
         return mentions and not is_reading_call(call)
 
 
 def is_orca_rerouted(calls: Sequence[CommandCall]) -> bool:
-    """Whether a line runs Orca and also changes a variable Orca reads to choose the computer or workspace, so where
-    the Orca call acts is unknown; Orca's own words, such as a message body, change no variable."""
-    changes_routing = any(
-        not is_orca_call(call) and any(is_variable_change(call, name) for name in ORCA_ROUTING_VARIABLES)
-        for call in calls
-    )
+    """Whether a line runs Orca and also changes, in the shell that runs the line, a variable Orca reads to choose the
+    computer or workspace, so where the Orca call acts is unknown. The shell starts any other program with a copy of
+    its variables, which that program cannot change, so words handed to it, as a quoted `$ORCA_TERMINAL_HANDLE` in a
+    commit message, change nothing (2026-12-14, after such a line asked on 2026-12-12). A change made inside another
+    process, such as the script that Orca's own command is on the Mac, reaches only the Orca calls that process
+    runs (2026-12-14, after the Mac's script asked on every such line)."""
+    changers = [call for call in calls if not is_orca_call(call) and _may_change_routing(call)]
+    orca_calls = [call for call in calls if is_orca_call(call)]
 
-    return changes_routing and any(is_orca_call(call) for call in calls)
+    return any(_runs_within(orca, changer) for changer in changers for orca in orca_calls)
+
+
+def _runs_within(call: CommandCall, changer: CommandCall) -> bool:
+    lineage = changer.process_lineage
+
+    return call.process_lineage[: len(lineage)] == lineage
+
+
+def _may_change_routing(call: CommandCall) -> bool:
+    """An assignment to a routing variable on any call, which a function's body or a builtin keeps, or a call the
+    shell runs itself that binds one by name, binds a name known only when the line runs, or runs eval or source code
+    the hook could not read."""
+    binds_routing = any(is_variable_change(call, name) for name in ORCA_ROUTING_VARIABLES)
+    changes_in_shell = binds_routing or _binds_unknown_name(call) or call.runs_unread_code
+
+    return is_routing_assigned(call) or (_is_shell_own_call(call) and changes_in_shell)
+
+
+def _is_shell_own_call(call: CommandCall) -> bool:
+    """A bare assignment, a builtin of bash or zsh written without a folder, or a program named only when the line
+    runs, which may be one."""
+    return not call.argv or call.dynamic_name or call.argv[0] in ANY_SHELL_BUILTIN_NAMES
+
+
+def _binds_unknown_name(call: CommandCall) -> bool:
+    """A builtin that binds names among its words given a name known only when the line runs, as in `unset "$V"`; a
+    value known only then, as in `export PATH="$HOME/bin:$PATH"`, binds no other name."""
+    program = read_program(call)
+    words = call.argv[1:]
+    is_binding = program in _NAME_BINDERS and not _only_shows(program, words)
+
+    return is_binding and any(_SHELL_EXPANSION_START in word for word in _list_bound_words(program, words))
 
 
 def _is_codex_program(word: str) -> bool:
@@ -757,16 +802,64 @@ def _starts_with_codex(command: str) -> bool:
 
 
 def _binds_unknown_reference(call: CommandCall, program: str) -> bool:
-    is_reference = any(_is_short_option_with(word, _REFERENCE_LETTER) for word in call.argv[1:])
+    return _is_reference(program, call.argv[1:]) and bool(call.dynamic_words)
 
-    return program in _REFERENCE_PROGRAMS and is_reference and bool(call.dynamic_words)
+
+def _binds_name(program: str, words: list[str], name: str) -> bool:
+    return any(name in word for word in _list_bound_words(program, words)) and not _only_shows(program, words)
+
+
+def _list_bound_words(program: str, words: list[str]) -> list[str]:
+    """The part of each word a binder reads as a name or as math: `let`, zsh's `integer` and `float`, and
+    `declare -i` read each value as math, which may assign any name in it (review, 2026-12-14), a reference
+    (`declare -n ref=NAME`) binds the name its value gives, an array value `=(...)` reads its subscripts as math,
+    and `printf -v` or zsh's `print -v` binds only the name after `-v`; other binders bind the part before `=`."""
+    if program in _PRINT_PROGRAMS:
+        return _list_print_targets(words)
+    elif _reads_values_as_math(program, words) or _is_reference(program, words):
+        return words
+    else:
+        return [_read_bound_part(word) for word in words]
+
+
+def _reads_values_as_math(program: str, words: list[str]) -> bool:
+    is_integer = program in _INTEGER_ATTRIBUTE_PROGRAMS and any(
+        _is_short_option_with(word, _INTEGER_LETTER) for word in words
+    )
+
+    return program in _MATH_BINDERS or is_integer
+
+
+def _read_bound_part(word: str) -> str:
+    """The name a builtin binds, or the whole word when the shell reads more of it as math, as it does an array
+    subscript and the subscripts in a compound value."""
+    name, separator, value = word.partition(VALUE_SEPARATOR)
+    is_read_as_math = _SUBSCRIPT_START in name or (bool(separator) and value.startswith(_COMPOUND_VALUE_START))
+
+    return word if is_read_as_math else name
+
+
+def _list_print_targets(words: list[str]) -> list[str]:
+    """The name after each `-v`, attached or as the next word, or "" when none follows."""
+    targets = []
+
+    for index, word in enumerate(words):
+        if _is_short_option_with(word, _PRINT_TO_VARIABLE_LETTER):
+            attached = word[1:].partition(_PRINT_TO_VARIABLE_LETTER)[2]
+            following = words[index + 1] if index + 1 < len(words) else ""
+            targets.append(attached or following)
+    return targets
+
+
+def _is_reference(program: str, words: list[str]) -> bool:
+    return program in _REFERENCE_PROGRAMS and any(_is_short_option_with(word, _REFERENCE_LETTER) for word in words)
 
 
 def _only_shows(program: str, words: list[str]) -> bool:
     options = [word for word in words if word.startswith(OPTION_PREFIX)]
 
-    if program == _PRINT_PROGRAM:
-        return not any(option.startswith(_PRINT_TO_VARIABLE_OPTION) for option in options)
+    if program in _PRINT_PROGRAMS:
+        return not any(_is_short_option_with(option, _PRINT_TO_VARIABLE_LETTER) for option in options)
     elif program in _SHOW_PROGRAMS:
         return options != [] and all(option == _SHOW_OPTION for option in options)
     else:

@@ -18,6 +18,7 @@ from pathlib import Path
 from typing import Any
 from unittest import mock
 
+from github_double import COMMITS_FIELD, LISTED_COMMIT_LIMIT
 from workflow_world import BASE, WorkflowWorld, load_script
 
 PULL_REQUEST_POLICY = {
@@ -78,6 +79,7 @@ NESTED_NAME = "data.json"
 INCLUDED_EXCLUDES = f"{DEFAULT_EXCLUDES}{INCLUDED_FILE}\n{LINKED_FOLDER}/\n{NESTED_NAME}\n"
 SETTINGS = '{"permissions": {"allow": []}}\n'
 CHECK_OPTION = "--check"
+MERGE_WAIT = ["--wait", "--poll-seconds", "0.05"]
 RESTORE_LIST_LINE = "Restore list: "
 CHECK_ORDER = ("list_process_problems", "list_orca_problems", "read_integration", "list_file_problems", "remove")
 LS_FILES = "ls-files"
@@ -392,25 +394,9 @@ class PullRequestCleanupTest(unittest.TestCase):
         worktree, tip = self.cleanup_world.make_task(1, "task-a")
         self.merge(worktree)
         result = self.cleanup_world.cleanup(worktree)
-        restore = _read_restore_list(result)
-        local = next(line for line in restore.read_text(encoding="utf-8").splitlines() if line.startswith("local "))
-        self.world.git(self.world.original, "reflog", "expire", "--expire=now", "--all")
-        self.world.git(self.world.original, "gc", "-q", "--prune=now")
-        missing = subprocess.run(
-            ["git", "-C", str(self.world.original), "cat-file", "-e", tip],
-            env=self.world.environment,
-            check=False,
-        )
-        restored = subprocess.run(
-            local.split(": ", 1)[1],
-            shell=True,
-            env=self.world.environment,
-            capture_output=True,
-            text=True,
-            check=False,
-        )
+        kept, restored = self._prune_and_restore(result, tip)
 
-        self.assertNotEqual(missing.returncode, 0)
+        self.assertFalse(kept)
         self.assertEqual(restored.returncode, 0, restored.stderr)
         self.assertEqual(self.world.git(worktree, "rev-parse", "HEAD"), tip)
 
@@ -451,6 +437,157 @@ class PullRequestCleanupTest(unittest.TestCase):
         self.assertIn(result.returncode, (EXIT_DONE, EXIT_NOT_READY), result.stderr)
         self.assertEqual(index.read_bytes(), before)
         self.assertFalse(marker.exists())
+
+    def test_a_branch_merged_past_on_another_computer_is_removed(self) -> None:
+        worktree, tip = self.cleanup_world.make_task(1, "task-a")
+        merged_head = self._merge_from_another_computer()
+        check = self.cleanup_world.cleanup(worktree, CHECK_OPTION)
+        result = self.cleanup_world.cleanup(worktree)
+        restore = _read_restore_list(result)
+
+        self.assertNotEqual(merged_head, tip)
+        self.assertFalse(self._has_commit(merged_head))
+        self.assertEqual(check.returncode, EXIT_DONE, check.stderr)
+        self.assertEqual(result.returncode, EXIT_DONE, result.stderr)
+        self.assertFalse(worktree.exists())
+        self.assertFalse(self.cleanup_world.has_branch("task-a"))
+        self.assertIn(f"local task-a {tip} worktree #1: ", restore.read_text(encoding="utf-8"))
+
+    def test_a_commit_the_merge_did_not_take_keeps_a_branch_merged_past(self) -> None:
+        worktree, _ = self.cleanup_world.make_task(1, "task-a")
+        self._merge_from_another_computer()
+        self.world.commit_file(worktree, "later.txt", "later\n", "Feat: add a later change")
+        result = self.cleanup_world.cleanup(worktree)
+
+        self.assertEqual(result.returncode, EXIT_NOT_READY)
+        self.assertIn(f"no merged pull request into {BASE} holds task-a's last commit", result.stderr)
+        self.assertTrue(worktree.exists())
+        self.assertTrue(self.cleanup_world.has_branch("task-a"))
+
+    def test_the_restore_list_brings_back_a_branch_merged_past_after_git_prunes_it(self) -> None:
+        self.world.update_state(deleteBranchOnMerge=True)
+        worktree, tip = self.cleanup_world.make_task(1, "task-a")
+        self._merge_from_another_computer()
+        result = self.cleanup_world.cleanup(worktree)
+        self.world.git(self.world.original, "update-ref", "-d", "refs/remotes/origin/task-a")
+        kept, restored = self._prune_and_restore(result, tip)
+
+        self.assertEqual(result.returncode, EXIT_DONE, result.stderr)
+        self.assertFalse(kept)
+        self.assertEqual(restored.returncode, 0, restored.stderr)
+        self.assertEqual(self.world.git(worktree, "rev-parse", "HEAD"), tip)
+
+    def test_a_head_past_the_listed_commits_still_proves_the_merge(self) -> None:
+        worktree, tip = self._make_long_task()
+        self.merge(worktree)
+        listed = self._list_merged_commits()
+        result = self.cleanup_world.cleanup(worktree)
+
+        self.assertNotIn(tip, listed)
+        self.assertEqual(result.returncode, EXIT_DONE, result.stderr)
+        self.assertFalse(worktree.exists())
+
+    def test_a_last_commit_past_the_listed_commits_keeps_a_branch_merged_past(self) -> None:
+        worktree, tip = self._make_long_task()
+        self._merge_from_another_computer()
+        listed = self._list_merged_commits()
+        result = self.cleanup_world.cleanup(worktree)
+
+        self.assertNotIn(tip, listed)
+        self.assertEqual(result.returncode, EXIT_NOT_READY)
+        self.assertIn("no merged pull request", result.stderr)
+        self.assertTrue(worktree.exists())
+        self.assertTrue(self.cleanup_world.has_branch("task-a"))
+
+    def test_a_listing_in_another_shape_is_a_failed_lookup(self) -> None:
+        worktree, tip = self.cleanup_world.make_task(1, "task-a")
+        cleanup = load_script("worktree-cleanup")
+        record = {"number": 1, "headRefOid": tip}
+        answers: dict[str, Any] = {
+            "gh failing": cleanup.CommandError("gh failed"),
+            "not a list": {"message": "Not Found"},
+            "no head": [{"number": 1, "commits": []}],
+            "no commits": [record],
+            "flag number": [{**record, "number": True, "commits": []}],
+            "bare commit": [{**record, "commits": [tip]}],
+        }
+
+        for name, answer in answers.items():
+            with (
+                self.subTest(name),
+                mock.patch.dict(os.environ, self.world.environment, clear=True),
+                mock.patch.object(cleanup, "read_json", side_effect=[answer]),
+                contextlib.redirect_stderr(io.StringIO()),
+            ):
+                exit_code = cleanup.main([str(worktree)])
+
+                self.assertEqual(exit_code, EXIT_COMMAND_FAILED)
+                self.assertTrue(worktree.exists())
+                self.assertTrue(self.cleanup_world.has_branch("task-a"))
+
+    def _merge_from_another_computer(self) -> str:
+        """A merge run from another computer moves nothing here: GitHub's update-branch puts a merge commit on the head,
+        and only the fetched base shows the merge."""
+        other_computer = self.world.root / "other-computer"
+
+        self.world.push_base_commit("other.txt", "other\n")
+        self.world.git(self.world.root, "clone", "-q", str(self.world.remote), str(other_computer))
+        merged = self.world.run_script("pr-merge", ["1", *MERGE_WAIT], other_computer)
+
+        self.assertEqual(merged.returncode, EXIT_DONE, merged.stderr)
+        self.world.git(self.world.original, "fetch", "-q", "origin", BASE)
+        return str(self.world.load_state()["pulls"]["1"]["mergedHead"])
+
+    def _make_long_task(self) -> tuple[Path, str]:
+        worktree = self.world.add_worktree("task-a")
+
+        for step in range(LISTED_COMMIT_LIMIT):
+            self.world.git(worktree, "commit", "-q", "--allow-empty", "-m", f"Feat: add step {step}")
+        tip = self.world.commit_file(worktree, "task-a.txt", "work\n", "Feat: add task-a")
+
+        self.world.open_pull_request(1, "task-a", worktree)
+        return worktree, tip
+
+    def _list_merged_commits(self) -> list[str]:
+        listing = subprocess.run(
+            ["gh", "pr", "list", "--head", "task-a", "--base", BASE, "--state", "merged", "--json", COMMITS_FIELD],
+            cwd=self.world.original,
+            env=self.world.environment,
+            capture_output=True,
+            text=True,
+            check=True,
+        )
+
+        return [item["oid"] for entry in json.loads(listing.stdout) for item in entry[COMMITS_FIELD]]
+
+    def _prune_and_restore(
+        self, result: subprocess.CompletedProcess[str], tip: str
+    ) -> tuple[bool, subprocess.CompletedProcess[str]]:
+        restore = _read_restore_list(result)
+        local = next(line for line in restore.read_text(encoding="utf-8").splitlines() if line.startswith("local "))
+
+        self.world.git(self.world.original, "reflog", "expire", "--expire=now", "--all")
+        self.world.git(self.world.original, "gc", "-q", "--prune=now")
+        return self._has_commit(tip), self._run_restore_line(local)
+
+    def _run_restore_line(self, line: str) -> subprocess.CompletedProcess[str]:
+        return subprocess.run(
+            line.split(": ", 1)[1],
+            shell=True,
+            env=self.world.environment,
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+
+    def _has_commit(self, commit: str) -> bool:
+        found = subprocess.run(
+            ["git", "-C", str(self.world.original), "cat-file", "-e", commit],
+            env=self.world.environment,
+            check=False,
+        )
+
+        return found.returncode == 0
 
 
 class LocalIntegrationCleanupTest(unittest.TestCase):

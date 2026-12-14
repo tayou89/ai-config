@@ -71,7 +71,9 @@ Contents are read from the bare repository at the ref asked for.
 The response shapes follow gh 2.103.3 (`gh pr view --json`, the REST compare,
 ref, and update-branch endpoints) as read on 2026-11-13 and 2026-11-17, and
 the REST workflow-run listing, run-job listing, job, annotation, run, and
-contents endpoints as read on 2026-12-01.
+contents endpoints as read on 2026-12-01. A pull request's commits field lists
+the head's commits the base lacks, oldest first, cut at 100, as gh 2.106.0
+reads them through commits(first: 100) (read 2026-12-14).
 """
 
 from __future__ import annotations
@@ -106,6 +108,8 @@ UPDATE_BRANCH_SUFFIX = "/update-branch"
 EXPECTED_HEAD_FIELD = "expected_head_sha="
 AFTER_UPDATE_CHECKS = "afterUpdateChecks"
 URL_PREFIX = "https://github.com/owner/repo/pull/"
+COMMITS_FIELD = "commits"
+LISTED_COMMIT_LIMIT = 100
 CHECK_RECORD_PATH = re.compile(
     r"^repos/\{owner\}/\{repo\}/(check-runs|check-suites|commits/[0-9a-f]+/(check-runs|check-suites))"
 )
@@ -193,7 +197,7 @@ def view_pull_request(state: dict[str, Any], arguments: list[str]) -> int:
         return EXIT_FAILED
     else:
         record = describe_pull_request(state, number)
-        print(json.dumps({field: record[field] for field in fields}))
+        print(json.dumps(select_fields(state["remote"], record, fields)))
         return 0
 
 
@@ -217,8 +221,29 @@ def list_pull_requests(state: dict[str, Any], arguments: list[str]) -> int:
         and record["mergedAt"] >= since
     ]
 
-    print(json.dumps([{field: record[field] for field in fields} for record in matching[:limit]]))
+    print(json.dumps([select_fields(state["remote"], record, fields) for record in matching[:limit]]))
     return 0
+
+
+def select_fields(remote: str, record: dict[str, Any], fields: list[str]) -> dict[str, Any]:
+    """Commits are read only when asked, since each read is a Git call and some tests record merged pull requests
+    whose heads they never pushed."""
+    commits = (
+        {COMMITS_FIELD: list_pull_commits(remote, record["headRefOid"], record["baseRefName"])}
+        if COMMITS_FIELD in fields
+        else {}
+    )
+    shown = {**record, **commits}
+
+    return {field: shown[field] for field in fields}
+
+
+def list_pull_commits(remote: str, head: str, base: str) -> list[dict[str, str]]:
+    """As gh lists them: the head's commits the base lacks, oldest first, only the first 100, as its
+    commits(first: 100) query reads them (gh 2.106.0, read 2026-12-14)."""
+    listed = run_git(remote, ["rev-list", "--reverse", head, "--not", f"refs/heads/{base}"]).split()
+
+    return [{"oid": commit} for commit in listed[:LISTED_COMMIT_LIMIT]]
 
 
 def read_option(arguments: list[str], name: str) -> str | None:
