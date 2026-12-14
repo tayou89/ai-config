@@ -30,10 +30,11 @@ import time
 from collections import Counter
 from collections.abc import Callable, Iterable, Sequence
 from dataclasses import asdict, dataclass, field, fields, replace
-from datetime import datetime
+from datetime import datetime, timedelta, timezone
 from enum import Enum
+from functools import partial
 from pathlib import Path
-from typing import Any
+from typing import Any, TypeVar
 
 _HOME = Path.home()
 _DEFAULT_STATE_DIRECTORY = _HOME / ".local/state/tab-revive"
@@ -44,6 +45,8 @@ _CLAUDE_SESSIONS_DIRECTORY = Path(os.environ.get("TAB_REVIVE_CLAUDE_SESSIONS", _
 _CLAUDE_PROJECTS_DIRECTORY = Path(os.environ.get("TAB_REVIVE_CLAUDE_PROJECTS", _HOME / ".claude/projects"))
 _ORCA_COMMAND = os.environ.get("TAB_REVIVE_ORCA", str(_HOME / ".orca/cli/bin/orca"))
 _BULLETIN_FILE = Path(os.environ.get("TAB_REVIVE_BULLETIN", _DEFAULT_BULLETIN_FILE))
+_DEFAULT_USAGE_LIMITS_FILE = _HOME / "Library/Caches/usage-panel/claude-limits.json"
+_USAGE_LIMITS_FILE = Path(os.environ.get("TAB_REVIVE_USAGE_LIMITS", _DEFAULT_USAGE_LIMITS_FILE))
 _SYSTEMD_USER_DIRECTORY = Path(os.environ.get("TAB_REVIVE_SYSTEMD_DIR", _HOME / ".config/systemd/user"))
 _SYSTEMCTL_COMMAND = os.environ.get("TAB_REVIVE_SYSTEMCTL", "systemctl")
 _REPORT_DIRECTORY_NAME = "tab-revive"
@@ -139,6 +142,34 @@ _DUPLICATES_FILE = "duplicates.json"
 _LOCKS_FILE = "locks"
 _FILE_LOCK_KIND = "FLOCK"
 _REVIVE_TAG = "<tab-revive>"
+_REVIVE_MARK_VARIABLE = "TAB_REVIVE_STARTED"
+_REVIVE_MARK_VALUE = "1"
+_LIMIT_REACHED_WORDS = "limit reached"
+_INFORMATIONAL_SUBTYPE = "informational"
+_LIMIT_CANCELLED_WORDS = "automatic continue cancelled"
+_SYNTHETIC_MODEL = "<synthetic>"
+_SYSTEM_ENTRY = "system"
+_ASSISTANT_ENTRY = "assistant"
+_FULL_PERCENT = 100
+_STOPPED_TITLES_SHOWN_COUNT = 2
+_LIMIT_READING_MAX_AGE_SECONDS = 7 * 24 * 60 * 60
+_LIMIT_RESET_MAX_AHEAD_SECONDS = _LIMIT_READING_MAX_AGE_SECONDS
+_MEASURED_AT_KEY = "at"
+_LIMITS_KEY = "limits"
+_PERCENT_USED_KEY = "percentUsed"
+_RESETS_AT_KEY = "resetsAt"
+_CLOCK_SKEW_LIMIT_SECONDS = 5 * 60
+_FIRST_LIMIT_WAIT_SECONDS = 45
+_LIMIT_CHECK_WAIT_SECONDS = 20
+_LIMIT_POLL_SECONDS = 1
+_STOPPED_AT_LIMIT_LABEL = "한도 메뉴에 멈춤"
+_NOTICE_HELD_LABEL = "안내 미룸"
+_AFTER_RESET = "한도가 풀린 뒤"
+_MESSAGE_TO_DO = "각 마스터는 표에서 자기 탭의 새 손잡이를 찾아 메시지를 보낼 것(옛 스레드로는 답할 수 없음)"
+_LIMIT_MESSAGE_TO_DO = "{after_reset}에 각 마스터가 새 손잡이로 메시지를 보낼 것(그 전엔 한도 메뉴가 뜸)"
+_STOPPED_TO_DO = "멈춘 탭을 시작한 마스터는 풀린 뒤 메뉴에서 '기다림'을 골라도 될지 사용자께 한 번 여쭐 것(돈 내고 계속은 고르지 않음)"
+_HELD_TO_DO = "안내 미룬 탭에는 풀린 뒤 메시지로 하던 일을 잇게 할 것"
+_LIMIT_LINE = "{headline} 사용량 한도: {summary} · 할 일: {to_do}"
 _TAB_SWITCH = "--tab"
 _IDLE_STATE = "tui-idle"
 _CLOSED_AT_KEY = "closed_at"
@@ -189,11 +220,12 @@ _INSTALLED_SCRIPT = "%h/.claude/scripts/tab-revive.py"
 _NOTICE = "<tab-revive>노트북이 {boot_time}에 다시 켜져, 이 탭을 같은 대화로 저절로 다시 열었습니다. 탭 손잡이가 {old_handle}에서 바뀌어 예전 메시지 스레드로는 답할 수 없습니다. 지금 할 일: 새 손잡이(ORCA_TERMINAL_HANDLE 값)와 하던 일의 상태를 기억 파일에 적고, 누구의 답도 기다리지 않는 이미 승인된 일만 이어 가세요. 합치기·설치·푸시와 다른 탭에 알려야 하는 일은, 시작한 마스터가 새 손잡이로 메시지를 보낼 때까지 미루고 그 메시지에 답장으로 알리세요.</tab-revive>"
 _REOPEN_HELP = "reopen one Claude tab now with the options it ran with; waits up to two minutes for it to start"
 _REOPEN_NOTICE = "<tab-revive>이 탭을 같은 대화로 다시 열었습니다(tab-revive.py reopen). 탭 손잡이가 {old_handle}에서 바뀌어 예전 메시지 스레드로는 답할 수 없습니다. 새 손잡이(ORCA_TERMINAL_HANDLE 값)를 기억 파일에 적고 하던 일을 이어 가세요.</tab-revive>"
-_TO_DO = [
-    "각 탭을 시작한 마스터는 새 손잡이로 메시지 한 통을 보내 답장 길을 다시 엽니다(옛 스레드로는 답할 수 없음).",
-    "맥 Orca에 남은 옛 탭은 같은 대화를 한 번 더 여니 누르지 말고 닫습니다.",
-    "실패한 탭은 먼저 탭 목록에서 그 대화가 돌고 있는지 보고, 없을 때만 대화 번호로 엽니다.",
-]
+_FIRST_MESSAGE_TO_DO = (
+    "각 탭을 시작한 마스터는 새 손잡이로 메시지 한 통을 보내 답장 길을 다시 엽니다(옛 스레드로는 답할 수 없음)."
+)
+_OLD_TAB_TO_DO = "맥 Orca에 남은 옛 탭은 같은 대화를 한 번 더 여니 누르지 말고 닫습니다."
+_FAILED_TAB_TO_DO = "실패한 탭은 먼저 탭 목록에서 그 대화가 돌고 있는지 보고, 없을 때만 대화 번호로 엽니다."
+_FAILED_TAB_LIMIT_TO_DO = "실패한 탭은 {after_reset}에 탭 목록에서 그 대화가 돌고 있는지 보고, 없을 때만 대화 번호로 엽니다(그 전엔 여는 안내가 한도 메뉴에 멈춤)."
 _UNIT_FILES = {
     f"{_RECORD_UNIT}.service": f"""[Unit]
 Description=Record the Claude tabs open in Orca so a restart can reopen them (ai-config tab-revive.py)
@@ -261,6 +293,7 @@ _OUTCOME_LABELS = {
     _Outcome.FAILED: "실패",
     _Outcome.SKIPPED: "건너뜀",
 }
+_OPENED_OUTCOMES = frozenset({_Outcome.OPENED, _Outcome.RESTARTED})
 _CLOSED_BY_LABELS = {
     _ClosedBy.SELF: "스스로 닫음",
     _ClosedBy.OTHER: "다른 탭이나 사용자가 닫음",
@@ -326,6 +359,9 @@ class _TabResult:
     detail: str = ""
     late: bool = False
     repair_pending: bool = False
+    notice_offset: int | None = None
+    notice_held: bool = False
+    stopped_at_limit: bool = False
 
 
 @dataclass
@@ -347,6 +383,46 @@ class _Timing:
     conversation_wait_limit: float = _CONVERSATION_WAIT_LIMIT_SECONDS
     idle_wait_limit: float = _IDLE_WAIT_LIMIT_SECONDS
     close_wait_limit: float = _CLOSE_WAIT_LIMIT_SECONDS
+    first_limit_wait: float = _FIRST_LIMIT_WAIT_SECONDS
+    limit_check_wait: float = _LIMIT_CHECK_WAIT_SECONDS
+
+
+class _LimitState(str, Enum):
+    WAITING = "waiting"
+    ANSWERED = "answered"
+    STOPPED = "stopped"
+
+
+@dataclass(frozen=True)
+class _LimitReading:
+    """Only a reply in a Claude session on this computer refreshes it, so it can be days old while a limit stays used up."""
+
+    measured_at: float
+    is_used_up: bool
+    resets_at: datetime | None
+
+
+@dataclass
+class _NoticeHold:
+    """Whether tabs open without the wake notice, since a prompt sent while the usage limit is used up stops the tab on
+    Claude Code's limit menu, which takes no messages until someone answers it."""
+
+    hold_notice: bool
+    resets_at: datetime | None
+    has_waited: bool = False
+
+
+@dataclass(frozen=True)
+class _LimitNote:
+    """What the table and the bulletin tell the masters once the usage limit stopped a tab or held its notice."""
+
+    summary: str
+    message_to_do: str
+    menu_to_do: tuple[str, ...]
+    report_to_do: tuple[str, ...]
+
+
+_Value = TypeVar("_Value")
 
 
 def main(arguments: Sequence[str]) -> int:
@@ -496,10 +572,12 @@ def _read_live_tab(process_directory: Path) -> _LiveTab | None:
 
 
 def _build_live_tab(process_directory: Path, tab: _Tab) -> _LiveTab:
+    """A tab opened without the notice has no tag to show the revive started it, so it is marked in its environment."""
     arguments = _read_arguments(process_directory)
     start_time = int(_read_stat_fields(process_directory)[_START_TIME_FIELD])
+    is_marked = _read_environment(process_directory).get(_REVIVE_MARK_VARIABLE) == _REVIVE_MARK_VALUE
 
-    return _LiveTab(tab, any(_REVIVE_TAG in argument for argument in arguments), start_time)
+    return _LiveTab(tab, is_marked or any(_REVIVE_TAG in argument for argument in arguments), start_time)
 
 
 def _list_all_live_tabs() -> dict[str, list[_LiveTab]]:
@@ -924,13 +1002,89 @@ def _list_last_turn_commands(session_id: str) -> list[str]:
     return [command for entry in last_turn for command in _list_shell_commands(entry)]
 
 
-def _read_transcript_tail(session_id: str) -> list[str]:
-    try:
-        paths = sorted(_CLAUDE_PROJECTS_DIRECTORY.glob(f"*/{session_id}{_TRANSCRIPT_SUFFIX}"))
+def _find_transcript(session_id: str) -> Path | None:
+    paths = sorted(_CLAUDE_PROJECTS_DIRECTORY.glob(f"*/{session_id}{_TRANSCRIPT_SUFFIX}"))
 
-        return _read_tail_lines(paths[-1]) if paths else []
+    return paths[-1] if paths else None
+
+
+def _read_transcript(session_id: str, read: Callable[[Path], _Value], default: _Value) -> _Value:
+    try:
+        path = _find_transcript(session_id)
+
+        return read(path) if path is not None else default
     except OSError:
-        return []
+        return default
+
+
+def _read_transcript_tail(session_id: str) -> list[str]:
+    return _read_transcript(session_id, _read_tail_lines, [])
+
+
+def _read_transcript_size(session_id: str) -> int:
+    return _read_transcript(session_id, _read_file_size, 0)
+
+
+def _read_file_size(path: Path) -> int:
+    return path.stat().st_size
+
+
+def _read_transcript_lines_after(session_id: str, offset: int) -> list[str]:
+    return _read_transcript(session_id, partial(_read_lines_from, offset=offset), [])
+
+
+def _read_lines_from(path: Path, offset: int) -> list[str]:
+    with path.open("rb") as transcript:
+        transcript.seek(offset)
+        return _decode_lines(transcript.read())
+
+
+def _decode_lines(content: bytes) -> list[str]:
+    return content.decode(_ENCODING, errors="replace").splitlines()
+
+
+def _read_limit_state(session_id: str, offset: int) -> _LimitState:
+    """What the conversation last showed after the wake notice: a reply, the usage-limit menu, or nothing yet.
+
+    Only lines written after the offset count, so a limit line from an earlier night or from the pane closed for a
+    repair is not taken for this one; no clock is compared, since this computer's clock can step back.
+    """
+    events = [
+        _read_limit_event(_parse_transcript_line(line)) for line in _read_transcript_lines_after(session_id, offset)
+    ]
+    known = [event for event in events if event != _LimitState.WAITING]
+
+    return known[-1] if known else _LimitState.WAITING
+
+
+def _read_limit_event(entry: dict[str, Any]) -> _LimitState:
+    if _is_limit_line(entry):
+        return _LimitState.STOPPED
+    elif _is_reply(entry) or _is_limit_cancelled(entry):
+        return _LimitState.ANSWERED
+    else:
+        return _LimitState.WAITING
+
+
+def _read_system_text(entry: dict[str, Any]) -> str:
+    content = entry.get("content")
+
+    return content.lower() if entry.get("type") == _SYSTEM_ENTRY and isinstance(content, str) else ""
+
+
+def _is_limit_line(entry: dict[str, Any]) -> bool:
+    return entry.get("subtype") == _INFORMATIONAL_SUBTYPE and _LIMIT_REACHED_WORDS in _read_system_text(entry)
+
+
+def _is_limit_cancelled(entry: dict[str, Any]) -> bool:
+    return _LIMIT_CANCELLED_WORDS in _read_system_text(entry)
+
+
+def _is_reply(entry: dict[str, Any]) -> bool:
+    """A model's answer; Claude Code writes its own notes as assistant lines with the synthetic model."""
+    model = _to_mapping(entry.get("message")).get("model")
+
+    return entry.get("type") == _ASSISTANT_ENTRY and isinstance(model, str) and model not in ("", _SYNTHETIC_MODEL)
 
 
 def _read_tail_lines(path: Path) -> list[str]:
@@ -939,7 +1093,7 @@ def _read_tail_lines(path: Path) -> list[str]:
         size = transcript.seek(0, os.SEEK_END)
 
         transcript.seek(max(0, size - _TRANSCRIPT_TAIL_BYTES))
-        lines = transcript.read().decode(_ENCODING, errors="replace").splitlines()
+        lines = _decode_lines(transcript.read())
 
     return lines if size <= _TRANSCRIPT_TAIL_BYTES else lines[1:]
 
@@ -1265,14 +1419,16 @@ def _build_boot_notice(tab: _Tab, boot_time: datetime) -> str:
 
 
 def _build_claude_command(tab: _Tab, notice: str) -> str:
+    """Without a notice the environment mark goes right before claude, after any change of folder, so claude gets it."""
     words = [
+        *([] if notice else [f"{_REVIVE_MARK_VARIABLE}={_REVIVE_MARK_VALUE}"]),
         _CLAUDE_PROCESS_NAME,
         *([_BYPASS_OPTION] if tab.bypass_permissions else []),
         *([_MODEL_OPTION, tab.model] if tab.model else []),
         *([_EFFORT_OPTION, tab.effort] if tab.effort else []),
         _RESUME_OPTION,
         tab.session_id,
-        notice,
+        *([notice] if notice else []),
     ]
     is_elsewhere = bool(tab.working_directory) and tab.working_directory != tab.worktree_path
     change_directory = f"cd -- {shlex.quote(tab.working_directory)} && " if is_elsewhere else ""
@@ -1327,7 +1483,14 @@ def _wait_for_conversation(session_id: str, wait_limit: float, created_handle: s
     return handle
 
 
-def _reopen_tab(tab: _Tab, boot_time: datetime, timing: _Timing) -> _TabResult:
+def _reopen_tab(tab: _Tab, boot_time: datetime, timing: _Timing, hold_notice: bool) -> _TabResult:
+    notice = "" if hold_notice else _build_boot_notice(tab, boot_time)
+    result = _open_or_repair_tab(tab, notice, timing)
+
+    return replace(result, notice_held=hold_notice)
+
+
+def _open_or_repair_tab(tab: _Tab, notice: str, timing: _Timing) -> _TabResult:
     """Open the tab unless a Claude process already runs its conversation, since a second one would write it twice; a
     tab Orca restored by itself without some of the recorded options is repaired instead.
 
@@ -1338,7 +1501,7 @@ def _reopen_tab(tab: _Tab, boot_time: datetime, timing: _Timing) -> _TabResult:
     live = _find_live_tab(tab.session_id)
 
     if live is not None:
-        return _repair_running_tab(tab, live.tab, _build_boot_notice(tab, boot_time), timing)
+        return _repair_running_tab(tab, live.tab, notice, timing)
     elif _is_conversation_running(tab.session_id):
         return _TabResult(
             _Outcome.ALREADY_RUNNING,
@@ -1347,7 +1510,7 @@ def _reopen_tab(tab: _Tab, boot_time: datetime, timing: _Timing) -> _TabResult:
             detail=_RUNNING_OUTSIDE_TABS,
         )
     else:
-        return _open_tab(tab, _build_boot_notice(tab, boot_time), timing)
+        return _open_tab(tab, notice, timing)
 
 
 def _list_missing_options(wanted: _Tab, running: _Tab) -> list[str]:
@@ -1502,6 +1665,9 @@ def _wait_until_stopped(session_id: str, wait_limit: float) -> bool:
 
 
 def _open_tab(tab: _Tab, notice: str, timing: _Timing) -> _TabResult:
+    """The transcript's size is read just before the tab opens, after any repair closed the old one, so only what the
+    notice brings is read for the usage limit."""
+    notice_offset = _read_transcript_size(tab.session_id) if notice else None
     arguments = [
         _TERMINAL_COMMAND,
         "create",
@@ -1519,9 +1685,17 @@ def _open_tab(tab: _Tab, notice: str, timing: _Timing) -> _TabResult:
     in_background = tab_id.startswith(_BACKGROUND_TAB_PREFIX)
 
     if handle:
-        return _TabResult(_Outcome.OPENED, time.time(), handle, tab_id, in_background)
+        return _TabResult(_Outcome.OPENED, time.time(), handle, tab_id, in_background, notice_offset=notice_offset)
     elif answer:
-        return _TabResult(_Outcome.FAILED, time.time(), "", tab_id, in_background, _CONVERSATION_NOT_STARTED)
+        return _TabResult(
+            _Outcome.FAILED,
+            time.time(),
+            "",
+            tab_id,
+            in_background,
+            _CONVERSATION_NOT_STARTED,
+            notice_offset=notice_offset,
+        )
     else:
         return _TabResult(_Outcome.FAILED, time.time(), detail=_TERMINAL_NOT_OPENED)
 
@@ -1552,15 +1726,24 @@ def _save_revive_record(record: _ReviveRecord) -> None:
 
 
 def _reopen_tabs(
-    record: _ReviveRecord, tabs: Sequence[_Tab], timing: _Timing, boot_time: datetime, deadline: float
+    record: _ReviveRecord,
+    tabs: Sequence[_Tab],
+    timing: _Timing,
+    boot_time: datetime,
+    deadline: float,
+    hold: _NoticeHold,
 ) -> None:
     """One tab at a time. An open that failed because the Orca server went away is tried again once it answers, until
-    the deadline; tabs left then stay untried for the next boot."""
+    the deadline; tabs left then stay untried for the next boot.
+
+    The first tab given the notice is followed until it replies or meets the usage limit, so the next tabs do not send
+    theirs into a used-up limit; every tab given the notice is read again after each open.
+    """
     remaining = list(tabs)
 
     while remaining and _wait_for_runtime(timing, deadline):
         tab = remaining[0]
-        result = _reopen_tab(tab, boot_time, timing)
+        result = _reopen_tab(tab, boot_time, timing, hold.hold_notice)
         is_server_lost = result.detail == _TERMINAL_NOT_OPENED and not _is_runtime_ready()
 
         if is_server_lost:
@@ -1572,6 +1755,135 @@ def _reopen_tabs(
             remaining.pop(0)
         if remaining and result.outcome != _Outcome.ALREADY_RUNNING:
             _wait_for_load(timing)
+        if _is_first_answer_due(hold) and result.notice_offset is not None:
+            hold.has_waited = True
+            _wait_for_limit_answer(tab.session_id, result.notice_offset, timing.first_limit_wait)
+        _mark_stopped_tabs(record, hold)
+
+
+def _is_first_answer_due(hold: _NoticeHold) -> bool:
+    """Only the first tab given the notice is waited for; once one answered or stopped, the others are only read."""
+    return not (hold.hold_notice or hold.has_waited)
+
+
+def _wait_for_limit_answer(session_id: str, offset: int, wait_limit: float) -> None:
+    deadline = time.monotonic() + wait_limit
+
+    while _read_limit_state(session_id, offset) == _LimitState.WAITING and time.monotonic() < deadline:
+        time.sleep(_LIMIT_POLL_SECONDS)
+
+
+def _read_notice_states(record: _ReviveRecord) -> dict[str, _LimitState]:
+    return {
+        key: _read_limit_state(key, result.notice_offset)
+        for key, result in record.results.items()
+        if result.notice_offset is not None
+    }
+
+
+def _mark_stopped_tabs(record: _ReviveRecord, hold: _NoticeHold) -> None:
+    """Saved at once, so a revive cut short still holds notices when it goes on. Only a stop first seen now holds the
+    next notices, since one saved earlier was weighed against the limit reading when this revive started."""
+    states = _read_notice_states(record)
+    updated = {
+        key: replace(record.results[key], stopped_at_limit=state == _LimitState.STOPPED)
+        for key, state in states.items()
+    }
+    changed = {key: result for key, result in updated.items() if result != record.results[key]}
+
+    record.results.update(changed)
+    if changed:
+        _save_revive_record(record)
+    hold.hold_notice = hold.hold_notice or any(result.stopped_at_limit for result in changed.values())
+
+
+def _has_unanswered_notice(record: _ReviveRecord) -> bool:
+    return _LimitState.WAITING in _read_notice_states(record).values()
+
+
+def _mark_last_stopped_tabs(record: _ReviveRecord, hold: _NoticeHold, timing: _Timing) -> None:
+    """The last tabs get one more look, since their limit line can come after the revive opened them, and a tab the
+    recheck found started late has not been read at all."""
+    _mark_stopped_tabs(record, hold)
+    if _has_unanswered_notice(record):
+        time.sleep(timing.limit_check_wait)
+        _mark_stopped_tabs(record, hold)
+
+
+def _decide_notice_hold(results: Iterable[_TabResult]) -> _NoticeHold:
+    """A revive cut short after a tab stopped on the limit menu holds notices until a later reading shows room."""
+    reading = _read_limit_reading()
+    last_stop = max((result.at for result in results if result.stopped_at_limit), default=None)
+
+    if reading is not None and reading.is_used_up:
+        return _NoticeHold(True, reading.resets_at)
+    elif last_stop is not None:
+        return _NoticeHold(reading is None or reading.measured_at <= last_stop, None)
+    else:
+        return _NoticeHold(False, None)
+
+
+def _read_limit_reading() -> _LimitReading | None:
+    """Auxiliary: the usage panel's last reading, or None when it is missing, damaged, or older than a week."""
+    try:
+        content = _to_mapping(json.loads(_USAGE_LIMITS_FILE.read_text(encoding=_ENCODING)))
+
+        return _build_limit_reading(content, datetime.now(timezone.utc))
+    except (OSError, ValueError, ArithmeticError):
+        return None
+
+
+def _build_limit_reading(content: dict[str, Any], now: datetime) -> _LimitReading | None:
+    """A weekly limit can stay used up for days with no reply to refresh the reading, so a week-old one still counts;
+    the panel writes its time in milliseconds."""
+    measured_at = content.get(_MEASURED_AT_KEY)
+    limits = content.get(_LIMITS_KEY)
+
+    if isinstance(measured_at, (int, float)) and isinstance(limits, list):
+        return _build_recent_reading(measured_at / _MILLISECONDS_PER_SECOND, limits, now)
+    else:
+        return None
+
+
+def _build_recent_reading(measured_at: float, limits: list[Any], now: datetime) -> _LimitReading | None:
+    """A used-up limit without a readable reset still holds notices; a reset more than a week ahead cannot belong to a
+    weekly limit, so it is read as damage rather than as a used-up limit."""
+    age = now.timestamp() - measured_at
+    latest_reset = now + timedelta(seconds=_LIMIT_RESET_MAX_AHEAD_SECONDS)
+    used_up_resets = [_read_reset(limit) for limit in map(_to_mapping, limits) if _is_used_up(limit)]
+    resets = [reset for reset in used_up_resets if reset is not None and now < reset <= latest_reset]
+    is_used_up = bool(resets) or None in used_up_resets
+
+    if -_CLOCK_SKEW_LIMIT_SECONDS <= age <= _LIMIT_READING_MAX_AGE_SECONDS:
+        return _LimitReading(measured_at, is_used_up, max(resets) if resets else None)
+    else:
+        return None
+
+
+def _read_reset(limit: dict[str, Any]) -> datetime | None:
+    resets_at = limit.get(_RESETS_AT_KEY)
+
+    return _parse_utc_time(resets_at) if isinstance(resets_at, str) else None
+
+
+def _is_used_up(limit: dict[str, Any]) -> bool:
+    percent = limit.get(_PERCENT_USED_KEY)
+
+    return isinstance(percent, (int, float)) and percent >= _FULL_PERCENT
+
+
+def _parse_utc_time(text: str) -> datetime | None:
+    """Python 3.9 cannot read the "Z" the panel writes; a time without its zone is not compared."""
+    try:
+        parsed = datetime.fromisoformat(text.replace("Z", "+00:00"))
+
+        return parsed if parsed.tzinfo is not None else None
+    except ValueError:
+        return None
+
+
+def _build_after_reset(resets_at: datetime | None) -> str:
+    return f"{_AFTER_RESET}({resets_at.astimezone():{_SHORT_TIME_FORMAT}})" if resets_at is not None else _AFTER_RESET
 
 
 def _recheck_failures(record: _ReviveRecord) -> None:
@@ -1604,13 +1916,52 @@ def _escape_cell(text: str) -> str:
 
 
 def _describe_result(result: _TabResult) -> str:
-    label = _OUTCOME_LABELS[result.outcome]
-    hidden = ", 숨은 탭" if result.in_background else ""
+    marks = [
+        ", 숨은 탭" if result.in_background else "",
+        f", {_STOPPED_AT_LIMIT_LABEL}" if result.stopped_at_limit else "",
+        f", {_NOTICE_HELD_LABEL}" if _is_held(result) else "",
+    ]
+    label = _OUTCOME_LABELS[result.outcome] + "".join(marks)
 
-    return f"{label}{hidden}: {result.detail}" if result.detail else f"{label}{hidden}"
+    return f"{label}: {result.detail}" if result.detail else label
 
 
-def _build_report(record: _ReviveRecord, source: _Snapshot, boot_time: datetime, unopened: Sequence[_Tab]) -> str:
+def _is_held(result: _TabResult) -> bool:
+    return result.notice_held and result.outcome in _OPENED_OUTCOMES
+
+
+def _build_limit_summary(record: _ReviveRecord, source: _Snapshot) -> str:
+    """Empty when the usage limit neither stopped a tab nor held a notice."""
+    tabs = {tab.session_id: tab for tab in source.tabs}
+    stopped = [tabs[key] for key, result in record.results.items() if result.stopped_at_limit and key in tabs]
+    held_count = sum(1 for result in record.results.values() if _is_held(result))
+    titles = ", ".join(f"‹{_shorten_title(tab)}›" for tab in stopped[:_STOPPED_TITLES_SHOWN_COUNT])
+    more = f" 외 {len(stopped) - _STOPPED_TITLES_SHOWN_COUNT}개" if len(stopped) > _STOPPED_TITLES_SHOWN_COUNT else ""
+    parts = [
+        f"{_STOPPED_AT_LIMIT_LABEL} {len(stopped)}개({titles}{more})" if stopped else "",
+        f"{_NOTICE_HELD_LABEL} {held_count}개" if held_count else "",
+    ]
+
+    return " · ".join(part for part in parts if part)
+
+
+def _list_limit_to_do(record: _ReviveRecord) -> list[str]:
+    results = record.results.values()
+    to_do = [
+        _STOPPED_TO_DO if any(result.stopped_at_limit for result in results) else "",
+        _HELD_TO_DO if any(_is_held(result) for result in results) else "",
+    ]
+
+    return [item for item in to_do if item]
+
+
+def _build_report(
+    record: _ReviveRecord,
+    source: _Snapshot,
+    boot_time: datetime,
+    unopened: Sequence[_Tab],
+    note: _LimitNote,
+) -> str:
     tabs = {tab.session_id: tab for tab in source.tabs}
     rows = [
         f"| {_escape_cell(_build_tab_label(tabs[key]))} | {_describe_result(result)} | {tabs[key].terminal_handle} | "
@@ -1623,12 +1974,13 @@ def _build_report(record: _ReviveRecord, source: _Snapshot, boot_time: datetime,
         f"{tab.session_id} | {tab.worktree_path} |"
         for tab in unopened
     ]
-    to_do = [f"- {item}" for item in _TO_DO]
+    to_do = [f"- {item}" for item in note.report_to_do]
     lines = [
         f"# {_build_headline(boot_time)}",
         "",
         _count_results(record, len(unopened)),
         "",
+        *([f"사용량 한도: {note.summary}", ""] if note.summary else []),
         "## 할 일",
         "",
         *to_do,
@@ -1656,13 +2008,19 @@ def _count_results(record: _ReviveRecord, unopened_count: int) -> str:
     return ", ".join([*parts, *unopened])
 
 
-def _write_report(record: _ReviveRecord, source: _Snapshot, boot_time: datetime, unopened: Sequence[_Tab]) -> str:
+def _write_report(
+    record: _ReviveRecord,
+    source: _Snapshot,
+    boot_time: datetime,
+    unopened: Sequence[_Tab],
+    note: _LimitNote,
+) -> str:
     """Auxiliary: the table masters need to message each reopened tab; where it went, or how to see it if not written."""
     try:
         name = f"{boot_time:{_REPORT_NAME_TIME_FORMAT}}-{record.boot_id[:_BOOT_ID_SHOWN_LENGTH]}{_REPORT_SUFFIX}"
         path = _BULLETIN_FILE.parent / _REPORT_DIRECTORY_NAME / name
 
-        _write_durably(path, _build_report(record, source, boot_time, unopened))
+        _write_durably(path, _build_report(record, source, boot_time, unopened, note))
         return _format_home_path(path)
     except OSError as error:
         print(f"Could not write the revive table: {error}", file=sys.stderr)
@@ -1688,17 +2046,39 @@ def _append_bulletin(line: str) -> None:
         print(f"Could not add the bulletin line: {error}", file=sys.stderr)
 
 
-def _finish_revive(record: _ReviveRecord, source: _Snapshot, boot_time: datetime) -> int:
-    """Report the revive; one cut short by the Orca server stays unfinished, so its failures are tried at the next boot."""
+def _finish_revive(record: _ReviveRecord, source: _Snapshot, boot_time: datetime, after_reset: str) -> int:
+    """Report the revive; one cut short by the Orca server stays unfinished, so its failures are tried at the next boot.
+
+    While the usage limit holds, a message to a reopened tab would stop it on the limit menu, so the masters wait.
+    """
     unopened = _list_pending_tabs(source, record)
-    report = _write_report(record, source, boot_time, unopened)
+    note = _build_limit_note(record, source, after_reset)
+    report = _write_report(record, source, boot_time, unopened, note)
+    headline = _build_headline(boot_time)
+    limit_line = _LIMIT_LINE.format(headline=headline, summary=note.summary, to_do="; ".join(note.menu_to_do))
 
     record.finished_at = None if unopened else time.time()
     _save_revive_record(record)
     _append_bulletin(
-        f"{_build_headline(boot_time)}: {_count_results(record, len(unopened))} · 표: {report} · 할 일: 각 마스터는 표에서 자기 탭의 새 손잡이를 찾아 메시지를 보낼 것(옛 스레드로는 답할 수 없음)"
+        f"{headline}: {_count_results(record, len(unopened))} · 표: {report} · 할 일: {note.message_to_do}"
     )
+    if note.summary:
+        _append_bulletin(limit_line)
     return 1 if unopened else 0
+
+
+def _build_limit_note(record: _ReviveRecord, source: _Snapshot, after_reset: str) -> _LimitNote:
+    summary = _build_limit_summary(record, source)
+    menu_to_do = tuple(_list_limit_to_do(record))
+    message_to_do = _LIMIT_MESSAGE_TO_DO.format(after_reset=after_reset)
+    failed_tab_to_do = _FAILED_TAB_LIMIT_TO_DO.format(after_reset=after_reset)
+    limit_report_to_do = (message_to_do, *menu_to_do, _OLD_TAB_TO_DO, failed_tab_to_do)
+    report_to_do = (_FIRST_MESSAGE_TO_DO, _OLD_TAB_TO_DO, _FAILED_TAB_TO_DO)
+
+    if summary:
+        return _LimitNote(summary, message_to_do, menu_to_do, limit_report_to_do)
+    else:
+        return _LimitNote(summary, _MESSAGE_TO_DO, menu_to_do, report_to_do)
 
 
 def _revive_tabs(timing: _Timing, boot_id_override: str) -> int:
@@ -1726,9 +2106,12 @@ def _revive_tabs(timing: _Timing, boot_id_override: str) -> int:
         return 0
     elif _wait_for_runtime(timing, deadline):
         time.sleep(timing.settle)
-        _reopen_tabs(record, pending, timing, boot_time, deadline)
+        hold = _decide_notice_hold(record.results.values())
+        _mark_stopped_tabs(record, hold)
+        _reopen_tabs(record, pending, timing, boot_time, deadline, hold)
         _recheck_failures(record)
-        return _finish_revive(record, source, boot_time)
+        _mark_last_stopped_tabs(record, hold, timing)
+        return _finish_revive(record, source, boot_time, _build_after_reset(hold.resets_at))
     else:
         _append_bulletin(
             f"{_build_headline(boot_time)} 실패: Orca 서버가 {timing.runtime_wait_limit / 3600:.0f}시간 동안 응답하지 않아 탭 {len(pending)}개를 열지 못함(다음 부팅에 다시 시도) · 할 일: 설정 관리 마스터는 맥 Orca가 노트북에 붙는지 볼 것 · 자세히: {_DETAIL_REFERENCE}"
@@ -1884,11 +2267,17 @@ def _revive_reporting_errors(timing: _Timing, boot_id_override: str) -> int:
 def _show_planned_tabs(boot_id_override: str) -> int:
     """A dry run: reads the records only, takes no lock, and opens nothing, so it works beside a running revive."""
     boot_id = boot_id_override or _read_boot_id()
-    pending = _list_pending_tabs(_find_source_snapshot(boot_id), _read_revive_record(boot_id))
+    record = _read_revive_record(boot_id)
+    pending = _list_pending_tabs(_find_source_snapshot(boot_id), record)
     boot_time = _read_boot_time()
+    hold = _decide_notice_hold(record.results.values() if record is not None else [])
+    message = f"The Claude usage limit is used up: tabs open without the notice, {_build_after_reset(hold.resets_at)}."
 
+    if hold.hold_notice and pending:
+        print(message)
     for tab in pending:
-        command = _build_claude_command(tab, _build_boot_notice(tab, boot_time))
+        notice = "" if hold.hold_notice else _build_boot_notice(tab, boot_time)
+        command = _build_claude_command(tab, notice)
         live = _find_live_tab(tab.session_id)
         missing = _list_missing_options(tab, live.tab) if live is not None else []
 
