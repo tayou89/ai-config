@@ -9,7 +9,7 @@ import re
 import subprocess
 import sys
 from collections.abc import Collection, Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Literal, overload
 
@@ -27,6 +27,11 @@ PULL_HEAD_REF = "refs/pull/{number}/head"
 _PROCESS_FIELD = "p"
 _NAME_FIELD = "n"
 _SHELL_PROGRAMS = frozenset({"bash", "dash", "fish", "sh", "zsh"})
+# Helpers that live beside a terminal's shell or a session's Git and hold no work of their own: the prompt's Git status
+# daemon (gitstatusd, which Powerlevel10k starts) and Git's file-change monitor, which Git starts again when it needs
+# it (both seen in an idle child's terminal on the Mac, where they made its close ask, 2026-12-14).
+_HELPER_PROGRAM_PREFIXES = ("gitstatusd",)
+_HELPER_COMMAND_PATTERN = re.compile(r"^(?:\S*/)?git\s+fsmonitor--daemon\s+run(?:\s|$)")
 _LOGIN_SHELL_MARK = "-"
 _PROCESS_FOLDER = Path("/proc")
 _ENVIRONMENT_FILE = "environ"
@@ -161,10 +166,11 @@ def list_worktree_users(worktree: Path) -> list[int]:
 
 @dataclass(frozen=True)
 class ProcessTable:
-    """The processes running at one moment, each with its parent and its program name."""
+    """The processes running at one moment, each with its parent, its program name, and its command line."""
 
     parents: dict[int, int]
     programs: dict[int, str]
+    commands: dict[int, str] = field(default_factory=dict)
 
     def list_ancestors(self, pid: int) -> list[int]:
         """The process and its ancestors, nearest first."""
@@ -172,12 +178,10 @@ class ProcessTable:
 
     def list_tree(self, roots: Collection[int]) -> set[int]:
         """The running processes among the roots and every process under them, however deep."""
-        children: dict[int, list[int]] = {}
+        children = self._list_children()
         found = {pid for pid in roots if pid in self.parents}
         waiting = list(found)
 
-        for pid, parent in self.parents.items():
-            children.setdefault(parent, []).append(pid)
         while waiting:
             below = [child for child in children.get(waiting.pop(), []) if child not in found]
 
@@ -186,27 +190,51 @@ class ProcessTable:
         return found
 
     def list_busy(self, pids: Collection[int]) -> set[int]:
-        """The running processes among these other than idle shells: a shell with no process under it, such as the
-        prompt a terminal shows once its program ended, runs nothing that closing its terminal would end."""
-        parents = set(self.parents.values())
+        """The running processes among these other than resting ones: a resident helper, or a shell with nothing but
+        resting processes under it, such as the prompt a terminal shows once its program ended, runs nothing that
+        closing its terminal would end."""
+        children = self._list_children()
 
-        return {pid for pid in pids if pid in self.parents and not self._is_idle_shell(pid, parents)}
+        return {pid for pid in pids if pid in self.parents and not self._is_resting(pid, children)}
 
-    def _is_idle_shell(self, pid: int, parents: set[int]) -> bool:
-        return _is_shell_program(self.programs.get(pid, "")) and pid not in parents
+    def _list_children(self) -> dict[int, list[int]]:
+        children: dict[int, list[int]] = {}
+
+        for pid, parent in self.parents.items():
+            children.setdefault(parent, []).append(pid)
+        return children
+
+    def _is_resting(self, pid: int, children: dict[int, list[int]]) -> bool:
+        is_shell = _is_shell_program(self.programs.get(pid, ""))
+
+        return self._is_helper(pid) or (
+            is_shell and all(self._is_resting(child, children) for child in children.get(pid, []))
+        )
+
+    def _is_helper(self, pid: int) -> bool:
+        program = os.path.basename(self.programs.get(pid, ""))
+
+        return program.startswith(_HELPER_PROGRAM_PREFIXES) or bool(
+            _HELPER_COMMAND_PATTERN.search(self.commands.get(pid, ""))
+        )
 
 
 def read_process_table() -> ProcessTable:
     """Raises CommandError when the processes cannot be listed."""
     table = [_parse_program_line(line) for line in run_required(["ps", "-axo", "pid=,ppid=,comm="]).splitlines()]
+    rows = _read_command_lines()
 
-    return ProcessTable({pid: parent for pid, parent, _ in table}, {pid: program for pid, _, program in table})
+    return ProcessTable(
+        {pid: parent for pid, parent, _ in table},
+        {pid: program for pid, _, program in table},
+        {pid: command for pid, _, command in rows},
+    )
 
 
 def list_processes_naming(pattern: re.Pattern[str]) -> list[int]:
     """The running processes, other than this one and those above it, whose command line the pattern finds. Raises
     CommandError when the processes cannot be listed."""
-    rows = [_parse_command_line(line) for line in run_required(["ps", "-axww", "-o", "pid=,ppid=,args="]).splitlines()]
+    rows = _read_command_lines()
     own = _list_ancestors({pid: parent for pid, parent, _ in rows}, os.getpid())
 
     return [pid for pid, _, command in rows if pid not in own and pattern.search(command)]
@@ -225,6 +253,10 @@ def read_process_variable(name: str) -> dict[int, str]:
         return _read_proc_variable(name.encode(ENCODING) + _VARIABLE_SEPARATOR.encode(ENCODING))
     else:
         return _read_ps_variable(re.compile(rf"(?:^|\s){re.escape(name)}{_VARIABLE_SEPARATOR}(\S+)"))
+
+
+def _read_command_lines() -> list[tuple[int, int, str]]:
+    return [_parse_command_line(line) for line in run_required(["ps", "-axww", "-o", "pid=,ppid=,args="]).splitlines()]
 
 
 def _read_proc_variable(prefix: bytes) -> dict[int, str]:

@@ -31,6 +31,7 @@ import json
 import os
 import re
 import subprocess
+import sys
 from collections.abc import Collection
 from dataclasses import dataclass
 from enum import Enum
@@ -549,14 +550,16 @@ def _prove_running(row: dict[str, Any]) -> RunningSession | None:
 
 @functools.cache
 def _read_pid_domain() -> str:
-    """The process-id space this process sees, built as Claude Code 2.1.337 builds the pidDomain of its
-    running-session files (binary read 2026-12-07): on Linux the machine id and the pid namespace, each empty when it
-    cannot be read, and "linux" on macOS. A value built otherwise makes every file with one count as foreign, which
-    asks rather than passes."""
+    """The process-id space this process sees, built as Claude Code builds the pidDomain of its running-session files:
+    on Linux the machine id and the pid namespace, each empty when it cannot be read (2.1.337 binary, read
+    2026-12-07), and elsewhere the platform's name: every Mac file of 2.1.332 to 2.1.346 records "darwin", as Python
+    names macOS too (read on the Mac on 2026-12-14, after "linux" here made every Mac close of a child's terminal and
+    every reopen ask); other systems are not checked. A value built otherwise makes every file with one count as
+    foreign, which asks rather than passes."""
     if is_linux():
         return _DOMAIN_SEPARATOR.join([_LINUX_DOMAIN, _read_machine_id(), _read_pid_namespace()])
     else:
-        return _LINUX_DOMAIN
+        return sys.platform
 
 
 def _read_machine_id() -> str:

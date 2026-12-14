@@ -126,6 +126,7 @@ SNAPSHOT_FILE_PATTERN = "snapshot-*.sh"
 SNAPSHOT_LIMIT = 5
 _SUBSHELL_NUMBERS = itertools.count(1)
 _NESTING_NUMBERS = itertools.count(1)
+_PROCESS_NUMBERS = itertools.count(1)
 BLANK_CHARACTERS = " \t"
 WORD_BREAK_CHARACTERS = frozenset(" \t\n;&|()")
 GLOB_ALTERNATIVE = "|"
@@ -747,6 +748,77 @@ SHELL_BUILTIN_NAMES = frozenset(
         "wait",
     },
 )
+# Builtins of only one of the two shells, which run in the shell itself like the shared ones (bash 5.2 `compgen -b` on
+# the laptop, 2026-12-14; zsh 5.9 `${(k)builtins}` with its usual modules, zshbuiltins and zshmodules manuals).
+_BASH_ONLY_BUILTIN_NAMES = frozenset(
+    {
+        "bind",
+        "caller",
+        "compgen",
+        "complete",
+        "compopt",
+        "help",
+        "mapfile",
+        "readarray",
+        "shopt",
+    },
+)
+_ZSH_ONLY_BUILTIN_NAMES = frozenset(
+    {
+        "autoload",
+        "bindkey",
+        "bye",
+        "chdir",
+        "compadd",
+        "comparguments",
+        "compcall",
+        "compctl",
+        "compdescribe",
+        "compfiles",
+        "compgroups",
+        "compquote",
+        "compset",
+        "comptags",
+        "comptry",
+        "compvalues",
+        "disable",
+        "echotc",
+        "echoti",
+        "emulate",
+        "float",
+        "functions",
+        "getln",
+        "integer",
+        "limit",
+        "log",
+        "print",
+        "private",
+        "pushln",
+        "r",
+        "rehash",
+        "sched",
+        "setopt",
+        "strftime",
+        "ttyctl",
+        "unfunction",
+        "unhash",
+        "unlimit",
+        "unsetopt",
+        "vared",
+        "whence",
+        "where",
+        "which",
+        "zcompile",
+        "zformat",
+        "zle",
+        "zmodload",
+        "zparseopts",
+        "zregexparse",
+        "zstat",
+        "zstyle",
+    },
+)
+ANY_SHELL_BUILTIN_NAMES = SHELL_BUILTIN_NAMES | _BASH_ONLY_BUILTIN_NAMES | _ZSH_ONLY_BUILTIN_NAMES
 ECHO_OPTION_PATTERN = re.compile(r"-[neE]+")
 ECHO_NO_NEWLINE_LETTER = "n"
 PRINTF_PIECE_PATTERN = re.compile(r"%%|%s|\\[nt\\'\"]|[^%\\]+")
@@ -1239,6 +1311,10 @@ class CommandCall:
     file it cannot read, cut short, or a file the line may change first.
     `rereads_unknown_value` marks a call whose code is a value the shell
     reads again as math, which the hook cannot show to be a number.
+    `process_lineage` numbers the processes the call runs in below the line's
+    own shell, one for each program another process runs, such as a script
+    run as a program or `sh -c`: a variable the call changes reaches only
+    the calls whose lineage starts with it (2026-12-14).
     """
 
     argv: list[str]
@@ -1260,6 +1336,7 @@ class CommandCall:
     forwarded_words: frozenset[int] = frozenset()
     cwd_candidates: tuple[str, ...] = ()
     cwd_guesses: tuple[str, ...] = ()
+    process_lineage: tuple[int, ...] = ()
 
     @property
     def writes_file(self) -> bool:
@@ -1862,6 +1939,7 @@ class _ExpansionState:
     shell_input: _ShellInput = field(default_factory=_ShellInput)
     files: dict[str, _FileContents] = field(default_factory=dict)
     command_input: tuple[_Argument, ...] | None = None
+    process_lineage: tuple[int, ...] = ()
 
     def take_folder(self, other: _ExpansionState) -> None:
         """Move to the folder, or the folders, another state of the same shell reached."""
@@ -1932,6 +2010,7 @@ class _ExpansionState:
             child,
             variables=variables,
             aliases=dict(self.aliases),
+            process_lineage=(*self.process_lineage, next(_PROCESS_NUMBERS)),
             command_variables={},
             functions=dict(self.functions),
             positional=_PositionalParameters(),
@@ -6183,6 +6262,7 @@ class CommandExpander:
             dynamic_name=bool(arguments) and arguments[0].dynamic,
             unknown_arguments=state.unknown_arguments,
             origin=state.origin,
+            process_lineage=state.process_lineage,
             stdin_texts=[_hide_secret_assignments(text.text) for text in stdin_texts],
             hides_stdin=any(text.dynamic for text in stdin_texts),
             approximates_stdin=any(text.approximate for text in stdin_texts),
