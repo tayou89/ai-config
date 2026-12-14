@@ -25,14 +25,21 @@ the branch's last commit is integrated:
 
   pull-request       origin's base, as last fetched, already holds the
                      branch's last commit, as for a branch that made no
-                     commits, or a pull request merged into the base has
-                     that commit as its head. A squash merge leaves the
-                     branch's commits out of the base's history, so
-                     ancestry alone cannot show it; equal files are no
-                     proof either, since the branch's own commits may exist
-                     nowhere else (decision 2026-12-05). Origin's base must
-                     still be where the last fetch left it, or the tool
-                     asks for a fetch first.
+                     commits, or a pull request merged into the base holds
+                     that commit as its head or among the commits GitHub
+                     lists for it. The commit sits among them when the
+                     merge went on past it, as GitHub's update-branch does
+                     when the merge runs from another folder or computer,
+                     which leaves this branch behind the merged head
+                     (2026-12-14). GitHub lists a pull request's first 100
+                     commits only, so a last commit past them is not
+                     found. A squash merge leaves the branch's commits out
+                     of the base's history, so ancestry alone cannot show
+                     it; equal files are no proof either, since the
+                     branch's own commits may exist nowhere else (decision
+                     2026-12-05). Origin's base must still be where the
+                     last fetch left it, or the tool asks for a fetch
+                     first.
   local-integration  the branch's last commit is an ancestor of the base,
                      which local-integrate.py's merge commits make it.
 
@@ -95,6 +102,7 @@ import sys
 from collections.abc import Sequence
 from dataclasses import dataclass
 from pathlib import Path
+from typing import Any
 
 from integration_commands import (
     BRANCH_REF_PREFIX,
@@ -162,7 +170,11 @@ REPOSITORY_VARIABLES = (*GIT_LOCATION_VARIABLES, "GIT_COMMON_DIR", "GIT_INDEX_FI
 LINE_END = b"\n"
 RECORD_NAME = "the list of disposable files"
 HASH_BLOCK_SIZE = 1 << 20
-PULL_REQUEST_FIELDS = "number,url,headRefOid"
+_NUMBER_FIELD = "number"
+_HEAD_FIELD = "headRefOid"
+_COMMITS_FIELD = "commits"
+_OID_FIELD = "oid"
+PULL_REQUEST_FIELDS = f"{_NUMBER_FIELD},{_HEAD_FIELD},{_COMMITS_FIELD}"
 ORCA_WORKTREE_VARIABLE = "ORCA_WORKTREE_ID"
 ORCA_FOLDER_SEPARATOR = "::"
 _RESTORE_KIND = "worktree"
@@ -334,7 +346,7 @@ def read_integration(
         else:
             return Integration(
                 [
-                    f"no merged pull request into {policy.base} has {branch}'s last commit {tip[:12]}, and {REMOTE}/{policy.base} does not hold it; merge it first, or pass --abandoned"
+                    f"no merged pull request into {policy.base} holds {branch}'s last commit {tip[:12]}, as its head or among its commits, and {REMOTE}/{policy.base} does not hold it; merge it first, or pass --abandoned"
                 ],
             )
     else:
@@ -367,7 +379,7 @@ def _list_stale_base_problems(original: Path, policy: WorkflowPolicy) -> list[st
 
 
 def _find_merged_pull_number(worktree: Path, base: str, branch: str, tip: str) -> int | None:
-    """The pull request merged into the base whose head is the branch's last commit. A squash merge leaves the branch's
+    """The pull request merged into the base that holds the branch's last commit. A squash merge leaves the branch's
     commits out of the base's history, so this record is the proof, and its head ref keeps the commits to restore."""
     pull_list = [
         "gh",
@@ -384,13 +396,35 @@ def _find_merged_pull_number(worktree: Path, base: str, branch: str, tip: str) -
     ]
     merged = read_json(pull_list, worktree)
 
-    return next(
-        (
-            int(entry["number"])
-            for entry in merged
-            if isinstance(entry, dict) and entry.get("headRefOid") == tip and isinstance(entry.get("number"), int)
-        ),
-        None,
+    _check_pull_listing(merged)
+    return next((int(entry[_NUMBER_FIELD]) for entry in merged if _is_pull_commit(entry, tip)), None)
+
+
+def _check_pull_listing(listing: Any) -> None:
+    """A listing gh answered in another shape is a failed lookup (exit 4), not proof the branch was never merged."""
+    if not _is_pull_listing(listing):
+        raise CommandError("gh pr list answered pull requests in a shape this tool cannot read; nothing was removed")
+
+
+def _is_pull_commit(pull_request: dict[str, Any], commit: str) -> bool:
+    """GitHub lists a pull request's first 100 commits only, so its head is compared on its own as well."""
+    listed = [item[_OID_FIELD] for item in pull_request[_COMMITS_FIELD]]
+
+    return pull_request[_HEAD_FIELD] == commit or commit in listed
+
+
+def _is_pull_listing(listing: Any) -> bool:
+    return isinstance(listing, list) and all(_is_pull_record(entry) for entry in listing)
+
+
+def _is_pull_record(entry: Any) -> bool:
+    """True counts as an int to isinstance, so the number's type is compared exactly."""
+    return (
+        isinstance(entry, dict)
+        and type(entry.get(_NUMBER_FIELD)) is int
+        and isinstance(entry.get(_HEAD_FIELD), str)
+        and isinstance(entry.get(_COMMITS_FIELD), list)
+        and all(isinstance(item, dict) and isinstance(item.get(_OID_FIELD), str) for item in entry[_COMMITS_FIELD])
     )
 
 
