@@ -29,7 +29,7 @@ import sys
 import time
 from collections import Counter
 from collections.abc import Callable, Iterable, Sequence
-from dataclasses import asdict, dataclass, field, replace
+from dataclasses import asdict, dataclass, field, fields, replace
 from datetime import datetime
 from enum import Enum
 from pathlib import Path
@@ -57,6 +57,19 @@ _BOOT_ID_KEY = "boot_id"
 _SEQUENCE_KEY = "sequence"
 _WRITTEN_AT_KEY = "written_at"
 _TERMINAL_COMMAND = "terminal"
+_TERMINAL_OPTION = "--terminal"
+_LIST_COMMAND = "list"
+_WAIT_COMMAND = "wait"
+_CLOSE_COMMAND = "close"
+_TERMINALS_KEY = "terminals"
+_TRUNCATED_KEY = "truncated"
+_TOTAL_COUNT_KEY = "totalCount"
+_MILLISECONDS_PER_SECOND = 1000
+_COMMAND_SEPARATORS = frozenset({";", "&&", "||", "|", "&", "(", ")"})
+_VARIABLE_ASSIGNMENT = re.compile(r"[A-Za-z_][A-Za-z0-9_]*=")
+_REVIVE_HOLDER = "revive"
+_HANDLES_SHOWN_LIMIT = 2
+_REOPEN_HOLDER = "reopen"
 _BULLETIN_HEADLINE = "노트북 재시작({boot_time}) 뒤 탭 되살리기"
 _DETAIL_REFERENCE = "자세히: python3 ~/.claude/scripts/tab-revive.py status"
 _COMMAND_LINE_FILE = "cmdline"
@@ -115,6 +128,37 @@ _REPORT_NAME_TIME_FORMAT = "%Y%m%d-%H%M"
 _BOOT_ID_SHOWN_LENGTH = 8
 _ERROR_TEXT_LIMIT = 120
 _ORCA_TIMEOUT_SECONDS = 60
+_IDLE_WAIT_LIMIT_SECONDS = 120
+_IDLE_WAIT_EXTRA_SECONDS = 15
+_CLOSE_WAIT_LIMIT_SECONDS = 30
+_TRANSCRIPT_TAIL_BYTES = 64 * 1024
+_TITLE_SHOWN_LIMIT = 40
+_START_TIME_FIELD = 19
+_REPAIRING_FILE = "repairing.json"
+_DUPLICATES_FILE = "duplicates.json"
+_LOCKS_FILE = "locks"
+_FILE_LOCK_KIND = "FLOCK"
+_REVIVE_TAG = "<tab-revive>"
+_TAB_SWITCH = "--tab"
+_IDLE_STATE = "tui-idle"
+_CLOSED_AT_KEY = "closed_at"
+_CLOSED_BY_KEY = "closed_by"
+_REPAIR_BOOT_KEY = "boot_id"
+_REPAIR_TAB_KEY = "tab"
+_ORCA_PROGRAM_NAMES = ("orca", "orca-ide", "orca-dev")
+_SELF_HANDLE_WORDS = ("$ORCA_TERMINAL_HANDLE", "${ORCA_TERMINAL_HANDLE}")
+_SHELL_TOOL_NAMES = ("Bash", "REPL")
+_REPAIR_NOT_DONE = (
+    "{missing} 옵션이 빠진 채 열려 있으나 {reason}: tab-revive.py reopen {session_id} {options} 로 다시 시도"
+)
+_REPAIRING_UNWRITABLE = "고칠 탭 목록을 쓰지 못함"
+_NOT_SINGLE_PROCESS = "같은 대화를 도는 Claude가 하나가 아니라 닫지 않음"
+_TAB_LIST_UNREADABLE = "Orca 탭 목록을 다 읽지 못해 닫지 않음"
+_TAB_BUSY = "작업 중이거나 확인 창을 기다려 닫지 않음"
+_CLOSE_FAILED = "Orca가 탭을 닫지 못함"
+_STILL_RUNNING = f"닫은 뒤에도 대화가 {_CLOSE_WAIT_LIMIT_SECONDS}초 넘게 돎"
+_RESURRECTION_NOTICE = "되살아난 탭: ‹{title}› 탭은 {closed_at}에 {closed_by} 뒤 Orca 옛 탭에서 다시 열림({handle}) · 할 일: 그 탭을 시작한 마스터는 일이 끝났으면 닫을 것(대화는 남음)"
+_DUPLICATE_NOTICE = "같은 대화 두 탭: ‹{title}› 대화를 {handles}가 함께 열고 있음(Orca 옛 탭을 눌러 깨운 듯) · 할 일: 그 탭을 시작한 마스터는 나중 탭을 닫을 것(대화 기록이 겹쳐 쓰임)"
 _CREATE_TIMEOUT_SECONDS = 180
 _RUNTIME_POLL_SECONDS = 20
 _RUNTIME_WAIT_LIMIT_SECONDS = 24 * 60 * 60
@@ -202,13 +246,24 @@ class _Outcome(str, Enum):
     ALREADY_RUNNING = "already-running"
     FAILED = "failed"
     SKIPPED = "skipped"
+    RESTARTED = "restarted"
+
+
+class _ClosedBy(str, Enum):
+    SELF = "self"
+    OTHER = "other"
 
 
 _OUTCOME_LABELS = {
     _Outcome.OPENED: "다시 열림",
+    _Outcome.RESTARTED: "옵션 되살려 다시 엶",
     _Outcome.ALREADY_RUNNING: "이미 열려 있었음",
     _Outcome.FAILED: "실패",
     _Outcome.SKIPPED: "건너뜀",
+}
+_CLOSED_BY_LABELS = {
+    _ClosedBy.SELF: "스스로 닫음",
+    _ClosedBy.OTHER: "다른 탭이나 사용자가 닫음",
 }
 
 
@@ -226,10 +281,24 @@ class _Tab:
     effort: str
 
 
+_TAB_FIELDS = {tab_field.name for tab_field in fields(_Tab)}
+
+
+@dataclass(frozen=True)
+class _LiveTab:
+    """A Claude process an Orca tab runs, with whether this tool started it and when, to tell duplicates apart."""
+
+    tab: _Tab
+    started_by_revive: bool
+    start_time: int
+
+
 @dataclass(frozen=True)
 class _CatalogEntry:
     tab: _Tab
     updated_at: float
+    closed_at: float | None = None
+    closed_by: str = ""
 
 
 @dataclass(frozen=True)
@@ -256,6 +325,7 @@ class _TabResult:
     in_background: bool = False
     detail: str = ""
     late: bool = False
+    repair_pending: bool = False
 
 
 @dataclass
@@ -275,6 +345,8 @@ class _Timing:
     launch_gap: float = _LAUNCH_GAP_SECONDS
     load_wait_limit: float = _LOAD_WAIT_LIMIT_SECONDS
     conversation_wait_limit: float = _CONVERSATION_WAIT_LIMIT_SECONDS
+    idle_wait_limit: float = _IDLE_WAIT_LIMIT_SECONDS
+    close_wait_limit: float = _CLOSE_WAIT_LIMIT_SECONDS
 
 
 def main(arguments: Sequence[str]) -> int:
@@ -414,15 +486,47 @@ def _build_tab(process_directory: Path) -> _Tab | None:
         return None
 
 
-def _list_live_tabs() -> list[_Tab]:
-    tabs: dict[str, _Tab] = {}
+def _read_live_tab(process_directory: Path) -> _LiveTab | None:
+    tab = _read_tab(process_directory)
+
+    try:
+        return _build_live_tab(process_directory, tab) if tab is not None else None
+    except (OSError, ValueError, IndexError):
+        return None
+
+
+def _build_live_tab(process_directory: Path, tab: _Tab) -> _LiveTab:
+    arguments = _read_arguments(process_directory)
+    start_time = int(_read_stat_fields(process_directory)[_START_TIME_FIELD])
+
+    return _LiveTab(tab, any(_REVIVE_TAG in argument for argument in arguments), start_time)
+
+
+def _list_all_live_tabs() -> dict[str, list[_LiveTab]]:
+    """Every tab of each conversation, since a dead Orca pane woken by a click runs it a second time."""
+    tabs: dict[str, list[_LiveTab]] = {}
 
     for process_directory in _list_process_directories():
-        tab = _read_tab(process_directory)
+        live = _read_live_tab(process_directory)
 
-        if tab is not None:
-            tabs.setdefault(tab.session_id, tab)
-    return list(tabs.values())
+        if live is not None:
+            tabs.setdefault(live.tab.session_id, []).append(live)
+    return tabs
+
+
+def _choose_live_tab(lives: Sequence[_LiveTab]) -> _LiveTab:
+    """The tab this tool opened, else the newest, which a revive or reopen of a duplicate would have started."""
+    return max(lives, key=lambda live: (live.started_by_revive, live.start_time))
+
+
+def _list_live_tabs() -> list[_Tab]:
+    return [_choose_live_tab(lives).tab for lives in _list_all_live_tabs().values()]
+
+
+def _find_live_tab(session_id: str) -> _LiveTab | None:
+    lives = _list_all_live_tabs().get(session_id, [])
+
+    return _choose_live_tab(lives) if lives else None
 
 
 def _run_orca(arguments: Sequence[str], timeout_seconds: float) -> dict[str, Any] | None:
@@ -446,13 +550,19 @@ def _extract_result(answer: dict[str, Any] | None) -> dict[str, Any]:
     return _to_mapping(answer.get("result")) if answer else {}
 
 
-def _read_titles() -> dict[str, str]:
-    terminals = _extract_result(_run_orca([_TERMINAL_COMMAND, "list", _JSON_OPTION], _ORCA_TIMEOUT_SECONDS)).get(
-        "terminals"
-    )
-    items = terminals if isinstance(terminals, list) else []
+def _list_terminals() -> dict[str, Any]:
+    """Orca's terminal list answer, its rows kept only when they are objects."""
+    result = _extract_result(_run_orca([_TERMINAL_COMMAND, _LIST_COMMAND, _JSON_OPTION], _ORCA_TIMEOUT_SECONDS))
+    terminals = result.get(_TERMINALS_KEY)
+    rows = [_to_mapping(item) for item in terminals if isinstance(item, dict)] if isinstance(terminals, list) else []
 
-    return {str(item.get("handle")): str(item.get("title") or "") for item in items if isinstance(item, dict)}
+    return {**result, _TERMINALS_KEY: rows}
+
+
+def _read_titles() -> dict[str, str]:
+    rows = _list_terminals()[_TERMINALS_KEY]
+
+    return {str(item.get(_HANDLE_KEY)): str(item.get("title") or "") for item in rows}
 
 
 def _is_runtime_ready() -> bool:
@@ -585,10 +695,12 @@ def _read_revive_record(boot_id: str) -> _ReviveRecord | None:
 
 
 def _list_pending_tabs(source: _Snapshot | None, record: _ReviveRecord | None) -> list[_Tab]:
-    """The earlier boot's tabs this boot's revive has not tried yet, masters first."""
-    tried = set(record.results) if record else set()
+    """The earlier boot's tabs, and those closed for a repair, that this boot's revive has not tried yet, masters first;
+    a tab being repaired opens with the options it was repaired for."""
+    tried = set(record.results) if record is not None else set()
+    tabs = {tab.session_id: tab for tab in (source.tabs if source is not None else ())} | _read_repairing_tabs()
 
-    return _order_tabs(tab for tab in (source.tabs if source else ()) if tab.session_id not in tried)
+    return _order_tabs(tab for key, tab in tabs.items() if key not in tried)
 
 
 def _list_remaining_tabs(boot_id: str, live_session_ids: Iterable[str]) -> list[_Tab]:
@@ -603,7 +715,7 @@ def _list_remaining_tabs(boot_id: str, live_session_ids: Iterable[str]) -> list[
     settled = {key for key, result in results.items() if is_finished or result.outcome != _Outcome.FAILED}
     running = set(live_session_ids)
 
-    return [tab for tab in source.tabs if tab.session_id not in settled | running] if source else []
+    return [tab for tab in source.tabs if tab.session_id not in settled | running] if source is not None else []
 
 
 def _remove_old_records() -> None:
@@ -622,11 +734,22 @@ def _catalog_path() -> Path:
     return _STATE_DIRECTORY / _CATALOG_FILE
 
 
-def _read_catalog_entry(content: object) -> _CatalogEntry:
-    item = _to_mapping(content)
-    tab = _Tab(**{key: value for key, value in item.items() if key != _UPDATED_AT_KEY})
+def _build_tab_from_fields(item: dict[str, Any]) -> _Tab:
+    return _Tab(**{key: value for key, value in item.items() if key in _TAB_FIELDS})
 
-    return _CatalogEntry(tab=tab, updated_at=float(item[_UPDATED_AT_KEY]))
+
+def _read_catalog_entry(content: object) -> _CatalogEntry:
+    """A list written before the closed marks existed reads too, its entries counted as not closed."""
+    item = _to_mapping(content)
+    tab = _build_tab_from_fields(item)
+    closed_at = item.get(_CLOSED_AT_KEY)
+
+    return _CatalogEntry(
+        tab=tab,
+        updated_at=float(item[_UPDATED_AT_KEY]),
+        closed_at=float(closed_at) if closed_at is not None else None,
+        closed_by=str(item.get(_CLOSED_BY_KEY) or ""),
+    )
 
 
 def _load_catalog() -> dict[str, _CatalogEntry]:
@@ -669,18 +792,373 @@ def _update_catalog(tabs: Sequence[_Tab]) -> None:
                 for session_id, entry in {**entries, **changed}.items()
                 if now - entry.updated_at <= _CATALOG_KEPT_SECONDS
             }
-            content = {
-                "version": _FORMAT_VERSION,
-                _CATALOG_KEY: {
-                    session_id: {**asdict(entry.tab), _UPDATED_AT_KEY: entry.updated_at}
-                    for session_id, entry in kept.items()
-                },
-            }
 
             if kept != entries:
-                _write_json(_catalog_path(), content)
+                _write_catalog(kept)
     except _CATALOG_ERRORS as error:
         print(f"Could not update the conversation list {_catalog_path()}, left as it is: {error}", file=sys.stderr)
+
+
+def _write_catalog(entries: dict[str, _CatalogEntry]) -> None:
+    content = {
+        "version": _FORMAT_VERSION,
+        _CATALOG_KEY: {
+            session_id: {
+                **asdict(entry.tab),
+                _UPDATED_AT_KEY: entry.updated_at,
+                _CLOSED_AT_KEY: entry.closed_at,
+                _CLOSED_BY_KEY: entry.closed_by,
+            }
+            for session_id, entry in entries.items()
+        },
+    }
+
+    _write_json(_catalog_path(), content)
+
+
+def _update_closed_marks(boot_id: str, live_tabs: dict[str, list[_LiveTab]], protected: set[str]) -> list[str]:
+    """Mark the conversations whose tab closed, and return a bulletin line for each one an old Orca pane ran again.
+
+    A close is marked only while no revive or reopen runs, since they close and open tabs on purpose; one skipped then
+    is marked by a later record. A tab carried to a later revive, being repaired, or failed or skipped by this boot's
+    revive is not closed, and neither is a conversation whose last tab still runs another one after /clear or /resume.
+    """
+    try:
+        _STATE_DIRECTORY.mkdir(parents=True, exist_ok=True)
+        with (_STATE_DIRECTORY / _CATALOG_LOCK_FILE).open("w") as lock:
+            fcntl.flock(lock, fcntl.LOCK_EX)
+            entries = _load_catalog()
+            record = _read_revive_record(boot_id)
+            results = record.results if record is not None else {}
+            unsettled = {key for key, result in results.items() if _is_unsettled(result, entries.get(key))}
+            live_handles = {live.tab.terminal_handle for lives in live_tabs.values() for live in lives}
+            can_mark = not _is_revive_lock_held()
+            notices = [
+                _build_resurrection_notice(entry, live)
+                for session_id, entry in entries.items()
+                for live in [_find_resurrected_tab(entry, live_tabs.get(session_id, []))]
+                if live is not None
+            ]
+            markable = {
+                session_id
+                for session_id, entry in entries.items()
+                if can_mark
+                and session_id not in protected | unsettled
+                and entry.tab.terminal_handle not in live_handles
+            }
+            updated = {
+                session_id: _update_closed_mark(entry, session_id in live_tabs, session_id in markable)
+                for session_id, entry in entries.items()
+            }
+
+            if updated != entries:
+                _write_catalog(updated)
+            return notices
+    except _CATALOG_ERRORS as error:
+        print(
+            f"Could not mark closed conversations in {_catalog_path()}: {error}",
+            file=sys.stderr,
+        )
+        return []
+
+
+def _is_unsettled(result: _TabResult, entry: _CatalogEntry | None) -> bool:
+    """A tab this boot's revive failed or skipped is not counted closed, until a tab runs it again after that."""
+    is_run_since = entry is not None and entry.updated_at > result.at
+
+    return result.outcome in (_Outcome.FAILED, _Outcome.SKIPPED) and not is_run_since
+
+
+def _update_closed_mark(entry: _CatalogEntry, is_live: bool, may_close: bool) -> _CatalogEntry:
+    if is_live:
+        return replace(entry, closed_at=None, closed_by="")
+    elif may_close and entry.closed_at is None and not _is_conversation_running(entry.tab.session_id):
+        return replace(entry, closed_at=time.time(), closed_by=_detect_closed_by(entry.tab).value)
+    else:
+        return entry
+
+
+def _find_resurrected_tab(entry: _CatalogEntry, lives: Sequence[_LiveTab]) -> _LiveTab | None:
+    """A tab running a closed conversation that neither this tool nor its own old tab started: an old Orca pane."""
+    resurrected = [
+        live for live in lives if not live.started_by_revive and live.tab.terminal_handle != entry.tab.terminal_handle
+    ]
+
+    return resurrected[0] if entry.closed_at is not None and resurrected else None
+
+
+def _shorten_title(tab: _Tab) -> str:
+    return _build_tab_label(tab)[:_TITLE_SHOWN_LIMIT]
+
+
+def _read_closed_by(value: str) -> _ClosedBy:
+    """An unknown value, as from a newer version of this tool, reads as closed by something else."""
+    return next((member for member in _ClosedBy if member.value == value), _ClosedBy.OTHER)
+
+
+def _build_resurrection_notice(entry: _CatalogEntry, live: _LiveTab) -> str:
+    closed_at = datetime.fromtimestamp(entry.closed_at or 0.0).strftime(_SHORT_TIME_FORMAT)
+    closed_by = _CLOSED_BY_LABELS[_read_closed_by(entry.closed_by)]
+
+    return _RESURRECTION_NOTICE.format(
+        title=_shorten_title(entry.tab),
+        closed_at=closed_at,
+        closed_by=closed_by,
+        handle=live.tab.terminal_handle,
+    )
+
+
+def _detect_closed_by(tab: _Tab) -> _ClosedBy:
+    """SELF when the conversation's last turn closed its own tab, read from the end of its transcript only, since a
+    session that closes itself ends at once and an earlier turn or a quoted rule must not count."""
+    calls = _list_last_turn_commands(tab.session_id)
+
+    return _ClosedBy.SELF if any(_is_self_close(call, tab.terminal_handle) for call in calls) else _ClosedBy.OTHER
+
+
+def _list_last_turn_commands(session_id: str) -> list[str]:
+    entries = [entry for entry in map(_parse_transcript_line, _read_transcript_tail(session_id)) if entry]
+    prompt_indexes = [index for index, entry in enumerate(entries) if _is_prompt(entry)]
+    last_turn = entries[prompt_indexes[-1] + 1 :] if prompt_indexes else entries
+
+    return [command for entry in last_turn for command in _list_shell_commands(entry)]
+
+
+def _read_transcript_tail(session_id: str) -> list[str]:
+    try:
+        paths = sorted(_CLAUDE_PROJECTS_DIRECTORY.glob(f"*/{session_id}{_TRANSCRIPT_SUFFIX}"))
+
+        return _read_tail_lines(paths[-1]) if paths else []
+    except OSError:
+        return []
+
+
+def _read_tail_lines(path: Path) -> list[str]:
+    """The whole lines in the last part of the file; the first may be cut and is dropped unless the file is short."""
+    with path.open("rb") as transcript:
+        size = transcript.seek(0, os.SEEK_END)
+
+        transcript.seek(max(0, size - _TRANSCRIPT_TAIL_BYTES))
+        lines = transcript.read().decode(_ENCODING, errors="replace").splitlines()
+
+    return lines if size <= _TRANSCRIPT_TAIL_BYTES else lines[1:]
+
+
+def _parse_transcript_line(line: str) -> dict[str, Any]:
+    try:
+        return _to_mapping(json.loads(line))
+    except ValueError:
+        return {}
+
+
+def _list_content_blocks(entry: dict[str, Any]) -> list[dict[str, Any]]:
+    content = _to_mapping(entry.get("message")).get("content")
+
+    return [_to_mapping(block) for block in content] if isinstance(content, list) else []
+
+
+def _is_prompt(entry: dict[str, Any]) -> bool:
+    """A message that starts a turn: typed, relayed, or a notice, but not a tool's answer or a reminder."""
+    blocks = _list_content_blocks(entry)
+    is_tool_result = any(block.get("type") == "tool_result" for block in blocks)
+
+    return entry.get("type") == "user" and not entry.get("isMeta") and not is_tool_result
+
+
+def _list_shell_commands(entry: dict[str, Any]) -> list[str]:
+    blocks = _list_content_blocks(entry) if entry.get("type") == "assistant" else []
+
+    return [
+        str(_to_mapping(block.get("input")).get("command") or _to_mapping(block.get("input")).get("code") or "")
+        for block in blocks
+        if block.get("type") == "tool_use" and block.get("name") in _SHELL_TOOL_NAMES
+    ]
+
+
+def _is_self_close(command: str, handle: str) -> bool:
+    """An Orca close of this tab: by its handle, by the variable that holds it, or with no handle, which closes the
+    caller's own pane. Only a call in command position counts, not the same words quoted in a message or a search."""
+    return any(_is_own_close_call(call, handle) for line in command.splitlines() for call in _list_shell_calls(line))
+
+
+def _list_shell_calls(line: str) -> list[list[str]]:
+    calls: list[list[str]] = [[]]
+
+    for word in _split_shell_words(line):
+        if word in _COMMAND_SEPARATORS:
+            calls.append([])
+        else:
+            calls[-1].append(word)
+    return calls
+
+
+def _split_shell_words(line: str) -> list[str]:
+    """Quoted text stays one word; a line the shell could not read either gives no words."""
+    try:
+        lexer = shlex.shlex(line, posix=True, punctuation_chars=True)
+
+        lexer.whitespace_split = True
+        return list(lexer)
+    except ValueError:
+        return []
+
+
+def _is_own_close_call(call: Sequence[str], handle: str) -> bool:
+    start = next((index for index, word in enumerate(call) if not _VARIABLE_ASSIGNMENT.match(word)), len(call))
+    program = call[start].rsplit("/", 1)[-1] if start < len(call) else ""
+    is_close = program in _ORCA_PROGRAM_NAMES and list(call[start + 1 : start + 3]) == [
+        _TERMINAL_COMMAND,
+        _CLOSE_COMMAND,
+    ]
+
+    return is_close and _is_own_close_target(call[start + 3 :], handle)
+
+
+def _is_own_close_target(words: Sequence[str], handle: str) -> bool:
+    option_prefix = f"{_TERMINAL_OPTION}="
+    options = [part for word in words for part in (word.split("=", 1) if word.startswith(option_prefix) else [word])]
+    targets = [options[index + 1] for index, word in enumerate(options[:-1]) if word == _TERMINAL_OPTION]
+    own_names = {*_SELF_HANDLE_WORDS, *([handle] if handle else [])}
+
+    return any(target in own_names for target in targets) if targets else _TERMINAL_OPTION not in options
+
+
+def _report_duplicates(live_tabs: dict[str, list[_LiveTab]]) -> list[str]:
+    """A bulletin line once for each conversation two tabs run at the same time, kept until it runs in one tab again.
+
+    A failure is only reported, since the tab record it runs beside matters more.
+    """
+    try:
+        path = _STATE_DIRECTORY / _DUPLICATES_FILE
+        duplicates = {
+            session_id: sorted(live.tab.terminal_handle for live in lives)
+            for session_id, lives in live_tabs.items()
+            if len(lives) > 1
+        }
+        reported = _read_reported_duplicates(path)
+        notices = [
+            _build_duplicate_notice(live_tabs[key], handles)
+            for key, handles in duplicates.items()
+            if reported.get(key) != handles
+        ]
+
+        if duplicates != reported:
+            _write_json(path, duplicates)
+        return notices
+    except OSError as error:
+        print(f"Could not record the conversations two tabs run: {error}", file=sys.stderr)
+        return []
+
+
+def _read_reported_duplicates(path: Path) -> dict[str, Any]:
+    try:
+        return _to_mapping(json.loads(path.read_text(encoding=_ENCODING))) if path.exists() else {}
+    except (OSError, ValueError):
+        return {}
+
+
+def _build_duplicate_notice(lives: Sequence[_LiveTab], handles: Sequence[str]) -> str:
+    hidden_count = len(handles) - _HANDLES_SHOWN_LIMIT
+    shown = ", ".join(handles[:_HANDLES_SHOWN_LIMIT]) + (f" 외 {hidden_count}개" if hidden_count > 0 else "")
+
+    return _DUPLICATE_NOTICE.format(title=_shorten_title(_choose_live_tab(lives).tab), handles=shown)
+
+
+def _is_revive_lock_held() -> bool:
+    """Whether the boot revive, not a single reopen, holds the lock; read from the kernel's lock table and the holder
+    written in the lock file, since trying the lock itself could make a starting revive find it busy."""
+    try:
+        inode = str((_STATE_DIRECTORY / _LOCK_FILE).stat().st_ino)
+        lines = (_PROC_ROOT / _LOCKS_FILE).read_text(encoding=_ENCODING).splitlines()
+        holder = (_STATE_DIRECTORY / _LOCK_FILE).read_text(encoding=_ENCODING).strip()
+    except OSError:
+        return False
+    lock_rows = [line.split() for line in lines]
+    is_held = any(
+        _FILE_LOCK_KIND in items and items[-3].rsplit(":", 1)[-1] == inode for items in lock_rows if len(items) >= 4
+    )
+
+    return is_held and holder == _REVIVE_HOLDER
+
+
+def _repairing_path() -> Path:
+    return _STATE_DIRECTORY / _REPAIRING_FILE
+
+
+def _read_repairing() -> dict[str, Any]:
+    try:
+        path = _repairing_path()
+
+        return _to_mapping(json.loads(path.read_text(encoding=_ENCODING))) if path.exists() else {}
+    except (OSError, ValueError) as error:
+        print(f"Could not read the tabs being repaired: {error}", file=sys.stderr)
+        return {}
+
+
+def _read_repairing_tabs() -> dict[str, _Tab]:
+    built = {key: _build_repairing_tab(value) for key, value in _read_repairing().items()}
+
+    return {key: tab for key, tab in built.items() if tab is not None}
+
+
+def _build_repairing_tab(value: object) -> _Tab | None:
+    """A damaged entry is skipped rather than stopping the record or the revive."""
+    try:
+        return _build_tab_from_fields(_to_mapping(_to_mapping(value).get(_REPAIR_TAB_KEY)))
+    except _CATALOG_ERRORS as error:
+        print(f"Skipped a damaged entry of the tabs being repaired: {error}", file=sys.stderr)
+        return None
+
+
+def _change_repairing(change: Callable[[dict[str, Any]], dict[str, Any]]) -> bool:
+    """Changed under the conversation list's lock, since the revive, a reopen, and the two-minute record all write it."""
+    try:
+        _STATE_DIRECTORY.mkdir(parents=True, exist_ok=True)
+        with (_STATE_DIRECTORY / _CATALOG_LOCK_FILE).open("w") as lock:
+            fcntl.flock(lock, fcntl.LOCK_EX)
+            repairing = _read_repairing()
+            changed = change(repairing)
+
+            if changed != repairing:
+                _write_json(_repairing_path(), changed)
+            return True
+    except OSError as error:
+        print(f"Could not update the tabs being repaired {_repairing_path()}: {error}", file=sys.stderr)
+        return False
+
+
+def _add_repairing(tab: _Tab, boot_id: str) -> bool:
+    """Written before a running tab is closed to reopen it, so a restart in between still reopens it."""
+    entry = {_REPAIR_BOOT_KEY: boot_id, _REPAIR_TAB_KEY: asdict(tab)}
+
+    return _change_repairing(lambda repairing: {**repairing, tab.session_id: entry})
+
+
+def _remove_repairing(session_ids: Iterable[str]) -> bool:
+    removed = set(session_ids)
+
+    return _change_repairing(lambda repairing: {key: value for key, value in repairing.items() if key not in removed})
+
+
+def _list_repairing_tabs(boot_id: str, live_tabs: dict[str, list[_LiveTab]]) -> list[_Tab]:
+    """Tabs closed for a repair and not yet running with their options again, the old pane waiting to be closed
+    included; one a later boot's finished revive tried is let go, as that revive reported it, and so is a damaged one."""
+    record = _read_revive_record(boot_id)
+    tried = set(record.results) if record is not None and record.finished_at is not None else set()
+    boots = {key: _to_mapping(value).get(_REPAIR_BOOT_KEY) for key, value in _read_repairing().items()}
+    repairing = _read_repairing_tabs()
+    done = {
+        key
+        for key, tab in repairing.items()
+        if _is_repaired(tab, live_tabs.get(key, [])) or (boots.get(key) != boot_id and key in tried)
+    }
+
+    _remove_repairing(done | (set(boots) - set(repairing)))
+    return [tab for key, tab in repairing.items() if key not in done]
+
+
+def _is_repaired(wanted: _Tab, lives: Sequence[_LiveTab]) -> bool:
+    return any(not _list_missing_options(wanted, live.tab) for live in lives)
 
 
 def _record_tabs() -> int:
@@ -689,10 +1167,26 @@ def _record_tabs() -> int:
     previous = next((snapshot for snapshot in snapshots if snapshot.boot_id == boot_id), None)
     sequence = previous.sequence if previous else max((snapshot.sequence for snapshot in snapshots), default=0) + 1
     previous_titles = {tab.session_id: tab.title for tab in previous.tabs} if previous else {}
-    live_tabs = [tab for tab in _list_live_tabs() if _has_transcript(tab.session_id)]
+    all_live_tabs = {key: lives for key, lives in _list_all_live_tabs().items() if _has_transcript(key)}
+    repairing_tabs = _list_repairing_tabs(boot_id, all_live_tabs)
+    repairing_by_session = {tab.session_id: tab for tab in repairing_tabs}
+    live_tabs = _keep_recorded_options(
+        boot_id,
+        [_choose_live_tab(lives) for lives in all_live_tabs.values()],
+        repairing_by_session,
+    )
     titles = _read_titles() if live_tabs and _is_orca_server_running() else {}
     named_tabs = [replace(tab, title=_choose_title(tab, titles, previous_titles)) for tab in live_tabs]
-    carried_tabs = _list_remaining_tabs(boot_id, (tab.session_id for tab in live_tabs))
+    remaining_tabs = [
+        tab for tab in _list_remaining_tabs(boot_id, all_live_tabs) if tab.session_id not in repairing_by_session
+    ]
+    carried_tabs = [*remaining_tabs, *(tab for tab in repairing_tabs if tab.session_id not in all_live_tabs)]
+    notices = [
+        *_update_closed_marks(
+            boot_id, all_live_tabs, {tab.session_id for tab in carried_tabs} | set(repairing_by_session)
+        ),
+        *_report_duplicates(all_live_tabs),
+    ]
     tabs = (*named_tabs, *carried_tabs)
     content = {
         "version": _FORMAT_VERSION,
@@ -705,9 +1199,53 @@ def _record_tabs() -> int:
     _write_json(_snapshot_path(boot_id), content)
     _remove_old_records()
     _update_catalog(named_tabs)
+    for notice in notices:
+        _append_bulletin(notice)
     if previous is None or previous.tabs != tabs:
         print(f"Recorded {len(named_tabs)} open tabs and {len(carried_tabs)} not yet reopened.")
     return 0
+
+
+def _keep_recorded_options(boot_id: str, lives: Sequence[_LiveTab], repairing: dict[str, _Tab]) -> list[_Tab]:
+    """The options to record for each running tab: what it runs, except for a pane Orca restored by itself before this
+    boot's revive could repair it, or one waiting to be closed for a repair, which keeps the options it is to reopen with
+    until it runs with them."""
+    source = _find_source_snapshot(boot_id)
+    source_tabs = {**({tab.session_id: tab for tab in source.tabs} if source is not None else {}), **repairing}
+    record = _read_revive_record(boot_id)
+    results = record.results if record else {}
+    is_revive_running = _is_revive_lock_held()
+
+    return [
+        _choose_recorded_options(
+            live,
+            source_tabs.get(live.tab.session_id),
+            results.get(live.tab.session_id),
+            is_revive_running or live.tab.session_id in repairing,
+        )
+        for live in lives
+    ]
+
+
+def _choose_recorded_options(
+    live: _LiveTab,
+    source_tab: _Tab | None,
+    result: _TabResult | None,
+    is_revive_running: bool,
+) -> _Tab:
+    is_unrepaired = (is_revive_running and result is None) or (
+        result is not None and result.repair_pending and result.terminal_handle == live.tab.terminal_handle
+    )
+
+    if source_tab is not None and not live.started_by_revive and is_unrepaired:
+        return replace(
+            live.tab,
+            bypass_permissions=live.tab.bypass_permissions or source_tab.bypass_permissions,
+            model=source_tab.model or live.tab.model,
+            effort=source_tab.effort or live.tab.effort,
+        )
+    else:
+        return live.tab
 
 
 def _choose_title(tab: _Tab, titles: dict[str, str], previous_titles: dict[str, str]) -> str:
@@ -763,7 +1301,9 @@ def _find_text_value(content: object, key: str) -> str:
 
 
 def _find_running_handle(session_id: str) -> str:
-    return next((live.terminal_handle for live in _list_live_tabs() if live.session_id == session_id), "")
+    live = _find_live_tab(session_id)
+
+    return live.tab.terminal_handle if live is not None else ""
 
 
 def _find_started_handle(session_id: str, created_handle: str) -> str:
@@ -788,21 +1328,177 @@ def _wait_for_conversation(session_id: str, wait_limit: float, created_handle: s
 
 
 def _reopen_tab(tab: _Tab, boot_time: datetime, timing: _Timing) -> _TabResult:
-    """Open the tab unless a Claude process already runs its conversation, since a second one would write it twice.
+    """Open the tab unless a Claude process already runs its conversation, since a second one would write it twice; a
+    tab Orca restored by itself without some of the recorded options is repaired instead.
 
     A process given the conversation counts even before it writes its session file, as when Orca restores a pane.
     """
-    handle = _find_running_handle(tab.session_id)
+    is_starting = _find_live_tab(tab.session_id) is None and _is_conversation_running(tab.session_id)
+    started_handle = _wait_for_conversation(tab.session_id, timing.conversation_wait_limit, "") if is_starting else ""
+    live = _find_live_tab(tab.session_id)
 
-    if handle:
-        return _TabResult(outcome=_Outcome.ALREADY_RUNNING, at=time.time(), terminal_handle=handle)
+    if live is not None:
+        return _repair_running_tab(tab, live.tab, _build_boot_notice(tab, boot_time), timing)
     elif _is_conversation_running(tab.session_id):
-        started_handle = _wait_for_conversation(tab.session_id, timing.conversation_wait_limit, "")
-        detail = "" if started_handle else _RUNNING_OUTSIDE_TABS
-
-        return _TabResult(_Outcome.ALREADY_RUNNING, time.time(), terminal_handle=started_handle, detail=detail)
+        return _TabResult(
+            _Outcome.ALREADY_RUNNING,
+            time.time(),
+            started_handle,
+            detail=_RUNNING_OUTSIDE_TABS,
+        )
     else:
         return _open_tab(tab, _build_boot_notice(tab, boot_time), timing)
+
+
+def _list_missing_options(wanted: _Tab, running: _Tab) -> list[str]:
+    missing = [
+        _BYPASS_OPTION if wanted.bypass_permissions and not running.bypass_permissions else "",
+        f"{_MODEL_OPTION} {wanted.model}" if wanted.model and wanted.model != running.model else "",
+        f"{_EFFORT_OPTION} {wanted.effort}" if wanted.effort and wanted.effort != running.effort else "",
+    ]
+
+    return [option for option in missing if option]
+
+
+def _repair_running_tab(wanted: _Tab, running: _Tab, notice: str, timing: _Timing) -> _TabResult:
+    """Close a running tab that lacks options the conversation ran with and open it again with them."""
+    missing = _list_missing_options(wanted, running)
+
+    if missing:
+        return _restart_tab(wanted, running.terminal_handle, " ".join(missing), notice, timing)
+    else:
+        return _TabResult(outcome=_Outcome.ALREADY_RUNNING, at=time.time(), terminal_handle=running.terminal_handle)
+
+
+def _restart_tab(wanted: _Tab, handle: str, missing: str, notice: str, timing: _Timing) -> _TabResult:
+    reason = _close_for_repair(wanted, handle, timing)
+
+    if reason:
+        options = _build_reopen_options(wanted)
+        detail = _REPAIR_NOT_DONE.format(missing=missing, reason=reason, session_id=wanted.session_id, options=options)
+
+        return _TabResult(_Outcome.ALREADY_RUNNING, time.time(), handle, detail=detail, repair_pending=True)
+    else:
+        return _finish_repair(wanted.session_id, _open_tab(wanted, notice, timing))
+
+
+def _build_reopen_options(tab: _Tab) -> str:
+    options = [
+        _BYPASS_CHOICE_OPTION if tab.bypass_permissions else "",
+        f"{_MODEL_OPTION} {tab.model}" if tab.model else "",
+        f"{_EFFORT_OPTION} {tab.effort}" if tab.effort else "",
+    ]
+
+    return " ".join(option for option in options if option)
+
+
+def _finish_repair(session_id: str, result: _TabResult) -> _TabResult:
+    """A failed open keeps the closed tab in the repair list, so the next record carries it to a later revive."""
+    if result.outcome == _Outcome.OPENED:
+        _remove_repairing([session_id])
+        return replace(result, outcome=_Outcome.RESTARTED)
+    else:
+        return result
+
+
+def _close_for_repair(wanted: _Tab, handle: str, timing: _Timing) -> str:
+    """ "" once the tab is closed and its Claude has ended, otherwise why not.
+
+    Nothing is closed unless one Claude runs the conversation, Orca's tab list is whole, and the turn has ended, since a
+    close mid-turn asks the user. The tab joins the repair list just before the close and stays there until it runs
+    with its options again, so a failed open, a slow exit, or a restart in between still reopens it.
+    """
+    if _count_conversation_processes(wanted.session_id) == 1:
+        return _close_single_process_tab(wanted, handle, timing)
+    else:
+        return _NOT_SINGLE_PROCESS
+
+
+def _close_single_process_tab(wanted: _Tab, handle: str, timing: _Timing) -> str:
+    is_alone = _find_pane_alone(handle)
+
+    if is_alone is None:
+        return _TAB_LIST_UNREADABLE
+    elif not _wait_for_idle(handle, timing):
+        return _TAB_BUSY
+    elif not _add_repairing(wanted, _read_boot_id()):
+        return _REPAIRING_UNWRITABLE
+    elif not _close_terminal(handle, is_alone):
+        return _CLOSE_FAILED
+    elif not _wait_until_stopped(wanted.session_id, timing.close_wait_limit):
+        return _STILL_RUNNING
+    else:
+        return ""
+
+
+def _count_conversation_processes(session_id: str) -> int:
+    given = {
+        process_directory.name
+        for process_directory in _list_process_directories()
+        if _is_claude_process_given(process_directory, session_id)
+    }
+    named = {
+        str(session.get(_PROCESS_ID_KEY))
+        for session in _list_session_files()
+        if session.get(_SESSION_ID_KEY) == session_id and _is_session_process_alive(session)
+    }
+
+    return len(given | named)
+
+
+def _find_pane_alone(handle: str) -> bool | None:
+    """Whether the pane is alone in its tab, so closing the whole tab ends no other session; None when the list is cut
+    short or does not show the pane. Orca keeps a closed tab only as a closed mark in its saved layout (seen 12-14)."""
+    result = _list_terminals()
+    terminals = result[_TERMINALS_KEY]
+    total = result.get(_TOTAL_COUNT_KEY, len(terminals))
+    is_whole = result.get(_TRUNCATED_KEY) is not True and isinstance(total, int) and total <= len(terminals)
+    tab_ids = [item.get(_TAB_ID_KEY) for item in terminals if item.get(_HANDLE_KEY) == handle]
+    tab_id = tab_ids[0] if tab_ids and isinstance(tab_ids[0], str) else ""
+
+    if is_whole and tab_id:
+        return not any(item.get(_TAB_ID_KEY) == tab_id and item.get(_HANDLE_KEY) != handle for item in terminals)
+    else:
+        return None
+
+
+def _wait_for_idle(handle: str, timing: _Timing) -> bool:
+    arguments = [
+        _TERMINAL_COMMAND,
+        _WAIT_COMMAND,
+        _TERMINAL_OPTION,
+        handle,
+        "--for",
+        _IDLE_STATE,
+        "--timeout-ms",
+        str(int(timing.idle_wait_limit * _MILLISECONDS_PER_SECOND)),
+        _JSON_OPTION,
+    ]
+
+    return _run_orca(arguments, timing.idle_wait_limit + _IDLE_WAIT_EXTRA_SECONDS) is not None
+
+
+def _close_terminal(handle: str, closes_tab: bool) -> bool:
+    arguments = [
+        _TERMINAL_COMMAND,
+        _CLOSE_COMMAND,
+        _TERMINAL_OPTION,
+        handle,
+        *([_TAB_SWITCH] if closes_tab else []),
+        _JSON_OPTION,
+    ]
+
+    return _run_orca(arguments, _ORCA_TIMEOUT_SECONDS) is not None
+
+
+def _wait_until_stopped(session_id: str, wait_limit: float) -> bool:
+    deadline = time.monotonic() + wait_limit
+    is_running = _is_conversation_running(session_id)
+
+    while is_running and time.monotonic() < deadline:
+        time.sleep(_CONVERSATION_POLL_SECONDS)
+        is_running = _is_conversation_running(session_id)
+    return not is_running
 
 
 def _open_tab(tab: _Tab, notice: str, timing: _Timing) -> _TabResult:
@@ -952,8 +1648,9 @@ def _build_report(record: _ReviveRecord, source: _Snapshot, boot_time: datetime,
 
 
 def _count_results(record: _ReviveRecord, unopened_count: int) -> str:
+    """Outcomes no tab had are left out, so the bulletin line stays within its length."""
     counts = Counter(result.outcome for result in record.results.values())
-    parts = [f"{counts[outcome]}개 {label}" for outcome, label in _OUTCOME_LABELS.items()]
+    parts = [f"{counts[outcome]}개 {label}" for outcome, label in _OUTCOME_LABELS.items() if counts[outcome]]
     unopened = [f"{unopened_count}개는 Orca 서버가 도중에 끊겨 못 엶(다음 부팅에 다시 시도)"] if unopened_count else []
 
     return ", ".join([*parts, *unopened])
@@ -1039,25 +1736,34 @@ def _revive_tabs(timing: _Timing, boot_id_override: str) -> int:
         return 1
 
 
-def _run_holding_revive_lock(action: Callable[[], int], busy_message: str, busy_exit: int) -> int:
-    """One opener at a time: a boot revive and a single reopen must not both open the same conversation."""
+def _run_holding_revive_lock(action: Callable[[], int], holder: str, busy_message: str, busy_exit: int) -> int:
+    """One opener at a time: a boot revive and a single reopen must not both open the same conversation. The holder is
+    written in the lock file only once the lock is taken, so a busy opener does not erase it."""
     _STATE_DIRECTORY.mkdir(parents=True, exist_ok=True)
-    with (_STATE_DIRECTORY / _LOCK_FILE).open("w") as lock:
+    with (_STATE_DIRECTORY / _LOCK_FILE).open("a+") as lock:
         try:
             fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
         except BlockingIOError:
             print(busy_message, file=sys.stderr)
             return busy_exit
         else:
+            lock.truncate(0)
+            lock.write(holder)
+            lock.flush()
             return action()
 
 
 def _revive_with_lock(timing: _Timing, boot_id_override: str) -> int:
-    return _run_holding_revive_lock(lambda: _revive_tabs(timing, boot_id_override), "Another revive is running.", 1)
+    return _run_holding_revive_lock(
+        lambda: _revive_tabs(timing, boot_id_override),
+        _REVIVE_HOLDER,
+        "Another revive is running.",
+        1,
+    )
 
 
 def _reopen_with_lock(options: argparse.Namespace) -> int:
-    return _run_holding_revive_lock(lambda: _reopen_one(options), _REOPEN_BUSY, _REOPEN_BUSY_EXIT)
+    return _run_holding_revive_lock(lambda: _reopen_one(options), _REOPEN_HOLDER, _REOPEN_BUSY, _REOPEN_BUSY_EXIT)
 
 
 def _reopen_one(options: argparse.Namespace) -> int:
@@ -1127,24 +1833,33 @@ def _open_unrecorded_tab(options: argparse.Namespace) -> int:
 
 
 def _open_one_tab(tab: _Tab) -> int:
-    running_handle = _find_running_handle(tab.session_id)
+    """A tab running without some of the wanted options is repaired; without /proc (macOS) its options cannot be read,
+    so any running conversation is refused as before."""
+    live = _find_live_tab(tab.session_id)
+    running_handle = live.tab.terminal_handle if live is not None else ""
 
-    if running_handle or _is_conversation_running(tab.session_id):
+    if live is not None and _list_missing_options(tab, live.tab):
+        return _report_reopen(
+            tab, _repair_running_tab(tab, live.tab, _build_reopen_notice(tab, running_handle), _Timing())
+        )
+    elif running_handle or _is_conversation_running(tab.session_id):
         elsewhere = _RUNNING_OUTSIDE_TABS if _PROC_ROOT.is_dir() else _RUNNING_ELSEWHERE
 
         print(_REOPEN_RUNNING.format(where=running_handle or elsewhere), file=sys.stderr)
         return _REOPEN_RUNNING_EXIT
     elif _has_transcript(tab.session_id):
-        notice = _REOPEN_NOTICE.format(old_handle=tab.terminal_handle or _UNKNOWN_HANDLE)
-
-        return _report_reopen(tab, _open_tab(tab, notice, _Timing()))
+        return _report_reopen(tab, _open_tab(tab, _build_reopen_notice(tab, running_handle), _Timing()))
     else:
         print(_REOPEN_NO_TRANSCRIPT.format(session_id=tab.session_id), file=sys.stderr)
         return _REOPEN_NOT_OPENED_EXIT
 
 
+def _build_reopen_notice(tab: _Tab, running_handle: str) -> str:
+    return _REOPEN_NOTICE.format(old_handle=tab.terminal_handle or running_handle or _UNKNOWN_HANDLE)
+
+
 def _report_reopen(tab: _Tab, result: _TabResult) -> int:
-    if result.outcome == _Outcome.OPENED:
+    if result.outcome in (_Outcome.OPENED, _Outcome.RESTARTED):
         known_handle = "" if result.terminal_handle == _UNKNOWN_HANDLE else result.terminal_handle
 
         _update_catalog([replace(tab, terminal_handle=known_handle)])
@@ -1174,8 +1889,19 @@ def _show_planned_tabs(boot_id_override: str) -> int:
 
     for tab in pending:
         command = _build_claude_command(tab, _build_boot_notice(tab, boot_time))
+        live = _find_live_tab(tab.session_id)
+        missing = _list_missing_options(tab, live.tab) if live is not None else []
 
-        print(f"Would reopen {_build_tab_label(tab)} with {_build_worktree_selector(tab)}: {command}")
+        if live is not None and missing:
+            print(
+                f"Would restart {_build_tab_label(tab)} ({live.tab.terminal_handle}, missing: {' '.join(missing)}): {command}"
+            )
+        elif live is not None:
+            print(f"Already open: {_build_tab_label(tab)} ({live.tab.terminal_handle})")
+        elif _is_conversation_running(tab.session_id):
+            print(f"Already running outside the tabs: {_build_tab_label(tab)}")
+        else:
+            print(f"Would reopen {_build_tab_label(tab)} with {_build_worktree_selector(tab)}: {command}")
     if not pending:
         print("Nothing to reopen.")
     return 0
@@ -1369,7 +2095,7 @@ def _is_session_process_alive(session: dict[str, Any]) -> bool:
 
 def _is_same_process(process_directory: Path, session: dict[str, Any]) -> bool:
     try:
-        return str(session.get(_PROCESS_START_KEY, "")) == _read_stat_fields(process_directory)[19]
+        return str(session.get(_PROCESS_START_KEY, "")) == _read_stat_fields(process_directory)[_START_TIME_FIELD]
     except (OSError, IndexError):
         return False
 
