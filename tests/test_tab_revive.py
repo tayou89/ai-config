@@ -11,8 +11,9 @@ import shlex
 import stat
 import sys
 import tempfile
+import time
 import unittest
-from datetime import datetime
+from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 from unittest import mock
@@ -37,6 +38,19 @@ MIDDLE_BOOT = "22222222-middle"
 SECOND_BOOT = "33333333-second"
 FOURTH_BOOT = "44444444-third"
 BYPASS = "--dangerously-skip-permissions"
+LIMIT_LINE = {
+    "type": "system",
+    "subtype": "informational",
+    "content": "Usage limit reached · set to continue automatically at 5am",
+}
+REPLY_LINE = {"type": "assistant", "message": {"model": "claude-opus-5-5", "content": [{"type": "text", "text": "네"}]}}
+SYNTHETIC_LINE = {"type": "assistant", "message": {"model": "<synthetic>", "content": [{"type": "text", "text": "-"}]}}
+CANCELLED_LINE = {"type": "system", "content": "Automatic continue cancelled · /rate-limit-options to wait again"}
+QUOTED_LIMIT_LINE = {"type": "user", "message": {"content": "Usage limit reached 줄을 찾아 주세요"}}
+REVIVE_MARK = "TAB_REVIVE_STARTED=1"
+SECONDS_PER_HOUR = 3600
+SECONDS_PER_DAY = 86400
+MILLISECONDS_PER_SECOND = 1000
 NO_WAIT = tab_revive._Timing(
     runtime_poll=0,
     runtime_wait_limit=0,
@@ -44,6 +58,8 @@ NO_WAIT = tab_revive._Timing(
     launch_gap=0,
     load_wait_limit=0,
     conversation_wait_limit=1,
+    first_limit_wait=0,
+    limit_check_wait=0,
 )
 FAKE_ORCA = """#!{python}
 import json, os, sys
@@ -133,9 +149,14 @@ class World:
         flags: str = "",
         entrypoint: str = "cli",
         written: bool = True,
+        environment: dict[str, str] | None = None,
     ) -> int:
         shell = self.add_process("bash", 1, SHELL_PARENT, {})
-        environment = {"ORCA_TERMINAL_HANDLE": handle, "ORCA_WORKTREE_ID": f"repo::{worktree}"}
+        environment = {
+            "ORCA_TERMINAL_HANDLE": handle,
+            "ORCA_WORKTREE_ID": f"repo::{worktree}",
+            **(environment or {}),
+        }
         command = "\0".join(["claude", *flags.split()]) + "\0"
         pid = self.add_process("claude", shell, command, environment)
         session = {
@@ -163,6 +184,9 @@ class World:
 
         return [json.loads(line) for line in path.read_text().splitlines()] if path.exists() else []
 
+    def transcript_path(self, session_id: str) -> Path:
+        return self.projects / "folder" / f"{session_id}.jsonl"
+
     def read_report(self) -> str:
         reports = sorted((self.bulletin.parent / "tab-revive").glob("*.md"))
 
@@ -187,6 +211,7 @@ class TabReviveTest(unittest.TestCase):
             "_BULLETIN_FILE": self.world.bulletin,
             "_SYSTEMD_USER_DIRECTORY": self.world.root / "units",
             "_CONVERSATION_POLL_SECONDS": 0,
+            "_USAGE_LIMITS_FILE": self.world.root / "claude-limits.json",
         }
 
         for name, value in patches.items():
@@ -1016,6 +1041,284 @@ class TabReviveTest(unittest.TestCase):
         lock.write_text(holder)
         (self.world.proc / "locks").write_text(f"1: FLOCK  ADVISORY  WRITE 99 00:2f:{lock.stat().st_ino} 0 EOF\n")
 
+    def test_revive_holds_later_notices_once_a_tab_meets_the_usage_limit(self) -> None:
+        self._record_old_boot("s1", "s2", "s3")
+        self._start_conversations_on_create(replies={"s1": [LIMIT_LINE]})
+        self.assertEqual(self._revive(), 0)
+        commands = [line["command"] for line in self.world.read_lines(STARTED_FILE)]
+        results = tab_revive._read_revive_record(NEW_BOOT).results
+        entries = self.world.bulletin.read_text().splitlines()[-2:]
+        report = self.world.read_report()
+
+        self.assertIn(tab_revive._REVIVE_TAG, commands[0])
+        self.assertTrue(all(shlex.split(command)[0] == REVIVE_MARK for command in commands[1:]), commands)
+        self.assertTrue(all(shlex.split(command)[-1] in ("s2", "s3") for command in commands[1:]), commands)
+        self.assertEqual(
+            [(key, result.stopped_at_limit, result.notice_held) for key, result in results.items()],
+            [("s1", True, False), ("s2", False, True), ("s3", False, True)],
+        )
+        self.assertTrue(tab_revive._find_live_tab("s2").started_by_revive)
+        self.assertIn("한도가 풀린 뒤에 각 마스터가", entries[0])
+        self.assertIn("한도 메뉴에 멈춤 1개(‹title s1›) · 안내 미룸 2개", entries[1])
+        self.assertIn("'기다림'", entries[1])
+        self.assertTrue(all(len(entry) <= BULLETIN_ENTRY_LIMIT for entry in entries), [len(entry) for entry in entries])
+        self.assertIn("| title s1 | 다시 열림, 한도 메뉴에 멈춤 |", report)
+        self.assertIn("| title s2 | 다시 열림, 안내 미룸 |", report)
+        self.assertIn("사용량 한도: 한도 메뉴에 멈춤 1개", report)
+
+    def test_revive_holds_every_notice_when_the_usage_panel_read_a_used_up_limit(self) -> None:
+        resets_at = time.time() + SECONDS_PER_HOUR
+        limits = [
+            {"kind": "five_hour", "percentUsed": 100, "resetsAt": _format_utc(resets_at)},
+            {"kind": "seven_day", "percentUsed": 40, "resetsAt": _format_utc(resets_at + SECONDS_PER_DAY)},
+        ]
+
+        self._write_limits(limits)
+        self._record_old_boot("s1", "s2")
+        self._start_conversations_on_create()
+        self.assertEqual(self._revive(), 0)
+        commands = [line["command"] for line in self.world.read_lines(STARTED_FILE)]
+        entries = self.world.bulletin.read_text().splitlines()[-2:]
+        shown_reset = datetime.fromtimestamp(resets_at).strftime(tab_revive._SHORT_TIME_FORMAT)
+
+        self.assertTrue(all(tab_revive._REVIVE_TAG not in command for command in commands), commands)
+        self.assertIn(f"한도가 풀린 뒤({shown_reset})에", entries[0])
+        self.assertIn("안내 미룸 2개", entries[1])
+        self.assertNotIn("멈춤", entries[1])
+        self.assertNotIn("기다림", entries[1])
+
+    def test_dry_run_shows_tabs_opening_without_the_notice_while_the_limit_is_used_up(self) -> None:
+        self._write_limits([{"kind": "seven_day", "percentUsed": 100, "resetsAt": _format_utc(time.time() + 600)}])
+        self._record_old_boot("s1")
+        output = io.StringIO()
+
+        with contextlib.redirect_stdout(output):
+            tab_revive._show_planned_tabs("")
+        self.assertIn("usage limit is used up", output.getvalue())
+        self.assertNotIn(tab_revive._REVIVE_TAG, output.getvalue())
+        self.assertIn(f"{REVIVE_MARK} claude --resume s1", output.getvalue())
+
+    def test_a_tab_repaired_at_boot_that_meets_the_limit_holds_later_notices(self) -> None:
+        self.world.set_boot(OLD_BOOT)
+        pids = [self.world.add_tab("s1", handle="term_s1", flags=BYPASS), self.world.add_tab("s2", handle="term_s2")]
+
+        tab_revive._record_tabs()
+        for pid in pids:
+            self.world.remove_process(pid)
+        self.world.set_boot(NEW_BOOT)
+        self.world.add_tab("s1", handle="term_orca")
+        self._append_transcript("s1", [LIMIT_LINE])
+        self._list_terminals(("term_orca", "tab-1"))
+        self._answer_wait_and_close()
+        self._start_conversations_on_create(replies={"s1": [REPLY_LINE, LIMIT_LINE]})
+        self.assertEqual(self._revive(), 0)
+        results = tab_revive._read_revive_record(NEW_BOOT).results
+        commands = [line["command"] for line in self.world.read_lines(STARTED_FILE)]
+
+        self.assertEqual(results["s1"].outcome, tab_revive._Outcome.RESTARTED)
+        self.assertTrue(results["s1"].stopped_at_limit)
+        self.assertTrue(results["s2"].notice_held)
+        self.assertEqual(shlex.split(commands[-1])[0], REVIVE_MARK)
+
+    def test_a_limit_line_counts_only_after_the_offset_and_until_a_reply_or_a_cancel(self) -> None:
+        cases = {
+            "nothing yet": ([], tab_revive._LimitState.WAITING),
+            "limit": ([LIMIT_LINE], tab_revive._LimitState.STOPPED),
+            "synthetic note after the limit": ([LIMIT_LINE, SYNTHETIC_LINE], tab_revive._LimitState.STOPPED),
+            "reply after the limit": ([LIMIT_LINE, REPLY_LINE], tab_revive._LimitState.ANSWERED),
+            "cancel after the limit": ([LIMIT_LINE, CANCELLED_LINE], tab_revive._LimitState.ANSWERED),
+            "limit after a reply": ([REPLY_LINE, LIMIT_LINE], tab_revive._LimitState.STOPPED),
+            "quoted words": ([QUOTED_LIMIT_LINE], tab_revive._LimitState.WAITING),
+        }
+
+        for name, (lines, expected) in cases.items():
+            with self.subTest(name):
+                self._write_turns("s1", [])
+                self._append_transcript("s1", [LIMIT_LINE])
+                offset = tab_revive._read_transcript_size("s1")
+                self._append_transcript("s1", lines)
+                self.assertEqual(tab_revive._read_limit_state("s1", offset), expected)
+
+    def test_limit_reading_takes_the_latest_reset_of_a_used_up_limit_from_the_last_week(self) -> None:
+        now = datetime.now(timezone.utc)
+        soon = _format_utc(now.timestamp() + SECONDS_PER_HOUR)
+        later = _format_utc(now.timestamp() + 2 * SECONDS_PER_HOUR)
+        measured_at_milliseconds = now.timestamp() * MILLISECONDS_PER_SECOND
+        cases = {
+            "five hour used up": (
+                [{"percentUsed": 100, "resetsAt": soon}, {"percentUsed": 40, "resetsAt": later}],
+                measured_at_milliseconds,
+                soon,
+            ),
+            "both used up": (
+                [{"percentUsed": 100, "resetsAt": soon}, {"percentUsed": 100, "resetsAt": later}],
+                measured_at_milliseconds,
+                later,
+            ),
+            "one without reset": (
+                [{"percentUsed": 100}, {"percentUsed": 100, "resetsAt": soon}],
+                measured_at_milliseconds,
+                soon,
+            ),
+            "reset passed": (
+                [{"percentUsed": 100, "resetsAt": _format_utc(now.timestamp() - 60)}],
+                measured_at_milliseconds,
+                None,
+            ),
+            "six days old": (
+                [{"percentUsed": 100, "resetsAt": soon}],
+                measured_at_milliseconds - 6 * SECONDS_PER_DAY * MILLISECONDS_PER_SECOND,
+                soon,
+            ),
+        }
+
+        for name, (limits, measured_at, expected) in cases.items():
+            with self.subTest(name):
+                reading = tab_revive._build_limit_reading({"at": measured_at, "limits": limits}, now)
+                resets_at = reading.resets_at if reading is not None else "missing"
+
+                self.assertEqual(resets_at, tab_revive._parse_utc_time(expected) if expected else None)
+        for name, content in {
+            "eight days old": {
+                "at": measured_at_milliseconds - 8 * SECONDS_PER_DAY * MILLISECONDS_PER_SECOND,
+                "limits": [],
+            },
+            "from the future": {
+                "at": measured_at_milliseconds + SECONDS_PER_HOUR * MILLISECONDS_PER_SECOND,
+                "limits": [],
+            },
+            "time in seconds": {"at": now.timestamp(), "limits": []},
+            "no limits": {"at": measured_at_milliseconds},
+        }.items():
+            with self.subTest(name):
+                self.assertIsNone(tab_revive._build_limit_reading(content, now))
+        tab_revive._USAGE_LIMITS_FILE.write_text('{"at": 1')
+        self.assertIsNone(tab_revive._read_limit_reading())
+
+    def test_a_revive_going_on_after_a_stop_holds_notices_until_a_later_reading_shows_room(self) -> None:
+        record = tab_revive._ReviveRecord(boot_id=NEW_BOOT, source_boot_id=OLD_BOOT, started_at=0.0)
+        stopped_at = time.time() - 60
+
+        record.results["s1"] = tab_revive._TabResult(tab_revive._Outcome.OPENED, stopped_at, stopped_at_limit=True)
+        self.assertTrue(tab_revive._decide_notice_hold(record.results.values()).hold_notice)
+        self._write_limits([{"percentUsed": 30, "resetsAt": _format_utc(time.time() + 600)}], stopped_at - 30)
+        self.assertTrue(tab_revive._decide_notice_hold(record.results.values()).hold_notice)
+        self._write_limits([{"percentUsed": 30, "resetsAt": _format_utc(time.time() + 600)}])
+        self.assertFalse(tab_revive._decide_notice_hold(record.results.values()).hold_notice)
+
+    def test_a_notice_free_command_puts_the_mark_right_before_claude_and_no_empty_word(self) -> None:
+        tab = tab_revive._Tab("s1", "repo::/w", "/w", "/w/sub", "term_1", "t", True, "", "low")
+        command = tab_revive._build_claude_command(tab, "")
+
+        self.assertTrue(command.startswith(f"cd -- /w/sub && {REVIVE_MARK} claude "), command)
+        self.assertTrue(command.endswith("--resume s1"), command)
+
+    def test_an_old_result_without_the_limit_fields_still_reads(self) -> None:
+        result = tab_revive._read_tab_result({"outcome": "opened", "at": 1.0})
+
+        self.assertEqual((result.notice_offset, result.notice_held, result.stopped_at_limit), (None, False, False))
+
+    def test_the_limit_line_stays_within_a_bulletin_entry_with_many_long_titles(self) -> None:
+        tabs = tuple(
+            tab_revive._Tab(f"s{index}", "", "/w", "/w", f"term_{index}", "가" * 60, False, "", "")
+            for index in range(5)
+        )
+        source = tab_revive._Snapshot(OLD_BOOT, 1, 0.0, tabs)
+        record = tab_revive._ReviveRecord(boot_id=NEW_BOOT, source_boot_id=OLD_BOOT, started_at=0.0)
+
+        for tab in tabs:
+            record.results[tab.session_id] = tab_revive._TabResult(
+                tab_revive._Outcome.OPENED, 0.0, stopped_at_limit=True, notice_held=True
+            )
+        summary = tab_revive._build_limit_summary(record, source)
+        to_do = "; ".join(tab_revive._list_limit_to_do(record))
+        line = tab_revive._LIMIT_LINE.format(
+            headline=tab_revive._build_headline(datetime.now()), summary=summary, to_do=to_do
+        )
+
+        self.assertIn("외 3개", line)
+        self.assertLessEqual(len("- 2026-12-14 02:31 · " + line), BULLETIN_ENTRY_LIMIT)
+
+    def test_a_limit_line_from_an_earlier_night_does_not_hold_notices(self) -> None:
+        self._record_old_boot("s1", "s2")
+        self._append_transcript("s1", [LIMIT_LINE])
+        self._start_conversations_on_create()
+        self.assertEqual(self._revive(), 0)
+        commands = [line["command"] for line in self.world.read_lines(STARTED_FILE)]
+        results = tab_revive._read_revive_record(NEW_BOOT).results
+
+        self.assertTrue(all(tab_revive._REVIVE_TAG in command for command in commands), commands)
+        self.assertFalse(any(result.stopped_at_limit or result.notice_held for result in results.values()))
+        self.assertIn(tab_revive._FIRST_MESSAGE_TO_DO, self.world.read_report())
+
+    def test_a_revive_going_on_marks_a_stop_its_cut_short_run_missed_before_the_next_notice(self) -> None:
+        record = tab_revive._ReviveRecord(boot_id=NEW_BOOT, source_boot_id=OLD_BOOT, started_at=0.0)
+
+        self._record_old_boot("s1", "s2")
+        record.results["s1"] = tab_revive._TabResult(tab_revive._Outcome.OPENED, time.time(), notice_offset=0)
+        tab_revive._save_revive_record(record)
+        self._append_transcript("s1", [LIMIT_LINE])
+        self._start_conversations_on_create()
+        self.assertEqual(self._revive(), 0)
+        commands = [line["command"] for line in self.world.read_lines(STARTED_FILE)]
+        results = tab_revive._read_revive_record(NEW_BOOT).results
+        report = self.world.read_report()
+
+        self.assertEqual([shlex.split(command)[-1] for command in commands], ["s2"])
+        self.assertNotIn(tab_revive._REVIVE_TAG, commands[0])
+        self.assertEqual((results["s1"].stopped_at_limit, results["s2"].notice_held), (True, True))
+        self.assertNotIn(tab_revive._FIRST_MESSAGE_TO_DO, report)
+        self.assertIn("실패한 탭은 한도가 풀린 뒤에", report)
+
+    def test_the_last_look_marks_a_late_tab_and_waits_only_while_a_notice_is_unanswered(self) -> None:
+        record = tab_revive._ReviveRecord(boot_id=NEW_BOOT, source_boot_id=OLD_BOOT, started_at=0.0)
+        hold = tab_revive._NoticeHold(False, None)
+        timing = tab_revive.replace(NO_WAIT, limit_check_wait=5)
+
+        record.results["s1"] = tab_revive._TabResult(tab_revive._Outcome.OPENED, time.time(), notice_offset=0)
+        self._append_transcript("s1", [LIMIT_LINE])
+        with mock.patch.object(tab_revive.time, "sleep") as sleep:
+            tab_revive._mark_last_stopped_tabs(record, hold, timing)
+            sleep.assert_not_called()
+            self.assertEqual((record.results["s1"].stopped_at_limit, hold.hold_notice), (True, True))
+            record.results["s2"] = tab_revive._TabResult(tab_revive._Outcome.OPENED, time.time(), notice_offset=0)
+            tab_revive._mark_last_stopped_tabs(record, hold, timing)
+            sleep.assert_called_once_with(5)
+        self.assertEqual((record.results["s1"].stopped_at_limit, hold.hold_notice), (True, True))
+
+    def test_an_answer_after_the_limit_line_clears_the_stop_without_holding_notices(self) -> None:
+        record = tab_revive._ReviveRecord(boot_id=NEW_BOOT, source_boot_id=OLD_BOOT, started_at=0.0)
+        hold = tab_revive._NoticeHold(False, None)
+        result = tab_revive._TabResult(tab_revive._Outcome.OPENED, time.time(), notice_offset=0, stopped_at_limit=True)
+
+        record.results["s1"] = result
+        self._append_transcript("s1", [LIMIT_LINE, REPLY_LINE])
+        tab_revive._mark_stopped_tabs(record, hold)
+        self.assertEqual((record.results["s1"].stopped_at_limit, hold.hold_notice), (False, False))
+
+    def test_a_damaged_limit_reading_neither_stops_the_revive_nor_reads_as_room(self) -> None:
+        now = datetime.now(timezone.utc)
+        measured_at_milliseconds = now.timestamp() * MILLISECONDS_PER_SECOND
+        far_reset = [{"percentUsed": 100, "resetsAt": "9999-12-31T23:00:00Z"}]
+        no_reset = [{"percentUsed": 100}]
+
+        tab_revive._USAGE_LIMITS_FILE.write_text('{"at": 1' + "0" * 400 + ', "limits": []}')
+        self.assertIsNone(tab_revive._read_limit_reading())
+        self.assertEqual(
+            tab_revive._build_limit_reading({"at": measured_at_milliseconds, "limits": far_reset}, now),
+            tab_revive._LimitReading(measured_at_milliseconds / MILLISECONDS_PER_SECOND, False, None),
+        )
+        self.assertEqual(
+            tab_revive._build_limit_reading({"at": measured_at_milliseconds, "limits": no_reset}, now),
+            tab_revive._LimitReading(measured_at_milliseconds / MILLISECONDS_PER_SECOND, True, None),
+        )
+
+    def test_a_limit_line_needs_the_informational_kind(self) -> None:
+        other_line = {**LIMIT_LINE, "subtype": "local_command", "content": "Context limit reached"}
+
+        self.assertTrue(tab_revive._is_limit_line(LIMIT_LINE))
+        self.assertFalse(tab_revive._is_limit_line(other_line))
+
     def _write_turns(self, session_id: str, turns: list[tuple[str, str]]) -> None:
         lines = [
             {"type": "user", "message": {"content": text}}
@@ -1097,16 +1400,22 @@ class TabReviveTest(unittest.TestCase):
         (self.world.orca_folder / "reachable").touch()
         return int(tab_revive._revive_with_lock(NO_WAIT, ""))
 
-    def _start_conversations_on_create(self, *, lose_server: bool = False) -> None:
-        """Make the fake orca start a fake Claude for each created tab, as Orca and claude --resume do; with lose_server,
-        the Orca server stops answering after the first tab."""
+    def _start_conversations_on_create(
+        self,
+        *,
+        lose_server: bool = False,
+        replies: dict[str, list[dict[str, Any]]] | None = None,
+    ) -> None:
+        """Make the fake orca start a fake Claude for each created tab, as Orca and claude --resume do, with the
+        variables set before claude and the transcript lines its first prompt brings; with lose_server, the Orca server
+        stops answering after the first tab."""
         original = tab_revive._run_orca
 
         def run_and_start(arguments: list[str], timeout_seconds: float) -> dict[str, Any] | None:
             answer: dict[str, Any] | None = original(arguments, timeout_seconds)
 
             if answer and arguments[:2] == ["terminal", "create"]:
-                self.world.add_tab(shlex.split(arguments[arguments.index("--command") + 1])[-2], handle="term_new")
+                self._start_conversation(arguments[arguments.index("--command") + 1], (replies or {}))
                 if lose_server:
                     (self.world.orca_folder / "reachable").unlink()
             return answer
@@ -1115,6 +1424,33 @@ class TabReviveTest(unittest.TestCase):
 
         patcher.start()
         self.addCleanup(patcher.stop)
+
+    def _start_conversation(self, command: str, replies: dict[str, list[dict[str, Any]]]) -> None:
+        words = shlex.split(command)
+        start = words.index("&&") + 1 if "&&" in words else 0
+        session_id = words[words.index("--resume") + 1]
+        environment = dict(word.split("=", 1) for word in words[start : words.index("claude")])
+        transcript = self.world.transcript_path(session_id)
+
+        self.world.add_tab(session_id, handle="term_new", written=not transcript.exists(), environment=environment)
+        with transcript.open("a") as lines:
+            lines.writelines(json.dumps(line) + "\n" for line in replies.get(session_id, []))
+
+    def _write_limits(self, limits: list[dict[str, Any]], measured_at: float | None = None) -> None:
+        reading = {
+            "at": int((time.time() if measured_at is None else measured_at) * MILLISECONDS_PER_SECOND),
+            "limits": limits,
+        }
+
+        tab_revive._USAGE_LIMITS_FILE.write_text(json.dumps(reading))
+
+    def _append_transcript(self, session_id: str, lines: list[dict[str, Any]]) -> None:
+        with self.world.transcript_path(session_id).open("a") as transcript:
+            transcript.writelines(json.dumps(line) + "\n" for line in lines)
+
+
+def _format_utc(seconds: float) -> str:
+    return datetime.fromtimestamp(seconds, timezone.utc).strftime("%Y-%m-%dT%H:%M:%S.000Z")
 
 
 if __name__ == "__main__":
