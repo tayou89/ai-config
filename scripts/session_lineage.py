@@ -30,6 +30,7 @@ import glob
 import json
 import os
 import re
+import string
 import subprocess
 import sys
 from collections.abc import Collection
@@ -40,6 +41,7 @@ from typing import Any
 
 from integration_commands import is_linux, list_processes_naming
 
+CLAUDE_SESSION_ID_PATTERN = re.compile(r"[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}", re.IGNORECASE)
 HOST_SESSION_VARIABLE = "CLAUDE_CODE_HOST_SESSION_ID"
 CLI_SESSION_VARIABLE = "CLAUDE_CODE_SESSION_ID"
 APP_SESSION_PREFIX = "local_"
@@ -66,7 +68,9 @@ _BRIEF_HEAD_LENGTH = 4_000
 _TRANSCRIPT_HEAD_BYTES = 1 << 18
 _CONFIG_DIRECTORY_VARIABLE = "CLAUDE_CONFIG_DIR"
 _DEFAULT_CONFIG_DIRECTORY = "~/.claude"
-_TRANSCRIPT_PATTERN = "projects/*/*.jsonl"
+_PROJECTS_FOLDER = "projects"
+_TRANSCRIPT_SUFFIX = ".jsonl"
+_TRANSCRIPT_PATTERN = f"{_PROJECTS_FOLDER}/*/*{_TRANSCRIPT_SUFFIX}"
 _ENTRY_TYPE_KEY = "type"
 _USER_TYPE = "user"
 _META_KEY = "isMeta"
@@ -75,7 +79,13 @@ _TOOL_USE_ID_KEY = "tool_use_id"
 _PERMISSION_DECISION_KEY = "permissionDecision"
 _DECISION_KEY = "decision"
 _REJECT_DECISION = "reject"
-_SESSION_TRANSCRIPT_PATTERN = "projects/*/{name}.jsonl"
+_SESSION_TRANSCRIPT_PATTERN = f"{_PROJECTS_FOLDER}/*/{{name}}{_TRANSCRIPT_SUFFIX}"
+_SHORTEST_SESSION_ID_PREFIX = 8
+_SESSION_ID_SHAPE = "00000000-0000-0000-0000-000000000000"
+_SESSION_ID_DASH = "-"
+_ORCA_HANDLE_PREFIX = "term_"
+_HEX_AND_DASH_PATTERN = re.compile(r"[0-9a-f-]+", re.IGNORECASE)
+_ELLIPSIS_MARKS = ("...", "…")
 _MESSAGE_KEY = "message"
 _CONTENT_KEY = "content"
 _TEXT_KEY = "text"
@@ -257,6 +267,133 @@ def find_session_transcript(session_id: str) -> str | None:
     return str(found[0]) if found else None
 
 
+def complete_session_id(text: str) -> str:
+    """The whole id of the session a text names, for a handover to record: a whole Claude Code id in lower case, as
+    Claude Code writes it, and the start of one, at least eight characters of it, as the one id on this computer that
+    a transcript or a running session's file names and that starts with it, as Git takes a unique abbreviation of a
+    commit id and refuses an ambiguous one (git-rev-parse, "Specifying Revisions"); other text, such as an app id
+    (`local_…`), stays as given. Raises SessionIdError for a start of an id that is shorter, names no session here or
+    several, or cannot be checked because a folder of sessions cannot be read, and for text in a shape no session id
+    takes: empty text or text holding a space, an Orca terminal handle, a shortened id ending in dots, and hexadecimal
+    digits and dashes that form neither a whole id nor its start (2026-12-14: a handover recorded the first eight
+    characters of the receiver's id, so the receiver could not clean up its own folder)."""
+    lowered = text.lower()
+
+    if CLAUDE_SESSION_ID_PATTERN.fullmatch(lowered):
+        return lowered
+    elif _is_session_id_start(lowered):
+        return _find_only_session_id(lowered)
+    elif _is_mistaken_session_id(lowered):
+        raise SessionIdError(
+            f"{text!r} is not a session id: give the app's id (local_…), the whole Claude Code id, or its first {_SHORTEST_SESSION_ID_PREFIX} characters or more"
+        )
+    else:
+        return text
+
+
+def complete_recorded_session_id(text: str) -> str:
+    """The whole id a recorded or looked-up text names, since a handover before 2026-12-14 could record only the first
+    characters of one; a text that names no session here, or several, or whose sessions cannot all be listed, stays
+    as written, so it still matches none. Completing an old record is a migration, unlike Git, which never stores an
+    abbreviation: a terminal owner's next call the folder check judges there stores its whole id with its process,
+    while an app owner's record keeps the text and is completed at each read."""
+    try:
+        return complete_session_id(text)
+    except SessionIdError:
+        return text
+
+
+def _is_session_id_start(text: str) -> bool:
+    """Whether a text is the start of a Claude Code id, shorter than the whole id: hexadecimal digits with dashes where
+    the id has them."""
+    return 0 < len(text) < len(_SESSION_ID_SHAPE) and all(
+        letter == shape if shape == _SESSION_ID_DASH else letter in string.hexdigits
+        for letter, shape in zip(text, _SESSION_ID_SHAPE)
+    )
+
+
+def _find_only_session_id(prefix: str) -> str:
+    _check_session_id_prefix_length(prefix)
+    found = _list_session_ids(prefix)
+
+    if len(found) == 1:
+        return found[0]
+    elif found:
+        raise SessionIdError(f"{prefix!r} starts the ids of {len(found)} sessions on this computer: give the whole id")
+    else:
+        raise SessionIdError(f"no session on this computer has an id starting with {prefix!r}: give the whole id")
+
+
+def _check_session_id_prefix_length(prefix: str) -> None:
+    if len(prefix) < _SHORTEST_SESSION_ID_PREFIX:
+        raise SessionIdError(
+            f"{prefix!r} is too short to name a session: give its whole id or its first {_SHORTEST_SESSION_ID_PREFIX} characters or more"
+        )
+
+
+def _is_mistaken_session_id(text: str) -> bool:
+    """Whether a lower-case text has a shape no session id takes, such as a session's title, a shortened id as a list
+    shows it, or the owner line `show` prints (review, 2026-12-14)."""
+    return (
+        not text
+        or any(letter.isspace() for letter in text)
+        or text.startswith(_ORCA_HANDLE_PREFIX)
+        or text.endswith(_ELLIPSIS_MARKS)
+        or bool(_HEX_AND_DASH_PATTERN.fullmatch(text))
+    )
+
+
+def _list_session_ids(prefix: str) -> list[str]:
+    """The ids starting with this text of the sessions on this computer: those with a transcript, and those running,
+    since a session that has not finished its first turn may have none yet (review, 2026-12-14)."""
+    names = _list_transcript_session_ids() | _list_running_session_ids()
+
+    return sorted(name for name in names if name.startswith(prefix) and CLAUDE_SESSION_ID_PATTERN.fullmatch(name))
+
+
+def _list_transcript_session_ids() -> set[str]:
+    """The ids, in lower case, of the sessions with a transcript here."""
+    folders = _list_transcript_folder(_get_config_directory() / _PROJECTS_FOLDER)
+
+    return {
+        entry.stem.lower()
+        for folder in folders
+        for entry in _list_transcript_folder(folder)
+        if entry.suffix == _TRANSCRIPT_SUFFIX
+    }
+
+
+def _list_transcript_folder(folder: Path) -> list[Path]:
+    """What a folder of transcripts or of project folders holds; nothing for one that is gone or is a file. Raises
+    SessionIdError when it cannot be listed, since a transcript there could share the start being completed, while a
+    glob skips such a folder without a word (review, 2026-12-14)."""
+    try:
+        return sorted(folder.iterdir())
+    except (FileNotFoundError, NotADirectoryError):
+        return []
+    except OSError as error:
+        raise SessionIdError(
+            f"the session transcripts here cannot all be listed ({error}): give the whole id"
+        ) from error
+
+
+def _list_running_session_ids() -> set[str]:
+    """The ids of the sessions running here. Raises SessionIdError when a running session's file cannot be read, since
+    its id could share the start being completed."""
+    folder = _get_config_directory() / _RUNNING_SESSIONS_FOLDER
+
+    try:
+        rows = [_read_running_file(path) for path in sorted(folder.iterdir()) if path.suffix == _RUNNING_FILE_SUFFIX]
+    except FileNotFoundError:
+        return set()
+    except OSError as error:
+        raise SessionIdError(f"the running sessions here cannot all be read ({error}): give the whole id") from error
+    else:
+        ids = (row.get(_SESSION_ID_KEY) for row in rows if row is not None)
+
+        return {session_id.lower() for session_id in ids if isinstance(session_id, str)}
+
+
 def count_brief_started_sessions(session_id: str | None, transcript_path: str | None) -> int:
     """How many sessions a brief marks as started by this one, or 0 when another session started this one.
 
@@ -266,6 +403,10 @@ def count_brief_started_sessions(session_id: str | None, transcript_path: str | 
         return _count_sessions_started_by(session_id, Path(transcript_path))
     else:
         return 0
+
+
+class SessionIdError(Exception):
+    """A text that names no session on this computer, or several, where one session must be named."""
 
 
 class SessionRecordError(Exception):
@@ -290,16 +431,18 @@ def count_started_sessions(record: dict[str, Any]) -> int:
 
 
 def find_session_record(session_id: str) -> dict[str, Any] | None:
-    """The app's record of a session named by its app id (`local_…`) or its Claude Code id, or None when there is none.
+    """The app's record of a session named by its app id (`local_…`), its Claude Code id, or enough of that id to name
+    one session here, or None when there is none.
 
     A terminal session has no app record, so it reads as None too.
     """
     records = _get_records_directory()
+    whole = complete_recorded_session_id(session_id)
 
-    if session_id.startswith(APP_SESSION_PREFIX):
-        return _read_session_record(session_id, records)
-    elif session_id and records.is_dir():
-        matching = (path for path in records.glob(_SESSION_RECORD_PATTERN) if _is_cli_session_record(path, session_id))
+    if whole.startswith(APP_SESSION_PREFIX):
+        return _read_session_record(whole, records)
+    elif whole and records.is_dir():
+        matching = (path for path in records.glob(_SESSION_RECORD_PATTERN) if _is_cli_session_record(path, whole))
         found = next(matching, None)
         record = _read_json(found) if found is not None else None
 

@@ -38,10 +38,12 @@ from owner_world import (
     SESSION_WRITES_COMMAND,
     TERMINAL,
     THIRD,
+    WHOLE_ID_SESSION,
     WORKING_PROGRAM,
     OwnerWorld,
     Session,
     ended_process_start,
+    make_twin_session_id,
     shows_shell_handles,
     started_working_process,
     terminal_row,
@@ -1125,6 +1127,28 @@ class OwnerClaimTest(unittest.TestCase):
         for command in writes:
             with self.subTest(command=command):
                 self.assertEqual(self.world.bash(OTHER, command, self.worktree), DENY)
+
+    def test_the_owner_a_record_names_by_the_start_of_its_id_writes_in_its_folder(self) -> None:
+        """A record written before 2026-12-14 may hold only the first characters of the owner's id; the owner still
+        writes there (2026-12-14: such a record stopped the owner's cleanup of its own folder)."""
+        command = f"touch {self.worktree}/a.txt"
+
+        self.world.write_transcript(WHOLE_ID_SESSION.cli)
+        self.world.write_owner(self.worktree, Session(None, WHOLE_ID_SESSION.cli[:8], ""))
+        self.assertEqual(self.world.bash(WHOLE_ID_SESSION, command, self.worktree), PASS)
+        self.assertEqual(self.world.bash(OTHER, command, self.worktree), DENY)
+
+    def test_a_record_holding_the_start_of_several_ids_names_no_owner(self) -> None:
+        start = WHOLE_ID_SESSION.cli[:8]
+        sessions = (WHOLE_ID_SESSION, Session(None, make_twin_session_id(start), ""))
+        command = f"touch {self.worktree}/a.txt"
+
+        for session in sessions:
+            self.world.write_transcript(session.cli)
+        self.world.write_owner(self.worktree, Session(None, start, ""))
+        for session in sessions:
+            with self.subTest(session=session.cli):
+                self.assertEqual(self.world.bash(session, command, self.worktree), DENY)
 
     def test_a_call_not_known_to_read_or_write_does_not_take_a_clean_folder_whose_owner_left(self) -> None:
         self.world.write_owner(self.worktree, OWNER)

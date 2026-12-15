@@ -15,6 +15,7 @@ from pathlib import Path
 from typing import Any
 from unittest.mock import patch
 
+from owner_world import RUNNING_SESSIONS_FOLDER, UNKNOWN_ID_START
 from workflow_world import ENCODING, load_script
 
 integration_commands = load_script("integration_commands")
@@ -25,6 +26,8 @@ PLAIN_CALL_ID = "toolu_plain"
 INNER_CALL_ID = "repl_inner_1"
 SESSION_ID = "6b1d0c2e-1f3a-4c5d-8e9f-0a1b2c3d4e5f"
 CONFIG_VARIABLE = "CLAUDE_CONFIG_DIR"
+PROJECT_FOLDER = Path("projects") / "-home-user-project"
+OTHER_PROJECT_FOLDER = Path("projects") / "-home-user-other"
 REJECTIONS = [
     {"decision": "reject", "source": "user_reject", "reasonCode": "user_reject"},
     {"decision": "reject", "source": "user_abort", "reasonCode": "user_abort"},
@@ -47,6 +50,13 @@ def make_use(call_id: str, command: str, cwd: str = "/work") -> dict[str, Any]:
     part = {"type": "tool_use", "id": call_id, "name": "Bash", "input": {"command": command}}
 
     return {"type": "assistant", "cwd": cwd, "message": {"role": "assistant", "content": [part]}}
+
+
+def write_empty_transcript(folder: Path, session_id: str) -> Path:
+    path = folder / f"{session_id}.jsonl"
+
+    path.write_text("", encoding=ENCODING)
+    return path
 
 
 class CallOutcomesTest(unittest.TestCase):
@@ -132,15 +142,104 @@ class CallOutcomesTest(unittest.TestCase):
         self.assertEqual(found[PLAIN_CALL_ID].recorded, recorded("Bash", {"command": "pwd"}, "/task"))
 
     def test_session_transcript_is_found_in_any_project_folder_by_its_exact_id(self) -> None:
-        project = self.root / "projects" / "-home-user-project"
-        found = project / f"{SESSION_ID}.jsonl"
+        project = self.root / PROJECT_FOLDER
 
         project.mkdir(parents=True)
-        found.write_text("", encoding=ENCODING)
+        found = write_empty_transcript(project, SESSION_ID)
+
         with patch.dict(os.environ, {CONFIG_VARIABLE: str(self.root)}):
             self.assertEqual(session_lineage.find_session_transcript(SESSION_ID), str(found))
             self.assertIsNone(session_lineage.find_session_transcript("*"))
             self.assertIsNone(session_lineage.find_session_transcript("local_missing"))
+
+    def test_the_start_of_an_id_names_the_one_session_whose_id_it_starts(self) -> None:
+        """As Git takes a unique start of a commit id and refuses an ambiguous one (2026-12-14)."""
+        project = self.root / PROJECT_FOLDER
+        twin = f"{SESSION_ID[:9]}ffff-4c5d-8e9f-0a1b2c3d4e5f"
+        refused = [
+            SESSION_ID[:8],
+            SESSION_ID[:4],
+            UNKNOWN_ID_START,
+            "",
+            f" {SESSION_ID}",
+            "term_6b1d0c2e",
+            "TERM_6B1D0C2E",
+            SESSION_ID.replace("-", ""),
+            "6b1d0c2-e1f3a",
+            f"{SESSION_ID}0",
+            "dev tab",
+            f"dev tab ({SESSION_ID[:8]})",
+            f"{SESSION_ID[:9]}…",
+            f"{SESSION_ID[:9]}...",
+        ]
+        complete = session_lineage.complete_session_id
+
+        project.mkdir(parents=True)
+        for name in (SESSION_ID, twin):
+            write_empty_transcript(project, name)
+        with patch.dict(os.environ, {CONFIG_VARIABLE: str(self.root)}):
+            self.assertEqual(complete(SESSION_ID[:13]), SESSION_ID)
+            self.assertEqual(complete(SESSION_ID[:13].upper()), SESSION_ID)
+            self.assertEqual(complete(SESSION_ID.upper()), SESSION_ID)
+            for kept in (SESSION_ID, "local_abc", "session-own"):
+                self.assertEqual(complete(kept), kept)
+            for text in refused:
+                with self.subTest(text=text), self.assertRaises(session_lineage.SessionIdError):
+                    complete(text)
+
+    def test_a_running_session_without_a_transcript_counts_among_the_ids_a_start_may_name(self) -> None:
+        """A session that has not finished its first turn may have no transcript yet (review, 2026-12-14)."""
+        project = self.root / PROJECT_FOLDER
+        running = self.root / RUNNING_SESSIONS_FOLDER
+        alone = "9a8b7c6d-1f3a-4c5d-8e9f-0a1b2c3d4e5f"
+        twin = f"{SESSION_ID[:9]}eeee-4c5d-8e9f-0a1b2c3d4e5f"
+        complete = session_lineage.complete_session_id
+
+        project.mkdir(parents=True)
+        running.mkdir()
+        write_empty_transcript(project, SESSION_ID)
+        for number, name in enumerate((alone, twin.upper()), start=1):
+            (running / f"{number}.json").write_text(json.dumps({"pid": number, "sessionId": name}), encoding=ENCODING)
+        with patch.dict(os.environ, {CONFIG_VARIABLE: str(self.root)}):
+            self.assertEqual(complete(alone[:8]), alone)
+            with self.assertRaises(session_lineage.SessionIdError):
+                complete(SESSION_ID[:8])
+
+    def test_a_transcript_named_in_capitals_completes_to_the_id_in_lower_case(self) -> None:
+        """Claude Code takes an id in any case, so a transcript or a running session may name it in capitals, and both
+        name one session (review, 2026-12-14)."""
+        project = self.root / PROJECT_FOLDER
+        running = self.root / RUNNING_SESSIONS_FOLDER
+
+        project.mkdir(parents=True)
+        running.mkdir()
+        write_empty_transcript(project, SESSION_ID.upper())
+        with patch.dict(os.environ, {CONFIG_VARIABLE: str(self.root)}):
+            self.assertEqual(session_lineage.complete_session_id(SESSION_ID[:8]), SESSION_ID)
+            (running / "1.json").write_text(json.dumps({"pid": 1, "sessionId": SESSION_ID}), encoding=ENCODING)
+            self.assertEqual(session_lineage.complete_session_id(SESSION_ID[:8]), SESSION_ID)
+
+    @unittest.skipIf(os.geteuid() == 0, "the superuser lists every folder")
+    def test_a_start_is_refused_while_a_folder_that_could_hold_its_session_cannot_be_listed(self) -> None:
+        """A transcript or a running session there could share the start, and a record keeps its text (review,
+        2026-12-14: a folder the transcript search could not list was skipped without a word)."""
+        project = self.root / PROJECT_FOLDER
+        hidden = self.root / OTHER_PROJECT_FOLDER
+        running = self.root / RUNNING_SESSIONS_FOLDER
+
+        for folder in (project, hidden, running):
+            folder.mkdir(parents=True)
+        write_empty_transcript(project, SESSION_ID)
+        with patch.dict(os.environ, {CONFIG_VARIABLE: str(self.root)}):
+            for folder in (hidden, hidden.parent, running):
+                with self.subTest(folder=folder.name):
+                    folder.chmod(0)
+                    try:
+                        with self.assertRaises(session_lineage.SessionIdError):
+                            session_lineage.complete_session_id(SESSION_ID[:8])
+                        self.assertEqual(session_lineage.complete_recorded_session_id(SESSION_ID[:8]), SESSION_ID[:8])
+                    finally:
+                        folder.chmod(0o755)
 
 
 class RunningSessionTest(unittest.TestCase):
@@ -151,7 +250,7 @@ class RunningSessionTest(unittest.TestCase):
         directory = tempfile.TemporaryDirectory()
         self.addCleanup(directory.cleanup)
         self.root = Path(directory.name)
-        self.folder = self.root / "sessions"
+        self.folder = self.root / RUNNING_SESSIONS_FOLDER
         patcher = patch.dict(os.environ, {CONFIG_VARIABLE: str(self.root)})
         patcher.start()
         self.addCleanup(patcher.stop)

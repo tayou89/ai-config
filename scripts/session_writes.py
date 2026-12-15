@@ -70,7 +70,13 @@ from own_lines import (
     list_foreign_lines,
 )
 from path_listing import list_matching_paths
-from session_lineage import CLI_SESSION_VARIABLE, find_session_record, read_cli_session_id
+from session_lineage import (
+    CLI_SESSION_VARIABLE,
+    SessionIdError,
+    complete_session_id,
+    find_session_record,
+    read_cli_session_id,
+)
 from shell_command import (
     GH_CONFIG_VARIABLES,
     PYTHON_PATTERN,
@@ -914,11 +920,13 @@ def add_adoptions(session_id: str, root: str, paths: Sequence[str], sender: str)
 
 
 def resolve_session_id(session: str) -> str:
-    """The Claude Code session id the write records go by, for an app session id (`local_…`) or that id itself."""
-    record = find_session_record(session)
+    """The Claude Code session id the write records go by, for an app session id (`local_…`), that id itself, or
+    enough of it to name one session here. Raises SessionIdError for a text that names no session here or several."""
+    whole = complete_session_id(session)
+    record = find_session_record(whole)
     cli_session_id = read_cli_session_id(record) if record is not None else None
 
-    return cli_session_id or session
+    return cli_session_id or whole
 
 
 def is_include_approved(session_id: str, root: str, blobs: dict[str, str | None]) -> bool:
@@ -975,20 +983,20 @@ def _adopt_files(sender_text: str, paths: Sequence[str]) -> int:
 
 def _adopt_recorded_files(sender_text: str, paths: Sequence[str]) -> int:
     session_id = read_session_id()
-    sender = resolve_session_id(sender_text)
     scope = find_repository_paths(os.getcwd(), paths) if session_id else None
 
     if session_id and scope is not None:
-        return _keep_adoptions(session_id, sender, *scope)
+        return _keep_adoptions(session_id, sender_text, *scope)
     else:
         print(f"FAIL: run this in a Claude session, in the repository of {' '.join(paths)}.", file=sys.stderr)
         return _EXIT_ADOPT_FAILED
 
 
-def _keep_adoptions(session_id: str, sender: str, root: str, paths: Sequence[str]) -> int:
+def _keep_adoptions(session_id: str, sender_text: str, root: str, paths: Sequence[str]) -> int:
     try:
+        sender = resolve_session_id(sender_text)
         counts = add_adoptions(session_id, root, paths, sender)
-    except SessionWritesError as error:
+    except (SessionIdError, SessionWritesError) as error:
         print(f"FAIL: {error}. Nothing was taken over.", file=sys.stderr)
         return _EXIT_ADOPT_FAILED
     else:

@@ -221,6 +221,23 @@ OTHER = Session("local_other0002", "cli-other-0002", "다른 세션")
 THIRD = Session("local_third0003", "cli-third-0003", "세 번째 세션")
 FOURTH = Session("local_fourth004", "cli-fourth-004", "네 번째 세션")
 TERMINAL = Session(None, "cli-terminal-0005", "")
+# A terminal session whose id has the shape of Claude Code's, which a handover may name by its first characters.
+WHOLE_ID_SESSION = Session(None, "5e1c0a9b-2d4f-4b6a-8c3e-7f9a1b2c3d4e", "")
+TRANSCRIPT_FOLDER = Path("projects") / "world"
+UNKNOWN_ID_START = "0f0f0f0f"
+
+
+def write_transcript(config_directory: Path, session_id: str, text: str = "") -> None:
+    """A transcript holding `text`, empty by default, as Claude Code keeps one for each conversation on this computer."""
+    path = config_directory / TRANSCRIPT_FOLDER / f"{session_id}.jsonl"
+
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(text, encoding=ENCODING)
+
+
+def make_twin_session_id(start: str) -> str:
+    """A whole id that begins with `start`, another session's first eight characters, so the two share that start."""
+    return f"{start}-0000-4000-8000-000000000000"
 
 
 class OwnerWorld:
@@ -352,10 +369,11 @@ class OwnerWorld:
         """A transcript whose first prompt is a brief that names the session that started this one."""
         text = f"{STARTER_LINE.format(session=starter.cli)}\nbrief"
         entry = {"type": "user", "message": {"role": "user", "content": text}}
-        path = self.config_directory / "projects" / "world" / f"{session.cli}.jsonl"
 
-        path.parent.mkdir(parents=True, exist_ok=True)
-        path.write_text(json.dumps(entry) + "\n", encoding=ENCODING)
+        write_transcript(self.config_directory, session.cli, json.dumps(entry) + "\n")
+
+    def write_transcript(self, session_id: str) -> None:
+        write_transcript(self.config_directory, session_id)
 
     def environment(self, session: Session | None) -> dict[str, str]:
         removed = (HOST_SESSION_VARIABLE, CLI_SESSION_VARIABLE, INDEX_VARIABLE, ORCA_HANDLE_VARIABLE)
