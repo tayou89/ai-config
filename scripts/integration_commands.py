@@ -197,6 +197,12 @@ class ProcessTable:
 
         return {pid for pid in pids if pid in self.parents and not self._is_resting(pid, children)}
 
+    def has_non_helper(self, pids: Collection[int]) -> bool:
+        """Whether a running process among these is other than a resident helper: macOS hides the terminal handle of
+        an Apple-signed shell from `ps -E` while it shows a helper's, such as gitstatusd's, so a terminal whose only
+        seen processes are helpers has a shell, and maybe programs under it, that cannot be seen (review, 2026-12-14)."""
+        return any(pid in self.parents and not self._is_helper(pid) for pid in pids)
+
     def _list_children(self) -> dict[int, list[int]]:
         children: dict[int, list[int]] = {}
 

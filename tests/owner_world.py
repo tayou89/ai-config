@@ -13,6 +13,7 @@ import contextlib
 import functools
 import json
 import os
+import signal
 import subprocess
 import sys
 from collections.abc import Callable, Iterator
@@ -149,6 +150,29 @@ def terminal_row(
 def working_process(argv: list[str], folder: Path, handle: str | None = None) -> Iterator[subprocess.Popen[bytes]]:
     """A program working in the folder for the length of the block, as a dev server, a session, or a shell would; with
     a handle, it runs in that Orca terminal, as every program a terminal starts holds its handle."""
+    with _run_working_process(argv, folder, handle, subprocess.DEVNULL) as process:
+        yield process
+
+
+@contextlib.contextmanager
+def started_working_process(
+    argv: list[str], folder: Path, handle: str | None = None
+) -> Iterator[subprocess.Popen[bytes]]:
+    """A working program that writes a line once what it starts runs, as a shell whose child says so: the block begins
+    after that line, so the guard never reads the shell before its child exists (review, 2026-12-14)."""
+    with _run_working_process(argv, folder, handle, subprocess.PIPE) as process:
+        process.stdout.readline()
+        yield process
+
+
+@contextlib.contextmanager
+def _run_working_process(
+    argv: list[str], folder: Path, handle: str | None, output: int
+) -> Iterator[subprocess.Popen[bytes]]:
+    """The program runs in a process group of its own, so ending the group at the end of the block also ends what it
+    started, such as a shell's child, which killing the program alone would leave running (review, 2026-12-14). macOS
+    answers a group whose programs have all ended with a permission error rather than "no such process" (Mac run,
+    2026-12-14), so both mean nothing is left to end."""
     environment = {name: value for name, value in os.environ.items() if name != ORCA_HANDLE_VARIABLE}
 
     if handle is not None:
@@ -158,17 +182,20 @@ def working_process(argv: list[str], folder: Path, handle: str | None = None) ->
         cwd=folder,
         env=environment,
         stdin=subprocess.PIPE,
-        stdout=subprocess.DEVNULL,
+        stdout=output,
         stderr=subprocess.DEVNULL,
+        start_new_session=True,
     )
 
     try:
         yield process
     finally:
-        process.kill()
+        with contextlib.suppress(ProcessLookupError, PermissionError):
+            os.killpg(process.pid, signal.SIGKILL)
         process.wait()
-        if process.stdin is not None:
-            process.stdin.close()
+        for stream in (process.stdin, process.stdout):
+            if stream is not None:
+                stream.close()
 
 
 def ended_process_start() -> str:

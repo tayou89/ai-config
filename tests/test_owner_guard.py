@@ -13,6 +13,7 @@ import functools
 import json
 import os
 import shlex
+import shutil
 import subprocess
 import sys
 import unittest
@@ -28,6 +29,7 @@ from owner_world import (
     GAPS_EXIT,
     GAPS_FILE_NAME,
     IDLE_SHELL,
+    ORCA_HANDLE_VARIABLE,
     OTHER,
     OWNER,
     PASS,
@@ -41,6 +43,7 @@ from owner_world import (
     Session,
     ended_process_start,
     shows_shell_handles,
+    started_working_process,
     terminal_row,
     working_process,
 )
@@ -63,6 +66,13 @@ ACCEPT = {"decision": "accept", "source": "user_temporary", "grantScope": "once"
 ACCEPT_GAPS_COMMAND = f"python3 ~/.claude/scripts/claude-commit.py --accept-gaps 'Fix: x' {LEFT_FILE}"
 LONG_NAME_PROGRAM = "import json\nprint(" + "1" * 300 + " / 60)\n"
 LONG_PATH_PROGRAM = "".join(f"print({'2' * 150} / 3)\n" for _ in range(8))
+# A program that says it runs, then works, for a shell that starts it as its child.
+ANNOUNCING_PROGRAM = [sys.executable, "-c", "import time; print('started', flush=True); time.sleep(60)"]
+# A resident helper as macOS shows it while hiding the shell: a copy of a program under the helper's name.
+HELPER_PROGRAM_NAME = "gitstatusd"
+SLEEP_PROGRAM = Path("/bin/sleep")
+MACOS_PLATFORM = "darwin"
+AD_HOC_SIGNING_COMMAND = ["codesign", "--force", "--sign", "-"]
 
 
 def write_result_line(transcript: Path, call_id: str, decision: dict[str, str]) -> None:
@@ -91,6 +101,15 @@ def nest(command: str) -> str:
     for _ in range(NESTED_SHELLS):
         command = f"sh -c {shlex.quote(command)}"
     return command
+
+
+def copy_helper_program(target: Path) -> None:
+    """Copy `sleep` under a helper's name. macOS ends a copy of an Apple-signed program as it starts, and a helper such
+    as gitstatusd is not Apple-signed, so there the copy is signed again for this computer alone (Mac run, 2026-12-14:
+    the plain copy ended at once and the test saw no helper)."""
+    shutil.copy(SLEEP_PROGRAM, target)
+    if sys.platform == MACOS_PLATFORM:
+        subprocess.run([*AD_HOC_SIGNING_COMMAND, str(target)], check=True, capture_output=True)
 
 
 class OwnerGuardTest(unittest.TestCase):
@@ -314,6 +333,47 @@ class OwnerGuardTest(unittest.TestCase):
         self.world.show_terminals([terminal_row(lost, self.worktree)])
         with working_process(IDLE_SHELL, self.worktree, lost):
             self.assertEqual(self.world.bash(OTHER, command, self.world.root), IDLE_SHELL_DECISION)
+
+    def test_programs_other_terminals_run_in_the_folder_leave_an_idle_tab_closable(self) -> None:
+        """Closing a terminal ends only the processes under its shell, so a dev server no terminal runs and a session in
+        another terminal, both working in its folder, do not make closing a tab whose program ended ask (2026-12-14: two
+        such closes asked, and each dialog stopped a master for two hours)."""
+        lost = self.terminal("lost")
+        other = self.terminal("other")
+        command = f"orca terminal close --terminal {lost}"
+        closing_other = f"orca terminal close --terminal {other}"
+
+        self.world.show_terminals([terminal_row(lost, self.worktree), terminal_row(other, self.worktree)])
+        with working_process(IDLE_SHELL, self.worktree, lost), working_process(WORKING_PROGRAM, self.worktree, other):
+            with working_process(WORKING_PROGRAM, self.worktree):
+                self.assertEqual(self.world.bash(OTHER, command, self.world.root), IDLE_SHELL_DECISION)
+                self.assertEqual(self.world.bash(OTHER, closing_other, self.world.root), ASK)
+
+    def test_a_program_under_an_idle_tabs_shell_makes_closing_ask_without_the_tabs_handle(self) -> None:
+        """Closing ends every process under the shell, one started with the handle removed included, so the guard finds
+        them under the shell rather than by the handle (review, 2026-12-14)."""
+        lost = self.terminal("lost")
+        shell = ["sh", "-c", f"env -u {ORCA_HANDLE_VARIABLE} {shlex.join(ANNOUNCING_PROGRAM)}; true"]
+
+        self.world.show_terminals([terminal_row(lost, self.worktree)])
+        with started_working_process(shell, self.worktree, lost):
+            self.assertEqual(self.world.bash(OTHER, f"orca terminal close --terminal {lost}", self.world.root), ASK)
+
+    def test_a_connected_tab_where_only_a_resident_helper_is_seen_is_asked_about(self) -> None:
+        """macOS hides an Apple-signed shell's terminal handle while it shows a helper's, such as gitstatusd's, so a
+        connected terminal where only a helper is seen has a shell, and maybe programs under it, that cannot be seen,
+        while a disconnected one has no shell to hide (review, 2026-12-14)."""
+        lost = self.terminal("lost")
+        helper = self.world.root / HELPER_PROGRAM_NAME
+        command = f"orca terminal close --terminal {lost}"
+
+        copy_helper_program(helper)
+        with working_process([str(helper), "60"], self.worktree, lost):
+            self.world.show_terminals([terminal_row(lost, self.worktree)])
+            connected = self.world.bash(OTHER, command, self.world.root)
+            self.world.show_terminals([terminal_row(lost, self.worktree, connected=False)])
+            disconnected = self.world.bash(OTHER, command, self.world.root)
+        self.assertEqual((connected, disconnected), (ASK, PASS))
 
     def test_a_terminal_whose_pane_is_gone_while_its_program_runs_is_asked_about(self) -> None:
         """Orca lists a terminal as orphaned when its pane is gone while its process still runs, as after its window
