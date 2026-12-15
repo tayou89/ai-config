@@ -8,7 +8,7 @@ the brief, since the reviewer can read a file only by its path.
 
 The checkpoint review runs without asking (`decisions-and-collaboration` "Independent review"), and
 the app's permission rules allow this one script. The script takes only the brief, the project
-root, and the reviewer, so the allowed command can start nothing but this review: the brief goes
+root, the reviewer, and whether Gemini runs on Carbon, so the allowed command can start nothing but this review: the brief goes
 after `--` for Codex and as the prompt option's value for Gemini, so its text never becomes an
 option, and the answer, log, and Gemini's file list are new files the script creates beside the
 brief, refusing a name that already exists or is a link, so the command cannot overwrite any
@@ -20,7 +20,7 @@ it must be this session's own unused review reservation (`agent-usage/codex-budg
 2026-12-06), and a run that never starts gives it up. `agent-usage/run-codex.py` starts the
 approved non-review runs the same way through this script's functions.
 
-Usage: python3 run-review.py --brief <folder>/review-brief-<topic>.md --root <project root> [--reviewer codex]
+Usage: python3 run-review.py --brief <folder>/review-brief-<topic>.md --root <project root> [--reviewer codex | --carbon]
 The answer goes to <folder>/review-<topic>.md and the reviewer's progress to <folder>/review-<topic>.log.
 """
 
@@ -59,6 +59,7 @@ REVIEW_LABEL = "Review"
 REVIEW_OUTCOME = "the review did not run"
 READ_ONLY = "read-only"
 SEARCH_OPTION = "--search"
+CARBON_OPTION = "--carbon"
 FILE_LIST_SUFFIX = ".files.txt"
 MAXIMUM_READ_FIRST_PATHS = 12
 READ_FIRST_HEADING = re.compile(r"^\s*(#{1,6})\s+\W*(read first\b|먼저 읽을)", re.IGNORECASE)
@@ -223,7 +224,17 @@ def parse_arguments(argv: list[str]) -> argparse.Namespace:
         default=GEMINI_REVIEWER,
         help="Codex runs on the brief's own reservation",
     )
-    return parser.parse_args(argv)
+    parser.add_argument(
+        CARBON_OPTION,
+        action="store_true",
+        help="run Gemini on Carbon instead of Neon, only in the cases the outside-review skill lists",
+    )
+    arguments = parser.parse_args(argv)
+
+    if arguments.carbon and arguments.reviewer != GEMINI_REVIEWER:
+        parser.error(f"{CARBON_OPTION} chooses a Gemini model, so it cannot go with --reviewer {CODEX_REVIEWER}")
+    else:
+        return arguments
 
 
 def run_codex(command: list[str], answer: TextIO, log: TextIO) -> int:
@@ -300,13 +311,13 @@ def give_up(identifier: str) -> None:
         print(f"Warning: {refusal}; its share stays held until it expires.", file=sys.stderr)
 
 
-def run_review(brief: Path, root: Path, reviewer: str = GEMINI_REVIEWER) -> int:
+def run_review(brief: Path, root: Path, reviewer: str = GEMINI_REVIEWER, gemini_model: str = gemini.MODEL) -> int:
     brief_text = brief.read_text(encoding=ENCODING)
 
     check_brief_text(brief_text)
     check_reading_list(brief_text)
     if reviewer == GEMINI_REVIEWER:
-        return run_gemini_review(brief, brief_text, Path(os.path.abspath(root)))
+        return run_gemini_review(brief, brief_text, Path(os.path.abspath(root)), gemini_model)
     else:
         return run_codex_review(brief, brief_text, root)
 
@@ -318,19 +329,19 @@ def run_codex_review(brief: Path, brief_text: str, root: Path) -> int:
     return run_on_reservation(brief_text, REVIEW_KIND, files, lambda _: command)
 
 
-def run_gemini_review(brief: Path, brief_text: str, root: Path) -> int:
+def run_gemini_review(brief: Path, brief_text: str, root: Path, model: str) -> int:
     """Gemini keeps no reservation: it runs only reviews, so one of this computer's review slots, its remaining share,
     and its read-only agent are checked before each start, and nothing is written when a check or the size of the
     command refuses; the slot stays held until the run ends."""
     slot = gemini.take_review_slot(Path.home(), topic_of(brief))
 
     try:
-        return _run_gemini_review_in_slot(brief, brief_text, root, slot)
+        return _run_gemini_review_in_slot(brief, brief_text, root, slot, model)
     finally:
         slot.close()
 
 
-def _run_gemini_review_in_slot(brief: Path, brief_text: str, root: Path, slot: gemini.ReviewSlot) -> int:
+def _run_gemini_review_in_slot(brief: Path, brief_text: str, root: Path, slot: gemini.ReviewSlot, model: str) -> int:
     folder = Path(os.path.abspath(brief.parent))
     file_list = folder / f"{ANSWER_PREFIX}{topic_of(brief)}{FILE_LIST_SUFFIX}"
     prompt = _add_reading_note(brief_text, root, file_list)
@@ -340,7 +351,7 @@ def _run_gemini_review_in_slot(brief: Path, brief_text: str, root: Path, slot: g
     gemini.check_limits(gemini.read_limits(), len(slot.others))
     scanned = [root, folder, *gemini.list_brief_folders(brief_text)]
     settings = gemini.build_settings(gemini.list_denied_paths(scanned))
-    command = gemini.build_command(prompt, [root.resolve(), folder.resolve()], settings)
+    command = gemini.build_command(prompt, [root.resolve(), folder.resolve()], settings, model)
 
     gemini.check_argument_size(settings, "list of refused paths")
     files = RunFiles(folder, answer_name(brief), log_name(brief), REVIEW_LABEL)
@@ -592,7 +603,9 @@ def main(argv: list[str]) -> int:
     signal.signal(signal.SIGTERM, _stop_on_termination)
     try:
         check_arguments(arguments.brief, arguments.root)
-        return run_review(arguments.brief, arguments.root, arguments.reviewer)
+        gemini_model = gemini.CARBON_MODEL if arguments.carbon else gemini.MODEL
+
+        return run_review(arguments.brief, arguments.root, arguments.reviewer, gemini_model)
     except (budget.RunRefusal, gemini.GeminiRefusal, OSError, ValueError) as error:
         print(f"run-review: {describe_failure(error, REVIEW_OUTCOME)}", file=sys.stderr)
         return REFUSED_EXIT
