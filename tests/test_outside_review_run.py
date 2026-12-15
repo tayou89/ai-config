@@ -355,6 +355,14 @@ class RunTest(unittest.TestCase):
         with redirect_stderr(io.StringIO()), self.assertRaises(SystemExit):
             runner.main(["--brief", str(self.brief), "--root", str(self.folder), "--sandbox", "danger-full-access"])
 
+    def test_carbon_with_codex_is_refused(self) -> None:
+        errors = io.StringIO()
+
+        with redirect_stderr(errors), self.assertRaises(SystemExit) as exited:
+            runner.main(["--brief", str(self.brief), "--root", str(self.folder), "--reviewer", "codex", "--carbon"])
+        self.assertEqual(exited.exception.code, runner.REFUSED_EXIT)
+        self.assertIn("cannot go with --reviewer codex", errors.getvalue())
+
 
 if __name__ == "__main__":
     unittest.main()

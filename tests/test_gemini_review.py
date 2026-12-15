@@ -129,8 +129,8 @@ class LimitsScriptTest(unittest.TestCase):
             json.loads(printed),
             {
                 "known": False,
-                "model": gemini.MODEL_NAME,
-                "effort": gemini.EFFORT,
+                "model": "gemini-4-neon",
+                "effort": "xhigh",
                 "running_reviews": 0,
                 "running": [],
                 "five_hour_floor": 10,
@@ -628,6 +628,20 @@ class GeminiRunTest(unittest.TestCase):
         self.assertEqual(returncode, runner.FAILED_REVIEW_EXIT)
         self.assertIn("partial stream", self.log.read_text(encoding="utf-8"))
         self.assertIn("partial errors", self.log.read_text(encoding="utf-8"))
+
+    def test_a_run_starts_neon_at_its_deepest_level_by_default(self) -> None:
+        returncode, _ = self.run_main()
+        command = self.calls[-1][0]
+
+        self.assertEqual(returncode, 0)
+        self.assertEqual(command[command.index("--model") + 1], "gemini-4-neon-xhigh")
+
+    def test_carbon_runs_only_when_asked(self) -> None:
+        returncode, _ = self.run_main("--reviewer", "gemini", "--carbon")
+        command = self.calls[-1][0]
+
+        self.assertEqual(returncode, 0)
+        self.assertEqual(command[command.index("--model") + 1], "gemini-4-carbon-high")
 
     def test_the_run_holds_the_slot_lock_too(self) -> None:
         self.run_main()

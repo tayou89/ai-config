@@ -40,10 +40,15 @@ from secret_paths import (
 )
 
 PROGRAM = "agy"
-# Antigravity names a model with its thinking level, as `agy models` lists them (2026-12-11).
-MODEL_NAME = "gemini-4-carbon"
-EFFORT = "high"
+# Antigravity names a model with its thinking level, as `agy models` lists them (2026-12-11); each pair below is that
+# model's deepest level there (2026-12-15). Reviews run on Neon to save the share (decision 2026-12-15), and on Carbon,
+# which found the rule cross-checks Neon missed in the 12-14 comparison, only in the cases the outside-review skill lists.
+MODEL_NAME = "gemini-4-neon"
+EFFORT = "xhigh"
 MODEL = f"{MODEL_NAME}-{EFFORT}"
+CARBON_MODEL_NAME = "gemini-4-carbon"
+CARBON_EFFORT = "high"
+CARBON_MODEL = f"{CARBON_MODEL_NAME}-{CARBON_EFFORT}"
 AGENT = "outside-reviewer"
 AGENT_FILE = Path(".gemini") / "config" / "agents" / f"{AGENT}.md"
 AGENT_TOOLS_LINE = "tools:"
@@ -138,14 +143,14 @@ class GeminiRefusal(Exception):
     """A reason the review does not start on Gemini, worded for the user, with the step to take instead."""
 
 
-def build_command(prompt: str, folders: Iterable[Path], settings: str) -> list[str]:
+def build_command(prompt: str, folders: Iterable[Path], settings: str, model: str = MODEL) -> list[str]:
     """The prompt is one argument, and the prompt flag takes it as its value, so its text is never an option."""
     command = [
         PROGRAM,
         "--agent",
         AGENT,
         "--model",
-        MODEL,
+        model,
         "--sandbox",
         "--output-format",
         "stream-json",
