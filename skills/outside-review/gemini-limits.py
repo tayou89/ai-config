@@ -4,7 +4,7 @@ band reads `gemini_review` itself.
 
 Usage: python3 gemini-limits.py [--running-only]
 Prints {"known": true, "five_hour_percent": 84, "five_hour_reset": "<ISO time>", "weekly_percent": 98,
-"weekly_reset": "<ISO time>", "model": "gemini-4-carbon", "effort": "high", "running_reviews": 1, "running":
+"weekly_reset": "<ISO time>", "model": "gemini-4-neon", "effort": "xhigh", "running_reviews": 1, "running":
 ["<topic> since <time>"], "five_hour_floor": 20, "weekly_floor": 4}, where the floors are the shares a new start needs
 with those reviews running, or "known": false with the rest when `agy usage` cannot be read (not installed or not
 signed in). --running-only prints the model and running reviews without asking `agy usage`, for a wait loop.
