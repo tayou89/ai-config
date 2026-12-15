@@ -82,6 +82,24 @@ class RestingProcessTest(unittest.TestCase):
         self.assertEqual(table.list_busy([20, 21, 30, 31]), {20, 21, 30, 31})
         self.assertEqual(table.list_busy([40, 41, 42]), {40, 41})
 
+    def test_a_terminal_whose_seen_processes_are_only_helpers_has_a_program_besides(self) -> None:
+        """macOS hides an Apple-signed shell's terminal handle from `ps -E` but shows gitstatusd's, so helpers seen
+        alone stand for a shell that cannot be seen (review, 2026-12-14)."""
+        parents = {10: 1, 11: 10, 12: 10, 20: 1}
+        programs = {
+            10: "-/bin/zsh",
+            11: "/Users/user/.cache/gitstatus/gitstatusd-darwin-arm64",
+            12: "/usr/bin/git",
+            20: "bash",
+        }
+        commands = {12: "/usr/bin/git fsmonitor--daemon run --detach"}
+        table = integration_commands.ProcessTable(parents, programs, commands)
+
+        self.assertFalse(table.has_non_helper([11, 12]))
+        self.assertFalse(table.has_non_helper([99]))
+        self.assertTrue(table.has_non_helper([10, 11]))
+        self.assertTrue(table.has_non_helper([20]))
+
 
 class WritesNoFolderTest(unittest.TestCase):
     def test_message_terminal_and_listing_calls_write_no_folder(self) -> None:

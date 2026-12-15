@@ -11,6 +11,7 @@ import sys
 import unittest
 from pathlib import Path
 
+from owner_world import UNKNOWN_ID_START, WHOLE_ID_SESSION, write_transcript
 from test_shell_guard import (
     ASK,
     COMMIT_WRAPPER,
@@ -49,6 +50,7 @@ HOOK_NOTES_FILE = "notes.md"
 HOOK_LISTING_FILE = "pending-listing.txt"
 COMMIT_HOOK_TOOL = "commit hook"
 COMMIT_HOOK_PENDING_PREFIX = "commit-hooks-"
+HANDED_FILE = "handed.ts"
 
 
 def rewrite(text: str) -> str:
@@ -198,6 +200,22 @@ class TakeoverTest(unittest.TestCase):
         self.assertEqual(result.returncode, ADOPT_FAILED_EXIT, result.stdout + result.stderr)
         self.assertFalse(adoptions.exists())
 
+    def test_adopt_refuses_the_start_of_an_id_that_names_no_session(self) -> None:
+        self.fixture.write(OWN_SESSION, LOG_FILE, MINE_1)
+        result = self.fixture.adopt(OWN_SESSION, UNKNOWN_ID_START, LOG_FILE)
+
+        self.assertEqual(result.returncode, ADOPT_FAILED_EXIT, result.stdout + result.stderr)
+        self.assertIn("no session on this computer", result.stderr)
+
+    def test_adopt_takes_the_start_of_an_id_that_names_one_session(self) -> None:
+        """A handover may name the sender by the start of its id, as the folder owner tool takes it (2026-12-14)."""
+        write_transcript(self.fixture.config_directory, WHOLE_ID_SESSION.cli)
+        self.fixture.create_file(WHOLE_ID_SESSION.cli, HANDED_FILE, HANDED_TEXT)
+        result = self.fixture.adopt(OWN_SESSION, WHOLE_ID_SESSION.cli[:8].upper(), HANDED_FILE)
+
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertIn(WHOLE_ID_SESSION.cli, result.stdout)
+
     def test_adopt_takes_an_app_session_id(self) -> None:
         self.fixture.write(OWN_SESSION, LOG_FILE, MINE_1)
         self.fixture.add_app_record(OTHER_SESSION, is_archived=True)
@@ -271,6 +289,15 @@ class TakeoverQuestionTest(unittest.TestCase):
         self.assertEqual(decision["permissionDecision"], ASK, result.stderr)
         self.assertIn(SESSION_TITLE, decision["permissionDecisionReason"])
         self.assertIn(OPEN_STATE_TEXT, decision["permissionDecisionReason"])
+
+    def test_takeover_named_by_the_start_of_an_archived_sessions_id_runs_without_asking(self) -> None:
+        """The shell guard reads the sender's state by the whole id the start names, as the takeover itself records
+        (review, 2026-12-14)."""
+        write_transcript(self.fixture.config_directory, WHOLE_ID_SESSION.cli)
+        self.fixture.add_app_record(WHOLE_ID_SESSION.cli, is_archived=True)
+        result = self.fixture.run_home_guard(OWN_SESSION, self.command.replace(APP_SESSION, WHOLE_ID_SESSION.cli[:8]))
+
+        self.assertEqual(result.stdout, "", result.stderr)
 
     def test_takeover_from_a_session_with_no_app_record_is_asked(self) -> None:
         result = self.fixture.run_home_guard(OWN_SESSION, self.command)
