@@ -13,6 +13,7 @@ import contextlib
 import functools
 import json
 import os
+import signal
 import subprocess
 import sys
 from collections.abc import Callable, Iterator
@@ -149,6 +150,29 @@ def terminal_row(
 def working_process(argv: list[str], folder: Path, handle: str | None = None) -> Iterator[subprocess.Popen[bytes]]:
     """A program working in the folder for the length of the block, as a dev server, a session, or a shell would; with
     a handle, it runs in that Orca terminal, as every program a terminal starts holds its handle."""
+    with _run_working_process(argv, folder, handle, subprocess.DEVNULL) as process:
+        yield process
+
+
+@contextlib.contextmanager
+def started_working_process(
+    argv: list[str], folder: Path, handle: str | None = None
+) -> Iterator[subprocess.Popen[bytes]]:
+    """A working program that writes a line once what it starts runs, as a shell whose child says so: the block begins
+    after that line, so the guard never reads the shell before its child exists (review, 2026-12-14)."""
+    with _run_working_process(argv, folder, handle, subprocess.PIPE) as process:
+        process.stdout.readline()
+        yield process
+
+
+@contextlib.contextmanager
+def _run_working_process(
+    argv: list[str], folder: Path, handle: str | None, output: int
+) -> Iterator[subprocess.Popen[bytes]]:
+    """The program runs in a process group of its own, so ending the group at the end of the block also ends what it
+    started, such as a shell's child, which killing the program alone would leave running (review, 2026-12-14). macOS
+    answers a group whose programs have all ended with a permission error rather than "no such process" (Mac run,
+    2026-12-14), so both mean nothing is left to end."""
     environment = {name: value for name, value in os.environ.items() if name != ORCA_HANDLE_VARIABLE}
 
     if handle is not None:
@@ -158,17 +182,20 @@ def working_process(argv: list[str], folder: Path, handle: str | None = None) ->
         cwd=folder,
         env=environment,
         stdin=subprocess.PIPE,
-        stdout=subprocess.DEVNULL,
+        stdout=output,
         stderr=subprocess.DEVNULL,
+        start_new_session=True,
     )
 
     try:
         yield process
     finally:
-        process.kill()
+        with contextlib.suppress(ProcessLookupError, PermissionError):
+            os.killpg(process.pid, signal.SIGKILL)
         process.wait()
-        if process.stdin is not None:
-            process.stdin.close()
+        for stream in (process.stdin, process.stdout):
+            if stream is not None:
+                stream.close()
 
 
 def ended_process_start() -> str:
@@ -194,6 +221,23 @@ OTHER = Session("local_other0002", "cli-other-0002", "다른 세션")
 THIRD = Session("local_third0003", "cli-third-0003", "세 번째 세션")
 FOURTH = Session("local_fourth004", "cli-fourth-004", "네 번째 세션")
 TERMINAL = Session(None, "cli-terminal-0005", "")
+# A terminal session whose id has the shape of Claude Code's, which a handover may name by its first characters.
+WHOLE_ID_SESSION = Session(None, "5e1c0a9b-2d4f-4b6a-8c3e-7f9a1b2c3d4e", "")
+TRANSCRIPT_FOLDER = Path("projects") / "world"
+UNKNOWN_ID_START = "0f0f0f0f"
+
+
+def write_transcript(config_directory: Path, session_id: str, text: str = "") -> None:
+    """A transcript holding `text`, empty by default, as Claude Code keeps one for each conversation on this computer."""
+    path = config_directory / TRANSCRIPT_FOLDER / f"{session_id}.jsonl"
+
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(text, encoding=ENCODING)
+
+
+def make_twin_session_id(start: str) -> str:
+    """A whole id that begins with `start`, another session's first eight characters, so the two share that start."""
+    return f"{start}-0000-4000-8000-000000000000"
 
 
 class OwnerWorld:
@@ -325,10 +369,11 @@ class OwnerWorld:
         """A transcript whose first prompt is a brief that names the session that started this one."""
         text = f"{STARTER_LINE.format(session=starter.cli)}\nbrief"
         entry = {"type": "user", "message": {"role": "user", "content": text}}
-        path = self.config_directory / "projects" / "world" / f"{session.cli}.jsonl"
 
-        path.parent.mkdir(parents=True, exist_ok=True)
-        path.write_text(json.dumps(entry) + "\n", encoding=ENCODING)
+        write_transcript(self.config_directory, session.cli, json.dumps(entry) + "\n")
+
+    def write_transcript(self, session_id: str) -> None:
+        write_transcript(self.config_directory, session_id)
 
     def environment(self, session: Session | None) -> dict[str, str]:
         removed = (HOST_SESSION_VARIABLE, CLI_SESSION_VARIABLE, INDEX_VARIABLE, ORCA_HANDLE_VARIABLE)

@@ -21,9 +21,12 @@ from owner_world import (
     PS_START,
     TERMINAL,
     THIRD,
+    UNKNOWN_ID_START,
+    WHOLE_ID_SESSION,
     OwnerWorld,
     Session,
     ended_process_start,
+    make_twin_session_id,
 )
 from workflow_world import ENCODING, SCRIPTS_DIRECTORY, load_script
 
@@ -599,6 +602,76 @@ class FolderOwnerCommandTest(unittest.TestCase):
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertEqual(self.world.read_owner_cli(self.worktree), OTHER.cli)
         self.assertEqual(self.world.read_owner(self.worktree)["method"], "handed-over")
+
+    def test_the_start_of_an_id_hands_the_folder_to_the_one_session_it_names(self) -> None:
+        """A handover that names a session by the start of its id records the whole id (2026-12-14: a recorded start
+        matched no session, so the receiver could not clean up its own folder)."""
+        start = WHOLE_ID_SESSION.cli[:8]
+
+        self.world.write_owner(self.worktree, OWNER)
+        self.world.write_transcript(WHOLE_ID_SESSION.cli)
+        handed = self.world.run_folder_owner(OWNER, self.worktree, "hand-over", "--to", start)
+
+        self.assertEqual(handed.returncode, 0, handed.stderr)
+        self.assertEqual(self.world.read_owner_cli(self.worktree), WHOLE_ID_SESSION.cli)
+
+    def test_the_start_of_an_id_that_names_no_session_or_several_is_refused(self) -> None:
+        start = WHOLE_ID_SESSION.cli[:8]
+
+        self.world.write_owner(self.worktree, OWNER)
+        self.world.write_transcript(WHOLE_ID_SESSION.cli)
+        self.world.write_transcript(make_twin_session_id(start))
+        for named in (start, UNKNOWN_ID_START, start[:4]):
+            with self.subTest(named=named):
+                result = self.world.run_folder_owner(OWNER, self.worktree, "hand-over", "--to", named)
+
+                self.assertNotEqual(result.returncode, 0)
+                self.assertEqual(self.world.read_owner_cli(self.worktree), OWNER.cli)
+
+    def test_an_id_in_capitals_is_recorded_as_claude_code_writes_it_and_text_that_is_no_id_is_refused(self) -> None:
+        """Text in a shape no session id takes, such as an Orca terminal handle or a session's title, is refused, so a
+        handover never leaves a record no session matches (review, 2026-12-14)."""
+        start = WHOLE_ID_SESSION.cli[:8]
+
+        self.world.write_owner(self.worktree, OWNER)
+        self.world.write_transcript(WHOLE_ID_SESSION.cli)
+        for named in (
+            "term_5e1c0a9b",
+            WHOLE_ID_SESSION.cli.replace("-", ""),
+            f" {start}",
+            f"{start} ",
+            "dev tab",
+            f"dev tab ({start})",
+            f"{start}…",
+        ):
+            with self.subTest(named=named):
+                result = self.world.run_folder_owner(OWNER, self.worktree, "hand-over", "--to", named)
+
+                self.assertNotEqual(result.returncode, 0)
+                self.assertEqual(self.world.read_owner_cli(self.worktree), OWNER.cli)
+        handed = self.world.run_folder_owner(OWNER, self.worktree, "hand-over", "--to", WHOLE_ID_SESSION.cli.upper())
+
+        self.assertEqual(handed.returncode, 0, handed.stderr)
+        self.assertEqual(self.world.read_owner_cli(self.worktree), WHOLE_ID_SESSION.cli)
+
+    def test_take_names_the_owner_by_the_start_of_its_id(self) -> None:
+        self.world.write_owner(self.worktree, WHOLE_ID_SESSION)
+        self.world.write_transcript(WHOLE_ID_SESSION.cli)
+        taken = self.world.run_folder_owner(THIRD, self.worktree, "take", "--from", WHOLE_ID_SESSION.cli[:8])
+
+        self.assertEqual(taken.returncode, 0, taken.stderr)
+        self.assertEqual(self.world.read_owner_cli(self.worktree), THIRD.cli)
+
+    def test_a_record_holding_the_start_of_an_id_belongs_to_the_session_it_names(self) -> None:
+        """A record written before 2026-12-14 may hold only the first characters of the owner's id."""
+        self.world.write_transcript(WHOLE_ID_SESSION.cli)
+        self.world.write_owner(self.worktree, Session(None, WHOLE_ID_SESSION.cli[:8], ""))
+        claimed = self.world.run_folder_owner(WHOLE_ID_SESSION, self.worktree, "claim")
+        shown = self.world.run_folder_owner(OTHER, self.worktree, "show")
+
+        self.assertEqual(claimed.returncode, 0, claimed.stderr)
+        self.assertIn("already this session's", claimed.stdout)
+        self.assertIn(WHOLE_ID_SESSION.cli, shown.stdout)
 
     def test_only_the_owner_hands_over(self) -> None:
         self.world.write_owner(self.worktree, OWNER)

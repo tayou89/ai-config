@@ -53,6 +53,9 @@ from session_lineage import (
     APP_SESSION_PREFIX,
     CLI_SESSION_VARIABLE,
     HOST_SESSION_VARIABLE,
+    SessionIdError,
+    complete_recorded_session_id,
+    complete_session_id,
     find_session_record,
     is_archived,
     read_app_session_id,
@@ -938,8 +941,10 @@ def _parse_owner(text: str, path: Path) -> FolderOwner:
 def _parse_identity(data: dict[str, Any]) -> SessionIdentity:
     process = data.get(_PROCESS_KEY)
     mark = ProcessMark(int(process[_PID_KEY]), str(process[_STARTED_KEY])) if process is not None else None
+    cli_session_id = data.get(_CLI_SESSION_KEY) or None
+    completed = complete_recorded_session_id(cli_session_id) if cli_session_id else None
 
-    return SessionIdentity(data.get(_APP_SESSION_KEY) or None, data.get(_CLI_SESSION_KEY) or None, mark)
+    return SessionIdentity(data.get(_APP_SESSION_KEY) or None, completed, mark)
 
 
 def _parse_gap(line: str) -> GuardGap:
@@ -1136,13 +1141,16 @@ def _parse_process_row(result: subprocess.CompletedProcess[str]) -> _ProcessRow 
 
 
 def _resolve_session(text: str) -> SessionIdentity:
-    """A session named by its app id (`local_…`) or its Claude Code id, with the other id from the app's record."""
-    record = find_session_record(text)
+    """A session named by its app id (`local_…`), its Claude Code id, or enough of that id to name one session here,
+    with the other id from the app's record, so the record keeps a whole id rather than its start. Raises
+    SessionIdError for a text that names no session here or several, or has a shape no session id takes."""
+    whole = complete_session_id(text)
+    record = find_session_record(whole)
 
-    if text.startswith(APP_SESSION_PREFIX):
-        return SessionIdentity(text, read_cli_session_id(record) if record else None, None)
+    if whole.startswith(APP_SESSION_PREFIX):
+        return SessionIdentity(whole, read_cli_session_id(record) if record else None, None)
     else:
-        return SessionIdentity(read_app_session_id(record) if record else None, text, None)
+        return SessionIdentity(read_app_session_id(record) if record else None, whole, None)
 
 
 def _parse_command_line(arguments: Sequence[str], exit_on_error: bool = True) -> argparse.Namespace:
@@ -1253,7 +1261,7 @@ def main(arguments: Sequence[str]) -> int:
     """Run one command; argparse itself exits with status 2 on a command line it does not take."""
     try:
         return _run_command(_parse_command_line(arguments))
-    except (_OwnerCommandError, OwnerFileError, OwnerBusyError, GitReadError, OSError) as error:
+    except (_OwnerCommandError, OwnerFileError, OwnerBusyError, GitReadError, SessionIdError, OSError) as error:
         print(f"FAIL: {error}", file=sys.stderr)
         return _EXIT_FAILED
 

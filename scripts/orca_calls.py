@@ -19,6 +19,7 @@ from pathlib import Path
 from typing import Any
 
 from integration_commands import read_process_variable
+from session_lineage import CLAUDE_SESSION_ID_PATTERN
 from shell_command import (
     LONG_OPTION_PREFIX,
     OPTION_PREFIX,
@@ -297,7 +298,6 @@ _CLAUDE_RESUME_OPTIONS = frozenset({_CLAUDE_SHORT_RESUME_OPTION, _CLAUDE_LONG_RE
 _CLAUDE_PLUGIN_OPTION = "--plugin-dir"
 _CLAUDE_VALUE_OPTIONS = frozenset({"--effort", "--model"})
 _CLAUDE_SWITCHES = frozenset({"--dangerously-skip-permissions", "--verbose"})
-_CLAUDE_SESSION_ID_PATTERN = re.compile(r"[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}", re.IGNORECASE)
 _CLAUDE_COMMAND_WORD_PATTERN = re.compile(r"[A-Za-z0-9_-]+")
 _OPTION_VALUE_SEPARATOR = "="
 _DYNAMIC_WORKSPACE_ERROR = "the workspace is named by a word known only when the line runs"
@@ -615,7 +615,7 @@ def _is_session_resume(reading: _ClaudeReading) -> bool:
     2026-12-06). It has at most one prompt, and that prompt is not a bare word, since Claude Code runs one of its own
     commands, such as `attach`, for a bare word in that place. Its plugins, if any, are those Orca gives its tabs."""
     values = reading.resume_values
-    names_session = len(values) == 1 and bool(_CLAUDE_SESSION_ID_PATTERN.fullmatch(values[0]))
+    names_session = len(values) == 1 and bool(CLAUDE_SESSION_ID_PATTERN.fullmatch(values[0]))
     has_plain_prompt = len(reading.prompts) <= 1 and not any(
         _CLAUDE_COMMAND_WORD_PATTERN.fullmatch(prompt) for prompt in reading.prompts
     )

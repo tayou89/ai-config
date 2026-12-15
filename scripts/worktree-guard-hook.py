@@ -122,7 +122,7 @@ from folder_owner import (
 )
 from harmless_calls import is_cache_trashing
 from hook_failure import DECISION_KEY, OUTPUT_KEY, Decision, FailurePolicy, run_hook
-from integration_commands import CommandError, ProcessTable, list_worktree_users, read_process_table
+from integration_commands import CommandError, ProcessTable, read_process_table
 from orca_calls import (
     OrcaLookupError,
     OrcaTerminal,
@@ -699,9 +699,9 @@ def _judge_call(call: CommandCall, identity: _IdentityReader) -> _Verdict:
 
 def _judge_terminal_stops(call: CommandCall, identity: _IdentityReader) -> _Verdict:
     """Closing or stopping terminals writes no file but ends what runs in them, so the user is asked when Orca lists a
-    terminal the call would end, other than the caller's own terminal and those in its own task worktree, in which,
-    or in whose folder, a process is at work besides idle shells, or whose processes cannot be seen; the user is asked
-    too when the terminals or processes cannot be listed (reviews, 2026-12-07). Orca's list covers a terminal named by
+    terminal the call would end, other than the caller's own terminal and those in its own task worktree, in which a
+    process is at work besides idle shells, or whose processes cannot be seen; the user is asked too when the
+    terminals or processes cannot be listed (reviews, 2026-12-07). Orca's list covers a terminal named by
     its handle and every workspace selector, which the folder's owner record did not, and sees the dev servers and
     shells that no owner record names."""
     if stops_terminals(call):
@@ -770,46 +770,49 @@ def _judge_running_conversation(
 
 @dataclass(frozen=True)
 class _TerminalWork:
-    """What runs where, read once for the terminals a call would close: the processes in each terminal, those
-    working in each folder, and the processes of the caller's children waiting between turns, which do not count."""
+    """What runs where, read once for the terminals a call would close: the processes in each terminal and those of
+    the caller's children waiting between turns, which do not count. Closing a terminal ends only the processes under
+    its shell, since Orca's terminal host lists the shell's descendants from the process table, signals them, and then
+    kills the shell (orcad 0.1.0 `tl`, `Pu`, and `ai`, read 2026-12-14), and the hangup of its closed pty reaches only
+    programs attached to that terminal, so a program another terminal or no terminal runs in its folder keeps running
+    and does not count (2026-12-14: closing tabs whose session had ended asked twice, and each dialog stopped a master
+    for two hours, because the folder's dev server and four other sessions worked in that folder)."""
 
     processes: ProcessTable
     in_terminals: dict[str, set[int]]
-    in_folders: dict[Path, set[int]]
     waiting: set[int]
 
     def is_busy(self, terminal: OrcaTerminal) -> bool:
         """A terminal on another computer, one in no known folder, and one Orca holds a process for while no process
-        holds its handle, as when Orca gave the terminal a new handle, cannot be seen, so they count as busy."""
+        but a resident helper holds its handle, as when Orca gave the terminal a new handle or macOS hides its shell's,
+        cannot be seen, so they count as busy."""
         inside = self.in_terminals.get(terminal.handle, set())
-        in_folder = self.in_folders.get(terminal.folder, set()) if terminal.folder is not None else set()
-        is_unseen = terminal.is_remote or terminal.folder is None or (terminal.is_connected and not inside)
+        is_hidden = terminal.is_connected and not self.processes.has_non_helper(inside)
+        is_unseen = terminal.is_remote or terminal.folder is None or is_hidden
 
-        return is_unseen or bool(self.processes.list_busy(inside | in_folder) - self.waiting)
+        return is_unseen or bool(self.processes.list_busy(inside) - self.waiting)
 
 
 def _list_busy_terminals(call: CommandCall, identity: _IdentityReader) -> list[OrcaTerminal]:
     """The listed terminals outside the caller's own task worktree whose closing would stop something: a process at
-    work besides idle shells among those holding the terminal's handle and those under them, wherever they work, or
-    among those working in its folder (review, 2026-12-07: a program outside the folder was missed). A session the
+    work besides idle shells among those holding the terminal's handle and those under them, wherever they work
+    (review, 2026-12-07: a program outside the folder was missed). A session the
     caller started, as the first line of its brief names its starter, that waits for its next message is the
     caller's to close: its Claude Code process and those above it, such as its shell, do not count, but programs it
-    started still do, such as a dev server or a test run it left in the background (review, 2026-12-07). The folders'
-    users and the terminals' holders are read before the process table, so that one starting between the readings is
-    still in the table (review, 2026-12-08)."""
+    started still do, such as a dev server or a test run it left in the background (review, 2026-12-07). The
+    terminals' holders are read before the process table, so that one starting between the readings is still in the
+    table (review, 2026-12-08)."""
     terminals = list_stopped_terminals(call)
     current = _require_identity(identity)
     folders = {terminal.folder for terminal in terminals if terminal.folder is not None}
     accesses = {folder: _list_folder_accesses(folder, current) for folder in folders}
     own = {folder for folder, found in accesses.items() if _is_own_folder(found)}
     judged = [terminal for terminal in terminals if terminal.folder not in own]
-    users = {folder: set(list_worktree_users(folder)) for folder in folders - own}
     holders = list_terminal_holders([terminal.handle for terminal in judged])
     processes = read_process_table()
     work = _TerminalWork(
         processes,
         {handle: processes.list_tree(found) for handle, found in holders.items()},
-        users,
         {pid for found in accesses.values() for pid in _list_waiting_children(found, current, processes)},
     )
 
