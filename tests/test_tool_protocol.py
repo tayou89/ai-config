@@ -33,7 +33,9 @@ from unittest import mock
 REPOSITORY_ROOT = Path(__file__).resolve().parent.parent
 SCRIPTS_DIRECTORY = REPOSITORY_ROOT / "scripts"
 SETTINGS_FILE = REPOSITORY_ROOT / "settings.json"
-SCRIPT_COMMAND = re.compile(r'^python3 "\$HOME/\.claude/scripts/([a-z_-]+\.py)"$')
+SCRIPT_COMMAND = re.compile(
+    r'^python3 -S "\$HOME/\.claude/scripts/hook-runner\.py" "\$HOME/\.claude/scripts/([a-z_-]+\.py)"$',
+)
 # Registered commands that run no hook script of this repository: the configuration pull and the compaction text.
 OTHER_COMMAND_STARTS = ("python3 -c ", "cat ")
 UNKNOWN_TOOL = "other-tool"

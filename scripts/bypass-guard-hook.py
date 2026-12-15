@@ -1571,6 +1571,7 @@ _SAFETY_SCRIPTS = frozenset(
         "folder_owner",
         "harmless_calls",
         "hook_failure",
+        "hook-runner",
         "install",
         "integration_commands",
         "integration_lock",
