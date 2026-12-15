@@ -3,7 +3,7 @@
 
 Usage:
   past-answers.py find <words> [--limit N]
-  past-answers.py add --target T --answer A --relation R --scope S --source SOURCE [--conditions C]
+  past-answers.py add --target T --answer A --relation R --scope S --source SOURCE [--conditions C] [--reading R]
   past-answers.py export
 
 The question log, every notes index's table rows, and memory are searched by
@@ -43,6 +43,7 @@ def main(arguments: list[str]) -> int:
             parsed.scope,
             parsed.source,
             parsed.conditions,
+            parsed.reading,
         )
 
         return _report_added(failure)
@@ -105,7 +106,8 @@ def _make_parser() -> argparse.ArgumentParser:
         required=True,
         help="session or transcript and line where the user answered",
     )
-    adder.add_argument("--conditions", default="")
+    adder.add_argument("--conditions", default="", help="only limits the user stated")
+    adder.add_argument("--reading", default="", help="your own narrower reading of the answer, shown apart from it")
     return parser
 
 

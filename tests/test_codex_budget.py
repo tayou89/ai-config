@@ -435,6 +435,15 @@ class LimitsTest(unittest.TestCase):
         self.assertEqual(code, budget.EXIT_UNREADABLE)
         self.assertEqual(json.loads(output.getvalue()), {"error": "down"})
 
+    def test_a_free_plan_is_refused_with_or_without_a_weekly_window(self) -> None:
+        window = {"seven_day": 0, "seven_day_resets": "2026-12-18T09:00+09:00"}
+
+        for plan in ("free", "Free", "free_workspace"):
+            with self.subTest(plan=plan):
+                self.assertEqual(budget.parse_codex_limits({"plan": plan, **window}).error, budget._NO_SUBSCRIPTION)
+                self.assertEqual(budget.parse_codex_limits({"plan": plan}).error, budget._NO_SUBSCRIPTION)
+        self.assertEqual(budget.parse_codex_limits({"plan": "plus", **window}).error, "")
+
     def test_codex_errors_are_reported(self) -> None:
         self.assertTrue(budget.parse_codex_limits({"error": "down"}).error)
         self.assertTrue(budget.parse_codex_limits({"plan": "prolite"}).error)
@@ -455,6 +464,22 @@ class LimitsTest(unittest.TestCase):
                 stale = budget.read_claude_limits(None, None, measured + timedelta(hours=2))
         self.assertEqual(fresh.percent, 30.0)
         self.assertIsNone(stale.percent)
+
+    def test_claude_cache_stamped_far_ahead_of_now_is_unknown(self) -> None:
+        with tempfile.TemporaryDirectory() as folder:
+            cache = Path(folder) / "claude-limits.json"
+            now = moment(17, 9)
+            entry = {"kind": "seven_day", "percentUsed": 30, "resetsAt": "2026-11-22T20:00:00Z"}
+
+            with mock.patch.object(budget, "CLAUDE_LIMITS", cache):
+                ahead = (now + timedelta(minutes=1)).timestamp() * 1000
+                cache.write_text(json.dumps({"at": ahead, "limits": [entry]}), encoding="utf-8")
+                slightly_ahead = budget.read_claude_limits(None, None, now)
+                ahead = (now + timedelta(minutes=31)).timestamp() * 1000
+                cache.write_text(json.dumps({"at": ahead, "limits": [entry]}), encoding="utf-8")
+                far_ahead = budget.read_claude_limits(None, None, now)
+        self.assertEqual(slightly_ahead.percent, 30.0)
+        self.assertIsNone(far_ahead.percent)
 
 
 class LedgerCase(unittest.TestCase):

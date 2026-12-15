@@ -243,6 +243,54 @@ MOTION_FILE_CASES = (
     ("Write", {"file_path": "/a/a.md", "content": "전환은 1초안으로 끝내세요."}, MOTION_SKILLS),
     ("Write", {"file_path": "/a/a.md", "content": "전환은 1초대로 줄이세요."}, MOTION_SKILLS),
     ("Write", {"file_path": "/a/a.md", "content": "전환은 ease로 한다."}, MOTION_SKILLS),
+    ("Write", {"file_path": "/a/tokens.yaml", "content": "motion:\n  fast: 150ms\n"}, MOTION_SKILLS),
+    ("Write", {"file_path": "/a/tokens.toml", "content": '[motion.speed]\nfast = "150ms"\n'}, MOTION_SKILLS),
+    (
+        "Write",
+        {
+            "file_path": "/a/tokens.json",
+            "content": '{\n  "label": "motion",\n  "fade": {\n    "duration": "1s"\n  }\n}',
+        },
+        MOTION_SKILLS,
+    ),
+    (
+        "Write",
+        {
+            "file_path": "/a/tokens.json",
+            "content": (
+                '{\n "$description": "Motion tokens",\n "fast": {\n  "$type": "duration",\n  "$value": "150ms"\n }\n}'
+            ),
+        },
+        MOTION_SKILLS,
+    ),
+    (
+        "Write",
+        {
+            "file_path": "/a/tokens.json",
+            "content": (
+                '{\n "motion": {\n  "transition": "background-color 150ms, color 150ms, border-color 150ms"\n }\n}'
+            ),
+        },
+        MOTION_SKILLS,
+    ),
+    (
+        "Write",
+        {"file_path": "/a/tokens.json", "content": '{"motion": {"fast": "0.3초", "off": "0.01ms !important"}}'},
+        MOTION_SKILLS,
+    ),
+    (
+        "Write",
+        {"file_path": "/a/tokens.yaml", "content": "motion:\n- name: fast\n  value: 150ms\n"},
+        MOTION_SKILLS,
+    ),
+    (
+        "Write",
+        {
+            "file_path": "/a/tokens.json",
+            "content": '{\n  "label": "motion",\n  "curves": {\n    "enter": "easeOutCubic"\n  }\n}',
+        },
+        MOTION_SKILLS,
+    ),
     (
         "Write",
         {"file_path": "/a/a.css", "content": "/* transition: opacity 200ms */\n.a { color: red; }"},
@@ -280,6 +328,27 @@ PASSING_MOTION_FILE_CASES = (
     ("Write", {"file_path": "/a/a.md", "content": "프로모션 배너 요청을 5초 뒤 재시도합니다."}, None),
     ("Write", {"file_path": "/a/a.ts", "content": "const transitionDuration = response.elapsed;"}, TYPESCRIPT_SKILLS),
     ("Write", {"file_path": "/a/a.json", "content": '{"name": "x", "duration": 30}'}, None),
+    (
+        "Write",
+        {
+            "file_path": "/a/variants.json",
+            "content": '{\n  "label": "reduced-motion",\n  "busy": {\n    "screen": "─ 33s ─ 1m 9s"\n  }\n}',
+        },
+        None,
+    ),
+    (
+        "Write",
+        {"file_path": "/a/variants.json", "content": '{"label": "reduced-motion", "screen": "─ 33s ─ 1m 9s"}'},
+        None,
+    ),
+    (
+        "Write",
+        {
+            "file_path": "/a/run.toml",
+            "content": 'title = "reduced motion trial"\n[run]\nscreen = "⠋ waited 33s │ second tab"\n',
+        },
+        None,
+    ),
     (
         "Write",
         {

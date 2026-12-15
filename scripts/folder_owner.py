@@ -32,6 +32,7 @@ import argparse
 import contextlib
 import dataclasses
 import functools
+import hashlib
 import io
 import json
 import os
@@ -96,6 +97,14 @@ _GAP_TIME_KEY = "time"
 _GAP_SESSION_KEY = "session"
 _GAP_WHAT_KEY = "what"
 _GAP_CALL_KEY = "call"
+_GAP_TRANSCRIPT_KEY = "transcript"
+_GAP_MARK_KEY = "mark"
+_GAP_SETTLED_KEY = "settledBecause"
+_STATUS_PATH_FIELDS = {"1": 8, "2": 9, "u": 10, "?": 1}
+_RENAME_STATUS = "2"
+_STATUS_SEPARATOR = "\0"
+_FIELD_SEPARATOR = " "
+_HASH_CHUNK_BYTES = 1 << 20
 _GITDIR_PREFIX = "gitdir:"
 COMMONDIR_FILE = "commondir"
 _WORKTREE_LINK_FILE = "gitdir"
@@ -127,6 +136,10 @@ _STAT_COMMAND_CLOSING = ")"
 _STAT_PARENT_INDEX = 1
 _STAT_START_INDEX = 19
 _GIT_TIMEOUT_SECONDS = 10
+_MARK_FILE_LIMIT = 500
+_MARK_BYTE_LIMIT = 64 << 20
+_MARK_SECONDS_LIMIT = 2.0
+_WITH_LAST_COMMIT_OPTION = "--with-tree=HEAD"
 _ENCODING = "utf-8"
 _EXIT_FAILED = 1
 _Result = TypeVar("_Result")
@@ -269,7 +282,9 @@ class GuardGap:
     session took the folder.
 
     `line` is the record's line as read, which settling matches, so a gap added after it was read stays;
-    `call_id` is the tool call's id, None for a record written before ids were kept.
+    `call_id` is the tool call's id, None for a record written before ids were kept; `transcript` is the transcript of
+    the session that noted a pending gap, which tells whether its call ran; `mark` is what a commit in the folder could
+    take in before the call, as `read_content_mark` writes it, for a call that may write there without taking it.
     """
 
     time: float
@@ -277,6 +292,8 @@ class GuardGap:
     what: str
     line: str
     call_id: str | None = None
+    transcript: str | None = None
+    mark: str | None = None
 
 
 class _MarkForm(Enum):
@@ -480,6 +497,46 @@ def has_uncommitted_changes(worktree: LinkedWorktree) -> bool:
     refused rather than asked about without knowing what it holds (user decision, 2026-11-24). The guards ask it while
     they judge, so it neither refreshes the index, as a plain `git status` does, nor starts a file monitor or a filter
     program (reviews of the plan and the code, 2026-12-01 and 2026-12-02)."""
+    return bool(_run_status(worktree, ["--porcelain"]).strip())
+
+
+def read_content_mark(worktree: LinkedWorktree) -> str | None:
+    """A digest of what a commit in the folder could take in: the branch's commit, each changed or new file's state
+    and staged object, and that file's content now, so a call that changed none of it leaves the same digest. Files
+    Git ignores are left out, since no commit takes them in, and so is the worktree's Git folder (its config, hooks,
+    and exclude list), which no commit takes in either, though a change there can change how a later commit runs.
+    None when more than _MARK_FILE_LIMIT files or _MARK_BYTE_LIMIT bytes changed, or reading takes over
+    _MARK_SECONDS_LIMIT seconds, so a busy computer never holds the call up and the step after it records the call as
+    before (review, 2026-12-07). It reads the folder as has_uncommitted_changes does and raises GitReadError when Git
+    cannot tell, and OSError when a listed file cannot be read."""
+    started = time.monotonic()
+    status = _run_status(worktree, ["--porcelain=v2", "-z", "--branch", "--untracked-files=all"])
+    paths = [worktree.root / path for path in _list_status_paths(status)]
+    is_small = len(paths) <= _MARK_FILE_LIMIT and sum(map(_measure_file, paths)) <= _MARK_BYTE_LIMIT
+    contents = _hash_contents(paths, started) if is_small else None
+
+    return hashlib.sha256(b"\0".join([status, *contents])).hexdigest() if contents is not None else None
+
+
+def _measure_file(path: Path) -> int:
+    try:
+        return path.lstat().st_size if path.is_file() and not path.is_symlink() else 0
+    except FileNotFoundError:
+        return 0
+
+
+def _hash_contents(paths: list[Path], started: float) -> list[bytes] | None:
+    contents: list[bytes] = []
+
+    for path in paths:
+        if time.monotonic() - started > _MARK_SECONDS_LIMIT:
+            return None
+        else:
+            contents.append(_hash_content(path))
+    return contents
+
+
+def _run_status(worktree: LinkedWorktree, options: list[str]) -> bytes:
     location = ["git", "-C", str(worktree.root)]
     command = [
         *location,
@@ -488,32 +545,70 @@ def has_uncommitted_changes(worktree: LinkedWorktree) -> bool:
         "--no-optional-locks",
         *list_filter_off_options(location),
         "status",
-        "--porcelain",
+        *options,
     ]
 
     try:
-        result = subprocess.run(
-            command,
-            capture_output=True,
-            text=True,
-            encoding=_ENCODING,
-            timeout=_GIT_TIMEOUT_SECONDS,
-            check=False,
-        )
+        result = subprocess.run(command, capture_output=True, timeout=_GIT_TIMEOUT_SECONDS, check=False)
     except (OSError, subprocess.TimeoutExpired) as error:
         raise GitReadError(f"git status did not run in {worktree.root}: {error}") from error
     else:
-        return _has_status_changes(worktree, result)
+        return _read_status_output(worktree, result)
 
 
-def _has_status_changes(worktree: LinkedWorktree, result: subprocess.CompletedProcess[str]) -> bool:
+def _read_status_output(worktree: LinkedWorktree, result: subprocess.CompletedProcess[bytes]) -> bytes:
     if result.returncode == 0:
-        return bool(result.stdout.strip())
+        return result.stdout
     else:
-        raise GitReadError(f"git status failed in {worktree.root}: {result.stderr.strip() or result.returncode}")
+        message = result.stderr.decode(_ENCODING, "replace").strip() or result.returncode
+
+        raise GitReadError(f"git status failed in {worktree.root}: {message}")
 
 
-def add_gap(worktree: LinkedWorktree, identity: SessionIdentity | None, what: str, call_id: str | None) -> None:
+def _list_status_paths(status: bytes) -> list[str]:
+    """The changed and new files a `git status --porcelain=v2 -z` listing names; a rename's record is followed by one
+    holding the file's old path, which is skipped."""
+    records = os.fsdecode(status).split(_STATUS_SEPARATOR)
+    paths: list[str] = []
+    index = 0
+
+    while index < len(records):
+        kind = records[index][:1]
+        fields = _STATUS_PATH_FIELDS.get(kind)
+
+        if fields is not None:
+            paths.append(records[index].split(_FIELD_SEPARATOR, fields)[-1])
+        index += 2 if kind == _RENAME_STATUS else 1
+    return paths
+
+
+def _hash_content(path: Path) -> bytes:
+    """A file's content digest, a link's target, or nothing for a path that is gone or a folder."""
+    if path.is_symlink():
+        return os.fsencode(os.readlink(path))
+    elif path.is_file():
+        return _hash_file(path)
+    else:
+        return b""
+
+
+def _hash_file(path: Path) -> bytes:
+    digest = hashlib.sha256()
+
+    with path.open("rb") as stream:
+        for chunk in iter(functools.partial(stream.read, _HASH_CHUNK_BYTES), b""):
+            digest.update(chunk)
+    return digest.digest()
+
+
+def add_gap(
+    worktree: LinkedWorktree,
+    identity: SessionIdentity | None,
+    what: str,
+    call_id: str | None,
+    transcript: str | None = None,
+    mark: str | None = None,
+) -> None:
     """Note one call the guard could not match to the owner record. Its runs before and after the call note the same
     call once, by `call_id`. Raises OwnerBusyError when a handover or a commit holds the folder's lock too long.
     """
@@ -523,6 +618,8 @@ def add_gap(worktree: LinkedWorktree, identity: SessionIdentity | None, what: st
         _GAP_TIME_KEY: time.time(),
         _GAP_SESSION_KEY: identity.name if identity else None,
         _GAP_WHAT_KEY: what,
+        _GAP_TRANSCRIPT_KEY: transcript,
+        _GAP_MARK_KEY: mark,
     }
 
     _run_locked(worktree, lambda: _append_new_gap(worktree, gap))
@@ -545,10 +642,30 @@ def read_gaps(worktree: LinkedWorktree) -> list[GuardGap]:
 def list_asked_gaps(worktree: LinkedWorktree, gaps: Sequence[GuardGap]) -> list[GuardGap]:
     """The gaps the owner's commit asks about. The guard lets the owner write in its own folder anyway, so a gap its
     own call left after it took the folder cannot hide another session's write; a gap of no known session, one from
-    before the owner took the folder, or any gap when the owner record cannot be read still asks."""
+    before the owner took the folder, or any gap when the owner record cannot be read still asks. Gaps whose calls
+    never ran or changed nothing are moved out first by the commit (harmless_calls.settle_old_gaps)."""
     owner = _try_read_owner(worktree)
 
     return [gap for gap in gaps if not _is_owner_gap(gap, owner)]
+
+
+def holds_tracked_files(path: Path) -> bool:
+    """Whether Git tracks a file at or under the path, read both as written and as the folder its links lead to, and
+    in the last commit as well as the staging area, since a link to a tracked folder or a deletion staged before the
+    call hid one (review, 2026-12-11); a path in no repository holds none, and Git failing to answer, as in a
+    repository with no commit yet, counts as holding some."""
+    return any(_holds_tracked_files(place) for place in dict.fromkeys([path, Path(os.path.realpath(path))]))
+
+
+def _holds_tracked_files(path: Path) -> bool:
+    try:
+        root = find_repository_root(path)
+        arguments = ["git", "-C", str(root), "ls-files", "-z", _WITH_LAST_COMMIT_OPTION, "--", str(path)]
+        result = _run_ls_files(arguments) if root is not None else None
+    except (GitReadError, OSError, subprocess.TimeoutExpired):
+        return True
+    else:
+        return result is not None and (result.returncode != 0 or bool(result.stdout))
 
 
 def settle_gaps(worktree: LinkedWorktree, shown: Sequence[GuardGap]) -> None:
@@ -557,6 +674,13 @@ def settle_gaps(worktree: LinkedWorktree, shown: Sequence[GuardGap]) -> None:
     Raises OwnerBusyError when the lock is held too long, and OSError when the records cannot be rewritten.
     """
     _run_locked(worktree, lambda: _move_settled_gaps(worktree, {gap.line for gap in shown}))
+
+
+def settle_gaps_with_reasons(worktree: LinkedWorktree, reasons: dict[str, str]) -> None:
+    """Move the gaps on these lines to the settled record, each with why it needs no question, so a transcript removed
+    later cannot make it ask again; a line another reader moved meanwhile is left as it is. Raises as settle_gaps
+    does."""
+    _run_locked(worktree, lambda: _move_settled_gaps(worktree, set(reasons), reasons))
 
 
 def settle_call_gaps(worktree: LinkedWorktree, call_id: str) -> None:
@@ -665,15 +789,28 @@ def _write_temporary_record(worktree: LinkedWorktree, owner: FolderOwner) -> Ite
         temporary.unlink(missing_ok=True)
 
 
-def _move_settled_gaps(worktree: LinkedWorktree, settled_lines: set[str]) -> None:
+def _move_settled_gaps(
+    worktree: LinkedWorktree,
+    settled_lines: set[str],
+    reasons: dict[str, str] | None = None,
+) -> None:
     gaps = read_gaps(worktree)
     kept = [gap.line for gap in gaps if gap.line not in settled_lines]
-    moved = [gap.line for gap in gaps if gap.line in settled_lines]
+    moved = [_add_settle_reason(gap.line, (reasons or {}).get(gap.line)) for gap in gaps if gap.line in settled_lines]
     offered = sorted(_read_offered_lines(worktree) - settled_lines)
 
     _append_lines(worktree.settled_gaps_file, moved)
     _replace_lines(worktree.gaps_file, kept)
     _replace_lines(worktree.offered_gaps_file, offered)
+
+
+def _add_settle_reason(line: str, reason: str | None) -> str:
+    try:
+        gap = json.loads(line) if reason is not None else None
+    except ValueError:
+        gap = None
+
+    return json.dumps({**gap, _GAP_SETTLED_KEY: reason}, ensure_ascii=False) if isinstance(gap, dict) else line
 
 
 def _append_new_gap(worktree: LinkedWorktree, gap: dict[str, Any]) -> None:
@@ -682,6 +819,10 @@ def _append_new_gap(worktree: LinkedWorktree, gap: dict[str, Any]) -> None:
 
     if not is_noted:
         _append_line(worktree.gaps_file, json.dumps(gap, ensure_ascii=False))
+
+
+def _run_ls_files(arguments: list[str]) -> subprocess.CompletedProcess[bytes]:
+    return subprocess.run(arguments, capture_output=True, timeout=_GIT_TIMEOUT_SECONDS, check=False)
 
 
 def _is_owner_gap(gap: GuardGap, owner: FolderOwner | None) -> bool:
@@ -807,13 +948,23 @@ def _parse_gap(line: str) -> GuardGap:
 
         return GuardGap(
             float(data[_GAP_TIME_KEY]),
-            data.get(_GAP_SESSION_KEY),
+            _read_text_field(data, _GAP_SESSION_KEY),
             str(data[_GAP_WHAT_KEY]),
             line,
-            data.get(_GAP_CALL_KEY),
+            _read_text_field(data, _GAP_CALL_KEY),
+            _read_text_field(data, _GAP_TRANSCRIPT_KEY),
+            _read_text_field(data, _GAP_MARK_KEY),
         )
     except (ValueError, KeyError, TypeError, AttributeError):
         return GuardGap(0.0, None, line.strip(), line)
+
+
+def _read_text_field(data: dict[str, Any], key: str) -> str | None:
+    """A field of another type, as in a damaged line, reads as missing, so the line still counts and the readers of
+    its call never trip on it (review, 2026-12-07)."""
+    value = data.get(key)
+
+    return value if isinstance(value, str) else None
 
 
 def _read_git_file(git_file: Path) -> Path:

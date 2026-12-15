@@ -126,6 +126,7 @@ SNAPSHOT_FILE_PATTERN = "snapshot-*.sh"
 SNAPSHOT_LIMIT = 5
 _SUBSHELL_NUMBERS = itertools.count(1)
 _NESTING_NUMBERS = itertools.count(1)
+_PROCESS_NUMBERS = itertools.count(1)
 BLANK_CHARACTERS = " \t"
 WORD_BREAK_CHARACTERS = frozenset(" \t\n;&|()")
 GLOB_ALTERNATIVE = "|"
@@ -461,6 +462,11 @@ ENV_DIRECTORY_OPTIONS = frozenset({"-C", "--chdir"})
 ENV_SHORT_SPLIT_OPTION = "-S"
 ENV_SPLIT_OPTIONS = frozenset({ENV_SHORT_SPLIT_OPTION, "--split-string"})
 ENV_IGNORE_ENVIRONMENT = "-"
+ENV_LONG_UNSET_OPTION = "--unset"
+ENV_CLEAR_OPTIONS = frozenset({"-i", "--ignore-environment", ENV_IGNORE_ENVIRONMENT})
+ENV_UNSET_LETTER = "u"
+ENV_CLEAR_LETTER = "i"
+ENV_SWITCH_LETTERS = frozenset("0iv")
 ENV_VARIABLE_START = "${"
 ENV_ALL_OPTIONS_WITH_ARGUMENT = ENV_OPTIONS_WITH_ARGUMENT | ENV_DIRECTORY_OPTIONS | ENV_SPLIT_OPTIONS
 XARGS_OPTIONS_WITH_ARGUMENT = frozenset({
@@ -742,6 +748,77 @@ SHELL_BUILTIN_NAMES = frozenset(
         "wait",
     },
 )
+# Builtins of only one of the two shells, which run in the shell itself like the shared ones (bash 5.2 `compgen -b` on
+# the laptop, 2026-12-14; zsh 5.9 `${(k)builtins}` with its usual modules, zshbuiltins and zshmodules manuals).
+_BASH_ONLY_BUILTIN_NAMES = frozenset(
+    {
+        "bind",
+        "caller",
+        "compgen",
+        "complete",
+        "compopt",
+        "help",
+        "mapfile",
+        "readarray",
+        "shopt",
+    },
+)
+_ZSH_ONLY_BUILTIN_NAMES = frozenset(
+    {
+        "autoload",
+        "bindkey",
+        "bye",
+        "chdir",
+        "compadd",
+        "comparguments",
+        "compcall",
+        "compctl",
+        "compdescribe",
+        "compfiles",
+        "compgroups",
+        "compquote",
+        "compset",
+        "comptags",
+        "comptry",
+        "compvalues",
+        "disable",
+        "echotc",
+        "echoti",
+        "emulate",
+        "float",
+        "functions",
+        "getln",
+        "integer",
+        "limit",
+        "log",
+        "print",
+        "private",
+        "pushln",
+        "r",
+        "rehash",
+        "sched",
+        "setopt",
+        "strftime",
+        "ttyctl",
+        "unfunction",
+        "unhash",
+        "unlimit",
+        "unsetopt",
+        "vared",
+        "whence",
+        "where",
+        "which",
+        "zcompile",
+        "zformat",
+        "zle",
+        "zmodload",
+        "zparseopts",
+        "zregexparse",
+        "zstat",
+        "zstyle",
+    },
+)
+ANY_SHELL_BUILTIN_NAMES = SHELL_BUILTIN_NAMES | _BASH_ONLY_BUILTIN_NAMES | _ZSH_ONLY_BUILTIN_NAMES
 ECHO_OPTION_PATTERN = re.compile(r"-[neE]+")
 ECHO_NO_NEWLINE_LETTER = "n"
 PRINTF_PIECE_PATTERN = re.compile(r"%%|%s|\\[nt\\'\"]|[^%\\]+")
@@ -1234,6 +1311,10 @@ class CommandCall:
     file it cannot read, cut short, or a file the line may change first.
     `rereads_unknown_value` marks a call whose code is a value the shell
     reads again as math, which the hook cannot show to be a number.
+    `process_lineage` numbers the processes the call runs in below the line's
+    own shell, one for each program another process runs, such as a script
+    run as a program or `sh -c`: a variable the call changes reaches only
+    the calls whose lineage starts with it (2026-12-14).
     """
 
     argv: list[str]
@@ -1255,6 +1336,7 @@ class CommandCall:
     forwarded_words: frozenset[int] = frozenset()
     cwd_candidates: tuple[str, ...] = ()
     cwd_guesses: tuple[str, ...] = ()
+    process_lineage: tuple[int, ...] = ()
 
     @property
     def writes_file(self) -> bool:
@@ -1857,6 +1939,7 @@ class _ExpansionState:
     shell_input: _ShellInput = field(default_factory=_ShellInput)
     files: dict[str, _FileContents] = field(default_factory=dict)
     command_input: tuple[_Argument, ...] | None = None
+    process_lineage: tuple[int, ...] = ()
 
     def take_folder(self, other: _ExpansionState) -> None:
         """Move to the folder, or the folders, another state of the same shell reached."""
@@ -1927,6 +2010,7 @@ class _ExpansionState:
             child,
             variables=variables,
             aliases=dict(self.aliases),
+            process_lineage=(*self.process_lineage, next(_PROCESS_NUMBERS)),
             command_variables={},
             functions=dict(self.functions),
             positional=_PositionalParameters(),
@@ -4851,16 +4935,18 @@ class CommandExpander:
         stdin_texts: list[_Argument],
         state: _ExpansionState,
     ) -> list[CommandCall]:
-        end = _find_options_end(arguments, ENV_ALL_OPTIONS_WITH_ARGUMENT, ENV_IGNORE_ENVIRONMENT)
+        end = _find_options_end(arguments, ENV_ALL_OPTIONS_WITH_ARGUMENT, ENV_IGNORE_ENVIRONMENT, _takes_env_value)
         work_dir = state.cwd
         work_dir_text = ""
         split_text = ""
         split_dynamic = False
+        cleared: list[str] = []
 
-        for index in range(1, end):
+        for index in _list_env_option_indexes(arguments, end):
             text = arguments[index].text
             option, _, inline_value = text.partition("=")
 
+            cleared.extend(_list_env_cleared(arguments, index, state.environment))
             if option in ENV_DIRECTORY_OPTIONS:
                 work_dir = _option_directory(arguments, index, inline_value, work_dir)
                 work_dir_text = os.path.join(work_dir_text, inline_value or _text_at(arguments, index + 1))
@@ -4874,7 +4960,11 @@ class CommandExpander:
         rest = arguments[_skip_option_end(arguments, end):]
         words = [*_make_env_split_arguments(split_text, split_dynamic), *rest]
         count = _count_leading_assignments([word.text for word in words])
-        given = [*assignments, *(_split_assignment(word.text) for word in words[:count])]
+        given = [
+            *assignments,
+            *((name, "") for name in cleared),
+            *(_split_assignment(word.text) for word in words[:count]),
+        ]
         variables = {**state.variables, **state.command_variables, **dict(map(_split_assigned_argument, words[:count]))}
         child = dataclasses.replace(
             state,
@@ -5520,7 +5610,7 @@ class CommandExpander:
 
             return self._expand_text(" ".join(rest), nested)
         elif git_command.subcommand == "rebase":
-            texts = _find_option_values(arguments, GIT_REBASE_EXEC_OPTIONS)
+            texts = find_option_values(arguments, GIT_REBASE_EXEC_OPTIONS)
             nested = dataclasses.replace(
                 child.enter("git rebase --exec", f"git-nested:{state.depth}"),
                 last_part_in_subshell=True,
@@ -6172,6 +6262,7 @@ class CommandExpander:
             dynamic_name=bool(arguments) and arguments[0].dynamic,
             unknown_arguments=state.unknown_arguments,
             origin=state.origin,
+            process_lineage=state.process_lineage,
             stdin_texts=[_hide_secret_assignments(text.text) for text in stdin_texts],
             hides_stdin=any(text.dynamic for text in stdin_texts),
             approximates_stdin=any(text.approximate for text in stdin_texts),
@@ -8426,7 +8517,7 @@ def _list_read_targets(words: list[str]) -> list[str]:
     (their operands, and `REPLY` for `read` without one), `printf` and zsh's `print` set (their `-v` names), and
     `-v` or `-a` names, as the line writes them, an array element with its subscript."""
     name = os.path.basename(words[0]) if words else ""
-    named = _find_option_values(words[1:], VARIABLE_NAME_OPTIONS)
+    named = find_option_values(words[1:], VARIABLE_NAME_OPTIONS)
     operands = _list_reader_operands(words[1:], READER_OPTIONS_WITH_VALUE.get(name, VARIABLE_NAME_OPTIONS))
 
     if name in LOOP_KEYWORDS:
@@ -8517,24 +8608,89 @@ def _split_words(text: str) -> list[str]:
         return text.split()
 
 
-def _find_option_values(arguments: list[str], options: frozenset[str]) -> list[str]:
-    values: list[str] = []
+def find_option_values(arguments: list[str], options: frozenset[str]) -> list[str]:
+    return [value for _, value in find_option_positions(arguments, options)]
+
+
+def count_option_mentions(arguments: list[str], options: frozenset[str]) -> int:
+    return sum(1 for argument in arguments if argument.partition(_OPTION_VALUE_SEPARATOR)[0] in options)
+
+
+def find_option_positions(arguments: list[str], options: frozenset[str]) -> list[tuple[int, str]]:
+    """Each value given to the options, with its position in `arguments`."""
+    positions: list[tuple[int, str]] = []
 
     for index, argument in enumerate(arguments):
         option, separator, inline_value = argument.partition("=")
 
         if option in options and separator:
-            values.append(inline_value)
+            positions.append((index, inline_value))
         elif argument in options and index + 1 < len(arguments):
-            values.append(arguments[index + 1])
-    return values
+            positions.append((index + 1, arguments[index + 1]))
+    return positions
 
 
-def _find_options_end(arguments: list[_Argument], options_with_argument: frozenset[str], bare_option: str = "") -> int:
+def _list_env_cleared(arguments: list[_Argument], index: int, environment: Mapping[str, str]) -> list[str]:
+    """The variables an env option clears: `-u NAME`, `-uNAME`, `--unset[=]NAME`, and every variable for `-i`,
+    `--ignore-environment`, or `-`, also inside a group of short switches such as `-iu NAME` (GNU env manual; review,
+    2026-12-12)."""
+    text = arguments[index].text
+    option, _, inline_value = text.partition("=")
+    group = _split_env_switch_group(text)
+
+    if text in ENV_CLEAR_OPTIONS:
+        return list(environment)
+    elif option == ENV_LONG_UNSET_OPTION:
+        return [inline_value or _text_at(arguments, index + 1)]
+    elif group is not None:
+        switches, has_unset, name = group
+        unset = [name or _text_at(arguments, index + 1)] if has_unset else []
+
+        return [*(environment if ENV_CLEAR_LETTER in switches else []), *unset]
+    else:
+        return []
+
+
+def _split_env_switch_group(text: str) -> tuple[str, bool, str] | None:
+    """A group of env's short switches, as `-iu`, `-uNAME`, or `-0i`: the switches before `u`, whether `u` follows,
+    and the name attached to it; None for any other word."""
+    is_short = text.startswith(OPTION_PREFIX) and not text.startswith(LONG_OPTION_PREFIX)
+    switches, unset_letter, name = text[1:].partition(ENV_UNSET_LETTER)
+
+    return (switches, bool(unset_letter), name) if is_short and set(switches) <= ENV_SWITCH_LETTERS else None
+
+
+def _list_env_option_indexes(arguments: list[_Argument], end: int) -> list[int]:
+    """The positions of env's options before its command, without the words they take as values, so `env -C -i` reads
+    `-i` as a folder (review, 2026-12-12)."""
+    indexes: list[int] = []
+    index = 1
+
+    while index < end:
+        indexes.append(index)
+        index += 2 if _takes_env_value(arguments[index].text) else 1
+    return indexes
+
+
+def _takes_env_value(text: str) -> bool:
+    """Whether an env option takes the next word: the listed options, and a switch group ending in `u`, as `-iu NAME`."""
+    group = _split_env_switch_group(text)
+
+    return text in ENV_ALL_OPTIONS_WITH_ARGUMENT or (group is not None and group[1] and not group[2])
+
+
+def _find_options_end(
+    arguments: list[_Argument],
+    options_with_argument: frozenset[str],
+    bare_option: str = "",
+    takes_value: Callable[[str], bool] | None = None,
+) -> int:
     index = 1
 
     while index < len(arguments) and _is_wrapper_option(arguments[index].text, bare_option):
-        index += 2 if arguments[index].text in options_with_argument else 1
+        text = arguments[index].text
+
+        index += 2 if text in options_with_argument or (takes_value is not None and takes_value(text)) else 1
     return min(index, len(arguments))
 
 

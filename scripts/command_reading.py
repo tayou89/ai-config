@@ -12,7 +12,9 @@ import re
 from collections.abc import Sequence
 from pathlib import Path
 
+from orca_calls import ORCA_ROUTING_VARIABLES, is_orca_call, is_routing_assigned, writes_no_folder
 from shell_command import (
+    ANY_SHELL_BUILTIN_NAMES,
     OPTION_END,
     OPTION_PREFIX,
     ORIGIN_SEPARATOR,
@@ -49,6 +51,12 @@ _READING_GIT_SUBCOMMANDS = frozenset(
     },
 )
 _PROGRAM_RUNNING_GIT_OPTIONS = ("--output", "--ext-diff", "--textconv", "--open-files-in-pager", "-O")
+_CACHE_NAMES = frozenset({"__pycache__", ".mypy_cache", ".ruff_cache", ".pytest_cache", ".DS_Store"})
+_CACHE_TRASHING_PROGRAMS = frozenset({"trash", "trash-put"})
+_TRASH_OPTIONS = frozenset({"-d", "--directory", "-f", "--force", "-r", "-R", "--recursive", "-v", "--verbose"})
+_GIO_PROGRAM = "gio"
+_GIO_TRASH_ACTION = "trash"
+_GIO_TRASH_OPTIONS = frozenset({"-f", "--force"})
 _SAFE_GIT_CONFIG_PREFIXES = ("core.quotepath", "color.")
 _GIT_CONFIG_OPTION = "-c"
 _GIT_LOCATION_VARIABLES = frozenset({"GIT_DIR", "GIT_WORK_TREE", "GIT_INDEX_FILE", "GIT_COMMON_DIR"})
@@ -68,6 +76,9 @@ _PROGRAM_RUNNING_VARIABLES = frozenset(
         "LESSCLOSE",
         "LESSOPEN",
         "PAGER",
+        "PYTHONHOME",
+        "PYTHONPATH",
+        "PYTHONUSERBASE",
         "SSH_ASKPASS",
         "VISUAL",
     },
@@ -124,6 +135,11 @@ _RG_PROGRAM = "rg"
 _RG_PROGRAM_OPTIONS = ("--pre",)
 WORKTREE_SUBCOMMAND = "worktree"
 SESSION_WRITES_NAME = "session_writes.py"
+CLEANUP_SCRIPT_NAME = "worktree-cleanup.py"
+_CLEANUP_CHECK_OPTION = "--check"
+_CLEANUP_PREVIEW_WORD_LIMIT = 2
+JOBS_NAME = "jobs"
+_JOBS_LISTING_LETTERS = frozenset("lnprs")
 _REPORT_COMMAND = "report"
 _READING_PROGRAMS = frozenset(
     {
@@ -245,6 +261,7 @@ _SUBSTITUTION_MARKS = ("$(", "`")
 _CALLBACK_READERS = frozenset({"mapfile", "readarray"})
 _CALLBACK_OPTION_LETTER = "C"
 _LONG_OPTION_PREFIX = "--"
+_SINGLE_SWITCH_LENGTH = 2
 _GH_PROGRAM = "gh"
 _READING_GH_COMMANDS = {
     "pr": frozenset({"view", "list", "checks", "status", "diff"}),
@@ -339,13 +356,22 @@ _CODEX_PLAIN_DEBUG_COMMANDS = frozenset({"models", "prompt-input", "help"})
 _CODEX_SANDBOX = "sandbox"
 _EXPORT_PROGRAMS = frozenset({"export", "declare", "typeset", "readonly", "local", "read", "unset", "setenv"})
 # Builtins that bind a name among their words to a value, or, with `-n`, to another variable.
-_PRINT_PROGRAM = "printf"
-_NAME_BINDERS = frozenset({*_EXPORT_PROGRAMS, _PRINT_PROGRAM, "getopts", "mapfile", "readarray", "let"})
+_PRINT_PROGRAMS = frozenset({"printf", "print"})
+# Builtins that read each value as math, which may assign any name in it, as `declare -i` does too.
+_MATH_BINDERS = frozenset({"let", "integer", "float"})
+_ZSH_NAME_BINDERS = frozenset({"private", "vared", "getln"})
+_NAME_BINDERS = frozenset(
+    {*_EXPORT_PROGRAMS, *_PRINT_PROGRAMS, *_MATH_BINDERS, *_ZSH_NAME_BINDERS, "getopts", "mapfile", "readarray"}
+)
+_INTEGER_LETTER = "i"
+_COMPOUND_VALUE_START = "("
+_SUBSCRIPT_START = "["
 _LOOP_PROGRAMS = frozenset({"for", "select"})
 _REFERENCE_PROGRAMS = frozenset({"declare", "typeset", "local"})
+_INTEGER_ATTRIBUTE_PROGRAMS = frozenset({*_REFERENCE_PROGRAMS, "private"})
 _SHOW_PROGRAMS = frozenset({"declare", "typeset"})
 _SHOW_OPTION = "-p"
-_PRINT_TO_VARIABLE_OPTION = "-v"
+_PRINT_TO_VARIABLE_LETTER = "v"
 _REFERENCE_LETTER = "n"
 _COMMAND_SEPARATORS = re.compile(r"[;&|()\n]+")
 _ASSIGNMENT_WORD = re.compile(r"[A-Za-z_][A-Za-z0-9_]*=")
@@ -417,8 +443,35 @@ def is_reading_call(call: CommandCall) -> bool:
         return not _runs_given_code(call, program)
     elif program == SET_NAME:
         return _is_reading_set(call)
+    elif program == JOBS_NAME:
+        return is_jobs_listing(call)
     else:
         return program in _READING_PROGRAMS
+
+
+def is_cleanup_preview(call: CommandCall) -> bool:
+    """Whether a call of the cleanup tool only asks what it would remove: `--check` exits before removing anything
+    (worktree-cleanup.py, read 2026-12-11), while `--` would make `--check` a folder to remove, any other option may
+    remove, and a word known only when the line runs or a variable that runs another program may do either (reviews,
+    2026-12-11 and 2026-12-12)."""
+    index = find_script_index(call.argv, CLEANUP_SCRIPT_NAME)
+    arguments = call.argv[index + 1 :]
+    options = [argument for argument in arguments if argument.startswith(OPTION_PREFIX)]
+    runs_program = any(_is_program_running_variable(name) for name, _ in call.assignments)
+    is_known = not call.dynamic_words and not call.unknown_arguments and not runs_program
+
+    return (
+        index >= 0 and is_known and options == [_CLEANUP_CHECK_OPTION] and len(arguments) <= _CLEANUP_PREVIEW_WORD_LIMIT
+    )
+
+
+def is_jobs_listing(call: CommandCall) -> bool:
+    """Whether a `jobs` call only lists the shell's jobs: `-x` runs the command after it (Bash manual), so only the
+    listing switches count, and a word known only when the line runs may be `-x` (review, 2026-12-11)."""
+    options = [argument for argument in call.argv[1:] if argument.startswith(OPTION_PREFIX)]
+    lists_only = all(len(option) > 1 and set(option[1:]) <= _JOBS_LISTING_LETTERS for option in options)
+
+    return lists_only and not call.dynamic_words and not call.unknown_arguments
 
 
 def _runs_given_code(call: CommandCall, program: str) -> bool:
@@ -665,7 +718,8 @@ def is_variable_change(call: CommandCall, name: str) -> bool:
     """Whether a call may set, clear, or bind the variable: an assignment to it, a builtin that binds it by name or
     through a reference (`declare -n`) whose target the line does not show, or a program that is not a known reader
     given its name, which may set it for the programs it starts. Showing it (`declare -p`, `printf` without
-    `-v`) or searching for it does not (review of the code, 2026-12-06)."""
+    `-v`) or searching for it does not (review of the code, 2026-12-06), nor a value a builtin gives another name, as
+    in `export BODY='use $ORCA_TERMINAL_HANDLE'` (2026-12-14)."""
     program = read_program(call)
     words = call.argv[1:]
     mentions = any(name in word for word in words)
@@ -675,9 +729,54 @@ def is_variable_change(call: CommandCall, name: str) -> bool:
     elif program in _LOOP_PROGRAMS:
         return any(name in word for word in words[:1])
     elif program in _NAME_BINDERS:
-        return _binds_unknown_reference(call, program) or (mentions and not _only_shows(program, words))
+        return _binds_unknown_reference(call, program) or _binds_name(program, words, name)
     else:
         return mentions and not is_reading_call(call)
+
+
+def is_orca_rerouted(calls: Sequence[CommandCall]) -> bool:
+    """Whether a line runs Orca and also changes, in the shell that runs the line, a variable Orca reads to choose the
+    computer or workspace, so where the Orca call acts is unknown. The shell starts any other program with a copy of
+    its variables, which that program cannot change, so words handed to it, as a quoted `$ORCA_TERMINAL_HANDLE` in a
+    commit message, change nothing (2026-12-14, after such a line asked on 2026-12-12). A change made inside another
+    process, such as the script that Orca's own command is on the Mac, reaches only the Orca calls that process
+    runs (2026-12-14, after the Mac's script asked on every such line)."""
+    changers = [call for call in calls if not is_orca_call(call) and _may_change_routing(call)]
+    orca_calls = [call for call in calls if is_orca_call(call)]
+
+    return any(_runs_within(orca, changer) for changer in changers for orca in orca_calls)
+
+
+def _runs_within(call: CommandCall, changer: CommandCall) -> bool:
+    lineage = changer.process_lineage
+
+    return call.process_lineage[: len(lineage)] == lineage
+
+
+def _may_change_routing(call: CommandCall) -> bool:
+    """An assignment to a routing variable on any call, which a function's body or a builtin keeps, or a call the
+    shell runs itself that binds one by name, binds a name known only when the line runs, or runs eval or source code
+    the hook could not read."""
+    binds_routing = any(is_variable_change(call, name) for name in ORCA_ROUTING_VARIABLES)
+    changes_in_shell = binds_routing or _binds_unknown_name(call) or call.runs_unread_code
+
+    return is_routing_assigned(call) or (_is_shell_own_call(call) and changes_in_shell)
+
+
+def _is_shell_own_call(call: CommandCall) -> bool:
+    """A bare assignment, a builtin of bash or zsh written without a folder, or a program named only when the line
+    runs, which may be one."""
+    return not call.argv or call.dynamic_name or call.argv[0] in ANY_SHELL_BUILTIN_NAMES
+
+
+def _binds_unknown_name(call: CommandCall) -> bool:
+    """A builtin that binds names among its words given a name known only when the line runs, as in `unset "$V"`; a
+    value known only then, as in `export PATH="$HOME/bin:$PATH"`, binds no other name."""
+    program = read_program(call)
+    words = call.argv[1:]
+    is_binding = program in _NAME_BINDERS and not _only_shows(program, words)
+
+    return is_binding and any(_SHELL_EXPANSION_START in word for word in _list_bound_words(program, words))
 
 
 def _is_codex_program(word: str) -> bool:
@@ -703,16 +802,64 @@ def _starts_with_codex(command: str) -> bool:
 
 
 def _binds_unknown_reference(call: CommandCall, program: str) -> bool:
-    is_reference = any(_is_short_option_with(word, _REFERENCE_LETTER) for word in call.argv[1:])
+    return _is_reference(program, call.argv[1:]) and bool(call.dynamic_words)
 
-    return program in _REFERENCE_PROGRAMS and is_reference and bool(call.dynamic_words)
+
+def _binds_name(program: str, words: list[str], name: str) -> bool:
+    return any(name in word for word in _list_bound_words(program, words)) and not _only_shows(program, words)
+
+
+def _list_bound_words(program: str, words: list[str]) -> list[str]:
+    """The part of each word a binder reads as a name or as math: `let`, zsh's `integer` and `float`, and
+    `declare -i` read each value as math, which may assign any name in it (review, 2026-12-14), a reference
+    (`declare -n ref=NAME`) binds the name its value gives, an array value `=(...)` reads its subscripts as math,
+    and `printf -v` or zsh's `print -v` binds only the name after `-v`; other binders bind the part before `=`."""
+    if program in _PRINT_PROGRAMS:
+        return _list_print_targets(words)
+    elif _reads_values_as_math(program, words) or _is_reference(program, words):
+        return words
+    else:
+        return [_read_bound_part(word) for word in words]
+
+
+def _reads_values_as_math(program: str, words: list[str]) -> bool:
+    is_integer = program in _INTEGER_ATTRIBUTE_PROGRAMS and any(
+        _is_short_option_with(word, _INTEGER_LETTER) for word in words
+    )
+
+    return program in _MATH_BINDERS or is_integer
+
+
+def _read_bound_part(word: str) -> str:
+    """The name a builtin binds, or the whole word when the shell reads more of it as math, as it does an array
+    subscript and the subscripts in a compound value."""
+    name, separator, value = word.partition(VALUE_SEPARATOR)
+    is_read_as_math = _SUBSCRIPT_START in name or (bool(separator) and value.startswith(_COMPOUND_VALUE_START))
+
+    return word if is_read_as_math else name
+
+
+def _list_print_targets(words: list[str]) -> list[str]:
+    """The name after each `-v`, attached or as the next word, or "" when none follows."""
+    targets = []
+
+    for index, word in enumerate(words):
+        if _is_short_option_with(word, _PRINT_TO_VARIABLE_LETTER):
+            attached = word[1:].partition(_PRINT_TO_VARIABLE_LETTER)[2]
+            following = words[index + 1] if index + 1 < len(words) else ""
+            targets.append(attached or following)
+    return targets
+
+
+def _is_reference(program: str, words: list[str]) -> bool:
+    return program in _REFERENCE_PROGRAMS and any(_is_short_option_with(word, _REFERENCE_LETTER) for word in words)
 
 
 def _only_shows(program: str, words: list[str]) -> bool:
     options = [word for word in words if word.startswith(OPTION_PREFIX)]
 
-    if program == _PRINT_PROGRAM:
-        return not any(option.startswith(_PRINT_TO_VARIABLE_OPTION) for option in options)
+    if program in _PRINT_PROGRAMS:
+        return not any(_is_short_option_with(option, _PRINT_TO_VARIABLE_LETTER) for option in options)
     elif program in _SHOW_PROGRAMS:
         return options != [] and all(option == _SHOW_OPTION for option in options)
     else:
@@ -793,8 +940,10 @@ def list_assigned_names(call: CommandCall) -> list[str]:
 
 
 def is_uncertain_call(call: CommandCall) -> bool:
-    """Whether a call that may write hides where: a word only known when it runs, or a folder the hook cannot see."""
-    may_write = bool(call.write_targets) or not is_reading_call(call)
+    """Whether a call that may write hides where: a word only known when it runs, or a folder the hook cannot see. An
+    Orca call that writes no folder hides at most a value Orca passes on, such as a message body read from a file
+    with `$(cat …)`, so the paths elsewhere in its line are no use of their folders (2026-12-11)."""
+    may_write = bool(call.write_targets) or not (is_reading_call(call) or writes_no_folder(call))
     moves_git = any(name in _GIT_LOCATION_VARIABLES for name, _ in call.assignments)
 
     hides_place = call.hides_words or call.unknown_arguments or call.runs_unread_code or call.cwd is None
@@ -804,6 +953,54 @@ def is_uncertain_call(call: CommandCall) -> bool:
 
 def _is_program_running_variable(name: str) -> bool:
     return name in _PROGRAM_RUNNING_VARIABLES or name.startswith(_GIT_CONFIG_VARIABLE_PREFIX)
+
+
+def list_trashed_caches(call: CommandCall) -> list[str] | None:
+    """The paths a call moves to the Trash when each is a cache that tools make again on their own, a path with a part
+    in _CACHE_NAMES once `..` and links are resolved, and the call writes nothing else; None for any other call, one
+    whose words are known only when it runs, and one that deletes for good, such as `rm`, since the decision answered
+    a dialog about the Trash and permanent deletion stays the user's (decision 2026-12-06: "그런건 알아서 하면되는거
+    아닌가?"; review, 2026-12-07). Whether Git tracks a file there is the caller's check, since a repository may keep
+    such a file."""
+    operands = _list_trash_operands(call)
+    paths = [join_cwd(call, operand) for operand in operands or []]
+    writes_more = bool(call.write_targets or call.dynamic_write_targets or call.dynamic_words)
+    is_cache_only = bool(paths) and not writes_more and not is_uncertain_call(call) and all(map(_is_cache_path, paths))
+
+    return paths if is_cache_only else None
+
+
+def _is_cache_path(path: str) -> bool:
+    """Whether a path is or lies in a cache, judged as written and with its links resolved before any `..` after them,
+    so a link named like a cache, or one inside a cache followed by `..`, cannot stand for another folder."""
+    normal = os.path.normpath(path)
+    forms = (normal, os.path.realpath(path))
+
+    return not is_unplaced_path(normal) and all(_CACHE_NAMES & set(Path(form).parts) for form in forms)
+
+
+def _list_trash_operands(call: CommandCall) -> list[str] | None:
+    """The operands of `trash`, `trash-put`, and `gio trash`, every word after `--` included, when every option only
+    changes how they move what they name; None for another program and for an option such as `--trash-dir`, which
+    picks where the files go, `trash -e`, which empties the Trash, or `gio trash --empty`."""
+    program = read_program(call)
+    is_gio_trash = program == _GIO_PROGRAM and call.argv[1:2] == [_GIO_TRASH_ACTION]
+    arguments = call.argv[2:] if is_gio_trash else call.argv[1:]
+    end = arguments.index(OPTION_END) if OPTION_END in arguments else len(arguments)
+    options = {option for word in arguments[:end] if word.startswith(OPTION_PREFIX) for option in _split_switches(word)}
+    operands = [word for word in arguments[:end] if not word.startswith(OPTION_PREFIX)] + arguments[end + 1 :]
+    allowed = _GIO_TRASH_OPTIONS if is_gio_trash else _TRASH_OPTIONS
+    is_known = (is_gio_trash or program in _CACHE_TRASHING_PROGRAMS) and options <= allowed
+
+    return operands if is_known else None
+
+
+def _split_switches(word: str) -> list[str]:
+    """A cluster of one-letter switches, such as `-rv`, as the switches it holds; a long option stays whole."""
+    if word.startswith(_LONG_OPTION_PREFIX) or len(word) <= _SINGLE_SWITCH_LENGTH:
+        return [word]
+    else:
+        return [f"{OPTION_PREFIX}{letter}" for letter in word[1:]]
 
 
 def is_unplaced_path(path: str) -> bool:

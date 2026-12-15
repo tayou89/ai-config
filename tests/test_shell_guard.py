@@ -509,9 +509,19 @@ CASES = [
     GuardCase("session start", "orca agent launch --agent claude --surface terminal --prompt '# brief\n[STARTED BY SESSION session-own]\nx'", DENY),
     GuardCase("session start", "orca agent launch --agent claude-agent-teams --surface terminal --prompt 'Do x'", DENY),
     GuardCase("session start", "orca orchestration worker-start --agent claude --spec 'Do x'", DENY),
+    GuardCase(
+        "session message",
+        "orca orchestration send --to term_x --body 'run python3 ~/.claude/skills/outside-review/run-review.py --brief /tmp/b.md --root /tmp/p'",
+        PASS,
+    ),
     GuardCase("session start", "orca terminal create --command \"claude 'Do x'\"", DENY),
     GuardCase("session start", "orca terminal create --command 'npm run dev'", PASS),
-    GuardCase("session start", f"orca terminal create --environment laptop-linux --worktree path:/w --title t --keep-open --command \"claude --plugin-dir /p --dangerously-skip-permissions --effort xhigh --resume {RESUME_ID} '이어 엽니다'\"", PASS),
+    GuardCase("session start", f"orca terminal create --environment laptop-linux --worktree path:/w --title t --keep-open --command \"claude --plugin-dir /home/u/.orca/claude-agent-view/54750e2410c362736f11/orca-agent-view --dangerously-skip-permissions --effort xhigh --resume {RESUME_ID} '이어 엽니다'\"", PASS),
+    GuardCase("session start", f"orca terminal create --command \"claude --plugin-dir '/Users/u/Library/Application Support/orca/claude-agent-view/6de969e792c52ed046dd/orca-agent-view' --resume {RESUME_ID}\"", PASS),
+    GuardCase("session start", f"orca terminal create --command \"claude --plugin-dir /p --resume {RESUME_ID}\"", DENY),
+    GuardCase("session start", f"orca terminal create --command \"claude --plugin-dir /home/u/.orca/claude-agent-view/a/orca-agent-view --resume {RESUME_ID}\"", DENY),
+    GuardCase("session start", f"orca terminal create --command \"claude --plugin-dir /home/u/.orca/claude-agent-view/54750e2410c362736f11/p --resume {RESUME_ID}\"", DENY),
+    GuardCase("session start", f"orca terminal create --command \"claude --plugin-dir=/home/u/.orca/claude-agent-view/../../p --resume {RESUME_ID}\"", DENY),
     GuardCase("session start", f"orca terminal create --command 'claude --resume={RESUME_ID}'", PASS),
     GuardCase("session start", f"orca terminal create --command 'claude -r {RESUME_ID}'", PASS),
     GuardCase("session start", f"orca terminal create --command 'claude -r{RESUME_ID}'", PASS),
@@ -659,6 +669,15 @@ CASES = [
     GuardCase("codex start", "git log --grep codex", PASS),
     GuardCase("codex start", "printf '%s\\n' CLAUDE_CODE_SESSION_ID", PASS),
     GuardCase("codex start", "declare -p CLAUDE_CODE_SESSION_ID", PASS),
+    GuardCase("codex start", "export NOTE='CLAUDE_CODE_SESSION_ID stays as it is'", PASS),
+    GuardCase("codex start", 'declare -x NOTE="see CLAUDE_CODE_SESSION_ID"', PASS),
+    GuardCase("codex start", "export CLAUDE_CODE_SESSION_ID+=x", DENY),
+    GuardCase("codex start", "typeset 'CLAUDE_CODE_SESSION_ID=x'", DENY),
+    GuardCase("codex start", "let CLAUDE_CODE_SESSION_ID=1", DENY),
+    GuardCase("codex start", "declare -n slot=CLAUDE_CODE_SESSION_ID", DENY),
+    GuardCase("codex start", "declare -i n='CLAUDE_CODE_SESSION_ID=0'", DENY),
+    GuardCase("codex start", "export 'a[x=1,CLAUDE_CODE_SESSION_ID=2]=3'", DENY),
+    GuardCase("codex start", "declare 'a=([CLAUDE_CODE_SESSION_ID=0]=1)'", DENY),
     GuardCase("codex start", "codex debug --help", PASS),
     GuardCase("codex start", "codex -ca=b --help", PASS),
     GuardCase("codex start", "echo 'run codex later'", PASS),
@@ -4235,6 +4254,24 @@ class CommandScopeTest(unittest.TestCase):
         ]
 
         self.assertEqual({command: self.find_roots_in(repository, command) for command in kept}, dict.fromkeys(kept, []))
+
+    def test_orca_calls_that_use_no_folder_take_no_snapshot(self) -> None:
+        """Reading Orca messages or closing one's own tab changes no working tree, so another session's write meanwhile
+        does not stop a commit; a local program named orca, and Orca calls that open a folder, keep it (review,
+        2026-12-11)."""
+        repository = self.make_push_repository("plain")
+        kept = [
+            "orca orchestration check --terminal term_a",
+            "orca --json orchestration check",
+            'orca terminal close --terminal "$ORCA_TERMINAL_HANDLE"',
+        ]
+        snapshotted = ["./orca orchestration check", "orca worktree create --name task-a"]
+        found = {command: self.find_roots_in(repository, command) for command in kept}
+
+        self.assertEqual(found, {command: [] for command in kept})
+        for command in snapshotted:
+            with self.subTest(command=command):
+                self.assertNotEqual(self.find_roots_in(repository, command), [])
 
     def test_push_or_gh_call_that_may_run_a_program_keeps_its_snapshot(self) -> None:
         cases = {

@@ -173,6 +173,7 @@ from folder_owner import (
     read_owner,
     settle_gaps,
 )
+from harmless_calls import settle_old_gaps
 from integration_commands import announce_wait, is_ancestor
 from integration_lock import DEFAULT_WAIT_SECONDS, LockTimeoutError, hold_integration_lock
 from own_lines import ContestedLine, OwnCommitContent, build_own_content, list_foreign_lines
@@ -385,8 +386,7 @@ def validate_message(message: str) -> tuple[int, int, int, int]:
     subject_length = len(subject)
     if subject_length > MAX_SUBJECT_LENGTH:
         fail(
-            f"FAIL: subject {subject_length} chars > {MAX_SUBJECT_LENGTH}\n"
-            f"  subject: {subject}",
+            f"FAIL: subject {subject_length} chars > {MAX_SUBJECT_LENGTH}\n  subject: {subject}",
             EXIT_VALIDATION,
         )
     if not any(subject.startswith(f"{prefix}: ") for prefix in VALID_PREFIXES):
@@ -415,8 +415,7 @@ def validate_message(message: str) -> tuple[int, int, int, int]:
         fail("FAIL: empty body", EXIT_VALIDATION)
     if body_nonblank_count > MAX_BODY_NONBLANK_LINES:
         fail(
-            f"FAIL: body has {body_nonblank_count} non-blank lines, "
-            f"max {MAX_BODY_NONBLANK_LINES}",
+            f"FAIL: body has {body_nonblank_count} non-blank lines, max {MAX_BODY_NONBLANK_LINES}",
             EXIT_VALIDATION,
         )
     bullet_count = sum(1 for line in body_lines if line.startswith("- "))
@@ -1486,11 +1485,14 @@ def read_task_gaps() -> tuple[GuardGap, ...]:
 
 def check_folder_owner(accept_gaps: bool) -> None:
     """In a task worktree only its owner commits, and only once the user saw the calls the folder guard could not
-    match to the owner record."""
+    match to the owner record. The gaps whose calls never ran or changed nothing kept are first moved out of that
+    record, since the commit has no hook time limit for reading their transcripts (review, 2026-12-07), and only once
+    the owner is known, since moving them rewrites the owner's record (review, 2026-12-08)."""
     worktree = find_task_worktree()
 
     check_task_owner()
     if worktree is not None:
+        settle_old_gaps(worktree)
         check_gaps_accepted(worktree, accept_gaps)
 
 

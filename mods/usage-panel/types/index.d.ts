@@ -130,9 +130,10 @@ export type CodexRunState = 'running' | 'done' | 'stopped' | 'unknown'
 export type CodexWorkState = CodexRunState | 'starting'
 export type CodexRecord = CodexWork & { finishedAt?: number }
 
-// The model and reasoning effort a Codex run works with, as Codex spells them.
-// No `effort` when Codex leaves it to the model's own default.
-export type CodexSetting = { model: string; effort?: string }
+// The model and reasoning effort a run works with, as its tool spells them.
+// No `effort` when the tool leaves it to the model's own default.
+export type ModelSetting = { model: string; effort?: string }
+export type CodexSetting = ModelSetting
 
 // What the reader script reads from the run records alone.
 export type CodexLocalOutput = {
@@ -162,6 +163,24 @@ export type Shared<T> = { at: number; output: T }
 // A file of shared readings, one per key: the folder a server reading was made
 // for, or none (the empty key) for a reading that is the same in every folder.
 export type SharedFile<T> = { entries?: Record<string, Shared<T>> }
+
+// Gemini's limits as the band shows them, from `agy usage` through the outside
+// review's reader; `readAt` is when the reading this session last took was
+// made, here or in another session, or when its own read failed.
+export type Gemini = {
+  limits: Limit[]
+  limitsAt?: number
+  readAt?: number
+  // The model and thinking level the outside review starts Gemini with.
+  setting?: ModelSetting
+}
+
+// What the shared Gemini reader prints: the limits as used shares, or why none.
+export type GeminiOutput = {
+  limits?: Limit[]
+  setting?: ModelSetting
+  error?: string
+}
 
 export type Codex = {
   limits: Limit[]
@@ -322,6 +341,8 @@ declare module 'claude-code' {
       where: Shaped<Where | null>
       helpers: Shaped<Helper[]>
       codex: Shaped<Codex>
+      gemini: Shaped<Gemini>
+      codexShown: Shaped<boolean>
       insights: Shaped<Insight[]>
       note: Shaped<Insight | null>
       tick: Shaped<number>

@@ -109,6 +109,27 @@ class OwnerCommitTest(unittest.TestCase):
         self.assertEqual(folder_owner.read_gaps(worktree), [])
         self.assertEqual(self.world.bash(OWNER, ACCEPT_COMMAND, self.worktree), PASS)
 
+    def test_a_gap_whose_call_never_ran_does_not_stop_the_commit(self) -> None:
+        """The commit first moves out the gaps whose calls a permission step turned down before they ran, as their
+        session's transcript records, so the user is not asked about them (request of 2026-12-06)."""
+        worktree = self.add_never_run_gap()
+
+        self.world.write(self.worktree, NOTES, CODEX_TEXT)
+        result = self.commit(OWNER, COMMIT_MESSAGE, NOTES)
+
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertEqual(folder_owner.read_gaps(worktree), [])
+
+    def test_another_sessions_refused_commit_leaves_the_owners_gaps(self) -> None:
+        """Moving gaps out rewrites the owner's record, which only the owner may write (review, 2026-12-08)."""
+        worktree = self.add_never_run_gap()
+
+        self.world.write(self.worktree, NOTES, CODEX_TEXT)
+        result = self.commit(OTHER, COMMIT_MESSAGE, NOTES)
+
+        self.assertEqual(result.returncode, NOT_OWNER_EXIT, result.stdout + result.stderr)
+        self.assertEqual([gap.what for gap in folder_owner.read_gaps(worktree)], ["Bash: rm -rf src"])
+
     def test_accepting_gaps_no_dialog_showed_is_refused(self) -> None:
         worktree = folder_owner.find_linked_worktree(self.worktree)
 
@@ -266,6 +287,18 @@ class OwnerCommitTest(unittest.TestCase):
 
     def commit(self, session: Session | None, *arguments: str) -> subprocess.CompletedProcess[str]:
         return self.world.run_commit(session, self.worktree, *arguments)
+
+    def add_never_run_gap(self) -> folder_owner.LinkedWorktree | None:
+        """A gap of another session's call that the user turned down before it ran, as its transcript records."""
+        worktree = folder_owner.find_linked_worktree(self.worktree)
+        transcript = self.world.root / "other.jsonl"
+        part = {"type": "tool_result", "tool_use_id": "toolu_no", "content": ""}
+        decision = {"decision": "reject", "source": "user_reject", "reasonCode": "user_reject"}
+        line = {"type": "user", "message": {"content": [part]}, "permissionDecision": decision}
+
+        transcript.write_text(json.dumps(line) + "\n", encoding=ENCODING)
+        folder_owner.add_gap(worktree, identity(OTHER), "Bash: rm -rf src", "toolu_no", str(transcript))
+        return worktree
 
     def run_shell_guard(self, command: str) -> dict[str, object] | None:
         payload = {

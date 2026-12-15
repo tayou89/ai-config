@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import datetime
+import importlib.util
 import json
 import os
 import subprocess
@@ -11,7 +12,9 @@ import sys
 import tempfile
 import unittest
 from pathlib import Path
+from types import ModuleType
 from typing import Any
+from unittest import mock
 
 REPOSITORY_ROOT = Path(__file__).resolve().parent.parent
 HOOK_SCRIPT = REPOSITORY_ROOT / "scripts" / "question-log-hook.py"
@@ -35,6 +38,15 @@ class QuestionLogTest(unittest.TestCase):
 
     def tearDown(self) -> None:
         self._home.cleanup()
+
+    def test_questions_made_at_the_same_moment_get_different_ids(self) -> None:
+        question_log = _load_question_log()
+
+        with mock.patch.object(question_log.time, "time", return_value=1.0):
+            first = question_log._make_question_entry(SESSION, "dialog", "첫 질문인가요?", "")
+            second = question_log._make_question_entry(SESSION, "dialog", "둘째 질문인가요?", "")
+
+        self.assertNotEqual(first["id"], second["id"])
 
     def test_records_dialog_question_with_its_answer(self) -> None:
         self._answer_dialog("배포 스크립트를 지금 돌릴까요?", "아니요, 내일")
@@ -134,6 +146,15 @@ class QuestionLogTest(unittest.TestCase):
 
         self.assertEqual(len(decision_lines), 1)
         self.assertIn("[withdraw, once; only 개발 환경에서만", decision_lines[0])
+
+    def test_recorders_reading_shows_apart_from_the_users_limits(self) -> None:
+        self._add_decision(DEPLOY_TARGET, "이런 것도 정하고 보고해", "approve", reading="화면 세부만")
+        result = self._run_answers("find", "설정", "저장소", "규칙", "커밋", "푸시")
+        decision_lines = [line for line in result.stdout.splitlines() if line.startswith("[decision]")]
+
+        self.assertEqual(len(decision_lines), 1)
+        self.assertIn("[approve, once; recorder's own reading, not the user's words: 화면 세부만]", decision_lines[0])
+        self.assertNotIn("only", decision_lines[0])
 
     def test_observation_points_to_its_own_session_across_months(self) -> None:
         self.log.mkdir(parents=True)
@@ -300,11 +321,11 @@ class QuestionLogTest(unittest.TestCase):
     def _submit(self, prompt: str) -> dict[str, Any]:
         return self._run_hook({"hook_event_name": "UserPromptSubmit", "session_id": SESSION, "prompt": prompt})
 
-    def _add_decision(self, target: str, answer: str, relation: str, conditions: str = "") -> None:
+    def _add_decision(self, target: str, answer: str, relation: str, conditions: str = "", reading: str = "") -> None:
         self._run_answers(
             "add",
             *("--target", target, "--answer", answer, "--relation", relation),
-            *("--scope", "once", "--source", "session-0", "--conditions", conditions),
+            *("--scope", "once", "--source", "session-0", "--conditions", conditions, "--reading", reading),
         )
 
     def _make_tool(self, event: str, tool_name: str, tool_input: dict[str, Any]) -> dict[str, Any]:
@@ -340,6 +361,21 @@ class QuestionLogTest(unittest.TestCase):
         lines = [line for path in paths for line in path.read_text(encoding="utf-8").splitlines()]
 
         return [json.loads(line) for line in lines if line.strip()]
+
+
+
+def _load_question_log() -> ModuleType:
+    path = REPOSITORY_ROOT / "scripts" / "question_log.py"
+    specification = importlib.util.spec_from_file_location("question_log", path)
+
+    if specification and specification.loader:
+        module = importlib.util.module_from_spec(specification)
+
+        sys.modules["question_log"] = module
+        specification.loader.exec_module(module)
+        return module
+    else:
+        raise ImportError("cannot load question_log")
 
 
 if __name__ == "__main__":

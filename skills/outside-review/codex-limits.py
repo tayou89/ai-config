@@ -45,9 +45,9 @@ def read_limits(codex):
     try:
         send(process, {'id': INITIALIZE_ID, 'method': 'initialize',
                        'params': {'clientInfo': {'name': 'outside-review', 'version': '1'}}})
-        deadline = time.time() + TIMEOUT_SECONDS
+        deadline = time.monotonic() + TIMEOUT_SECONDS
 
-        while time.time() < deadline:
+        while time.monotonic() < deadline:
             if not select.select([process.stdout], [], [], 0.5)[0]:
                 continue
             line = process.stdout.readline()
