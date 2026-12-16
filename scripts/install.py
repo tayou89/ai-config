@@ -192,6 +192,7 @@ RUNTIME_SCRIPTS = (
     "secret_files.py",
     "secret_text.py",
     "secret_paths.py",
+    "remote_hosts.py",
     "shell_command.py",
     "integration_commands.py",
     "session_lineage.py",

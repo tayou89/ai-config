@@ -13,11 +13,14 @@ from collections.abc import Sequence
 from pathlib import Path
 
 from orca_calls import ORCA_ROUTING_VARIABLES, is_orca_call, is_routing_assigned, writes_no_folder
+from remote_hosts import SSH_PROGRAM
 from shell_command import (
     ANY_SHELL_BUILTIN_NAMES,
+    INSTALLED_PROGRAM_FOLDERS,
     OPTION_END,
     OPTION_PREFIX,
     ORIGIN_SEPARATOR,
+    SECURE_COPY_PROGRAM,
     SET_NAME,
     SET_OPTION_NAME_LETTER,
     CommandCall,
@@ -83,7 +86,6 @@ _PROGRAM_RUNNING_VARIABLES = frozenset(
         "VISUAL",
     },
 )
-_SYSTEM_PROGRAM_FOLDERS = frozenset({"/bin", "/sbin", "/usr/bin", "/usr/sbin", "/usr/local/bin", "/opt/homebrew/bin"})
 _WORKTREE_LIST_ACTION = "list"
 _BRANCH_SUBCOMMAND = "branch"
 _CONFIG_SUBCOMMAND = "config"
@@ -382,10 +384,8 @@ RUN_TIME_PREFIX = RUN_TIME_FOLDER + os.sep
 _HIDDEN_NAME_PREFIX = "."
 QUOTES = "'\""
 URL_SCHEME_PATTERN = re.compile(r"^[A-Za-z][A-Za-z0-9+.-]*://")
-SSH_PROGRAM = "ssh"
-_SCP_PROGRAM = "scp"
 _SFTP_PROGRAM = "sftp"
-SSH_FAMILY = frozenset({SSH_PROGRAM, _SCP_PROGRAM, _SFTP_PROGRAM})
+SSH_FAMILY = frozenset({SSH_PROGRAM, SECURE_COPY_PROGRAM, _SFTP_PROGRAM})
 REMOTE_ORIGIN_PREFIX = "remote command on "
 _PARENT_FOLDER = ".."
 CODE_INTERPRETERS = frozenset({"python", "python3", "node", "perl", "ruby", "php", "deno", "bun", "osascript"})
@@ -532,7 +532,7 @@ def _read_program_name(word: str) -> str:
     a reading program's name."""
     folder, name = os.path.split(word)
 
-    return name if not folder or folder in _SYSTEM_PROGRAM_FOLDERS else ""
+    return name if not folder or folder in INSTALLED_PROGRAM_FOLDERS else ""
 
 
 def _is_reading_git(subcommand: str, arguments: list[str], global_options: list[str]) -> bool:

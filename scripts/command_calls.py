@@ -20,7 +20,6 @@ from command_reading import (
     INLINE_CODE_LETTERS,
     INLINE_CODE_LONG_OPTIONS,
     REMOTE_ORIGIN_PREFIX,
-    SSH_PROGRAM,
     VALUE_SEPARATOR,
     is_hidden,
     is_remote,
@@ -30,6 +29,7 @@ from command_reading import (
     read_interpreter,
     read_program,
 )
+from remote_hosts import SSH_PROGRAM, read_ssh_host
 from shell_command import (
     OPTION_END,
     OPTION_PREFIX,
@@ -39,16 +39,12 @@ from shell_command import (
     ShellDefinitions,
     expand_shell_command,
     read_text_file,
+    split_ssh_command,
 )
 from skill_gate_records import get_config_directory
 from tool_calls import SHELL_TOOLS, read_command
 
 _WINDOWS_PROGRAM_SUFFIX = ".exe"
-PORT_SEPARATOR = ":"
-IPV6_BRACKETS = "[]"
-USER_SEPARATOR = "@"
-SSH_VALUE_LETTERS = "BbcDEeFIiJLlmOopQRSWw"
-COPY_URL_PATTERN = re.compile(r"^(?:scp|sftp|rsync|ssh)://(?:[^@/]+@)?(\[[^\]]+\]|[^/:]+)", re.IGNORECASE)
 INNER_DEPTH = 3
 RUNNER_ORIGIN_PREFIX = "runner "
 _UV_RUN_VALUE_OPTIONS = frozenset(
@@ -259,48 +255,6 @@ def _is_same_file(path: str, other: str) -> bool:
         return False
 
 
-def split_ssh_words(arguments: Sequence[str], value_letters: str) -> tuple[list[tuple[str, str]], list[str]]:
-    """The options, each letter with its value, and the words from the first operand on, as ssh and its kin read
-    them."""
-    options: list[tuple[str, str]] = []
-    pending = ""
-
-    for index, argument in enumerate(arguments):
-        if pending:
-            options.append((pending, argument))
-            pending = ""
-        elif argument == OPTION_END:
-            return options, list(arguments[index + 1 :])
-        elif is_short_option(argument):
-            group, pending = _read_option_group(argument[1:], value_letters)
-            options.extend(group)
-        else:
-            return options, list(arguments[index:])
-    return options, []
-
-
-def _read_option_group(letters: str, value_letters: str) -> tuple[list[tuple[str, str]], str]:
-    """A group's letters with their values, and the letter whose value is the next word, or "" when none waits."""
-    position = next((index for index, letter in enumerate(letters) if letter in value_letters), len(letters))
-    flags = [(letter, "") for letter in letters[:position]]
-    value = letters[position + 1 :]
-
-    if position == len(letters):
-        return flags, ""
-    elif value:
-        return [*flags, (letters[position], value)], ""
-    else:
-        return flags, letters[position]
-
-
-def read_ssh_host(destination: str) -> str:
-    """The machine in an ssh or sftp destination: [user@]host[:path], or ssh:// and sftp:// addresses."""
-    url = COPY_URL_PATTERN.match(destination)
-    plain = destination.rsplit(USER_SEPARATOR, 1)[-1].split(PORT_SEPARATOR, 1)[0]
-
-    return (url.group(1) if url else plain).strip(IPV6_BRACKETS).casefold()
-
-
 def add_inner_calls(calls: list[CommandCall]) -> ExpandedCalls:
     """The calls with the commands a package runner starts and those ssh runs on the other machine, read like local
     ones so they meet the same checks, a few levels deep; the nesting check asks about anything deeper (user decision
@@ -484,16 +438,18 @@ def list_remote_texts(call: CommandCall) -> list[str]:
 
 
 def read_remote_command(call: CommandCall) -> str:
-    """What ssh runs on the other machine: its words after the destination, joined as ssh joins them."""
-    operands = split_ssh_words(call.argv[1:], SSH_VALUE_LETTERS)[1] if read_program(call) == SSH_PROGRAM else []
+    """What ssh runs on the other machine: its words after the destination and the options OpenSSH reads after it,
+    joined as ssh joins them, so `ssh host -p 2222 rm x` runs `rm x` there (ssh.c, read 2026-12-16; review of the
+    code, 2026-12-16)."""
+    words = split_ssh_command(call.argv[1:]).command_words if read_program(call) == SSH_PROGRAM else ()
 
-    return " ".join(operands[1:])
+    return " ".join(words)
 
 
 def _read_remote_host(call: CommandCall) -> str:
-    operands = split_ssh_words(call.argv[1:], SSH_VALUE_LETTERS)[1]
+    destination = split_ssh_command(call.argv[1:]).destination
 
-    return read_ssh_host(operands[0]) if operands else ""
+    return read_ssh_host(destination) if destination else ""
 
 
 def reads_remote_program_input(command: str) -> bool:

@@ -49,6 +49,7 @@ from owner_world import (
     terminal_row,
     working_process,
 )
+from ssh_fakes import OTHER_ALIAS, write_fake_ssh
 from workflow_world import BASE, ENCODING, SCRIPTS_DIRECTORY
 
 NESTED_SHELLS = 14
@@ -1373,6 +1374,53 @@ class ReviewedBypassTest(unittest.TestCase):
 
         self.assertEqual(json.loads(plain.stdout)["hookSpecificOutput"]["permissionDecision"], ASK)
         self.assertEqual(json.loads(guessed.stdout), json.loads(plain.stdout))
+
+    def test_paths_another_computer_uses_are_not_this_folder(self) -> None:
+        """The words an ssh call runs on another computer, and an scp target there, name that computer's folders, so
+        naming this folder in them uses nothing here; on this computer, or with ssh settings, a tag, a machine on the
+        way, a search path or `hash` the line sets, a word that may stand for several, or anything else on the line
+        that may change what the lookup reads, which may lead the name back here or run another program, they count as
+        before (2026-12-16; review of the plan and the code, 2026-12-16 and 2026-12-17)."""
+        commands = [
+            (f"ssh {OTHER_ALIAS} ls {self.folder}", PASS),
+            (f"ssh {OTHER_ALIAS} -p 2222 make -C {self.folder}", PASS),
+            (f"scp {self.folder}/README.md {OTHER_ALIAS}:{self.folder}/a", PASS),
+            (f"ssh localhost make -C {self.folder}", DENY),
+            (f"ssh -o HostName=127.0.0.1 {OTHER_ALIAS} make -C {self.folder}", DENY),
+            (f"ssh {OTHER_ALIAS} -F config make -C {self.folder}", DENY),
+            (f"ssh -P tag {OTHER_ALIAS} make -C {self.folder}", DENY),
+            (f"ssh -J {OTHER_ALIAS} localhost make -C {self.folder}", DENY),
+            (f"ssh me@{OTHER_ALIAS} make -C {self.folder}", PASS),
+            (f"scp /tmp/a localhost:{self.folder}/a", DENY),
+            (f"PATH=/tmp:/usr/bin:/bin ssh -f {OTHER_ALIAS} {self.folder}/README.md", DENY),
+            (f"declare -nx REF=PATH && REF=/tmp:/usr/bin:/bin && ssh -f {OTHER_ALIAS} {self.folder}/README.md", DENY),
+            (f"hash -p /tmp/ssh ssh; ssh -f {OTHER_ALIAS} {self.folder}/README.md", DENY),
+            (f"echo 'HostName 127.0.0.1' >> ~/.ssh/config; ssh {OTHER_ALIAS} ls {self.folder}", DENY),
+            (f"ssh {OTHER_ALIAS} {{-v,-o}} HostName=127.0.0.1 rm -rf {self.folder}/README.md", DENY),
+            (f"ssh {OTHER_ALIAS} rm -rf {self.folder}/*", DENY),
+            (f"cd /tmp && ssh {OTHER_ALIAS} ls {self.folder} | grep x", PASS),
+        ]
+
+        write_fake_ssh(self.world.root / "bin")
+        for command, expected in commands:
+            with self.subTest(command=command):
+                self.assertEqual(self.world.bash(OTHER, command, self.world.root), expected)
+
+    def test_calls_the_guard_cannot_read_for_sure_still_use_this_folder(self) -> None:
+        """An ssh option that a word known only when the line runs may hold, and an ssh, rsync, or scp from outside the
+        system folders, which may be another program under that name, keep naming this folder a use of it (review of
+        the plan v2, 2026-12-16)."""
+        commands = [
+            (f'read opt; ssh {OTHER_ALIAS} "$opt" {self.folder}/log', self.world.root),
+            (f"/tmp/ssh -rf {OTHER_ALIAS} {self.folder}", self.world.root),
+            (f"/tmp/scp README.md {OTHER_ALIAS}:x", self.worktree),
+            (f"/tmp/rsync -rf README.md {OTHER_ALIAS}:x", self.worktree),
+        ]
+
+        write_fake_ssh(self.world.root / "bin")
+        for command, cwd in commands:
+            with self.subTest(command=command):
+                self.assertEqual(self.world.bash(OTHER, command, cwd), DENY)
 
     def test_removing_a_folder_that_holds_the_worktree_or_its_record_is_refused(self) -> None:
         worktrees = shlex.quote(str(self.world.original / ".claude" / "worktrees"))

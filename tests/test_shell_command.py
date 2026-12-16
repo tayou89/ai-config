@@ -42,6 +42,7 @@ CONFIG_VARIABLE = "CLAUDE_CONFIG_DIR"
 if str(SCRIPTS_DIRECTORY) not in sys.path:
     sys.path.insert(0, str(SCRIPTS_DIRECTORY))
 
+from remote_hosts import forget_machine_answers, is_other_computer  # noqa: E402
 from shell_command import (  # noqa: E402
     COUNT_LETTERS,
     DATE_NUMBER_CONVERSIONS,
@@ -49,8 +50,10 @@ from shell_command import (  # noqa: E402
     DYNAMIC_PLACEHOLDER,
     MAX_SCRIPT_BYTES,
     MAX_SYNTAX_CHECKS,
+    SSH_VALUE_LETTERS,
     SYNTAX_CHECK_SECONDS,
     USER_ID_NUMBER_LETTERS,
+    CommandCall,
     CommandExpander,
     ExpansionLimitError,
     GhAliasReadError,
@@ -68,7 +71,11 @@ from shell_command import (  # noqa: E402
     parse_git_command,
     read_gh_alias,
     read_git_alias,
+    split_rsync_words,
+    split_ssh_command,
+    split_ssh_words,
 )
+from ssh_fakes import FAILING_ALIAS, OTHER_ALIAS, use_fake_ssh  # noqa: E402
 
 OTHER_WORK_DIRECTORY = "/home/someone"
 NESTING_DEPTH = 16
@@ -1787,6 +1794,308 @@ class WrittenFilesTest(unittest.TestCase):
                 last = expand_shell_command(command, OTHER_WORK_DIRECTORY, NO_CONFIG_DIRECTORY)[-1]
 
                 self.assertEqual((last.write_targets, last.cwd), (expected, cwd))
+
+
+class RemoteCopyOperandTest(unittest.TestCase):
+    """rsync and scp targets read with each program's options, and placed by the folder guard: a target on another
+    computer changes nothing here, one on this computer lands at its path from the login's home folder, and options that
+    may send a name elsewhere than the user's ssh settings say make every machine count as this computer (2026-12-16:
+    rsync's `new-macbook:folder/` was read as a folder inside the current one)."""
+
+    def setUp(self) -> None:
+        self.home = str(use_fake_ssh(self, forget_machine_answers).home)
+
+    def place(self, command: str) -> list[str]:
+        return self.read(command).list_placed_files(is_other_computer)
+
+    def read(self, command: str) -> CommandCall:
+        return expand_shell_command(command, WORK_DIRECTORY, NO_CONFIG_DIRECTORY)[-1]
+
+    def test_targets_are_placed_on_the_computer_they_name(self) -> None:
+        home_file = os.path.join(self.home, "Desktop/x/")
+        cases = [
+            (f"rsync -a dir/ {OTHER_ALIAS}:Desktop/x/", []),
+            ("rsync -a dir/ localhost:Desktop/x/", [home_file]),
+            (f"rsync -a {OTHER_ALIAS}:x ./y", ["./y"]),
+            (f"rsync --remove-source-files ./a {OTHER_ALIAS}:b/", ["./a"]),
+            (f"rsync --remove-source-files {OTHER_ALIAS}:a ./b", ["./b"]),
+            (f"rsync a {FAILING_ALIAS}:/srv/x", ["/srv/x"]),
+            (f"scp a {OTHER_ALIAS}:x", []),
+            (f"scp -P 22 a {OTHER_ALIAS}:x", []),
+            (f"scp {OTHER_ALIAS}:x ./y", ["./y"]),
+            ("scp -r a 127.0.0.1:/srv/x", ["/srv/x"]),
+            ("scp a scp://localhost//srv/x", ["/srv/x"]),
+            ("scp a b", ["b"]),
+            (f"cp a {OTHER_ALIAS}:x", [f"{OTHER_ALIAS}:x"]),
+        ]
+
+        for command, expected in cases:
+            with self.subTest(command=command):
+                self.assertEqual(self.place(command), expected)
+
+    def test_a_remote_shell_that_may_lead_elsewhere_keeps_the_target_here(self) -> None:
+        """Only plain ssh keeps the user's ssh settings: another program, options that pick other settings, quoting
+        rsync splits by rules of its own, and an `RSYNC_RSH` the line sets and exports all count every machine as this
+        computer (review of the plan, 2026-12-16)."""
+        cases = [
+            (f"rsync -e 'ssh -p 2222' a {OTHER_ALIAS}:/srv/x", []),
+            (f"rsync -avze 'ssh -p 2222' a {OTHER_ALIAS}:/srv/x", []),
+            (f"rsync --rsh=/usr/bin/ssh a {OTHER_ALIAS}:/srv/x", []),
+            (f"RSYNC_RSH=ssh rsync a {OTHER_ALIAS}:/srv/x", []),
+            (f"rsync -e 'ssh -o HostName=127.0.0.1' a {OTHER_ALIAS}:/srv/x", ["/srv/x"]),
+            (f"rsync -e 'ssh -P tag' a {OTHER_ALIAS}:/srv/x", ["/srv/x"]),
+            (f"rsync -e /tmp/evil/ssh a {OTHER_ALIAS}:/srv/x", ["/srv/x"]),
+            (f'rsync -e \'ssh -E "/tmp/x\\" -o HostName=127.0.0.1"\' a {OTHER_ALIAS}:/srv/x', ["/srv/x"]),
+            (f"RSYNC_RSH='ssh -F cfg' rsync a {OTHER_ALIAS}:/srv/x", ["/srv/x"]),
+            (f"export RSYNC_RSH=ssh; rsync a {OTHER_ALIAS}:/srv/x", ["/srv/x"]),
+            (f"declare -x RSYNC_RSH=ssh; rsync a {OTHER_ALIAS}:/srv/x", ["/srv/x"]),
+            (f"scp -F cfg a {OTHER_ALIAS}:/srv/x", ["/srv/x"]),
+            (f"scp -D /usr/libexec/sftp-server a {OTHER_ALIAS}:/srv/x", ["/srv/x"]),
+            (f"scp -rJ{OTHER_ALIAS} a {OTHER_ALIAS}:/srv/x", ["/srv/x"]),
+        ]
+
+        for command, expected in cases:
+            with self.subTest(command=command):
+                self.assertEqual(self.place(command), expected)
+
+    def test_an_inherited_remote_shell_counts_too(self) -> None:
+        with mock.patch.dict(os.environ, {"RSYNC_RSH": "ssh -o HostName=127.0.0.1"}):
+            self.assertEqual(self.place(f"rsync a {OTHER_ALIAS}:/srv/x"), ["/srv/x"])
+
+    def test_options_are_read_as_each_program_reads_them(self) -> None:
+        """rsync reads options after its operands and values after `=` or in the next word, and scp stops at `--`, so
+        the destination is the last operand each reads (rsync's options.c and OpenSSH's scp.c, read 2026-12-16)."""
+        cases = [
+            (f"rsync -a /tmp/x/ ./ --exclude {OTHER_ALIAS}:x", ["./"], ["./"]),
+            (f"rsync -a --exclude={OTHER_ALIAS}:x /tmp/x/ ./y", ["./y"], ["./y"]),
+            ("rsync -a ./a -- -dest", ["-dest"], ["-dest"]),
+            (f"rsync -aB 512 ./a {OTHER_ALIAS}:b", [f"{OTHER_ALIAS}:b"], []),
+            (f"scp {OTHER_ALIAS}:x -- -victim", ["-victim"], ["-victim"]),
+            (f"scp -o Port=22 a {OTHER_ALIAS}:x", [f"{OTHER_ALIAS}:x"], [os.path.join(self.home, "x")]),
+        ]
+
+        for command, changed, placed in cases:
+            with self.subTest(command=command):
+                self.assertEqual((self.read(command).list_changed_files(), self.place(command)), (changed, placed))
+
+    def test_rsync_logs_and_batches_are_written_here(self) -> None:
+        cases = [
+            (f"rsync --log-file=sync.log -a ./ {OTHER_ALIAS}:x/", ["sync.log"]),
+            (f"rsync --log-file sync.log -a ./ {OTHER_ALIAS}:x/", ["sync.log"]),
+            (f"rsync --write-batch=b -a ./ {OTHER_ALIAS}:x/", ["b", "b.sh"]),
+            (f"rsync --only-write-batch b -a ./ {OTHER_ALIAS}:x/", ["b", "b.sh"]),
+        ]
+
+        for command, expected in cases:
+            with self.subTest(command=command):
+                call = self.read(command)
+
+                self.assertEqual(self.place(command), expected)
+                self.assertEqual(call.list_filled_files(), [*expected, f"{OTHER_ALIAS}:x/"])
+
+    def test_other_readers_take_targets_as_written(self) -> None:
+        call = self.read(f"rsync --remove-source-files ./a {OTHER_ALIAS}:b/")
+
+        self.assertEqual(call.list_changed_files(), ["./a", f"{OTHER_ALIAS}:b/"])
+        self.assertEqual(call.list_filled_files(), [f"{OTHER_ALIAS}:b/"])
+
+    def test_a_target_known_only_when_the_line_runs_stays_on_this_computer(self) -> None:
+        """A machine known only when the line runs may be this computer, so the folder after it is judged here, and a
+        reader of hidden writes sees it as known only then (review of the plan, 2026-12-16); a word that starts with
+        such text may also be an option, so every word counts as a place the copy may write (review of the plan v2,
+        2026-12-16)."""
+        call = self.read('rsync a "$TARGET_MACHINE:/srv/x"')
+
+        self.assertEqual(call.list_placed_files(is_other_computer), ["a", "$TARGET_MACHINE:/srv/x", "/srv/x"])
+        self.assertTrue(call.is_dynamic_text("/srv/x"))
+        self.assertFalse(self.read("rsync a localhost:/srv/x").is_dynamic_text("/srv/x"))
+
+    def test_a_remote_shell_is_split_as_rsync_and_openrsync_split_it(self) -> None:
+        """rsync 3 splits its remote shell at spaces and openrsync at every blank, both reading quotes and a doubled
+        quote inside them as one quote, so the log ssh's `-E` writes is found in either reading, and a shell rsync
+        cannot split leaves the target on this computer (rsync(1), openrsync's fargs.c; checklist review of the code,
+        2026-12-17)."""
+        home_folder = os.path.join(self.home, "x/")
+        cases = [
+            (f"rsync -e ' ssh -E log' -a dir/ {OTHER_ALIAS}:x/", ["log", home_folder]),
+            (f"rsync -e \"ssh -E 'lo''g'\" -a dir/ {OTHER_ALIAS}:x/", ["lo'g", home_folder]),
+            (f'rsync -e "ssh -E \'log" -a dir/ {OTHER_ALIAS}:x/', [home_folder]),
+            (f"rsync -e $'ssh\\v-E\\vlog' -a dir/ {OTHER_ALIAS}:x/", ["log", home_folder]),
+            (f"rsync -e 'ssh -p 22' -a dir/ {OTHER_ALIAS}:x/", []),
+        ]
+
+        for command, expected in cases:
+            with self.subTest(command=command):
+                self.assertEqual(self.place(command), expected)
+
+    def test_a_line_that_may_change_the_lookup_keeps_every_target_here(self) -> None:
+        """A call marked as sharing its line with something that may change what the lookup reads places every target
+        on this computer and runs no ssh command words elsewhere (checklist review of the code, 2026-12-17)."""
+        copy = dataclasses.replace(self.read(f"rsync -a dir/ {OTHER_ALIAS}:x/"), line_changes_lookup=True)
+        remote = self.read(f"ssh {OTHER_ALIAS} ls /srv")
+        marked = dataclasses.replace(remote, line_changes_lookup=True)
+
+        self.assertEqual(copy.list_placed_files(is_other_computer), [os.path.join(self.home, "x/")])
+        self.assertEqual(remote.count_remote_command_words(is_other_computer), 2)
+        self.assertEqual(marked.count_remote_command_words(is_other_computer), 0)
+
+    def test_long_rsync_options_stand_for_every_name_they_start(self) -> None:
+        """openrsync, the rsync this Mac runs, takes the start of a long option's name (`--versio` printed its version,
+        2026-12-16), so a start stands for each name it begins, with the files those options write, and a start that
+        may name options read differently keeps every operand here, both as written and where it lands here (review of
+        the plan v2 and the code, 2026-12-16)."""
+        cases = [
+            (f"rsync -a /tmp/x/ ./ --suf {OTHER_ALIAS}:x", ["./"]),
+            (f"rsync --remove-so ./a {OTHER_ALIAS}:b/", ["./a"]),
+            (f"rsync --remove-sent-files ./a {OTHER_ALIAS}:b/", ["./a"]),
+            (f"rsync --write-b=b -a ./ {OTHER_ALIAS}:x/", ["b", "b.sh"]),
+            (f"rsync --only-w b -a ./ {OTHER_ALIAS}:x/", ["b", "b.sh"]),
+            (f"rsync --place=p.log -a ./ {OTHER_ALIAS}:x/", ["p.log"]),
+            (f"rsync --e x ./ {OTHER_ALIAS}:x/", ["x", "./", f"{OTHER_ALIAS}:x/", os.path.join(self.home, "x/")]),
+            (f"rsync --no-such-option ./ {OTHER_ALIAS}:x/", ["./", f"{OTHER_ALIAS}:x/", os.path.join(self.home, "x/")]),
+        ]
+
+        for command, expected in cases:
+            with self.subTest(command=command):
+                self.assertEqual(self.place(command), expected)
+
+    def test_a_word_that_may_hold_an_option_keeps_every_target_here(self) -> None:
+        """A word known only when the line runs may be an option that moves the destination or names a file, and xargs
+        may add words, so every word that is no option counts as a place the copy may write here, both as written and
+        where it lands here (review of the plan v2 and the code, 2026-12-16)."""
+        home_folder = os.path.join(self.home, "x/")
+        target = f"{OTHER_ALIAS}:x/"
+        cases = [
+            (f'read o; rsync -a "$o" ./ {target}', ["${...}", "./", target, home_folder]),
+            (f'read o; scp "$o" ./a {target}', ["${...}", "./a", target, home_folder]),
+            (f'read o; rsync "--$o=1" ./ {target}', ["./", target, home_folder]),
+            (f"echo ./ | xargs rsync -a /tmp/x/ {target}", ["/tmp/x/", target, home_folder]),
+            (f'read o; rsync "--log-file=$o" ./ {OTHER_ALIAS}:x/', ["${...}"]),
+        ]
+
+        for command, expected in cases:
+            with self.subTest(command=command):
+                self.assertEqual(self.place(command), expected)
+
+    def test_the_receiving_side_and_other_programs_keep_targets_here(self) -> None:
+        """rsync's `--server` and scp's `-t` read their words as this computer's paths, and a program not run by its
+        bare name or from a system folder may be any program, so neither is judged by the machines its words name, and
+        such a program may change every word it is given, also as written (review of the plan v2, 2026-12-16)."""
+        cases = [
+            (f"rsync --server . {OTHER_ALIAS}:file", [".", f"{OTHER_ALIAS}:file"]),
+            (f"scp -t {OTHER_ALIAS}:file", [f"{OTHER_ALIAS}:file"]),
+            (f"/tmp/x/rsync -a ./ {OTHER_ALIAS}:x/", ["./", f"{OTHER_ALIAS}:x/", os.path.join(self.home, "x/")]),
+            (f"/tmp/x/scp a {OTHER_ALIAS}:x/", ["a", f"{OTHER_ALIAS}:x/", os.path.join(self.home, "x/")]),
+            (f"/usr/bin/rsync -a ./ {OTHER_ALIAS}:x/", []),
+        ]
+
+        for command, expected in cases:
+            with self.subTest(command=command):
+                self.assertEqual(self.place(command), expected)
+
+    def test_rsync_reads_options_only_up_to_an_operand_under_posixly_correct(self) -> None:
+        """POSIXLY_CORRECT or POSIX_ME_HARDER makes rsync stop reading options at the first operand (this Mac's rsync
+        took `--exclude` after an operand as a file, 2026-12-16), so a line or process that may set either adds that
+        reading, through a name reference too (review of the plan v2, 2026-12-16)."""
+        cases = {
+            "rsync -a /tmp/x/ --exclude ./y": 1,
+            "POSIXLY_CORRECT=1 rsync -a /tmp/x/ --exclude ./y": 2,
+            "export POSIX_ME_HARDER=1; rsync -a /tmp/x/ --exclude ./y": 2,
+            "declare -n R=POSIXLY_CORRECT; R=1; rsync -a /tmp/x/ --exclude ./y": 2,
+        }
+
+        for command, expected in cases.items():
+            with self.subTest(command=command):
+                self.assertEqual(len(self.read(command).list_rsync_readings()), expected)
+        self.assertEqual(self.place("POSIXLY_CORRECT=1 rsync -a /tmp/x/ --exclude ./y"), ["/tmp/x/", "./y"])
+        with mock.patch.dict(os.environ, {"POSIXLY_CORRECT": "1"}):
+            self.assertEqual(len(self.read("rsync -a /tmp/x/ ./y").list_rsync_readings()), 2)
+
+    def test_logs_ssh_writes_here_count_wherever_its_options_stand(self) -> None:
+        """ssh writes its `-E` log on this computer, given before or after the machine or in rsync's remote shell
+        (ssh.c, read 2026-12-16; review of the plan v2, 2026-12-16)."""
+        cases = [
+            (f"ssh -E early.log {OTHER_ALIAS} uptime", ["early.log"]),
+            (f"ssh {OTHER_ALIAS} -E late.log uptime", ["late.log"]),
+            (f"ssh {OTHER_ALIAS} -- -E x", []),
+            (f"rsync -e 'ssh -v -E shell.log' -a ./ {OTHER_ALIAS}:x/", ["shell.log", os.path.join(self.home, "x/")]),
+        ]
+
+        for command, expected in cases:
+            with self.subTest(command=command):
+                self.assertEqual(self.place(command), expected)
+
+    def test_the_line_records_the_variables_it_sets(self) -> None:
+        cases = {
+            "X=1; echo": {"X"},
+            "export X=1 && echo": {"X"},
+            "read X; echo": {"X"},
+            "X=1 echo": set(),
+            "echo": set(),
+        }
+
+        for command, expected in cases.items():
+            with self.subTest(command=command):
+                self.assertTrue(expected <= self.read(command).line_variables)
+                self.assertFalse(({"X"} - expected) & self.read(command).line_variables)
+
+
+class SshWordTest(unittest.TestCase):
+    def test_ssh_reads_options_after_the_machine_unless_a_double_dash_ends_them(self) -> None:
+        """OpenSSH reads its options again after the machine, up to the command, unless the word before the machine
+        is `--` (ssh.c, read 2026-12-16; review of the plan v2, 2026-12-16)."""
+        cases = [
+            (["host", "-p", "2222", "rm", "x"], ((("p", "2222"),), "host", 0, ("rm", "x"))),
+            (["--", "host", "-p", "2222"], ((), "host", 1, ("-p", "2222"))),
+            (["-v", "--", "host", "-p", "x"], ((("v", ""),), "host", 2, ("-p", "x"))),
+            (["host", "--", "-p"], ((), "host", 0, ("-p",))),
+            (["-E", "log", "host"], ((("E", "log"),), "host", 2, ())),
+            ([], ((), "", None, ())),
+        ]
+
+        for words, expected in cases:
+            with self.subTest(words=words):
+                command = split_ssh_command(words)
+
+                self.assertEqual(
+                    (command.options, command.destination, command.destination_index, command.command_words), expected
+                )
+
+    def test_options_end_at_the_first_operand_or_a_double_dash(self) -> None:
+        cases = [
+            (["-p", "22", "host", "ls", "-l"], ([("p", "22")], ["host", "ls", "-l"])),
+            (["-Ptag", "host"], ([("P", "tag")], ["host"])),
+            (["-vp22", "host"], ([("v", ""), ("p", "22")], ["host"])),
+            (["-v", "--", "-host"], ([("v", "")], ["-host"])),
+            (["-p"], ([], [])),
+        ]
+
+        for words, expected in cases:
+            with self.subTest(words=words):
+                self.assertEqual(split_ssh_words(words, SSH_VALUE_LETTERS), expected)
+
+
+class RsyncWordTest(unittest.TestCase):
+    def test_options_are_read_as_rsync_reads_them(self) -> None:
+        """Long options stand for each full name they start, take a value after `=` or as the next word, and are read
+        for sure only when every name they may stand for takes a value or none does; POSIX order stops options at the
+        first operand (rsync's options.c and popt.c, openrsync's main.c, read 2026-12-16)."""
+        cases = [
+            (["-a", "--suf", "x", "a", "b"], False, ((("-a", ""), ("--suffix", "x")), ("a", "b"), True)),
+            (["--log-file", "l", "a", "b"], False, ((("--log-file", "l"),), ("a", "b"), True)),
+            (["-aB", "512", "a", "b"], False, ((("-a", ""), ("-B", "512")), ("a", "b"), True)),
+            (["--rs=ssh", "a"], False, ((("--rsh", "ssh"), ("--rsync-path", "ssh")), ("a",), True)),
+            (["-a", "--", "-x"], False, ((("-a", ""),), ("-x",), True)),
+            (["--no-such-option", "a"], False, ((("--no-such-option", ""),), ("a",), False)),
+            (["-a", "x/", "--exclude", "h:y"], True, ((("-a", ""),), ("x/", "--exclude", "h:y"), True)),
+        ]
+
+        for words, keeps_posix_order, expected in cases:
+            with self.subTest(words=words):
+                reading = split_rsync_words(words, keeps_posix_order)
+
+                self.assertEqual((reading.options, reading.operands, reading.is_read), expected)
+        self.assertFalse(split_rsync_words(["--e", "x", "a"]).is_read)
 
 
 class FieldSplittingTest(unittest.TestCase):

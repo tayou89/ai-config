@@ -29,6 +29,16 @@ from pathlib import Path
 from typing import Callable, Optional, TypeVar, Union
 
 from patch_files import PATCH_PROGRAMS, PatchError, PatchFile, read_patch
+from remote_hosts import (
+    RSYNC_SCHEME,
+    SECURE_COPY_SCHEME,
+    SSH_PROGRAM,
+    CopyTarget,
+    HostJudge,
+    place_copy_operand,
+    read_copy_target,
+    read_ssh_target,
+)
 from secret_files import is_secret_variable_name, names_secret_variable
 from secret_paths import find_file_secret
 from secret_text import list_assignment_spans
@@ -858,7 +868,8 @@ POSIX_OPTION = "posix"
 OPTION_NAME_SEPARATORS = ("-", "_")
 STARTUP_ORIGIN_PREFIX = "startup "
 EVERY_OPERAND_WRITERS = frozenset({"rm", "rmdir", "unlink", "mv", "touch", "mkdir", "truncate"})
-DESTINATION_WRITERS = frozenset({"cp", "ln", "install", "rsync"})
+SECURE_COPY_PROGRAM = "scp"
+DESTINATION_WRITERS = frozenset({"cp", "ln", "install", "rsync", SECURE_COPY_PROGRAM})
 TEXTLESS_WRITERS = frozenset({"rm", "rmdir", "unlink", "touch", "mkdir"})
 TARGET_FOLDER_PROGRAMS = frozenset({"cp", "mv", "ln", "install"})
 TARGET_FOLDER_OPTION = "--target-directory"
@@ -866,7 +877,320 @@ TARGET_FOLDER_LETTER = "t"
 TARGET_FOLDER_VALUE_LETTERS = {"cp": "St", "mv": "St", "ln": "St", "install": "BSfgmot"}
 MOVE_PROGRAM = "mv"
 RSYNC_PROGRAM = "rsync"
-RSYNC_REMOVE_OPTION = "--remove-source-files"
+RSYNC_REMOVE_OPTIONS = frozenset({"--remove-source-files", "--remove-sent-files"})
+REMOTE_COPY_PROGRAMS = frozenset({RSYNC_PROGRAM, SECURE_COPY_PROGRAM})
+SSH_VALUE_LETTERS = "BDEFIJLOPQRSWbceilmopw"
+SECURE_COPY_VALUE_LETTERS = "DFJMPSXcilo"
+SSH_LOG_LETTER = "E"
+_PLAIN_SSH_LETTERS = frozenset("46AaCfGgKkNnqsTtVvXxYyBbceIimp")
+_PLAIN_SECURE_COPY_LETTERS = frozenset("12346ABCOTdpqrsvPcil")
+_SECURE_COPY_SERVER_LETTERS = frozenset("ft")
+INSTALLED_PROGRAM_FOLDERS = frozenset({"/bin", "/sbin", "/usr/bin", "/usr/sbin", "/usr/local/bin", "/opt/homebrew/bin"})
+_SHELL_QUOTING_CHARACTERS = frozenset("'\"\\")
+_REMOTE_SHELL_QUOTES = "'\""
+_REMOTE_SHELL_SEPARATOR = " "
+_OPENRSYNC_SHELL_SEPARATORS = frozenset(" \t\n\v\f\r")
+_SEARCH_PATH_NAMES = frozenset({SEARCH_PATH_VARIABLE, SEARCH_PATH_ARRAY, NAME_REFERENCE_KEY})
+_OPTION_ALIAS_HOME_NAMES = frozenset({HOME_VARIABLE, NAME_REFERENCE_KEY})
+_POPT_SETTING_FILES = ("/etc/popt", "/usr/local/etc/popt", "/opt/homebrew/etc/popt", "~/.popt")
+_POPT_SETTING_FOLDERS = ("/etc/popt.d", "/usr/local/etc/popt.d", "/opt/homebrew/etc/popt.d")
+_RSYNC_SHELL_OPTIONS = frozenset({"-e", "--rsh"})
+_RSYNC_SHELL_VARIABLE = "RSYNC_RSH"
+_POSIX_ORDER_NAMES = frozenset({"POSIXLY_CORRECT", "POSIX_ME_HARDER", NAME_REFERENCE_KEY})
+_RSYNC_SERVER_OPTIONS = frozenset({"--server", "--daemon"})
+_RSYNC_VALUE_LETTERS = "@BMTef"
+_RSYNC_VALUE_OPTIONS = frozenset(
+    {
+        "--address",
+        "--backup-dir",
+        "--block-size",
+        "--bwlimit",
+        "--cc",
+        "--checksum-choice",
+        "--checksum-seed",
+        "--chmod",
+        "--chmod-dest",
+        "--chown",
+        "--compare-dest",
+        "--compare-dest-per-dir",
+        "--compress-choice",
+        "--compress-level",
+        "--compress-threads",
+        "--config",
+        "--confine-root",
+        "--contimeout",
+        "--copy-as",
+        "--copy-dest",
+        "--copy-dest-per-dir",
+        "--debug",
+        "--dparam",
+        "--early-input",
+        "--exclude",
+        "--exclude-from",
+        "--file-transfer-budget",
+        "--files-from",
+        "--filter",
+        "--groupmap",
+        "--iconv",
+        "--include",
+        "--include-from",
+        "--info",
+        "--link-dest",
+        "--log-file",
+        "--log-file-format",
+        "--log-format",
+        "--max-alloc",
+        "--max-delete",
+        "--max-size",
+        "--min-size",
+        "--modify-window",
+        "--nice",
+        "--only-write-batch",
+        "--out-format",
+        "--outbuf",
+        "--partial-dir",
+        "--password-file",
+        "--placement-log",
+        "--port",
+        "--protocol",
+        "--read-batch",
+        "--remote-option",
+        "--rrsync-log-file",
+        "--rsh",
+        "--rsync-path",
+        "--skip-compress",
+        "--skip-dir-with",
+        "--sockopts",
+        "--stderr",
+        "--stop-after",
+        "--stop-at",
+        "--stream-size",
+        "--stream-timeout",
+        "--suffix",
+        "--sync-file",
+        "--temp-dir",
+        "--time-limit",
+        "--timeout",
+        "--usermap",
+        "--write-batch",
+        "--zc",
+        "--zl",
+        "--zt",
+    }
+)
+_RSYNC_FLAG_OPTIONS = frozenset(
+    {
+        "--8-bit-output",
+        "--acls",
+        "--append",
+        "--append-verify",
+        "--archive",
+        "--atimes",
+        "--backup",
+        "--blocking-io",
+        "--cache",
+        "--checksum",
+        "--compress",
+        "--copy-devices",
+        "--copy-dirlinks",
+        "--copy-links",
+        "--copy-unsafe-links",
+        "--crtimes",
+        "--cvs-exclude",
+        "--daemon",
+        "--del",
+        "--delay-symlinks",
+        "--delay-updates",
+        "--delete",
+        "--delete-after",
+        "--delete-before",
+        "--delete-delay",
+        "--delete-during",
+        "--delete-excluded",
+        "--delete-missing-args",
+        "--detach",
+        "--devices",
+        "--dirs",
+        "--drop-D",
+        "--dry-run",
+        "--executability",
+        "--existing",
+        "--extended-attributes",
+        "--fake-super",
+        "--force",
+        "--from0",
+        "--fsync",
+        "--fuzzy",
+        "--group",
+        "--hard-links",
+        "--help",
+        "--human-readable",
+        "--i-d",
+        "--i-r",
+        "--ignore-errors",
+        "--ignore-existing",
+        "--ignore-missing-args",
+        "--ignore-non-existing",
+        "--ignore-non-existing-directory",
+        "--ignore-times",
+        "--implied-dirs",
+        "--inc-recursive",
+        "--inplace",
+        "--insecure-links",
+        "--ipv4",
+        "--ipv6",
+        "--itemize-changes",
+        "--keep-dirlinks",
+        "--links",
+        "--list-only",
+        "--mkpath",
+        "--motd",
+        "--msgs2stderr",
+        "--munge-links",
+        "--new-compress",
+        "--no-8",
+        "--no-8-bit-output",
+        "--no-A",
+        "--no-D",
+        "--no-H",
+        "--no-J",
+        "--no-N",
+        "--no-O",
+        "--no-R",
+        "--no-S",
+        "--no-U",
+        "--no-W",
+        "--no-X",
+        "--no-acls",
+        "--no-append",
+        "--no-atimes",
+        "--no-backup",
+        "--no-blocking-io",
+        "--no-bwlimit",
+        "--no-c",
+        "--no-cache",
+        "--no-checksum",
+        "--no-compress",
+        "--no-contimeout",
+        "--no-crtimes",
+        "--no-d",
+        "--no-delay-symlinks",
+        "--no-delay-updates",
+        "--no-detach",
+        "--no-devices",
+        "--no-dirs",
+        "--no-drop-D",
+        "--no-force",
+        "--no-from0",
+        "--no-fuzzy",
+        "--no-g",
+        "--no-group",
+        "--no-h",
+        "--no-hard-links",
+        "--no-human-readable",
+        "--no-i",
+        "--no-i-d",
+        "--no-i-r",
+        "--no-iconv",
+        "--no-ignore-errors",
+        "--no-implied-dirs",
+        "--no-inc-recursive",
+        "--no-inplace",
+        "--no-insecure-links",
+        "--no-itemize-changes",
+        "--no-l",
+        "--no-links",
+        "--no-m",
+        "--no-mkpath",
+        "--no-motd",
+        "--no-msgs2stderr",
+        "--no-munge-links",
+        "--no-nice",
+        "--no-numeric-ids",
+        "--no-o",
+        "--no-old-args",
+        "--no-omit-dir-times",
+        "--no-omit-link-times",
+        "--no-one-file-system",
+        "--no-open-noatime",
+        "--no-owner",
+        "--no-p",
+        "--no-partial",
+        "--no-perms",
+        "--no-preserve-nodump",
+        "--no-progress",
+        "--no-protect-args",
+        "--no-prune-empty-dirs",
+        "--no-r",
+        "--no-recursive",
+        "--no-relative",
+        "--no-s",
+        "--no-secluded-args",
+        "--no-sparse",
+        "--no-specials",
+        "--no-super",
+        "--no-t",
+        "--no-timeout",
+        "--no-times",
+        "--no-v",
+        "--no-verbose",
+        "--no-whole-file",
+        "--no-write-devices",
+        "--no-x",
+        "--no-xattrs",
+        "--no-y",
+        "--no-z",
+        "--numeric-ids",
+        "--old-args",
+        "--old-compress",
+        "--old-d",
+        "--old-dirs",
+        "--omit-dir-times",
+        "--omit-link-times",
+        "--one-file-system",
+        "--open-noatime",
+        "--owner",
+        "--partial",
+        "--perms",
+        "--preallocate",
+        "--preserve-nodump",
+        "--print-flist-chunk-size",
+        "--progress",
+        "--protect-args",
+        "--prune-empty-dirs",
+        "--qsort",
+        "--quiet",
+        "--recursive",
+        "--relative",
+        "--remove-sent-files",
+        "--remove-source-files",
+        "--safe-links",
+        "--secluded-args",
+        "--sender",
+        "--server",
+        "--size-only",
+        "--sparse",
+        "--specials",
+        "--stats",
+        "--stream-source",
+        "--super",
+        "--syslog-trace",
+        "--time-only",
+        "--times",
+        "--trust-sender",
+        "--update",
+        "--update-links",
+        "--verbose",
+        "--version",
+        "--whole-file",
+        "--write-devices",
+        "--xattrs",
+    }
+)
+_RSYNC_OPTION_NAMES = _RSYNC_VALUE_OPTIONS | _RSYNC_FLAG_OPTIONS
+_RSYNC_LOG_OPTIONS = frozenset({"--log-file", "--placement-log", "--rrsync-log-file"})
+_RSYNC_BATCH_OPTIONS = frozenset({"--only-write-batch", "--write-batch"})
+_RSYNC_BATCH_SCRIPT_SUFFIX = ".sh"
 SHEBANG = "#!"
 ENV_NAME = "env"
 ORIGIN_SEPARATOR = " > "
@@ -1315,6 +1639,15 @@ class CommandCall:
     own shell, one for each program another process runs, such as a script
     run as a program or `sh -c`: a variable the call changes reaches only
     the calls whose lineage starts with it (2026-12-14).
+    `line_variables` names the variables the line sets before the call, by an
+    assignment, `export`, `read`, or their kin, whose values reach the
+    program once exported, as `export RSYNC_RSH=…` reaches rsync (review of the
+    plan, 2026-12-16).
+    `line_changes_lookup` marks a call on a line that also runs something
+    that may change what a machine lookup reads before or while the call
+    runs, such as the ssh settings, a program's file, or rsync's popt
+    settings, so none of its names counts as another computer's (review of
+    the code, 2026-12-17).
     """
 
     argv: list[str]
@@ -1336,6 +1669,8 @@ class CommandCall:
     forwarded_words: frozenset[int] = frozenset()
     cwd_candidates: tuple[str, ...] = ()
     cwd_guesses: tuple[str, ...] = ()
+    line_variables: frozenset[str] = frozenset()
+    line_changes_lookup: bool = False
     process_lineage: tuple[int, ...] = ()
 
     @property
@@ -1377,29 +1712,33 @@ class CommandCall:
             return []
 
     def list_changed_operands(self) -> list[str]:
-        """What file commands change: every operand of `rm` or `touch`, the destination of `cp` or `ln`, and every
-        operand of an rsync that removes its sources."""
-        program = self.read_program_name()
-        operands = [argument for argument in self.argv[1:] if not argument.startswith(OPTION_PREFIX)]
-
-        if program in TARGET_FOLDER_PROGRAMS and self._names_target_folder():
-            return [*operands, *self._list_target_folder_values()]
-        elif program in EVERY_OPERAND_WRITERS or self.removes_rsync_sources():
-            return operands
-        elif program in DESTINATION_WRITERS and operands:
-            return [operands[-1]]
-        else:
-            return []
+        """What file commands change, as the line writes them: every operand of `rm` or `touch`, the destination of
+        `cp`, `ln`, rsync, or scp, every operand of an rsync that removes its sources, and the files rsync and ssh
+        themselves write on this computer."""
+        return [*self._list_own_files(), *self._list_operand_words()]
 
     def list_changed_files(self) -> list[str]:
         """Every file the call writes or changes: the files it writes and the operands file commands change."""
         return [path for path in [*self.list_written_files(), *self.list_changed_operands()] if path]
 
+    def list_placed_files(self, is_elsewhere: HostJudge) -> list[str]:
+        """Every file the call writes or changes on this computer, each rsync or scp target placed where it lands or
+        left out as another computer's (2026-12-16: rsync's `host:folder/` read as a folder inside the current one
+        refused a copy to another computer). Looking a machine up runs ssh and a name lookup, so only the guard that
+        protects folders asks, and other readers take the words as the line writes them (review of the plan,
+        2026-12-16). None is left out on a line that may change what the lookup reads (review of the code,
+        2026-12-17)."""
+        trusts_lookup = self._may_place_elsewhere() and not self.line_changes_lookup
+        judge = is_elsewhere if trusts_lookup else _is_never_elsewhere
+        placed = [place for word in self._list_operand_words() for place in self._place_operand(word, judge)]
+
+        return [path for path in [*self.list_written_files(), *self._list_own_files(), *placed] if path]
+
     def list_filled_files(self) -> list[str]:
         """The files the call may leave new text in: the changed files apart from what a command only removes, creates
         empty, or makes a folder of, and from what `mv` moves away, none of which holds code the line can run."""
         program = self.read_program_name()
-        operands = self.list_changed_operands()
+        operands = self._list_operand_words()
         moves = (program == MOVE_PROGRAM or self.removes_rsync_sources()) and not self._names_target_folder()
 
         if program in TEXTLESS_WRITERS:
@@ -1408,14 +1747,295 @@ class CommandCall:
             filled = operands[-1:]
         else:
             filled = operands
-        return [path for path in [*self.list_written_files(), *filled] if path]
+        return [path for path in [*self.list_written_files(), *self._list_own_files(), *filled] if path]
 
     def read_program_name(self) -> str:
         """The program's name without its folder, empty for a call without words."""
         return os.path.basename(self.argv[0]) if self.argv else ""
 
     def removes_rsync_sources(self) -> bool:
-        return self.read_program_name() == RSYNC_PROGRAM and RSYNC_REMOVE_OPTION in self.argv[1:]
+        """Whether rsync removes what it copies, by either name of the option or a start of one, in any way rsync may
+        read the call."""
+        options = (name for reading in self._list_own_rsync_readings() for name, _ in reading.options)
+
+        return any(name in RSYNC_REMOVE_OPTIONS for name in options)
+
+    def list_rsync_readings(self) -> list[RsyncWords]:
+        """Each way rsync may read the call's words, for a caller that knows the call runs rsync: options anywhere, as
+        rsync and openrsync take them by default, and also options only up to the first operand when the line or this
+        process may set POSIXLY_CORRECT or POSIX_ME_HARDER, which make rsync's popt and openrsync's getopt_long stop
+        there (popt.c, read 2026-12-16; this Mac's rsync took `--exclude` after an operand as a file under
+        POSIXLY_CORRECT, 2026-12-16), since an `export` the line may run passes either on (review of the code,
+        2026-12-16)."""
+        words = self.argv[1:]
+
+        if self._may_set_posix_order():
+            return [split_rsync_words(words), split_rsync_words(words, keeps_posix_order=True)]
+        else:
+            return [split_rsync_words(words)]
+
+    def count_remote_command_words(self, is_elsewhere: HostJudge) -> int:
+        """How many words at the end of an ssh call form the command it runs on another computer, whose paths are that
+        computer's. None count unless ssh leaves the machine to the user's ssh settings (`keeps_host_lookup`) and
+        nothing else on the line may change what the lookup reads, since another settings file, setting, tag, login,
+        machine on the way, or shared connection may lead the name back here (decision 2026-12-16; review of the code,
+        2026-12-16 and 2026-12-17). OpenSSH reads options after the machine name too, up to the command, unless `--`
+        ends them before it (ssh.c, read 2026-12-16; `ssh -G localhost -p 2222` printed port 2222 on this Mac,
+        2026-12-16)."""
+        command = split_ssh_command(self.argv[1:])
+        is_other_side = (
+            self.read_program_name() == SSH_PROGRAM
+            and self.keeps_host_lookup()
+            and not self.line_changes_lookup
+            and bool(command.destination)
+            and is_elsewhere(read_ssh_target(command.destination))
+        )
+
+        return len(command.command_words) if is_other_side else 0
+
+    def keeps_host_lookup(self) -> bool:
+        """Whether an ssh, scp, or rsync call leaves the machine it reaches to the user's ssh settings and starts no
+        program of the line's choosing here: an installed ssh, by its bare name on a line that leaves the search path
+        as it is or from a system folder, given only options that leave the machine to those settings and no word
+        known only when the line runs that may hold one, or a copy as `_may_place_elsewhere` reads it; False for any
+        other program (review of the code, 2026-12-16 and 2026-12-17)."""
+        if self.read_program_name() == SSH_PROGRAM:
+            letters = {letter for letter, _ in split_ssh_command(self.argv[1:]).options}
+
+            return (
+                self._runs_installed_program(SSH_PROGRAM)
+                and not self.may_hide_options()
+                and letters <= _PLAIN_SSH_LETTERS
+            )
+        else:
+            return self._may_place_elsewhere()
+
+    def may_hide_options(self) -> bool:
+        """Whether a word known only when the line runs may be or hold an option, or bring more words, so the program
+        may read its other words otherwise than the line shows (review of the code, 2026-12-16)."""
+        hidden = (self.argv[index] for index in self.dynamic_words if index < len(self.argv))
+
+        return self.dynamic_name or self.unknown_arguments or any(map(_may_hide_option, hidden))
+
+    def _list_own_rsync_readings(self) -> list[RsyncWords]:
+        return self.list_rsync_readings() if self.read_program_name() == RSYNC_PROGRAM else []
+
+    def _list_operand_words(self) -> list[str]:
+        """The operands file commands change, as the line writes them; rsync's and scp's read as each reads its
+        options, so `rsync a/ b/ --exclude x` copies to `b/` and `scp x -- -y` to `-y` (rsync's options.c and
+        OpenSSH's scp.c, read 2026-12-16), and every word that is no option for an rsync or scp from outside the system
+        folders, which may be another program under that name (review of the code, 2026-12-16)."""
+        program = self.read_program_name()
+        operands = [argument for argument in self.argv[1:] if not argument.startswith(OPTION_PREFIX)]
+
+        if program in REMOTE_COPY_PROGRAMS:
+            return self._list_copy_operands(operands)
+        elif program in TARGET_FOLDER_PROGRAMS and self._names_target_folder():
+            return [*operands, *self._list_target_folder_values()]
+        elif program in EVERY_OPERAND_WRITERS:
+            return operands
+        elif program in DESTINATION_WRITERS and operands:
+            return [operands[-1]]
+        else:
+            return []
+
+    def _list_copy_operand_lists(self) -> list[list[str]]:
+        """An rsync or scp call's operands in each way the program may read its words."""
+        if self.read_program_name() == SECURE_COPY_PROGRAM:
+            return [split_ssh_words(self.argv[1:], SECURE_COPY_VALUE_LETTERS)[1]]
+        else:
+            return [list(reading.operands) for reading in self._list_own_rsync_readings()]
+
+    def _list_own_files(self) -> list[str]:
+        """The files rsync and ssh themselves write on this computer wherever the copy goes: rsync's log files, each
+        batch file with the script rsync writes beside it (rsync(1)), and the log ssh's `-E` names, given to ssh or
+        to rsync's remote shell, split as rsync 3 and as openrsync split it (ssh(1); review of the code, 2026-12-16)."""
+        options = [option for reading in self._list_own_rsync_readings() for option in reading.options]
+        logs = [value for name, value in options if name in _RSYNC_LOG_OPTIONS]
+        batches = [value for name, value in options if name in _RSYNC_BATCH_OPTIONS]
+        scripts = [batch + _RSYNC_BATCH_SCRIPT_SUFFIX for batch in batches if batch]
+        ssh_logs = [
+            value
+            for words in self._list_ssh_word_lists()
+            for letter, value in split_ssh_command(words).options
+            if letter == SSH_LOG_LETTER
+        ]
+
+        return list(dict.fromkeys([*logs, *batches, *scripts, *ssh_logs]))
+
+    def _list_ssh_word_lists(self) -> list[list[str]]:
+        """The words after the program's name of each ssh the call runs on this computer: itself, or rsync's remote
+        shells, split as rsync splits them."""
+        program = self.read_program_name()
+        shells = [words for shell in self._list_rsync_shells() for words in _list_remote_shell_splits(shell)]
+
+        if program == SSH_PROGRAM:
+            return [self.argv[1:]]
+        elif program == RSYNC_PROGRAM:
+            return [words[1:] for words in shells if words and os.path.basename(words[0]) == SSH_PROGRAM]
+        else:
+            return []
+
+    def _place_operand(self, word: str, is_elsewhere: HostJudge) -> list[str]:
+        """Where an operand lands on this computer: an rsync or scp target where `_place_copy_target` places it; other
+        words, and every word of a call that runs as the receiving side, which reads them as this computer's paths, as
+        written."""
+        if self.read_program_name() not in REMOTE_COPY_PROGRAMS or self._is_copy_server():
+            return [word]
+        else:
+            return self._place_copy_target(word, is_elsewhere)
+
+    def _list_copy_operands(self, loose_words: list[str]) -> list[str]:
+        """The operands an rsync or scp call changes: the sources it removes and where it copies to, or every word that
+        is no option when the program comes from outside the system folders (review of the code, 2026-12-16)."""
+        removed = (
+            [word for words in self._list_copy_operand_lists() for word in words]
+            if self.removes_rsync_sources()
+            else []
+        )
+
+        if self._runs_installed_program(self.read_program_name()):
+            return list(dict.fromkeys([*removed, *self._list_copy_destinations()]))
+        else:
+            return loose_words
+
+    def _list_copy_destinations(self) -> list[str]:
+        """Where an rsync or scp call may copy to, as the line writes it: the last operand in each way the program may
+        read its words, and every operand, with every word that is no option, when its options cannot all be read or
+        it runs as the receiving side, since any of them may then be where it writes (review of the code,
+        2026-12-16)."""
+        operand_lists = self._list_copy_operand_lists()
+
+        if self._reads_copy_words():
+            return list(dict.fromkeys(operands[-1] for operands in operand_lists if operands))
+        else:
+            loose_words = [word for word in self.argv[1:] if not word.startswith(OPTION_PREFIX)]
+
+            return list(dict.fromkeys([*loose_words, *(word for operands in operand_lists for word in operands)]))
+
+    def _place_copy_target(self, word: str, is_elsewhere: HostJudge) -> list[str]:
+        """An rsync or scp operand where `place_copy_operand` places it, and also as written when a word known only
+        when the line runs may hide its machine or login, as in `"$folder:file"`, which `./sub` makes a path here, when
+        the program comes from outside the system folders, or when its words cannot all be read as it reads them, as
+        when `xargs` adds words, since it may then read the word as a path here (review of the code, 2026-12-16)."""
+        scheme = self._read_copy_scheme()
+        target = read_copy_target(word, scheme)
+        place = place_copy_operand(word, scheme, is_elsewhere)
+        hides_machine = (
+            target is not None
+            and self.is_dynamic_text(word)
+            and any(UNKNOWN_TEXT_START in part for part in (target.host, target.user))
+        )
+        is_other_program = not self._runs_installed_program(self.read_program_name())
+        is_unread = is_other_program or not self._reads_copy_words()
+        places = [word, place] if hides_machine or is_unread else [place]
+
+        return [found for found in dict.fromkeys(places) if found is not None]
+
+    def _read_copy_scheme(self) -> str:
+        """The address scheme the copy program reads, `scp://` for scp and `rsync://` for rsync."""
+        return SECURE_COPY_SCHEME if self.read_program_name() == SECURE_COPY_PROGRAM else RSYNC_SCHEME
+
+    def _may_place_elsewhere(self) -> bool:
+        """Whether an rsync or scp call's targets may be judged by the machines they name: the program comes by its
+        bare name or from a system folder, every option is read as the program reads it, and none may send a name
+        elsewhere than the user's ssh settings say (review of the code, 2026-12-16)."""
+        return (
+            self.read_program_name() in REMOTE_COPY_PROGRAMS
+            and self._runs_installed_program(self.read_program_name())
+            and self._reads_copy_words()
+            and not self._changes_host_lookup()
+        )
+
+    def _reads_copy_words(self) -> bool:
+        """Whether an rsync or scp call's options are read as the program reads them: no word known only when the line
+        runs may hold one, each long rsync option stands only for options that all take a value or all take none, and
+        the call is not the receiving or serving side, and rsync may take no options from popt settings (review of the
+        code, 2026-12-16 and 2026-12-17)."""
+        readings = self._list_own_rsync_readings()
+
+        return (
+            all(reading.is_read for reading in readings)
+            and not self.may_hide_options()
+            and not self._is_copy_server()
+            and not self._may_read_option_aliases()
+        )
+
+    def _is_copy_server(self) -> bool:
+        """Whether an rsync or scp call runs as the side another computer starts, which reads its operands as this
+        computer's paths: rsync's `--server` and `--daemon`, and scp's `-t` and `-f` (rsync's main.c and OpenSSH's
+        scp.c, read 2026-12-16)."""
+        rsync_options = (name for reading in self._list_own_rsync_readings() for name, _ in reading.options)
+        copy_options = split_ssh_words(self.argv[1:], SECURE_COPY_VALUE_LETTERS)[0]
+
+        if self.read_program_name() == SECURE_COPY_PROGRAM:
+            return any(letter in _SECURE_COPY_SERVER_LETTERS for letter, _ in copy_options)
+        else:
+            return any(name in _RSYNC_SERVER_OPTIONS for name in rsync_options)
+
+    def _may_set_posix_order(self) -> bool:
+        """Whether rsync may run with POSIXLY_CORRECT or POSIX_ME_HARDER set: on the call, by the line, through a name
+        reference, which may set any variable, or in this process, which the line's shell inherits."""
+        names = {*self._list_set_variables(), *os.environ}
+
+        return not names.isdisjoint(_POSIX_ORDER_NAMES)
+
+    def _changes_host_lookup(self) -> bool:
+        """Whether the call may send a name elsewhere than the user's ssh settings say: any scp option but those that
+        leave the machine to the settings, an rsync remote shell other than such a plain ssh, and an `RSYNC_RSH` the
+        line sets before the call or a name reference that may set it, which an `export` passes on, or a search path
+        the line may change, which picks the ssh rsync starts by name (scp(1), rsync(1); review of the plan and the code,
+        2026-12-16 and 2026-12-17)."""
+        copy_options = split_ssh_words(self.argv[1:], SECURE_COPY_VALUE_LETTERS)[0]
+        sets_shell = not self.line_variables.isdisjoint({_RSYNC_SHELL_VARIABLE, NAME_REFERENCE_KEY})
+
+        if self.read_program_name() == SECURE_COPY_PROGRAM:
+            return not _PLAIN_SECURE_COPY_LETTERS.issuperset(letter for letter, _ in copy_options)
+        else:
+            return (
+                sets_shell
+                or self._may_change_search_path()
+                or not all(map(_is_plain_ssh_shell, self._list_rsync_shells()))
+            )
+
+    def _runs_installed_program(self, name: str) -> bool:
+        """Whether the call runs `name` from a folder of installed programs: written with such a folder, or by its bare
+        name on a line that leaves the search path as it is, since a search path the line sets may find another file
+        by that name first (review of the code, 2026-12-17)."""
+        written = self.argv[0]
+
+        return _is_system_program(written, name) and (written != name or not self._may_change_search_path())
+
+    def _may_change_search_path(self) -> bool:
+        """Whether PATH, or zsh's `path`, may differ for the call from the shell's own: set on the call or by the line,
+        or through a name reference, which may set any variable; or whether a `hash` the line runs may tie a program's
+        name to another file (review of the code, 2026-12-17)."""
+        names = self._list_set_variables()
+
+        return not names.isdisjoint(_SEARCH_PATH_NAMES) or any(name.startswith(HASHED_PROGRAM_PREFIX) for name in names)
+
+    def _may_read_option_aliases(self) -> bool:
+        """Whether rsync may take options the line does not show from popt settings, which rsync 3 reads as a client
+        and openrsync does not (rsync's options.c, read 2026-12-17): a settings file gives rsync some, or the line may
+        set HOME, which names the user's file (review of the code, 2026-12-17)."""
+        sets_home = not self._list_set_variables().isdisjoint(_OPTION_ALIAS_HOME_NAMES)
+
+        return self.read_program_name() == RSYNC_PROGRAM and (sets_home or _has_rsync_option_aliases())
+
+    def _list_set_variables(self) -> set[str]:
+        """The variables set on the call or by the line before it, with the name reference mark when a name reference
+        may set any."""
+        return {*(name for name, _ in self.assignments), *self.line_variables}
+
+    def _list_rsync_shells(self) -> list[str]:
+        """The remote shells an rsync call is given: `-e` and `--rsh` in any way rsync may read the call, and
+        `RSYNC_RSH` set on the call or inherited."""
+        options = (option for reading in self._list_own_rsync_readings() for option in reading.options)
+        given = [value for name, value in options if name in _RSYNC_SHELL_OPTIONS]
+        assigned = [value for name, value in self.assignments if name == _RSYNC_SHELL_VARIABLE]
+        inherited = os.environ.get(_RSYNC_SHELL_VARIABLE)
+
+        return [*given, *assigned, *([inherited] if inherited else [])]
 
     def _names_target_folder(self) -> bool:
         """`-t folder` or `--target-directory`, which GNU `cp`, `mv`, `ln`, and `install` take to name the
@@ -1444,11 +2064,17 @@ class CommandCall:
 
     def is_dynamic_text(self, text: str) -> bool:
         """Whether a word or redirection target with this text is known only when the call runs, for checks that hold
-        the text a reader returned rather than its position."""
-        dynamic_words = (self.argv[index] for index in self.dynamic_words)
+        the text a reader returned rather than its position; an rsync or scp target counts in the place it names on
+        this computer too."""
+        dynamic_words = [self.argv[index] for index in self.dynamic_words]
         dynamic_targets = (self.write_targets[index] for index in self.dynamic_write_targets)
+        copies = self.read_program_name() in REMOTE_COPY_PROGRAMS
+        scheme = self._read_copy_scheme()
+        dynamic_places = (
+            [place_copy_operand(word, scheme, _is_never_elsewhere) for word in dynamic_words] if copies else []
+        )
 
-        return text in {*dynamic_words, *dynamic_targets}
+        return text in {*dynamic_words, *dynamic_targets, *(place for place in dynamic_places if place is not None)}
 
     def _read_patch_text(self) -> str:
         if len(self.argv) == _PATCH_PROGRAM_WORDS:
@@ -1474,6 +2100,27 @@ class CommandCall:
             return [index + 1 for index in _list_either_sed_file_indices(arguments)]
         else:
             return []
+
+
+@dataclass(frozen=True)
+class RsyncWords:
+    """rsync's words in one way rsync may read them: its options, a long one under each full name its start may stand
+    for, with their values; its operands; and whether every option was read for sure."""
+
+    options: tuple[tuple[str, str], ...]
+    operands: tuple[str, ...]
+    is_read: bool
+
+
+@dataclass(frozen=True)
+class SshCommand:
+    """An ssh call's words as OpenSSH reads them: its options before and after the destination, the destination and
+    its position among the words read, and the command it runs on the other machine."""
+
+    options: tuple[tuple[str, str], ...]
+    destination: str
+    destination_index: int | None
+    command_words: tuple[str, ...]
 
 
 @dataclass
@@ -6270,6 +6917,7 @@ class CommandExpander:
             forwarded_words=frozenset(index for index, argument in enumerate(arguments) if argument.forwarded),
             cwd_candidates=state.cwd_candidates if state.cwd is None else (),
             cwd_guesses=() if _list_folders(state) else state.cwd_guesses,
+            line_variables=frozenset(state.variables),
         )
 
     def _check_expansion_budget(self) -> None:
@@ -8740,6 +9388,235 @@ def _list_output_descriptors(operator: str) -> frozenset[str]:
 
 def _is_short_option(text: str) -> bool:
     return _is_option(text) and not text.startswith(OPTION_END)
+
+
+def split_ssh_words(arguments: Sequence[str], value_letters: str) -> tuple[list[tuple[str, str]], list[str]]:
+    """The options, each letter with its value, and the words from the first operand on, as ssh and its kin read
+    them: OpenSSH's option reader stops at the first operand or at `--` (ssh.c and scp.c, read 2026-12-16)."""
+    options: list[tuple[str, str]] = []
+    pending = ""
+
+    for index, argument in enumerate(arguments):
+        if pending:
+            options.append((pending, argument))
+            pending = ""
+        elif argument == OPTION_END:
+            return options, list(arguments[index + 1 :])
+        elif _is_short_option(argument):
+            group, pending = _read_option_group(argument[1:], value_letters)
+            options.extend(group)
+        else:
+            return options, list(arguments[index:])
+    return options, []
+
+
+def _read_option_group(letters: str, value_letters: str) -> tuple[list[tuple[str, str]], str]:
+    """A group's letters with their values, and the letter whose value is the next word, or "" when none waits."""
+    position = next((index for index, letter in enumerate(letters) if letter in value_letters), len(letters))
+    flags = [(letter, "") for letter in letters[:position]]
+    value = letters[position + 1 :]
+
+    if position == len(letters):
+        return flags, ""
+    elif value:
+        return [*flags, (letters[position], value)], ""
+    else:
+        return flags, letters[position]
+
+
+def split_ssh_command(arguments: Sequence[str]) -> SshCommand:
+    """ssh's words as OpenSSH reads them: options up to the destination, more options after it up to the command
+    unless the word before the destination is `--`, and the command it runs on the other machine (ssh.c, read
+    2026-12-16), so `ssh host -p 2222 rm x` sends `rm x` (review of the code, 2026-12-16)."""
+    options, rest = split_ssh_words(arguments, SSH_VALUE_LETTERS)
+    index = len(arguments) - len(rest)
+    is_ended = index > 0 and arguments[index - 1] == OPTION_END
+    later, command = ([], rest[1:]) if is_ended else split_ssh_words(rest[1:], SSH_VALUE_LETTERS)
+
+    return SshCommand((*options, *later), rest[0] if rest else "", index if rest else None, tuple(command))
+
+
+def split_rsync_words(words: Sequence[str], keeps_posix_order: bool = False) -> RsyncWords:
+    """rsync's options and operands, read as rsync's option readers do: options may follow operands unless
+    `keeps_posix_order`, as POSIXLY_CORRECT makes them stop at the first operand; a long option takes its value
+    after `=` or as the next word and stands for each full name it starts, since openrsync, the rsync this Mac runs,
+    takes the start of a name (`--versio` printed its version, 2026-12-16) while rsync takes whole names; a group of
+    letters ends at the first letter that takes a value, and `--` ends the options (rsync's options.c and popt.c,
+    openrsync's main.c, read 2026-12-16). A long option that names no option, or options of which some take a value
+    and some do not, leaves the call not read for sure (review of the code, 2026-12-16)."""
+    options: list[tuple[str, str]] = []
+    operands: list[str] = []
+    is_read = True
+    remaining = iter(words)
+
+    for word in remaining:
+        if operands and keeps_posix_order:
+            operands.append(word)
+        elif word == OPTION_END:
+            operands.extend(remaining)
+        elif word.startswith(LONG_OPTION_PREFIX):
+            written, separator, value = word.partition(_OPTION_VALUE_SEPARATOR)
+            names = _list_rsync_option_names(written)
+            takes_values = {name in _RSYNC_VALUE_OPTIONS for name in names}
+            option_value = next(remaining, "") if takes_values == {True} and not separator else value
+
+            is_read = is_read and len(takes_values) == 1
+            options.extend((name, option_value) for name in names or [written])
+        elif _is_short_option(word):
+            group, pending = _read_option_group(word[1:], _RSYNC_VALUE_LETTERS)
+            letters = [*group, *([(pending, next(remaining, ""))] if pending else [])]
+
+            options.extend((OPTION_PREFIX + letter, value) for letter, value in letters)
+        else:
+            operands.append(word)
+    return RsyncWords(tuple(options), tuple(operands), is_read)
+
+
+def _list_rsync_option_names(written: str) -> list[str]:
+    """The full rsync option names a long option may stand for: itself when some rsync has it, and otherwise each one
+    it starts, as getopt_long(3) takes a start of a name."""
+    if written in _RSYNC_OPTION_NAMES:
+        return [written]
+    else:
+        return sorted(name for name in _RSYNC_OPTION_NAMES if name.startswith(written))
+
+
+def _may_hide_option(word: str) -> bool:
+    """Whether a word known only when the line runs may be or hold an option, or stand for several words: it starts
+    with unknown text, it is an option whose name holds some, or it holds a brace expansion or a pattern of file names,
+    which the shell may turn into words that start with `-` or into more words, so later words move (bash(1); review of
+    the code, 2026-12-17)."""
+    is_option = word.startswith(OPTION_PREFIX)
+
+    return (
+        word.startswith(UNKNOWN_TEXT_START)
+        or EXPANDING_PATTERN.search(word.replace(DYNAMIC_PLACEHOLDER, "")) is not None
+        or (is_option and UNKNOWN_TEXT_START in word.partition(_OPTION_VALUE_SEPARATOR)[0])
+    )
+
+
+def _is_plain_ssh_shell(text: str) -> bool:
+    """Whether an rsync remote shell is ssh itself, by its bare name or from a system folder, given only options that
+    leave the machine to the user's ssh settings, and written without quotes or backslashes, which rsync and openrsync
+    may split by rules of their own, and with no blank but spaces, since openrsync also splits at tabs and line ends
+    where rsync 3 does not (rsync(1), ssh(1), openrsync's fargs.c; review of the plan and the code, 2026-12-16 and
+    2026-12-17)."""
+    words = _split_remote_shell(text) or []
+    options, operands = split_ssh_words(words[1:], SSH_VALUE_LETTERS)
+    letters = {letter for letter, _ in options}
+    is_ssh = bool(words) and _is_system_program(words[0], SSH_PROGRAM)
+    is_plain_text = _SHELL_QUOTING_CHARACTERS.isdisjoint(text) and text.isprintable()
+
+    return is_ssh and not operands and letters <= _PLAIN_SSH_LETTERS and is_plain_text
+
+
+def _split_remote_shell(text: str) -> list[str] | None:
+    """An rsync remote shell's words as rsync splits them: at spaces outside quotes, either quote grouping, a quote
+    written twice inside its quotes standing for one, and backslashes kept; None when a quote does not close (rsync's
+    main.c, read 2026-12-16)."""
+    words: list[list[str]] = []
+    quote = ""
+    is_between = True
+    index = 0
+
+    while index < len(text):
+        character = text[index]
+        is_doubled = bool(quote) and text.startswith(quote * 2, index)
+
+        if not quote and character == _REMOTE_SHELL_SEPARATOR:
+            is_between = True
+            index += 1
+        else:
+            words.extend([[]] if is_between else [])
+            is_between = False
+            if is_doubled:
+                words[-1].append(character)
+                index += 2
+            elif character == quote:
+                quote = ""
+                index += 1
+            elif not quote and character in _REMOTE_SHELL_QUOTES:
+                quote = character
+                index += 1
+            else:
+                words[-1].append(character)
+                index += 1
+    return None if quote else ["".join(word) for word in words]
+
+
+def _split_openrsync_shell(text: str) -> list[str] | None:
+    """An rsync remote shell's words as openrsync splits them: at each run of C blanks, a quote dropped up to the same
+    quote, except the opening quote of a part right after a part closed by the same quote, so `'a''b'` is `a'b`; a blank
+    first gives an empty word; None when a quote does not close (Apple openrsync 184's fargs.c, read 2026-12-17)."""
+    characters = list(text)
+    words: list[str] = []
+    start = 0
+    index = 0
+    last_quote = ""
+
+    while index < len(characters):
+        character = characters[index]
+
+        if character in _OPENRSYNC_SHELL_SEPARATORS:
+            words.append("".join(characters[start:index]))
+            while index + 1 < len(characters) and characters[index + 1] in _OPENRSYNC_SHELL_SEPARATORS:
+                index += 1
+            start = index + 1
+            last_quote = ""
+            index += 1
+        elif character in _REMOTE_SHELL_QUOTES:
+            is_kept = index != start and character == last_quote
+            search = index + 1 if is_kept else index
+
+            del characters[index : index + (0 if is_kept else 1)]
+            if character not in characters[search:]:
+                return None
+            else:
+                index = characters.index(character, search)
+                del characters[index]
+                last_quote = character
+        else:
+            index += 1
+    return [*words, *(["".join(characters[start:])] if len(characters) > start else [])]
+
+
+def _list_remote_shell_splits(text: str) -> list[list[str]]:
+    """An rsync remote shell's words as rsync 3 and as openrsync split them, since the guard cannot tell which rsync
+    runs; a shell either refuses is left out, as it starts nothing."""
+    splits = [_split_remote_shell(text), _split_openrsync_shell(text)]
+
+    return [words for words in splits if words]
+
+
+def _is_system_program(written: str, name: str) -> bool:
+    """Whether a program comes by its bare name, which the shell finds on PATH, or from a system folder, rather than
+    from a file the line may have put in place of the real one (review of the code, 2026-12-16)."""
+    return written == name or written in {os.path.join(folder, name) for folder in INSTALLED_PROGRAM_FOLDERS}
+
+
+def _has_rsync_option_aliases() -> bool:
+    """Whether a popt settings file gives rsync aliases or programs to run, read as popt reads a line, whose first word
+    names the program (popt's poptconfig.c): the system's files and folders where popt may look and the user's
+    `~/.popt`; one that cannot be read counts, since it may."""
+    try:
+        folders = [folder for folder in _POPT_SETTING_FOLDERS if os.path.isdir(folder)]
+        paths = [
+            *map(os.path.expanduser, _POPT_SETTING_FILES),
+            *(os.path.join(folder, name) for folder in folders for name in sorted(os.listdir(folder))),
+        ]
+        texts = [
+            Path(path).read_text(encoding=TEXT_ENCODING, errors="replace") for path in paths if os.path.isfile(path)
+        ]
+
+        return any(line.split()[:1] == [RSYNC_PROGRAM] for text in texts for line in text.splitlines())
+    except OSError:
+        return True
+
+
+def _is_never_elsewhere(_target: CopyTarget) -> bool:
+    """The judge for a call that may send a name elsewhere than the user's ssh settings say, and for reading a word
+    without looking it up: every machine counts as this computer, so the guards still judge a write there."""
+    return False
 
 
 def _is_wrapper_option(text: str, bare_option: str) -> bool:
