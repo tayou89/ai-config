@@ -15,7 +15,6 @@ from __future__ import annotations
 
 import ast
 import functools
-import glob
 import itertools
 import json
 import os
@@ -42,27 +41,20 @@ else:
 
 try:
     from command_calls import (
-        COPY_URL_PATTERN,
         INNER_DEPTH,
-        IPV6_BRACKETS,
         MODULE_OPTION,
-        PORT_SEPARATOR,
         PYTHON_PROGRAM,
         RUNNER_ORIGIN_PREFIX,
-        SSH_VALUE_LETTERS,
         URL_PATTERN,
-        USER_SEPARATOR,
         expand_calls,
         expand_command,
         is_known_app_launcher,
         list_remote_texts,
         read_remote_command,
         read_runner_words,
-        read_ssh_host,
         read_windows_program,
         reads_program_from_stdin,
         reads_remote_program_input,
-        split_ssh_words,
     )
     from command_reading import (
         CODE_INTERPRETERS,
@@ -102,6 +94,23 @@ try:
         run_hook,
     )
     from patch_files import PATCH_TOOL, PatchFile, PatchFileKind, read_patch
+    from remote_hosts import (
+        IPV6_BRACKETS,
+        LOCAL_HOSTS,
+        LOOPBACK_PREFIX,
+        PORT_SEPARATOR,
+        RSYNC_SCHEME,
+        SECURE_COPY_SCHEME,
+        SFTP_SCHEME,
+        SSH_CONFIG_FILE,
+        SSH_CONFIG_FOLDER,
+        USER_SEPARATOR,
+        is_local_host_name,
+        list_ssh_setting_lines,
+        read_copy_host,
+        read_ssh_host,
+        split_ssh_setting,
+    )
     from secret_files import (
         is_secret_variable_name,
         names_secret_variable,
@@ -118,7 +127,9 @@ try:
         GH_HELP_COMMAND,
         GLOB_PATTERN,
         ORIGIN_SEPARATOR,
+        SECURE_COPY_VALUE_LETTERS,
         SHEBANG,
+        SSH_VALUE_LETTERS,
         TEMP_DIRECTORY_VARIABLE,
         CommandCall,
         GitCommand,
@@ -127,6 +138,8 @@ try:
         is_gh_help_call,
         parse_git_command,
         read_embedded_tool,
+        split_ssh_command,
+        split_ssh_words,
     )
     from tool_calls import read_command
     from workflow_policy import GitReadError, list_filter_off_options
@@ -1101,9 +1114,6 @@ _HTTPIE_DATA_ITEM = re.compile(r"^[^=:@/]+(?::=@?|=@|=(?!=)|@)")
 _WRITE_METHODS = frozenset({"POST", "PUT", "PATCH", "DELETE"})
 _ADDRESS_END_PATTERN = re.compile(r"[/?#]")
 _ADDRESS_PART_PATTERN = re.compile(r"[/?#&=]")
-_LOCAL_HOSTS = frozenset({"localhost", "127.0.0.1", "::1", "0.0.0.0"})
-_LOCAL_HOST_SUFFIX = ".localhost"
-_LOOPBACK_PREFIX = "127."
 _LOCAL_PORT_PREFIX = ":"
 _DOMAIN_SEPARATOR = "."
 _RCLONE_PROGRAM = "rclone"
@@ -1132,7 +1142,6 @@ _SECURE_COPY_PROGRAMS = frozenset({_SCP_PROGRAM, _SFTP_PROGRAM})
 _SSH_FAMILY = frozenset({_SSH_PROGRAM, _SCP_PROGRAM, _SFTP_PROGRAM})
 _CONNECTING_PROGRAMS = frozenset({*_SSH_FAMILY, _RSYNC_PROGRAM})
 _STDIN_OPERAND = "-"
-_SCP_VALUE_LETTERS = "cDFiJloPSX"
 _SFTP_VALUE_LETTERS = "BbcDFiJloPRSsX"
 _SSH_ASKED_LETTERS = frozenset({"R", "F", "J"})
 _SSH_PRINT_SETTINGS_LETTER = "G"
@@ -1151,15 +1160,10 @@ _SSH_RISKY_SETTINGS = frozenset(
         "proxyjump",
     }
 )
-_SSH_SETTING_SPLIT = re.compile(r"[\s=]+")
 _RSYNC_SHELL_OPTIONS = ("-e", "--rsh")
 _RSYNC_CONFIG_OPTION = "-F"
-_SSH_CONFIG_FILE = "~/.ssh/config"
-_SSH_CONFIG_FOLDER = "~/.ssh"
 _SSH_HOST_KEYS = frozenset({"host", "hostname"})
-_SSH_INCLUDE_KEY = "include"
 _HOST_PATTERN_MARKS = ("*", "?", "!")
-_COPY_REMOTE_PATTERN = re.compile(r"^(?:[^@/:]+@)?(\[[^\]]+\]|[^/:\[\]]+):")
 _PIPED_SSH_PATTERN = re.compile(r"\|\s*(?:\S*/)?ssh\b")
 _PYTHON_PROGRAMS = frozenset({"python", "python3"})
 _HTTP_SERVER_MODULE = "http.server"
@@ -1580,6 +1584,7 @@ _SAFETY_SCRIPTS = frozenset(
         "patch_files",
         "path_listing",
         "pr-merge",
+        "remote_hosts",
         "secret_files",
         "secret_paths",
         "secret_text",
@@ -2349,28 +2354,33 @@ def _list_possible_targets(call: CommandCall) -> list[str]:
     elif read_interpreter(call) in _INTERPRETERS:
         return _list_visible_operands(call)[1:]
     else:
-        return _list_visible_operands(call, _find_local_words_end(call))
+        return _list_visible_operands(call, _list_local_word_indexes(call))
 
 
-def _list_visible_operands(call: CommandCall, stop: int | None = None) -> list[str]:
-    """The operands before `stop` the parser read in full, by the same record the hidden words use, so a path holding a
-    quoted `$` counts as the path it names (review of the code, 2026-11-30)."""
+def _list_visible_operands(call: CommandCall, indexes: Iterable[int] | None = None) -> list[str]:
+    """The operands at `indexes`, every word after the program by default, that the parser read in full, by the same
+    record the hidden words use, so a path holding a quoted `$` counts as the path it names (review of the code,
+    2026-11-30)."""
     return [
         join_cwd(call, call.argv[index])
-        for index in range(1, len(call.argv) if stop is None else stop)
+        for index in (range(1, len(call.argv)) if indexes is None else indexes)
         if not call.argv[index].startswith(_OPTION_PREFIX) and not _is_hidden_word(call, index)
     ]
 
 
-def _find_local_words_end(call: CommandCall) -> int:
-    """Where the words that may name this computer's files end: at ssh's host, since the rest runs on the other
-    machine, whose calls are read on their own (observe log and review of the code, 2026-11-30)."""
-    return _find_ssh_destination(call) if read_program(call) == _SSH_PROGRAM else len(call.argv)
+def _list_local_word_indexes(call: CommandCall) -> list[int]:
+    """The positions of the words that may name this computer's files: all but ssh's host and the command it sends,
+    which runs on the other machine, whose calls are read on their own (observe log and review of the code,
+    2026-11-30), so options OpenSSH reads after the host, such as `-E` and `-F`, stay this computer's (ssh.c, read
+    2026-12-16; review of the code, 2026-12-16)."""
+    command = split_ssh_command(call.argv[1:])
+    remote_start = len(call.argv) - len(command.command_words)
+    host = None if command.destination_index is None else command.destination_index + 1
 
-
-def _find_ssh_destination(call: CommandCall) -> int:
-    """Where ssh's host stands in its words: everything from there on runs on the other machine."""
-    return len(call.argv) - len(split_ssh_words(call.argv[1:], SSH_VALUE_LETTERS)[1])
+    if read_program(call) == _SSH_PROGRAM:
+        return [index for index in range(1, remote_start) if index != host]
+    else:
+        return list(range(1, len(call.argv)))
 
 
 def _list_hidden_targets(call: CommandCall) -> list[str]:
@@ -2381,7 +2391,7 @@ def _list_hidden_targets(call: CommandCall) -> list[str]:
     operands = (
         []
         if is_reading_call(call)
-        else [call.argv[index] for index in range(1, _find_local_words_end(call)) if _is_hidden_word(call, index)]
+        else [call.argv[index] for index in _list_local_word_indexes(call) if _is_hidden_word(call, index)]
     )
     files = [path for path in call.list_written_files() if _is_hidden_text(call, path)]
 
@@ -4058,7 +4068,7 @@ def _sends_outward(call: CommandCall, known_hosts: frozenset[str], is_fed: bool)
     elif program == _SSH_PROGRAM:
         return _is_risky_ssh(call, known_hosts, is_fed)
     elif program == _RSYNC_PROGRAM:
-        return _is_risky_rsync(call.argv[1:], known_hosts)
+        return _is_risky_rsync(call, known_hosts)
     elif program in _SECURE_COPY_PROGRAMS:
         return _is_risky_secure_copy(call, known_hosts)
     else:
@@ -4112,12 +4122,7 @@ def _is_local_address(address: str) -> bool:
     """An address on this computer; httpie's ":3000" form means this computer too."""
     host = _read_address_host(address)
 
-    return (
-        address.startswith(_LOCAL_PORT_PREFIX)
-        or host in _LOCAL_HOSTS
-        or host.endswith(_LOCAL_HOST_SUFFIX)
-        or host.startswith(_LOOPBACK_PREFIX)
-    )
+    return address.startswith(_LOCAL_PORT_PREFIX) or is_local_host_name(host)
 
 
 def _read_address_host(address: str) -> str:
@@ -4137,11 +4142,11 @@ def _is_risky_ssh(call: CommandCall, known_hosts: frozenset[str], is_fed: bool) 
     """Opening this computer to the other side (-R), another settings file (-F), settings that run local commands
     or hide the remote command, and input fed to a machine the SSH settings do not name (user decision,
     2026-11-30); a call that only prints its settings sends its input nowhere."""
-    options, operands = split_ssh_words(call.argv[1:], SSH_VALUE_LETTERS)
-    host = read_ssh_host(operands[0]) if operands else ""
+    command = split_ssh_command(call.argv[1:])
+    host = read_ssh_host(command.destination) if command.destination else ""
     is_fed_unknown = (is_fed or bool(call.stdin_texts)) and host not in known_hosts and not _prints_ssh_settings(call)
 
-    return _has_risky_ssh_options(options, _SSH_ASKED_LETTERS) or is_fed_unknown
+    return _has_risky_ssh_options(command.options, _SSH_ASKED_LETTERS) or is_fed_unknown
 
 
 def _prints_ssh_settings(call: CommandCall) -> bool:
@@ -4161,17 +4166,23 @@ def _prints_ssh_settings(call: CommandCall) -> bool:
         return False
 
 
-def _is_risky_rsync(arguments: Sequence[str], known_hosts: frozenset[str]) -> bool:
+def _is_risky_rsync(call: CommandCall, known_hosts: frozenset[str]) -> bool:
     """rsync to a machine the SSH settings do not name, and a remote shell given settings that run local commands
-    or another settings file."""
-    shell = " ".join(_find_option_value(arguments, option) for option in _RSYNC_SHELL_OPTIONS)
-    operands = [argument for argument in arguments if not argument.startswith(_OPTION_PREFIX)]
-    host = _read_copy_host(operands[-1]) if operands else ""
+    or another settings file, with options read in each way rsync may read them, so a remote shell inside a group of
+    letters, a start of `--rsh`, or a destination before an option still counts (review of the plan, 2026-12-16), and
+    with every operand taken for the destination when a word known only when the line runs may hold an option or a
+    long option may stand for options read differently (review of the code, 2026-12-16)."""
+    readings = call.list_rsync_readings()
+    options = [option for reading in readings for option in reading.options]
+    shell = " ".join(value for name, value in options if name in _RSYNC_SHELL_OPTIONS)
+    is_read = all(reading.is_read for reading in readings) and not call.may_hide_options()
+    destinations = [word for reading in readings for word in (reading.operands[-1:] if is_read else reading.operands)]
+    hosts = [read_copy_host(word, RSYNC_SCHEME) for word in destinations]
 
     return (
         any(setting in shell.casefold() for setting in _SSH_RISKY_SETTINGS)
         or _RSYNC_CONFIG_OPTION in shell.split()
-        or (bool(host) and host not in known_hosts)
+        or any(host and host not in known_hosts for host in hosts)
     )
 
 
@@ -4179,73 +4190,40 @@ def _is_risky_secure_copy(call: CommandCall, known_hosts: frozenset[str]) -> boo
     """scp to a destination, and sftp to a machine, that the SSH settings do not name, and their options that pick
     another settings file or run a local program."""
     is_sftp = read_program(call) == _SFTP_PROGRAM
-    options, operands = split_ssh_words(call.argv[1:], _SFTP_VALUE_LETTERS if is_sftp else _SCP_VALUE_LETTERS)
+    options, operands = split_ssh_words(call.argv[1:], _SFTP_VALUE_LETTERS if is_sftp else SECURE_COPY_VALUE_LETTERS)
     destination = (operands[:1] if is_sftp else operands[-1:]) or [""]
-    host = read_ssh_host(destination[0]) if is_sftp else _read_copy_host(destination[0])
+    host = read_ssh_host(destination[0], SFTP_SCHEME) if is_sftp else read_copy_host(destination[0], SECURE_COPY_SCHEME)
 
     return _has_risky_ssh_options(options, _SECURE_COPY_ASKED_LETTERS) or (bool(host) and host not in known_hosts)
 
 
 def _has_risky_ssh_options(options: Sequence[tuple[str, str]], asked_letters: frozenset[str]) -> bool:
-    settings = {
-        _SSH_SETTING_SPLIT.split(value.strip(), 1)[0].casefold()
-        for letter, value in options
-        if letter == _SSH_SETTING_LETTER
-    }
+    """An option that picks another settings file, machine on the way, or program, and an `-o` setting that runs a
+    local command, read as ssh reads a settings line, so `"ProxyCommand" x` counts; an `-o` ssh would refuse counts
+    too (readconf.c, read 2026-12-16; review of the code, 2026-12-16)."""
+    settings = [split_ssh_setting(value) for letter, value in options if letter == _SSH_SETTING_LETTER]
+    names = {words[0] for words in settings if words}
 
-    return any(letter in asked_letters for letter, _ in options) or bool(settings & _SSH_RISKY_SETTINGS)
-
-
-def _read_copy_host(destination: str) -> str:
-    """The machine in an scp or rsync target, [user@]host:path, host::module, or an scp://, sftp://, or rsync://
-    address; a local path, where a slash comes before any colon, names none."""
-    match = COPY_URL_PATTERN.match(destination) or _COPY_REMOTE_PATTERN.match(destination)
-
-    return match.group(1).strip(IPV6_BRACKETS).casefold() if match else ""
+    return (
+        any(letter in asked_letters for letter, _ in options)
+        or any(words is None for words in settings)
+        or bool(names & _SSH_RISKY_SETTINGS)
+    )
 
 
 def _read_known_hosts() -> frozenset[str]:
     """This computer, and the machine names and addresses the user's SSH settings name, patterns left out, through
     their Include lines."""
-    names = set(_LOCAL_HOSTS)
-    pending = [os.path.expanduser(_SSH_CONFIG_FILE)]
-    seen: set[str] = set()
+    lines = list_ssh_setting_lines(SSH_CONFIG_FILE, SSH_CONFIG_FOLDER)
+    hosts = {
+        word.casefold()
+        for words in lines
+        if words[0] in _SSH_HOST_KEYS
+        for word in words[1:]
+        if not any(map(word.__contains__, _HOST_PATTERN_MARKS))
+    }
 
-    while pending:
-        path = pending.pop()
-
-        if path not in seen and os.path.isfile(path):
-            hosts, included = _read_ssh_settings(path)
-
-            seen.add(path)
-            names.update(hosts)
-            pending.extend(included)
-    return frozenset(names)
-
-
-def _read_ssh_settings(path: str) -> tuple[set[str], list[str]]:
-    """The host names one SSH settings file gives, and the files it includes."""
-    hosts: set[str] = set()
-    included: list[str] = []
-
-    for line in Path(path).read_text(encoding=_ENCODING, errors="replace").splitlines():
-        words = _SSH_SETTING_SPLIT.split(line.strip())
-        key = words[0].casefold()
-
-        if key in _SSH_HOST_KEYS:
-            hosts.update(word.casefold() for word in words[1:] if not any(map(word.__contains__, _HOST_PATTERN_MARKS)))
-        elif key == _SSH_INCLUDE_KEY:
-            included.extend(_list_included_files(words[1:]))
-    return hosts, included
-
-
-def _list_included_files(patterns: Sequence[str]) -> list[str]:
-    """The files an Include line names; a relative one is read from the user's SSH folder."""
-    folder = os.path.expanduser(_SSH_CONFIG_FOLDER)
-
-    return [
-        found for pattern in patterns for found in sorted(glob.glob(os.path.join(folder, os.path.expanduser(pattern))))
-    ]
+    return frozenset({*LOCAL_HOSTS, *hosts})
 
 
 def _serves_beyond_this_computer(call: CommandCall) -> bool:
@@ -4263,7 +4241,7 @@ def _serves_beyond_this_computer(call: CommandCall) -> bool:
     return (
         read_program(call) in _PYTHON_PROGRAMS
         and _has_pair(call.argv, (MODULE_OPTION, _HTTP_SERVER_MODULE))
-        and not (bind in _LOCAL_HOSTS or bind.startswith(_LOOPBACK_PREFIX))
+        and not (bind in LOCAL_HOSTS or bind.startswith(LOOPBACK_PREFIX))
     )
 
 

@@ -11,6 +11,7 @@ import unittest
 from pathlib import Path
 from unittest import mock
 
+from ssh_fakes import FAILING_ALIAS, OTHER_ALIAS, SHARED_ALIAS, write_fake_ssh
 from workflow_world import BASE, SCRIPTS_DIRECTORY, WorkflowWorld, load_script
 
 HOOK_SCRIPT = SCRIPTS_DIRECTORY / "worktree-guard-hook.py"
@@ -167,6 +168,137 @@ class WorktreeGuardHookTest(unittest.TestCase):
         for command, expected in cases:
             with self.subTest(command=command):
                 self.assertEqual(self.bash(command, self.original), expected)
+
+    def test_copies_to_another_computer_write_nothing_here(self) -> None:
+        """An rsync or scp target on another computer writes nothing in this checkout, while the same copy to this
+        computer, through ssh settings that may lead the name back here, or to a machine known only when the line runs,
+        is judged as a write here, as are the files rsync itself writes here (2026-12-16: a copy to
+        `new-macbook:Desktop/codes/settings/ai-config/` was refused as a write in the checkout it ran from; review of
+        the plan, 2026-12-16)."""
+        original = self.original
+        cases = [
+            (f"rsync -a --exclude .git ./ {OTHER_ALIAS}:Desktop/codes/settings/ai-config/", PASS),
+            (f"rsync -a -e 'ssh -p 2222' ./ {OTHER_ALIAS}:Desktop/x/", PASS),
+            (f"scp README.md {OTHER_ALIAS}:x", PASS),
+            ("rsync -a /tmp/x/ ./copy/", DENY),
+            (f"rsync -a /tmp/x/ localhost:{original}/copy/", DENY),
+            (f"scp /tmp/x scp://localhost/{original}/copy", DENY),
+            (f"rsync -e 'ssh -o HostName=127.0.0.1' /tmp/x {OTHER_ALIAS}:{original}/copy", DENY),
+            (f"export RSYNC_RSH='ssh -o HostName=127.0.0.1' && rsync -a /tmp/x/ {OTHER_ALIAS}:{original}/copy/", DENY),
+            (f"scp {OTHER_ALIAS}:x ./y", DENY),
+            (f"scp {OTHER_ALIAS}:x -- -y", DENY),
+            (f"scp -F config /tmp/x {OTHER_ALIAS}:{original}/y", DENY),
+            (f"rsync -a /tmp/x/ ./ --exclude {OTHER_ALIAS}:x", DENY),
+            (f"rsync --log-file=README.md -a ./ {OTHER_ALIAS}:Desktop/x/", DENY),
+            (f'rsync -a /tmp/x "$TARGET_MACHINE:{original}/copy"', DENY),
+            (f'rsync -a /tmp/x "localhost:{original}/$NAME"', DENY),
+        ]
+
+        write_fake_ssh(self.world.root / "bin")
+        for command, expected in cases:
+            with self.subTest(command=command):
+                self.assertEqual(self.bash(command, original), expected)
+
+    def test_copies_from_outside_the_checkout_that_reach_this_computer_write_in_it(self) -> None:
+        """A copy run from another folder writes in this checkout when its target is this computer, a name the guard
+        cannot look up, or a name ssh settings the line chooses may send back here (review of the plan, 2026-12-16)."""
+        original = self.original
+        relative = os.path.relpath(original, self.world.environment["HOME"])
+        quoted_shell = "rsync -e 'ssh -E \"/tmp/x\\\" -o HostName=127.0.0.1' -a /tmp/x/ "
+        cases = [
+            (f"rsync -a /tmp/x/ {OTHER_ALIAS}:{original}/copy/", PASS),
+            (f"ssh {OTHER_ALIAS} touch {original}/x", PASS),
+            (f"rsync -a /tmp/x/ localhost:{relative}/copy/", DENY),
+            (f"scp /tmp/x 127.0.0.1:{original}/copy", DENY),
+            (f"rsync -a /tmp/x/ {FAILING_ALIAS}:{original}/copy/", DENY),
+            (f"rsync -e /tmp/evil/ssh -a /tmp/x/ {OTHER_ALIAS}:{original}/copy/", DENY),
+            (f"{quoted_shell}{OTHER_ALIAS}:{original}/copy/", DENY),
+            (f"export RSYNC_RSH=ssh && rsync -a /tmp/x/ {OTHER_ALIAS}:{original}/copy/", DENY),
+        ]
+
+        write_fake_ssh(self.world.root / "bin")
+        for command, expected in cases:
+            with self.subTest(command=command):
+                self.assertEqual(self.bash(command, self.world.root), expected)
+
+    def test_copies_the_guard_cannot_read_for_sure_are_judged_as_writes_here(self) -> None:
+        """A copy is exempt only when its words are read as the program reads them and its target surely is another
+        computer: a start of a long option, an option only a word known when the line runs may hold, POSIX order, the
+        receiving side, the files rsync and ssh write themselves, a remote shell a name reference may set, a search path
+        or `hash` the line changes, a shared connection, and anything else on the line that may change what the lookup
+        reads all keep the write here, while the copy that prompted the fix still passes, also beside ssh and reading
+        programs (review of the plan v2 and the code, 2026-12-16 and 2026-12-17)."""
+        original = self.original
+        outside = self.world.root
+        relative = os.path.relpath(original, self.world.environment["HOME"])
+        cases = [
+            (f"rsync -a ./ {OTHER_ALIAS}:{relative}/", original, PASS),
+            ('for d in ./sub; do rsync -a /tmp/x/ "$d:file"; done', original, DENY),
+            ('read d; scp /tmp/x "$d:file"', original, DENY),
+            (f"rsync -a /tmp/x/ ./ --suf {OTHER_ALIAS}:x", original, DENY),
+            (f"rsync --write-b=README.md -a ./ {OTHER_ALIAS}:Desktop/x/", original, DENY),
+            (f"rsync --only-w=README.md -a ./ {OTHER_ALIAS}:Desktop/x/", original, DENY),
+            (f"rsync --place=README.md -a ./ {OTHER_ALIAS}:Desktop/x/", original, DENY),
+            (f"rsync --rr=README.md -a ./ {OTHER_ALIAS}:Desktop/x/", original, DENY),
+            (f"rsync --remove-sent-files ./README.md {OTHER_ALIAS}:Desktop/x/", original, DENY),
+            (f"rsync --remove-so ./README.md {OTHER_ALIAS}:Desktop/x/", original, DENY),
+            (f'read opt; scp "$opt" /tmp/x {OTHER_ALIAS}:{original}/README.md', original, DENY),
+            (f'read opt; rsync -a "$opt" ./ {OTHER_ALIAS}:Desktop/x/', original, DENY),
+            (f"echo ./ | xargs rsync -a /tmp/x/ {OTHER_ALIAS}:Desktop/x/", original, DENY),
+            (f"echo ./ | xargs scp /tmp/x {OTHER_ALIAS}:x", original, DENY),
+            (f"rsync {{--write-batch=README.md,-a}} ./ {OTHER_ALIAS}:Desktop/x/", original, DENY),
+            (f"rsync {{-v,-e}} 'ssh -o HostName=127.0.0.1' -a /tmp/x/ {OTHER_ALIAS}:{original}/", original, DENY),
+            ("rsync -a /tmp/x/ {--exclude=x:y,./}", original, DENY),
+            (f"rsync -e $'ssh -p\\t22\\t-E\\tREADME.md' -a ./ {OTHER_ALIAS}:Desktop/x/", original, DENY),
+            (f"rsync -e $'ssh -p\\t22\\t-oHostName=127.0.0.1' -a /tmp/x/ {OTHER_ALIAS}:{original}/", original, DENY),
+            (f"PATH=/tmp:/usr/bin:/bin rsync -a /tmp/x/ {OTHER_ALIAS}:{original}/", original, DENY),
+            (f"export PATH=/tmp:$PATH; rsync -a /tmp/x/ {OTHER_ALIAS}:{original}/", original, DENY),
+            (f"HOME=/tmp rsync -a /tmp/x/ {OTHER_ALIAS}:{original}/", original, DENY),
+            (f"hash -p /tmp/x/ssh ssh; rsync -a /tmp/x/ {OTHER_ALIAS}:{original}/", original, DENY),
+            (f"hash rsync=/tmp/x/rsync; rsync -a /tmp/x/ {OTHER_ALIAS}:{original}/", original, DENY),
+            (f"echo 'HostName 127.0.0.1' >> ~/.ssh/config; rsync -a /tmp/x/ {OTHER_ALIAS}:{original}/", original, DENY),
+            (f"cp /tmp/x/config ~/.ssh/config && rsync -a /tmp/x/ {OTHER_ALIAS}:{original}/", original, DENY),
+            (f'eval "$X"; rsync -a /tmp/x/ {OTHER_ALIAS}:{original}/', original, DENY),
+            (f"mkdir -p /tmp/y; rsync -a ./ {OTHER_ALIAS}:{relative}/", original, DENY),
+            (f"ssh {OTHER_ALIAS} 'mkdir -p x' && rsync -a ./ {OTHER_ALIAS}:{relative}/ && ls", original, PASS),
+            (f"rsync -a /tmp/x/ {SHARED_ALIAS}:{original}/", original, DENY),
+            (f"rsync -e 'ssh -v -E README.md' -a ./ {OTHER_ALIAS}:Desktop/x/", original, DENY),
+            (f"printf x | scp -t {OTHER_ALIAS}:file", original, DENY),
+            (f"rsync --server . {OTHER_ALIAS}:file", original, DENY),
+            (f"ssh -E README.md {OTHER_ALIAS} uptime", original, DENY),
+            (f"ssh {OTHER_ALIAS} -E {original}/ssh.log uptime", outside, DENY),
+            (f"/tmp/scp README.md {OTHER_ALIAS}:x", original, DENY),
+            (f"/tmp/rsync -a /tmp/x/ {OTHER_ALIAS}:{original}/copy/", outside, DENY),
+            (f"POSIXLY_CORRECT=1 rsync -a /tmp/x/ --exclude {original}/", outside, DENY),
+            (
+                f"declare -nx REF=RSYNC_RSH; REF='ssh -o HostName=127.0.0.1'; rsync -a /tmp/x/ {OTHER_ALIAS}:{original}/",
+                outside,
+                DENY,
+            ),
+        ]
+
+        write_fake_ssh(self.world.root / "bin")
+        for command, cwd, expected in cases:
+            with self.subTest(command=command):
+                self.assertEqual(self.bash(command, cwd), expected)
+
+    def test_rsync_options_from_popt_settings_count_as_unread(self) -> None:
+        """rsync 3 takes options from popt settings that name it, which the line does not show, so its copy from the
+        original checkout counts as a write there, as it does when a settings file cannot be read; the flags for missing
+        sources are read as flags (review of the code, 2026-12-17)."""
+        original = self.original
+        home = Path(self.world.environment["HOME"])
+        move = f"rsync -a ./ {OTHER_ALIAS}:Desktop/x/"
+
+        write_fake_ssh(self.world.root / "bin")
+        self.assertEqual(self.bash(f"rsync --delete-missing-args -a ./ {OTHER_ALIAS}:Desktop/x/", original), PASS)
+        self.assertEqual(self.bash(move, original), PASS)
+        (home / ".popt").write_text("rsync alias -a -a --write-batch=README.md\n", encoding="utf-8")
+        self.assertEqual(self.bash(move, original), DENY)
+        (home / ".popt").write_text("other alias -a -a\n", encoding="utf-8")
+        self.assertEqual(self.bash(move, original), PASS)
+        (home / ".popt").chmod(0)
+        self.assertEqual(self.bash(move, original), DENY)
 
     def test_a_terminal_tab_is_guessed_to_be_in_the_session_folder(self) -> None:
         """An existing tab may have moved, so its command is judged as a guess in the session's folder, and a call that

@@ -137,6 +137,7 @@ from orca_calls import (
     writes_no_folder,
 )
 from path_listing import list_matching_paths
+from remote_hosts import SSH_PROGRAM, is_other_computer
 from session_lineage import (
     CLI_SESSION_VARIABLE,
     HOST_SESSION_VARIABLE,
@@ -183,7 +184,6 @@ _BACKGROUND_TASK_KEY = "backgroundTaskId"
 _BACKGROUND_AMPERSAND = re.compile(r"(?<![&>|<])&(?![&>])")
 _DETACHING_WORDS = re.compile(r"\b(?:nohup|setsid|disown|daemonize|screen|tmux|coproc|systemd-run)\b")
 _SCHEDULING_PROGRAMS = frozenset({"at", "batch"})
-_SSH_PROGRAM = "ssh"
 _SSH_BACKGROUND_SWITCH = "f"
 _CONTAINER_PROGRAMS = frozenset({"docker", "podman"})
 _CONTAINER_DETACH_OPTION = "--detach"
@@ -538,7 +538,7 @@ def _judge_command(command: str, cwd: str | None, guess: str | None, identity: _
     one that runs a credential file or a secret-looking variable as shell code (SecretCodeError, a kind of it). A
     call whose folder the line hides is also judged in each folder it most likely runs in, or refused where it may
     write and nothing can be guessed."""
-    calls = expand_shell_command(command, cwd, _get_config_directory(), cwd_guess=guess)
+    calls = _mark_lookup_changes(expand_shell_command(command, cwd, _get_config_directory(), cwd_guess=guess))
     placed = _place_calls(calls)
     is_uncertain = any(is_uncertain_call(call) for call in calls)
     fallback = _judge_uncertain_command(command, cwd, identity) if is_uncertain else _NO_VERDICT
@@ -564,6 +564,24 @@ def _place_calls(calls: list[CommandCall]) -> list[CommandCall]:
         dataclasses.replace(call, argv=[_NO_OPERATION_PROGRAM]) if is_rerouted and is_orca_call(call) else call
         for call in calls
     ]
+
+
+def _mark_lookup_changes(calls: list[CommandCall]) -> list[CommandCall]:
+    """The calls, each marked when the line also runs something that may change what a machine lookup reads before
+    or while a copy or an ssh call runs, since the guard looks machines up before the line runs: code the hook could
+    not read, a program not known to only read other than an ssh, scp, or rsync that leaves the machine to the user's
+    ssh settings, or a file written, such as the ssh settings, a program's file, or rsync's popt settings (checklist
+    review of the code, 2026-12-17: `hash -p`, an ssh settings line written first, and `eval` let a copy into the
+    original checkout pass)."""
+    changes_lookup = any(map(_may_change_lookup, calls))
+
+    return [dataclasses.replace(call, line_changes_lookup=True) for call in calls] if changes_lookup else calls
+
+
+def _may_change_lookup(call: CommandCall) -> bool:
+    is_known = is_reading_call(call) or call.keeps_host_lookup()
+
+    return call.runs_unread_code or not is_known or bool(_list_written_paths(call))
 
 
 def _judge_orca_routing(command: str, calls: list[CommandCall]) -> _Verdict:
@@ -957,7 +975,9 @@ def _list_relative_named_paths(call: CommandCall) -> list[Path]:
 
 
 def _list_named_candidates(call: CommandCall) -> list[str]:
-    words = [*list_path_words(call), *(value for _, value in call.assignments)]
+    path_words = list_path_words(call)
+    local_words = path_words[: len(path_words) - call.count_remote_command_words(is_other_computer)]
+    words = [*local_words, *(value for _, value in call.assignments)]
 
     return [candidate for word in words for candidate in _list_path_candidates(word)]
 
@@ -1109,7 +1129,7 @@ def _record_command_owners(
 ) -> None:
     """Own the worktrees this call made, which the step before it found missing, and take those it wrote after the
     user approved."""
-    calls = try_expand_command(command, cwd)
+    calls = _mark_lookup_changes(try_expand_command(command, cwd))
     placed = _place_calls(calls)
     writing = [call for call in placed if _read_owner_command(call) is None and not is_cache_trashing(call)]
     uses = [use for call in writing for use in _list_call_uses(call, _list_written_absolute_paths(call))]
@@ -1148,7 +1168,7 @@ def _leaves_background_job(call: CommandCall) -> bool:
 
     if program in _SCHEDULING_PROGRAMS:
         return True
-    elif program == _SSH_PROGRAM:
+    elif program == SSH_PROGRAM:
         return _SSH_BACKGROUND_SWITCH in switches
     elif program in _CONTAINER_PROGRAMS:
         return _CONTAINER_DETACH_OPTION in call.argv or _CONTAINER_DETACH_SWITCH in switches
@@ -1292,7 +1312,7 @@ def _list_folder_reasons(folder: str, what: str) -> list[str]:
 
 
 def _list_written_paths(call: CommandCall) -> list[str]:
-    return call.list_changed_files()
+    return call.list_placed_files(is_other_computer)
 
 
 def _list_worktree_removal_reasons(folder: str, what: str) -> list[str]:
