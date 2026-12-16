@@ -1,0 +1,454 @@
+"""Tests for which repositories the write record covers and what a command's snapshot writes into Git.
+
+Run: python3 -m unittest discover -s tests -p test_session_writes_snapshots.py
+"""
+
+from __future__ import annotations
+
+import json
+import os
+import shutil
+import subprocess
+import sys
+import tempfile
+import unittest
+from pathlib import Path
+from typing import Any
+from unittest import mock
+
+from test_shell_guard import (
+    ASK,
+    CREATE_TYPE,
+    FOREIGN_LINES_EXIT,
+    HEAD_COMMIT_MESSAGE,
+    LOG_BASE,
+    LOG_FILE,
+    OTHER_SESSION,
+    OWN_SESSION,
+    PENDING_SUFFIX,
+    POST_TOOL_USE,
+    PRE_TOOL_USE,
+    RECORD_DIRECTORY_NAME,
+    RECORD_FORMAT,
+    WRITE_TOOL,
+    SessionWritesFixture,
+    session_writes,
+)
+
+# Values the record and its hook promise, kept here so a change to them fails these tests.
+LINE_TRACKED_BYTES = 1024 * 1024
+MACOS_PLATFORM = "darwin"
+SNAPSHOTS_FIELD = "snapshots"
+NAMED_FIELD = "named"
+NEWER_FIELD = "added_by_a_newer_hook"
+UNREADABLE_RECORD = "cannot be read back"
+DATA_HOME_VARIABLE = "XDG_DATA_HOME"
+HOME_VARIABLE = "HOME"
+BROKEN_GIT_LINK = "gitdir: /nonexistent/worktrees/old-project\n"
+TRASH_FILE = "deleted.txt"
+SCRATCH_FILE = "scratch.txt"
+CAPTURE_FILE = "capture.bin"
+CAPTURE_COMMAND = "python3 make-capture.py"
+CAPTURE_CALL = "call-capture"
+SCRATCH_TEXT = "scratch\n"
+WORKTREE_NAME = "old-worktree"
+TRASHED_WORKTREE = f"home/.Trash/{WORKTREE_NAME}"
+NOTE_FILE = "note.txt"
+BIG_TEXT_FILE = "big.txt"
+BIG_TEXT = "a line of a large generated file\n" * 40_000
+SMALL_TEXT = "small again\n"
+OWN_LINE = "mine\n"
+TRASH_REPOSITORIES = (
+    "home/.Trash/old-project",
+    "volume/.Trashes/501/old-project",
+    "disk/.Trash-1000/files/old-project",
+    "disk/.Trash/1000/files/old-project",
+)
+WORKING_REPOSITORIES = ("work/.Trashy/project", "work/Trash-notes/project")
+
+
+class CoveredRootTest(unittest.TestCase):
+    """Which repository the record covers for a path, on real folders."""
+
+    folder: Path
+
+    def setUp(self) -> None:
+        directory = tempfile.TemporaryDirectory()
+
+        self.addCleanup(directory.cleanup)
+        self.folder = Path(os.path.realpath(directory.name))
+
+    def test_repositories_in_trash_folders_are_not_covered(self) -> None:
+        for place in TRASH_REPOSITORIES:
+            with self.subTest(place=place):
+                self.assertIsNone(session_writes.find_covered_root(str(self.make_repository(place))))
+
+    def test_other_repositories_are_covered(self) -> None:
+        for place in WORKING_REPOSITORIES:
+            with self.subTest(place=place):
+                repository = self.make_repository(place)
+
+                self.assertEqual(str(repository), session_writes.find_covered_root(str(repository)))
+
+    def test_freedesktop_home_trash_is_not_covered(self) -> None:
+        """The home trash is `$XDG_DATA_HOME/Trash`, a link included; a relative value counts as unset."""
+        configured = self.make_repository("data/Trash/files/old-project")
+        default = self.make_repository("home/.local/share/Trash/files/old-project")
+        linked = self.make_repository("store/files/old-project")
+        link_home = self.folder / "linked-data"
+        environments = (
+            ({DATA_HOME_VARIABLE: str(self.folder / "data")}, configured),
+            ({DATA_HOME_VARIABLE: "data", HOME_VARIABLE: str(self.folder / "home")}, default),
+            ({DATA_HOME_VARIABLE: str(link_home)}, linked),
+        )
+
+        link_home.mkdir()
+        (link_home / "Trash").symlink_to(self.folder / "store")
+        for environment, repository in environments:
+            with self.subTest(environment=environment), mock.patch.dict(os.environ, environment):
+                self.assertIsNone(session_writes.find_covered_root(str(repository)))
+
+    def test_broken_git_link_fails_only_outside_the_trash(self) -> None:
+        """A worktree moved to the Trash keeps a Git link that leads nowhere; elsewhere such a link stays an error."""
+        trashed = self.make_broken_worktree(TRASHED_WORKTREE)
+        working = self.make_broken_worktree(f"work/{WORKTREE_NAME}")
+
+        self.assertIsNone(session_writes.find_covered_root(str(trashed)))
+        with self.assertRaises(session_writes.SessionWritesError):
+            session_writes.find_covered_root(str(working))
+
+    def test_link_in_a_trashed_worktree_is_not_covered(self) -> None:
+        """A link that leads out of the trash, or nowhere, must not take Git into the trashed worktree it sits in."""
+        worktree = self.make_broken_worktree(TRASHED_WORKTREE)
+        outside = self.folder / "outside.md"
+        links = {"leading-out": outside, "leading-nowhere": self.folder / "missing" / "file"}
+
+        outside.write_text("outside\n")
+        for name, target in links.items():
+            with self.subTest(link=name):
+                (worktree / name).symlink_to(target)
+                self.assertIsNone(session_writes.find_covered_root(str(worktree / name)))
+
+    @unittest.skipUnless(sys.platform == MACOS_PLATFORM, "macOS volumes ignore case; other systems tell .trash apart")
+    def test_trash_typed_in_lower_case_is_not_covered(self) -> None:
+        self.make_broken_worktree(TRASHED_WORKTREE)
+        self.assertIsNone(session_writes.find_covered_root(str(self.folder / "home" / ".trash" / WORKTREE_NAME)))
+
+    def make_repository(self, place: str) -> Path:
+        repository = self.folder / place
+
+        repository.mkdir(parents=True)
+        subprocess.run(["git", "init", "-q", str(repository)], check=True)
+        return repository
+
+    def make_broken_worktree(self, place: str) -> Path:
+        worktree = self.folder / place
+
+        worktree.mkdir(parents=True)
+        (worktree / ".git").write_text(BROKEN_GIT_LINK)
+        return worktree
+
+
+class TrashSnapshotTest(unittest.TestCase):
+    """A Git folder moved into the Trash makes the Trash a repository; the record must neither snapshot nor write it."""
+
+    fixture: SessionWritesFixture
+    trash: Path
+
+    def setUp(self) -> None:
+        self.fixture = SessionWritesFixture()
+        self.fixture.create()
+        self.addCleanup(self.fixture.close)
+        self.trash = self.fixture.root / "home" / ".Trash"
+        self.trash.mkdir(parents=True)
+        subprocess.run(["git", "init", "-q", str(self.trash)], env=self.fixture.environment(None), check=True)
+        (self.trash / TRASH_FILE).write_text("deleted\n")
+
+    def test_cleanup_into_the_trash_writes_nothing_there(self) -> None:
+        command = {"command": f"mv {SCRATCH_FILE} {self.trash}/"}
+
+        (self.fixture.repository / SCRATCH_FILE).write_text(SCRATCH_TEXT)
+        self.fixture.run_record_hook(OWN_SESSION, PRE_TOOL_USE, "call-trash", command)
+        shutil.move(str(self.fixture.repository / SCRATCH_FILE), str(self.trash / SCRATCH_FILE))
+        self.fixture.run_record_hook(OWN_SESSION, POST_TOOL_USE, "call-trash", command, {})
+        self.assertEqual([], list_object_files(self.trash))
+        self.assertNotIn(str(self.trash), [entry["root"] for entry in read_record(self.fixture)])
+
+    def test_trash_an_older_record_names_is_not_snapshotted(self) -> None:
+        """A session whose record already names the Trash as a root stops copying it on its next command."""
+        trash_entry = {
+            "kind": "unknown",
+            "root": str(self.trash),
+            "path": None,
+            "start": 1.0,
+            "end": 2.0,
+            "tool": "Bash",
+            "record_format": RECORD_FORMAT,
+        }
+        record = self.fixture.config_directory / RECORD_DIRECTORY_NAME / f"{OWN_SESSION}.jsonl"
+
+        record.parent.mkdir(parents=True, exist_ok=True)
+        record.write_text(json.dumps(trash_entry) + "\n")
+        self.fixture.write(OWN_SESSION, LOG_FILE, "more\n")
+        self.assertEqual([], list_object_files(self.trash))
+        self.assertEqual(1, [entry["root"] for entry in read_record(self.fixture)].count(str(self.trash)))
+
+    def test_write_inside_the_trash_is_not_recorded(self) -> None:
+        path = self.trash / SCRATCH_FILE
+        write_input = {"file_path": str(path)}
+        response: dict[str, Any] = {
+            "type": CREATE_TYPE,
+            "content": SCRATCH_TEXT,
+            "structuredPatch": [],
+            "originalFile": None,
+        }
+
+        self.fixture.run_record_hook(OWN_SESSION, PRE_TOOL_USE, "write-trash", write_input, tool=WRITE_TOOL)
+        path.write_text(SCRATCH_TEXT)
+        self.fixture.run_record_hook(OWN_SESSION, POST_TOOL_USE, "write-trash", write_input, response, tool=WRITE_TOOL)
+        self.assertEqual([], list_object_files(self.trash))
+        self.assertEqual([], read_record(self.fixture))
+
+    def test_broken_worktree_in_the_trash_keeps_the_call_recorded(self) -> None:
+        """Naming a trashed worktree whose Git link leads nowhere must not cost the other repositories' snapshots."""
+        worktree = self.trash / WORKTREE_NAME
+        command = {"command": f"rm -rf {worktree}/cache && python3 write.py {LOG_FILE}"}
+
+        worktree.mkdir()
+        (worktree / ".git").write_text(BROKEN_GIT_LINK)
+        started = self.fixture.run_record_hook(OWN_SESSION, PRE_TOOL_USE, "call-worktree", command)
+        self.fixture.append(LOG_FILE, OWN_LINE)
+        finished = self.fixture.run_record_hook(OWN_SESSION, POST_TOOL_USE, "call-worktree", command, {})
+        events = read_record(self.fixture)
+
+        self.assertEqual((0, ""), (started.returncode, started.stderr))
+        self.assertEqual((0, ""), (finished.returncode, finished.stderr))
+        self.assertEqual([LOG_FILE], [entry["path"] for entry in events])
+
+
+class LargeFileSnapshotTest(unittest.TestCase):
+    fixture: SessionWritesFixture
+
+    def setUp(self) -> None:
+        self.fixture = SessionWritesFixture()
+        self.fixture.create()
+        self.addCleanup(self.fixture.close)
+
+    def test_command_names_a_large_file_without_storing_it(self) -> None:
+        """Storing a large file can outlast Git's time limit and leave a partly written file; naming writes nothing."""
+        capture = self.fixture.repository / CAPTURE_FILE
+        note = self.fixture.repository / NOTE_FILE
+        command = {"command": CAPTURE_COMMAND}
+
+        write_large_file(capture)
+        note.write_text("first\n")
+        self.fixture.run_record_hook(OWN_SESSION, PRE_TOOL_USE, CAPTURE_CALL, command)
+        write_large_file(capture)
+        note.write_text("second\n")
+        self.fixture.run_record_hook(OWN_SESSION, POST_TOOL_USE, CAPTURE_CALL, command, {})
+        events = {entry["path"]: entry for entry in read_record(self.fixture)}
+
+        self.assertEqual(name_file(self.fixture, CAPTURE_FILE), events[CAPTURE_FILE]["after"])
+        self.assertFalse(is_stored(self.fixture, events[CAPTURE_FILE]["before"]))
+        self.assertFalse(is_stored(self.fixture, events[CAPTURE_FILE]["after"]))
+        self.assertEqual((False, True), (events[CAPTURE_FILE]["stored"], events[NOTE_FILE]["stored"]))
+        self.assertTrue(is_stored(self.fixture, events[NOTE_FILE]["after"]))
+
+    def test_large_file_a_session_made_commits_as_its_own(self) -> None:
+        """Whole-file ownership compares object names only, so a named large file is still proven."""
+        command = {"command": CAPTURE_COMMAND}
+
+        self.fixture.run_record_hook(OWN_SESSION, PRE_TOOL_USE, CAPTURE_CALL, command)
+        write_large_file(self.fixture.repository / CAPTURE_FILE)
+        self.fixture.run_record_hook(OWN_SESSION, POST_TOOL_USE, CAPTURE_CALL, command, {})
+        result = self.fixture.run_own_lines_commit(HEAD_COMMIT_MESSAGE, CAPTURE_FILE)
+
+        self.assertEqual(0, result.returncode, result.stdout + result.stderr)
+
+    def test_file_that_was_large_asks_instead_of_failing(self) -> None:
+        """Its lines cannot be told apart once a version was only named, so the commit asks rather than fails."""
+        including = ("--include-unrecorded", NOTE_FILE, HEAD_COMMIT_MESSAGE, NOTE_FILE)
+
+        self.fixture.write(OWN_SESSION, NOTE_FILE, BIG_TEXT, "w")
+        self.fixture.write(OWN_SESSION, NOTE_FILE, SMALL_TEXT, "w")
+        refused = self.fixture.run_own_lines_commit(HEAD_COMMIT_MESSAGE, NOTE_FILE)
+        dialog = self.fixture.show_include_dialog(OWN_SESSION, including)
+        included = self.fixture.run_own_lines_commit(*including)
+
+        self.assertEqual(FOREIGN_LINES_EXIT, refused.returncode, refused.stdout + refused.stderr)
+        self.assertIn(SMALL_TEXT.strip(), refused.stderr)
+        self.assertNotIn(UNREADABLE_RECORD, refused.stderr)
+        self.assertEqual(ASK, read_decision(dialog))
+        self.assertEqual(0, included.returncode, included.stdout + included.stderr)
+
+    def test_another_session_large_write_asks_instead_of_failing(self) -> None:
+        """Another session made the file large for a while after this one wrote, so its lines cannot be told apart."""
+        including = ("--include-unrecorded", LOG_FILE, HEAD_COMMIT_MESSAGE, LOG_FILE)
+
+        self.fixture.write(OWN_SESSION, LOG_FILE, OWN_LINE)
+        self.fixture.write(OTHER_SESSION, LOG_FILE, BIG_TEXT, "w")
+        self.fixture.write(OTHER_SESSION, LOG_FILE, LOG_BASE + OWN_LINE, "w")
+        refused = self.fixture.run_own_lines_commit(HEAD_COMMIT_MESSAGE, LOG_FILE)
+        dialog = self.fixture.show_include_dialog(OWN_SESSION, including)
+        included = self.fixture.run_own_lines_commit(*including)
+
+        self.assertEqual(FOREIGN_LINES_EXIT, refused.returncode, refused.stdout + refused.stderr)
+        self.assertNotIn(UNREADABLE_RECORD, refused.stderr)
+        self.assertEqual(ASK, read_decision(dialog))
+        self.assertEqual(0, included.returncode, included.stdout + included.stderr)
+
+    def test_contested_large_file_asks_instead_of_failing(self) -> None:
+        """Another session's command ran meanwhile, so the whole-file proof fails and the include dialog must ask."""
+        including = ("--include-unrecorded", CAPTURE_FILE, HEAD_COMMIT_MESSAGE, CAPTURE_FILE)
+        command = {"command": CAPTURE_COMMAND}
+        other = self.fixture.start_command(OTHER_SESSION)
+
+        self.fixture.run_record_hook(OWN_SESSION, PRE_TOOL_USE, CAPTURE_CALL, command)
+        write_large_file(self.fixture.repository / CAPTURE_FILE)
+        self.fixture.run_record_hook(OWN_SESSION, POST_TOOL_USE, CAPTURE_CALL, command, {})
+        self.fixture.finish_command(other)
+        refused = self.fixture.run_own_lines_commit(HEAD_COMMIT_MESSAGE, CAPTURE_FILE)
+        dialog = self.fixture.show_include_dialog(OWN_SESSION, including)
+        included = self.fixture.run_own_lines_commit(*including)
+
+        self.assertEqual(FOREIGN_LINES_EXIT, refused.returncode, refused.stdout + refused.stderr)
+        self.assertEqual(ASK, read_decision(dialog))
+        self.assertEqual(0, included.returncode, included.stdout + included.stderr)
+
+    def test_report_on_a_file_that_was_large_names_the_include_option(self) -> None:
+        self.fixture.write(OWN_SESSION, NOTE_FILE, BIG_TEXT, "w")
+        self.fixture.write(OWN_SESSION, NOTE_FILE, SMALL_TEXT, "w")
+        report = self.fixture.report(OWN_SESSION, NOTE_FILE)
+
+        self.assertIn(f"--include-unrecorded {NOTE_FILE}", report)
+        self.assertNotIn("Traceback", report)
+
+    def test_file_the_session_made_large_then_deleted_commits_as_its_own(self) -> None:
+        """A removal is proven by the chain of object names, so a named version in it costs no question."""
+        command = {"command": f"rm {LOG_FILE}"}
+
+        self.fixture.write(OWN_SESSION, LOG_FILE, BIG_TEXT, "w")
+        self.fixture.run_record_hook(OWN_SESSION, PRE_TOOL_USE, "call-remove", command)
+        (self.fixture.repository / LOG_FILE).unlink()
+        self.fixture.run_record_hook(OWN_SESSION, POST_TOOL_USE, "call-remove", command, {})
+        result = self.fixture.run_own_lines_commit(HEAD_COMMIT_MESSAGE, LOG_FILE)
+
+        self.assertEqual(0, result.returncode, result.stdout + result.stderr)
+
+    def test_include_approval_does_not_store_a_file_changed_after_the_dialog(self) -> None:
+        """Approval only names the files, so a large content the user never saw is not written into Git either."""
+        including = ("--include-unrecorded", CAPTURE_FILE, HEAD_COMMIT_MESSAGE, CAPTURE_FILE)
+        capture = self.fixture.repository / CAPTURE_FILE
+
+        write_large_file(capture)
+        self.fixture.show_include_dialog(OWN_SESSION, including)
+        write_large_file(capture)
+        refused = self.fixture.run_own_lines_commit(*including)
+
+        self.assertIn("changed after the shell guard's dialog", refused.stderr)
+        self.assertFalse(is_stored(self.fixture, name_file(self.fixture, CAPTURE_FILE)))
+
+    def test_write_of_a_large_file_stays_proven(self) -> None:
+        """An Edit or Write keeps storing its own file whole, so its exactness check can read it back."""
+        self.fixture.create_file(OWN_SESSION, BIG_TEXT_FILE, BIG_TEXT)
+        events = [entry for entry in read_record(self.fixture) if entry.get("path") == BIG_TEXT_FILE]
+
+        self.assertGreater(len(BIG_TEXT), LINE_TRACKED_BYTES)
+        self.assertEqual([(True, True)], [(entry["exact"], entry["stored"]) for entry in events])
+        self.assertTrue(is_stored(self.fixture, events[0]["after"]))
+
+
+class PendingFileTest(unittest.TestCase):
+    """A call's pending file must stay readable across versions of the record hook."""
+
+    fixture: SessionWritesFixture
+
+    def setUp(self) -> None:
+        self.fixture = SessionWritesFixture()
+        self.fixture.create()
+        self.addCleanup(self.fixture.close)
+
+    def test_pending_file_leaves_out_an_empty_named_list(self) -> None:
+        """A record hook from before `named` existed reads such a file, as after a rollback while a call runs."""
+        command = {"command": CAPTURE_COMMAND}
+
+        self.fixture.run_record_hook(OWN_SESSION, PRE_TOOL_USE, "call-plain", command)
+        write_large_file(self.fixture.repository / CAPTURE_FILE)
+        self.fixture.run_record_hook(OWN_SESSION, PRE_TOOL_USE, "call-large", command)
+        plain = read_pending(self.fixture, "call-plain")[SNAPSHOTS_FIELD]
+        large = read_pending(self.fixture, "call-large")[SNAPSHOTS_FIELD]
+
+        self.assertEqual([False], [NAMED_FIELD in snapshot for snapshot in plain])
+        self.assertEqual([[CAPTURE_FILE]], [snapshot.get(NAMED_FIELD) for snapshot in large])
+
+    def test_pending_file_from_a_newer_hook_still_finishes(self) -> None:
+        command = {"command": f"python3 write.py {LOG_FILE}"}
+
+        self.fixture.run_record_hook(OWN_SESSION, PRE_TOOL_USE, "call-newer", command)
+        add_pending_snapshot_field(self.fixture, "call-newer")
+        self.fixture.append(LOG_FILE, OWN_LINE)
+        finished = self.fixture.run_record_hook(OWN_SESSION, POST_TOOL_USE, "call-newer", command, {})
+
+        self.assertEqual((0, ""), (finished.returncode, finished.stderr))
+        self.assertEqual([LOG_FILE], [entry["path"] for entry in read_record(self.fixture)])
+
+
+def read_record(fixture: SessionWritesFixture) -> list[dict[str, Any]]:
+    record = fixture.config_directory / RECORD_DIRECTORY_NAME / f"{OWN_SESSION}.jsonl"
+
+    return [json.loads(line) for line in record.read_text().splitlines()] if record.exists() else []
+
+
+def read_pending(fixture: SessionWritesFixture, tool_use: str) -> dict[str, Any]:
+    payload: dict[str, Any] = json.loads(get_pending_path(fixture, tool_use).read_text())
+
+    return payload
+
+
+def add_pending_snapshot_field(fixture: SessionWritesFixture, tool_use: str) -> None:
+    """A field this code does not know, as a newer record hook may add."""
+    pending = get_pending_path(fixture, tool_use)
+    payload = json.loads(pending.read_text())
+
+    for snapshot in payload[SNAPSHOTS_FIELD]:
+        snapshot[NEWER_FIELD] = True
+    pending.write_text(json.dumps(payload))
+
+
+def get_pending_path(fixture: SessionWritesFixture, tool_use: str) -> Path:
+    return fixture.config_directory / RECORD_DIRECTORY_NAME / OWN_SESSION / f"{tool_use}{PENDING_SUFFIX}"
+
+
+def read_decision(result: subprocess.CompletedProcess[str]) -> str:
+    decision: str = json.loads(result.stdout)["hookSpecificOutput"]["permissionDecision"]
+
+    return decision
+
+
+def write_large_file(path: Path) -> None:
+    """Random bytes one past the line-tracking limit, so the snapshot only names the file."""
+    path.write_bytes(os.urandom(LINE_TRACKED_BYTES + 1))
+
+
+def list_object_files(repository: Path) -> list[Path]:
+    return [path for path in (repository / ".git" / "objects").rglob("*") if path.is_file()]
+
+
+def name_file(fixture: SessionWritesFixture, path: str) -> str:
+    return fixture.run_git("hash-object", path)
+
+
+def is_stored(fixture: SessionWritesFixture, blob: str) -> bool:
+    result = subprocess.run(
+        ["git", "cat-file", "-e", blob],
+        cwd=fixture.repository,
+        env=fixture.environment(None),
+        capture_output=True,
+        check=False,
+    )
+
+    return result.returncode == 0
+
+
+if __name__ == "__main__":
+    unittest.main()

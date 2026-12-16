@@ -49,7 +49,7 @@ from session_writes import (
     SessionWritesError,
     SnapshotScope,
     find_command_roots,
-    find_repository_root,
+    find_covered_root,
     finish_call_record,
     get_record_directory,
     is_pending,
@@ -217,7 +217,7 @@ def _list_scopes(session_id: str, payload: dict[str, Any]) -> list[SnapshotScope
 
 
 def _list_file_scopes(file_path: str) -> list[SnapshotScope]:
-    root = find_repository_root(file_path)
+    root = find_covered_root(file_path)
 
     if root:
         return [SnapshotScope(root, os.path.relpath(os.path.realpath(file_path), os.path.realpath(root)))]

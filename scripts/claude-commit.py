@@ -1607,7 +1607,7 @@ def describe_whole_file(session_id: str, root: str, path: str, expected_head: st
 
 
 def make_unrecorded_message(path: str) -> str:
-    return f"FAIL: this session has no recorded writes to {path}, so none of its changes are known to be yours."
+    return f"FAIL: this session has no recorded writes to {path} that tell its lines apart, so none of its changes are known to be yours."
 
 
 def make_entangled_message(path: str, entangled: Sequence[str]) -> str:
