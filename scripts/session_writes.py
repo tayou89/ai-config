@@ -4,9 +4,11 @@ The hook (session-writes-hook.py) snapshots files before and after every tool
 call that can write them and appends one event per changed file to the
 session's record. Contents go into the repository's object store with
 `git hash-object -w`, as `git stash` does, so the record holds only object
-names. Snapshots per command follow Jujutsu, which snapshots the working copy
-at every command. The commit wrapper reads a file's history back with
-load_file_history().
+names; a command's snapshot only names files too large to track line by
+line, and a repository in a trash folder gets no snapshot
+(find_covered_root, _list_snapshot_blobs). Snapshots per command follow
+Jujutsu, which snapshots the working copy at every command. The commit
+wrapper reads a file's history back with load_file_history().
 
 Sessions share one folder, and a snapshot cannot tell who wrote a change made
 while a call ran. So a write counts as the session's only on positive
@@ -51,7 +53,7 @@ import subprocess
 import sys
 import time
 from collections.abc import Callable, Iterable, Mapping, Sequence
-from dataclasses import asdict, dataclass, fields, replace
+from dataclasses import asdict, dataclass, field, fields, replace
 from datetime import datetime
 from enum import Enum
 from pathlib import Path
@@ -266,6 +268,14 @@ _TREE_KEEPING_GH_COMMANDS = {
     "run": frozenset({"view", "list", "watch"}),
 }
 _CONFIGURATION_LOCATION_VARIABLES = frozenset(GH_CONFIG_VARIABLES)
+_MACOS_PLATFORM = "darwin"
+# macOS volumes ignore case by default, so a path typed as ".trash" there names the Trash folder.
+_TRASH_FOLDER_PATTERN = re.compile(r"\.Trash(es|-\d+)?", re.IGNORECASE if sys.platform == _MACOS_PLATFORM else 0)
+_DATA_HOME_VARIABLE = "XDG_DATA_HOME"
+_DEFAULT_DATA_HOME = "~/.local/share"
+_HOME_TRASH_NAME = "Trash"
+_HASH_STORE_ARGUMENTS = ("hash-object", "-w", "--stdin-paths")
+_HASH_NAME_ARGUMENTS = ("hash-object", "--stdin-paths")
 _ABSOLUTE_PATH_PATTERN = re.compile(r"""(?:^|(?<=[\s'"=(:]))((?:/|~/)[^\s'"<>|;&()`$]+)""")
 
 
@@ -320,6 +330,8 @@ class WriteEvent:
     snapshots hold anything else, and None for other tools. From
     `record_format` 2 on, `start` and `end` enclose both snapshots; earlier
     records have neither, and their times sit just inside their snapshots.
+    `stored` is False when a command's snapshot only named one of the two
+    contents, a file too large to track line by line, so it cannot be read back.
     """
 
     root: str
@@ -331,6 +343,7 @@ class WriteEvent:
     tool: str
     exact: bool | None = None
     record_format: int = _EARLIEST_RECORD_FORMAT
+    stored: bool = True
 
     def is_covering(self, root: str, path: str) -> bool:
         return self.root == root and self.path == path
@@ -370,10 +383,13 @@ class UnknownWrite:
 
 @dataclass(frozen=True)
 class RepositorySnapshot:
+    """`named` lists the files whose objects were only named, not stored (_list_snapshot_blobs)."""
+
     root: str
     head: str | None
     blobs: dict[str, str | None]
     covers_repository: bool
+    named: list[str] = field(default_factory=list)
 
     def get_scope(self) -> SnapshotScope:
         """A file snapshot holds exactly its one file."""
@@ -425,6 +441,11 @@ class _FileCommit:
 
 _EVENT_FIELDS = frozenset(event_field.name for event_field in fields(WriteEvent))
 _UNKNOWN_FIELDS = frozenset(unknown_field.name for unknown_field in fields(UnknownWrite))
+_SNAPSHOT_FIELDS = frozenset(snapshot_field.name for snapshot_field in fields(RepositorySnapshot))
+_SCOPE_FIELDS = frozenset(scope_field.name for scope_field in fields(SnapshotScope))
+_SNAPSHOTS_FIELD = "snapshots"
+_UNKNOWN_SCOPES_FIELD = "unknown"
+_NAMED_FIELD = "named"
 
 
 def read_session_id() -> str | None:
@@ -468,6 +489,52 @@ def find_repository_root(path: str) -> str | None:
         raise SessionWritesError(f"git could not name the repository that holds {directory}")
     else:
         return None
+
+
+def find_covered_root(path: str) -> str | None:
+    """The repository the record covers for a path: the one holding it, unless either is in a trash folder, where
+    nothing is committed and Git is not even asked, since a worktree moved there keeps a Git link that leads nowhere.
+
+    A Git folder moved into the Trash makes the whole Trash a working tree, and a recorded root stays covered on every
+    later command, so snapshots of it kept storing large deleted files until Git's time limit cut them short.
+    """
+    if _is_inside_trash(path):
+        return None
+    else:
+        root = find_repository_root(path)
+
+        return root if root and not _is_inside_trash(root) else None
+
+
+def _is_inside_trash(path: str) -> bool:
+    """macOS keeps deleted items in `~/.Trash` and a volume's `.Trashes`; the freedesktop.org Trash specification in
+    `$XDG_DATA_HOME/Trash` and a mount's `.Trash/<uid>` or `.Trash-<uid>`. The names count at any depth, wider than
+    the specifications' top folders, as a mount or a synced drive's trash is not always found by its mount point. Both
+    the path as given and its real path count, so a link in a trashed folder that leads out of it, or nowhere, still
+    keeps Git out of that folder."""
+    home_trash = os.path.join(_read_data_home(), _HOME_TRASH_NAME)
+    folders = {Path(os.path.abspath(path)), Path(os.path.realpath(path))}
+    home_trashes = {Path(os.path.abspath(home_trash)), Path(os.path.realpath(home_trash))}
+
+    return any(_is_trash_folder(folder, home_trashes) for folder in folders)
+
+
+def _is_trash_folder(folder: Path, home_trashes: set[Path]) -> bool:
+    return any(map(folder.is_relative_to, home_trashes)) or any(map(_is_trash_folder_name, folder.parts))
+
+
+def _read_data_home() -> str:
+    """A relative `XDG_DATA_HOME` is ignored, as the XDG Base Directory Specification asks."""
+    configured = os.environ.get(_DATA_HOME_VARIABLE, "")
+
+    if os.path.isabs(configured):
+        return configured
+    else:
+        return os.path.expanduser(_DEFAULT_DATA_HOME)
+
+
+def _is_trash_folder_name(name: str) -> bool:
+    return _TRASH_FOLDER_PATTERN.fullmatch(name) is not None
 
 
 def _is_inside_git_directory(directory: str) -> bool:
@@ -545,10 +612,10 @@ def finish_call_record(
         pairs = [(before, _try_snapshot(before.get_scope())) for before in pending.snapshots]
         end = time.time()
         changes = [
-            (before.root, change)
+            (before.root, (path, old, new), _is_change_stored(before, after, path))
             for before, after in pairs
             if after is not None
-            for change in list_changes(before, after)
+            for path, old, new in list_changes(before, after)
         ]
         events = [
             WriteEvent(
@@ -561,8 +628,9 @@ def finish_call_record(
                 tool_name,
                 judge(root, old, new) if judge is not None else None,
                 RECORD_FORMAT,
+                stored,
             )
-            for root, (path, old, new) in changes
+            for root, (path, old, new), stored in changes
         ]
         unknown = [*pending.unknown, *(before.get_scope() for before, after in pairs if after is None)]
         unknown_writes = [UnknownWrite(scope.root, scope.path, pending.start, end, tool_name) for scope in unknown]
@@ -571,8 +639,13 @@ def finish_call_record(
         remove_pending(session_id, call_id)
 
 
+def _is_change_stored(before: RepositorySnapshot, after: RepositorySnapshot, path: str) -> bool:
+    return path not in before.named and path not in after.named
+
+
 def _find_possible_roots(session_id: str, command: str, cwd: str | None) -> list[str]:
-    """Repositories any command may write: its folder, folders it names, and ones this session wrote before.
+    """Repositories any command may write: its folder, folders it names, and ones this session wrote before, apart
+    from those the record does not cover (find_covered_root).
 
     A repository this session wrote whose folder is gone is left out: there is
     nothing in it to snapshot, and a call that brings it back creates it as far
@@ -580,8 +653,8 @@ def _find_possible_roots(session_id: str, command: str, cwd: str | None) -> list
     """
     named = [os.path.expanduser(match) for match in _ABSOLUTE_PATH_PATTERN.findall(command)]
     candidates = [*([cwd] if cwd else []), *named]
-    roots = {root for root in map(find_repository_root, candidates) if root}
-    recorded = {root for root in _read_recorded_roots(session_id) if os.path.isdir(root)}
+    roots = {root for root in map(find_covered_root, candidates) if root}
+    recorded = {root for root in _read_recorded_roots(session_id) if os.path.isdir(root) and not _is_inside_trash(root)}
 
     return sorted(roots | recorded)
 
@@ -635,8 +708,17 @@ def append_events(session_id: str, events: Iterable[WriteEvent | UnknownWrite]) 
 def save_pending(session_id: str, tool_use_id: str, call: PendingCall) -> None:
     """Keep a call's before snapshots until it ends; its start is taken before the first snapshot."""
     pending = _open_record_directory(session_id, call.start) / f"{tool_use_id}{_PENDING_SUFFIX}"
+    payload = {**asdict(call), _SNAPSHOTS_FIELD: list(map(_dump_snapshot, call.snapshots))}
 
-    pending.write_text(json.dumps(asdict(call), ensure_ascii=False), encoding=_TEXT_ENCODING)
+    pending.write_text(json.dumps(payload, ensure_ascii=False), encoding=_TEXT_ENCODING)
+
+
+def _dump_snapshot(snapshot: RepositorySnapshot) -> dict[str, Any]:
+    """A snapshot's fields without an empty `named`, so a record hook from before `named` existed still reads the
+    pending file, as after a rollback while a call runs."""
+    dumped = asdict(snapshot)
+
+    return dumped if snapshot.named else {key: value for key, value in dumped.items() if key != _NAMED_FIELD}
 
 
 def _open_record_directory(session_id: str, start: float) -> Path:
@@ -688,7 +770,8 @@ def load_file_history(
     path: str,
     working_text: str | None = None,
 ) -> FileHistory | None:
-    """The chain of this session's writes to one file, or None when it recorded none.
+    """The chain of this session's writes to one file, or None when it recorded none or the file's record cannot
+    tell its lines apart, as when any session's write to it only named a content too large to keep.
 
     `working_text` stands for the file's current content when the caller has
     already read it, so the history and what the caller shows agree.
@@ -700,7 +783,7 @@ def load_file_history(
     own = _list_own_writes(owners, events)
     current_text = working_text if working_text is not None else _read_working_text(root, path)
 
-    if own:
+    if own and _are_contents_stored(events):
         foreign = _list_foreign_writes(session_id, owners, root, path, events)
         own_writes = tuple(_make_recorded_write(event, foreign) for event in own)
         edges = _list_foreign_edges(root, own, foreign)
@@ -710,6 +793,10 @@ def load_file_history(
         return FileHistory(_read_blob(root, own[0].before), own_writes, current_text, unexplained, points)
     else:
         return None
+
+
+def _are_contents_stored(events: Sequence[tuple[str, WriteEvent | UnknownWrite]]) -> bool:
+    return all(event.stored for _, event in events if isinstance(event, WriteEvent))
 
 
 def find_contest_cause(session_id: str, root: str, path: str) -> ContestCause:
@@ -750,7 +837,7 @@ def is_whole_file_own(session_id: str, root: str, path: str, base_blob: str | No
         own = _list_own_writes(owners, events)
         foreign = _list_foreign_writes(session_id, owners, root, path, events)
         chain = [base_blob, *(blob for event in own for blob in (event.before, event.after))]
-        working_tree = _store_files(root, [path])[path]
+        working_tree = _name_files(root, [path])[path]
         is_unbroken = all(chain[index] == chain[index + 1] for index in range(0, len(chain) - 1, 2))
         is_uncontested = not any(_is_contested(event, foreign) for event in own)
 
@@ -866,9 +953,10 @@ def approve_include(
     no dialog for these files raises IncludeUnshownError, as when the call
     ran where the shell guard could not see it. An approval that already
     covers the contents keeps its time, so a chain of retries does not
-    stretch it.
+    stretch it. The files are only named: contents that match the dialog's
+    were stored when it was shown.
     """
-    committed = blobs if blobs is not None else _store_files(root, paths)
+    committed = blobs if blobs is not None else _name_files(root, paths)
     offer = _find_latest_include_offer(session_id, root, paths)
     changed = [path for path in paths if offer is not None and offer.blobs[path] != committed[path]]
 
@@ -1012,7 +1100,7 @@ def _describe_file(session_id: str, absolute_path: str) -> str:
     base = _read_blob(root, _read_committed_blob(root, _HEAD_REVISION, path)) if root else ""
 
     if history is None:
-        return f"{path}: no writes recorded for this session; committing it needs --include-unrecorded {path}"
+        return f"{path}: no writes recorded for this session that tell its lines apart; committing it needs --include-unrecorded {path}, unless it is too large to separate line by line and only this session's writes changed it"
     else:
         own = build_own_content(base, history)
         foreign = list_foreign_lines(base, history.working_tree, own.text)
@@ -1295,14 +1383,17 @@ def _parse_event(record: Path, number: int, line: str) -> WriteEvent | UnknownWr
     try:
         entry = json.loads(line)
         is_unknown = entry.get(_KIND_FIELD) == _UNKNOWN_KIND
-        known = {
-            key: value for key, value in entry.items() if key in (_UNKNOWN_FIELDS if is_unknown else _EVENT_FIELDS)
-        }
+        known = _select_fields(entry, _UNKNOWN_FIELDS if is_unknown else _EVENT_FIELDS)
         event: WriteEvent | UnknownWrite = UnknownWrite(**known) if is_unknown else WriteEvent(**known)
     except (ValueError, TypeError, AttributeError) as error:
         raise SessionWritesError(f"{record.name} line {number} cannot be read ({error})") from error
     else:
         return event
+
+
+def _select_fields(entry: Mapping[str, Any], names: frozenset[str]) -> dict[str, Any]:
+    """The fields this code knows, so a record or pending file from a newer hook still reads."""
+    return {key: value for key, value in entry.items() if key in names}
 
 
 def _read_recorded_roots(session_id: str) -> set[str]:
@@ -1580,10 +1671,15 @@ def _read_pending_start(pending: Path, root: str, path: str) -> float | None:
 
 
 def _parse_pending_call(text: str) -> PendingCall:
-    """A pending file's call; files written before unknown scopes were kept have none."""
+    """A pending file's call; files written before unknown scopes were kept have none, and fields a newer hook added
+    are skipped, as in records."""
     payload = json.loads(text)
-    snapshots = [RepositorySnapshot(**snapshot) for snapshot in payload["snapshots"]]
-    unknown = [SnapshotScope(**scope) for scope in payload.get("unknown", [])]
+    snapshots = [
+        RepositorySnapshot(**_select_fields(snapshot, _SNAPSHOT_FIELDS)) for snapshot in payload[_SNAPSHOTS_FIELD]
+    ]
+    unknown = [
+        SnapshotScope(**_select_fields(scope, _SCOPE_FIELDS)) for scope in payload.get(_UNKNOWN_SCOPES_FIELD, [])
+    ]
 
     return PendingCall(float(payload["start"]), snapshots, unknown)
 
@@ -1922,7 +2018,7 @@ def _is_tree_keeping_push(git_command: GitCommand) -> bool:
     credential helpers. A push that may use any of them, or with options or
     a remote this does not know, keeps its snapshot.
     """
-    root = find_repository_root(git_command.work_dir) if git_command.work_dir else None
+    root = find_covered_root(git_command.work_dir) if git_command.work_dir else None
     options, positionals = _split_push_arguments(git_command.arguments)
     has_only_config_options = len(git_command.global_options) == 2 * len(git_command.config_values)
     config = _read_git_config(root) if root else None
@@ -2106,8 +2202,9 @@ def _find_existing_directory(path: str) -> str:
 def _take_repository_snapshot(root: str) -> RepositorySnapshot:
     status = _run_git(root, "--no-optional-locks", "status", "--porcelain=v1", "-z", "--untracked-files=all")
     paths = _parse_status_paths(decode_content(status))
+    blobs, named = _list_snapshot_blobs(root, paths)
 
-    return RepositorySnapshot(root, _read_head(root), _store_files(root, paths), covers_repository=True)
+    return RepositorySnapshot(root, _read_head(root), blobs, covers_repository=True, named=named)
 
 
 def _take_file_snapshot(root: str, path: str) -> RepositorySnapshot:
@@ -2162,12 +2259,47 @@ def _list_filter_drivers(root: str) -> frozenset[str]:
         raise SessionWritesError(str(error)) from error
 
 
+def _list_snapshot_blobs(root: str, paths: Sequence[str]) -> tuple[dict[str, str | None], list[str]]:
+    """The objects a command's snapshot records, with the files whose objects are only named: those too large for
+    line tracking (is_line_tracked), whose writes load_file_history then leaves unseparated, as it cannot read them.
+
+    Storing a large file can outlast Git's time limit, and Git leaves the partly written file in the object store
+    whether it is killed or stopped (Git 2.54, tested 2026-12-16), while naming writes nothing. An Edit or Write
+    still stores its own file whole (_take_file_snapshot), since its exactness check reads it back.
+    """
+    large = frozenset(path for path in paths if _is_large_file(root, path))
+    stored = _store_files(root, [path for path in paths if path not in large])
+    named = _name_files(root, [path for path in paths if path in large])
+    blobs = {**stored, **named}
+
+    return {path: blobs[path] for path in paths}, [path for path, blob in named.items() if blob is not None]
+
+
+def _is_large_file(root: str, path: str) -> bool:
+    """A path that cannot be examined is not large: storing it then gives None for one that is gone, and fails the
+    snapshot for one Git cannot read."""
+    try:
+        size = Path(root, path).stat().st_size
+    except OSError:
+        return False
+    else:
+        return size > _MAX_TRACKED_BYTES
+
+
 def _store_files(root: str, paths: Sequence[str]) -> dict[str, str | None]:
+    return _hash_files(root, paths, _HASH_STORE_ARGUMENTS)
+
+
+def _name_files(root: str, paths: Sequence[str]) -> dict[str, str | None]:
+    """The objects the files make, worked out without writing them into the repository."""
+    return _hash_files(root, paths, _HASH_NAME_ARGUMENTS)
+
+
+def _hash_files(root: str, paths: Sequence[str], arguments: Sequence[str]) -> dict[str, str | None]:
+    """None for a path that is not a file; Git runs only when there is a file to hash."""
     present = [path for path in paths if Path(root, path).is_file()]
     listing = "".join(f"{path}\n" for path in present)
-    names = decode_content(
-        _run_git(root, "hash-object", "-w", "--stdin-paths", input_bytes=encode_content(listing))
-    ).split()
+    names = decode_content(_run_git(root, *arguments, input_bytes=encode_content(listing))).split() if present else []
 
     return {**dict.fromkeys(paths), **dict(zip(present, names))}
 
