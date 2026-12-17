@@ -64,14 +64,11 @@ CONTEXT_TEXT_LIMIT = 240
 _MACHINE_PREFIXES = ("<", "[STARTED", "Background (from", "Caveat:", "Stop hook feedback:")
 _PASTED_PREFIX = "<pasted_content"
 _STARTED_BRIEF_PREFIXES = ("[STARTED BY SESSION ", "[STARTED AS TOP-LEVEL BY SESSION ")
-_PASTED_BLOCK = re.compile(r"<pasted_content(\s[^>]*)?>([\s\S]*)</pasted_content\1>")
-_PROGRAM_NOTICES = (
-    re.compile(r"(?:You have \d+ orchestration messages?\. Run `orca orchestration check --terminal [^`\s]+`\.\s*)+"),
-    re.compile(
-        r"Your claude\.ai usage limit has reset\. Continue the task you were working on when the limit was reached; "
-        r"do not repeat work that is already complete\."
-    ),
-)
+_PASTED_BLOCK = re.compile(r"<pasted_content((?:\s[^>]*)?)>([\s\S]*)</pasted_content\1>")
+_PASTED_TAG = "<pasted_content"
+_ORCA_NOTICE = r"You have \d+ orchestration messages?\. Run `orca orchestration check --terminal [^`\s]+`\."
+_USAGE_RESET_NOTICE = r"Your claude\.ai usage limit has reset\. Continue the task you were working on when the limit was reached; do not repeat work that is already complete\."
+_PROGRAM_NOTICES = re.compile(rf"(?:(?:{_ORCA_NOTICE}|{_USAGE_RESET_NOTICE})\s*)+")
 _ENCODING = "utf-8"
 _KIND = "kind"
 _KEY = "key"
@@ -343,8 +340,9 @@ def is_human_text(text: str) -> bool:
 def _is_program_input(text: str) -> bool:
     pasted = _PASTED_BLOCK.fullmatch(text)
     inner = pasted.group(2).strip() if pasted else ""
+    is_lone_brief = inner.startswith(_STARTED_BRIEF_PREFIXES) and _PASTED_TAG not in inner
 
-    return any(notice.fullmatch(text) for notice in _PROGRAM_NOTICES) or inner.startswith(_STARTED_BRIEF_PREFIXES)
+    return _PROGRAM_NOTICES.fullmatch(text) is not None or is_lone_brief
 
 
 def list_words(text: str) -> set[str]:
