@@ -33,5 +33,5 @@ jobs:
           if ! git cat-file -e "${base}^{commit}" 2>/dev/null; then
             base="$(git rev-parse HEAD~1)"
           fi
-          /usr/bin/python3 scripts/check-commit.py --against "$base"
+          /usr/bin/python3 scripts/check-commit.py --against "$base" --parallel-tests
 
