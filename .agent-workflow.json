@@ -1,6 +1,6 @@
 {
   "mode": "pull-request",
   "base": "main",
-  "requiredChecks": ["checks", "checks-linux"],
+  "requiredChecks": ["checks"],
   "cleanupIgnored": ["**/.mypy_cache/", "**/.ruff_cache/", "**/__pycache__/", "**/.DS_Store"]
 }

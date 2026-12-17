@@ -1,8 +1,9 @@
-# The two checks a pull request here must pass before scripts/pr-merge.py merges it.
-# Each runs the pre-commit checks (generated rule copies, rule references, rule size budgets,
+# The check a pull request here must pass before scripts/pr-merge.py merges it.
+# It runs the pre-commit checks (generated rule copies, rule references, rule size budgets,
 # every test, and a token scan of the added lines) on every pull request and push, whatever paths
-# change, because a merge made on GitHub skips the local pre-commit hook. The jobs run
-# with the system Python on macOS (3.9) and on Ubuntu (3.12), the two systems that install this setup.
+# change, because a merge made on GitHub skips the local pre-commit hook. It runs with the
+# system Python on macOS (3.9), where the AI work happens; a Linux job was dropped on 2026-12-17,
+# when Linux computers became servers only.
 name: checks
 
 on:
@@ -34,22 +35,3 @@ jobs:
           fi
           /usr/bin/python3 scripts/check-commit.py --against "$base"
 
-  checks-linux:
-    runs-on: ubuntu-24.04
-    timeout-minutes: 30
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          fetch-depth: 0
-      - name: Run the commit checks
-        env:
-          PULL_REQUEST_BASE: ${{ github.event.pull_request.base.sha }}
-          PUSH_BEFORE: ${{ github.event.before }}
-        run: |
-          git config --global user.name "checks"
-          git config --global user.email "checks@users.noreply.github.com"
-          base="${PULL_REQUEST_BASE:-$PUSH_BEFORE}"
-          if ! git cat-file -e "${base}^{commit}" 2>/dev/null; then
-            base="$(git rev-parse HEAD~1)"
-          fi
-          /usr/bin/python3 scripts/check-commit.py --against "$base"

@@ -13,7 +13,7 @@ import tempfile
 import time
 import unittest
 from collections.abc import Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Any
 from unittest import mock
@@ -32,7 +32,18 @@ EXIT_COMMAND_FAILED = 4
 RUNNING_CHECK = {**PASSED_CHECK, "status": "in_progress", "conclusion": None}
 FAST_WAIT = ["--wait", "--poll-seconds", "0.05"]
 SHORT_WAIT = ["--wait-minutes", "0.05"]
-WAIT_ON_TEST_TIME = ["--wait", "--wait-minutes", "2", "--poll-seconds", "20"]
+WAIT_ON_TEST_TIME = ["--wait", "--wait-minutes", "5", "--poll-seconds", "20"]
+RERUN_WAIT_ON_TEST_TIME = ["--wait", "--poll-seconds", "20"]
+SHORT_RERUN_PAUSES = (0.2, 0.5, 1.0)
+GATE_POLL_SECONDS = 5.0
+SHORT_PAUSE_PROGRAM = f"""
+import sys
+sys.path.insert(0, sys.argv[1])
+from workflow_world import load_script
+pr_merge = load_script("pr-merge")
+pr_merge.RERUN_DELAY_SECONDS = {SHORT_RERUN_PAUSES!r}
+sys.exit(pr_merge.main(sys.argv[2:]))
+"""
 REAL_TIME_LIMIT_SECONDS = 120.0
 PR_VIEW_CALL = ["pr", "view"]
 MERGEABLE = "MERGEABLE"
@@ -77,6 +88,18 @@ def make_unacquired_job(job_id: int, run_id: int) -> dict[str, Any]:
 CANCELLED_CHECK = make_unacquired_job(JOB_ID, RUN_ID)
 RERUN_RUNNING = make_check(id=NEW_JOB_ID, run_id=RUN_ID, status="in_progress", conclusion=None)
 RERUN_PASSED = make_check(id=NEW_JOB_ID, run_id=RUN_ID)
+
+
+def make_ended_job(job_id: int, conclusion: str) -> dict[str, Any]:
+    """A re-run attempt's job once it ended; a cancelled one ended before any runner took it."""
+    if conclusion == "cancelled":
+        return make_unacquired_job(job_id, RUN_ID)
+    else:
+        return make_check(id=job_id, run_id=RUN_ID, conclusion=conclusion)
+
+
+def make_rerun_call(job_id: int) -> list[str]:
+    return ["api", f"repos/{{owner}}/{{repo}}/actions/jobs/{job_id}/rerun", "--method", "POST"]
 
 
 def make_pull_request(
@@ -1000,7 +1023,8 @@ class LockTest(unittest.TestCase):
 
 
 class RerunTest(unittest.TestCase):
-    """A required check GitHub cancelled because no hosted runner took it is re-run once (user decision, 2026-12-01)."""
+    """A required check GitHub cancelled because no hosted runner took it is re-run up to three times (user decision,
+    2026-12-01; widened from once on 2026-12-15)."""
 
     def setUp(self) -> None:
         self.world = WorkflowWorld(POLICY)
@@ -1038,10 +1062,42 @@ class RerunTest(unittest.TestCase):
         )
 
     def wait_and_merge(self, *arguments: str) -> Any:
-        return self.world.run_script("pr-merge", [*FAST_WAIT, *arguments], self.worktree)
+        return merge_on_test_time(self, self.world, self.worktree, SleepClock(), *RERUN_WAIT_ON_TEST_TIME, *arguments)
+
+    def start_merge_with_short_pauses(self) -> subprocess.Popen[str]:
+        """pr-merge as a process of its own, whose pauses before re-runs last a second at most, since two processes
+        cannot share one test clock."""
+        return subprocess.Popen(
+            [sys.executable, "-c", SHORT_PAUSE_PROGRAM, str(Path(__file__).parent), *FAST_WAIT],
+            cwd=self.worktree,
+            env=self.world.environment,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+            encoding="utf-8",
+            start_new_session=True,
+        )
 
     def list_reruns(self) -> list[list[str]]:
         return [call for call in self.world.list_gh_calls() if call[:2] == ["api", RERUN_CALL_PATH]]
+
+    def list_all_reruns(self) -> list[list[str]]:
+        return [call for call in self.world.list_gh_calls() if call[:1] == ["api"] and call[1].endswith("/rerun")]
+
+    def record_reruns(self, *conclusions: str) -> list[int]:
+        """GitHub's records of re-runs whose new attempts end as given, a cancelled one before any runner took it."""
+        job_ids = [NEW_JOB_ID + index for index in range(len(conclusions))]
+        reruns = [
+            {"jobs": [[make_check(id=job_id, run_id=RUN_ID, status="in_progress", conclusion=None)], [ended]]}
+            for job_id, ended in zip(job_ids, map(make_ended_job, job_ids, conclusions))
+        ]
+        annotations = {str(job_id): [UNACQUIRED_ANNOTATION] for job_id in [JOB_ID, *job_ids]}
+
+        self.world.update_state(afterReruns=reruns, annotations=annotations)
+        return job_ids
+
+    def read_rerun_record(self) -> Any:
+        return json.loads((self.world.original / ".git" / "pr-merge-reruns.json").read_text(encoding="utf-8"))
 
     def list_calls_after(self, call: list[str], prefix: list[str]) -> list[list[str]]:
         calls = self.world.list_gh_calls()
@@ -1062,13 +1118,57 @@ class RerunTest(unittest.TestCase):
         self.assertIn("no hosted runner took it", result.stdout)
         self.assertTrue((self.world.original / "a.txt").exists())
 
-    def test_a_check_cancelled_again_is_not_rerun_twice(self) -> None:
-        self.world.update_state(afterRerun={"jobs": [[RERUN_RUNNING], [{**RERUN_PASSED, "conclusion": "cancelled"}]]})
+    def test_a_check_cancelled_again_is_rerun_on_its_latest_attempt_until_it_passes(self) -> None:
+        job_ids = self.record_reruns("cancelled", "cancelled", "success")
+        result = self.wait_and_merge()
+
+        self.assertEqual(result.returncode, EXIT_MERGED, result.stderr)
+        self.assertEqual(self.list_all_reruns(), [make_rerun_call(JOB_ID), *map(make_rerun_call, job_ids[:2])])
+        self.assertEqual(
+            self.read_rerun_record(), [f"{self.head} checks", f"{self.head} checks #2", f"{self.head} checks #3"]
+        )
+
+    def test_a_check_cancelled_after_its_third_rerun_is_left_to_the_session(self) -> None:
+        self.record_reruns("cancelled", "cancelled", "cancelled")
         result = self.wait_and_merge()
 
         self.assertEqual(result.returncode, EXIT_NOT_READY, result.stderr)
-        self.assertEqual(len(self.list_reruns()), 1)
+        self.assertEqual(len(self.list_all_reruns()), pr_merge.MAX_RERUNS)
+        self.assertIn("re-run 3 times already", result.stdout + result.stderr)
         self.assertIn("is cancelled", result.stderr)
+
+    def test_a_rerun_attempt_a_runner_took_before_its_cancel_is_not_rerun_again(self) -> None:
+        job_id = NEW_JOB_ID
+        timed_out = {**make_unacquired_job(job_id, RUN_ID), "runner_id": 7, "steps": [{"name": "Set up job"}]}
+
+        self.world.update_state(
+            afterReruns=[
+                {"jobs": [[make_check(id=job_id, run_id=RUN_ID, status="in_progress", conclusion=None)], [timed_out]]}
+            ],
+            annotations={str(JOB_ID): [UNACQUIRED_ANNOTATION], str(job_id): [UNACQUIRED_ANNOTATION]},
+        )
+        result = self.wait_and_merge()
+
+        self.assertEqual(result.returncode, EXIT_NOT_READY, result.stderr)
+        self.assertEqual(len(self.list_all_reruns()), 1)
+        self.assertIn("a runner took it", result.stdout + result.stderr)
+
+    def test_an_attempt_started_elsewhere_during_the_pause_is_waited_for_and_merged(self) -> None:
+        self.world.update_state(
+            checkSequences={self.head: [[CANCELLED_CHECK], [CANCELLED_CHECK], [RERUN_RUNNING], [RERUN_PASSED]]}
+        )
+        result = self.wait_and_merge()
+
+        self.assertEqual(result.returncode, EXIT_MERGED, result.stderr)
+        self.assertEqual(self.list_all_reruns(), [])
+        self.assertIn("changed while waiting", result.stdout)
+
+    def test_a_check_that_ended_otherwise_after_a_rerun_is_not_rerun_again(self) -> None:
+        self.record_reruns("failure")
+        result = self.wait_and_merge()
+
+        self.assertEqual(result.returncode, EXIT_NOT_READY, result.stderr)
+        self.assertEqual(len(self.list_all_reruns()), 1)
 
     def test_a_cancel_without_the_runner_annotation_is_left_to_the_session(self) -> None:
         self.world.update_state(annotations={str(JOB_ID): []})
@@ -1112,19 +1212,16 @@ class RerunTest(unittest.TestCase):
 
         self.assertEqual(without_wait.returncode, EXIT_NOT_READY, without_wait.stderr)
         self.assertEqual(after_wait.returncode, EXIT_NOT_READY, after_wait.stderr)
-        self.assertIn("the wait is over", after_wait.stdout + after_wait.stderr)
+        self.assertIn("the wait ends before the 120-second pause", after_wait.stdout + after_wait.stderr)
         self.assertEqual(self.list_reruns(), [])
 
-    def test_a_lost_answer_is_not_asked_again_on_the_next_run(self) -> None:
+    def test_a_lost_answer_is_not_asked_again_and_its_attempt_is_followed(self) -> None:
+        """GitHub started the re-run but its answer was lost: the wait follows that attempt and asks nothing more."""
         self.world.update_state(rerunAnswer="lost")
-        first = self.wait_and_merge()
-        self.world.set_checks(self.head, [CANCELLED_CHECK])
-        self.world.update_state(checkSequences={})
-        second = self.wait_and_merge()
+        result = self.wait_and_merge()
 
-        self.assertEqual(first.returncode, EXIT_NOT_READY, first.stderr)
-        self.assertIn("may or may not have started", first.stdout)
-        self.assertEqual(second.returncode, EXIT_NOT_READY, second.stderr)
+        self.assertEqual(result.returncode, EXIT_MERGED, result.stderr)
+        self.assertIn("may or may not have started", result.stdout)
         self.assertEqual(len(self.list_reruns()), 1)
 
     def test_a_lost_answer_github_does_not_show_yet_is_not_asked_again(self) -> None:
@@ -1189,7 +1286,7 @@ class RerunTest(unittest.TestCase):
                 pr_merge.list_annotation_problems(JOB_ID)
 
     def test_nothing_is_sent_once_the_wait_ends_during_the_checks(self) -> None:
-        check = pr_merge.CancelledCheck(name="checks", job_id=JOB_ID, run_id=RUN_ID)
+        check = pr_merge.CancelledCheck(name="checks", job_id=JOB_ID, run_id=RUN_ID, attempt=1)
         ended = pr_merge.WaitLimit(deadline=time.monotonic() - 1, poll_seconds=0.05)
 
         with mock.patch.object(pr_merge, "run_required") as run, contextlib.redirect_stdout(io.StringIO()):
@@ -1212,7 +1309,7 @@ class RerunTest(unittest.TestCase):
         self.assertEqual(rerun_calls + list_check_record_calls(self.world), [])
 
     def test_two_waiting_merges_of_one_pull_request_ask_once(self) -> None:
-        processes = [self.world.start_script("pr-merge", FAST_WAIT, self.worktree) for _ in range(2)]
+        processes = [self.start_merge_with_short_pauses() for _ in range(2)]
         outcomes = [(process.wait(timeout=120), *process.communicate()) for process in processes]
 
         self.assertIn(EXIT_MERGED, [code for code, _, _ in outcomes], outcomes)
@@ -1224,18 +1321,211 @@ class RerunTest(unittest.TestCase):
 
         self.addCleanup(os.chdir, os.getcwd())
         os.chdir(self.worktree)
-        with mock.patch.dict(os.environ, self.world.environment), contextlib.redirect_stdout(io.StringIO()):
+        with (
+            mock.patch.dict(os.environ, self.world.environment),
+            mock.patch.object(pr_merge, "RERUN_DELAY_SECONDS", SHORT_RERUN_PAUSES),
+            contextlib.redirect_stdout(io.StringIO()),
+        ):
             with integration_lock.hold_integration_lock(self.world.original / ".git", 1, lambda: None):
                 finished = pr_merge.wait_for_checks_in_lock(self.worktree, 1, limit)
         self.assertEqual(len(self.list_reruns()), 1)
         self.assertEqual(finished.checks[0]["conclusion"], "success")
 
 
+class RerunGateTest(unittest.TestCase):
+    """When a cancelled check pauses before its re-run, what ends the pause, and what stops the re-run."""
+
+    def setUp(self) -> None:
+        folder = tempfile.TemporaryDirectory()
+
+        self.addCleanup(folder.cleanup)
+        self.root = Path(folder.name)
+        self.check = pr_merge.CancelledCheck(name="checks", job_id=JOB_ID, run_id=RUN_ID, attempt=1)
+        self.clock = SleepClock()
+        self.waiting = make_pull_request([CANCELLED_CHECK], "OPEN")
+
+    def make_limit(self, seconds: float) -> Any:
+        return pr_merge.WaitLimit(deadline=self.clock.monotonic() + seconds, poll_seconds=GATE_POLL_SECONDS)
+
+    def recover(self, pull_request: Any, required: list[str], found: list[Any]) -> tuple[Any, str]:
+        stderr = io.StringIO()
+
+        with (
+            mock.patch.object(pr_merge, "find_unacquired_check", side_effect=found) as find,
+            mock.patch.object(pr_merge, "pause_and_rerun") as pause,
+            contextlib.redirect_stderr(stderr),
+        ):
+            recovery = pr_merge.recover_unacquired_checks(
+                self.root, pull_request, required, self.make_limit(600), False
+            )
+        self.assertFalse(recovery.waits_again)
+        pause.assert_not_called()
+        return find, stderr.getvalue()
+
+    def test_another_check_that_did_not_pass_stops_the_rerun(self) -> None:
+        cases = {
+            "required failed": ([make_check(name="checks-linux", conclusion="failure")], ["checks", "checks-linux"]),
+            "required running": (
+                [make_check(name="checks-linux", status="in_progress", conclusion=None)],
+                ["checks", "checks-linux"],
+            ),
+            "required missing": ([], ["checks", "checks-linux"]),
+            "other job failed": ([make_check(name="checks-macos-intel", conclusion="failure")], ["checks"]),
+        }
+
+        for name, (others, required) in cases.items():
+            with self.subTest(name):
+                find, stderr = self.recover(make_pull_request([CANCELLED_CHECK, *others], "OPEN"), required, [])
+
+                find.assert_not_called()
+                self.assertIn("did not pass", stderr)
+
+    def test_a_draft_or_conflicting_pull_request_reads_nothing_for_a_rerun(self) -> None:
+        cases = {
+            "draft": replace(self.waiting, is_draft=True),
+            "conflict": make_pull_request([CANCELLED_CHECK], "OPEN", mergeable=CONFLICTING),
+        }
+
+        for name, pull_request in cases.items():
+            with self.subTest(name):
+                find, stderr = self.recover(pull_request, ["checks"], [])
+
+                find.assert_not_called()
+                self.assertEqual(stderr, "")
+
+    def test_another_job_still_running_does_not_stop_the_rerun(self) -> None:
+        running = make_check(name="checks-macos-intel", status="in_progress", conclusion=None)
+        pull_request = make_pull_request([CANCELLED_CHECK, running], "OPEN")
+
+        self.assertEqual(pr_merge.list_unpassed_names(pull_request, ["checks"], ["checks"]), [])
+
+    def test_one_cancelled_check_it_cannot_vouch_for_stops_every_rerun(self) -> None:
+        lint = make_check(name="lint", conclusion="cancelled")
+
+        self.recover(make_pull_request([CANCELLED_CHECK, lint], "OPEN"), ["checks", "lint"], [self.check, None])
+
+    def test_two_cancelled_checks_of_one_run_are_left_to_the_session(self) -> None:
+        lint = make_check(name="lint", conclusion="cancelled")
+        other = replace(self.check, name="lint", job_id=JOB_ID + 2)
+        _, stderr = self.recover(
+            make_pull_request([CANCELLED_CHECK, lint], "OPEN"), ["checks", "lint"], [self.check, other]
+        )
+
+        self.assertIn(f"belong to workflow run {RUN_ID}", stderr)
+
+    def pause_and_rerun(self, check: Any, seconds: float, reads: list[Any]) -> tuple[Any, Any]:
+        with (
+            mock.patch.object(pr_merge, "time", self.clock),
+            mock.patch.object(pr_merge, "view_pull_request", side_effect=reads),
+            mock.patch.object(pr_merge, "request_reruns", return_value=[]) as request,
+            contextlib.redirect_stdout(io.StringIO()),
+            contextlib.redirect_stderr(io.StringIO()),
+        ):
+            recovery = pr_merge.pause_and_rerun(
+                self.root, self.waiting, [check], ["checks"], self.make_limit(seconds), False
+            )
+        return recovery, request
+
+    def test_it_pauses_longer_before_each_later_attempt(self) -> None:
+        for attempt, seconds in enumerate(pr_merge.RERUN_DELAY_SECONDS, start=1):
+            with self.subTest(attempt):
+                started = self.clock.slept_seconds
+                _, request = self.pause_and_rerun(replace(self.check, attempt=attempt), 3600, [self.waiting] * 200)
+
+                self.assertEqual(self.clock.slept_seconds - started, seconds)
+                request.assert_called_once()
+
+    def test_an_attempt_someone_else_started_ends_the_pause_without_a_request(self) -> None:
+        started = make_pull_request([RERUN_RUNNING], "OPEN")
+        recovery, request = self.pause_and_rerun(self.check, 3600, [self.waiting, started])
+
+        request.assert_not_called()
+        self.assertTrue(recovery.waits_again)
+        self.assertEqual(recovery.pull_request, started)
+        self.assertEqual(self.clock.slept_seconds, 10)
+
+    def test_a_conflict_or_closing_ends_the_pause_and_the_wait(self) -> None:
+        cases = {
+            "conflict": make_pull_request([CANCELLED_CHECK], "OPEN", mergeable=CONFLICTING),
+            "closed": make_pull_request([CANCELLED_CHECK], "CLOSED"),
+        }
+
+        for name, changed in cases.items():
+            with self.subTest(name):
+                recovery, request = self.pause_and_rerun(self.check, 3600, [changed])
+
+                request.assert_not_called()
+                self.assertFalse(recovery.waits_again)
+                self.assertEqual(recovery.pull_request, changed)
+
+    def test_another_job_that_fails_during_the_pause_ends_it_without_a_request(self) -> None:
+        running = make_check(name="checks-macos-intel", status="in_progress", conclusion=None)
+        failed_job = make_check(name="checks-macos-intel", conclusion="failure")
+        failed = make_pull_request([CANCELLED_CHECK, failed_job], "OPEN")
+
+        self.waiting = make_pull_request([CANCELLED_CHECK, running], "OPEN")
+        recovery, request = self.pause_and_rerun(self.check, 3600, [self.waiting, failed])
+
+        request.assert_not_called()
+        self.assertEqual(recovery.pull_request, failed)
+
+    def test_a_change_seen_after_the_lock_wait_holds_back_the_request(self) -> None:
+        failed = make_pull_request([CANCELLED_CHECK, make_check(name="lint", conclusion="failure")], "OPEN")
+        cases = {"draft": replace(self.waiting, is_draft=True), "another check failed": failed}
+
+        for name, current in cases.items():
+            with self.subTest(name):
+                with (
+                    mock.patch.object(pr_merge, "view_pull_request", return_value=current),
+                    mock.patch.object(pr_merge, "read_rerun_record", return_value=[]),
+                    mock.patch.object(pr_merge, "list_rerun_problems") as judge,
+                ):
+                    problems = pr_merge.list_request_problems(
+                        self.root, self.waiting, [self.check], ["checks"], self.make_limit(600)
+                    )
+                judge.assert_not_called()
+                self.assertEqual(problems, [pr_merge.LOCK_WAIT_CHANGE])
+
+    def test_a_held_back_request_follows_a_new_head(self) -> None:
+        moved = make_pull_request([CANCELLED_CHECK], "OPEN", head="other")
+
+        with mock.patch.object(pr_merge, "view_pull_request", return_value=moved):
+            recovery = pr_merge.read_recovery_after_refusal(self.waiting, ["checks"])
+        self.assertTrue(recovery.waits_again)
+        self.assertEqual(recovery.pull_request, moved)
+
+    def test_a_held_back_request_follows_the_attempt_that_held_it_back(self) -> None:
+        started = make_pull_request([RERUN_RUNNING], "OPEN")
+        pause_polls = int(pr_merge.RERUN_DELAY_SECONDS[0] / GATE_POLL_SECONDS)
+        recovery, request = self.pause_and_rerun(self.check, 3600, [self.waiting] * pause_polls + [started])
+
+        request.assert_called_once()
+        self.assertTrue(recovery.waits_again)
+        self.assertEqual(recovery.pull_request, started)
+
+    def test_nothing_is_rerun_when_the_wait_ends_before_the_pause(self) -> None:
+        recovery, request = self.pause_and_rerun(self.check, 10, [])
+
+        request.assert_not_called()
+        self.assertFalse(recovery.waits_again)
+        self.assertEqual(self.clock.slept_seconds, 0)
+
+    def test_attempts_are_read_oldest_first(self) -> None:
+        jobs = [make_job(2, run_attempt=2), make_job(1)]
+
+        with mock.patch.object(pr_merge, "read_head_records", return_value=mock.Mock(jobs=jobs)):
+            self.assertEqual([job["id"] for job in pr_merge.read_named_jobs(HEAD_COMMIT, "checks")], [1, 2])
+
+    def test_the_first_attempt_keeps_the_record_key_of_the_single_rerun(self) -> None:
+        self.assertEqual(pr_merge.make_rerun_key("abc", "checks", 1), "abc checks")
+        self.assertEqual(pr_merge.make_rerun_key("abc", "checks", 2), "abc checks #2")
+
+
 class AttemptStateTest(unittest.TestCase):
     """How the wait after a re-run reads the head's GitHub Actions jobs."""
 
     def setUp(self) -> None:
-        self.check = pr_merge.CancelledCheck(name="checks", job_id=JOB_ID, run_id=RUN_ID)
+        self.check = pr_merge.CancelledCheck(name="checks", job_id=JOB_ID, run_id=RUN_ID, attempt=1)
         self.waiting = make_pull_request([CANCELLED_CHECK], "OPEN")
 
     def read_state(self, current: Any) -> Any:
@@ -1259,12 +1549,32 @@ class AttemptStateTest(unittest.TestCase):
                 self.assertEqual(self.read_state(current), outcome)
 
     def test_every_rerun_check_must_show_its_new_attempt(self) -> None:
-        other = pr_merge.CancelledCheck(name="lint", job_id=JOB_ID + 2, run_id=RUN_ID)
+        other = pr_merge.CancelledCheck(name="lint", job_id=JOB_ID + 2, run_id=RUN_ID, attempt=1)
         lint_old = make_check(name="lint", id=JOB_ID + 2, run_id=RUN_ID, conclusion="cancelled")
         current = make_pull_request([RERUN_RUNNING, lint_old], "OPEN")
 
         with mock.patch.object(pr_merge, "view_pull_request", return_value=current):
             self.assertIsNone(pr_merge.read_attempt_state(self.waiting, [self.check, other])[1])
+
+    def test_an_attempt_that_never_shows_stops_the_wait_unless_the_head_moved(self) -> None:
+        moved = make_pull_request([CANCELLED_CHECK], "OPEN", head="other")
+        cases = {
+            pr_merge.AttemptWait.READ_FAILED: (self.waiting, False),
+            pr_merge.AttemptWait.DEADLINE: (self.waiting, False),
+            pr_merge.AttemptWait.CLOSED: (make_pull_request([CANCELLED_CHECK], "CLOSED"), False),
+            pr_merge.AttemptWait.HEAD_MOVED: (moved, True),
+        }
+        limit = pr_merge.WaitLimit(deadline=time.monotonic() + 600, poll_seconds=GATE_POLL_SECONDS)
+
+        for outcome, (current, waits_again) in cases.items():
+            with self.subTest(outcome.name):
+                with (
+                    mock.patch.object(pr_merge, "wait_for_new_attempts", return_value=(outcome, current)),
+                    contextlib.redirect_stdout(io.StringIO()),
+                ):
+                    recovery = pr_merge.wait_after_rerun(self.waiting, [self.check], ["checks"], limit)
+                self.assertEqual(recovery.waits_again, waits_again)
+                self.assertEqual(recovery.pull_request, current)
 
     def test_a_failed_read_ends_the_wait(self) -> None:
         with mock.patch.object(pr_merge, "view_pull_request", side_effect=pr_merge.CommandError("down")):
