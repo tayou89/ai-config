@@ -75,6 +75,8 @@ try:
         join_folder,
         list_assigned_names,
         list_operands,
+        may_trust_gh_help,
+        moves_gh_repository,
         names_action,
         normalize_interpreter,
         read_inline_code,
@@ -136,10 +138,12 @@ try:
         SecretCodeError,
         find_script_index,
         is_gh_help_call,
+        listens_to_own_repository,
         parse_git_command,
         read_embedded_tool,
         split_ssh_command,
         split_ssh_words,
+        writes_other_repository,
     )
     from tool_calls import read_command
     from workflow_policy import GitReadError, list_filter_off_options
@@ -3513,9 +3517,9 @@ def _run_git(folder: str | None, arguments: list[str], environment: dict[str, st
 
 
 def _find_gh_write(command: str, calls: Sequence[CommandCall]) -> list[Finding]:
-    """A re-run the workflow judge allows passes, since the user decided a re-run that cannot deploy needs no question
-    (2026-12-01)."""
+    """A `gh skill` write to the user scope is refused; other gh calls ask as `_is_asked_gh` judges them."""
     reruns = {id(item.call): item for item in judge_rerun_calls(command, calls, os.environ)}
+    moves_repository = moves_gh_repository(calls)
     findings = []
 
     for call in calls:
@@ -3529,14 +3533,32 @@ def _find_gh_write(command: str, calls: Sequence[CommandCall]) -> list[Finding]:
             and _has_pair(call.argv, _GH_USER_SCOPE)
         ):
             findings.append(Finding(Decision.DENY, _GH_SKILL_REASON.format(command=_describe(call))))
-        elif (
-            read_program(call) == _GH_PROGRAM
-            and not is_gh_help_call(call)
-            and not _is_passed_gh(words, call.argv[1:])
-            and not (rerun is not None and rerun.judgment.allowed)
-        ):
+        elif read_program(call) == _GH_PROGRAM and _is_asked_gh(call, calls, words, rerun, moves_repository):
             findings.append(Finding(Decision.ASK, _describe_gh_ask(call, rerun)))
     return findings
+
+
+def _is_asked_gh(
+    call: CommandCall,
+    calls: Sequence[CommandCall],
+    words: list[str],
+    rerun: RerunCallJudgment | None,
+    moves_repository: bool,
+) -> bool:
+    """Help passes, as do listed commands, a re-run the workflow judge allows, since the user decided a re-run that
+    cannot deploy needs no question (2026-12-01), and listening to the user's own pull request where the line lets gh's
+    settings be read first; a pull-request write that names another owner's repository asks (decision 2026-12-06:
+    `남의 저장소는 그대로 묻음`)."""
+    trusts_line = may_trust_gh_help(call, calls)
+    is_passed = (
+        (trusts_line and listens_to_own_repository(call, os.environ))
+        or _is_passed_gh(words, call.argv[1:])
+        or (rerun is not None and rerun.judgment.allowed)
+    )
+
+    return not is_gh_help_call(call, trusts_line) and (
+        writes_other_repository(call, os.environ, moves_repository) or not is_passed
+    )
 
 
 def _describe_gh_ask(call: CommandCall, rerun: RerunCallJudgment | None) -> str:
