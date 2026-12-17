@@ -203,6 +203,9 @@ _CLAUDE_TOOL_PARTS = ("hooks", "plugins", _LOG_DIRECTORY)
 _CODEX_INSTALLED_PARTS = ("config.toml", "AGENTS.md", "skills", "prompts", "rules")
 _OTHER_PROTECTED_PATHS = (
     "~/.claude.json",
+    # The install's record and lock and the scheduled install's state, which names the Python, the job, and the remote
+    # every unattended run uses (review of the code, 2026-12-07).
+    "~/.ai-config-install",
     "~/Library/Application Support/Claude/claude_desktop_config.json",
     "/Library/Application Support/ClaudeCode",
     "/etc/claude-code",
@@ -226,6 +229,11 @@ _ASKED_HOME_PATHS = (
     "~/.config/git",
     "~/Library/LaunchAgents",
     "~/.config/systemd/user",
+    # What the scheduled install runs as claude and codex: the commands and the folders their links lead to (master's
+    # decision and review of the code, 2026-12-17).
+    "~/.local/bin",
+    "~/.local/share/claude",
+    "~/.codex/packages",
     "~/.config/autostart",
     "~/.orca",
     "~/Library/Application Support/orca",
@@ -311,12 +319,29 @@ _INSTALL_OPTIONS = (
     "--revision",
     "--checkout",
     "--remove-codex-hooks",
+    "--leave-checkout",
+    "--unattended",
+    "--catch-up-checkout",
 )
 _INSTALL_WRITE_OPTION = "--apply"
+# The options with which install.py writes: --apply installs, and --catch-up-checkout fast-forwards the checkout.
+_INSTALL_WRITE_OPTIONS = frozenset({_INSTALL_WRITE_OPTION, "--catch-up-checkout"})
 _INSTALL_UPSTREAM_OPTION = "--from-upstream"
 # Taking our lines out of Codex turns its checks off, so it is asked about even from the reviewed upstream.
 _INSTALL_ASKED_OPTIONS = frozenset({"--revision", "--checkout", "--allow-dirty", "--remove-codex-hooks"})
 _UPSTREAM_INSTALL_PATH = "refs/remotes/origin/HEAD:scripts/install.py"
+# The scheduled install's tool: status only reads, while run, enable, and disable install or change the schedule, and
+# --remote names the repository it installs from.
+_AUTO_INSTALL_SCRIPT = "auto-install.py"
+_AUTO_INSTALL_OPTIONS = ("--remote", "--help")
+_AUTO_INSTALL_REMOTE_OPTION = "--remote"
+# Each command of the scheduled install's tool by what the guard does with it: reads pass and every command that writes
+# is asked, since turning the schedule on or off wraps the LaunchAgents and launchctl writes the guard asks about and
+# launchd runs the schedule without this guard (review of the revival plan, 2026-12-17); a test keeps them equal to the
+# tool's own.
+_AUTO_INSTALL_READ_COMMANDS = frozenset({"status"})
+# Every command but reading is asked; this list lets the contract test show each of the tool's commands is classed.
+_AUTO_INSTALL_ASKED_COMMANDS = frozenset({"run", "enable", "disable", "approve"})
 _CHECKOUT_RECORD_FILE = "checkout"
 _SHARED_REPOSITORY_MARKERS = ("scripts/install.py", "scripts/hook_failure.py", "shared-rules")
 _MERGE_SCRIPT = "pr-merge.py"
@@ -691,7 +716,10 @@ _WORD_DELIMITERS = " \t\n\x60;|&<>()="
 _QUOTE_REMOVAL = str.maketrans("", "", _QUOTE_CHARACTERS)
 _HOME_VARIABLE_PATTERN = re.compile(r"^\$(?:HOME|\{HOME\})(?=/)")
 _HOME_MARK = "~"
-_NAMED_SETTINGS_PATTERN = re.compile(r"claude-hook-plugin|claude_desktop_config|CLAUDE_CONFIG_DIR", re.IGNORECASE)
+_NAMED_SETTINGS_PATTERN = re.compile(
+    r"claude-hook-plugin|claude_desktop_config|CLAUDE_CONFIG_DIR|ai-config-install|\.local/(?:bin|share/claude)\b|\.codex/packages\b",
+    re.IGNORECASE,
+)
 _UNREAD_PATH_CHARACTERS = frozenset("$\x60*?[{")
 _PARENT_FOLDER = ".."
 _EMPTY_PATH_PARTS = frozenset({"", "."})
@@ -1563,8 +1591,16 @@ _SAFETY_FILES = frozenset({"settings.json", ".agent-workflow.json"})
 _SAFETY_FOLDERS = (".githooks/", ".github/workflows/")
 _SCRIPTS_FOLDER = "scripts/"
 _PYTHON_SUFFIX = ".py"
+_PACKAGE_INIT = "__init__.py"
+# One import statement: `from <dots><module> import <names>` (names may run over lines inside parentheses) or
+# `import <modules>`.
+_IMPORT_LINE_PATTERN = re.compile(
+    r"^[ \t]*(?:from[ \t]+(\.*)([\w.]*)[ \t]+import[ \t]+(\([^)]*\)|[^#\n;]+)|import[ \t]+([^#\n;]+))", re.MULTILINE
+)
 _SAFETY_SCRIPTS = frozenset(
     {
+        "atomic_write",
+        "auto-install",
         "branch_sweep",
         "bypass-guard-hook",
         "check-commit",
@@ -1578,6 +1614,7 @@ _SAFETY_SCRIPTS = frozenset(
         "install",
         "integration_commands",
         "integration_lock",
+        "launch_agents",
         "masked-read",
         "orca_calls",
         "own_lines",
@@ -1585,6 +1622,7 @@ _SAFETY_SCRIPTS = frozenset(
         "path_listing",
         "pr-merge",
         "remote_hosts",
+        "scheduled-jobs",
         "secret_files",
         "secret_paths",
         "secret_text",
@@ -2444,14 +2482,18 @@ def _find_asked_path(
     surely written paths, since that costs a Git call each. A path surely written in a folder only the run decides is
     always asked, since that folder may be one of them, as `authorized_keys` in `~/.ssh` is; another path whose
     folder or start only the run decides is asked when what can be read of its end may land in one (frozen replay and
-    review of the code, 2026-11-30)."""
+    review of the code, 2026-11-30). A folder surely written that holds one of them, as `mv ~/.local` moves
+    `~/.local/bin`, is asked too (review of the code, 2026-12-17)."""
     config_directory = _resolve(str(_read_config_directory()))
     roots = _list_asked_roots()
     placed = [target for target in [*written_targets, *possible_targets] if not is_unplaced_path(target)]
     named = [
         target
         for target in placed
-        if _is_under_any(target, roots) or _is_project_config(target, config_directory) or _is_git_internal(target)
+        if _is_under_any(target, roots)
+        or (target in written_targets and _contains_any(target, roots))
+        or _is_project_config(target, config_directory)
+        or _is_git_internal(target)
     ]
     hooks = [
         target for target in written_targets if target not in named and target in placed and _is_in_hooks_folder(target)
@@ -3168,9 +3210,19 @@ def _find_install_or_merge(calls: Sequence[CommandCall]) -> list[Finding]:
 
     for call in calls:
         install_index = find_script_index(call.argv, _INSTALL_SCRIPT)
+        auto_install_index = find_script_index(call.argv, _AUTO_INSTALL_SCRIPT)
         merge_index = find_script_index(call.argv, _MERGE_SCRIPT)
 
-        if install_index >= 0 and _is_asked_install(join_cwd(call, call.argv[install_index]), call.argv):
+        is_asked_install = install_index >= 0 and (
+            _has_hidden_script_arguments(call, install_index)
+            or _is_asked_install(join_cwd(call, call.argv[install_index]), call.argv)
+        )
+        is_asked_auto_install = auto_install_index >= 0 and (
+            _has_hidden_script_arguments(call, auto_install_index)
+            or _is_asked_auto_install(call.argv[auto_install_index + 1 :])
+        )
+
+        if is_asked_install or is_asked_auto_install:
             findings.append(Finding(Decision.ASK, _INSTALL_REASON.format(command=_describe(call))))
         elif (
             merge_index >= 0
@@ -3189,14 +3241,39 @@ def _asks_for_help_only(arguments: Sequence[str]) -> bool:
 
 
 def _is_asked_install(script: str, argv: Sequence[str]) -> bool:
+    """A writing install goes ahead only from the reviewed upstream script: --apply also needs --from-upstream, and the
+    session-start catch-up, which fast-forwards the checkout, needs the script alone (review of the code, 2026-12-06)."""
     options = _expand_argparse_options(argv, _INSTALL_OPTIONS)
+    is_local_apply = _INSTALL_WRITE_OPTION in options and _INSTALL_UPSTREAM_OPTION not in options
 
-    if _INSTALL_WRITE_OPTION not in options:
+    if not options & _INSTALL_WRITE_OPTIONS:
         return False
-    elif _INSTALL_UPSTREAM_OPTION not in options or options & _INSTALL_ASKED_OPTIONS:
+    elif is_local_apply or options & _INSTALL_ASKED_OPTIONS:
         return True
     else:
         return not _is_upstream_install_script(script)
+
+
+def _has_hidden_script_arguments(call: CommandCall, script_index: int) -> bool:
+    """An argument only the run decides, such as a loop variable or a command substitution, can be any option or
+    command, so an install or the scheduled install's tool given one is asked (review of the code, 2026-12-17)."""
+    return call.unknown_arguments or any(index > script_index for index in call.dynamic_words)
+
+
+def _is_asked_auto_install(arguments: Sequence[str]) -> bool:
+    """The scheduled install's tool installs unattended from the repository its recorded environment names, so every
+    command but reading is asked wherever the tool lies: run, enable, and disable change what the schedule does,
+    wrapping the LaunchAgents and launchctl writes this guard asks about, and launchd runs the schedule without this
+    guard (review of the revival plan and code, 2026-12-17); approve records the person's acceptance of a line only
+    this computer has. Only status and help pass. --remote names the repository every later run installs from, so it
+    is asked wherever it stands, since argparse also reads `--remote status enable` as enable with the remote
+    "status"; a line that sets a folder enable keeps for every later run is asked with it (review of the code r2 and r3,
+    2026-12-07)."""
+    options = _expand_argparse_options(arguments, _AUTO_INSTALL_OPTIONS)
+    command = next((word for word in arguments if not word.startswith("-")), "")
+    is_reading = _LONG_HELP_OPTION in options or "-h" in arguments or command in _AUTO_INSTALL_READ_COMMANDS
+
+    return _AUTO_INSTALL_REMOTE_OPTION in options or not is_reading
 
 
 def _expand_argparse_options(argv: Sequence[str], known: Sequence[str]) -> set[str]:
@@ -4472,9 +4549,73 @@ def _read_given_code(call: CommandCall) -> str:
     script = _find_interpreted_script(call)
     path = _resolve(join_cwd(call, script)) if script else ""
     is_installed = bool(path) and (_is_under_any(path, _list_protected_roots()) or is_known_app_launcher(path))
-    script_code = _read_uncommitted_text(path) if path and not is_installed else ""
+    script_codes = (
+        [_read_uncommitted_text(module) for module in _list_script_modules(path, _read_code_language(call))]
+        if path and not is_installed
+        else []
+    )
 
-    return _LINE_BREAK.join(filter(None, [read_inline_code(call), script_code]))
+    return _LINE_BREAK.join(filter(None, [read_inline_code(call), *script_codes]))
+
+
+def _list_script_modules(path: str, language: str) -> list[str]:
+    """A Python script and the modules and packages beside it that it imports, directly or through one another: Python
+    puts the script's folder first on its import path, so a committed script that imports a changed module beside it
+    runs that module's code (review of the scheduled install's plan, 2026-12-17). Imports are read line by line rather
+    than parsed, so code in a newer Python than the guard's, or a file cut at the read limit, still lists them, and a
+    name that matches no file costs nothing; each module is listed by the file it leads to, and only modules inside the
+    script's folder are followed further (review of the code, 2026-12-17). Other files list only themselves."""
+    folder = os.path.dirname(path)
+    modules = [path]
+    pending = [path] if path.endswith(_PYTHON_SUFFIX) or language in _PYTHON_PROGRAMS else []
+
+    while pending:
+        current = pending.pop()
+
+        found = [
+            _resolve(candidate)
+            for candidate in _list_imported_files(_read_text_start(current), folder, os.path.dirname(current))
+        ]
+        new = [module for module in dict.fromkeys(found) if module not in modules]
+
+        modules += new
+        pending += [module for module in new if _is_under_any(module, [folder])]
+    return modules
+
+
+def _list_imported_files(text: str, folder: str, module_folder: str) -> list[str]:
+    candidates = []
+
+    for match in _IMPORT_LINE_PATTERN.finditer(text):
+        dots, source, names, imported = match.groups()
+        base = _climb_folders(module_folder, len(dots) - 1) if dots else folder
+        source_parts = source.split(".") if source else []
+        name_parts = [[*source_parts, name] for name in _split_imported_names(names or "")]
+        imported_parts = [name.split(".") for name in _split_imported_names(imported or "")]
+
+        for parts in [source_parts, *name_parts, *imported_parts]:
+            candidates += [
+                candidate
+                for end in range(1, len(parts) + 1)
+                for candidate in _list_module_files(os.path.join(base, *parts[:end]))
+            ]
+    return [candidate for candidate in dict.fromkeys(candidates) if os.path.isfile(candidate)]
+
+
+def _split_imported_names(text: str) -> list[str]:
+    words = [part.strip().split()[0] for part in text.strip("()").split(",") if part.strip()]
+
+    return [word for word in words if word != "*"]
+
+
+def _climb_folders(folder: str, levels: int) -> str:
+    for _ in range(levels):
+        folder = os.path.dirname(folder)
+    return folder
+
+
+def _list_module_files(stem: str) -> list[str]:
+    return [stem + _PYTHON_SUFFIX, os.path.join(stem, _PACKAGE_INIT)]
 
 
 def _find_interpreted_script(call: CommandCall) -> str:
