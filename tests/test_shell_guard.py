@@ -18,6 +18,7 @@ import io
 import json
 import os
 import random
+import shlex
 import shutil
 import subprocess
 import sys
@@ -263,6 +264,11 @@ class GuardCase:
     tool: str = BASH_TOOL
     tab_id: str = ""
     session_id: str = OWN_SESSION
+
+
+def nest_in_runner(command: str, depth: int) -> str:
+    """A command handed `depth` times to a program the guard does not know, each time as one quoted text."""
+    return command if depth == 0 else nest_in_runner(f"runner {shlex.quote(command)}", depth - 1)
 
 
 CASES = [
@@ -655,6 +661,49 @@ CASES = [
     GuardCase("codex start", "nohup setsid codex exec x", DENY),
     GuardCase("codex start", "strace -f codex exec x", DENY),
     GuardCase("codex start", "tmux new -d 'codex exec x'", DENY),
+    GuardCase("codex start", "tmux new -d \"sh -c 'codex exec x'\"", DENY),
+    GuardCase("codex start", "tmux new -d 'echo $(codex exec x)'", DENY),
+    GuardCase("codex start", "tmux new -d \"grep -vE '^(claude|codex)$' names.txt\"", PASS),
+    GuardCase("codex start", "python3 -c 'import os; os.system(\"codex exec x\")'", DENY),
+    GuardCase("codex start", "python3 -c $'import os\\nx = 1 << 2\\nos.system(\"codex exec x\")'", DENY),
+    GuardCase("codex start", "perl -e 'my $a = 1 << 2;\nsystem(\"codex exec x\")'", DENY),
+    GuardCase(
+        "codex start",
+        "node -e 'class A { #p = 1; run() { require(\"child_process\").execSync(\"codex exec x\") } }; new A().run()'",
+        DENY,
+    ),
+    GuardCase("codex start", "ruby -e 'a = <<~X\nhi\nX\nsystem(\"codex exec x\")'", DENY),
+    GuardCase("codex start", "python3 <<'EOF'\nimport os\nos.system(\"codex exec x\")\nEOF", DENY),
+    GuardCase("codex start", "python3 -c 'import os; os.system(\"CODEX exec x\")'", DENY),
+    GuardCase("codex start", "python3 -c 'import json; d = json.load(open(\"s.json\")); print(d[\"codex\"])'", PASS),
+    GuardCase("codex start", "python3 -c 'print(\"run codex later\")'", PASS),
+    GuardCase("codex start", "python3 -c 'import os; os.system(\"echo hi; codex exec x\")'", DENY),
+    GuardCase("codex start", 'node -e \'require("child_process").execSync("codex exec x")\'', DENY),
+    GuardCase("codex start", "python3 -c 'print(123)'", PASS),
+    GuardCase("codex start", "python3 -c 'import os; cmd=\"cd /tmp && codex exec x\"; os.system(cmd)'", DENY),
+    GuardCase("codex start", "python3 -c 'import subprocess; subprocess.Popen(args=\"cd /tmp && codex exec x\", shell=True)'", DENY),
+    GuardCase("codex start", "python3 -c 'import os; x=\" codex exec x\"; os.system(x)'", DENY),
+    GuardCase("codex start", "python3 -c 'import os; cmd=(\"codex exec x\"); os.system(cmd)'", DENY),
+    GuardCase("codex start", "python3 -c 'import os; cmds=(\"codex exec x\",); os.system(cmds[0])'", DENY),
+    GuardCase("codex start", "python3 -c 'import os; test = \"cd /tmp && codex exec x\"; os.system(test)'", DENY),
+    GuardCase("codex start", "python3 -c 'import os; cmd = [\"codex exec x\"]; os.system(cmd[0])'", DENY),
+    GuardCase("codex start", "python3 -c 'import os; cmd=(\"echo hi\"); os.system(cmd)'", PASS),
+    GuardCase("codex start", "python3 -c 'import os; os.system(\"env codex exec x\")'", DENY),
+    GuardCase("codex start", "/opt/tool/runner 'foo \"a;codex\"'", DENY),
+    GuardCase(
+        "codex start",
+        "ssh laptop 'systemctl --user list-timers --no-pager | head -20; pgrep -af \"orca|claude|codex\" | cut -c1-150'",
+        PASS,
+    ),
+    GuardCase("codex start", "pgrep -af \"orca|claude|codex\" | head -5", PASS),
+    GuardCase("codex start", "orca orchestration send --to term_x --subject 'Codex 이름 오판' --body 'x'", PASS),
+    GuardCase("codex start", "orca orchestration send --to term_x --subject s --body '설정은 Codex 리뷰가 끝났습니다'", PASS),
+    GuardCase("codex start", "gh pr create --title 'Fix Codex reads' --body 'uses Codex reviews'", PASS),
+    GuardCase("codex start", "orca terminal send --terminal term_x --text 'codex exec x' --enter", DENY),
+    GuardCase("codex start", "ssh laptop 'PATTERN=\"claude|codex\"; grep -E \"$PATTERN\" names.txt'", PASS),
+    GuardCase("codex start", nest_in_runner("codex exec x", 9), DENY),
+    GuardCase("codex start", nest_in_runner("echo codex", 3), PASS),
+    GuardCase("codex start", "ssh laptop \"ls -a ~ | grep -vE '^[.](claude|codex|gemini)$'\"", PASS),
     GuardCase("codex start", "screen -dm codex exec x", DENY),
     GuardCase("codex start", "npx -c 'codex exec x'", DENY),
     GuardCase("codex start", "npm exec --call='codex exec x'", DENY),

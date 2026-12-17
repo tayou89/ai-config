@@ -24,10 +24,14 @@ from shell_command import (
     SET_NAME,
     SET_OPTION_NAME_LETTER,
     CommandCall,
+    ExpansionLimitError,
+    expand_bare_command,
     find_script_index,
+    list_array_value_texts,
     parse_git_command,
     read_embedded_tool,
     read_set_options,
+    split_ssh_command,
 )
 
 _READING_GIT_SUBCOMMANDS = frozenset(
@@ -184,6 +188,7 @@ _READING_PROGRAMS = frozenset(
         "md5sum",
         "nl",
         "od",
+        "pgrep",
         "popd",
         "printf",
         "ps",
@@ -376,6 +381,10 @@ _SHOW_OPTION = "-p"
 _PRINT_TO_VARIABLE_LETTER = "v"
 _REFERENCE_LETTER = "n"
 _COMMAND_SEPARATORS = re.compile(r"[;&|()\n]+")
+_CODE_STRING_PATTERN = re.compile(r"""(['"])([^'"\n]{1,4096})\1""")
+_MAX_CODEX_READING_DEPTH = 8
+_ASSIGNMENT_OPERATORS = frozenset({"=", "+=", ":="})
+_OPENING_BRACKETS = "[({"
 _ASSIGNMENT_WORD = re.compile(r"[A-Za-z_][A-Za-z0-9_]*=")
 VALUE_SEPARATOR = "="
 _SHELL_EXPANSION_START = "$"
@@ -709,9 +718,7 @@ def hands_codex_over(call: CommandCall) -> bool:
     as a word, an option's value, or the first word of a command in a text it may hand a shell, as `setsid codex`,
     `npm exec --call='codex exec'`, and `tmux new 'codex exec'` do; the guard cannot list every program that runs
     another (review of the code, 2026-12-06)."""
-    is_other = bool(call.argv) and not _is_codex_program(call.argv[0].casefold())
-
-    return is_other and not is_reading_call(call) and any(map(_names_codex, call.argv[1:]))
+    return _hands_codex_over(call, 0)
 
 
 def is_variable_change(call: CommandCall, name: str) -> bool:
@@ -788,10 +795,94 @@ def _is_codex_program(word: str) -> bool:
     )
 
 
-def _names_codex(word: str) -> bool:
+def _hands_codex_over(call: CommandCall, depth: int) -> bool:
+    """Whether a call hands Codex's name to a program that may run it. At the top level every word naming Codex is
+    read again, since a program the guard does not know may hand any of them to a shell (`mywrapper 'a;codex'`); in a
+    text read again, a word that was not quoted there is a word of that text, as the prose a message, a commit message,
+    or a pull request holds is (`Fix: stop Codex misreads`), so only a word that may hold a command text is (2026-12-17,
+    after such texts were refused). The strings in the code an interpreter gets are read apart from the shell's
+    grammar, which takes Python's `1 << 2` for a here-document and JavaScript's `#field` for a comment and so hid the
+    lines after them, and in lower case, since this Mac's disk finds `CODEX` as `codex` (third review of the code,
+    2026-12-17)."""
+    is_other = bool(call.argv) and not _is_codex_program(call.argv[0].casefold())
+    words = _list_local_words(call) if depth == 0 else [word for word in call.argv[1:] if _may_hold_command(word)]
+    code_texts = [text.casefold() for text in list_code_strings(call) if _may_hold_command(text)]
+
+    return is_other and not is_reading_call(call) and any(_names_codex(word, depth) for word in [*words, *code_texts])
+
+
+def _list_local_words(call: CommandCall) -> list[str]:
+    """A call's words but the command ssh runs on the other machine, which is read as that machine's calls, each
+    meeting these checks itself; read again here, a pattern it sets would read as a command line
+    (`PATTERN="claude|codex"`, 2026-12-17)."""
+    remote = split_ssh_command(call.argv[1:]).command_words if read_program(call) == SSH_PROGRAM else ()
+
+    return call.argv[1 : len(call.argv) - len(remote)]
+
+
+def _names_codex(word: str, depth: int) -> bool:
+    """Whether a word, or an option's value, may start Codex as a command text a program hands a shell: read by the
+    shell's grammar, it runs Codex or hands Codex's name to another program, so a quoted pattern such as
+    `grep -vE '^(claude|codex)$'` starts nothing (2026-12-17, after a listing over ssh was refused for it) while
+    `"$(codex exec x)"` does."""
     value = word.partition(VALUE_SEPARATOR)[2] if word.startswith(OPTION_PREFIX) else word
 
-    return any(map(_starts_with_codex, _COMMAND_SEPARATORS.split(value)))
+    return _CODEX_PROGRAM in value.casefold() and _runs_codex(value, depth + 1)
+
+
+def _runs_codex(text: str, depth: int) -> bool:
+    """Whether a command text starts Codex. A text read again more than `_MAX_CODEX_READING_DEPTH` times, as one a
+    line's `printf -v` builds from itself can be, counts as starting Codex when it names it, so the reading always
+    ends and lets no deeper text through (review of the code, 2026-12-17)."""
+    if depth > _MAX_CODEX_READING_DEPTH:
+        return _CODEX_PROGRAM in text.casefold()
+    else:
+        return _reads_codex_start(text, depth)
+
+
+def _reads_codex_start(text: str, depth: int) -> bool:
+    """A text past the parser's limits is split at the shell's separators instead. The values a text gives an array,
+    as `cmd=("codex exec x")` in Python reads to the shell, are read again as `_starts_codex_call` reads a value an
+    assignment gives (review of the code, 2026-12-17)."""
+    try:
+        calls = expand_bare_command(text)
+    except ExpansionLimitError:
+        return any(map(_starts_with_codex, _COMMAND_SEPARATORS.split(text)))
+    else:
+        values = [value for value in list_array_value_texts(text) if _CODEX_PROGRAM in value.casefold()]
+
+        return any(_starts_codex_call(call, depth) for call in calls) or _runs_command_value(values, depth)
+
+
+def _starts_codex_call(call: CommandCall, depth: int) -> bool:
+    """Whether a call read from a command text starts Codex. A program word holding a blank came from quotes, as the
+    command text another language hands a shell does (`os.system("codex exec x")` in `python3 -c`), and so did a
+    value naming Codex that an assignment gives with a blank, as `cmd="cd /tmp && codex exec x"` before
+    `os.system(cmd)` does, also written `cmd = "..."` or `cmd = ["..."]` as other languages assign, so each is read
+    again as one, its opening brackets left out (review of plan v1 and of the code, 2026-12-17). The program's name
+    counts as written, as before 2026-12-17, so a text that starts with the capitalized name, as a message's subject
+    may, starts nothing (2026-12-17, after such a message was refused)."""
+    program = call.argv[0] if call.argv else ""
+    given = call.argv[2:] if call.argv[1:2] and call.argv[1] in _ASSIGNMENT_OPERATORS else []
+    assigned = [value for _, value in call.assignments]
+    values = [value for value in [*assigned, *given] if _CODEX_PROGRAM in value.casefold()]
+
+    return (
+        _is_codex_program(program)
+        or _runs_command_value([program, *values], depth)
+        or _hands_codex_over(call, depth)
+    )
+
+
+def _runs_command_value(words: list[str], depth: int) -> bool:
+    return any(_runs_codex(word.lstrip(_OPENING_BRACKETS), depth + 1) for word in words if _may_hold_command(word))
+
+
+def _may_hold_command(word: str) -> bool:
+    """Whether a word of a text read again may hold a command text: one holding a blank, as a quoted text does (`"cd
+    /tmp && codex exec x"`), or a shell separator (`os.system("a;codex")`), which the shell that text hands it to
+    reads as a command line (2026-12-17, after a quoted `a;codex` passed)."""
+    return any(map(str.isspace, word)) or _COMMAND_SEPARATORS.search(word) is not None
 
 
 def _starts_with_codex(command: str) -> bool:
@@ -1080,6 +1171,12 @@ def normalize_interpreter(name: str) -> str:
     base = match.group(1) if match else name
 
     return _INTERPRETER_ALIASES.get(base, base)
+
+
+def list_code_strings(call: CommandCall) -> list[str]:
+    """The string literals in the code an interpreter gets inline, which the secret guard reads as paths and the Codex
+    check as command texts the code may hand a shell."""
+    return [match.group(2) for match in _CODE_STRING_PATTERN.finditer(read_inline_code(call))]
 
 
 def read_inline_code(call: CommandCall) -> str:
