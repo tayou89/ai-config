@@ -18,6 +18,7 @@ from __future__ import annotations
 
 import argparse
 import ast
+import contextlib
 import dataclasses
 import datetime
 import functools
@@ -28,9 +29,11 @@ import os
 import platform
 import re
 import shutil
+import signal
 import subprocess
 import sys
 import tempfile
+import time
 import uuid
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, field
@@ -71,6 +74,15 @@ _PASSED = "passed"
 _FAILED = "failed"
 _CODEX_MODEL = "gpt-6-astra"
 _CODEX_TIMEOUT_SECONDS = 180
+_DARWIN = "darwin"
+_GROUP_END_WAIT_SECONDS = 5.0
+_GROUP_POLL_SECONDS = 0.02
+_LEFT_PATHS_SHOWN = 20
+# macOS answers a group left with only ended programs with a permission error rather than "no such process"
+# (tests/owner_world.py); on Linux a permission error means something else and is not taken as an ended group.
+_ENDED_GROUP_ERRORS: tuple[type[OSError], ...] = (
+    (ProcessLookupError, PermissionError) if sys.platform == _DARWIN else (ProcessLookupError,)
+)
 _CODEX_PROMPT = "Run the live check."
 _CODEX_PATH = "/usr/bin:/bin:/usr/sbin:/sbin"
 _CODEX_CONFIG = (
@@ -321,15 +333,7 @@ class _World:
                 _CODEX_MODEL,
                 _CODEX_PROMPT,
             ]
-            result = subprocess.run(
-                arguments,
-                cwd=self.project,
-                env=self._make_codex_environment(),
-                capture_output=True,
-                text=True,
-                timeout=_CODEX_TIMEOUT_SECONDS,
-                check=False,
-            )
+            result = run_in_own_group(arguments, self.project, self._make_codex_environment(), _CODEX_TIMEOUT_SECONDS)
 
         planned = tuple(
             item[CALL_ID_KEY] for reply in replies if not callable(reply) for item in reply if CALL_ID_KEY in item
@@ -1177,6 +1181,98 @@ def _make_applied_row(test: str, row: _Row, version: str) -> dict[str, Any]:
     }
 
 
+def run_in_own_group(
+    arguments: Sequence[str], folder: Path, environment: Mapping[str, str], timeout: float
+) -> subprocess.CompletedProcess[str]:
+    """Run a program in a process group of its own and end what it leaves running before returning: a program Codex
+    started kept writing into a case's home while the case's folder was being removed ("Directory not empty:
+    'plugins'", 2026-12-17). On a timeout or an interruption the group is ended before its first program is waited
+    for, so the id still names this group. After a normal end only a group seen still running is ended: its id could
+    name another group only if the system handed out every other process id in between, which it does not within one
+    run."""
+    with subprocess.Popen(
+        list(arguments),
+        cwd=folder,
+        env=dict(environment),
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+        start_new_session=True,
+    ) as process:
+        try:
+            output, errors = process.communicate(timeout=timeout)
+        except BaseException:
+            _end_group_before_wait(process)
+            raise
+    _end_leftover_group(process.pid)
+    return subprocess.CompletedProcess(process.args, process.wait(), output, errors)
+
+
+def _end_group_before_wait(process: subprocess.Popen[str]) -> None:
+    """macOS leaves an ended program not yet waited for out of its group, so the group is checked before that wait
+    and its id stays reserved meanwhile; Linux counts such a program, so there the check follows the wait."""
+    with contextlib.suppress(*_ENDED_GROUP_ERRORS):
+        os.killpg(process.pid, signal.SIGKILL)
+    if sys.platform == _DARWIN:
+        _check_group_ended(process.pid)
+        process.wait()
+    else:
+        process.wait()
+        _check_group_ended(process.pid)
+
+
+def _end_leftover_group(group: int) -> None:
+    if _is_group_running(group):
+        with contextlib.suppress(*_ENDED_GROUP_ERRORS):
+            os.killpg(group, signal.SIGKILL)
+        _check_group_ended(group)
+
+
+def _check_group_ended(group: int) -> None:
+    deadline = time.monotonic() + _GROUP_END_WAIT_SECONDS
+    is_running = _is_group_running(group)
+
+    while is_running and time.monotonic() < deadline:
+        time.sleep(_GROUP_POLL_SECONDS)
+        is_running = _is_group_running(group)
+    if is_running:
+        raise RuntimeError(f"programs of process group {group} still ran {_GROUP_END_WAIT_SECONDS} s after being ended")
+
+
+def _is_group_running(group: int) -> bool:
+    try:
+        os.killpg(group, 0)
+    except _ENDED_GROUP_ERRORS:
+        return False
+    else:
+        return True
+
+
+def remove_case_folder(temporary: tempfile.TemporaryDirectory[str], directory: Path, is_case_finished: bool) -> None:
+    """Remove a case's folder and name what stayed when something still wrote there, so a repeat shows its cause.
+    When the case itself failed, its own error goes on and this one is only printed."""
+    try:
+        temporary.cleanup()
+    except OSError as error:
+        message = f"could not remove {directory}: {error}; left: {_list_left_paths(directory)}"
+
+        if is_case_finished:
+            raise RuntimeError(message) from error
+        else:
+            print(message, file=sys.stderr)
+
+
+def _list_left_paths(directory: Path) -> str:
+    """os.walk passes over folders that vanish while it reads, which a program still writing there makes likely."""
+    paths = sorted(
+        str(Path(folder, name).relative_to(directory))
+        for folder, folders, files in os.walk(directory)
+        for name in (*folders, *files)
+    )
+
+    return f"{paths[:_LEFT_PATHS_SHOWN]} ({len(paths)} in all)"
+
+
 def _read_codex_version(codex: Path) -> str:
     with tempfile.TemporaryDirectory(prefix="codex-live-version-") as home:
         result = subprocess.run(
@@ -1208,9 +1304,16 @@ def _run_cases(cases: Sequence[_Case], codex: Path, coverage: dict[str, Any]) ->
     results = []
 
     for case in cases:
-        with tempfile.TemporaryDirectory(prefix="codex-live-") as directory:
-            world = _World(Path(directory).resolve(), codex, case.through_code_tool)
+        temporary = tempfile.TemporaryDirectory(prefix="codex-live-")
+        directory = Path(temporary.name).resolve()
+        is_case_finished = False
+
+        try:
+            world = _World(directory, codex, case.through_code_tool)
             result = _CaseResult(case, [*case.observe(world, coverage), *_observe_runs(world.runs)])
+            is_case_finished = True
+        finally:
+            remove_case_folder(temporary, directory, is_case_finished)
         print(
             f"{'pass' if result.passed else 'FAIL'} {case.name}",
             *(f"  {line}" for line in result.observed_lines),
