@@ -27,6 +27,8 @@
       "Edit(~/.claude/backups/**)",
       "Edit(~/.claude/.ai-config-install/**)",
       "Edit(~/.claude/bypass-guard/**)",
+      "Edit(~/.claude/scheduled-tasks/**)",
+      "Edit(~/Library/LaunchAgents/**)",
       "Edit(~/.claude.json)",
       "Edit(~/.codex/config.toml)",
       "Edit(~/.codex/AGENTS.md)",
