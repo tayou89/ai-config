@@ -220,8 +220,10 @@ class CheckCommitFixture:
         shutil.copy2(REPOSITORY_ROOT / SIZE_SCRIPT, self.repository / SIZE_SCRIPT)
         for path, size in SIZE_RULE_FILES.items():
             self.write(path, "x" * size)
+        for path, ceiling in load_script("check-rule-size").SKILL_CEILINGS.items():
+            self.write(path, "x" * ceiling)
         self.write("codex/settings.json", SIZE_SETTINGS)
-        self.write(SIZE_RECORD, '{"claude": 2000, "codex_global": 1000}\n')
+        self.write(SIZE_RECORD, '{"claude": 2000, "claude_project": 1000, "codex_global": 1000}\n')
         (self.codex_home / "sessions").mkdir(parents=True)
         self.run_git("add", ".")
         self.run_git("commit", "-q", "-m", "Chore: add the real size check")
@@ -343,7 +345,7 @@ class CheckCommitTest(unittest.TestCase):
     def test_size_record_is_read_from_the_index(self) -> None:
         self.fixture.add_real_size_check()
         self.fixture.write("CLAUDE.md", "x" * 1_100)
-        self.fixture.write(SIZE_RECORD, '{"claude": 2100, "codex_global": 1000}\n')
+        self.fixture.write(SIZE_RECORD, '{"claude": 2100, "claude_project": 1100, "codex_global": 1000}\n')
         self.fixture.run_git("add", "CLAUDE.md")
         rules_only = self.fixture.run_git("commit", "-q", "-m", "Feat: grow the rules", check=False)
 
