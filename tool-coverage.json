@@ -579,7 +579,7 @@
       "environment": [
         "CLAUDE_CONFIG_DIR"
       ],
-      "state": "Runs install.py --check from the recorded checkout; writes the last notice record.",
+      "state": "Runs install.py --check --catch-up-checkout from the recorded checkout, which may fast-forward it to the installed commit; reads the scheduled install's state.json in the home folder; writes the last notice record.",
       "on_failure": {
         "SessionStart": "own error: prints it and exits 0; failed run: default"
       }

@@ -182,17 +182,18 @@ def _add_entry(conversation: _Conversation, entry: dict[str, Any]) -> None:
     blocks = [block for block in content if isinstance(block, dict)] if isinstance(content, list) else []
     is_main_chain = bool(entry) and not entry.get("isSidechain") and not entry.get("isMeta")
     text = content if isinstance(content, str) else _join_texts(blocks)
-    is_human_input = (
+    opens_turn = (
         entry.get(_TYPE_KEY) == _USER_TYPE
         and not entry.get("isCompactSummary")
         and not any(block.get(_TYPE_KEY) == "tool_result" for block in blocks)
-        and question_log.is_human_text(text)
+        and question_log.is_turn_input(text)
     )
 
     conversation.entry_count += bool(entry)
-    if is_main_chain and is_human_input:
+    if is_main_chain and opens_turn:
         conversation.turn_calls = []
-        conversation.user_texts.append(text)
+        if question_log.is_human_text(text):
+            conversation.user_texts.append(text)
     elif is_main_chain and entry.get(_TYPE_KEY) == _ASSISTANT_TYPE:
         _add_assistant_blocks(conversation, blocks)
 

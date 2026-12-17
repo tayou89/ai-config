@@ -990,6 +990,7 @@ class CheckJsonTest(unittest.TestCase):
         install.NOT_INSTALLED_SECTION: ["copy scripts/a.py -> /home/x/.claude/scripts/a.py"],
         install.CODEX_HOOKS_SECTION: ["untrusted line"],
         install.LOCAL_ONLY_SECTION: ["/home/x/.claude/settings.json: env.X"],
+        install.MISSING_COMMANDS_SECTION: ["Command `codex` is missing"],
     }
     CHECKOUT = [install.Difference(install.DifferenceKind.UNPULLED, "1 commits on the remote are not pulled into /r")]
 
@@ -1007,6 +1008,7 @@ class CheckJsonTest(unittest.TestCase):
                     {"kind": "not-installed", "text": "copy scripts/a.py -> /home/x/.claude/scripts/a.py"},
                     {"kind": "codex-hooks", "text": "untrusted line"},
                     {"kind": "local-only", "text": "/home/x/.claude/settings.json: env.X"},
+                    {"kind": "missing-commands", "text": "Command `codex` is missing"},
                 ],
             },
         )
@@ -1029,13 +1031,23 @@ class CheckJsonTest(unittest.TestCase):
                 install.NOT_INSTALLED_SECTION,
                 install.CODEX_HOOKS_SECTION,
                 install.LOCAL_ONLY_SECTION,
+                install.MISSING_COMMANDS_SECTION,
             ],
         )
 
     def test_kind_names_stay_as_programs_read_them(self):
         self.assertEqual(
             {kind.value for kind in install.DifferenceKind},
-            {"uncommitted", "unpushed", "unpulled", "no-upstream", "not-installed", "codex-hooks", "local-only"},
+            {
+                "uncommitted",
+                "unpushed",
+                "unpulled",
+                "no-upstream",
+                "not-installed",
+                "codex-hooks",
+                "local-only",
+                "missing-commands",
+            },
         )
 
     def test_every_kind_has_a_section_for_people(self):
@@ -1470,7 +1482,12 @@ class InstallerTest(unittest.TestCase):
 
         self.assertEqual(
             sections,
-            {install.NOT_INSTALLED_SECTION: [], install.CODEX_HOOKS_SECTION: [], install.LOCAL_ONLY_SECTION: []},
+            {
+                install.NOT_INSTALLED_SECTION: [],
+                install.CODEX_HOOKS_SECTION: [],
+                install.LOCAL_ONLY_SECTION: [],
+                install.MISSING_COMMANDS_SECTION: [],
+            },
         )
 
     def test_execute_bits_alone_are_reported_and_set(self):
@@ -1506,7 +1523,12 @@ class InstallerTest(unittest.TestCase):
         self.assertTrue(any("Kept the recorded checkout" in note for note in installer._notes))
         self.assertEqual(
             self._check(),
-            {install.NOT_INSTALLED_SECTION: [], install.CODEX_HOOKS_SECTION: [], install.LOCAL_ONLY_SECTION: []},
+            {
+                install.NOT_INSTALLED_SECTION: [],
+                install.CODEX_HOOKS_SECTION: [],
+                install.LOCAL_ONLY_SECTION: [],
+                install.MISSING_COMMANDS_SECTION: [],
+            },
         )
 
     def test_dry_run_from_another_copy_lists_no_record_change(self):
@@ -1605,6 +1627,7 @@ class InstallerTest(unittest.TestCase):
                     f"{settings}: hooks Orca added (2), kept by the install",
                     f"{settings}: hooks Paseo added (1), kept by the install",
                 ],
+                install.MISSING_COMMANDS_SECTION: [],
             },
         )
 
@@ -1631,7 +1654,12 @@ class InstallerTest(unittest.TestCase):
         self.assertFalse(any("settings.json" in change for change in second._changes))
         self.assertEqual(
             self._check(),
-            {install.NOT_INSTALLED_SECTION: [], install.CODEX_HOOKS_SECTION: [], install.LOCAL_ONLY_SECTION: []},
+            {
+                install.NOT_INSTALLED_SECTION: [],
+                install.CODEX_HOOKS_SECTION: [],
+                install.LOCAL_ONLY_SECTION: [],
+                install.MISSING_COMMANDS_SECTION: [],
+            },
         )
 
     def test_recorded_deny_rules_the_repository_dropped_are_removed(self):
@@ -1694,7 +1722,12 @@ class InstallerTest(unittest.TestCase):
         self.assertEqual(read_settings(self._platform)["hooks"], repository_hooks)
         self.assertEqual(
             self._check(),
-            {install.NOT_INSTALLED_SECTION: [], install.CODEX_HOOKS_SECTION: [], install.LOCAL_ONLY_SECTION: []},
+            {
+                install.NOT_INSTALLED_SECTION: [],
+                install.CODEX_HOOKS_SECTION: [],
+                install.LOCAL_ONLY_SECTION: [],
+                install.MISSING_COMMANDS_SECTION: [],
+            },
         )
 
     def test_a_damaged_record_reads_the_history_instead(self):
@@ -1762,7 +1795,12 @@ class InstallerTest(unittest.TestCase):
         self.assertNotIn(VAULT_VARIABLE, read_settings(self._platform)["env"])
         self.assertEqual(
             self._check(),
-            {install.NOT_INSTALLED_SECTION: [], install.CODEX_HOOKS_SECTION: [], install.LOCAL_ONLY_SECTION: []},
+            {
+                install.NOT_INSTALLED_SECTION: [],
+                install.CODEX_HOOKS_SECTION: [],
+                install.LOCAL_ONLY_SECTION: [],
+                install.MISSING_COMMANDS_SECTION: [],
+            },
         )
 
     def test_two_computers_keep_their_own_vault_folders(self):
@@ -2425,6 +2463,31 @@ class FromUpstreamTest(unittest.TestCase):
     def tearDown(self):
         self._directory.cleanup()
 
+    def test_a_failed_clone_keeps_the_installed_record(self):
+        """The record is forgotten only once the copy is ready to run (review of the code, 2026-12-06)."""
+        checkout = self._make_checkout_behind_its_upstream()
+        record = install.find_installed_record(self._root)
+
+        record.parent.mkdir(parents=True)
+        install.write_installed_record(record, PREVIOUS_COMMIT, self._platform)
+        with (
+            mock.patch.object(install, "clone_commit", side_effect=install.InstallError(1, "clone failed")),
+            self.assertRaises(install.InstallError),
+        ):
+            self._install_from_upstream(checkout)
+        self.assertTrue(record.exists())
+
+    def test_an_install_forgets_the_record_just_before_the_copy_runs(self):
+        checkout = self._make_checkout_behind_its_upstream()
+        record = install.find_installed_record(self._root)
+        seen: list[bool] = []
+
+        record.parent.mkdir(parents=True)
+        install.write_installed_record(record, PREVIOUS_COMMIT, self._platform)
+        with mock.patch.object(self, "_execute", lambda arguments, descriptor: seen.append(record.exists()) or 0):
+            self._install_from_upstream(checkout)
+        self.assertEqual(seen, [False])
+
     def test_installs_the_pushed_commit_and_leaves_out_the_work_here(self):
         checkout = self._make_checkout_behind_its_upstream()
         code = self._install_from_upstream(checkout)
@@ -2581,7 +2644,7 @@ class FromUpstreamTest(unittest.TestCase):
         subprocess.run(["git", *identity, "-C", str(directory), *arguments], check=True, capture_output=True)
 
 
-class CheckoutFastForwardTest(unittest.TestCase):
+class CheckoutRepositoriesTestCase(unittest.TestCase):
     """Runs real git: a remote, the recorded checkout, a computer that merges and pushes, and the temporary copy an
     install from upstream reads, with this computer's git settings and any repository a caller named left out."""
 
@@ -2606,6 +2669,38 @@ class CheckoutFastForwardTest(unittest.TestCase):
 
     def tearDown(self):
         self._directory.cleanup()
+
+    def _merge(self, text: str, name: str = "pushed.txt", fetch: bool = True) -> str:
+        """A merge another computer pushed, which the checkout has fetched, unless told not to, but not pulled."""
+        self._commit(self._merger, text, name)
+        self._git(self._merger, "push", "-q", "origin", "main")
+        if fetch:
+            self._git(self._checkout, "fetch", "-q")
+        return self._read_head(self._merger)
+
+    def _read_head(self, repository: Path, revision: str = "HEAD") -> str:
+        result = subprocess.run(
+            ["git", "-C", str(repository), "rev-parse", revision],
+            check=True,
+            capture_output=True,
+            text=True,
+        )
+
+        return result.stdout.strip()
+
+    def _commit(self, repository: Path, text: str, name: str = "pushed.txt") -> None:
+        (repository / name).write_text(f"{text}\n", encoding="utf-8")
+        self._git(repository, "add", ".")
+        self._git(repository, "commit", "-q", "-m", text)
+
+    def _git(self, directory: Path, *arguments: str) -> None:
+        identity = ["-c", "user.name=Test", "-c", "user.email=test@example.com"]
+
+        subprocess.run(["git", *identity, "-C", str(directory), *arguments], check=True, capture_output=True)
+
+
+class CheckoutFastForwardTest(CheckoutRepositoriesTestCase):
+    """The fast-forward an --apply install ends with, through the same move the session-start catch-up uses."""
 
     def test_moves_a_clean_checkout_up_to_the_installed_commit(self):
         installed = self._merge("second")
@@ -2827,34 +2922,6 @@ class CheckoutFastForwardTest(unittest.TestCase):
         with mock.patch.object(install, "REPOSITORY_ROOT", copy):
             installer._fast_forward_checkout()
         return installer
-
-    def _merge(self, text: str, name: str = "pushed.txt", fetch: bool = True) -> str:
-        """A merge another computer pushed, which the checkout has fetched, unless told not to, but not pulled."""
-        self._commit(self._merger, text, name)
-        self._git(self._merger, "push", "-q", "origin", "main")
-        if fetch:
-            self._git(self._checkout, "fetch", "-q")
-        return self._read_head(self._merger)
-
-    def _read_head(self, repository: Path, revision: str = "HEAD") -> str:
-        result = subprocess.run(
-            ["git", "-C", str(repository), "rev-parse", revision],
-            check=True,
-            capture_output=True,
-            text=True,
-        )
-
-        return result.stdout.strip()
-
-    def _commit(self, repository: Path, text: str, name: str = "pushed.txt") -> None:
-        (repository / name).write_text(f"{text}\n", encoding="utf-8")
-        self._git(repository, "add", ".")
-        self._git(repository, "commit", "-q", "-m", text)
-
-    def _git(self, directory: Path, *arguments: str) -> None:
-        identity = ["-c", "user.name=Test", "-c", "user.email=test@example.com"]
-
-        subprocess.run(["git", *identity, "-C", str(directory), *arguments], check=True, capture_output=True)
 
 
 @unittest.skipIf(sys.platform == "win32", "the install lock uses fcntl, which Windows lacks")
@@ -3116,6 +3183,551 @@ class UnlockedPlatformTest(unittest.TestCase):
         ):
             self.assertIsNone(descriptor)
         self.assertIn(install.UNLOCKED_PLATFORM_NOTE, output.getvalue())
+
+
+INTEGRATION_LOCK_SCRIPT = REPOSITORY_ROOT / "scripts" / "integration_lock.py"
+
+
+class CatchUpCheckoutTest(CheckoutRepositoriesTestCase):
+    """install.py --check --catch-up-checkout brings the original checkout up to the installed commit, never past it."""
+
+    def setUp(self):
+        super().setUp()
+        self._home = self._root / "home"
+        self._platform = make_test_platform(self._home)
+
+    def test_a_behind_checkout_is_brought_up_to_the_installed_commit(self):
+        installed = self._merge("second")
+        self._merge("third")
+        move = self._catch_up(installed)
+
+        self.assertEqual(move.state, install.CheckoutState.CAUGHT_UP)
+        self.assertEqual(self._read_head(self._checkout), installed)
+
+    def test_a_checkout_at_the_installed_commit_stays(self):
+        move = self._catch_up(self._read_head(self._checkout))
+
+        self.assertEqual(move.state, install.CheckoutState.CURRENT)
+
+    def test_a_checkout_ahead_waits_for_the_scheduled_install(self):
+        older = self._read_head(self._checkout)
+        newer = self._merge("second")
+
+        self._git(self._checkout, "merge", "--ff-only", "-q", newer)
+        move = self._catch_up(older)
+
+        self.assertEqual(move.state, install.CheckoutState.AHEAD)
+        self.assertEqual(self._read_head(self._checkout), newer)
+
+    def test_a_checkout_apart_from_the_installed_commit_stays(self):
+        installed = self._merge("second")
+
+        self._commit(self._checkout, "only here", "local.txt")
+        before = self._read_head(self._checkout)
+        move = self._catch_up(installed)
+
+        self.assertEqual(move.state, install.CheckoutState.APART)
+        self.assertEqual(self._read_head(self._checkout), before)
+
+    def test_a_commit_another_clone_installed_is_fetched_first(self):
+        installed = self._merge("second", fetch=False)
+        move = self._catch_up(installed)
+
+        self.assertEqual(move.state, install.CheckoutState.CAUGHT_UP)
+
+    def test_a_commit_the_default_branch_does_not_hold_is_not_merged_work(self):
+        before = self._read_head(self._checkout)
+
+        self._git(self._checkout, "checkout", "-q", "-b", "side")
+        self._commit(self._checkout, "not merged")
+        side = self._read_head(self._checkout)
+        self._git(self._checkout, "checkout", "-q", "main")
+        move = self._catch_up(side)
+
+        self.assertEqual(move.state, install.CheckoutState.LEFT)
+        self.assertIn("does not hold", move.text)
+        self.assertEqual(self._read_head(self._checkout), before)
+
+    def test_tracked_changes_keep_the_checkout_where_it_is(self):
+        before = self._read_head(self._checkout)
+        installed = self._merge("second")
+
+        (self._checkout / "pushed.txt").write_text("edited here\n", encoding="utf-8")
+        move = self._catch_up(installed)
+
+        self.assertEqual(move.state, install.CheckoutState.LEFT)
+        self.assertIn("uncommitted changes", move.text)
+        self.assertEqual(self._read_head(self._checkout), before)
+
+    def test_without_a_record_the_checkout_stays(self):
+        self._merge("second")
+        move = install.catch_up_checkout(install.run_command, self._checkout, self._platform)
+
+        self.assertEqual(move.state, install.CheckoutState.NO_RECORD)
+
+    def test_a_record_another_claude_folder_wrote_leaves_the_checkout(self):
+        """Only the record of this computer's own folders says what is installed here (review of the code,
+        2026-12-07)."""
+        before = self._read_head(self._checkout)
+        installed = self._merge("second")
+        other = dataclasses.replace(self._platform, claude_home=self._home / "other-claude")
+
+        install.write_installed_record(install.find_installed_record(self._home), installed, other)
+        move = install.catch_up_checkout(install.run_command, self._checkout, self._platform)
+
+        self.assertEqual(move.state, install.CheckoutState.NO_RECORD)
+        self.assertEqual(self._read_head(self._checkout), before)
+
+    @unittest.skipIf(sys.platform == "win32", "the merge lock uses fcntl, which Windows lacks")
+    def test_a_merge_holding_the_lock_leaves_the_checkout_in_a_few_seconds(self):
+        before = self._read_head(self._checkout)
+        installed = self._merge("second")
+
+        with open(self._checkout / ".git" / install.INTEGRATION_LOCK_FILE, "a", encoding="utf-8") as held:
+            fcntl.flock(held.fileno(), fcntl.LOCK_EX)
+            with mock.patch.object(install, "CATCH_UP_LOCK_SECONDS", 0.3):
+                move = self._catch_up(installed)
+
+        self.assertEqual(move.state, install.CheckoutState.LEFT)
+        self.assertIn("still running", move.text)
+        self.assertEqual(self._read_head(self._checkout), before)
+
+    def test_the_line_for_people_names_the_state_the_hook_reads(self):
+        output = io.StringIO()
+
+        with redirect_stdout(output):
+            install.print_checkout_move(install.CheckoutMove(install.CheckoutState.LEFT, "Left it."))
+            install.print_checkout_move(install.CheckoutMove(install.CheckoutState.CURRENT, "At it."))
+        self.assertEqual(output.getvalue(), "Checkout catch-up (left): Left it.\n")
+
+    @unittest.skipIf(sys.platform == "win32", "no merge lock on Windows")
+    def test_git_gets_the_merge_lock_so_it_stays_held_while_git_runs(self):
+        """A fast-forward still running after this run is killed keeps the merge tools waiting (review of the code,
+        2026-12-06), and what it gets is the lock file itself (review of the code, 2026-12-07)."""
+        path = install.find_git_directory(install.run_command, self._checkout) / install.INTEGRATION_LOCK_FILE
+        code = (
+            f"import os; descriptor = int(os.environ['{install.INTEGRATION_LOCK_VARIABLE}'].split(':')[0]); "
+            "opened = os.fstat(descriptor); print(opened.st_dev, opened.st_ino)"
+        )
+
+        with install.hold_integration_lock(install.run_command, self._checkout, 1.0):
+            result = install.run_command([sys.executable, "-c", code])
+            lock = os.stat(path)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(result.stdout.split(), [str(lock.st_dev), str(lock.st_ino)])
+        self.assertNotIn(install.INTEGRATION_LOCK_VARIABLE, os.environ)
+
+    @unittest.skipIf(sys.platform == "win32", "no merge lock on Windows")
+    def test_git_under_the_merge_lock_starts_no_maintenance_that_would_keep_it(self):
+        """Git's automatic maintenance, left running in the background, kept a handed-on lock held after its command
+        ended (git 2.43, review of the code, 2026-12-07)."""
+        with install.hold_integration_lock(install.run_command, self._checkout, 1.0):
+            settings = [
+                install.run_command(["git", "-C", str(self._checkout), "config", "--get", key]).stdout.strip()
+                for key, _ in install.GIT_SETTINGS_UNDER_LOCK
+            ]
+        self.assertEqual(settings, [value for _, value in install.GIT_SETTINGS_UNDER_LOCK])
+
+    def _catch_up(self, installed: str) -> install.CheckoutMove:
+        install.write_installed_record(install.find_installed_record(self._home), installed, self._platform)
+        return install.catch_up_checkout(install.run_command, self._checkout, self._platform)
+
+
+class InstalledRecordTest(unittest.TestCase):
+    def setUp(self):
+        self._platform = make_test_platform(Path("/home/someone"))
+
+    def test_a_written_record_reads_back_for_its_targets(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "installed.json"
+
+            install.write_installed_record(path, STUB_COMMIT, self._platform)
+            record = install.read_installed_record(path)
+
+        self.assertEqual(record.commit, STUB_COMMIT)
+        self.assertTrue(record.is_for(self._platform))
+        self.assertFalse(record.is_for(dataclasses.replace(self._platform, codex_home=Path("/elsewhere"))))
+
+    def test_the_format_must_be_the_integer_this_installer_writes(self):
+        fields = {"commit": STUB_COMMIT, "installed_at": "now", "claude_home": "/c", "codex_home": "/x"}
+
+        self.assertIsInstance(install.make_installed_record({"format": 1, **fields}), install.InstalledRecord)
+        self.assertEqual(install.make_installed_record({"format": 2, **fields}), install.RecordProblem.UNKNOWN_FORMAT)
+        for value in (True, 1.0, "1", None):
+            with self.subTest(value=value):
+                self.assertEqual(
+                    install.make_installed_record({"format": value, **fields}),
+                    install.RecordProblem.UNREADABLE,
+                )
+        self.assertEqual(install.make_installed_record({"format": 1, "commit": 3}), install.RecordProblem.UNREADABLE)
+        self.assertEqual(install.make_installed_record([]), install.RecordProblem.UNREADABLE)
+
+    def test_a_record_must_name_a_commit(self):
+        """The commit becomes a folder name and a revision, so a path or anything else is refused (review of the code,
+        2026-12-06)."""
+        for commit in ("", "../elsewhere", "/tmp/elsewhere", "1" * 39, "G" * 40, "1" * 41):
+            with self.subTest(commit=commit):
+                document = {"format": 1, "commit": commit, "installed_at": "x", "claude_home": "/a", "codex_home": "/b"}
+
+                self.assertNotIsInstance(install.make_installed_record(document), install.InstalledRecord)
+
+    def test_an_install_that_skipped_plugins_records_no_commit(self):
+        """A skipped step would otherwise be recorded as installed and never tried again (review of the code,
+        2026-12-06)."""
+        options = install.Options(apply=True, prune=False, allow_dirty=False, first_merge="", leave_checkout=True)
+        installer = install.Installer(self._platform, options, install.run_command, lambda command: None)
+
+        installer._install_claude_plugins()
+        installer._install_codex_plugins()
+        problem = installer._find_record_problem("1" * 40)
+        self.assertIn("`claude` is missing", problem)
+        self.assertIn("`codex` is missing", problem)
+
+    def test_missing_and_damaged_records_are_told_apart(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "installed.json"
+            missing = install.read_installed_record(path)
+            path.write_text("{half", encoding="utf-8")
+            damaged = install.read_installed_record(path)
+            install.remove_installed_record(path)
+            install.remove_installed_record(path)
+
+        self.assertEqual(missing, install.RecordProblem.MISSING)
+        self.assertEqual(damaged, install.RecordProblem.UNREADABLE)
+
+    def test_a_direct_install_records_only_a_clean_unmoved_checkout(self):
+        with tempfile.TemporaryDirectory() as directory:
+            repository = Path(directory)
+            identity = ["-c", "user.name=Test", "-c", "user.email=test@example.com"]
+
+            subprocess.run(["git", "init", "-q", str(repository)], check=True)
+            (repository / "a.txt").write_text("a\n", encoding="utf-8")
+            subprocess.run(["git", "-C", str(repository), "add", "."], check=True)
+            subprocess.run(["git", *identity, "-C", str(repository), "commit", "-q", "-m", "a"], check=True)
+            head = install.read_head_commit(install.run_command, repository)
+            options = install.Options(apply=True, prune=False, allow_dirty=False, first_merge="", leave_checkout=True)
+            installer = install.Installer(self._platform, options, install.run_command, shutil.which)
+
+            with mock.patch.object(install, "REPOSITORY_ROOT", repository):
+                clean = installer._find_record_problem(head)
+                moved = installer._find_record_problem("0" * 40)
+                (repository / "b.txt").write_text("b\n", encoding="utf-8")
+                changed = installer._find_record_problem(head)
+
+        self.assertIsNone(clean)
+        self.assertIn("moved", moved)
+        self.assertIn("uncommitted", changed)
+
+
+PREVIOUS_COMMIT = "1" * 40
+SELECTED_COMMIT = "2" * 40
+PASSING_CHECK = '{"differences": []}'
+
+
+class UnattendedInstallTest(unittest.TestCase):
+    """The scheduled install's steps, with the default branch, the clones, and each step stood in for, so each ending
+    a step can have is judged on its own (review of the code, 2026-12-06)."""
+
+    def setUp(self):
+        self._directory = tempfile.TemporaryDirectory()
+        self.addCleanup(self._directory.cleanup)
+        self._platform = make_test_platform(Path(self._directory.name) / "home")
+        self._record = install.find_installed_record(self._platform.home)
+        self._steps: list[list[str]] = []
+        self._answers: list[Any] = []
+        self._clones: list[str] = []
+        self._is_merged = True
+        self._record.parent.mkdir(parents=True)
+        install.write_installed_record(self._record, PREVIOUS_COMMIT, self._platform)
+        for patch in (
+            mock.patch.object(install, "read_default_branch", lambda run, repository: ("main", SELECTED_COMMIT)),
+            mock.patch.object(install, "is_ancestor", lambda run, repository, older, newer: self._is_merged),
+            mock.patch.object(install, "clone_commit", self._clone),
+            mock.patch.object(install, "run_step", self._step),
+            mock.patch("sys.stdout", io.StringIO()),
+        ):
+            patch.start()
+            self.addCleanup(patch.stop)
+
+    def test_an_installed_commit_off_the_default_branch_runs_nothing(self):
+        self._is_merged = False
+        result = self._run()
+
+        self.assertEqual(result.outcome, install.Outcome.NEEDS_PERSON)
+        self.assertIn("only code the default branch holds runs unattended", result.text)
+        self.assertEqual((self._steps, self._clones), ([], []))
+
+    def test_a_preview_ended_by_a_signal_stops_with_writers_unknown(self):
+        self._answers = [self._passed(), install.StepResult(-9, False, "", True, True)]
+        result = self._run()
+
+        self.assertEqual(result.outcome, install.Outcome.CUT_OFF)
+        self.assertTrue(result.writers_unknown)
+        self.assertIn("was ended by signal 9", result.text)
+        self.assertEqual(len(self._steps), 2)
+        self.assertTrue(self._record.exists())
+
+    def test_an_install_whose_processes_outlived_it_is_not_put_back(self):
+        self._answers = [self._passed(), self._ended(), install.StepResult(1, False, "", True, True)]
+        result = self._run()
+
+        self.assertEqual(result.outcome, install.Outcome.CUT_OFF)
+        self.assertIn("while processes it started were still running", result.text)
+        self.assertEqual(len(self._steps), 3)
+        self.assertIsNone(result.installed)
+
+    def test_a_check_after_installing_that_ran_out_of_time_is_not_put_back(self):
+        self._answers = [self._passed(), self._ended(), self._ended(), install.StepResult(None, True, "", True, True)]
+        result = self._run()
+
+        self.assertEqual(result.outcome, install.Outcome.CUT_OFF)
+        self.assertIn("ran out of time", result.text)
+        self.assertEqual(len(self._steps), 4)
+
+    def test_a_put_back_cut_off_says_so(self):
+        self._answers = [
+            self._passed(),
+            self._ended(),
+            install.StepResult(1, False, "boom"),
+            install.StepResult(-15, False, "", True, True),
+        ]
+        result = self._run()
+
+        self.assertEqual(result.outcome, install.Outcome.CUT_OFF)
+        self.assertIn(f"Putting {PREVIOUS_COMMIT[:12]} back", result.text)
+
+    def test_an_install_that_failed_by_itself_is_put_back(self):
+        put_back = lambda: (
+            install.write_installed_record(self._record, PREVIOUS_COMMIT, self._platform) or self._ended()
+        )
+        self._answers = [self._passed(), self._ended(), install.StepResult(1, False, "boom"), put_back, self._passed()]
+        result = self._run()
+
+        self.assertEqual(result.outcome, install.Outcome.ROLLED_BACK)
+        self.assertFalse(result.writers_unknown)
+        self.assertEqual(len(self._steps), 5)
+
+    def _run(self) -> install.RunResult:
+        return install.UnattendedInstall(Path("/repository"), self._platform, install.run_command, None).run()
+
+    def _clone(self, run, repository, commit, copy):
+        self._clones.append(commit)
+        copy.mkdir(parents=True)
+
+    def _step(self, arguments, seconds, lock_descriptor):
+        answer = self._answers.pop(0)
+
+        self._steps.append(list(arguments))
+        return answer() if callable(answer) else answer
+
+    def _passed(self) -> install.StepResult:
+        return install.StepResult(0, False, PASSING_CHECK)
+
+    def _ended(self) -> install.StepResult:
+        return install.StepResult(0, False, "")
+
+
+@unittest.skipIf(sys.platform == "win32", "process groups")
+class RunStepTest(unittest.TestCase):
+    """Real child processes: a step counts as ended by itself only when it exited alone (review of the code,
+    2026-12-06)."""
+
+    def test_a_step_that_ends_alone_is_not_cut_off(self):
+        step = install.run_step([sys.executable, "-c", "print('done')"], 10, None)
+
+        self.assertEqual((step.exit_code, step.cut_off), (0, False))
+
+    def test_a_step_ended_by_a_signal_is_cut_off(self):
+        code = "import os, signal; os.kill(os.getpid(), signal.SIGKILL)"
+        step = install.run_step([sys.executable, "-c", code], 10, None)
+
+        self.assertTrue(step.cut_off)
+        self.assertIn("was ended by signal 9", install.describe_ending(step))
+
+    def test_a_step_whose_processes_outlive_it_is_cut_off_and_its_group_ended(self):
+        code = (
+            "import subprocess, sys; "
+            "child = subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(30)'], "
+            "stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL); "
+            "print(child.pid, flush=True)"
+        )
+        step = install.run_step([sys.executable, "-c", code], 10, None)
+        left = int(step.output.split()[0])
+
+        self.assertTrue(step.cut_off)
+        self.assertEqual(step.exit_code, 0)
+        self.assertIn("while processes it started were still running", install.describe_ending(step))
+        self.assertTrue(step.group_empty)
+        self.assertFalse(is_running(left))
+
+    def test_a_step_past_its_time_is_cut_off(self):
+        step = install.run_step([sys.executable, "-c", "import time; time.sleep(30)"], 0.5, None)
+
+        self.assertTrue(step.cut_off)
+        self.assertTrue(step.timed_out)
+        self.assertIn("ran out of time", install.describe_ending(step))
+
+
+def is_running(pid: int) -> bool:
+    """Whether the process is still there and not a zombie waiting for its parent; an id another user now holds means
+    it ended and the id was used again."""
+    try:
+        os.kill(pid, 0)
+    except (ProcessLookupError, PermissionError):
+        return False
+    else:
+        return read_process_state(pid) not in ("", "Z")
+
+
+def read_process_state(pid: int) -> str:
+    """The process's state letter, from /proc on Linux and from ps on macOS, which has no /proc; empty once it is gone."""
+    stat = Path(f"/proc/{pid}/stat")
+
+    if stat.exists():
+        return stat.read_text().rsplit(")", 1)[1].split()[0]
+    else:
+        result = subprocess.run(["ps", "-o", "state=", "-p", str(pid)], capture_output=True, text=True, check=False)
+
+        return result.stdout.strip()[:1]
+
+
+class JudgeCheckTest(unittest.TestCase):
+    """What the unattended run counts as a passing check of a copy."""
+
+    def test_each_way_a_check_can_end(self):
+        passed = [("codex-hooks", "untrusted"), ("local-only", "settings.json: env.X")]
+        cases = [
+            (install.StepResult(None, True, ""), passed, install.CheckVerdict.TIMED_OUT),
+            (install.StepResult(4, False, ""), passed, install.CheckVerdict.FAILED_EXIT),
+            (install.StepResult(7, False, ""), None, install.CheckVerdict.NOT_READABLE),
+            (install.StepResult(7, False, ""), [("a-new-kind", "x")], install.CheckVerdict.UNKNOWN_KIND),
+            (install.StepResult(7, False, ""), [("not-installed", "copy x")], install.CheckVerdict.NOT_INSTALLED),
+            (install.StepResult(7, False, ""), [("missing-commands", "git")], install.CheckVerdict.NOT_INSTALLED),
+            (install.StepResult(7, False, ""), passed, install.CheckVerdict.PASSED),
+            (install.StepResult(0, False, ""), [], install.CheckVerdict.PASSED),
+        ]
+
+        for step, entries, verdict in cases:
+            with self.subTest(verdict=verdict, entries=entries):
+                self.assertEqual(install.judge_check(step, entries), verdict)
+
+    def test_only_the_last_line_is_read(self):
+        output = 'Installing...\n{"differences": [{"kind": "local-only", "text": "x"}]}\n'
+
+        self.assertEqual(install.read_check_entries(output), [("local-only", "x")])
+        self.assertIsNone(install.read_check_entries('{"differences": [{"kind": 1}]}'))
+
+    def test_every_outcome_has_a_notice_and_every_notice_an_exit_code(self):
+        self.assertEqual(set(install.NOTICE_BY_OUTCOME), set(install.Outcome))
+        self.assertEqual(set(install.EXIT_BY_NOTICE), set(install.Notice))
+
+
+class DeadlineTest(unittest.TestCase):
+    def test_a_command_past_the_time_left_counts_as_failed(self):
+        def slow(arguments: Sequence[str], timeout: float | None = None) -> subprocess.CompletedProcess[str]:
+            raise subprocess.TimeoutExpired(list(arguments), timeout or 0)
+
+        self.assertEqual(install.Deadline(slow, 5).run(["git", "fetch"]).returncode, install.TIMED_OUT_EXIT)
+
+    def test_no_command_starts_once_no_time_is_left(self):
+        started = []
+        deadline = install.Deadline(lambda arguments, timeout=None: started.append(arguments), 0)
+
+        self.assertEqual(deadline.run(["git", "fetch"]).returncode, install.TIMED_OUT_EXIT)
+        self.assertEqual(started, [])
+
+
+@unittest.skipIf(sys.platform == "win32", "the install lock uses fcntl, which Windows lacks")
+class CheckLockTest(unittest.TestCase):
+    def test_a_check_never_creates_the_lock_file(self):
+        with tempfile.TemporaryDirectory() as directory, install.take_install_lock_now(Path(directory)):
+            self.assertFalse((Path(directory) / install.STATE_DIRECTORY / install.INSTALL_LOCK_FILE).exists())
+
+    def test_a_check_skips_while_an_install_holds_the_lock(self):
+        with tempfile.TemporaryDirectory() as directory:
+            home = Path(directory)
+            path = home / install.STATE_DIRECTORY / install.INSTALL_LOCK_FILE
+
+            path.parent.mkdir()
+            with open(path, "a", encoding="utf-8") as held:
+                fcntl.flock(held.fileno(), fcntl.LOCK_EX)
+                with self.assertRaises(install.InstallError) as raised, install.take_install_lock_now(home):
+                    pass
+        self.assertEqual(raised.exception.exit_code, install.EXIT_INSTALL_LOCKED)
+
+    def test_the_merge_lock_name_is_the_merge_tools_own(self):
+        specification = importlib.util.spec_from_file_location("integration_lock_names", INTEGRATION_LOCK_SCRIPT)
+        module = importlib.util.module_from_spec(specification)
+
+        specification.loader.exec_module(module)
+        self.assertEqual(install.INTEGRATION_LOCK_FILE, module.LOCK_FILE_NAME)
+
+
+class LockHandoffTest(unittest.TestCase):
+    def test_settings_for_git_under_a_lock_follow_ones_already_set(self):
+        given = {"GIT_CONFIG_COUNT": "1", "GIT_CONFIG_KEY_0": "core.pager", "GIT_CONFIG_VALUE_0": "cat"}
+        expected = {
+            **given,
+            "GIT_CONFIG_COUNT": "3",
+            "GIT_CONFIG_KEY_1": "gc.auto",
+            "GIT_CONFIG_VALUE_1": "0",
+            "GIT_CONFIG_KEY_2": "maintenance.auto",
+            "GIT_CONFIG_VALUE_2": "false",
+        }
+
+        self.assertEqual(install.make_locked_environment(given), expected)
+
+    def test_an_unreadable_count_is_left_to_git(self):
+        given = {"GIT_CONFIG_COUNT": "many"}
+
+        self.assertEqual(install.make_locked_environment(given), given)
+
+    def test_a_named_descriptor_counts_only_while_open_on_the_file_it_named(self):
+        """A process that inherited the name but not the descriptor never hands on another file with the same number
+        (review of the code, 2026-12-07)."""
+        with tempfile.TemporaryDirectory() as directory:
+            lock = os.open(Path(directory) / "lock", os.O_CREAT | os.O_RDONLY)
+            other = os.open(Path(directory) / "other", os.O_CREAT | os.O_RDONLY)
+            name = install.name_open_file(lock)
+            device, inode = name.split(install.NAMED_FILE_SEPARATOR)[1:]
+
+            self.addCleanup(os.close, other)
+            self.addCleanup(os.close, lock)
+            self.assertEqual(install.read_named_descriptor(name), lock)
+            for text in (str(lock), f"{other}:{device}:{inode}", "", "a:b:c"):
+                with self.subTest(text=text):
+                    self.assertIsNone(install.read_named_descriptor(text))
+
+
+class NewOptionsTest(unittest.TestCase):
+    def test_the_scheduled_run_needs_from_upstream_and_apply(self):
+        options = install.parse_options(["--from-upstream", "--unattended", "--apply"])
+
+        self.assertTrue(options.unattended)
+        for arguments in (
+            ["--unattended", "--apply"],
+            ["--from-upstream", "--unattended"],
+            ["--from-upstream", "--unattended", "--apply", "--revision", "abc"],
+        ):
+            with self.subTest(arguments=arguments), redirect_stderr(io.StringIO()), self.assertRaises(SystemExit):
+                install.parse_options(arguments)
+
+    def test_catching_up_needs_a_check_and_a_checkout(self):
+        self.assertTrue(install.parse_options(["--check", "--catch-up-checkout"]).catch_up_checkout)
+        for arguments in (["--catch-up-checkout"], ["--check", "--catch-up-checkout", "--leave-checkout"]):
+            with self.subTest(arguments=arguments), redirect_stderr(io.StringIO()), self.assertRaises(SystemExit):
+                install.parse_options(arguments)
+
+    def test_leaving_the_checkout_takes_no_checkout(self):
+        self.assertTrue(install.parse_options(["--check=json", "--leave-checkout"]).leave_checkout)
+        with redirect_stderr(io.StringIO()), self.assertRaises(SystemExit):
+            install.parse_options(["--leave-checkout", "--checkout", "/tmp"])
+
+    def test_a_copy_without_a_checkout_leaves_every_checkout_alone(self):
+        options = install.Options(apply=True, prune=False, allow_dirty=False, first_merge="", leave_checkout=True)
+
+        self.assertEqual(install.make_copy_arguments(options, None)[0], "--leave-checkout")
+        self.assertNotIn("--checkout", install.make_copy_arguments(options, None))
 
 
 class ReleaseOnWait(io.StringIO):
