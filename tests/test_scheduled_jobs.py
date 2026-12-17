@@ -365,7 +365,9 @@ class EnableTest(unittest.TestCase):
             mock.patch.object(scheduled_jobs, "_SCRIPTS_DIRECTORY", self._root / "scripts"),
             mock.patch.object(launch_agents, "LAUNCH_AGENTS_DIRECTORY", self._root / "agents"),
             mock.patch.object(launch_agents, "LAUNCHCTL_COMMAND", str(launchctl)),
-            mock.patch.object(launch_agents, "find_held_python", return_value="/usr/bin/python3"),
+            mock.patch.object(
+                launch_agents, "find_held_python", return_value=launch_agents.PythonChoice("/usr/bin/python3", ())
+            ),
             mock.patch.dict(os.environ, {"ORCA_CLI_BIN_DIR": str(orca_folder)}),
         ):
             patch.start()
