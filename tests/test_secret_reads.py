@@ -37,6 +37,7 @@ CONFIG_NAME = "config.json"
 FOLDER_FLAGS = os.O_RDONLY | os.O_DIRECTORY
 LONG_PATH_LENGTH = 4096
 SEARCH_ONLY_MODE = 0o311
+MANY_PATHS = 300
 OPEN_FOLDER_MODE = 0o755
 FILE_MODE = 0o600
 UNREADABLE_MODE = 0
@@ -627,6 +628,13 @@ class ShellReadTest(unittest.TestCase):
             f"python3 -c'print(1)' {self.reader} .env",
             "find . -name .env -exec cat {} +",
             "ssh laptop \"find ~ -name '.env*' -not -path '*/node_modules/*' -exec cat {} +\"",
+            "wc --files0-from=.env",
+            "du --files0-from .env",
+            "du --files0=.env",
+            "file -f .env",
+            "file --files-from .env",
+            "file -m .env notes.txt",
+            "find -files0-from .env -print",
         ]
 
         for command in commands:
@@ -645,6 +653,13 @@ class ShellReadTest(unittest.TestCase):
             "grep .env notes.txt",
             "docker run --env-file .env image",
             "docker run --env-file=.env image",
+            "docker run -it --env-file .env image",
+            "docker run --rm -it --env-file=.env image",
+            "curl -s --netrc-file .netrc https://example.com",
+            "kubectl get pods -A --kubeconfig .kube/config",
+            "uv run -q --env-file .env python x.py",
+            "grep -rC2 --exclude=.env KEY .",
+            "grep -rnC2 --exclude=.env KEY .",
             "curl -K .env https://example.com",
             "cp .env backup.env",
             "sed -i '' s/a/b/ .env",
@@ -658,8 +673,12 @@ class ShellReadTest(unittest.TestCase):
             "echo 'x < .env'",
             "wc -l < .env",
             "grep -e .env notes.txt",
+            "grep -e.env notes.txt",
+            "grep -ve.env -A3 -m5 notes.txt",
             "rg -e .env notes.txt",
+            "sed -e.env notes.txt",
             "diff --label .env notes.txt notes.txt",
+            "diff -L.env notes.txt notes.txt",
             'for f in .env; do mv "$f" /tmp/x; done',
             "find . -name .env",
             "find ~ -name '*.jsonl' -not -path '*/node_modules/*'",
@@ -671,6 +690,271 @@ class ShellReadTest(unittest.TestCase):
         for command in commands:
             with self.subTest(command=command):
                 self.assertEqual(self.list_reads(command), [])
+
+    def test_passes_searches_that_leave_a_secret_file_out(self) -> None:
+        """The values of options that skip files, the globs ripgrep and ugrep skip, and Git's excluding pathspecs name
+        no file the call shows (2026-12-17, after a search that left `.env` out was refused)."""
+        commands = [
+            "grep -r --exclude=.env KEY .",
+            "grep -r --exclude .env KEY .",
+            "grep -rn --exclude-dir=.env --exclude=config.json KEY .",
+            "ggrep -r --exclude=.env KEY .",
+            "ugrep -r --exclude=.env KEY .",
+            "ag --ignore .env KEY",
+            "ack --ignore-dir=.env KEY",
+            "rg -g '!.env' KEY",
+            "rg --glob='!.env' --glob '!config.json' KEY .",
+            "ugrep -r -g '^.env,!config.json' KEY .",
+            "diff -r -x .env a b",
+            "diff -r --exclude=.env a b",
+            "git grep KEY -- . ':!.env'",
+            "git grep KEY -- . ':(exclude).env' ':^config.json'",
+            "tree -a -I .env",
+            "tree -a -I .env -- notes.txt",
+            'ssh laptop "grep -r --exclude=.env KEY ~/project"',
+            "grep -C 3 --exclude=.env KEY .",
+            "diff -rux .env a b",
+            "rg -ig '!.env' KEY .",
+            "ack --ignore-file=is:.env KEY",
+            "find . -name .env -prune -o -exec cat {} +",
+            "find . \\( -name .env -prune \\) -o -type f -exec cat {} +",
+            "find . -type f ! -name .env -exec cat {} +",
+        ]
+
+        for command in commands:
+            with self.subTest(command=command):
+                self.assertEqual(self.list_reads(command), [])
+
+    def test_refuses_searches_that_keep_or_read_a_secret_file(self) -> None:
+        commands = [
+            "grep -r --include=.env KEY .",
+            "grep -f .env notes.txt",
+            "grep --exclude-from=.env KEY notes.txt",
+            "grep --exclude=notes.txt KEY .env",
+            "ggrep KEY .env",
+            "diff -X .env notes.txt notes.txt",
+            "diff -x notes.txt .env notes.txt",
+            "rg -g .env KEY .",
+            "rg --glob=.env KEY .",
+            "ugrep -r -g 'notes.txt,.env' KEY .",
+            "git grep KEY -- .env",
+            "GIT_LITERAL_PATHSPECS=1 git grep KEY -- ':!.env'",
+            "git --literal-pathspecs grep KEY -- ':!.env'",
+            "tree --fromfile .env",
+        ]
+
+        for command in commands:
+            with self.subTest(command=command):
+                self.assertTrue(self.list_reads(command))
+
+    def test_passes_loops_and_shell_words_that_show_no_file(self) -> None:
+        """A loop's list shows nothing when every call of the line keeps names only, and shell words that set, test,
+        or leave names show no file (2026-12-17, after a size count over `.gemini/*` was refused)."""
+        commands = [
+            'for d in .e*; do du -sk "$d"; done',
+            'for d in .e* notes.txt; do echo "$d"; done',
+            'for d in .e*; do wc -l < "$d"; done',
+            'for d in .e*; do s=$(du -sk "$d"); echo "$s"; done',
+            'cd ~ && for d in .e*; do [ -f "$d" ] && echo "$d" | cut -c1-3; done | head -5',
+            "ssh laptop 'for d in .gemini/*; do du -sk \"$d\"; done'",
+            "export ENV_FILE=.env",
+            "declare -r ENV_FILE=.env",
+            "readonly ENV_FILE=.env",
+            "f() { local name=.env; }; f",
+            "case .env in *.env) true;; esac",
+        ]
+
+        for command in commands:
+            with self.subTest(command=command):
+                self.assertEqual(self.list_reads(command), [])
+
+    def test_refuses_loops_that_show_a_secret_file(self) -> None:
+        """A loop over a wildcard still counts when a call of the line may show what its names hold: one that reads
+        them as input, runs them, or takes names from its own input (2026-12-17)."""
+        commands = [
+            'for d in .e*; do cat "$d"; done',
+            'for d in notes.txt .env; do cat "$d"; done',
+            "ssh laptop 'for d in .gemini/*; do cat \"$d\"; done'",
+            "cat .e*",
+            'for d in .e*; do echo "$(< "$d")"; done',
+            'for d in .e*; do x=$(<"$d"); echo "$x"; done',
+            'for d in .e*; do while read l; do echo "$l"; done < "$d"; done',
+            'for d in .e*; do source "$d"; done',
+            'for d in .e*; do echo "$d"; done | xargs cat',
+            'for d in notes.txt .env; do echo "$d"; done | xargs cat',
+            'for d in .e*; do echo "$d"; done | xargs head',
+            'for d in .e*; do echo "$d"; done | xargs uniq',
+            'for d in .e*; do echo "$d"; done | xargs cut -c1-200',
+            "ssh laptop 'for d in ~/.ssh/*; do find \"$d\" -type f | xargs uniq; done'",
+            'for d in .e*; do du --files0-from="$d"; done',
+            'for d in .e*; do file -f "$d"; done',
+            'for d in .e*; do echo "$d"; done | python3 -c "import sys"',
+            'for d in .e*; do rm "$d"; done',
+        ]
+
+        for command in commands:
+            with self.subTest(command=command):
+                self.assertTrue(self.list_reads(command))
+
+    def test_refuses_a_secret_file_read_by_input_redirections_alone(self) -> None:
+        """A command of input redirections alone reads them: bash's `$(< file)` is `$(cat file)`, and zsh shows a lone
+        `< file` through `more` (2026-12-17)."""
+        commands = ['echo "$(< .env)"', "x=$(<.env)", "< .env"]
+
+        for command in commands:
+            with self.subTest(command=command):
+                self.assertTrue(self.list_reads(command))
+        self.assertEqual(self.list_reads('echo "$(< notes.txt)"'), [])
+
+    def test_refuses_a_file_after_an_option_end_or_a_repeated_option(self) -> None:
+        """An option takes the next word as its value whatever it looks like, also one in a group of short letters or
+        holding its value, the words after "--" are files, and a file a short option holds after its letter counts as
+        one given in two words, so each of these shows .env (reviews of plan v1 and of the code, 2026-12-17)."""
+        commands = [
+            "grep -s -e . -- --exclude .env",
+            "ugrep -e . -- --exclude .env",
+            "ag . -- --ignore .env",
+            "grep -e . --exclude --exclude .env",
+            "rg -e . -g -g .env",
+            "ugrep -e . -g -g .env",
+            "diff -x -x .env notes.txt",
+            "ag . --ignore --ignore .env",
+            "ack . --ignore-dir --ignore-dir .env",
+            "export GIT_LITERAL_PATHSPECS=1; git grep KEY -- ':!.env'",
+            "grep -v -e --exclude .env",
+            "ugrep -v -e --exclude .env",
+            "grep -ve --exclude .env",
+            "grep -v -e --exclude=.env .env",
+            "grep -v --label --exclude KEY .env",
+            "grep -v -efoo .env",
+            "grep -v -- -x .env",
+            "rg -v -e -g .env",
+            "rg -v -e '-g!.env' .env",
+            "rg -v -- -x .env",
+            "rg --hidden -g .env KEY .",
+            "rg --hidden -ig .env KEY .",
+            "rg --hidden -g=.env KEY .",
+            "diff -u -L -x .env /dev/null",
+            "ack -v --match --ignore-dir .env",
+            "sed -e -n .env",
+            "grep -f.env notes.txt",
+            "grep -vf.env notes.txt",
+            "rg -f.env notes.txt",
+            "sed -f.env notes.txt",
+        ]
+
+        for command in commands:
+            with self.subTest(command=command):
+                self.assertTrue(self.list_reads(command))
+
+    def test_refuses_tree_and_function_forms_that_show_a_file(self) -> None:
+        """tree copies a file into its HTML or prints comments from one, also with a shortened option, and a function
+        definition's input redirection reads on each call (review of plan v1, 2026-12-17)."""
+        commands = [
+            "tree -H . --hintro=.env",
+            "tree -H . --houtro=.env",
+            "tree --infofile=.env",
+            "tree -H . --hin=.env",
+            'for d in .e*; do tree -H . --hintro="$d"; done',
+            "f() { cat; } < .env; f",
+            'for d in .e*; do true() { head; } < "$d"; true; done',
+            "tree --fromfile=.env",
+            "tree --from=.env",
+        ]
+
+        for command in commands:
+            with self.subTest(command=command):
+                self.assertTrue(self.list_reads(command))
+        self.assertEqual(self.list_reads("tree -a -I .env"), [])
+        self.assertEqual(self.list_reads("tree -a -I .env -- --info"), [])
+
+    def test_refuses_find_tests_that_leave_nothing_out(self) -> None:
+        """A negated test that is the value of the test before it, a `-prune` without `-o`, which is true and lets a
+        later `-exec` run on what it matched, a test after the `-exec`, and any test before GNU find's `,` list,
+        which runs what follows it on every file, leave out nothing (review of the code, 2026-12-17)."""
+        commands = [
+            "find . -name ! -name .env -exec cat {} +",
+            "find . -name .env -prune -exec cat {} +",
+            "find . -exec cat {} + -name .env -prune -o -print",
+            "find . ! ! -name .env -exec cat {} +",
+            "find . ! -name .env -o -exec cat {} +",
+            "find . ! -name .env -prune -o -exec cat {} +",
+            "find . -fprintf /dev/null ! -name .env -exec cat {} +",
+            "find . \\( -name .env -prune -o -true \\) -exec cat {} +",
+            "find . ! -name .env -exec cat {} \\; -name .env -exec cat {} \\;",
+            "find . -name .env -prune -o -print , -exec cat {} +",
+            "find . \\( -name .env -o -name x \\) -prune -o -type f , -exec cat {} +",
+            "find . ! -name .env , -exec cat {} +",
+        ]
+
+        for command in commands:
+            with self.subTest(command=command):
+                self.assertTrue(self.list_reads(command))
+
+    def test_passes_find_expressions_that_leave_a_secret_file_out(self) -> None:
+        """find's expression is read from the left: tests `-prune -o` cuts off at its start, alone or in one group,
+        and tests an odd number of negations turns around in an expression joined by "and" leave the file out
+        (review of the code, 2026-12-17)."""
+        commands = [
+            "find . -name .env -prune -o -type f -exec grep X {} +",
+            "find . -type f ! -name .env -exec cat {} +",
+            "find . \\( -name .env -o -name '*.pem' \\) -prune -o -exec cat {} +",
+            "find . \\( -name .env -prune \\) -o -exec cat {} +",
+            "find . -not -name .env -type f -exec cat {} +",
+            "find -L . -maxdepth 2 ! -name .env ! -name '*.pem' -exec cat {} +",
+        ]
+
+        for command in commands:
+            with self.subTest(command=command):
+                self.assertEqual(self.list_reads(command), [])
+
+    def test_reads_options_as_every_build_of_the_program_does(self) -> None:
+        """A letter one build of grep reads as a flag and another with a value, as macOS grep's `-O` and ugrep's,
+        keeps the next word, a lone "-" is grep's pattern, and a long option's value may look like an option, so the
+        file each line searches stays (review of the code, 2026-12-17)."""
+        commands = [
+            "grep -v -e PAT -Oe --exclude .env",
+            "grep -v -e PAT -Je --exclude .env",
+            "grep -v - .env",
+            "grep -- - .env",
+            "rg -v - .env",
+            "rg -v --replace --config KEY .env",
+        ]
+        left_out = [
+            "grep -r -O --exclude=.env KEY .",
+            "grep -r -m 3 --exclude .env KEY .",
+            "ugrep -r -O py --exclude .env KEY .",
+        ]
+
+        for command in commands:
+            with self.subTest(command=command):
+                self.assertTrue(self.list_reads(command))
+        for command in left_out:
+            with self.subTest(command=command):
+                self.assertEqual(self.list_reads(command), [])
+
+    def test_store_ends_are_compiled_once_for_many_paths(self) -> None:
+        """Paths on another machine are matched to the ends of the stores' paths; matching each end alone compiled it
+        again for every path once there were more ends than fnmatch keeps compiled, which made uv's installer take
+        35 seconds to judge (2026-12-17)."""
+        compile_ends = secret_reads._compile_store_ends
+        command = "ssh laptop cat " + " ".join(f"file{index}.txt" for index in range(MANY_PATHS))
+
+        compile_ends.cache_clear()
+        self.list_reads(command)
+        self.assertEqual(compile_ends.cache_info().misses, 1)
+
+    def test_text_for_another_machine_is_read_once(self) -> None:
+        """The guard's read check and its mark check each read the text a call hands `ssh`; reading it again for each
+        made uv's installer take a third longer to judge when the reading's cache sat on the wrong function
+        (2026-12-17)."""
+        read_bare = shell_command.expand_bare_command
+        command = "ssh laptop cat notes.txt"
+
+        read_bare.cache_clear()
+        self.list_reads(command)
+        self.list_reads(command)
+        self.assertEqual(read_bare.cache_info().misses, 1)
 
     def test_refuses_commands_that_print_stored_credentials_but_not_their_help(self) -> None:
         self.assertEqual(self.list_reads("gh auth token"), ["`gh auth token` prints stored credentials"])

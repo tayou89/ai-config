@@ -130,6 +130,47 @@ class GuardRunTest(unittest.TestCase):
                 self.assertEqual(self.judge(tool_name, tool_input), "deny")
         self.assertIsNone(self.judge("Bash", {"command": f"ls {values.parent}"}))
 
+    def test_passes_size_counts_over_hidden_folders(self) -> None:
+        """Sizes and file counts over a hidden folder's matches show no file (2026-12-17, the move to the new computer),
+        while a loop that prints each match still shows them."""
+        count = (
+            'ssh laptop \'cd ~ && for d in .gemini .gemini/* .ssh; do [ -d "$d" ] && '
+            'echo "$(du -sk "$d" | cut -f1) $(find "$d" -type f | wc -l) $d"; done\''
+        )
+        show = "ssh laptop 'for d in .gemini/*; do cat \"$d\"; done'"
+
+        self.assertIsNone(self.judge("Bash", {"command": count}))
+        self.assertEqual(self.judge("Bash", {"command": show}), "deny")
+
+    def test_refuses_commands_nested_past_its_reading(self) -> None:
+        """Commands nested more than three levels deep are not read, so a read there is refused rather than passed
+        unseen, while two levels are read (review of plan v1, 2026-12-17)."""
+        nested = [
+            'for d in .e*; do echo "$d"; done | ssh h1 "ssh h2 \'ssh h3 \\"ssh h4 xargs cat\\"\'"',
+            'ssh h1 "ssh h2 \'ssh h3 \\"ssh h4 cat notes.txt\\"\'"',
+        ]
+
+        for command in nested:
+            with self.subTest(command=command):
+                self.assertEqual(self.judge("Bash", {"command": command}), "deny")
+        self.assertIsNone(self.judge("Bash", {"command": 'ssh h1 "ssh h2 ls"'}))
+
+    def test_a_nesting_refusal_says_it_was_not_read(self) -> None:
+        """A refusal for depth alone says the guard did not read the inner command, not that it shows a secret, and
+        names where the depth counts (review of the code, 2026-12-17)."""
+        hook_input = {
+            "hook_event_name": PRE_TOOL_USE,
+            "tool_name": "Bash",
+            "tool_input": {"command": 'ssh h1 "ssh h2 \'ssh h3 \\"ssh h4 cat notes.txt\\"\'"'},
+        }
+        code, output, stderr = self.run_hook(hook_input)
+        reason = output[OUTPUT_KEY]["permissionDecisionReason"] if output else ""
+
+        self.assertEqual(code, 0, stderr)
+        self.assertIn("holds commands it does not read", reason)
+        self.assertIn("ssh and package runners", reason)
+        self.assertNotIn("would show a secret", reason)
+
     def test_refuses_a_skill_load_command_that_would_show_a_secret(self) -> None:
         hook_input = {
             "hook_event_name": PRE_SKILL_SHELL_COMMAND,
