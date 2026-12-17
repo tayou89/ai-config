@@ -8,6 +8,8 @@ import fcntl
 import io
 import json
 import os
+import shlex
+import shutil
 import signal
 import subprocess
 import sys
@@ -67,6 +69,7 @@ class VaultWeeklyTest(unittest.TestCase):
         instructions = self._root / "SKILL.md"
         git_config = self._root / "gitconfig"
         fake_bin = self._root / "bin"
+        real_bin = self._root / "real-bin"
         environment = {
             "FAKE_CONTROL": str(self._control),
             "GIT_CONFIG_GLOBAL": str(git_config),
@@ -75,12 +78,13 @@ class VaultWeeklyTest(unittest.TestCase):
             "GIT_AUTHOR_EMAIL": "test@example.com",
             "GIT_COMMITTER_NAME": "Test",
             "GIT_COMMITTER_EMAIL": "test@example.com",
-            "PATH": f"{fake_bin}{os.pathsep}/usr/bin{os.pathsep}/bin",
+            "PATH": f"{fake_bin}{os.pathsep}{real_bin}",
         }
 
         self.addCleanup(directory.cleanup)
-        for folder in (self._control, fake_bin):
+        for folder in (self._control, fake_bin, real_bin):
             folder.mkdir()
+        self._write_command(real_bin / "git", f'#!/bin/sh\nexec {shlex.quote(shutil.which("git") or "git")} "$@"\n')
         git_config.write_text("[init]\n\tdefaultBranch = main\n", encoding="utf-8")
         instructions.write_text(INSTRUCTIONS, encoding="utf-8")
         self._write_command(fake_bin / "claude", FAKE_CLAUDE)
