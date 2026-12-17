@@ -42,7 +42,9 @@ installs that interleave could leave files from two commits, and a
 scheduled install runs beside the ones sessions start: --apply,
 and --remove-codex-hooks --apply, hold ~/.ai-config-install/install.lock,
 waiting up to ten minutes for another holder and then exiting with 8,
-every installed file left as it was. With --from-upstream the run here
+every installed file left as it was. Every command a run starts gets the
+held lock too, so a plugin command still writing after its installer was
+killed keeps the next install waiting. With --from-upstream the run here
 holds it and hands it to the copy, so a copy of an older commit, whose
 installer has no lock, still installs inside it. A job that runs several
 installs and checks as one, such as a scheduled install, may
@@ -51,9 +53,11 @@ AI_CONFIG_INSTALL_LOCK_DESCRIPTOR; the variable only says which descriptor
 to lock, so a run whose descriptor does not hold the lock still waits.
 Such a job holds it only when the installer it starts hands it on, since
 an older installer closes the descriptor before the copy starts, and the
-copy would then wait for the job's own lock. A dry run and --check take
-no lock. Windows has no such lock here, so an install there notes that it
-is not kept apart.
+copy would then wait for the job's own lock. A dry run takes no lock, and
+--check takes it without waiting, exiting with 8 while an install holds it,
+since it would compare files an install is half way through writing; it
+never creates the lock file. Windows has no such lock here, so an install
+there notes that it is not kept apart.
 
 Files the repository owns (rules, skills, scripts, mods) are copied as they
 are, execute permission included; an installed copy whose content matches
@@ -99,6 +103,26 @@ checkout's core.hooksPath at .githooks, so every commit there runs
 scripts/check-commit.py on the content being committed. A run from another
 copy of the repository keeps a recorded checkout that still has
 scripts/install.py; --checkout names the one to record instead.
+--leave-checkout reads and writes nothing in the recorded checkout: no
+record, no core.hooksPath, no fast-forward, and --check compares only the
+installed setup. The scheduled install (auto-install.py) runs this way from
+a clone in the home folder, since macOS keeps background jobs out of the
+Desktop folder the checkout lives in.
+
+Every --apply that writes all its files from one commit records that commit
+in ~/.ai-config-install/installed.json, with the Claude and Codex folders it
+wrote, after the plugin commands and before the checkout moves; it removes
+the record before its first write, so an install that stops partway names no
+commit. An install straight from a checkout records only when the checkout
+held one commit, with nothing uncommitted, from start to end. With
+--from-upstream --unattended --apply the run is the scheduled install's:
+under the lock it checks this computer against the recorded commit, installs
+the default branch's tip from a clone, checks again, and puts the recorded
+commit back when that fails, ending with one JSON line the job reads (format,
+outcome, notice, writers_unknown, text, selected, previous, installed,
+check). --check --catch-up-checkout first fast-forwards this original
+checkout to the recorded commit, never past it, as an install does, within
+ten seconds, so the session-start hook compares the files sessions read.
 
 Exit codes:
     0  done, or nothing to change
@@ -109,7 +133,8 @@ Exit codes:
     5  a command the hooks need is missing
     6  this operating system is not supported
     7  --check found differences
-    8  another install on this computer held the lock for too long
+    8  another install on this computer held the lock for too long, or held
+       it at all for --check
 """
 
 from __future__ import annotations
@@ -125,13 +150,14 @@ import platform
 import re
 import shlex
 import shutil
+import signal
 import stat
 import subprocess
 import sys
 import tempfile
 import time
 from collections import Counter
-from contextlib import AbstractContextManager, contextmanager, nullcontext
+from contextlib import AbstractContextManager, contextmanager, nullcontext, suppress
 from dataclasses import dataclass
 from enum import Enum, auto
 from functools import cached_property
@@ -167,11 +193,18 @@ BACKUPS_DIRECTORY = "backups"
 STATE_DIRECTORY = ".ai-config-install"
 INSTALL_LOCK_FILE = "install.lock"
 INSTALL_LOCK_VARIABLE = "AI_CONFIG_INSTALL_LOCK_DESCRIPTOR"
+INTEGRATION_LOCK_VARIABLE = "AI_CONFIG_INTEGRATION_LOCK_DESCRIPTOR"
+NAMED_FILE_SEPARATOR = ":"
+GIT_CONFIG_COUNT_VARIABLE = "GIT_CONFIG_COUNT"
+GIT_CONFIG_KEY_PREFIX = "GIT_CONFIG_KEY_"
+GIT_CONFIG_VALUE_PREFIX = "GIT_CONFIG_VALUE_"
+GIT_SETTINGS_UNDER_LOCK = (("gc.auto", "0"), ("maintenance.auto", "false"))
 INSTALL_LOCK_WAIT_SECONDS = 600
 INSTALL_LOCK_POLL_SECONDS = 1.0
 INSTALL_LOCK_WAIT_MESSAGE = "Waiting for another install on this computer to finish ({path} is held)."
 INSTALL_LOCK_TIMEOUT_MESSAGE = "Another install on this computer held {path} for more than {minutes} minutes, so nothing was installed; run this again once it has ended."
 INSTALL_LOCK_FAILED_MESSAGE = "Could not use the install lock {path} ({error}), so nothing was installed."
+INSTALL_RUNNING_MESSAGE = "An install on this computer holds {path} right now, so this check was skipped; it would compare files the install is half way through writing."
 UNLOCKED_PLATFORM_NOTE = "Windows has no install lock here, so make sure no other install runs at the same time."
 SECONDS_PER_MINUTE = 60
 BASE_DIRECTORY = "base"
@@ -214,8 +247,10 @@ RUNTIME_SCRIPTS = (
     "session_commits.py",
     "claude-commit.py",
     "config-sync-hook.py",
-    "handed_decisions.py",
     "atomic_write.py",
+    "launch_agents.py",
+    "auto-install.py",
+    "handed_decisions.py",
     "decision_mail.py",
     "daily-decisions.py",
     "daily-decisions-brief.md",
@@ -256,7 +291,6 @@ RUNTIME_SCRIPTS = (
     "plan-reminder-hook.py",
     "tab-revive.py",
     "orca-tab-sweep.py",
-    "launch_agents.py",
     "scheduled-jobs.py",
     "vault-weekly.py",
     "notes-snapshot.py",
@@ -435,6 +469,19 @@ TOML_TOP_LEVEL_KEY = re.compile(r"^\s*([A-Za-z0-9_-]+)\s*=")
 DIFF_PREVIEW_LINES = 40
 CODEX_RULES_DIRECTORY = "rules"
 CHECKOUT_RECORD = Path(STATE_DIRECTORY) / "checkout"
+INSTALLED_RECORD_FILE = "installed.json"
+INSTALLED_RECORD_FORMAT = 1
+RECORD_FORMAT_KEY = "format"
+RECORD_COMMIT_KEY = "commit"
+RECORD_INSTALLED_AT_KEY = "installed_at"
+RECORD_CLAUDE_HOME_KEY = "claude_home"
+RECORD_CODEX_HOME_KEY = "codex_home"
+AUTO_INSTALL_DIRECTORY = "auto-install"
+APPROVED_LOCAL_ONLY_FILE = "approved-local-only"
+# The merge tools' lock file (integration_lock.py LOCK_FILE_NAME), named here rather than imported, so the installer
+# reads no other module of the checkout; tests/test_install.py keeps the two names equal.
+INTEGRATION_LOCK_FILE = "agent-integration.lock"
+INTEGRATION_LOCK_POLL_SECONDS = 0.2
 INSTALL_SCRIPT = Path(SCRIPTS_DIRECTORY) / "install.py"
 DEFAULT_REMOTE = "origin"
 REMOTE_HEAD_REF = "refs/remotes/origin/HEAD"
@@ -447,6 +494,39 @@ FIRST_MERGE_FLAG = "--first-merge"
 CHECKOUT_FLAG = "--checkout"
 REVISION_FLAG = "--revision"
 REMOVE_CODEX_HOOKS_FLAG = "--remove-codex-hooks"
+LEAVE_CHECKOUT_FLAG = "--leave-checkout"
+UNATTENDED_FLAG = "--unattended"
+CATCH_UP_FLAG = "--catch-up-checkout"
+CHECK_FLAG = "--check"
+CHECK_JSON_FLAG = "--check=json"
+# Seconds the session-start catch-up may take in all, how long of it the merge tools' lock may be waited for, and the
+# least left before a fast-forward starts, since a fast-forward is never cut short: Git stopped partway leaves a half
+# changed work tree. The hook allows the whole check 25 seconds.
+CATCH_UP_SECONDS = 10.0
+CATCH_UP_LOCK_SECONDS = 3.0
+CATCH_UP_MOVE_MARGIN_SECONDS = 5.0
+# After a catch-up moved the checkout, its own newer install.py checks it within this many seconds, so the catch-up and
+# that check stay inside the hook's 25; a check's fetch of the checkout gets at most CHECK_FETCH_SECONDS of them.
+CHECK_AFTER_CATCH_UP_SECONDS = 12.0
+CHECK_FETCH_SECONDS = 8.0
+# A recorded commit must be a full commit name, SHA-1 or SHA-256, since it becomes a folder name and a Git revision.
+COMMIT_NAME = re.compile(r"[0-9a-f]{40}(?:[0-9a-f]{24})?")
+# The same for the fast-forward an --apply ends with, which nobody waits on.
+MANUAL_MOVE_SECONDS = 300.0
+MANUAL_LOCK_SECONDS = 60.0
+# Step limits of an unattended run: each about three to six times its slowest measured run (a check 1 second, an
+# install 105 seconds, 2026-12-06), and ten seconds for a step's processes to end before they are killed.
+CLONE_SECONDS = 120.0
+COPY_CHECK_SECONDS = 120.0
+PREVIEW_SECONDS = 300.0
+COPY_INSTALL_SECONDS = 600.0
+END_GRACE_SECONDS = 10.0
+GROUP_POLL_SECONDS = 0.2
+REAP_SECONDS = 5.0
+TIMED_OUT_EXIT = 124
+RESULT_FORMAT = 1
+STEP_OUTPUT_LINES = 40
+CHECK_LINES_KEPT = 20
 PARTIAL_COPY_SUFFIX = ".partial"
 NEW_FILE_MODE = 0o666
 FETCH_HEAD_FILE = "FETCH_HEAD"
@@ -493,6 +573,7 @@ CHECKOUT_SECTION = "Repository checkout"
 NOT_INSTALLED_SECTION = "Repository changes not installed here"
 CODEX_HOOKS_SECTION = "Codex check lines that do not run as tested until you act"
 LOCAL_ONLY_SECTION = "Only on this computer (bring into the repository, or list as per-computer in install.py)"
+MISSING_COMMANDS_SECTION = "Commands the setup needs that this computer does not find"
 IN_SYNC_MESSAGE = "This computer matches the repository."
 CHECK_TEXT = "text"
 CHECK_JSON = "json"
@@ -500,6 +581,20 @@ CHECK_FORMATS = (CHECK_TEXT, CHECK_JSON)
 DIFFERENCES_KEY = "differences"
 KIND_KEY = "kind"
 TEXT_KEY = "text"
+CHECKOUT_KEY = "checkout"
+STATE_KEY = "state"
+RESULT_FORMAT_KEY = "format"
+RESULT_OUTCOME_KEY = "outcome"
+RESULT_NOTICE_KEY = "notice"
+RESULT_WRITERS_UNKNOWN_KEY = "writers_unknown"
+RESULT_SELECTED_KEY = "selected"
+RESULT_PREVIOUS_KEY = "previous"
+RESULT_INSTALLED_KEY = "installed"
+RESULT_CHECK_KEY = "check"
+CHECKED_AT_KEY = "at"
+VERDICT_KEY = "verdict"
+LINES_KEY = "lines"
+CATCH_UP_HEADING = "Checkout catch-up"
 COVERAGE_FILE = "tool-coverage.json"
 COVERAGE_HEADING = f"Hook checks per AI tool ({COVERAGE_FILE}; applied means a test passed in that tool)"
 COVERAGE_UNREADABLE = f"{COVERAGE_FILE} could not be read, so these counts are unknown"
@@ -540,6 +635,7 @@ EXIT_HOOK_RUNTIME_MISSING = 5
 EXIT_UNSUPPORTED_PLATFORM = 6
 EXIT_DIFFERENCES_FOUND = 7
 EXIT_INSTALL_LOCKED = 8
+CHECK_EXIT_CODES = frozenset({0, EXIT_DIFFERENCES_FOUND})
 
 
 class InstallError(Exception):
@@ -586,6 +682,9 @@ class Options:
     revision: str = ""
     remove_codex_hooks: bool = False
     json_output: bool = False
+    leave_checkout: bool = False
+    unattended: bool = False
+    catch_up_checkout: bool = False
 
 
 class DifferenceKind(str, Enum):
@@ -598,6 +697,7 @@ class DifferenceKind(str, Enum):
     NOT_INSTALLED = "not-installed"
     CODEX_HOOKS = "codex-hooks"
     LOCAL_ONLY = "local-only"
+    MISSING_COMMANDS = "missing-commands"
 
 
 @dataclass(frozen=True)
@@ -614,8 +714,135 @@ KIND_HEADINGS: Dict[DifferenceKind, str] = {
     DifferenceKind.NOT_INSTALLED: NOT_INSTALLED_SECTION,
     DifferenceKind.CODEX_HOOKS: CODEX_HOOKS_SECTION,
     DifferenceKind.LOCAL_ONLY: LOCAL_ONLY_SECTION,
+    DifferenceKind.MISSING_COMMANDS: MISSING_COMMANDS_SECTION,
 }
-INSTALLER_KINDS = (DifferenceKind.NOT_INSTALLED, DifferenceKind.CODEX_HOOKS, DifferenceKind.LOCAL_ONLY)
+INSTALLER_KINDS = (
+    DifferenceKind.NOT_INSTALLED,
+    DifferenceKind.CODEX_HOOKS,
+    DifferenceKind.LOCAL_ONLY,
+    DifferenceKind.MISSING_COMMANDS,
+)
+# The kinds that mean the setup here is not the commit checked, which an unattended run judges by; codex-hooks waits on
+# the user's trust in Codex and local-only is this computer's own, so neither fails a check.
+FAILING_KINDS = frozenset({DifferenceKind.NOT_INSTALLED.value, DifferenceKind.MISSING_COMMANDS.value})
+KNOWN_KINDS = frozenset(kind.value for kind in DifferenceKind)
+
+
+class RecordProblem(str, Enum):
+    """Why no installed commit can be read; an unattended run installs over none of them."""
+
+    MISSING = "missing"
+    UNREADABLE = "unreadable"
+    UNKNOWN_FORMAT = "unknown-format"
+
+
+@dataclass(frozen=True)
+class InstalledRecord:
+    commit: str
+    installed_at: str
+    claude_home: str
+    codex_home: str
+
+    def is_for(self, platform_paths: Platform) -> bool:
+        return self.claude_home == str(platform_paths.claude_home) and self.codex_home == str(platform_paths.codex_home)
+
+
+class CheckoutState(str, Enum):
+    CURRENT = "current"
+    CAUGHT_UP = "caught-up"
+    AHEAD = "ahead"
+    APART = "apart"
+    LEFT = "left"
+    NO_RECORD = "no-record"
+
+
+@dataclass(frozen=True)
+class CheckoutMove:
+    state: CheckoutState
+    text: str
+
+
+class CheckVerdict(str, Enum):
+    PASSED = "passed"
+    TIMED_OUT = "timed-out"
+    FAILED_EXIT = "failed-exit"
+    NOT_READABLE = "not-readable"
+    UNKNOWN_KIND = "unknown-kind"
+    NOT_INSTALLED = "not-installed"
+
+
+class Outcome(str, Enum):
+    """What an unattended run ended with; the job acts on the notice each maps to, not on these names."""
+
+    INSTALLED = "installed"
+    UNCHANGED = "unchanged"
+    DRIFT = "drift"
+    NEW_LOCAL_ONLY = "new-local-only"
+    LOCKED = "locked"
+    NEEDS_PERSON = "needs-person"
+    ROLLED_BACK = "rolled-back"
+    ROLLBACK_INCOMPLETE = "rollback-incomplete"
+    CUT_OFF = "cut-off"
+
+
+class Notice(str, Enum):
+    NONE = "none"
+    ONCE = "once"
+    AFTER_REPEATS = "after-repeats"
+    STOP = "stop"
+
+
+NOTICE_BY_OUTCOME: dict[Outcome, Notice] = {
+    Outcome.INSTALLED: Notice.NONE,
+    Outcome.UNCHANGED: Notice.NONE,
+    Outcome.DRIFT: Notice.ONCE,
+    Outcome.NEW_LOCAL_ONLY: Notice.ONCE,
+    Outcome.LOCKED: Notice.AFTER_REPEATS,
+    Outcome.NEEDS_PERSON: Notice.STOP,
+    Outcome.ROLLED_BACK: Notice.STOP,
+    Outcome.ROLLBACK_INCOMPLETE: Notice.STOP,
+    Outcome.CUT_OFF: Notice.STOP,
+}
+EXIT_BY_NOTICE: dict[Notice, int] = {
+    Notice.NONE: 0,
+    Notice.ONCE: 0,
+    Notice.AFTER_REPEATS: EXIT_INSTALL_LOCKED,
+    Notice.STOP: EXIT_COMMAND_FAILED,
+}
+
+
+@dataclass(frozen=True)
+class StepResult:
+    """A step an unattended run or a check started. cut_off is True when it did not end by itself and alone: it ran out
+    of time, a signal ended it, or processes of its group outlived it, so it may have stopped partway or left a writer;
+    group_empty is False only when its processes outlived the attempt to end them."""
+
+    exit_code: int | None
+    timed_out: bool
+    output: str
+    group_empty: bool = True
+    cut_off: bool = False
+
+
+@dataclass(frozen=True)
+class CopyCheck:
+    commit: str
+    checked_at: str
+    verdict: CheckVerdict
+    lines: tuple[str, ...]
+    local_only: frozenset[str]
+    step: StepResult
+
+
+@dataclass(frozen=True)
+class RunResult:
+    outcome: Outcome
+    text: str
+    selected: str | None = None
+    previous: str | None = None
+    installed: str | None = None
+    check: CopyCheck | None = None
+    writers_unknown: bool = False
 
 
 @dataclass(frozen=True)
@@ -686,18 +913,87 @@ class KeyOwnership:
 
 
 def run_command(arguments: Sequence[str], timeout: float | None = None) -> "subprocess.CompletedProcess[str]":
-    return subprocess.run(list(arguments), capture_output=True, text=True, encoding="utf-8", timeout=timeout)
+    """Each command gets the install lock this run holds, if any, so a command still writing after its installer was
+    killed, such as a plugin install, keeps the next install waiting until it ends too."""
+    locks = find_held_locks()
+
+    return subprocess.run(
+        list(arguments),
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        timeout=timeout,
+        pass_fds=locks,
+        env=make_locked_environment(os.environ) if locks else None,
+    )
 
 
 def execute_command(arguments: Sequence[str], lock_descriptor: int | None) -> int:
     """Run a command whose output goes straight to this script's own output, handing it the install lock this run
     holds, if any, so the command runs inside it."""
-    if lock_descriptor is None:
-        return subprocess.run(list(arguments), check=False).returncode
-    else:
-        environment = {**os.environ, INSTALL_LOCK_VARIABLE: str(lock_descriptor)}
+    return subprocess.run(list(arguments), check=False, **make_lock_handoff(lock_descriptor)).returncode
 
-        return subprocess.run(list(arguments), check=False, pass_fds=(lock_descriptor,), env=environment).returncode
+
+def make_lock_handoff(lock_descriptor: int | None) -> dict[str, Any]:
+    """The subprocess options that hand a child the install lock: the descriptor itself, and the variable naming it."""
+    if lock_descriptor is None:
+        return {}
+    else:
+        environment = {**make_locked_environment(os.environ), INSTALL_LOCK_VARIABLE: str(lock_descriptor)}
+
+        return {"pass_fds": (lock_descriptor,), "env": environment}
+
+
+def make_locked_environment(environment: Mapping[str, str]) -> dict[str, str]:
+    """A Git command handed a lock may leave its automatic maintenance running in the background, and that keeps the
+    lock held after the command ends (seen with git 2.43 on 2026-12-07, review of the code), so every Git under a
+    command that holds one runs with it off, through the configuration variables Git 2.31 and later read; an older Git
+    ignores them, and a count already set but unreadable is left to Git, which refuses it as it would anyway."""
+    try:
+        count = int(environment.get(GIT_CONFIG_COUNT_VARIABLE, "0"))
+    except ValueError:
+        return dict(environment)
+    else:
+        added = {
+            f"{prefix}{count + index}": text
+            for index, (key, value) in enumerate(GIT_SETTINGS_UNDER_LOCK)
+            for prefix, text in ((GIT_CONFIG_KEY_PREFIX, key), (GIT_CONFIG_VALUE_PREFIX, value))
+        }
+
+        return {**environment, **added, GIT_CONFIG_COUNT_VARIABLE: str(count + len(GIT_SETTINGS_UNDER_LOCK))}
+
+
+def find_held_locks() -> tuple[int, ...]:
+    """The install lock INSTALL_LOCK_VARIABLE names, when it is open on this home folder's lock file, and the merge
+    tools' lock INTEGRATION_LOCK_VARIABLE names, when it is open, so a command still writing after this run was killed,
+    such as a fast-forward of the checkout, keeps both held until it ends."""
+    if sys.platform == "win32":
+        return ()
+    else:
+        install_lock = read_inherited_lock(Path.home() / STATE_DIRECTORY / INSTALL_LOCK_FILE)
+        integration_lock = read_named_descriptor(os.environ.get(INTEGRATION_LOCK_VARIABLE, ""))
+
+        return tuple(descriptor for descriptor in (install_lock, integration_lock) if descriptor is not None)
+
+
+def name_open_file(descriptor: int) -> str:
+    """The descriptor with the device and inode of the file it is open on, so a process that inherited the variable but
+    not the descriptor never hands on another file that happens to have the same number (review of the code,
+    2026-12-07)."""
+    opened = os.fstat(descriptor)
+
+    return NAMED_FILE_SEPARATOR.join(str(number) for number in (descriptor, opened.st_dev, opened.st_ino))
+
+
+def read_named_descriptor(text: str) -> int | None:
+    """The descriptor name_open_file named, while it is still open on that same file, or None."""
+    try:
+        descriptor, device, inode = (int(part) for part in text.split(NAMED_FILE_SEPARATOR))
+        opened = os.fstat(descriptor)
+    except (ValueError, OverflowError, OSError):
+        return None
+    else:
+        return descriptor if (opened.st_dev, opened.st_ino) == (device, inode) else None
 
 
 def run_required(run: Runner, arguments: Sequence[str]) -> str:
@@ -1907,7 +2203,7 @@ def fetch_if_stale(run: Runner, repository: str, now: float) -> None:
     fetch_head = Path(git_directory) / FETCH_HEAD_FILE
 
     if not fetch_head.exists() or now - fetch_head.stat().st_mtime > FETCH_INTERVAL_SECONDS:
-        run(["git", "-C", repository, "fetch", "--quiet"])
+        Deadline(run, CHECK_FETCH_SECONDS).run(["git", "-C", repository, "fetch", "--quiet"])
 
 
 def list_uncommitted_work(run: Runner, repository: str) -> List[Difference]:
@@ -2100,9 +2396,10 @@ def clone_commit(run: Runner, repository: str, commit: str, copy: Path) -> None:
     run_required(run, ["git", "-C", str(copy), "checkout", "--quiet", "--detach", commit])
 
 
-def make_copy_arguments(options: Options, checkout: Path) -> list[str]:
-    """The options for the copy's own install.py; --checkout keeps the record on the working checkout."""
-    arguments = [CHECKOUT_FLAG, str(checkout)]
+def make_copy_arguments(options: Options, checkout: Path | None) -> list[str]:
+    """The options for the copy's own install.py; --checkout keeps the record on the working checkout, and without one
+    the copy leaves every checkout alone."""
+    arguments = [LEAVE_CHECKOUT_FLAG] if checkout is None else [CHECKOUT_FLAG, str(checkout)]
 
     if options.apply:
         arguments.append(APPLY_FLAG)
@@ -2419,6 +2716,241 @@ def check_hook_commands(platform_paths: Platform, which: Callable[[str], object]
         )
 
 
+def find_installed_record(home: Path) -> Path:
+    return home / STATE_DIRECTORY / INSTALLED_RECORD_FILE
+
+
+def read_installed_record(path: Path) -> InstalledRecord | RecordProblem:
+    try:
+        text = path.read_text(encoding="utf-8")
+    except FileNotFoundError:
+        return RecordProblem.MISSING
+    except (OSError, UnicodeDecodeError):
+        return RecordProblem.UNREADABLE
+    else:
+        return parse_installed_record(text)
+
+
+def parse_installed_record(text: str) -> InstalledRecord | RecordProblem:
+    try:
+        document = json.loads(text)
+    except ValueError:
+        return RecordProblem.UNREADABLE
+    else:
+        return make_installed_record(document)
+
+
+def make_installed_record(document: object) -> InstalledRecord | RecordProblem:
+    """The format must be the integer this installer writes: a newer format may mean something else by the same keys."""
+    fields = (RECORD_COMMIT_KEY, RECORD_INSTALLED_AT_KEY, RECORD_CLAUDE_HOME_KEY, RECORD_CODEX_HOME_KEY)
+    values = [document.get(field) for field in fields] if isinstance(document, dict) else []
+    record_format = document.get(RECORD_FORMAT_KEY) if isinstance(document, dict) else None
+    is_integer = type(record_format) is int
+
+    if is_integer and record_format != INSTALLED_RECORD_FORMAT:
+        return RecordProblem.UNKNOWN_FORMAT
+    elif is_integer and values and all(isinstance(value, str) for value in values) and is_commit_name(values[0]):
+        return InstalledRecord(*(str(value) for value in values))
+    else:
+        return RecordProblem.UNREADABLE
+
+
+def is_commit_name(value: object) -> bool:
+    return isinstance(value, str) and COMMIT_NAME.fullmatch(value) is not None
+
+
+def write_installed_record(path: Path, commit: str, platform_paths: Platform) -> None:
+    record = {
+        RECORD_FORMAT_KEY: INSTALLED_RECORD_FORMAT,
+        RECORD_COMMIT_KEY: commit,
+        RECORD_INSTALLED_AT_KEY: datetime.datetime.now().astimezone().isoformat(timespec="seconds"),
+        RECORD_CLAUDE_HOME_KEY: str(platform_paths.claude_home),
+        RECORD_CODEX_HOME_KEY: str(platform_paths.codex_home),
+    }
+
+    write_text(path, json.dumps(record) + "\n")
+
+
+def remove_installed_record(path: Path) -> None:
+    """An install that stops partway leaves files of two commits, so no commit is named until one finishes."""
+    with suppress(FileNotFoundError):
+        path.unlink()
+
+
+def describe_record_problem(record: InstalledRecord | RecordProblem, path: Path, platform_paths: Platform) -> str:
+    if isinstance(record, InstalledRecord):
+        return f"{path} names the Claude folder {record.claude_home} and the Codex folder {record.codex_home}, not {platform_paths.claude_home} and {platform_paths.codex_home} that this run installs into"
+    elif record is RecordProblem.MISSING:
+        return f"{path} is missing, so the commit installed here is unknown; install once by hand with `install.py --from-upstream --apply`, which records it"
+    elif record is RecordProblem.UNKNOWN_FORMAT:
+        return f"{path} has a format this installer does not know; install once by hand with this version"
+    else:
+        return f"{path} could not be read; install once by hand with `install.py --from-upstream --apply`, which writes it again"
+
+
+class Deadline:
+    """One time limit shared by several Git commands: each gets the time left, and a command past it counts as failed,
+    so the callers' usual handling of a failed command applies."""
+
+    def __init__(self, run: Runner, seconds: float):
+        self._run = run
+        self._end = time.monotonic() + seconds
+
+    def run(self, arguments: Sequence[str], timeout: float | None = None) -> subprocess.CompletedProcess[str]:
+        left = self.seconds_left()
+
+        if left > 0:
+            return self._run_within(arguments, min(left, timeout) if timeout else left)
+        else:
+            return subprocess.CompletedProcess(list(arguments), TIMED_OUT_EXIT, "", "no time was left for it")
+
+    def seconds_left(self) -> float:
+        return max(0.0, self._end - time.monotonic())
+
+    def _run_within(self, arguments: Sequence[str], seconds: float) -> subprocess.CompletedProcess[str]:
+        try:
+            return self._run(arguments, seconds)
+        except subprocess.TimeoutExpired:
+            return subprocess.CompletedProcess(
+                list(arguments), TIMED_OUT_EXIT, "", f"it took longer than {seconds:.0f} seconds"
+            )
+
+
+def catch_up_checkout(run: Runner, checkout: Path, platform_paths: Platform) -> CheckoutMove:
+    """Bring the original checkout up to the commit installed into these Claude and Codex folders, for --check
+    --catch-up-checkout; a record of an install into other folders names another setup's commit."""
+    deadline = Deadline(run, CATCH_UP_SECONDS)
+    path = find_installed_record(platform_paths.home)
+    record = read_installed_record(path)
+
+    if isinstance(record, InstalledRecord) and record.is_for(platform_paths):
+        return catch_up_to(run, deadline, checkout, record.commit)
+    else:
+        return CheckoutMove(
+            CheckoutState.NO_RECORD,
+            f"No installed commit is recorded for these folders, so {checkout} was left as it is: {describe_record_problem(record, path, platform_paths)}.",
+        )
+
+
+def catch_up_to(run: Runner, deadline: Deadline, checkout: Path, installed: str) -> CheckoutMove:
+    head = read_head_commit(deadline.run, checkout)
+    short = shorten_commit(installed)
+
+    if head is None:
+        return CheckoutMove(CheckoutState.LEFT, f"Left {checkout} as it is: Git could not read the commit it holds.")
+    elif head == installed:
+        return CheckoutMove(CheckoutState.CURRENT, f"{checkout} is at {short}, the installed commit.")
+    elif not has_commit_after_fetching(deadline.run, str(checkout), installed):
+        return CheckoutMove(
+            CheckoutState.LEFT,
+            f"Left {checkout} at {shorten_commit(head)}: it does not have {short}, the installed commit, and fetching it failed or ran out of time.",
+        )
+    elif is_ancestor(deadline.run, str(checkout), head, installed):
+        return move_checkout(run, deadline, checkout, installed, CATCH_UP_LOCK_SECONDS)
+    elif is_ancestor(deadline.run, str(checkout), installed, head):
+        return CheckoutMove(
+            CheckoutState.AHEAD,
+            f"{checkout} is ahead of {short}, the installed commit, as after a merge here; the scheduled install installs it soon, so until then the lines below compare files not installed yet.",
+        )
+    else:
+        return CheckoutMove(
+            CheckoutState.APART,
+            f"Left {checkout} at {shorten_commit(head)}: neither it nor {short}, the installed commit, holds the other.",
+        )
+
+
+def has_commit_after_fetching(run: Runner, repository: str, commit: str) -> bool:
+    """The installed commit may come from a clone that fetched it after this checkout last did."""
+    if has_commit(run, repository, commit):
+        return True
+    else:
+        fetch = run(["git", "-C", repository, "fetch", "--quiet", DEFAULT_REMOTE])
+
+        return fetch.returncode == 0 and has_commit(run, repository, commit)
+
+
+def has_commit(run: Runner, repository: str, commit: str) -> bool:
+    return run(["git", "-C", repository, "cat-file", "-e", f"{commit}^{{commit}}"]).returncode == 0
+
+
+def move_checkout(
+    run: Runner,
+    deadline: Deadline,
+    checkout: Path,
+    installed: str,
+    lock_seconds: float,
+) -> CheckoutMove:
+    """Fast-forward the original checkout to the installed commit inside the merge tools' lock, checking again there
+    what an earlier look may have missed; the fast-forward itself runs without a time limit once started."""
+    try:
+        with hold_integration_lock(deadline.run, checkout, min(lock_seconds, deadline.seconds_left())):
+            return move_locked_checkout(run, deadline, checkout, installed)
+    except IntegrationLockBusy as error:
+        return CheckoutMove(CheckoutState.LEFT, f"Left {checkout} as it is: {error}.")
+
+
+def move_locked_checkout(run: Runner, deadline: Deadline, checkout: Path, installed: str) -> CheckoutMove:
+    head = read_head_commit(deadline.run, checkout)
+
+    if head is None:
+        return CheckoutMove(CheckoutState.LEFT, f"Left {checkout} as it is: Git could not read the commit it holds.")
+    elif head == installed:
+        return CheckoutMove(
+            CheckoutState.CURRENT, f"{checkout} is at {shorten_commit(installed)}, the installed commit."
+        )
+    else:
+        return move_checkout_from(run, deadline, checkout, head, installed)
+
+
+def move_checkout_from(run: Runner, deadline: Deadline, checkout: Path, head: str, installed: str) -> CheckoutMove:
+    problem = find_fast_forward_problem(deadline.run, checkout, head, installed)
+
+    if problem:
+        return CheckoutMove(CheckoutState.LEFT, f"Left {checkout} at {shorten_commit(head)}: {problem}.")
+    elif deadline.seconds_left() < CATCH_UP_MOVE_MARGIN_SECONDS:
+        return CheckoutMove(
+            CheckoutState.LEFT,
+            f"Left {checkout} at {shorten_commit(head)}: too little time was left to fast-forward it safely.",
+        )
+    else:
+        return run_fast_forward(run, checkout, installed)
+
+
+def run_fast_forward(run: Runner, checkout: Path, installed: str) -> CheckoutMove:
+    change = f"fast-forward {checkout} to {shorten_commit(installed)}, the commit installed"
+    result = run(["git", "-C", str(checkout), "merge", "--ff-only", "--no-overwrite-ignore", "--quiet", installed])
+
+    if result.returncode == 0:
+        return confirm_fast_forward(run, checkout, installed, change)
+    else:
+        return CheckoutMove(
+            CheckoutState.LEFT,
+            f"Could not {change} ({describe_git_failure(result)}); the files are installed.",
+        )
+
+
+def confirm_fast_forward(run: Runner, checkout: Path, installed: str, change: str) -> CheckoutMove:
+    """Another install or a merge may have moved the checkout meanwhile, which makes the fast-forward a no-op that
+    still succeeds, so read where it ended up."""
+    moved_to = read_head_commit(run, checkout)
+    place = shorten_commit(moved_to) if moved_to else "a commit Git could not read"
+
+    if moved_to == installed:
+        return CheckoutMove(CheckoutState.CAUGHT_UP, change)
+    else:
+        return CheckoutMove(
+            CheckoutState.LEFT,
+            f"{checkout} is at {place}, not {shorten_commit(installed)}; another run may have moved it meanwhile.",
+        )
+
+
+def has_uncommitted_files(run: Runner, repository: str) -> bool:
+    """Untracked files count too, since an install copies whole folders; a status Git cannot give counts as changes."""
+    status = run(["git", "-C", repository, "status", "--porcelain"])
+
+    return status.returncode != 0 or bool(status.stdout.strip())
+
+
 class Installer:
     def __init__(self, platform_paths: Platform, options: Options, run: Runner, which: Callable[[str], object]):
         timestamp = datetime.datetime.now().strftime("%Y%m%d-%H%M%S")
@@ -2433,14 +2965,18 @@ class Installer:
         self._conflicts: List[str] = []
         self._local_only: List[str] = []
         self._codex_attention: list[str] = []
+        self._skipped: list[str] = []
         self._unignored: List[str] = []
         self._mods = find_mods(REPOSITORY_ROOT)
-        self._recorded_checkout = read_checkout_record(platform_paths.claude_home)
-        self._checkout = resolve_checkout(options.checkout, self._recorded_checkout, REPOSITORY_ROOT)
+        self._recorded_checkout = None if options.leave_checkout else read_checkout_record(platform_paths.claude_home)
+        self._checkout = None if options.leave_checkout else self._resolve_checkout()
 
     def install(self) -> None:
+        source_commit = read_head_commit(self._run, REPOSITORY_ROOT) if self._options.apply else None
+
         self._report_prerequisites()
         self._notes.extend(self.list_instruction_file_notes())
+        self._forget_installed_commit()
         self._set_commit_hooks_path()
         self._install_global_git_ignore()
         self._record_checkout()
@@ -2452,6 +2988,7 @@ class Installer:
         self._install_codex_plugins()
         self._link_ego_skill()
         self._find_local_only()
+        self._record_installed_commit(source_commit)
         self._fast_forward_checkout()
 
     def check(self) -> Dict[str, List[str]]:
@@ -2473,6 +3010,7 @@ class Installer:
             ],
             CODEX_HOOKS_SECTION: self._codex_attention,
             LOCAL_ONLY_SECTION: self._local_only,
+            MISSING_COMMANDS_SECTION: self._list_missing_commands(),
         }
 
     def remove_codex_hooks(self) -> None:
@@ -2584,7 +3122,11 @@ class Installer:
         return notes
 
     def _set_commit_hooks_path(self) -> None:
-        repository = str(self._checkout)
+        if self._checkout is not None:
+            self._point_commit_hooks(self._checkout)
+
+    def _point_commit_hooks(self, checkout: Path) -> None:
+        repository = str(checkout)
         current = self._run(["git", "-C", repository, "config", "--get", HOOKS_PATH_KEY]).stdout.strip()
 
         if current != COMMIT_HOOKS_DIRECTORY:
@@ -2670,9 +3212,9 @@ class Installer:
 
     def _record_checkout(self) -> None:
         """Write where the working checkout is, so the session-start hook runs its --check there."""
-        if self._recorded_checkout != self._checkout:
+        if self._checkout is not None and self._recorded_checkout != self._checkout:
             self._write(self._platform.claude_home / CHECKOUT_RECORD, f"{self._checkout}\n", self._platform.claude_home)
-        elif self._options.checkout is None and self._checkout != REPOSITORY_ROOT:
+        elif self._checkout is not None and self._options.checkout is None and self._checkout != REPOSITORY_ROOT:
             self._notes.append(
                 f"Kept the recorded checkout {self._checkout}; this run read the repository from {REPOSITORY_ROOT}. Pass --checkout to record another one.",
             )
@@ -2683,31 +3225,86 @@ class Installer:
         Each problem is a note rather than an error: the files are already in place, so failing here would report a good
         install as failed, while --check keeps listing the commits not pulled.
         """
+        if self._checkout is not None:
+            self._fast_forward(self._checkout)
+
+    def _fast_forward(self, checkout: Path) -> None:
         try:
             installed = read_head_commit(self._run, REPOSITORY_ROOT)
-            head = read_head_commit(self._run, self._checkout)
+            head = read_head_commit(self._run, checkout)
 
             if installed is None or head is None:
                 self._notes.append(
-                    f"Left {self._checkout} as it is: Git could not read the commit it or {REPOSITORY_ROOT} holds.",
+                    f"Left {checkout} as it is: Git could not read the commit it or {REPOSITORY_ROOT} holds.",
                 )
             elif head != installed:
-                self._move_checkout(head, installed)
+                self._move_checkout(checkout, head, installed)
         except (OSError, UnicodeDecodeError) as error:
-            self._notes.append(
-                f"Could not finish checking {self._checkout} with Git ({error}); the files are installed.",
-            )
+            self._notes.append(f"Could not finish checking {checkout} with Git ({error}); the files are installed.")
 
-    def _move_checkout(self, head: str, installed: str) -> None:
-        problem = self._find_install_problem() or find_fast_forward_problem(self._run, self._checkout, head, installed)
-        change = f"fast-forward {self._checkout} to {shorten_commit(installed)}, the commit installed"
+    def _move_checkout(self, checkout: Path, head: str, installed: str) -> None:
+        """A dry run lists what it would do; --apply checks again inside the merge tools' lock before moving it."""
+        problem = self._find_install_problem() or find_fast_forward_problem(self._run, checkout, head, installed)
+        deadline = Deadline(self._run, MANUAL_MOVE_SECONDS)
 
         if problem:
-            self._notes.append(f"Left {self._checkout} at {shorten_commit(head)}: {problem}.")
+            self._notes.append(f"Left {checkout} at {shorten_commit(head)}: {problem}.")
         elif self._options.apply:
-            self._run_fast_forward(installed, change)
+            self._report_move(move_checkout(self._run, deadline, checkout, installed, MANUAL_LOCK_SECONDS))
         else:
-            self._changes.append(change)
+            self._changes.append(f"fast-forward {checkout} to {shorten_commit(installed)}, the commit installed")
+
+    def _report_move(self, move: CheckoutMove) -> None:
+        if move.state is CheckoutState.CAUGHT_UP:
+            self._changes.append(move.text)
+        elif move.state is not CheckoutState.CURRENT:
+            self._notes.append(move.text)
+
+    def _resolve_checkout(self) -> Path:
+        return resolve_checkout(self._options.checkout, self._recorded_checkout, REPOSITORY_ROOT)
+
+    def _forget_installed_commit(self) -> None:
+        """Just before the first write, so a run that stops while it only reads keeps the commit already installed."""
+        if self._options.apply:
+            remove_installed_record(find_installed_record(self._platform.home))
+
+    def _record_installed_commit(self, source_commit: str | None) -> None:
+        """Written before the checkout moves, so a run cut off there still names the commit its files came from."""
+        problem = self._find_record_problem(source_commit) if self._options.apply else None
+
+        if self._options.apply and source_commit is not None and problem is None:
+            write_installed_record(find_installed_record(self._platform.home), source_commit, self._platform)
+        elif problem is not None:
+            self._notes.append(
+                f"No installed commit is recorded, since {problem}; a scheduled install stops until an install records one.",
+            )
+
+    def _find_record_problem(self, source_commit: str | None) -> str | None:
+        """Every file must come from the one commit named and every step must have run: a conflict or --allow-dirty leaves
+        files that may match no commit, a checkout that moved or changed while this run copied from it may have given
+        files of two, and a plugin step skipped for a missing command leaves the setup unfinished, which --check does
+        not see once the command appears."""
+        install_problem = self._find_install_problem()
+
+        if install_problem is not None:
+            return install_problem
+        elif self._skipped:
+            return "; ".join(self._skipped)
+        elif source_commit is None or read_head_commit(self._run, REPOSITORY_ROOT) != source_commit:
+            return (
+                f"{REPOSITORY_ROOT} moved to another commit while this run installed from it, or Git could not read it"
+            )
+        elif has_uncommitted_files(self._run, str(REPOSITORY_ROOT)):
+            return f"{REPOSITORY_ROOT} has uncommitted changes, so the files may match no commit"
+        else:
+            return None
+
+    def _list_missing_commands(self) -> list[str]:
+        """The install skips the plugins without claude or codex and no hook starts without python3, so a check that
+        cannot find one fails, as a check in the scheduled install's environment must."""
+        commands = dict.fromkeys((*REQUIRED_COMMANDS, *self._platform.hook_commands))
+
+        return [f"Command `{command}` is missing" for command in commands if not self._which(command)]
 
     def _find_install_problem(self) -> str | None:
         """The checkout matches what is installed only when every file was written from that one commit."""
@@ -2717,29 +3314,6 @@ class Installer:
             return "--allow-dirty installs files that may match no commit"
         else:
             return None
-
-    def _run_fast_forward(self, installed: str, change: str) -> None:
-        result = self._run(
-            ["git", "-C", str(self._checkout), "merge", "--ff-only", "--no-overwrite-ignore", "--quiet", installed],
-        )
-
-        if result.returncode == 0:
-            self._confirm_fast_forward(installed, change)
-        else:
-            self._notes.append(f"Could not {change} ({describe_git_failure(result)}); the files are installed.")
-
-    def _confirm_fast_forward(self, installed: str, change: str) -> None:
-        """Another install or a merge may have moved the checkout meanwhile, which makes the fast-forward a no-op that
-        still succeeds, so read where it ended up."""
-        moved_to = read_head_commit(self._run, self._checkout)
-        place = shorten_commit(moved_to) if moved_to else "a commit Git could not read"
-
-        if moved_to == installed:
-            self._changes.append(change)
-        else:
-            self._notes.append(
-                f"{self._checkout} is at {place}, not {shorten_commit(installed)}; another run may have moved it meanwhile.",
-            )
 
     def _install_instruction_files(self) -> None:
         for source, destination, root in self._list_instruction_files():
@@ -3019,6 +3593,7 @@ class Installer:
                     self._run_action(["claude", "plugin", "install", plugin, "--json"])
         else:
             self._notes.append("Skipped Claude plugins because `claude` is missing.")
+            self._skipped.append("`claude` is missing, so the Claude plugins were not installed")
 
     def _install_codex_plugins(self) -> None:
         if self._which(CODEX_TOOL):
@@ -3037,6 +3612,7 @@ class Installer:
                 self._run_action([CODEX_TOOL, "plugin", "add", plugin])
         else:
             self._notes.append("Skipped Codex plugins because `codex` is missing.")
+            self._skipped.append("`codex` is missing, so the Codex plugins were not installed")
 
     def _link_ego_skill(self) -> None:
         link = self._platform.claude_home / SKILLS_DIRECTORY / EGO_SKILL_NAME
@@ -3340,6 +3916,21 @@ def parse_options(arguments: Sequence[str]) -> Options:
         help="only take the lines this install added out of Codex's hooks.json (with --apply; default: only show them)",
     )
     parser.add_argument(
+        LEAVE_CHECKOUT_FLAG,
+        action="store_true",
+        help="read and write nothing in the recorded checkout: no record, no core.hooksPath, no fast-forward, and --check compares only the installed setup (the scheduled install runs from its own clone)",
+    )
+    parser.add_argument(
+        UNATTENDED_FLAG,
+        action="store_true",
+        help="with --from-upstream --apply: the scheduled install's run, which checks the installed commit first, installs the tip, puts the installed commit back when that fails, and ends with one JSON line",
+    )
+    parser.add_argument(
+        CATCH_UP_FLAG,
+        action="store_true",
+        help="with --check: first fast-forward this original checkout to the commit installed here, never past it",
+    )
+    parser.add_argument(
         CHECKOUT_FLAG,
         type=parse_checkout,
         help="the working checkout to record for the session-start check and to set core.hooksPath in (default: the recorded one while it has scripts/install.py, else this one)",
@@ -3358,6 +3949,9 @@ def parse_options(arguments: Sequence[str]) -> Options:
         revision=parsed.revision,
         remove_codex_hooks=parsed.remove_codex_hooks,
         json_output=parsed.check == CHECK_JSON,
+        leave_checkout=parsed.leave_checkout,
+        unattended=parsed.unattended,
+        catch_up_checkout=parsed.catch_up_checkout,
     )
 
 
@@ -3383,6 +3977,14 @@ def check_mode_options(parser: argparse.ArgumentParser, parsed: argparse.Namespa
         parser.error(
             f"{REMOVE_CODEX_HOOKS_FLAG} only changes this computer's hooks.json, so it takes neither --check nor --from-upstream",
         )
+    elif parsed.leave_checkout and (parsed.checkout is not None or parsed.catch_up_checkout):
+        parser.error(f"{LEAVE_CHECKOUT_FLAG} uses no checkout, so it takes neither {CHECKOUT_FLAG} nor {CATCH_UP_FLAG}")
+    elif parsed.catch_up_checkout and not parsed.check:
+        parser.error(f"{CATCH_UP_FLAG} catches the checkout up before a check, so it needs --check")
+    elif parsed.unattended and not (parsed.from_upstream and parsed.apply):
+        parser.error(f"{UNATTENDED_FLAG} is the scheduled install's run, so it needs --from-upstream and {APPLY_FLAG}")
+    elif parsed.unattended and (parsed.revision or parsed.checkout is not None or parsed.prune or parsed.first_merge):
+        parser.error(f"{UNATTENDED_FLAG} installs the tip with the usual options, so it takes no other option")
 
 
 def run_from_upstream(
@@ -3397,16 +3999,28 @@ def run_from_upstream(
     fetch = run(["git", "-C", repository, "fetch", "--quiet", DEFAULT_REMOTE])
     name, tip = read_default_branch(run, repository)
     commit = read_merged_commit(run, repository, options.revision, name, tip) if options.revision else tip
-    checkout = resolve_checkout(options.checkout, read_checkout_record(platform_paths.claude_home), repository_root)
+    checkout = None if options.leave_checkout else find_working_checkout(options, platform_paths, repository_root)
 
     print(
         f"Installing {name} at {shorten_commit(commit)} from a temporary clone; work in {repository} that is not pushed stays out.",
     )
     if fetch.returncode != 0:
         print(f"Could not fetch, so this is {name} as fetched last.")
+    if options.apply and commit != tip:
+        print(
+            f"A scheduled install, where one is on (auto-install.py status), installs {name} again at its next run; `auto-install.py disable` stops it.",
+        )
     sys.stdout.flush()
+    record = find_installed_record(platform_paths.home) if options.apply else None
+
     with hold_install_lock(platform_paths.home, options.apply) as lock_descriptor:
-        return run_copy(run, execute, repository_root, commit, make_copy_arguments(options, checkout), lock_descriptor)
+        return run_copy(
+            run, execute, repository_root, commit, make_copy_arguments(options, checkout), lock_descriptor, record
+        )
+
+
+def find_working_checkout(options: Options, platform_paths: Platform, repository_root: Path) -> Path:
+    return resolve_checkout(options.checkout, read_checkout_record(platform_paths.claude_home), repository_root)
 
 
 def run_copy(
@@ -3416,13 +4030,17 @@ def run_copy(
     commit: str,
     copy_arguments: Sequence[str],
     lock_descriptor: int | None,
+    record: Path | None,
 ) -> int:
     """The copy runs inside the lock the caller holds, if any, so a copy of an older commit, whose installer has no
-    lock, is kept apart too."""
+    lock, is kept apart too; an install forgets the installed commit only once the clone is ready, since an older
+    installer writes without forgetting it."""
     with tempfile.TemporaryDirectory(prefix=UPSTREAM_COPY_PREFIX) as directory:
         copy = Path(directory) / repository_root.name
 
         clone_commit(run, str(repository_root), commit, copy)
+        if record is not None:
+            remove_installed_record(record)
         return execute([sys.executable, "-I", str(copy / INSTALL_SCRIPT), *copy_arguments], lock_descriptor)
 
 
@@ -3450,6 +4068,519 @@ def run_codex_hook_removal(platform_paths: Platform, options: Options) -> int:
         installer.print_changes()
         installer.check_conflicts()
     return 0
+
+
+def run_unattended(repository_root: Path, platform_paths: Platform, run: Runner) -> int:
+    """The scheduled install's run; whatever happens, its last line is the one JSON result the job reads."""
+    result = install_unattended(repository_root, platform_paths, run)
+
+    sys.stdout.flush()
+    print(json.dumps(make_result_document(result), ensure_ascii=False))
+    return EXIT_BY_NOTICE[NOTICE_BY_OUTCOME[result.outcome]]
+
+
+def install_unattended(repository_root: Path, platform_paths: Platform, run: Runner) -> RunResult:
+    try:
+        with hold_install_lock(platform_paths.home, True) as lock_descriptor:
+            return UnattendedInstall(repository_root, platform_paths, run, lock_descriptor).run()
+    except InstallError as error:
+        return make_error_result(error)
+    except OSError as error:
+        return RunResult(
+            Outcome.NEEDS_PERSON,
+            f"The run stopped on an error from this computer ({error}), so a step it started may still be writing.",
+            writers_unknown=True,
+        )
+
+
+def make_error_result(error: InstallError) -> RunResult:
+    if error.exit_code == EXIT_INSTALL_LOCKED:
+        return RunResult(Outcome.LOCKED, str(error))
+    else:
+        return RunResult(Outcome.NEEDS_PERSON, f"Nothing more was done: {error}")
+
+
+class UnattendedInstall:
+    """One scheduled install inside the install lock: the installed commit P is checked first, and nothing is written
+    over a setup that does not match it; the tip X is previewed, installed, and checked; and a failure puts P back
+    unless a step that ran out of time may still be writing."""
+
+    def __init__(self, repository_root: Path, platform_paths: Platform, run: Runner, lock_descriptor: int | None):
+        self._repository = repository_root
+        self._platform = platform_paths
+        self._run = run
+        self._lock_descriptor = lock_descriptor
+        self._record_path = find_installed_record(platform_paths.home)
+
+    def run(self) -> RunResult:
+        record = read_installed_record(self._record_path)
+
+        if isinstance(record, InstalledRecord) and record.is_for(self._platform):
+            with tempfile.TemporaryDirectory(prefix=UPSTREAM_COPY_PREFIX) as directory:
+                return self._install_over(record.commit, Path(directory))
+        else:
+            problem = describe_record_problem(record, self._record_path, self._platform)
+
+            return RunResult(Outcome.NEEDS_PERSON, f"Nothing was installed: {problem}.")
+
+    def _install_over(self, previous: str, directory: Path) -> RunResult:
+        """Only code the default branch holds runs unattended, so P's installer runs only once the default branch is
+        known to hold P; a record naming anything else runs nothing."""
+        name, selected = read_default_branch(Deadline(self._run, CLONE_SECONDS).run, str(self._repository))
+
+        if is_ancestor(self._run, str(self._repository), previous, selected):
+            return self._install_over_merged(name, selected, previous, directory)
+        else:
+            return RunResult(
+                Outcome.NEEDS_PERSON,
+                f"Nothing was run or installed: {shorten_commit(previous)}, the installed commit, is not on {name} at {shorten_commit(selected)}, and only code the default branch holds runs unattended; install by hand with `install.py --from-upstream --apply`.",
+                selected,
+                previous,
+                previous,
+            )
+
+    def _install_over_merged(self, name: str, selected: str, previous: str, directory: Path) -> RunResult:
+        before = self._check_copy(previous, directory)
+        short = shorten_commit(previous)
+
+        if before.step.cut_off:
+            return self._report_cut_off(f"The check of {short}", before.step, selected, before)
+        elif before.verdict is CheckVerdict.PASSED and selected == previous:
+            return RunResult(
+                Outcome.UNCHANGED,
+                f"{name} is still at {short}, the installed commit, and this computer matches it.",
+                selected,
+                previous,
+                previous,
+                before,
+            )
+        elif before.verdict is CheckVerdict.PASSED:
+            return self._preview(selected, before, directory)
+        elif before.verdict is CheckVerdict.NOT_INSTALLED and selected == previous:
+            return RunResult(
+                Outcome.DRIFT,
+                f"This computer no longer matches {short}, the installed commit, and {name} has nothing newer; installing it again by hand puts the repository's files back: {join_lines(before.lines)}",
+                selected,
+                previous,
+                previous,
+                before,
+            )
+        else:
+            return RunResult(
+                Outcome.NEEDS_PERSON,
+                f"{shorten_commit(selected)} was not installed, since this computer does not match {short}, the installed commit ({before.verdict.value}), and installing over it could overwrite what was changed here by hand: {join_lines(before.lines)}",
+                selected,
+                previous,
+                previous,
+                before,
+            )
+
+    def _preview(self, selected: str, before: CopyCheck, directory: Path) -> RunResult:
+        preview = self._run_copy(selected, directory, [LEAVE_CHECKOUT_FLAG], PREVIEW_SECONDS)
+        short = shorten_commit(selected)
+
+        if preview.cut_off:
+            return self._report_cut_off(f"The preview of {short}", preview, selected, before)
+        elif preview.exit_code == 0:
+            return self._apply(selected, before, directory)
+        else:
+            return RunResult(
+                Outcome.NEEDS_PERSON,
+                f"The preview of {short} failed ({describe_step(preview)}), so nothing was installed.",
+                selected,
+                before.commit,
+                before.commit,
+                before,
+            )
+
+    def _apply(self, selected: str, before: CopyCheck, directory: Path) -> RunResult:
+        short = shorten_commit(selected)
+
+        remove_installed_record(self._record_path)
+        step = self._run_copy(selected, directory, [LEAVE_CHECKOUT_FLAG, APPLY_FLAG], COPY_INSTALL_SECONDS)
+        if step.cut_off:
+            return self._report_cut_off(f"Installing {short}", step, selected, before)
+        elif step.exit_code == 0:
+            return self._confirm(selected, before, directory)
+        else:
+            return self._put_back(selected, before, directory, f"installing {short} failed ({describe_step(step)})")
+
+    def _confirm(self, selected: str, before: CopyCheck, directory: Path) -> RunResult:
+        after = self._check_copy(selected, directory)
+        short = shorten_commit(selected)
+
+        if after.step.cut_off:
+            return self._report_cut_off(f"The check of {short}", after.step, selected, before)
+        elif after.verdict is CheckVerdict.PASSED and self._read_recorded_commit() == selected:
+            return self._report_installed(selected, before, after)
+        elif after.verdict is CheckVerdict.PASSED:
+            return self._put_back(selected, before, directory, f"installing {short} recorded no installed commit")
+        else:
+            return self._put_back(
+                selected,
+                before,
+                directory,
+                f"the check after installing {short} found {after.verdict.value}: {join_lines(after.lines)}",
+            )
+
+    def _put_back(self, selected: str, before: CopyCheck, directory: Path, reason: str) -> RunResult:
+        """Reached only after steps that each ended by themselves, so no writer of theirs is left to race it."""
+        previous = before.commit
+        short = shorten_commit(previous)
+
+        remove_installed_record(self._record_path)
+        step = self._run_copy(previous, directory, [LEAVE_CHECKOUT_FLAG, APPLY_FLAG], COPY_INSTALL_SECONDS)
+        if step.cut_off:
+            return self._report_cut_off(f"Putting {short} back", step, selected, before)
+        else:
+            return self._judge_put_back(selected, before, directory, reason, step)
+
+    def _judge_put_back(
+        self,
+        selected: str,
+        before: CopyCheck,
+        directory: Path,
+        reason: str,
+        step: StepResult,
+    ) -> RunResult:
+        """Put back means P checks out, P is recorded, and nothing only this computer has appeared, since P's installer
+        does not remove what the failed commit added."""
+        previous = before.commit
+        after = self._check_copy(previous, directory)
+        recorded = self._read_recorded_commit()
+        left_behind = sorted(after.local_only - before.local_only)
+        problems = describe_put_back_problems(step, after, recorded == previous, left_behind)
+
+        if problems:
+            return RunResult(
+                Outcome.ROLLBACK_INCOMPLETE,
+                f"{capitalize(reason)}; putting {shorten_commit(previous)} back did not finish cleanly: {join_lines(problems)}",
+                selected,
+                previous,
+                recorded,
+                after,
+                after.step.cut_off,
+            )
+        else:
+            return RunResult(
+                Outcome.ROLLED_BACK,
+                f"{capitalize(reason)}; {shorten_commit(previous)} was put back, and this computer matches it again.",
+                selected,
+                previous,
+                recorded,
+                after,
+            )
+
+    def _report_installed(self, selected: str, before: CopyCheck, after: CopyCheck) -> RunResult:
+        approved = read_approved_local_only(self._platform.home)
+        appeared = [line for line in sorted(after.local_only - before.local_only) if not is_approved(line, approved)]
+        installed = f"Installed {shorten_commit(selected)} over {shorten_commit(before.commit)}"
+
+        if appeared:
+            return RunResult(
+                Outcome.NEW_LOCAL_ONLY,
+                f"{installed}; settings only this computer has appeared: {join_lines(appeared)}. Bring them into the repository, list them as per-computer in install.py, or approve them with `auto-install.py approve <part of the line>`, which lists them in {find_approved_local_only(self._platform.home)}.",
+                selected,
+                before.commit,
+                selected,
+                after,
+            )
+        else:
+            return RunResult(Outcome.INSTALLED, f"{installed}.", selected, before.commit, selected, after)
+
+    def _report_cut_off(self, action: str, step: StepResult, selected: str, before: CopyCheck) -> RunResult:
+        """A step that did not end by itself may have stopped partway or left a writer, so nothing more is written."""
+        ended = "its processes ended" if step.group_empty else "some of its processes did not end"
+
+        return RunResult(
+            Outcome.CUT_OFF,
+            f"{action} {describe_ending(step)}, and {ended}; nothing more was written or put back, since a step cut off may have left files of two commits or a process still writing.",
+            selected,
+            before.commit,
+            self._read_recorded_commit(),
+            before,
+            True,
+        )
+
+    def _check_copy(self, commit: str, directory: Path) -> CopyCheck:
+        step = self._run_copy(commit, directory, [CHECK_JSON_FLAG, LEAVE_CHECKOUT_FLAG], COPY_CHECK_SECONDS)
+        entries = read_check_entries(step.output)
+
+        return CopyCheck(
+            commit,
+            datetime.datetime.now().astimezone().isoformat(timespec="seconds"),
+            judge_check(step, entries),
+            list_check_lines(entries),
+            frozenset(text for kind, text in entries or [] if kind == DifferenceKind.LOCAL_ONLY.value),
+            step,
+        )
+
+    def _run_copy(self, commit: str, directory: Path, arguments: Sequence[str], seconds: float) -> StepResult:
+        copy = self._prepare_copy(commit, directory)
+        step = run_step([sys.executable, "-I", str(copy / INSTALL_SCRIPT), *arguments], seconds, self._lock_descriptor)
+
+        print_step(commit, arguments, step)
+        return step
+
+    def _prepare_copy(self, commit: str, directory: Path) -> Path:
+        """One clone per commit, made the first time a step needs it."""
+        copy = directory / commit
+
+        if not copy.exists():
+            clone_commit(Deadline(self._run, CLONE_SECONDS).run, str(self._repository), commit, copy)
+        return copy
+
+    def _read_recorded_commit(self) -> str | None:
+        record = read_installed_record(self._record_path)
+
+        if isinstance(record, InstalledRecord) and record.is_for(self._platform):
+            return record.commit
+        else:
+            return None
+
+
+def describe_put_back_problems(
+    step: StepResult,
+    after: CopyCheck,
+    is_recorded: bool,
+    left_behind: Sequence[str],
+) -> list[str]:
+    problems = []
+
+    if step.exit_code != 0:
+        problems.append(f"its install failed ({describe_step(step)})")
+    if after.verdict is not CheckVerdict.PASSED:
+        problems.append(f"its check found {after.verdict.value}: {join_lines(after.lines)}")
+    if not is_recorded:
+        problems.append("it was not recorded as installed")
+    if left_behind:
+        problems.append(f"the failed commit left settings only this computer has: {join_lines(left_behind)}")
+    return problems
+
+
+def read_check_entries(output: str) -> list[tuple[str, str]] | None:
+    """The kind and text of each difference in a --check=json answer, its last line, or None when it is not one."""
+    lines = output.strip().splitlines()
+
+    try:
+        document = json.loads(lines[-1]) if lines else None
+    except ValueError:
+        return None
+    else:
+        return read_difference_entries(document)
+
+
+def read_difference_entries(document: object) -> list[tuple[str, str]] | None:
+    entries = document.get(DIFFERENCES_KEY) if isinstance(document, dict) else None
+
+    if isinstance(entries, list) and all(is_difference_entry(entry) for entry in entries):
+        return [(entry[KIND_KEY], entry[TEXT_KEY]) for entry in entries]
+    else:
+        return None
+
+
+def is_difference_entry(entry: object) -> bool:
+    return isinstance(entry, dict) and isinstance(entry.get(KIND_KEY), str) and isinstance(entry.get(TEXT_KEY), str)
+
+
+def judge_check(step: StepResult, entries: Sequence[tuple[str, str]] | None) -> CheckVerdict:
+    """A check that ran out of time, stopped with another exit code than its two answers, or named a kind this
+    installer does not know proves nothing, so none of those passes."""
+    kinds = {kind for kind, _ in entries or []}
+
+    if step.timed_out:
+        return CheckVerdict.TIMED_OUT
+    elif step.exit_code not in CHECK_EXIT_CODES:
+        return CheckVerdict.FAILED_EXIT
+    elif entries is None:
+        return CheckVerdict.NOT_READABLE
+    elif not kinds <= KNOWN_KINDS:
+        return CheckVerdict.UNKNOWN_KIND
+    elif kinds & FAILING_KINDS:
+        return CheckVerdict.NOT_INSTALLED
+    else:
+        return CheckVerdict.PASSED
+
+
+def list_check_lines(entries: Sequence[tuple[str, str]] | None) -> tuple[str, ...]:
+    """What the check found besides this computer's own settings, which have their own place in the result."""
+    lines = [f"{kind}: {text}" for kind, text in entries or [] if kind != DifferenceKind.LOCAL_ONLY.value]
+
+    return tuple(lines[:CHECK_LINES_KEPT])
+
+
+def run_step(arguments: Sequence[str], seconds: float, lock_descriptor: int | None) -> StepResult:
+    """Each step runs in a process group of its own, so one past its time is ended whole, grandchildren included, and
+    holds the install lock, so a writer it leaves behind keeps the next install waiting."""
+    process = subprocess.Popen(
+        list(arguments),
+        stdout=subprocess.PIPE,
+        stderr=subprocess.STDOUT,
+        text=True,
+        encoding="utf-8",
+        errors="replace",
+        start_new_session=True,
+        **make_lock_handoff(lock_descriptor),
+    )
+
+    try:
+        output, _ = process.communicate(timeout=seconds)
+    except subprocess.TimeoutExpired:
+        is_empty = end_process_group(process, END_GRACE_SECONDS)
+
+        return StepResult(None, True, read_remaining_output(process), is_empty, True)
+    else:
+        return finish_step(process, output)
+
+
+def finish_step(process: subprocess.Popen[str], output: str) -> StepResult:
+    """A step a signal ended, or one whose group outlived it, may have stopped partway or left a writer, so what is
+    left of its group is ended and the step counts as cut off."""
+    if process.returncode < 0 or is_group_alive(process):
+        is_empty = end_process_group(process, END_GRACE_SECONDS)
+
+        return StepResult(process.returncode, False, output, is_empty, True)
+    else:
+        return StepResult(process.returncode, False, output)
+
+
+def end_process_group(process: subprocess.Popen[str], grace_seconds: float) -> bool:
+    """Ask the whole group to stop, then kill what is left of it even when the direct child ended at once, since a
+    grandchild that ignores the request may still be writing. True only when the group is seen empty afterwards; a
+    descendant that left the group is never seen here, which the install lock and the job's process scan cover."""
+    deadline = time.monotonic() + grace_seconds
+
+    signal_group(process.pid, signal.SIGTERM)
+    while is_group_alive(process) and time.monotonic() < deadline:
+        time.sleep(GROUP_POLL_SECONDS)
+    signal_group(process.pid, signal.SIGKILL)
+    return wait_for_empty_group(process, time.monotonic() + REAP_SECONDS)
+
+
+def wait_for_empty_group(process: subprocess.Popen[str], deadline: float) -> bool:
+    """A killed grandchild stays a member until whoever adopted it reaps it, so emptiness is polled, not assumed."""
+    while is_group_alive(process) and time.monotonic() < deadline:
+        time.sleep(GROUP_POLL_SECONDS)
+    return not is_group_alive(process)
+
+
+def signal_group(group: int, signal_number: int) -> None:
+    """macOS answers EPERM rather than ESRCH for a group whose members have all ended but are not yet reaped (seen
+    2026-12-17 on Python 3.9 and 3.12), so neither means a member is left to signal."""
+    with suppress(ProcessLookupError, PermissionError):
+        os.killpg(group, signal_number)
+
+
+def is_group_alive(process: subprocess.Popen[str]) -> bool:
+    """Reaping the direct child first keeps its zombie from counting as a live member of the group. macOS answers EPERM
+    while ended members, such as a grandchild the system has not reaped yet, are left; the direct child may also have
+    ended between the reap and the question, so the question is asked once more after reaping again, and EPERM then
+    counts as alive and the caller keeps polling until they are gone."""
+    process.poll()
+    try:
+        os.killpg(process.pid, 0)
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        process.poll()
+        return is_group_signalable(process.pid)
+    else:
+        return True
+
+
+def is_group_signalable(group: int) -> bool:
+    try:
+        os.killpg(group, 0)
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True
+    else:
+        return True
+
+
+def read_remaining_output(process: subprocess.Popen[str]) -> str:
+    """A process that left the group may hold the output pipe open, so the rest is read only for a moment."""
+    try:
+        output, _ = process.communicate(timeout=REAP_SECONDS)
+    except subprocess.TimeoutExpired:
+        return ""
+    else:
+        return output
+
+
+def describe_step(step: StepResult) -> str:
+    """The last line, where the installer says why it stopped; the step's other lines are in the run's output."""
+    lines = step.output.strip().splitlines()
+
+    return f"{describe_ending(step)}: {lines[-1].strip()}" if lines else describe_ending(step)
+
+
+def describe_ending(step: StepResult) -> str:
+    if step.timed_out:
+        return "ran out of time"
+    elif step.exit_code is not None and step.exit_code < 0:
+        return f"was ended by signal {-step.exit_code}"
+    elif step.cut_off:
+        return f"ended with exit code {step.exit_code} while processes it started were still running"
+    else:
+        return f"exit code {step.exit_code}"
+
+
+def print_step(commit: str, arguments: Sequence[str], step: StepResult) -> None:
+    """The job keeps the end of a run's output, so each step's last lines stay with it for a person to read."""
+    print(f"== install.py {' '.join(arguments)} at {shorten_commit(commit)}: {describe_ending(step)}")
+    for line in step.output.strip().splitlines()[-STEP_OUTPUT_LINES:]:
+        print(f"   {line}")
+    sys.stdout.flush()
+
+
+def find_approved_local_only(home: Path) -> Path:
+    return home / STATE_DIRECTORY / AUTO_INSTALL_DIRECTORY / APPROVED_LOCAL_ONLY_FILE
+
+
+def read_approved_local_only(home: Path) -> list[str]:
+    """Parts of a line that, found in a local-only line, mark it approved, one per line; # starts a comment line, after
+    any spaces before it (review of the code r3, 2026-12-07)."""
+    text = read_text_if_exists(find_approved_local_only(home)) or ""
+    parts = [line.strip() for line in text.splitlines()]
+
+    return [part for part in parts if part and not part.startswith(IGNORE_COMMENT_MARK)]
+
+
+def is_approved(line: str, approved: Sequence[str]) -> bool:
+    return any(part in line for part in approved)
+
+
+def join_lines(lines: Sequence[str]) -> str:
+    return "; ".join(lines) if lines else "nothing more was said"
+
+
+def capitalize(text: str) -> str:
+    return text[:1].upper() + text[1:]
+
+
+def make_result_document(result: RunResult) -> dict[str, Any]:
+    return {
+        RESULT_FORMAT_KEY: RESULT_FORMAT,
+        RESULT_OUTCOME_KEY: result.outcome.value,
+        RESULT_NOTICE_KEY: NOTICE_BY_OUTCOME[result.outcome].value,
+        RESULT_WRITERS_UNKNOWN_KEY: result.writers_unknown,
+        TEXT_KEY: result.text,
+        RESULT_SELECTED_KEY: result.selected,
+        RESULT_PREVIOUS_KEY: result.previous,
+        RESULT_INSTALLED_KEY: result.installed,
+        RESULT_CHECK_KEY: None if result.check is None else make_check_document(result.check),
+    }
+
+
+def make_check_document(check: CopyCheck) -> dict[str, Any]:
+    return {
+        RECORD_COMMIT_KEY: check.commit,
+        CHECKED_AT_KEY: check.checked_at,
+        VERDICT_KEY: check.verdict.value,
+        LINES_KEY: list(check.lines),
+    }
 
 
 def hold_install_lock(
@@ -3488,7 +4619,127 @@ def hold_lock_file(path: Path, wait_seconds: float) -> Iterator[int]:
     else:
         with open_lock_file(path) as handle:
             wait_for_lock(handle.fileno(), path, wait_seconds)
+            with name_lock_descriptor(INSTALL_LOCK_VARIABLE, str(handle.fileno())):
+                yield handle.fileno()
+
+
+@contextmanager
+def name_lock_descriptor(variable: str, name: str) -> Iterator[None]:
+    """Name a held lock in the variable while this run holds it, so run_command hands it to each command."""
+    previous = os.environ.get(variable)
+
+    os.environ[variable] = name
+    try:
+        yield
+    finally:
+        if previous is None:
+            os.environ.pop(variable, None)
+        else:
+            os.environ[variable] = previous
+
+
+@contextmanager
+def take_install_lock_now(home: Path) -> Iterator[int | None]:
+    """--check runs only while no install does, without waiting, since a session start would rather skip one check than
+    wait for an install; it opens the lock file only to read, and a missing one means no install ever held it. The lock
+    is named for run_command, so a command it starts, such as the catch-up's fast-forward, keeps it held after this run
+    is killed."""
+    path = home / STATE_DIRECTORY / INSTALL_LOCK_FILE
+    inherited = None if sys.platform == "win32" else read_inherited_lock(path)
+
+    if sys.platform == "win32":
+        yield None
+    elif inherited is not None:
+        take_lock_without_waiting(inherited, path)
+        yield inherited
+    else:
+        with open_lock_file_to_read(path) as descriptor:
+            yield from hold_read_lock(descriptor, path)
+
+
+def hold_read_lock(descriptor: int | None, path: Path) -> Iterator[int | None]:
+    if descriptor is None:
+        yield None
+    else:
+        take_lock_without_waiting(descriptor, path)
+        with name_lock_descriptor(INSTALL_LOCK_VARIABLE, str(descriptor)):
+            yield descriptor
+
+
+@contextmanager
+def open_lock_file_to_read(path: Path) -> Iterator[int | None]:
+    handle = open_existing_lock_file(path)
+
+    if handle is None:
+        yield None
+    else:
+        with handle:
             yield handle.fileno()
+
+
+def open_existing_lock_file(path: Path) -> TextIO | None:
+    try:
+        return open(path, encoding="utf-8")
+    except FileNotFoundError:
+        return None
+    except OSError as error:
+        raise InstallError(EXIT_COMMAND_FAILED, INSTALL_LOCK_FAILED_MESSAGE.format(path=path, error=error)) from error
+
+
+def take_lock_without_waiting(descriptor: int, path: Path) -> None:
+    if not take_lock_if_free(descriptor, path):
+        raise InstallError(EXIT_INSTALL_LOCKED, INSTALL_RUNNING_MESSAGE.format(path=path))
+
+
+class IntegrationLockBusy(Exception):
+    """A merge or commit in the checkout held the merge tools' lock for longer than this run would wait."""
+
+
+@contextmanager
+def hold_integration_lock(run: Runner, checkout: Path, wait_seconds: float) -> Iterator[None]:
+    """The lock the merge and commit tools hold while they move a checkout's branch (integration_lock.py), in that
+    checkout's Git folder, which for the original checkout is the common one pr-merge.py locks, so an install, a merge,
+    and a commit never move it at once; Windows has no such lock here. It is named for run_command, so the fast-forward
+    keeps it held until Git ends, even when this run is killed first."""
+    if sys.platform == "win32":
+        yield
+    else:
+        path = find_git_directory(run, checkout) / INTEGRATION_LOCK_FILE
+
+        with open_integration_lock(path) as handle:
+            wait_for_integration_lock(handle.fileno(), path, time.monotonic() + wait_seconds)
+            with name_lock_descriptor(INTEGRATION_LOCK_VARIABLE, name_open_file(handle.fileno())):
+                yield
+
+
+def find_git_directory(run: Runner, checkout: Path) -> Path:
+    result = run(["git", "-C", str(checkout), "rev-parse", "--path-format=absolute", "--git-dir"])
+
+    if result.returncode == 0 and result.stdout.strip():
+        return Path(result.stdout.strip())
+    else:
+        raise IntegrationLockBusy(f"Git could not name its Git folder ({describe_git_failure(result)})")
+
+
+def open_integration_lock(path: Path) -> TextIO:
+    try:
+        return open(path, "a", encoding="utf-8")
+    except OSError as error:
+        raise IntegrationLockBusy(f"its merge lock {path} could not be opened ({error})") from error
+
+
+def wait_for_integration_lock(descriptor: int, path: Path, deadline: float) -> None:
+    try:
+        while not take_lock_if_free(descriptor, path):
+            check_integration_wait_left(deadline)
+            time.sleep(INTEGRATION_LOCK_POLL_SECONDS)
+    except InstallError as error:
+        raise IntegrationLockBusy(str(error)) from error
+
+
+def check_integration_wait_left(deadline: float) -> None:
+    if time.monotonic() > deadline:
+        raise IntegrationLockBusy("a merge or commit in it was still running")
 
 
 def open_lock_file(path: Path) -> TextIO:
@@ -3543,18 +4794,74 @@ def check_lock_wait_left(deadline: float, path: Path, wait_seconds: float) -> No
 
 
 def run_check(platform_paths: Platform, options: Options) -> int:
-    check_registered_entries(REPOSITORY_ROOT)
-    checkout = find_checkout_differences(run_command, REPOSITORY_ROOT, time.time())
+    with take_install_lock_now(platform_paths.home) as lock_descriptor:
+        check_registered_entries(REPOSITORY_ROOT)
+        move = catch_up_checkout(run_command, REPOSITORY_ROOT, platform_paths) if options.catch_up_checkout else None
+
+        if move is not None and move.state is CheckoutState.CAUGHT_UP:
+            return check_with_moved_code(move, options, lock_descriptor)
+        else:
+            return check_here(platform_paths, options, move)
+
+
+def check_here(platform_paths: Platform, options: Options, move: CheckoutMove | None) -> int:
+    checkout = [] if options.leave_checkout else find_checkout_differences(run_command, REPOSITORY_ROOT, time.time())
     installer = Installer(platform_paths, options, run_command, shutil.which)
     differences = [*checkout, *list_installer_differences(installer.check())]
 
     if options.json_output:
-        print_check_json(differences)
+        print_check_json(differences, move)
     else:
+        print_checkout_move(move)
         print_check_report(group_differences(differences))
         print_check_notes(installer.list_instruction_file_notes())
         print_hook_coverage([(summary, []) for summary, _ in installer.list_hook_coverage()])
     return EXIT_DIFFERENCES_FOUND if differences else 0
+
+
+def check_with_moved_code(move: CheckoutMove, options: Options, lock_descriptor: int | None) -> int:
+    """The checkout now holds newer code than this run loaded, so the checkout's own install.py checks it, inside the
+    install lock this run holds and within CHECK_AFTER_CATCH_UP_SECONDS, rather than this run's older code comparing
+    the newer files."""
+    output_flag = CHECK_JSON_FLAG if options.json_output else CHECK_FLAG
+    arguments = [sys.executable, "-I", "-X", "utf8", str(REPOSITORY_ROOT / INSTALL_SCRIPT), output_flag]
+    step = run_step(arguments, CHECK_AFTER_CATCH_UP_SECONDS, lock_descriptor)
+
+    if options.json_output:
+        print_moved_check_json(step.output, move)
+    else:
+        print_checkout_move(move)
+        print(step.output, end="")
+    return judge_moved_check(step)
+
+
+def print_moved_check_json(output: str, move: CheckoutMove) -> None:
+    """The newer check's answer, its last line, with the catch-up added; any other answer is passed on as it is."""
+    lines = output.rstrip("\n").splitlines()
+    document = read_json_line(lines[-1]) if lines else None
+
+    if isinstance(document, dict):
+        document[CHECKOUT_KEY] = {STATE_KEY: move.state.value, TEXT_KEY: move.text}
+        print("\n".join([*lines[:-1], json.dumps(document, ensure_ascii=False)]))
+    else:
+        print(output, end="")
+
+
+def read_json_line(line: str) -> object:
+    try:
+        return json.loads(line)
+    except ValueError:
+        return None
+
+
+def judge_moved_check(step: StepResult) -> int:
+    if step.cut_off:
+        print(f"The check by the moved checkout's install.py {describe_ending(step)}.", file=sys.stderr)
+        return EXIT_COMMAND_FAILED
+    elif step.exit_code is None:
+        return EXIT_COMMAND_FAILED
+    else:
+        return step.exit_code
 
 
 def list_installer_differences(sections: Mapping[str, Sequence[str]]) -> List[Difference]:
@@ -3569,10 +4876,19 @@ def group_differences(differences: Sequence[Difference]) -> Dict[str, List[str]]
     return sections
 
 
-def print_check_json(differences: Sequence[Difference]) -> None:
+def print_check_json(differences: Sequence[Difference], move: CheckoutMove | None = None) -> None:
     entries = [{KIND_KEY: difference.kind.value, TEXT_KEY: difference.text} for difference in differences]
+    document: dict[str, Any] = {DIFFERENCES_KEY: entries}
 
-    print(json.dumps({DIFFERENCES_KEY: entries}, ensure_ascii=False))
+    if move is not None:
+        document[CHECKOUT_KEY] = {STATE_KEY: move.state.value, TEXT_KEY: move.text}
+    print(json.dumps(document, ensure_ascii=False))
+
+
+def print_checkout_move(move: CheckoutMove | None) -> None:
+    """Said only when the checkout was moved or left, since one already at the installed commit needs no line."""
+    if move is not None and move.state is not CheckoutState.CURRENT:
+        print(f"{CATCH_UP_HEADING} ({move.state.value}): {move.text}")
 
 
 def print_check_report(sections: Mapping[str, Sequence[str]]) -> None:
@@ -3601,6 +4917,8 @@ def main(arguments: Sequence[str]) -> int:
         clear_local_git_environment(run_command, shutil.which)
         if options.check:
             return run_check(platform_paths, options)
+        elif options.unattended:
+            return run_unattended(REPOSITORY_ROOT, platform_paths, run_command)
         elif options.from_upstream:
             return run_from_upstream(REPOSITORY_ROOT, platform_paths, options, run_command, execute_command)
         elif options.remove_codex_hooks:

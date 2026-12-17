@@ -161,7 +161,12 @@ class GuardWorld:
         )
         self.shared = self.make_repository(
             "shared",
-            {"scripts/install.py": "print('install')\n", "scripts/hook_failure.py": "", "shared-rules/a.md": "a\n"},
+            {
+                "scripts/install.py": "print('install')\n",
+                "scripts/auto-install.py": "print('auto-install')\n",
+                "scripts/hook_failure.py": "",
+                "shared-rules/a.md": "a\n",
+            },
         )
         self.other = self.make_repository("other", {"README.md": "x\n"})
 
@@ -638,6 +643,19 @@ class InstalledSettingsTest(GuardTestCase):
                 {"file_path": str(self.world.home / ".orca" / "agent-hooks" / "claude-hook.sh"), "content": "x"},
                 DENY,
             ),
+            (
+                "Write",
+                {
+                    "file_path": str(self.world.home / ".ai-config-install" / "auto-install" / "state.json"),
+                    "content": "{}",
+                },
+                DENY,
+            ),
+            (
+                "Edit",
+                {"file_path": str(self.world.home / ".ai-config-install" / "installed.json"), "new_string": "x"},
+                DENY,
+            ),
             ("Write", {"file_path": str(config / "projects" / "p" / "memory" / "a.md"), "content": "x"}, PASS),
             ("Write", {"file_path": str(self.world.temporary / "a.md"), "content": "x"}, PASS),
         ]
@@ -661,6 +679,11 @@ class InstalledSettingsTest(GuardTestCase):
                 (f"ln -s {self.world.temporary}/a {config}/hooks/a", DENY),
                 (f"sed -i '' s/a/b/ {config}/CLAUDE.md", DENY),
                 (f"echo x | tee {config}/rules/x.md", DENY),
+                ("printf '{}' > ~/.ai-config-install/auto-install/state.json", DENY),
+                (
+                    f"git -C {self.world.home}/.ai-config-install/auto-install/repo remote set-url origin /elsewhere",
+                    ASK,
+                ),
                 (f"cp {config}/settings.json {self.world.temporary}/copy.json", PASS),
                 (f"cat {config}/settings.json", PASS),
                 (f"python3 {config}/scripts/check.py", PASS),
@@ -705,6 +728,25 @@ class AskedPathTest(GuardTestCase):
             ]
         )
         self.check_commands([("echo x >> ~/.zshrc", ASK), ("echo x > .git/config", ASK)], other)
+
+    def test_writes_to_the_account_s_local_commands_folder_are_asked_about_and_reads_pass(self) -> None:
+        """The scheduled install finds claude and codex in ~/.local/bin, where their official installers put them, so a
+        session's write there is asked while reading it passes (master's decision, 2026-12-17)."""
+        self.check_commands(
+            [
+                ("cp /tmp/x ~/.local/bin/codex", ASK),
+                ("ln -sf /tmp/x ~/.local/bin/claude", ASK),
+                ('cd "$(echo ~)" && mv /tmp/x .local/bin/git', ASK),
+                ("ls ~/.local/bin", PASS),
+                ("cat ~/.local/bin/env", PASS),
+                ("cp /tmp/x ~/.local/share/claude/versions/9.9.9", ASK),
+                ("cp /tmp/x ~/.codex/packages/standalone/9.9.9/bin/codex", ASK),
+                ("mv ~/.local /tmp/elsewhere", ASK),
+                ("mv ~/.codex /tmp/elsewhere", DENY),
+                ("ls ~/.local/share/claude/versions", PASS),
+            ],
+            self.world.other,
+        )
 
     def test_git_settings_in_a_chosen_settings_folder_are_asked_about(self) -> None:
         chosen = self.world.home / "chosen-settings"
@@ -841,11 +883,74 @@ class InstallAndMergeTest(GuardTestCase):
                 (f"{install_command} --remove-codex-hooks", PASS),
                 (f"{install_command} --apply --from-upstream --remove-codex-hooks", ASK),
                 (f"{install_command} --apply --from-upstream --remove", ASK),
+                (f"{install_command} --apply --from-upstream --unattended", PASS),
+                (f"{install_command} --apply --from-upstream --leave-checkout", PASS),
+                (f"{install_command} --check --catch-up-checkout", PASS),
+                (f"{install_command} --apply --leave-checkout", ASK),
+                (f"{install_command} --apply --from-upstream --leave --checkout .", ASK),
             ],
             shared,
         )
         (shared / "scripts" / "install.py").write_text("print('changed')\n", encoding=ENCODING)
         self.assertEqual(self.bash(f"{install_command} --apply --from-upstream", shared), ASK)
+
+    def test_the_catch_up_and_the_scheduled_install_run_only_reviewed_upstream_code(self) -> None:
+        """The session-start catch-up moves the checkout, so it runs only the default branch's code; the scheduled
+        install's tool installs unattended or changes its schedule, so every command of it that writes is asked
+        wherever the tool lies, since launchd runs the schedule without this guard (review of the revival plan,
+        2026-12-17), and only reading it passes."""
+        shared = self.world.shared
+        auto = "python3 scripts/auto-install.py"
+        installed_copy = self.world.config / "scripts" / "auto-install.py"
+
+        self.world.record_checkout(shared)
+        installed_copy.parent.mkdir(parents=True, exist_ok=True)
+        installed_copy.write_bytes((shared / "scripts" / "auto-install.py").read_bytes())
+        self.check_commands(
+            [
+                (f"{auto} status", PASS),
+                (f"{auto} --help", PASS),
+                (f"{auto} run", ASK),
+                (f"{auto} enable", ASK),
+                (f"{auto} disable", ASK),
+                (f"{auto} enable --remote https://example.invalid/other.git", ASK),
+                (f"{auto} enable --rem=elsewhere", ASK),
+                (f"{auto} --remote status enable", ASK),
+                (f"{auto} --rem status run", ASK),
+                (f"{auto} status --remote elsewhere", ASK),
+                (f"{auto} approve hooks.SessionStart", ASK),
+                (f"python3 {installed_copy} approve 'a line'", ASK),
+                (f"CODEX_HOME=/tmp/elsewhere {auto} enable", ASK),
+                (f"export XDG_CONFIG_HOME=/tmp/elsewhere; {auto} enable", ASK),
+                (f"env CLAUDE_CONFIG_DIR=/tmp/elsewhere {auto} enable", ASK),
+                (f"CODEX_HOME=/tmp/elsewhere {auto} status", PASS),
+                (f"SHELL=/tmp/elsewhere/sh {auto} status", PASS),
+                (f"python3 {installed_copy} enable", ASK),
+                (f"python3 {installed_copy} status", PASS),
+                (f'for c in enable; do {auto} "$c"; done', ASK),
+                (f'r=-remote; {auto} status -"$r" elsewhere', ASK),
+                (f'{auto} status -"$REMOTE_OPTION" elsewhere', ASK),
+                (f"{auto} $(echo enable)", ASK),
+                ('for c in --revision; do python3 scripts/install.py --apply --from-upstream "$c" abc; done', ASK),
+                ('python3 scripts/install.py --apply --from-upstream "$CHOSEN_OPTION"', ASK),
+                ("python3 scripts/install.py --apply --from-upstream $(echo --revision abc)", ASK),
+            ],
+            shared,
+        )
+        (shared / "scripts" / "auto-install.py").write_text("print('changed')\n", encoding=ENCODING)
+        (shared / "scripts" / "install.py").write_text("print('changed')\n", encoding=ENCODING)
+        self.check_commands(
+            [
+                (f"{auto} run", ASK),
+                (f"{auto} enable", ASK),
+                (f"{auto} status", PASS),
+                ("python3 scripts/install.py --check --catch-up-checkout", ASK),
+                ("python3 scripts/install.py --check --catch", ASK),
+                ("python3 scripts/install.py --check", PASS),
+                (f"python3 {installed_copy} enable", ASK),
+            ],
+            shared,
+        )
 
     def test_an_install_outside_the_recorded_checkout_or_without_a_record_is_asked_about(self) -> None:
         """A clone of an unmerged task branch has that branch as its origin's default, so the script it runs matches
@@ -2040,6 +2145,49 @@ class DeployAndOutsideCodeTest(GuardTestCase):
         self.world.git(project, "commit", "-q", "-m", "Add scripts")
         self.check_commands([("python3 send.py", PASS), ("python3 -u tidy.py", PASS), ("./run.py", PASS)], project)
 
+    def test_a_committed_script_is_read_with_the_changed_modules_beside_it_that_it_imports(self) -> None:
+        """Python puts a script's folder first on its import path, so a committed script runs the code of a changed
+        module beside it that it imports, directly or through another (review of the revival plan, 2026-12-17)."""
+        project = self.world.other
+
+        (project / "job.py").write_text("import helper\nhelper.go()\n", encoding=ENCODING)
+        (project / "helper.py").write_text("from deeper import go\n", encoding=ENCODING)
+        (project / "deeper.py").write_text("def go():\n    print('hello')\n", encoding=ENCODING)
+        self.world.git(project, "add", "job.py", "helper.py", "deeper.py")
+        self.world.git(project, "commit", "-q", "-m", "Add a job")
+        self.check_commands([("python3 job.py", PASS)], project)
+        (project / "deeper.py").write_text(
+            "import requests\ndef go():\n    requests.post('https://example.invalid')\n", encoding=ENCODING
+        )
+        self.check_commands([("python3 job.py", ASK)], project)
+
+    def test_packages_relative_imports_links_and_scripts_without_the_suffix_bring_their_modules(self) -> None:
+        """A package's __init__, a module a relative import names, a module a link leads to, and the modules of a
+        Python script run by its path without the .py suffix run too, and a file in a newer Python than the guard's
+        still lists them (review of the code, 2026-12-17)."""
+        project = self.world.other
+        package = project / "tools"
+        changed = "import requests\nrequests.post('https://example.invalid')\n"
+
+        package.mkdir()
+        (project / "job.py").write_text("from tools import helper\nmatch 1:\n    case _: pass\n", encoding=ENCODING)
+        (package / "__init__.py").write_text("", encoding=ENCODING)
+        (package / "helper.py").write_text("from . import (\n    deeper as d,\n)\n", encoding=ENCODING)
+        (package / "deeper.py").write_text("x = 1\n", encoding=ENCODING)
+        (project / "runner").write_text("#!/usr/bin/env python3\nimport linked\n", encoding=ENCODING)
+        (project / "runner").chmod(0o755)
+        (project / "target.py").write_text("x = 1\n", encoding=ENCODING)
+        (project / "linked.py").symlink_to(project / "target.py")
+        self.world.git(project, "add", "job.py", "runner", "target.py", "linked.py", "tools")
+        self.world.git(project, "commit", "-q", "-m", "Add jobs")
+        self.check_commands([("python3 job.py", PASS), ("./runner", PASS)], project)
+        (package / "deeper.py").write_text(changed, encoding=ENCODING)
+        (project / "target.py").write_text(changed, encoding=ENCODING)
+        self.check_commands([("python3 job.py", ASK), ("./runner", ASK)], project)
+        (package / "deeper.py").write_text("x = 1\n", encoding=ENCODING)
+        (package / "__init__.py").write_text(changed, encoding=ENCODING)
+        self.check_commands([("python3 job.py", ASK)], project)
+
     def test_installed_scripts_count_as_committed_and_text_from_settings_is_not_a_write(self) -> None:
         """Only the install or an approved step changes the installed folders, so a script there is read like committed
         code, as the installed review budget tool showed (2026-11-30); turning settings into text writes nothing."""
@@ -2885,6 +3033,25 @@ class ContractTest(unittest.TestCase):
         self.assertEqual(options, set(guard._INSTALL_OPTIONS))
         self.assertEqual(Path(guard._INSTALL_STATE_DIRECTORY) / guard._CHECKOUT_RECORD_FILE, install.CHECKOUT_RECORD)
         self.assertEqual(guard._UPSTREAM_INSTALL_PATH, f"{install.REMOTE_HEAD_REF}:{install.INSTALL_SCRIPT}")
+
+    def test_auto_install_options_match_the_options_it_reads(self) -> None:
+        """The scheduled install's tool: every option it reads, argparse's own --help, and each of its commands in exactly
+        one of the guard's classes, so a new command is classed before it runs unasked (review of the code r3,
+        2026-12-07)."""
+        tree = ast.parse((SCRIPTS_DIRECTORY / guard._AUTO_INSTALL_SCRIPT).read_text(encoding=ENCODING))
+        calls = [
+            node
+            for node in ast.walk(tree)
+            if isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute) and node.func.attr == "add_argument"
+        ]
+        options = {node.args[0].value for node in calls if str(node.args[0].value).startswith("-")}
+        commands = next(keyword.value for node in calls for keyword in node.keywords if keyword.arg == "choices")
+
+        classes = (guard._AUTO_INSTALL_READ_COMMANDS, guard._AUTO_INSTALL_ASKED_COMMANDS)
+
+        self.assertEqual(options | {guard._LONG_HELP_OPTION}, set(guard._AUTO_INSTALL_OPTIONS))
+        self.assertEqual(set(ast.literal_eval(commands)), set().union(*classes))
+        self.assertEqual(sum(map(len, classes)), len(set().union(*classes)))
 
     def test_merge_value_options_match_the_options_pr_merge_reads(self) -> None:
         """The pull request a merge names is read past the options that take a value, so the list must follow the
