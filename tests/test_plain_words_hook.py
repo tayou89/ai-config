@@ -270,6 +270,26 @@ class PlainWordsHookTest(unittest.TestCase):
 
         self.assertNotIn("비밀 읽기 장치", self._run_stop(FAILED_CLOSING, transcript)["reason"])
 
+    def test_program_notice_opens_a_turn_but_is_not_the_users_words(self) -> None:
+        searched = _assistant("", [_tool_use("Bash", {"command": "python3 scripts/past-answers.py find 규칙"})])
+        notified = self._write_transcript(
+            [
+                _user("고쳐 줘"),
+                searched,
+                _user("You have 1 orchestration message. Run `orca orchestration check --terminal term_1a2b`."),
+            ]
+        )
+        briefed = self._write_transcript(
+            [
+                _user(
+                    '<pasted_content id="63be">\n[STARTED BY SESSION s-1]\n비밀 읽기 장치를 고쳐\n</pasted_content id="63be">'
+                )
+            ]
+        )
+
+        self.assertEqual(self._run_stop(FAILED_CLOSING, notified)["decision"], "block")
+        self.assertIn("비밀 읽기 장치", self._run_stop(FAILED_CLOSING, briefed)["reason"])
+
     def test_masks_secrets_in_names(self) -> None:
         fake_token = "ghp" + "_" + "A" * 24
         transcript = self._write_transcript([_user("고쳐 줘"), _assistant(f"`{fake_token}` 값을 바꿨습니다.")])
