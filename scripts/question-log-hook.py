@@ -10,7 +10,9 @@ recorded decision matches a question dialog or next-step box, this hook denies
 it once with that decision; the same question asked again in the session goes
 through. It records each question once it was shown (after a dialog with its
 answer, after a box, at the end of a closing message that asks) and the next
-human input, and attaches matching leads when the user writes. Leads that are
+human input, and attaches matching leads when the user writes; a notice another
+program types, such as an Orca message alert, and a pasted started brief are
+not the user's writing. Leads that are
 not recorded decisions never stop anything, and an error here never does.
 """
 
