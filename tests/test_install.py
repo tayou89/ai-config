@@ -23,8 +23,8 @@ import subprocess
 import sys
 import tempfile
 import unittest
-from collections.abc import Callable
-from contextlib import redirect_stderr, redirect_stdout
+from collections.abc import Callable, Iterator
+from contextlib import contextmanager, redirect_stderr, redirect_stdout
 from pathlib import Path, PurePosixPath, PureWindowsPath
 from typing import Any, List, Sequence
 from unittest import mock
@@ -3104,28 +3104,85 @@ class ReviewedSourceTest(CheckoutRepositoriesTestCase):
             install.check_repository_clean(run, self._checkout)
         self.assertEqual(raised.exception.exit_code, install.EXIT_DIRTY_REPOSITORY)
 
-    def test_only_an_apply_without_allow_dirty_checks_the_source(self):
-        self._make_task_branch()
+    def test_a_checkout_installs_its_commit_from_a_clone_unless_told_otherwise(self) -> None:
+        """Files only on disk, ignored by Git or hidden from it, passed the clean check and were installed (review,
+        2026-12-17), so a checkout installs its commit from a clone; a copy, or --allow-dirty on purpose, installs
+        where it runs."""
         platform = make_test_platform(self._root)
+        copy = self._copy(self._read_head(self._checkout))
         cases = (
-            (install.Options(apply=True, prune=False, allow_dirty=False, first_merge=""), True),
-            (install.Options(apply=True, prune=False, allow_dirty=True, first_merge=""), False),
-            (install.Options(apply=False, prune=False, allow_dirty=False, first_merge=""), False),
+            (self._checkout, install.Options(apply=True, prune=False, allow_dirty=False, first_merge=""), True),
+            (self._checkout, install.Options(apply=False, prune=False, allow_dirty=False, first_merge=""), True),
+            (self._checkout, install.Options(apply=True, prune=False, allow_dirty=True, first_merge=""), False),
+            (copy, install.Options(apply=True, prune=False, allow_dirty=False, first_merge=""), False),
         )
 
-        for options, stops in cases:
+        for repository, options, clones in cases:
             with (
-                self.subTest(apply=options.apply, allow_dirty=options.allow_dirty),
-                mock.patch.object(install, "REPOSITORY_ROOT", self._checkout),
-                mock.patch.object(install, "check_registered_entries"),
-                mock.patch.object(install, "check_hook_commands"),
-                mock.patch.object(install, "Installer") as installer,
+                self.subTest(repository=repository.name, apply=options.apply, allow_dirty=options.allow_dirty),
+                self._patch_install_run(repository) as (installer, commit_copy),
             ):
-                if stops:
-                    self.assertRaises(install.InstallError, install.run_install, platform, options)
-                else:
-                    self.assertEqual(install.run_install(platform, options), 0)
-                self.assertEqual(installer.called, not stops)
+                self.assertEqual(install.run_install(platform, options), 0)
+                self.assertEqual(commit_copy.called, clones)
+                self.assertEqual(installer.called, not clones)
+
+    def test_a_task_branch_installs_nothing(self) -> None:
+        platform = make_test_platform(self._root)
+        options = install.Options(apply=True, prune=False, allow_dirty=False, first_merge="")
+
+        self._make_task_branch()
+        with self._patch_install_run(self._checkout) as (installer, commit_copy):
+            self.assertRaises(install.InstallError, install.run_install, platform, options)
+        installer.assert_not_called()
+        commit_copy.assert_not_called()
+
+    def test_a_hand_apply_stops_before_cloning_without_the_recorded_default_branch(self) -> None:
+        """The copy reads the recorded default branch, so a checkout that passed by asking origin had its installed
+        record forgotten before the copy stopped (review of the plan, 2026-12-17)."""
+        self._git(self._checkout, "config", "remote.origin.followRemoteHEAD", "never")
+        self._git(self._checkout, "remote", "set-head", "origin", "--delete")
+        self._assert_hand_apply_stops_before_cloning(HEAD_REPAIR)
+
+    def test_a_hand_apply_stops_before_cloning_when_the_default_branch_was_renamed(self) -> None:
+        self._git(self._merger, "branch", "-m", "main", "trunk")
+        self._git(self._merger, "push", "-q", "origin", "trunk")
+        self._git(self._remote, "symbolic-ref", "HEAD", "refs/heads/trunk")
+        self._assert_hand_apply_stops_before_cloning(HEAD_REPAIR)
+
+    def test_a_hand_apply_stops_before_cloning_without_the_hook_commands(self) -> None:
+        missing = install.InstallError(install.EXIT_COMMAND_FAILED, "python3 is missing")
+
+        with mock.patch.object(install, "check_hook_commands", side_effect=missing):
+            self._assert_hand_apply_stops_before_cloning("python3 is missing")
+
+    def test_a_commit_copy_forgets_the_installed_commit_only_when_it_applies(self) -> None:
+        platform = make_test_platform(self._root)
+        record = install.find_installed_record(platform.home)
+        cases = (
+            (install.Options(apply=True, prune=False, allow_dirty=False, first_merge=""), record),
+            (install.Options(apply=False, prune=False, allow_dirty=False, first_merge=""), None),
+        )
+
+        for options, forgotten in cases:
+            with self.subTest(apply=options.apply), mock.patch.object(install, "run_copy", return_value=0) as copy:
+                install.run_commit_copy(
+                    self._checkout, self._checkout, platform, options, install.run_command, mock.Mock(), "c", None
+                )
+            self.assertEqual(copy.call_args.args[-1], forgotten)
+
+    def test_a_copy_git_cannot_read_stops_rather_than_cloning_again(self) -> None:
+        copy = self._copy(self._read_head(self._checkout))
+        answer = subprocess.CompletedProcess([], 128, "", "fatal: broken")
+
+        with self.assertRaises(install.InstallError) as raised:
+            install.is_upstream_copy(lambda arguments: answer, copy)
+        self.assertEqual(raised.exception.exit_code, install.EXIT_COMMAND_FAILED)
+
+    def test_a_folder_that_is_no_copy_asks_git_nothing(self) -> None:
+        asked: list[Sequence[str]] = []
+
+        self.assertFalse(install.is_upstream_copy(asked.append, self._checkout))
+        self.assertEqual(asked, [])
 
     def test_local_and_network_addresses_are_told_apart(self):
         cases = {
@@ -3214,6 +3271,39 @@ class ReviewedSourceTest(CheckoutRepositoriesTestCase):
             self._check(repository)
         self.assertEqual(raised.exception.exit_code, exit_code)
         self.assertIn(text, str(raised.exception))
+
+    def _assert_hand_apply_stops_before_cloning(self, text: str) -> None:
+        platform = make_test_platform(self._root)
+        record = install.find_installed_record(platform.home)
+        options = install.Options(apply=True, prune=False, allow_dirty=False, first_merge="")
+
+        record.parent.mkdir(parents=True)
+        install.write_installed_record(record, PREVIOUS_COMMIT, platform)
+        with (
+            mock.patch.object(install, "REPOSITORY_ROOT", self._checkout),
+            mock.patch.object(install, "check_registered_entries"),
+            mock.patch.object(install, "run_copy") as copy,
+            mock.patch.object(install, "Installer") as installer,
+            redirect_stdout(io.StringIO()),
+            self.assertRaises(install.InstallError) as raised,
+        ):
+            install.run_install(platform, options)
+        self.assertIn(text, str(raised.exception))
+        copy.assert_not_called()
+        installer.assert_not_called()
+        self.assertTrue(record.exists())
+
+    @contextmanager
+    def _patch_install_run(self, repository: Path) -> Iterator[tuple[mock.MagicMock, mock.MagicMock]]:
+        with (
+            mock.patch.object(install, "REPOSITORY_ROOT", repository),
+            mock.patch.object(install, "check_registered_entries"),
+            mock.patch.object(install, "check_hook_commands"),
+            mock.patch.object(install, "Installer") as installer,
+            mock.patch.object(install, "run_commit_copy", return_value=0) as commit_copy,
+            redirect_stdout(io.StringIO()),
+        ):
+            yield installer, commit_copy
 
 
 @unittest.skipIf(sys.platform == "win32", "the install lock uses fcntl, which Windows lacks")
