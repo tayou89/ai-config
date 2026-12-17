@@ -27,6 +27,19 @@ BLOCKING_EXIT_CODE = 2
 INCOMPLETE_EXIT_CODE = 3
 DEPLOY_TARGET = "설정 저장소 규칙 변경 커밋과 푸시"
 DEPLOY_QUESTION = "설정 저장소 규칙 변경을 커밋하고 푸시할까요?"
+ORCA_NOTICE = "You have 1 orchestration message. Run `orca orchestration check --terminal term_1a2b`."
+USAGE_RESET_NOTICE = (
+    "Your claude.ai usage limit has reset. Continue the task you were working on when the limit was reached; "
+    "do not repeat work that is already complete."
+)
+PROGRAM_INPUTS = (
+    ORCA_NOTICE,
+    "You have 4 orchestration messages. Run `orca orchestration check --terminal term_1a2b`.",
+    f"\n\n{ORCA_NOTICE}\n\r\n{ORCA_NOTICE}\n\r\n{ORCA_NOTICE}",
+    USAGE_RESET_NOTICE,
+    '\n<pasted_content id="63be">\n[STARTED BY SESSION s-1]\n작업 탭 브리프\n</pasted_content id="63be">\n',
+    '<pasted_content id="7f0a">\n[STARTED AS TOP-LEVEL BY SESSION s-1]\n새 마스터\n</pasted_content id="7f0a">',
+)
 
 
 class QuestionLogTest(unittest.TestCase):
@@ -77,6 +90,42 @@ class QuestionLogTest(unittest.TestCase):
         self._submit("<task-notification>done")
 
         self.assertEqual([entry["kind"] for entry in self._read_observations()], ["question"])
+
+    def test_program_notices_and_started_briefs_are_not_answers(self) -> None:
+        self._show_box("이 파일을 지울까요?")
+        for prompt in PROGRAM_INPUTS:
+            self.assertEqual(self._submit(prompt), {}, prompt)
+        self._submit("응 지워 줘")
+
+        entries = self._read_observations()
+
+        self.assertEqual([entry["kind"] for entry in entries], ["question", "input"])
+        self.assertEqual(entries[1]["text"], "응 지워 줘")
+
+    def test_users_words_around_a_program_notice_stay_human(self) -> None:
+        for prompt in (
+            f"{USAGE_RESET_NOTICE} 왜 이게 떴지?",
+            f"{ORCA_NOTICE} 이 알림은 뭐야?",
+            '<pasted_content id="9c1d">\n[STARTED BY SESSION s-1]\n할 일\n</pasted_content id="9c1d">\n이거 봐 줘',
+            '<pasted_content id="2b7e">\n로그 첫 줄\n[STARTED BY SESSION s-1]\n</pasted_content id="2b7e">',
+        ):
+            self._show_box("이 파일을 지울까요?")
+            self._submit(prompt)
+
+        self.assertEqual([entry["kind"] for entry in self._read_observations()], ["question", "input"] * 4)
+
+    def test_recorded_program_notice_is_not_offered_as_an_answer(self) -> None:
+        self._show_box("작업 폴더를 정리할까요?")
+        self._submit("작업 폴더는 그대로 둬")
+        path = next(self.log.glob("observations-*.jsonl"))
+        human = json.loads(path.read_text(encoding="utf-8").splitlines()[-1])
+
+        with path.open("a", encoding="utf-8") as stream:
+            stream.write(json.dumps({**human, "text": ORCA_NOTICE}, ensure_ascii=False) + "\n")
+        found = self._run_answers("find", "작업", "폴더", "정리").stdout
+
+        self.assertIn("그대로 둬", found)
+        self.assertNotIn("orchestration", found)
 
     def test_masks_secrets_before_writing(self) -> None:
         secrets = (
