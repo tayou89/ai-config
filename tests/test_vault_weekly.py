@@ -1,0 +1,359 @@
+"""Tests for vault-weekly.py: one weekly check in a worktree of a real repository, brought in, pushed, and cleaned up,
+and every way it stops reported once in the results file and on the bulletin."""
+
+from __future__ import annotations
+
+import contextlib
+import fcntl
+import io
+import json
+import os
+import signal
+import subprocess
+import sys
+import tempfile
+import threading
+import time
+import unittest
+from collections.abc import Generator
+from pathlib import Path
+from typing import Any
+from unittest import mock
+
+from workflow_world import load_script
+
+vault_weekly = load_script("vault-weekly")
+
+FAKE_CLAUDE = f"""#!{sys.executable}
+import json, os, subprocess, sys, time
+from pathlib import Path
+
+control = Path(os.environ["FAKE_CONTROL"])
+mode = (control / "claude-mode").read_text().strip()
+(control / "claude-arguments.json").write_text(json.dumps(sys.argv[1:]))
+(control / "claude-pid").write_text(str(os.getpid()))
+if mode in ("commit", "commit-fail"):
+    Path("weekly-note.md").write_text("점검\\n")
+    subprocess.run(["git", "add", "weekly-note.md"], check=True)
+    subprocess.run(["git", "commit", "--quiet", "-m", "Weekly check"], check=True)
+elif mode == "dirty":
+    Path("half.md").write_text("반쯤\\n")
+elif mode == "sleep":
+    time.sleep(60)
+sys.exit(3 if mode == "commit-fail" else 0)
+"""
+FAKE_UV = f"""#!{sys.executable}
+import json, os, sys
+from pathlib import Path
+
+control = Path(os.environ["FAKE_CONTROL"])
+(control / "uv-arguments.json").write_text(json.dumps(sys.argv[1:]))
+sys.exit(int((control / "uv-exit").read_text()))
+"""
+INSTRUCTIONS = "---\nname: second-brain-weekly\ndescription: test\n---\n\n이번 주 점검을 하세요.\n"
+
+
+class VaultWeeklyTest(unittest.TestCase):
+    def setUp(self) -> None:
+        directory = tempfile.TemporaryDirectory()
+        self._root = Path(directory.name).resolve()
+        self._control = self._root / "control"
+        self._vault = self._root / "vault"
+        self._origin = self._root / "origin.git"
+        self._worktree = self._root / "worktree"
+        self._state = self._root / "state"
+        self._results = self._root / "weekly-results.md"
+        self._bulletin = self._root / "bulletin.md"
+        instructions = self._root / "SKILL.md"
+        git_config = self._root / "gitconfig"
+        fake_bin = self._root / "bin"
+        environment = {
+            "FAKE_CONTROL": str(self._control),
+            "GIT_CONFIG_GLOBAL": str(git_config),
+            "GIT_CONFIG_NOSYSTEM": "1",
+            "GIT_AUTHOR_NAME": "Test",
+            "GIT_AUTHOR_EMAIL": "test@example.com",
+            "GIT_COMMITTER_NAME": "Test",
+            "GIT_COMMITTER_EMAIL": "test@example.com",
+            "PATH": f"{fake_bin}{os.pathsep}/usr/bin{os.pathsep}/bin",
+        }
+
+        self.addCleanup(directory.cleanup)
+        for folder in (self._control, fake_bin):
+            folder.mkdir()
+        git_config.write_text("[init]\n\tdefaultBranch = main\n", encoding="utf-8")
+        instructions.write_text(INSTRUCTIONS, encoding="utf-8")
+        self._write_command(fake_bin / "claude", FAKE_CLAUDE)
+        self._write_command(fake_bin / "uv", FAKE_UV)
+        self._write_command(fake_bin / "gh", "#!/bin/sh\n")
+        self._set_claude("commit")
+        (self._control / "uv-exit").write_text("0", encoding="utf-8")
+        for patch in (
+            mock.patch.dict(os.environ, environment),
+            mock.patch.object(vault_weekly, "_VAULT_DIRECTORY", self._vault),
+            mock.patch.object(vault_weekly, "_WORKTREE_DIRECTORY", self._worktree),
+            mock.patch.object(vault_weekly, "_STATE_DIRECTORY", self._state),
+            mock.patch.object(vault_weekly, "_INSTRUCTIONS_FILE", instructions),
+            mock.patch.object(vault_weekly, "_RESULTS_FILE", self._results),
+            mock.patch.object(vault_weekly, "_BULLETIN_FILE", self._bulletin),
+            mock.patch.object(vault_weekly, "_MERGE_RETRY_SECONDS", 0),
+            mock.patch.object(vault_weekly, "_STOP_GRACE_SECONDS", 1),
+        ):
+            patch.start()
+            self.addCleanup(patch.stop)
+        self._git(self._root, "init", "--quiet", "--bare", str(self._origin))
+        self._git(self._root, "clone", "--quiet", str(self._origin), str(self._vault))
+        (self._vault / "README.md").write_text("보관함\n", encoding="utf-8")
+        (self._vault / ".gitignore").write_text(".vault-lock/\n", encoding="utf-8")
+        self._git(self._vault, "add", "README.md", ".gitignore")
+        self._git(self._vault, "commit", "--quiet", "-m", "Start")
+        self._git(self._vault, "push", "--quiet", "origin", "main")
+
+    def test_a_run_brings_the_work_in_pushes_it_and_cleans_up(self) -> None:
+        self.assertEqual(self._run(), 0)
+        arguments = json.loads((self._control / "claude-arguments.json").read_text(encoding="utf-8"))
+        session = arguments[arguments.index("--session-id") + 1]
+        end_check = json.loads((self._control / "uv-arguments.json").read_text(encoding="utf-8"))
+
+        self.assertTrue(arguments[1].startswith('<scheduled-task name="second-brain-weekly">\n이번 주 점검을 하세요.'))
+        self.assertEqual(end_check[-3:], ["is-closed", "--run", session[:8]])
+        self.assertIn("Weekly check", self._git(self._origin, "log", "--format=%s", "main"))
+        self.assertFalse(self._worktree.exists())
+        self.assertEqual(self._git(self._vault, "branch", "--list", "weekly-run"), "")
+        self.assertFalse((self._vault / ".vault-lock").exists())
+        self.assertFalse((self._state / "running.json").exists())
+        self.assertFalse(self._results.exists())
+
+    def test_rehearsal_uses_the_short_prompt_and_skips_the_end_entry(self) -> None:
+        self._set_claude("none")
+        (self._control / "uv-exit").write_text("1", encoding="utf-8")
+
+        self.assertEqual(self._run("--rehearsal"), 0)
+        arguments = json.loads((self._control / "claude-arguments.json").read_text(encoding="utf-8"))
+
+        self.assertEqual(arguments[1], vault_weekly._REHEARSAL_PROMPT)
+        self.assertFalse((self._control / "uv-arguments.json").exists())
+        self.assertFalse(self._worktree.exists())
+
+    def test_a_failed_claude_is_reported_and_its_saved_work_still_comes_in(self) -> None:
+        self._set_claude("commit-fail")
+
+        self.assertEqual(self._run(), 1)
+        self.assertIn("실패", self._results.read_text(encoding="utf-8"))
+        self.assertIn("종료 코드 3", self._bulletin.read_text(encoding="utf-8"))
+        self.assertIn("Weekly check", self._git(self._origin, "log", "--format=%s", "main"))
+
+    def test_a_missing_end_entry_fails_the_run(self) -> None:
+        (self._control / "uv-exit").write_text("1", encoding="utf-8")
+
+        self.assertEqual(self._run(), 1)
+        self.assertIn("끝 항목", self._results.read_text(encoding="utf-8"))
+        self.assertFalse(self._worktree.exists())
+
+    def test_unsaved_changes_in_the_checkout_hold_the_run(self) -> None:
+        (self._vault / "stray.md").write_text("저장 안 됨\n", encoding="utf-8")
+
+        self.assertEqual(self._run(), 1)
+        self.assertIn("보류", self._results.read_text(encoding="utf-8"))
+        self.assertIn("stray.md", self._bulletin.read_text(encoding="utf-8"))
+        self.assertFalse(self._worktree.exists())
+        self.assertFalse((self._vault / ".vault-lock").exists())
+        self.assertFalse((self._control / "claude-arguments.json").exists())
+
+    def test_a_lock_someone_else_holds_is_left_to_them(self) -> None:
+        (self._vault / ".vault-lock").mkdir()
+        (self._vault / ".vault-lock" / "owner").write_text("다른 세션\n", encoding="utf-8")
+
+        self.assertEqual(self._run(), 1)
+        self.assertIn("다른 세션", self._results.read_text(encoding="utf-8"))
+        self.assertTrue((self._vault / ".vault-lock" / "owner").is_file())
+
+    def test_the_time_limit_stops_claude_and_leaves_the_work_and_lock(self) -> None:
+        self._set_claude("sleep")
+
+        with mock.patch.object(vault_weekly, "_TIME_LIMIT_SECONDS", 1):
+            self.assertEqual(self._run(), 1)
+        self.assertIn("끊김", self._results.read_text(encoding="utf-8"))
+        self.assertTrue(self._worktree.is_dir())
+        self.assertTrue((self._vault / ".vault-lock").is_dir())
+        self.assertFalse((self._state / "running.json").exists())
+
+    def test_unsaved_work_in_the_worktree_keeps_it_and_the_lock(self) -> None:
+        self._set_claude("dirty")
+
+        self.assertEqual(self._run(), 1)
+        self.assertIn("작업 사본", self._results.read_text(encoding="utf-8"))
+        self.assertTrue((self._worktree / "half.md").is_file())
+        self.assertTrue((self._vault / ".vault-lock").is_dir())
+
+    def test_finish_brings_in_what_a_stopped_run_left(self) -> None:
+        self._set_claude("sleep")
+        with mock.patch.object(vault_weekly, "_TIME_LIMIT_SECONDS", 1):
+            self._run()
+        self._git(self._worktree, "commit", "--quiet", "--allow-empty", "-m", "Left over")
+
+        with self._quiet():
+            self.assertEqual(vault_weekly.main(["finish"]), 0)
+        self.assertIn("Left over", self._git(self._origin, "log", "--format=%s", "main"))
+        self.assertFalse(self._worktree.exists())
+        self.assertFalse((self._vault / ".vault-lock").exists())
+
+    def test_a_repository_that_asks_before_pushing_keeps_the_work_local(self) -> None:
+        self._git(self._vault, "config", "shellGuard.askBeforePush", "true")
+
+        self.assertEqual(self._run(), 1)
+        self.assertIn("묻도록", self._results.read_text(encoding="utf-8"))
+        self.assertNotIn("Weekly check", self._git(self._origin, "log", "--format=%s", "main"))
+        self.assertIn("Weekly check", self._git(self._vault, "log", "--format=%s", "main"))
+        self.assertFalse((self._vault / ".vault-lock").exists())
+
+    def test_a_missing_command_holds_the_run(self) -> None:
+        (self._root / "bin" / "gh").unlink()
+
+        self.assertEqual(self._run(), 1)
+        self.assertIn("gh", self._results.read_text(encoding="utf-8"))
+        self.assertFalse((self._vault / ".vault-lock").exists())
+
+    def test_a_record_left_by_a_stopped_run_is_reported_once(self) -> None:
+        self._state.mkdir()
+        (self._state / "running.json").write_text(json.dumps({"started_at": "2026-12-21 09:00"}), encoding="utf-8")
+
+        with self._quiet():
+            self.assertEqual(vault_weekly.main(["report-interrupted"]), 0)
+            self.assertEqual(vault_weekly.main(["report-interrupted"]), 0)
+        self.assertEqual(self._results.read_text(encoding="utf-8").count("끊김"), 1)
+        self.assertIn("2026-12-21 09:00", self._bulletin.read_text(encoding="utf-8"))
+        self.assertEqual(len(list(self._state.glob("interrupted-*.json"))), 1)
+
+    def test_a_run_still_going_is_neither_doubled_nor_reported_as_cut(self) -> None:
+        self._state.mkdir()
+        (self._state / "running.json").write_text("{}", encoding="utf-8")
+
+        with self._hold(self._state / "running.lock"), self._quiet():
+            self.assertEqual(vault_weekly.main(["report-interrupted"]), 0)
+            self.assertEqual(vault_weekly.main(["run"]), 1)
+        self.assertNotIn("끊김", self._results.read_text(encoding="utf-8"))
+        self.assertIn("다른 주간 점검", self._results.read_text(encoding="utf-8"))
+        self.assertTrue((self._state / "running.json").exists())
+
+    def test_a_rehearsal_that_finds_a_run_going_reports_only_on_the_bulletin(self) -> None:
+        self._state.mkdir()
+
+        with self._hold(self._state / "running.lock"), self._quiet():
+            self.assertEqual(vault_weekly.main(["run", "--rehearsal"]), 1)
+        self.assertFalse(self._results.exists())
+        self.assertIn("(예약 시험) 보류", self._bulletin.read_text(encoding="utf-8"))
+
+    def test_a_tab_cut_before_its_record_is_reported_from_the_time_given(self) -> None:
+        with self._quiet():
+            self.assertEqual(vault_weekly.main(["report-interrupted", "--started-at", "2026-12-14 09:00"]), 0)
+        self.assertIn("2026-12-14 09:00에 연 탭", self._results.read_text(encoding="utf-8"))
+        self.assertIn("끊김", self._bulletin.read_text(encoding="utf-8"))
+
+    def test_a_push_setting_that_cannot_be_read_keeps_the_work_local(self) -> None:
+        self._git(self._vault, "config", "shellGuard.askBeforePush", "maybe")
+
+        self.assertEqual(self._run(), 1)
+        self.assertIn("읽지 못해", self._results.read_text(encoding="utf-8"))
+        self.assertNotIn("Weekly check", self._git(self._origin, "log", "--format=%s", "main"))
+
+    def test_a_rehearsal_reports_only_on_the_bulletin_marked_as_a_rehearsal(self) -> None:
+        (self._vault / "stray.md").write_text("저장 안 됨\n", encoding="utf-8")
+
+        self.assertEqual(self._run("--rehearsal"), 1)
+        self.assertFalse(self._results.exists())
+        self.assertIn("(예약 시험) 보류", self._bulletin.read_text(encoding="utf-8"))
+
+    def test_closing_the_tab_stops_claude_and_leaves_the_run_to_be_reported_as_cut(self) -> None:
+        self._set_claude("sleep")
+        stopper = threading.Thread(target=self._send_stop_when_claude_starts)
+
+        stopper.start()
+        with self.assertRaises(vault_weekly._StoppedBySignalError):
+            self._run()
+        stopper.join()
+        claude = int((self._control / "claude-pid").read_text(encoding="utf-8"))
+
+        with self.assertRaises(ProcessLookupError):
+            os.kill(claude, 0)
+        self.assertTrue((self._state / "running.json").is_file())
+        self.assertTrue((self._vault / ".vault-lock").is_dir())
+
+    def test_claude_gets_no_markers_of_the_starting_session(self) -> None:
+        session = {"CLAUDECODE": "1", "CLAUDE_CODE_SESSION_ID": "s", "CLAUDE_PROJECT_DIR": "/x", "CLAUDE_PID": "1"}
+        kept = {"CLAUDE_CONFIG_DIR": "/c", "HOME": "/h"}
+
+        with mock.patch.dict(os.environ, {**session, **kept}, clear=True):
+            os.environ["CLAUDE_EFFORT"] = "high"
+            environment = vault_weekly._make_claude_environment()
+
+        self.assertEqual(
+            environment,
+            {
+                "CLAUDE_CONFIG_DIR": "/c",
+                "HOME": "/h",
+                "GIT_SSH_COMMAND": "ssh -o BatchMode=yes",
+                "GIT_TERMINAL_PROMPT": "0",
+                "GCM_INTERACTIVE": "never",
+            },
+        )
+
+    def _send_stop_when_claude_starts(self) -> None:
+        pid_file = self._control / "claude-pid"
+
+        for _ in range(200):
+            if pid_file.exists():
+                break
+            time.sleep(0.05)
+        os.kill(os.getpid(), signal.SIGTERM)
+
+    def _run(self, *options: str) -> Any:
+        with self._quiet():
+            return vault_weekly.main(["run", *options])
+
+    def _set_claude(self, mode: str) -> None:
+        (self._control / "claude-mode").write_text(mode, encoding="utf-8")
+
+    def _git(self, folder: Path, *arguments: str) -> str:
+        result = subprocess.run(["git", "-C", str(folder), *arguments], capture_output=True, text=True, check=True)
+
+        return result.stdout.strip()
+
+    @staticmethod
+    def _write_command(path: Path, text: str) -> None:
+        path.write_text(text, encoding="utf-8")
+        path.chmod(0o755)
+
+    @staticmethod
+    def _quiet() -> contextlib.ExitStack:
+        stack = contextlib.ExitStack()
+
+        stack.enter_context(contextlib.redirect_stdout(io.StringIO()))
+        stack.enter_context(contextlib.redirect_stderr(io.StringIO()))
+        return stack
+
+    @staticmethod
+    @contextlib.contextmanager
+    def _hold(path: Path) -> Generator[None, None, None]:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        with path.open("a", encoding="utf-8") as handle:
+            fcntl.flock(handle.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+            yield
+
+
+class InstructionsTest(unittest.TestCase):
+    def test_the_body_after_the_front_matter_is_the_prompt(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "SKILL.md"
+
+            path.write_text(INSTRUCTIONS, encoding="utf-8")
+            with mock.patch.object(vault_weekly, "_INSTRUCTIONS_FILE", path):
+                self.assertEqual(vault_weekly._read_instructions(), "이번 주 점검을 하세요.")
+
+    def test_a_missing_file_reads_as_no_instructions(self) -> None:
+        with mock.patch.object(vault_weekly, "_INSTRUCTIONS_FILE", Path("/nonexistent/SKILL.md")):
+            self.assertEqual(vault_weekly._read_instructions(), "")
+
+
+if __name__ == "__main__":
+    unittest.main()
