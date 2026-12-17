@@ -38,14 +38,14 @@ newer checkout where it is. Trouble here is a note, not a failed install:
 the files are in place, and --check keeps listing the commits not pulled.
 
 Only one run that writes installs at a time on a computer, since two
-installs that interleave could leave files from two commits, and the
-laptop's scheduled install runs beside the ones sessions start: --apply,
+installs that interleave could leave files from two commits, and a
+scheduled install runs beside the ones sessions start: --apply,
 and --remove-codex-hooks --apply, hold ~/.ai-config-install/install.lock,
 waiting up to ten minutes for another holder and then exiting with 8,
 every installed file left as it was. With --from-upstream the run here
 holds it and hands it to the copy, so a copy of an older commit, whose
 installer has no lock, still installs inside it. A job that runs several
-installs and checks as one, such as the laptop's scheduled install, may
+installs and checks as one, such as a scheduled install, may
 hold the lock itself and name the descriptor in
 AI_CONFIG_INSTALL_LOCK_DESCRIPTOR; the variable only says which descriptor
 to lock, so a run whose descriptor does not hold the lock still waits.
@@ -86,7 +86,7 @@ Codex will not run as tested (untrusted, changed, or turned off lines, an
 untested Codex version, a login shell that gets in the way). The
 session-start hook config-sync-hook.py runs it. Its text, with the hook
 counts per AI tool after it, is for people and may change; programs that
-judge the result, such as the laptop's settings-install job, read
+judge the result, such as a scheduled install job, read
 --check=json instead: {"differences": [{"kind": ..., "text": ...}]}, one entry
 per difference, with the kinds DifferenceKind lists, and the same exit code.
 
@@ -256,6 +256,10 @@ RUNTIME_SCRIPTS = (
     "plan-reminder-hook.py",
     "tab-revive.py",
     "orca-tab-sweep.py",
+    "launch_agents.py",
+    "scheduled-jobs.py",
+    "vault-weekly.py",
+    "notes-snapshot.py",
 )
 MAINTENANCE_SCRIPTS = (
     "install.py",
