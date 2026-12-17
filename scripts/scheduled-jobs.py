@@ -228,7 +228,7 @@ def _enable_job(job: _Job, catch_up: bool) -> None:
     """Run in an Orca tab, whose environment names the orca command; launchd's PATH has no orca. Without --catch-up
     the period already due counts as started, since loading the agent runs it at once (RunAtLoad, seen 2026-12-17)."""
     orca = _find_orca()
-    python = launch_agents.find_held_python()
+    python = launch_agents.find_held_python(launch_agents.SYSTEM_PYTHON_FOLDER).path
     script = _find_own_script()
 
     _check_installed(job, python)

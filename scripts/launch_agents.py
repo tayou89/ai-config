@@ -16,14 +16,19 @@ import os
 import plistlib
 import stat
 import subprocess
+import sys
 import time
 from dataclasses import dataclass
+from enum import Enum
 from pathlib import Path
 
 from atomic_write import replace_file
 
+# The installed scripts run on Python 3.9 and later, the version of macOS's own python3.
 _MINIMUM_PYTHON = (3, 9)
-_PYTHON_CANDIDATES = (Path("/usr/bin/python3"),)
+MINIMUM_PYTHON_TEXT = f"Python {_MINIMUM_PYTHON[0]}.{_MINIMUM_PYTHON[1]} or later"
+SYSTEM_PYTHON_FOLDER = "/usr/bin"
+_PYTHON_COMMAND = "python3"
 LAUNCH_AGENTS_DIRECTORY = Path(os.environ.get("AI_CONFIG_LAUNCH_AGENTS", Path.home() / "Library/LaunchAgents"))
 LAUNCHCTL_COMMAND = os.environ.get("AI_CONFIG_LAUNCHCTL", "/bin/launchctl")
 _LABEL_PREFIX = "local.ai-config."
@@ -44,20 +49,13 @@ _PYTHON_PROBE = (
     "'executable': sys.executable, 'folders': [sys.prefix, sys.base_prefix, *site.getsitepackages(), "
     "*(entry for entry in sys.path if entry and os.path.exists(entry))]}))"
 )
-_PYTHON_PROBE_PATH = "/usr/bin:/bin:/usr/sbin:/sbin"
+_PYTHON_PROBE_PATH = "/usr/bin:/bin"
 _PYTHON_CHECK_SECONDS = 20
 _LAUNCHCTL_SECONDS = 30
 _BOOTSTRAP_RETRY_SECONDS = 1
 _WRITABLE_BY_OTHERS = stat.S_IWGRP | stat.S_IWOTH
 _MAX_LINKS_FOLLOWED = 40
 _ENCODING = "utf-8"
-
-
-@dataclass(frozen=True)
-class _PythonDetails:
-    version: tuple[int, ...]
-    executable: str
-    folders: tuple[str, ...]
 
 
 @dataclass(frozen=True)
@@ -175,24 +173,66 @@ def run_launchctl(arguments: list[str], check: bool = True) -> subprocess.Comple
         return result
 
 
-def find_held_python(candidates: tuple[Path, ...] = _PYTHON_CANDIDATES) -> str | None:
-    """The interpreter of the first candidate that runs a supported Python where only the administrator can change it or
-    the folders it loads code from; candidates this account can change are never run."""
-    for candidate in candidates:
-        details = _read_python_details(candidate) if _is_held_by_administrator(candidate) else None
+@dataclass(frozen=True)
+class PythonChoice:
+    """The python3 a schedule may record, or None when no candidate qualifies; left_out names each candidate passed
+    over and why, for enable to print."""
 
-        if details is not None and details.version >= _MINIMUM_PYTHON and _is_python_held_by_administrator(details):
-            return details.executable
-    return None
+    path: str | None
+    left_out: tuple[str, ...]
 
 
-def _is_python_held_by_administrator(details: _PythonDetails) -> bool:
-    return all(_is_held_by_administrator(Path(path)) for path in (details.executable, *details.folders))
+class PythonState(Enum):
+    HELD = "held"
+    CHANGED = "changed"
+    UNREAD = "unread"
+
+
+@dataclass(frozen=True)
+class _PythonDetails:
+    version: tuple[int, ...]
+    executable: str
+    folders: tuple[str, ...]
+
+
+def find_held_python(search_path: str) -> PythonChoice:
+    """The first python3 on the login PATH that runs a supported Python where only the administrator can change it or
+    the folders it loads code from. A python3 this account can replace, such as one in ~/.local/bin, which this
+    account's programs can write, would choose what every later run executes (handed over by the master, 2026-12-08). It
+    records the interpreter the candidate reports, the candidate's own path on Linux and the Command Line Tools'
+    interpreter behind the /usr/bin/python3 shim on macOS, so no run goes through a shim that a developer folder or
+    variable can redirect (review of the Python choice, 2026-12-08). Candidates left out are never run."""
+    left_out = []
+
+    for candidate in _list_python_candidates(search_path):
+        if not _is_held_by_administrator(candidate):
+            left_out.append(f"{candidate}: this account can change it, a link it follows, or a folder on the way")
+        else:
+            details = _read_python_details(candidate)
+
+            if details is None or details.version < _MINIMUM_PYTHON:
+                left_out.append(f"{candidate}: it does not run {MINIMUM_PYTHON_TEXT}")
+            elif not _is_python_held_by_administrator(details):
+                left_out.append(
+                    f"{candidate}: it runs {details.executable}, and this account can change that or a folder it loads code from"
+                )
+            else:
+                return PythonChoice(details.executable, tuple(left_out))
+    return PythonChoice(None, tuple(left_out))
+
+
+def _list_python_candidates(search_path: str) -> list[Path]:
+    """python3 in each absolute folder of the PATH, in order; a relative folder would depend on where a run starts."""
+    candidates = (Path(folder) / _PYTHON_COMMAND for folder in search_path.split(os.pathsep) if os.path.isabs(folder))
+
+    return [path for path in candidates if path.is_file() and os.access(path, os.X_OK)]
 
 
 def _is_held_by_administrator(path: Path) -> bool:
     """Whether every folder and link the system passes through to reach the path, and the file itself, belongs to the
-    administrator and is writable by no one else."""
+    administrator and is writable by no one else, as cron(8) requires of /etc/cron.d and sudo.conf(5) of its plugins
+    before running them unattended. The record is kept and every run checks it again, so a link in the middle of a
+    chain counts as much as the first one."""
     try:
         return path.is_absolute() and all(
             _is_administrator_only(part, os.lstat(part)) for part in _list_traversed_paths(path)
@@ -201,9 +241,16 @@ def _is_held_by_administrator(path: Path) -> bool:
         return False
 
 
+def _is_python_held_by_administrator(details: _PythonDetails) -> bool:
+    paths = (details.executable, *details.folders)
+
+    return all(_is_held_by_administrator(Path(path)) for path in paths)
+
+
 def _list_traversed_paths(path: Path) -> list[Path]:
     """Each folder and link the system passes through to reach the absolute path, one link at a time as namei -l lists
-    them; it stops at the first part that does not exist, since only who can write the folder above it could create it."""
+    them (review of the Python choice, 2026-12-08). It stops at the first part that does not exist, since only who can
+    write the folder above it could create it."""
     current = Path("/")
     traversed = [current]
     remaining = list(path.parts[1:])
@@ -246,8 +293,8 @@ def _is_administrator_only(part: Path, status: os.stat_result) -> bool:
 
 
 def _read_python_details(path: Path) -> _PythonDetails | None:
-    """Runs only a candidate already found held, with a clean environment, so neither a developer-folder variable nor a
-    PATH entry chooses what the macOS shim starts."""
+    """Runs only a candidate already found held, with a clean environment, so neither a developer-folder variable nor
+    a PATH entry chooses what the macOS shim starts."""
     try:
         result = subprocess.run(
             [str(path), "-I", "-S", "-c", _PYTHON_PROBE],
@@ -258,10 +305,11 @@ def _read_python_details(path: Path) -> _PythonDetails | None:
             timeout=_PYTHON_CHECK_SECONDS,
             check=False,
         )
-
-        return _make_python_details(json.loads(result.stdout)) if result.returncode == 0 else None
+        details = json.loads(result.stdout) if result.returncode == 0 else None
     except (OSError, subprocess.SubprocessError, ValueError):
         return None
+    else:
+        return _make_python_details(details)
 
 
 def _make_python_details(details: object) -> _PythonDetails | None:
@@ -280,3 +328,22 @@ def _make_python_details(details: object) -> _PythonDetails | None:
         return _PythonDetails(tuple(version), executable, tuple(folders))
     else:
         return None
+
+
+def read_recorded_python_state(recorded: str) -> PythonState:
+    """Whether this run's own Python is the one enable recorded and only the administrator can still change it or the
+    folders it loads code from. An interpreter already replaced could answer anything, but this stops every run once a
+    folder becomes changeable, before anything in it changes, as the cron and sudo checks run at each use."""
+    if sys.executable == recorded:
+        return _judge_python_details(_read_python_details(Path(sys.executable)))
+    else:
+        return PythonState.CHANGED
+
+
+def _judge_python_details(details: _PythonDetails | None) -> PythonState:
+    if details is None:
+        return PythonState.UNREAD
+    elif details.executable == sys.executable and _is_python_held_by_administrator(details):
+        return PythonState.HELD
+    else:
+        return PythonState.CHANGED

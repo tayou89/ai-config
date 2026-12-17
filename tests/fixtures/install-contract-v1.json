@@ -1,0 +1,151 @@
+{
+  "format": 1,
+  "about": "What the scheduled install (auto-install.py), the session-start check (config-sync-hook.py), and an install.py of another commit rely on from install.py. Never edit this file; add install-contract-v2.json for a new promise.",
+  "installer": "scripts/install.py",
+  "options": {
+    "scheduled_run": [
+      "--from-upstream",
+      "--unattended",
+      "--apply"
+    ],
+    "copy_install": [
+      "--leave-checkout",
+      "--apply"
+    ],
+    "copy_preview": [
+      "--leave-checkout"
+    ],
+    "copy_check": [
+      "--check=json",
+      "--leave-checkout"
+    ],
+    "session_start": [
+      "--check",
+      "--catch-up-checkout"
+    ],
+    "session_start_older": [
+      "--check"
+    ]
+  },
+  "exit_codes": {
+    "check": {
+      "matches": 0,
+      "differences": 7,
+      "install_running": 8
+    },
+    "scheduled_run": {
+      "none": 0,
+      "once": 0,
+      "after-repeats": 8,
+      "stop": 4
+    },
+    "unknown_option": 2
+  },
+  "result_line": {
+    "where": "the last line of the scheduled run's output",
+    "format": 1,
+    "notices": [
+      "none",
+      "once",
+      "after-repeats",
+      "stop"
+    ],
+    "fields": {
+      "format": "integer",
+      "outcome": "string",
+      "notice": "string",
+      "writers_unknown": "boolean",
+      "text": "string",
+      "selected": "string or null",
+      "previous": "string or null",
+      "installed": "string or null",
+      "check": "object or null"
+    },
+    "check_fields": {
+      "commit": "string",
+      "at": "string",
+      "verdict": "string",
+      "lines": "list of strings"
+    }
+  },
+  "check_json": {
+    "where": "the last line of --check=json",
+    "fields": {
+      "differences": "list of {kind, text}",
+      "checkout": "{state, text}, only with --catch-up-checkout"
+    },
+    "failing_kinds": [
+      "not-installed",
+      "missing-commands"
+    ],
+    "passing_kinds": [
+      "codex-hooks",
+      "local-only"
+    ],
+    "checkout_kinds": [
+      "uncommitted",
+      "unpushed",
+      "unpulled",
+      "no-upstream"
+    ]
+  },
+  "catch_up_line": {
+    "pattern": "^Checkout catch-up \\(([a-z-]+)\\): ",
+    "states": [
+      "current",
+      "caught-up",
+      "ahead",
+      "apart",
+      "left",
+      "no-record"
+    ]
+  },
+  "resources": {
+    "install_lock": "~/.ai-config-install/install.lock",
+    "install_lock_variable": "AI_CONFIG_INSTALL_LOCK_DESCRIPTOR",
+    "merge_lock": "agent-integration.lock",
+    "installed_record": "~/.ai-config-install/installed.json",
+    "installed_record_fields": {
+      "format": 1,
+      "commit": "string",
+      "installed_at": "string",
+      "claude_home": "string",
+      "codex_home": "string"
+    },
+    "job_state": "~/.ai-config-install/auto-install/state.json",
+    "job_state_fields_read_by_the_session_start_check": {
+      "format": 1,
+      "mode": "on, off, or stopped",
+      "check": "result_line.check",
+      "stop_reason": "string or null, read when mode is stopped",
+      "environment": "{claude_home: string}, the Claude folder the job installs into"
+    },
+    "run_variable": "AI_CONFIG_AUTO_INSTALL_RUN"
+  },
+  "samples": {
+    "about": "Outputs and records exactly as the first version writes them, which every later job, hook, and installer must still read.",
+    "result_line": "{\"format\":1,\"outcome\":\"installed\",\"notice\":\"none\",\"writers_unknown\":false,\"text\":\"Installed 111111111111 over 222222222222.\",\"selected\":\"1111111111111111111111111111111111111111\",\"previous\":\"2222222222222222222222222222222222222222\",\"installed\":\"1111111111111111111111111111111111111111\",\"check\":{\"commit\":\"1111111111111111111111111111111111111111\",\"at\":\"2026-12-06T10:00:00+09:00\",\"verdict\":\"passed\",\"lines\":[]}}",
+    "session_start_output": "Checkout catch-up (left): Left /home/someone/ai-config at 2222222: it has uncommitted changes.\nOnly on this computer:\n  - settings.json: extraKnownMarketplaces.added-here",
+    "installed_record": {
+      "format": 1,
+      "commit": "1111111111111111111111111111111111111111",
+      "installed_at": "2026-12-06T10:00:00+09:00",
+      "claude_home": "/home/someone/.claude",
+      "codex_home": "/home/someone/.codex"
+    },
+    "job_state": {
+      "format": 1,
+      "mode": "stopped",
+      "stop_reason": "stopped for a test",
+      "environment": {
+        "claude_home": "/home/someone/.claude"
+      },
+      "check": {
+        "commit": "1111111111111111111111111111111111111111",
+        "at": "2026-12-06T10:00:00+09:00",
+        "verdict": "passed",
+        "lines": []
+      }
+    }
+  }
+}
