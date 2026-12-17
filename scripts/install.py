@@ -8,7 +8,15 @@ Usage:
 
 Without --apply nothing is written: the script prints what it would change.
 With --apply it first copies every file it replaces into a backups folder,
-then writes. Running it again changes nothing.
+then writes. Running it again changes nothing. --apply installs only reviewed
+work: a clean original checkout at the tip of origin's default branch, or a
+copy --from-upstream made of a commit that branch holds; elsewhere it stops
+and says why (decision 2026-12-17). Origin is followed through local clones,
+bare ones included, to the first repository whose origin is a network address
+or a bare repository with no local origin of its own, and every local origin on
+the way must be there, so a clone of a task worktree, kept or deleted, is
+judged by the real default branch. --allow-dirty is the way to install other
+files on purpose.
 
 With --from-upstream it installs the commit the default branch of origin
 points at, as last fetched, instead of the files here: it clones that commit
@@ -126,7 +134,8 @@ ten seconds, so the session-start hook compares the files sessions read.
 
 Exit codes:
     0  done, or nothing to change
-    1  the repository has uncommitted changes or is behind its upstream
+    1  the repository has uncommitted changes, is behind its upstream, or, with
+       --apply, is not reviewed work (above)
     2  an instruction file could not be merged
     3  a repository entry is not registered in this script
     4  an external command failed
@@ -488,6 +497,17 @@ REMOTE_HEAD_REF = "refs/remotes/origin/HEAD"
 REMOTE_BRANCH_PREFIX = "refs/remotes/origin/"
 SYMBOLIC_REF_PREFIX = "ref: refs/heads/"
 UPSTREAM_COPY_PREFIX = "ai-config-upstream-"
+SOURCE_HOP_LIMIT = 10
+FILE_URL_PREFIX = "file://"
+URL_SCHEME_SEPARATOR = "://"
+WINDOWS_DRIVE_PATTERN = re.compile(r"^[A-Za-z]:[\\/]")
+BARE_REPOSITORY_ANSWER = "true"
+DETACHED_HEAD_EXIT_CODE = 1
+FROM_UPSTREAM_STEP = "install.py --from-upstream --apply"
+TRY_ON_PURPOSE_STEP = (
+    f"Install what is merged with `{FROM_UPSTREAM_STEP}`, or pass --allow-dirty to try these files on purpose"
+)
+NO_SOURCE_FOUND = "so no reviewed branch is found"
 APPLY_FLAG = "--apply"
 PRUNE_FLAG = "--prune"
 FIRST_MERGE_FLAG = "--first-merge"
@@ -2231,7 +2251,7 @@ def list_unsynchronized_commits(run: Runner, repository: str) -> List[Difference
             differences.append(
                 Difference(
                     DifferenceKind.UNPULLED,
-                    f"{behind} commits on the remote are not pulled into {repository}; for the original checkout, `install.py --from-upstream --apply` installs what is merged and then fast-forwards it",
+                    f"{behind} commits on the remote are not pulled into {repository}; for the original checkout, `{FROM_UPSTREAM_STEP}` installs what is merged and then fast-forwards it",
                 ),
             )
         return differences
@@ -2347,7 +2367,28 @@ def is_ancestor(run: Runner, repository: str, ancestor: str, descendant: str) ->
 
 def read_default_branch(run: Runner, repository: str) -> tuple[str, str]:
     """Name origin's default branch and the commit it pointed at when last fetched, whatever branch is checked out."""
-    branch = read_remote_head_branch(run, repository)
+    return read_branch_tip(run, repository, read_remote_head_branch(run, repository))
+
+
+def read_recorded_default_branch(run: Runner, repository: str) -> tuple[str, str]:
+    """As read_default_branch, without asking the remote: a copy checks its commit within the scheduled install's time
+    limit, and the run that made it has checked that this record names the branch the remote does."""
+    return read_branch_tip(run, repository, read_recorded_head_branch(run, repository))
+
+
+def check_recorded_default_branch(run: Runner, repository: str, name: str) -> None:
+    """The copy reads only the recorded default branch, so one the remote renamed would stop it with a step that cannot
+    help; the record is mended by hand rather than here, since an install writes no Git setting (review, 2026-12-17)."""
+    recorded = read_recorded_head_branch(run, repository)
+
+    if name != f"{DEFAULT_REMOTE}/{recorded}":
+        raise InstallError(
+            EXIT_COMMAND_FAILED,
+            f"{DEFAULT_REMOTE} names {name} as its default branch, but {repository} records {recorded or 'none'}. Run {make_head_repair_step(repository)} there, then install again.",
+        )
+
+
+def read_branch_tip(run: Runner, repository: str, branch: str) -> tuple[str, str]:
     ref = f"{REMOTE_BRANCH_PREFIX}{branch}^{{commit}}"
     commit = run(["git", "-C", repository, "rev-parse", "--verify", "--quiet", ref])
 
@@ -2356,23 +2397,210 @@ def read_default_branch(run: Runner, repository: str) -> tuple[str, str]:
     else:
         raise InstallError(
             EXIT_COMMAND_FAILED,
-            f"{repository} has no fetched default branch of {DEFAULT_REMOTE} to install from. Run this from a clone of the repository.",
+            f"{repository} has no fetched default branch of {DEFAULT_REMOTE} to install from. Run {make_head_repair_step(repository)} there, or run this from a clone of the repository.",
         )
+
+
+def make_head_repair_step(repository: str) -> str:
+    return f"`git -C {repository} remote set-head {DEFAULT_REMOTE} --auto`"
 
 
 def read_remote_head_branch(run: Runner, repository: str) -> str:
     """Ask the remote first, since its default branch can change; else use the remote HEAD recorded at clone time."""
     asked = run(["git", "-C", repository, "ls-remote", "--symref", DEFAULT_REMOTE, "HEAD"])
-    recorded = run(["git", "-C", repository, "symbolic-ref", "--quiet", REMOTE_HEAD_REF])
     lines = [line for line in asked.stdout.splitlines() if line.startswith(SYMBOLIC_REF_PREFIX)]
     named = [line[len(SYMBOLIC_REF_PREFIX) :].split()[0] for line in lines]
 
     if asked.returncode == 0 and named:
         return named[0]
-    elif recorded.returncode == 0 and recorded.stdout.strip().startswith(REMOTE_BRANCH_PREFIX):
+    else:
+        return read_recorded_head_branch(run, repository)
+
+
+def read_recorded_head_branch(run: Runner, repository: str) -> str:
+    recorded = run(["git", "-C", repository, "symbolic-ref", "--quiet", REMOTE_HEAD_REF])
+
+    if recorded.returncode == 0 and recorded.stdout.strip().startswith(REMOTE_BRANCH_PREFIX):
         return recorded.stdout.strip()[len(REMOTE_BRANCH_PREFIX) :]
     else:
         return ""
+
+
+def find_source_repository(run: Runner, repository_root: Path) -> Path:
+    """The repository whose origin decides what is reviewed: origin is followed through local repositories (a copy, a
+    clone of a task worktree, a bare clone of one) to the first whose origin is a network address or a bare repository
+    with no local origin of its own. Every local origin on the way must be there, since a folder that is gone cannot
+    show what its own origin was (review of the code, 2026-12-17)."""
+    repository = repository_root.resolve()
+    visited: list[Path] = []
+
+    for _ in range(SOURCE_HOP_LIMIT):
+        origin = read_local_origin(run, repository)
+
+        visited.append(repository)
+        if origin is None or is_last_remote(run, origin):
+            return repository
+        else:
+            check_origin_not_visited(origin, visited)
+            repository = origin
+    raise InstallError(
+        EXIT_COMMAND_FAILED,
+        f"{DEFAULT_REMOTE} passes through more than {SOURCE_HOP_LIMIT} local clones from {repository_root}, {NO_SOURCE_FOUND}.",
+    )
+
+
+def is_last_remote(run: Runner, origin: Path) -> bool:
+    """A bare repository ends the chain only when it is not itself a clone of a local folder, as a bare clone of a task
+    worktree would be; like read_repository_kind, it raises when the folder is no repository."""
+    if read_repository_kind(run, origin) == RepositoryKind.BARE:
+        url = read_origin_url(run, origin)
+
+        return not (url and is_local_url(url))
+    else:
+        return False
+
+
+def check_origin_not_visited(origin: Path, visited: Sequence[Path]) -> None:
+    if origin in visited:
+        raise InstallError(EXIT_COMMAND_FAILED, f"{DEFAULT_REMOTE} leads back to {origin}, {NO_SOURCE_FOUND}.")
+
+
+def read_local_origin(run: Runner, repository: Path) -> Path | None:
+    """The folder origin names, or None for a network address; a relative path is read from the repository's folder."""
+    url = read_origin_url(run, repository)
+
+    if url and is_local_url(url):
+        return (repository / url.removeprefix(FILE_URL_PREFIX)).resolve()
+    elif url:
+        return None
+    else:
+        raise InstallError(
+            EXIT_COMMAND_FAILED,
+            f"{repository} has no {DEFAULT_REMOTE} to install from. Run this from a clone of the repository.",
+        )
+
+
+def read_origin_url(run: Runner, repository: Path) -> str:
+    """Origin's address, or an empty string when the repository has none."""
+    url = run(["git", "-C", str(repository), "remote", "get-url", DEFAULT_REMOTE])
+
+    return url.stdout.strip() if url.returncode == 0 else ""
+
+
+def is_local_url(url: str) -> bool:
+    """Git's reading: file:// names a folder, any other scheme a network address, and so does a colon before any slash
+    (host:path), except a drive letter on Windows, where Git reads it as a folder."""
+    colon = url.find(":")
+    slash = url.find("/")
+    is_drive = sys.platform == "win32" and bool(WINDOWS_DRIVE_PATTERN.match(url))
+    is_host_path = colon >= 0 and not 0 <= slash < colon and not is_drive
+
+    return url.startswith(FILE_URL_PREFIX) or (URL_SCHEME_SEPARATOR not in url and not is_host_path)
+
+
+class RepositoryKind(Enum):
+    BARE = auto()
+    WORKING = auto()
+
+
+def read_repository_kind(run: Runner, folder: Path) -> RepositoryKind:
+    """Git looks upward from a folder for a repository, so the folder counts only as the repository itself: its Git
+    folder (bare, or a working tree's .git), or a working tree with its own .git."""
+    answer = run(["git", "-C", str(folder), "rev-parse", "--is-bare-repository", "--absolute-git-dir"])
+    lines = answer.stdout.splitlines()
+    git_folder = Path(lines[1]).resolve() if answer.returncode == 0 and len(lines) == 2 else None
+    is_bare = git_folder == folder and lines[0] == BARE_REPOSITORY_ANSWER
+    is_working = git_folder is not None and (git_folder == folder or (folder / GIT_DIRECTORY_NAME).exists())
+
+    if is_bare:
+        return RepositoryKind.BARE
+    elif is_working:
+        return RepositoryKind.WORKING
+    else:
+        raise InstallError(
+            EXIT_COMMAND_FAILED,
+            f"{folder}, which {DEFAULT_REMOTE} names, is not a Git repository folder (a disk not connected, a folder removed, or a bundle file), {NO_SOURCE_FOUND}: connect it, or point {DEFAULT_REMOTE} at the repository.",
+        )
+
+
+def is_upstream_copy(run: Runner, repository_root: Path) -> bool:
+    """A copy an install from upstream makes: a clone in a temporary folder named for it, with one commit checked out
+    on its own (clone_commit); an older installer makes it the same way, so it needs no option of its own."""
+    branch_lookup = run(["git", "-C", str(repository_root), "symbolic-ref", "--quiet", "HEAD"])
+
+    return (
+        repository_root.resolve().parent.name.startswith(UPSTREAM_COPY_PREFIX)
+        and branch_lookup.returncode == DETACHED_HEAD_EXIT_CODE
+    )
+
+
+def fetch_reviewed_branch(run: Runner, source: Path) -> None:
+    """A checkout compares with origin as it is now; the fetch updates the source's record of origin, as any fetch
+    there does."""
+    fetch = run(["git", "-C", str(source), "fetch", "--quiet", DEFAULT_REMOTE])
+
+    if fetch.returncode != 0:
+        print(f"Could not fetch {DEFAULT_REMOTE}, so this compares with its default branch as fetched last.")
+
+
+def check_reviewed_source(run: Runner, repository_root: Path, source: Path, is_copy: bool) -> None:
+    """--apply installs only reviewed work (decision 2026-12-17): a clean original checkout at the tip of origin's
+    default branch, or a copy an install from upstream made of a commit that branch holds, which is how --revision and
+    the scheduled install's put-back install older merged commits."""
+    check_repository_clean(run, repository_root)
+    if is_copy:
+        check_copy_source_found(repository_root, source)
+        check_held_by_default_branch(run, repository_root, source)
+    else:
+        check_original_checkout(repository_root)
+        check_at_default_branch_tip(run, repository_root, source)
+
+
+def read_checked_out_commit(run: Runner, repository_root: Path) -> str:
+    commit = read_head_commit(run, repository_root)
+
+    if commit is not None:
+        return commit
+    else:
+        raise InstallError(EXIT_COMMAND_FAILED, f"Git could not read the commit checked out in {repository_root}.")
+
+
+def check_copy_source_found(repository_root: Path, source: Path) -> None:
+    if source == repository_root.resolve():
+        raise InstallError(
+            EXIT_COMMAND_FAILED,
+            f"The repository {repository_root} was copied from cannot be found, so whether its default branch holds this commit cannot be read and nothing is installed.",
+        )
+
+
+def check_held_by_default_branch(run: Runner, repository_root: Path, source: Path) -> None:
+    head = read_checked_out_commit(run, repository_root)
+    name, tip = read_recorded_default_branch(run, str(source))
+
+    if not is_ancestor(run, str(source), head, tip):
+        raise InstallError(
+            EXIT_DIRTY_REPOSITORY,
+            f"This copy's commit {shorten_commit(head)} is not one {name} in {source} holds, so --apply installs nothing. Install what is merged with `{FROM_UPSTREAM_STEP}`.",
+        )
+
+
+def check_original_checkout(repository_root: Path) -> None:
+    if not is_original_checkout(repository_root):
+        raise InstallError(
+            EXIT_DIRTY_REPOSITORY,
+            f"--apply installs only from the repository's original checkout, and {repository_root} is a worktree or keeps its Git folder elsewhere. {TRY_ON_PURPOSE_STEP}.",
+        )
+
+
+def check_at_default_branch_tip(run: Runner, repository_root: Path, source: Path) -> None:
+    head = read_checked_out_commit(run, repository_root)
+    name, tip = read_default_branch(run, str(source))
+
+    if head != tip:
+        raise InstallError(
+            EXIT_DIRTY_REPOSITORY,
+            f"This checkout is at {shorten_commit(head)}, not at the tip {shorten_commit(tip)} of {name}, so --apply installs nothing. {TRY_ON_PURPOSE_STEP}; it records no installed commit, so a scheduled install stops until `{FROM_UPSTREAM_STEP}` runs again.",
+        )
 
 
 def read_merged_commit(run: Runner, repository: str, revision: str, name: str, tip: str) -> str:
@@ -2689,10 +2917,10 @@ def check_mods_have_marketplace(repository_root: Path) -> None:
 def check_repository_clean(run: Runner, repository_root: Path) -> None:
     status = run(["git", "-C", str(repository_root), "status", "--porcelain"])
 
-    if status.stdout.strip():
+    if status.returncode != 0 or status.stdout.strip():
         raise InstallError(
             EXIT_DIRTY_REPOSITORY,
-            "The repository has uncommitted changes. Commit them first, or pass --allow-dirty to install them anyway.",
+            "The repository has uncommitted changes, or Git could not read its state. Commit them first, or pass --allow-dirty to install them anyway.",
         )
 
 
@@ -2781,11 +3009,11 @@ def describe_record_problem(record: InstalledRecord | RecordProblem, path: Path,
     if isinstance(record, InstalledRecord):
         return f"{path} names the Claude folder {record.claude_home} and the Codex folder {record.codex_home}, not {platform_paths.claude_home} and {platform_paths.codex_home} that this run installs into"
     elif record is RecordProblem.MISSING:
-        return f"{path} is missing, so the commit installed here is unknown; install once by hand with `install.py --from-upstream --apply`, which records it"
+        return f"{path} is missing, so the commit installed here is unknown; install once by hand with `{FROM_UPSTREAM_STEP}`, which records it"
     elif record is RecordProblem.UNKNOWN_FORMAT:
         return f"{path} has a format this installer does not know; install once by hand with this version"
     else:
-        return f"{path} could not be read; install once by hand with `install.py --from-upstream --apply`, which writes it again"
+        return f"{path} could not be read; install once by hand with `{FROM_UPSTREAM_STEP}`, which writes it again"
 
 
 class Deadline:
@@ -3311,7 +3539,7 @@ class Installer:
         if self._conflicts:
             return "some files were not written because of merge conflicts"
         elif self._options.allow_dirty:
-            return "--allow-dirty installs files that may match no commit"
+            return "--allow-dirty installs files that may be neither committed nor merged"
         else:
             return None
 
@@ -3894,7 +4122,11 @@ def parse_options(arguments: Sequence[str]) -> Options:
         action="store_true",
         help="move installed files the repository no longer has to backups",
     )
-    parser.add_argument("--allow-dirty", action="store_true", help="install even with uncommitted or unpulled changes")
+    parser.add_argument(
+        "--allow-dirty",
+        action="store_true",
+        help="install files that are not committed or not merged, on purpose; no installed commit is recorded",
+    )
     parser.add_argument(
         FIRST_MERGE_FLAG,
         choices=[FIRST_MERGE_KEEP_LOCAL, FIRST_MERGE_USE_REPOSITORY],
@@ -3994,15 +4226,19 @@ def run_from_upstream(
     run: Runner,
     execute: Executor,
 ) -> int:
-    """Install through the clone's own install.py, so the files and the code that installs them come from one commit."""
-    repository = str(repository_root)
+    """Install through the clone's own install.py, so the files and the code that installs them come from one commit;
+    the commit comes from the source repository, so a clone of a task worktree installs main, not the task branch."""
+    source = find_source_repository(run, repository_root)
+    repository = str(source)
     fetch = run(["git", "-C", repository, "fetch", "--quiet", DEFAULT_REMOTE])
     name, tip = read_default_branch(run, repository)
+
+    check_recorded_default_branch(run, repository, name)
     commit = read_merged_commit(run, repository, options.revision, name, tip) if options.revision else tip
     checkout = None if options.leave_checkout else find_working_checkout(options, platform_paths, repository_root)
 
     print(
-        f"Installing {name} at {shorten_commit(commit)} from a temporary clone; work in {repository} that is not pushed stays out.",
+        f"Installing {name} at {shorten_commit(commit)} from a temporary clone; work in {repository_root} that is not pushed stays out.",
     )
     if fetch.returncode != 0:
         print(f"Could not fetch, so this is {name} as fetched last.")
@@ -4014,9 +4250,7 @@ def run_from_upstream(
     record = find_installed_record(platform_paths.home) if options.apply else None
 
     with hold_install_lock(platform_paths.home, options.apply) as lock_descriptor:
-        return run_copy(
-            run, execute, repository_root, commit, make_copy_arguments(options, checkout), lock_descriptor, record
-        )
+        return run_copy(run, execute, source, commit, make_copy_arguments(options, checkout), lock_descriptor, record)
 
 
 def find_working_checkout(options: Options, platform_paths: Platform, repository_root: Path) -> Path:
@@ -4047,7 +4281,14 @@ def run_copy(
 def run_install(platform_paths: Platform, options: Options) -> int:
     with hold_install_lock(platform_paths.home, options.apply):
         check_registered_entries(REPOSITORY_ROOT)
-        if not options.allow_dirty:
+        if options.apply and not options.allow_dirty:
+            source = find_source_repository(run_command, REPOSITORY_ROOT)
+            is_copy = is_upstream_copy(run_command, REPOSITORY_ROOT)
+
+            if not is_copy:
+                fetch_reviewed_branch(run_command, source)
+            check_reviewed_source(run_command, REPOSITORY_ROOT, source, is_copy)
+        elif not options.allow_dirty:
             run_command(["git", "-C", str(REPOSITORY_ROOT), "fetch", "--quiet"])
             check_repository_clean(run_command, REPOSITORY_ROOT)
             check_repository_up_to_date(run_command, REPOSITORY_ROOT)
@@ -4082,7 +4323,9 @@ def run_unattended(repository_root: Path, platform_paths: Platform, run: Runner)
 def install_unattended(repository_root: Path, platform_paths: Platform, run: Runner) -> RunResult:
     try:
         with hold_install_lock(platform_paths.home, True) as lock_descriptor:
-            return UnattendedInstall(repository_root, platform_paths, run, lock_descriptor).run()
+            source = find_source_repository(run, repository_root)
+
+            return UnattendedInstall(source, platform_paths, run, lock_descriptor).run()
     except InstallError as error:
         return make_error_result(error)
     except OSError as error:
@@ -4128,12 +4371,13 @@ class UnattendedInstall:
         known to hold P; a record naming anything else runs nothing."""
         name, selected = read_default_branch(Deadline(self._run, CLONE_SECONDS).run, str(self._repository))
 
+        check_recorded_default_branch(self._run, str(self._repository), name)
         if is_ancestor(self._run, str(self._repository), previous, selected):
             return self._install_over_merged(name, selected, previous, directory)
         else:
             return RunResult(
                 Outcome.NEEDS_PERSON,
-                f"Nothing was run or installed: {shorten_commit(previous)}, the installed commit, is not on {name} at {shorten_commit(selected)}, and only code the default branch holds runs unattended; install by hand with `install.py --from-upstream --apply`.",
+                f"Nothing was run or installed: {shorten_commit(previous)}, the installed commit, is not on {name} at {shorten_commit(selected)}, and only code the default branch holds runs unattended; install by hand with `{FROM_UPSTREAM_STEP}`.",
                 selected,
                 previous,
                 previous,
