@@ -24,6 +24,7 @@ GITHUB_DOUBLE_STATE at a folder holding state.json:
      "jobs": {"<job id>": <REST job>}, "annotations": {"<job id>": [<annotations>]},
      "runs": {"<run id>": <REST workflow run>},
      "afterRerun": {"jobs": [[<jobs>], ...]},
+     "afterReruns": [{"jobs": [[<jobs>], ...]}, ...],
      "rerunAnswer": "ok" | "refused" | "lost" | "lost-unseen",
      "selfHostedRunners": <count>, "ownerType": "User" | "Organization",
      "afterUpdateCancel": {"runId": <id>, "jobId": <id>}}
@@ -60,8 +61,9 @@ refs/pull/<number>/head at each open pull request's head, as GitHub keeps it
 for every pull request, and a merge with deleteBranchOnMerge deletes the head
 branch after that ref holds it. Each call is appended to calls.jsonl.
 A job re-run (POST actions/jobs/<id>/rerun) raises its run's attempt, keeps the
-job among the head's earlier jobs, and makes afterRerun's jobs the head's
-check sequence; "refused" fails without doing that, "lost" does it and still
+job among the head's earlier jobs, and makes the next entry of afterReruns,
+or afterRerun's jobs once that is empty, the head's check sequence;
+"refused" fails without doing that, "lost" does it and still
 fails, as a request whose answer never arrived, and "lost-unseen" fails while
 GitHub's records do not show the new attempt yet. afterUpdateCancel records
 GitHub's note and run for a job of the head update-branch makes that was
@@ -530,13 +532,23 @@ def rerun_job(state: dict[str, Any], job_id: str) -> int:
 
         state["runs"][str(job["run_id"])]["run_attempt"] += 1
         state.setdefault("earlierJobs", {}).setdefault(head, []).append(job)
-        state.setdefault("checkSequences", {})[head] = state["afterRerun"]["jobs"]
+        state.setdefault("checkSequences", {})[head] = take_rerun_jobs(state)
         state.get("shownChecks", {}).pop(head, None)
         if answer == "lost":
             print(LOST_ANSWER, file=sys.stderr)
             return EXIT_FAILED
         else:
             return EXIT_SUCCESS
+
+
+def take_rerun_jobs(state: dict[str, Any]) -> list[list[dict[str, Any]]]:
+    """The check sequence of the next re-run: one entry of afterReruns per re-run, then afterRerun's for the rest."""
+    queued = state.get("afterReruns") or []
+
+    if queued:
+        return queued.pop(0)["jobs"]
+    else:
+        return state["afterRerun"]["jobs"]
 
 
 def print_contents(remote: str, path: str, ref: str) -> int:
