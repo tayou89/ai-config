@@ -45,6 +45,7 @@ pr_merge.RERUN_DELAY_SECONDS = {SHORT_RERUN_PAUSES!r}
 sys.exit(pr_merge.main(sys.argv[2:]))
 """
 REAL_TIME_LIMIT_SECONDS = 120.0
+TEST_CLOCK_START_SECONDS = 1000.0
 PR_VIEW_CALL = ["pr", "view"]
 MERGEABLE = "MERGEABLE"
 CONFLICTING = "CONFLICTING"
@@ -154,13 +155,15 @@ class SleepClock:
     How fast the computer runs the steps between sleeps then cannot use up a wait: on a busy laptop the steps before a
     re-run once took longer than a six-second wait, so the re-run was never asked (2026-12-05). The re-run judgment
     reads the same clock, since pr-merge hands it a deadline. A run still going after two minutes of real time, the
-    limit these tests gave pr-merge as a process, fails instead of hanging.
+    limit these tests gave pr-merge as a process, fails instead of hanging. It starts at a fixed whole number rather
+    than the computer's own clock, which is only a few hundred seconds on a freshly started GitHub runner: there the
+    pauses' steps did not add up exactly to the pause (299.99999999999994 seconds for 300, 2026-12-17).
     """
 
     def __init__(self) -> None:
-        self.now = time.monotonic()
+        self.now = TEST_CLOCK_START_SECONDS
         self.slept_seconds = 0.0
-        self._real_deadline = self.now + REAL_TIME_LIMIT_SECONDS
+        self._real_deadline = time.monotonic() + REAL_TIME_LIMIT_SECONDS
 
     def __getattr__(self, name: str) -> Any:
         return getattr(time, name)
@@ -1343,6 +1346,10 @@ class RerunGateTest(unittest.TestCase):
         self.check = pr_merge.CancelledCheck(name="checks", job_id=JOB_ID, run_id=RUN_ID, attempt=1)
         self.clock = SleepClock()
         self.waiting = make_pull_request([CANCELLED_CHECK], "OPEN")
+        clock = mock.patch.object(pr_merge, "time", self.clock)
+
+        clock.start()
+        self.addCleanup(clock.stop)
 
     def make_limit(self, seconds: float) -> Any:
         return pr_merge.WaitLimit(deadline=self.clock.monotonic() + seconds, poll_seconds=GATE_POLL_SECONDS)
@@ -1415,7 +1422,6 @@ class RerunGateTest(unittest.TestCase):
 
     def pause_and_rerun(self, check: Any, seconds: float, reads: list[Any]) -> tuple[Any, Any]:
         with (
-            mock.patch.object(pr_merge, "time", self.clock),
             mock.patch.object(pr_merge, "view_pull_request", side_effect=reads),
             mock.patch.object(pr_merge, "request_reruns", return_value=[]) as request,
             contextlib.redirect_stdout(io.StringIO()),
