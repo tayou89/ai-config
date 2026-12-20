@@ -7,9 +7,7 @@ Moved from bypass-guard-hook.py so the bypass guard and the secret read guard ju
 from __future__ import annotations
 
 import dataclasses
-import functools
 import itertools
-import os
 import re
 import shlex
 from collections.abc import Sequence
@@ -35,10 +33,8 @@ from shell_command import (
     OPTION_PREFIX,
     ORIGIN_SEPARATOR,
     CommandCall,
-    CommandExpander,
-    ShellDefinitions,
+    expand_bare_command,
     expand_shell_command,
-    read_text_file,
     split_ssh_command,
 )
 from skill_gate_records import get_config_directory
@@ -194,7 +190,6 @@ _SEPARATED_RUNNERS = frozenset({("mise", "exec"), ("mise", "x")})
 _UV_SCRIPT_OPTIONS = frozenset({"-s", "--script", "--gui-script"})
 _PYTHON_SCRIPT_SUFFIXES = (".py", ".pyw")
 PYTHON_PROGRAM = "python"
-_KNOWN_APP_LAUNCHERS = ("/Applications/Orca.app/Contents/Resources/bin/orca",)
 MODULE_OPTION = "-m"
 _STDIN_SCRIPT_WORDS = frozenset({"-", "-s"})
 _SHELL_CODE_LETTERS = frozenset("c")
@@ -224,35 +219,7 @@ def expand_calls(tool_name: str, tool_input: dict[str, Any], cwd: str | None) ->
 
 
 def expand_command(command: str, cwd: str | None) -> list[CommandCall]:
-    """The calls a command line may run, reading no app launcher the guard knows, such as Orca's `orca`: the guard
-    judges such a launcher by the call that runs it, as it would a compiled program, since the parser cannot follow
-    the words a launcher hands on (`"$@"`), which made every Orca command run by its path look hidden (replay of 7
-    days of commands, 2026-11-30)."""
-    return expand_shell_command(
-        command,
-        cwd,
-        get_config_directory(),
-        read_file=_read_text_except_launchers,
-    )
-
-
-def _read_text_except_launchers(path: str) -> str | None:
-    return None if is_known_app_launcher(path) else read_text_file(path)
-
-
-def is_known_app_launcher(path: str) -> bool:
-    """Whether a path is a launcher an installed app ships whose whole work is to start a program of that app with
-    the words it gets: Orca's `orca` runs the session's own Orca command or the app's program with its command-line
-    script (`exec "$SESSION_CLI" "$@"`, read 2026-11-30). A script that only sits in an app's folder is read like
-    any other, since an app folder can be made anywhere (review of the code, 2026-11-30)."""
-    return any(_is_same_file(path, launcher) for launcher in _KNOWN_APP_LAUNCHERS)
-
-
-def _is_same_file(path: str, other: str) -> bool:
-    try:
-        return os.path.samefile(os.path.expanduser(path), other)
-    except OSError:
-        return False
+    return expand_shell_command(command, cwd, get_config_directory())
 
 
 def add_inner_calls(calls: list[CommandCall]) -> ExpandedCalls:
@@ -274,7 +241,7 @@ def _list_inner_calls(call: CommandCall) -> list[CommandCall]:
     of the code, 2026-11-30)."""
     runner_words = read_runner_words(call)
     runner_calls = _expand_runner_command(shlex.join(runner_words), call) if runner_words else []
-    remote_calls = [inner for text in list_remote_texts(call) for inner in _expand_remote_command(text)]
+    remote_calls = [inner for text in list_remote_texts(call) for inner in expand_bare_command(text)]
     runner_label = f"{RUNNER_ORIGIN_PREFIX}{read_program(call)}"
     remote_label = f"{REMOTE_ORIGIN_PREFIX}{_read_remote_host(call)}"
 
@@ -370,7 +337,7 @@ def _expand_runner_command(command: str, runner: CommandCall) -> list[CommandCal
     """A runner starts its command in its own folder here, or in the one uv's `--directory` names, and on the other
     machine when ssh runs the runner."""
     if is_remote(runner):
-        return _expand_remote_command(command)
+        return expand_bare_command(command)
     else:
         return expand_command(command, _read_runner_folder(runner))
 
@@ -408,19 +375,6 @@ def _read_uv_directory(words: Sequence[str]) -> str:
     return folder
 
 
-@functools.cache
-def _expand_remote_command(command: str) -> list[CommandCall]:
-    """A command for another machine, read in no known folder and without this computer's shell definitions, Git and
-    gh aliases, files, or variables, which that machine does not share (review of the code, 2026-11-30)."""
-    expander = CommandExpander(ShellDefinitions({}, {}), _read_nothing, _read_nothing, _read_nothing)
-
-    return expander.expand(command, None, {})
-
-
-def _read_nothing(*_: str | None) -> None:
-    return None
-
-
 def _mark_origin(call: CommandCall, parent: CommandCall, label: str) -> CommandCall:
     parts = [part for part in (parent.origin, label, call.origin) if part]
 
@@ -453,7 +407,7 @@ def _read_remote_host(call: CommandCall) -> str:
 
 
 def reads_remote_program_input(command: str) -> bool:
-    remote = _expand_remote_command(command)
+    remote = expand_bare_command(command)
 
     return not remote or any(map(reads_program_from_stdin, remote))
 

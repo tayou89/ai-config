@@ -26,6 +26,7 @@ from workflow_world import SCRIPTS_DIRECTORY, load_script
 guard = load_script("bypass-guard-hook")
 command_calls = sys.modules["command_calls"]
 command_reading = sys.modules["command_reading"]
+shell_command = sys.modules["shell_command"]
 # The judge module the guard imported, so the judgments below are its own types.
 rerun_module = sys.modules[guard.RerunCallJudgment.__module__]
 install = load_script("install")
@@ -1877,6 +1878,25 @@ class SecretTest(GuardTestCase):
         self.assertNotIn(token, output[OUTPUT_KEY][REASON_KEY])
         self.assertIn("$GITHUB_TOKEN", output[OUTPUT_KEY][REASON_KEY])
 
+    def test_a_search_that_leaves_a_secret_file_out_is_not_asked_about(self) -> None:
+        """The names a call leaves out are no use of them (2026-12-17); a search that keeps the file, and shell words
+        that set its name up for a later use, are still asked about."""
+        folder = self.world.other
+
+        (folder / ".env").write_text("API_KEY=placeholder\n", encoding=ENCODING)
+        self.check_commands(
+            [
+                ("grep -r --exclude=.env KEY .", PASS),
+                ("rg -g '!.env' KEY .", PASS),
+                ("git grep KEY -- . ':!.env'", PASS),
+                ("tree -a -I .env", PASS),
+                ("grep -r --include=.env KEY .", ASK),
+                ("export ENV_FILE=.env", ASK),
+                ("case .env in *.env) true;; esac", ASK),
+            ],
+            folder,
+        )
+
 
 class OutwardTest(GuardTestCase):
     def test_sending_out_publishing_and_tunnels_are_asked_about(self) -> None:
@@ -2538,7 +2558,7 @@ class ReplayFindingsTest(GuardTestCase):
         known = self.make_program(self.world.other / "Orca.app" / "Contents" / "Resources" / "bin" / "orca", launcher)
         other = self.make_program(self.world.home / "Applications" / "Tool.app" / "Contents" / "bin" / "tool", launcher)
 
-        with mock.patch.object(command_calls, "_KNOWN_APP_LAUNCHERS", (str(known),)):
+        with mock.patch.object(shell_command, "_KNOWN_APP_LAUNCHERS", (str(known),)):
             self.check_commands([(f"{known} status", PASS), (f"{other} status", ASK)], self.world.other)
 
     def test_uv_runs_python_scripts_and_web_addresses_with_python(self) -> None:
@@ -2680,7 +2700,7 @@ class ReplayFindingsTest(GuardTestCase):
         outside = self.make_program(self.world.other / "x.py", code)
 
         self.check_commands([(f"python3 {inside}", ASK), (f"python3 {outside}", ASK)], self.world.other)
-        with mock.patch.object(command_calls, "_KNOWN_APP_LAUNCHERS", (str(inside),)):
+        with mock.patch.object(shell_command, "_KNOWN_APP_LAUNCHERS", (str(inside),)):
             self.check_commands([(f"python3 {inside}", PASS)], self.world.other)
 
 
