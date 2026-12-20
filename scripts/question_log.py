@@ -63,6 +63,12 @@ CONTEXT_LIMIT = 3
 CONTEXT_TEXT_LIMIT = 240
 _MACHINE_PREFIXES = ("<", "[STARTED", "Background (from", "Caveat:", "Stop hook feedback:")
 _PASTED_PREFIX = "<pasted_content"
+_STARTED_BRIEF_PREFIXES = ("[STARTED BY SESSION ", "[STARTED AS TOP-LEVEL BY SESSION ")
+_PASTED_BLOCK = re.compile(r"<pasted_content((?:\s[^>]*)?)>([\s\S]*)</pasted_content\1>")
+_PASTED_TAG = "<pasted_content"
+_ORCA_NOTICE = r"You have \d+ orchestration messages?\. Run `orca orchestration check --terminal [^`\s]+`\."
+_USAGE_RESET_NOTICE = r"Your claude\.ai usage limit has reset\. Continue the task you were working on when the limit was reached; do not repeat work that is already complete\."
+_PROGRAM_NOTICES = re.compile(rf"(?:(?:{_ORCA_NOTICE}|{_USAGE_RESET_NOTICE})\s*)+")
 _ENCODING = "utf-8"
 _KIND = "kind"
 _KEY = "key"
@@ -316,10 +322,27 @@ def format_matches(matches: list[Match], failures: list[str], text_limit: int) -
     return "\n".join([*lines, *incomplete])
 
 
-def is_human_text(text: str) -> bool:
+def is_turn_input(text: str) -> bool:
+    """Whether an input opens a turn of its own: notices folded into a running turn do not, pasted text does."""
     stripped = text.lstrip()
 
     return bool(stripped) and (stripped.startswith(_PASTED_PREFIX) or not stripped.startswith(_MACHINE_PREFIXES))
+
+
+def is_human_text(text: str) -> bool:
+    """Whether an input holds the user's own words. Another program's notice typed into the terminal, or a started
+    brief pasted alone, reaches a hook just like typing, so only their whole known text tells them apart."""
+    stripped = text.strip()
+
+    return is_turn_input(stripped) and not _is_program_input(stripped)
+
+
+def _is_program_input(text: str) -> bool:
+    pasted = _PASTED_BLOCK.fullmatch(text)
+    inner = pasted.group(2).strip() if pasted else ""
+    is_lone_brief = inner.startswith(_STARTED_BRIEF_PREFIXES) and _PASTED_TAG not in inner
+
+    return _PROGRAM_NOTICES.fullmatch(text) is not None or is_lone_brief
 
 
 def list_words(text: str) -> set[str]:
@@ -407,7 +430,12 @@ def _list_observed_answers(search: Search) -> Iterator[Match]:
         for entry in _read_entries(path, search):
             questions = entry.get(_QUESTIONS) or []
 
-            if entry.get(_KIND) == KIND_INPUT and questions and all(isinstance(item, dict) for item in questions):
+            if (
+                entry.get(_KIND) == KIND_INPUT
+                and questions
+                and all(isinstance(item, dict) for item in questions)
+                and is_human_text(str(entry.get(_TEXT, "")))
+            ):
                 asked = " / ".join(str(question.get(_TEXT, "")) for question in questions)
 
                 yield Match(

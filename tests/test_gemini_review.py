@@ -201,7 +201,7 @@ class AgentTest(unittest.TestCase):
                     self.agent.write_text(content, encoding="utf-8")
                 with self.assertRaisesRegex(
                     gemini.GeminiRefusal,
-                    re.escape("run install.py --apply, or else " + gemini.FALLBACK_STEP),
+                    re.escape(f"run {gemini.INSTALL_STEP}, or else " + gemini.FALLBACK_STEP),
                 ):
                     gemini.check_reviewer_agent(self.home)
         self.agent.unlink(missing_ok=True)

@@ -3,17 +3,26 @@
 Each test builds a small repository with the real check script, the real
 hook, a stand-in sync script, and a one-file test suite that reads
 value.txt from the copied index. Commits go through plain git with
-core.hooksPath set, as they do in the shared checkout.
+core.hooksPath set, as they do in the shared checkout. The parallel test
+run that only GitHub's check uses is tested on small test folders of its own.
 """
 
 from __future__ import annotations
 
+import contextlib
+import io
 import os
 import shutil
+import signal
 import subprocess
 import tempfile
+import threading
+import time
 import unittest
 from pathlib import Path
+from unittest import mock
+
+from workflow_world import load_script
 
 REPOSITORY_ROOT = Path(__file__).resolve().parent.parent
 COPIED_FILES = ("scripts/check-commit.py", "scripts/secret_files.py", ".githooks/pre-commit")
@@ -25,10 +34,11 @@ PASSING_STAND_IN = "import sys\nsys.exit(0)\n"
 FAILING_STAND_IN = "import sys\nsys.exit(1)\n"
 STAND_IN_SCRIPTS = ("sync-shared-rules.py", "check-references.py", "check-rule-size.py", "check-codex-skills.py")
 RUNNER = "scripts/check-commit.py"
+PARALLEL_TESTS_OPTION = "--parallel-tests"
 SYNC_STAND_IN = "scripts/sync-shared-rules.py"
 SAMPLE_TEST_NAME = "test_value_in_the_copied_index"
 SKIPPED_TESTS = "tests: not run"
-TESTS_CHECK_LINE = '    ("tests",'
+TESTS_CHECK_LINE = "    (TESTS_CHECK,"
 ADDED_CHECK_NAME = "a check only the edited runner lists"
 ADDED_CHECK_LINE = f'    ("{ADDED_CHECK_NAME}", ["scripts/added-check.py"]),\n'
 SIZE_SCRIPT = "scripts/check-rule-size.py"
@@ -36,6 +46,101 @@ SIZE_RECORD = "always-loaded-sizes.json"
 SIZE_RULE_FILES = {"CLAUDE.md": 1_000, "rules/core.md": 1_000, "codex/global-instructions.md": 1_000}
 SIZE_SETTINGS = '{"config": {"project_doc_max_bytes": 65536}}\n'
 CODEX_HOME_VARIABLE = "CODEX_HOME"
+CHILD_PID_FILE = "child.pid"
+TESTS_FOLDER = "tests"
+EXTRA_FOLDER = "extra"
+PACKAGE_MARKER = "__init__.py"
+LONG_SLEEP_SECONDS = 300
+PASSING_NAME = "test_passing.py"
+HELPER_NAME = "helper_value.py"
+HELPER_TEXT = "VALUE = 1\n"
+PASSING_FILE = '''import unittest
+
+import helper_value
+
+
+class PassingTest(unittest.TestCase):
+    def test_reads_a_helper_beside_it(self):
+        self.assertEqual(helper_value.VALUE, 1)
+
+    def test_passes(self):
+        self.assertTrue(True)
+'''
+SKIPPING_FILE = '''import unittest
+
+
+class SkippingTest(unittest.TestCase):
+    @unittest.skip("not here")
+    def test_skipped(self):
+        pass
+
+    def test_passes(self):
+        self.assertTrue(True)
+'''
+FAILING_FILE = '''import unittest
+
+
+class FailingTest(unittest.TestCase):
+    def test_fails(self):
+        self.fail("failure-marker")
+'''
+BROKEN_IMPORT_FILE = "import module_that_does_not_exist_zz\n"
+EARLY_EXIT_FILE = '''import os
+import unittest
+
+
+class EarlyExitTest(unittest.TestCase):
+    def test_leaves_without_a_result(self):
+        os._exit(0)
+'''
+DELEGATING_FILE = '''import os
+import unittest
+
+
+class DelegatingTest(unittest.TestCase):
+    def test_passes(self):
+        self.assertTrue(True)
+
+
+def load_tests(loader, tests, pattern):
+    extra = os.path.join(os.path.dirname(__file__), "extra")
+    tests.addTests(loader.discover(extra, pattern=pattern, top_level_dir=extra))
+    return tests
+'''
+DELEGATED_FILE = '''import unittest
+
+
+class DelegatedTest(unittest.TestCase):
+    def test_passes(self):
+        self.assertTrue(True)
+'''
+STUCK_FILE = f'''import subprocess
+import time
+import unittest
+from pathlib import Path
+
+
+class StuckTest(unittest.TestCase):
+    def test_hangs(self):
+        child = subprocess.Popen(["sleep", "{LONG_SLEEP_SECONDS}"])
+        Path("{CHILD_PID_FILE}").write_text(str(child.pid))
+        time.sleep({LONG_SLEEP_SECONDS})
+'''
+LEFT_RUNNING_FILE = f'''import subprocess
+import unittest
+from pathlib import Path
+
+
+class LeftRunningTest(unittest.TestCase):
+    def test_leaves_a_program_running(self):
+        child = subprocess.Popen(["sleep", "{LONG_SLEEP_SECONDS}"])
+        Path("{CHILD_PID_FILE}").write_text(str(child.pid))
+'''
+STUCK_NAME = "test_stuck.py"
+SHORT_TEST_LIMIT_SECONDS = 4.0
+QUICK_RUN_SECONDS = 60.0
+PROCESS_WAIT_SECONDS = 5.0
+PROCESS_POLL_SECONDS = 0.1
 SAMPLE_TEST = '''import os
 import unittest
 from pathlib import Path
@@ -68,8 +173,8 @@ class CheckCommitFixture:
             shutil.copy2(REPOSITORY_ROOT / relative, target)
         for stand_in in STAND_IN_SCRIPTS:
             (self.repository / "scripts" / stand_in).write_text(PASSING_STAND_IN)
-        (self.repository / "tests").mkdir()
-        (self.repository / "tests" / "test_sample.py").write_text(SAMPLE_TEST)
+        (self.repository / TESTS_FOLDER).mkdir()
+        (self.repository / TESTS_FOLDER / "test_sample.py").write_text(SAMPLE_TEST)
         (self.repository / "value.txt").write_text(GOOD_VALUE)
         self.run_git("init", "-q", "-b", "main")
         self.run_git("config", "core.hooksPath", ".githooks")
@@ -115,8 +220,10 @@ class CheckCommitFixture:
         shutil.copy2(REPOSITORY_ROOT / SIZE_SCRIPT, self.repository / SIZE_SCRIPT)
         for path, size in SIZE_RULE_FILES.items():
             self.write(path, "x" * size)
+        for path, ceiling in load_script("check-rule-size").SKILL_CEILINGS.items():
+            self.write(path, "x" * ceiling)
         self.write("codex/settings.json", SIZE_SETTINGS)
-        self.write(SIZE_RECORD, '{"claude": 2000, "codex_global": 1000}\n')
+        self.write(SIZE_RECORD, '{"claude": 2000, "claude_project": 1000, "codex_global": 1000}\n')
         (self.codex_home / "sessions").mkdir(parents=True)
         self.run_git("add", ".")
         self.run_git("commit", "-q", "-m", "Chore: add the real size check")
@@ -238,7 +345,7 @@ class CheckCommitTest(unittest.TestCase):
     def test_size_record_is_read_from_the_index(self) -> None:
         self.fixture.add_real_size_check()
         self.fixture.write("CLAUDE.md", "x" * 1_100)
-        self.fixture.write(SIZE_RECORD, '{"claude": 2100, "codex_global": 1000}\n')
+        self.fixture.write(SIZE_RECORD, '{"claude": 2100, "claude_project": 1100, "codex_global": 1000}\n')
         self.fixture.run_git("add", "CLAUDE.md")
         rules_only = self.fixture.run_git("commit", "-q", "-m", "Feat: grow the rules", check=False)
 
@@ -272,9 +379,9 @@ class CheckAgainstTest(unittest.TestCase):
     def tearDown(self) -> None:
         self.fixture.directory.cleanup()
 
-    def run_check(self) -> subprocess.CompletedProcess[str]:
+    def run_check(self, *options: str) -> subprocess.CompletedProcess[str]:
         return subprocess.run(
-            ["python3", "scripts/check-commit.py", "--against", self.base],
+            ["python3", "scripts/check-commit.py", "--against", self.base, *options],
             env=self.fixture.environment(),
             cwd=self.fixture.repository,
             capture_output=True,
@@ -300,6 +407,18 @@ class CheckAgainstTest(unittest.TestCase):
         self.assertNotEqual(result.returncode, 0)
         self.assertIn("tests", result.stderr)
 
+    def test_parallel_tests_run_the_checked_out_tree(self) -> None:
+        self.commit("other.txt", "fine\n")
+        passing = self.run_check(PARALLEL_TESTS_OPTION)
+
+        self.commit("value.txt", BAD_VALUE)
+        failing = self.run_check(PARALLEL_TESTS_OPTION)
+
+        self.assertEqual(passing.returncode, 0, passing.stderr)
+        self.assertIn("Ran 1 tests (0 skipped) in 1 files", passing.stderr)
+        self.assertNotEqual(failing.returncode, 0)
+        self.assertIn("FAILED: test_sample.py", failing.stderr)
+
     def test_failing_quick_check_skips_the_tests(self) -> None:
         self.commit("value.txt", BAD_VALUE)
         self.commit(SYNC_STAND_IN, FAILING_STAND_IN)
@@ -323,6 +442,171 @@ class CheckAgainstTest(unittest.TestCase):
 
         self.assertNotEqual(result.returncode, 0)
         self.assertIn("token scan", result.stderr)
+
+
+class ParallelTestsTest(unittest.TestCase):
+    """The one-process-per-file run that `check-commit.py --parallel-tests` uses on GitHub's check."""
+
+    check_commit = load_script("check-commit")
+
+    def setUp(self) -> None:
+        self.directory = tempfile.TemporaryDirectory()
+        self.root = Path(self.directory.name)
+        self.tests = self.root / TESTS_FOLDER
+        self.tests.mkdir()
+
+    def tearDown(self) -> None:
+        self.stop_child()
+        self.directory.cleanup()
+
+    def write_test(self, name: str, text: str) -> None:
+        (self.tests / name).write_text(text)
+
+    def write_passing_files(self) -> None:
+        self.write_test(PASSING_NAME, PASSING_FILE)
+        self.write_test(HELPER_NAME, HELPER_TEXT)
+
+    def run_tests(self) -> tuple[bool, str]:
+        stream = io.StringIO()
+
+        with contextlib.redirect_stderr(stream):
+            passed = self.check_commit.run_parallel_tests(str(self.root))
+        return passed, stream.getvalue()
+
+    def read_child(self) -> int:
+        return int((self.root / CHILD_PID_FILE).read_text())
+
+    def stop_child(self) -> None:
+        with contextlib.suppress(FileNotFoundError, ProcessLookupError, ValueError):
+            os.kill(self.read_child(), signal.SIGKILL)
+
+    def wait_for_child(self) -> None:
+        deadline = time.monotonic() + PROCESS_WAIT_SECONDS
+
+        while time.monotonic() < deadline and not (self.root / CHILD_PID_FILE).is_file():
+            time.sleep(PROCESS_POLL_SECONDS)
+
+    def is_child_gone(self) -> bool:
+        deadline = time.monotonic() + PROCESS_WAIT_SECONDS
+
+        alive = self.is_child_alive()
+
+        while alive and time.monotonic() < deadline:
+            time.sleep(PROCESS_POLL_SECONDS)
+            alive = self.is_child_alive()
+        return not alive
+
+    def is_child_alive(self) -> bool:
+        try:
+            os.kill(self.read_child(), 0)
+            return True
+        except ProcessLookupError:
+            return False
+
+    def test_counts_every_file_with_its_skips_and_helpers(self) -> None:
+        self.write_passing_files()
+        self.write_test("test_skipping.py", SKIPPING_FILE)
+        passed, output = self.run_tests()
+
+        self.assertTrue(passed, output)
+        self.assertIn("Ran 4 tests (1 skipped) in 2 files, 2 at once", output)
+        self.assertIn("slowest:", output)
+
+    def test_a_load_tests_hook_gets_the_suite_pattern(self) -> None:
+        self.write_test("test_delegating.py", DELEGATING_FILE)
+        (self.tests / EXTRA_FOLDER).mkdir()
+        (self.tests / EXTRA_FOLDER / "test_delegated.py").write_text(DELEGATED_FILE)
+        passed, output = self.run_tests()
+
+        self.assertTrue(passed, output)
+        self.assertIn("Ran 2 tests", output)
+
+    def test_a_folder_that_is_not_a_package_may_hold_one(self) -> None:
+        self.write_passing_files()
+        (self.tests / "fixtures" / "package").mkdir(parents=True)
+        (self.tests / "fixtures" / "package" / PACKAGE_MARKER).write_text("")
+        passed, output = self.run_tests()
+
+        self.assertTrue(passed, output)
+
+    def test_a_test_package_stops_the_run_before_any_file(self) -> None:
+        self.write_passing_files()
+        (self.tests / "more").mkdir()
+        (self.tests / "more" / PACKAGE_MARKER).write_text("")
+        passed, output = self.run_tests()
+
+        self.assertFalse(passed)
+        self.assertIn("stops at the packages", output)
+        self.assertNotIn("Ran ", output)
+
+    def test_a_failing_file_fails_the_run_and_shows_its_output(self) -> None:
+        self.write_passing_files()
+        self.write_test("test_failing.py", FAILING_FILE)
+        passed, output = self.run_tests()
+
+        self.assertFalse(passed)
+        self.assertIn("[test_failing.py]", output)
+        self.assertIn("failure-marker", output)
+        self.assertIn("FAILED: test_failing.py", output)
+
+    def test_a_file_that_cannot_load_fails_the_run(self) -> None:
+        self.write_test("test_broken.py", BROKEN_IMPORT_FILE)
+        passed, output = self.run_tests()
+
+        self.assertFalse(passed)
+        self.assertIn("FAILED: test_broken.py", output)
+
+    def test_a_file_that_ends_without_its_record_fails(self) -> None:
+        self.write_test("test_early_exit.py", EARLY_EXIT_FILE)
+        passed, output = self.run_tests()
+
+        self.assertFalse(passed)
+        self.assertIn("FAILED: test_early_exit.py", output)
+
+    def test_no_test_fails_the_run(self) -> None:
+        self.write_test(HELPER_NAME, HELPER_TEXT)
+        passed, output = self.run_tests()
+
+        self.assertFalse(passed)
+        self.assertIn("FAILED: no test ran", output)
+
+    def test_a_file_past_its_limit_is_stopped_with_the_programs_it_started(self) -> None:
+        self.write_test(STUCK_NAME, STUCK_FILE)
+        started = time.monotonic()
+
+        with mock.patch.object(self.check_commit, "TEST_FILE_TIMEOUT_SECONDS", SHORT_TEST_LIMIT_SECONDS):
+            passed, output = self.run_tests()
+        self.assertFalse(passed)
+        self.assertLess(time.monotonic() - started, QUICK_RUN_SECONDS)
+        self.assertIn(f"{STUCK_NAME} ran past", output)
+        self.assertTrue(self.is_child_gone())
+
+    def test_a_stopped_run_stops_its_files_and_the_programs_they_started(self) -> None:
+        self.write_test(STUCK_NAME, STUCK_FILE)
+
+        with tempfile.TemporaryDirectory() as records:
+            processes = self.check_commit.TestFileProcesses(str(self.root), Path(records))
+            results = []
+            runner = threading.Thread(target=lambda: results.append(processes.run(self.tests / STUCK_NAME)))
+
+            runner.start()
+            self.wait_for_child()
+            stopped = processes.stop()
+            runner.join(QUICK_RUN_SECONDS)
+            late = processes.run(self.tests / STUCK_NAME)
+        self.assertEqual(stopped, [STUCK_NAME])
+        self.assertFalse(results[0].passed)
+        self.assertTrue(self.is_child_gone())
+        self.assertFalse(late.passed)
+        self.assertEqual(late.tests, 0)
+
+    def test_a_program_a_test_leaves_running_does_not_hold_the_run(self) -> None:
+        self.write_test("test_left_running.py", LEFT_RUNNING_FILE)
+        started = time.monotonic()
+        passed, output = self.run_tests()
+
+        self.assertTrue(passed, output)
+        self.assertLess(time.monotonic() - started, QUICK_RUN_SECONDS)
 
 
 if __name__ == "__main__":

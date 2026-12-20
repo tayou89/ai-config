@@ -23,8 +23,8 @@ import subprocess
 import sys
 import tempfile
 import unittest
-from collections.abc import Callable
-from contextlib import redirect_stderr, redirect_stdout
+from collections.abc import Callable, Iterator
+from contextlib import contextmanager, redirect_stderr, redirect_stdout
 from pathlib import Path, PurePosixPath, PureWindowsPath
 from typing import Any, List, Sequence
 from unittest import mock
@@ -60,6 +60,11 @@ LOCAL_HOOK_COMMAND = "echo hook added on this computer"
 DROPPED_HOOK_COMMAND = 'python3 "$HOME/.claude/scripts/retired-hook.py"'
 OLD_COMMIT = "0123abc"
 STUB_COMMIT = "0123456789abcdef0123456789abcdef01234567"
+# A network address no server answers on (the discard port of this computer), so a fetch fails at once.
+UNREACHABLE_REMOTE = "https://127.0.0.1:9/missing.git"
+NOT_AT_TIP = "not at the tip"
+NOT_A_REPOSITORY = "not a Git repository folder"
+HEAD_REPAIR = "remote set-head origin --auto"
 TESTED_CODEX_VERSION = "0.163.0"
 CODEX_ENVIRONMENT = "codex-macos"
 LOCK_HOLDER_SCRIPT = (
@@ -2553,7 +2558,7 @@ class FromUpstreamTest(unittest.TestCase):
     def test_a_failed_fetch_installs_the_upstream_as_fetched_last(self):
         checkout = self._make_checkout_behind_its_upstream()
 
-        self._git(checkout, "remote", "set-url", "origin", str(self._root / "missing.git"))
+        self._git(checkout, "remote", "set-url", "origin", UNREACHABLE_REMOTE)
         code = self._install_from_upstream(checkout)
 
         self.assertEqual(code, 7)
@@ -2578,7 +2583,11 @@ class FromUpstreamTest(unittest.TestCase):
             calls.append(list(arguments))
             return subprocess.CompletedProcess(arguments, 128 if is_clone else 0, stdout="origin/main\n", stderr="")
 
-        with redirect_stdout(io.StringIO()), self.assertRaises(install.InstallError):
+        with (
+            mock.patch.object(install, "find_source_repository", lambda run, repository: repository),
+            redirect_stdout(io.StringIO()),
+            self.assertRaises(install.InstallError),
+        ):
             install.run_from_upstream(self._root, self._platform, self._options, run, self._execute)
         self.assertFalse(Path(calls[-1][-1]).parent.exists())
         self.assertEqual(self._executed, [])
@@ -2924,6 +2933,379 @@ class CheckoutFastForwardTest(CheckoutRepositoriesTestCase):
         return installer
 
 
+class ReviewedSourceTest(CheckoutRepositoriesTestCase):
+    """--apply installs only reviewed work (decision 2026-12-17): each stop below passed the earlier clean and
+    behind checks, so a task branch, a worktree, or a clone of one installed its own files."""
+
+    def test_the_original_checkout_at_the_tip_passes(self):
+        self._check(self._checkout)
+
+    def test_a_pushed_task_branch_stops(self):
+        self._git(self._checkout, "checkout", "-q", "-b", "task")
+        self._commit(self._checkout, "task work")
+        self._git(self._checkout, "push", "-q", "-u", "origin", "task")
+        self._assert_stops(self._checkout, install.EXIT_DIRTY_REPOSITORY, "--from-upstream --apply")
+
+    def test_a_branch_without_upstream_stops(self):
+        self._git(self._checkout, "checkout", "-q", "-b", "local")
+        self._commit(self._checkout, "local work")
+        self._assert_stops(self._checkout, install.EXIT_DIRTY_REPOSITORY, NOT_AT_TIP)
+
+    def test_a_local_main_ahead_of_origin_stops(self):
+        self._commit(self._checkout, "unpushed")
+        self._assert_stops(self._checkout, install.EXIT_DIRTY_REPOSITORY, NOT_AT_TIP)
+
+    def test_a_checkout_behind_origin_stops(self):
+        self._merge("second")
+        self._assert_stops(self._checkout, install.EXIT_DIRTY_REPOSITORY, NOT_AT_TIP)
+
+    def test_a_worktree_at_the_tip_stops(self):
+        worktree = self._root / "worktree"
+
+        self._git(self._checkout, "worktree", "add", "-q", "-b", "task", str(worktree), "origin/main")
+        self._assert_stops(worktree, install.EXIT_DIRTY_REPOSITORY, "original checkout")
+
+    def test_clones_of_a_task_branch_stop_however_they_name_it(self):
+        self._make_task_branch()
+        clone = self._clone(str(self._checkout), "clone")
+        file_clone = self._clone(f"file://{self._checkout}", "file-clone")
+        second_clone = self._clone(str(clone), "second-clone")
+
+        for repository in (clone, file_clone, second_clone):
+            with self.subTest(repository=repository.name):
+                self._assert_stops(repository, install.EXIT_DIRTY_REPOSITORY, NOT_AT_TIP)
+
+    def test_an_install_from_upstream_in_a_clone_of_a_task_branch_installs_main(self):
+        self._make_task_branch()
+        clone = self._clone(str(self._checkout), "clone")
+        options = install.Options(
+            apply=False,
+            prune=False,
+            allow_dirty=False,
+            first_merge="",
+            from_upstream=True,
+            leave_checkout=True,
+        )
+        contents: list[str] = []
+
+        def execute(arguments: Sequence[str], lock_descriptor: int | None) -> int:
+            contents.append((Path(arguments[2]).parent.parent / "pushed.txt").read_text(encoding="utf-8"))
+            return 0
+
+        with redirect_stdout(io.StringIO()):
+            install.run_from_upstream(clone, make_test_platform(self._root), options, install.run_command, execute)
+        self.assertEqual(contents, ["first\n"])
+
+    def test_copies_of_merged_commits_pass(self):
+        first = self._read_head(self._checkout)
+        second = self._merge("second")
+
+        for commit in (second, first):
+            with self.subTest(commit=commit):
+                self._check(self._copy(commit))
+
+    def test_a_copy_of_a_task_commit_stops(self):
+        task = self._make_task_branch()
+
+        self._assert_stops(self._copy(task), install.EXIT_DIRTY_REPOSITORY, "is not one origin/main")
+
+    def test_a_copy_whose_repository_is_gone_stops(self):
+        copy = self._copy(self._read_head(self._checkout))
+
+        self._checkout.rename(self._root / "moved")
+        self._assert_stops(copy, install.EXIT_COMMAND_FAILED, NOT_A_REPOSITORY)
+
+    def test_a_copy_without_a_recorded_default_branch_names_the_repair(self):
+        copy = self._copy(self._read_head(self._checkout))
+
+        self._git(self._checkout, "remote", "set-head", "origin", "--delete")
+        self._assert_stops(copy, install.EXIT_COMMAND_FAILED, HEAD_REPAIR)
+
+    def test_an_unreachable_network_origin_compares_with_the_last_fetch(self):
+        self._git(self._checkout, "remote", "set-url", "origin", UNREACHABLE_REMOTE)
+
+        with redirect_stdout(io.StringIO()) as output:
+            self._check(self._checkout)
+        self.assertIn("Could not fetch", output.getvalue())
+
+    def test_a_local_origin_that_is_gone_stops(self):
+        """A folder that is gone cannot show whether it was a bare remote or a task worktree (review, 2026-12-17)."""
+        self._git(self._checkout, "remote", "set-url", "origin", str(self._root / "unplugged.git"))
+
+        self._assert_stops(self._checkout, install.EXIT_COMMAND_FAILED, NOT_A_REPOSITORY)
+
+    def test_more_local_clones_than_the_limit_stop(self):
+        repository = self._checkout
+
+        for number in range(install.SOURCE_HOP_LIMIT):
+            repository = self._clone(str(repository), f"clone-{number}")
+        self._assert_stops(repository, install.EXIT_COMMAND_FAILED, "more than")
+
+    def test_a_default_branch_the_record_does_not_name_stops_before_cloning(self):
+        self._git(self._merger, "branch", "-m", "main", "trunk")
+        self._git(self._merger, "push", "-q", "origin", "trunk")
+        self._git(self._remote, "symbolic-ref", "HEAD", "refs/heads/trunk")
+        self._git(self._checkout, "fetch", "-q")
+        options = install.Options(apply=True, prune=False, allow_dirty=False, first_merge="", from_upstream=True)
+        executed: list[Sequence[str]] = []
+
+        with redirect_stdout(io.StringIO()), self.assertRaises(install.InstallError) as raised:
+            install.run_from_upstream(
+                self._checkout,
+                make_test_platform(self._root),
+                options,
+                install.run_command,
+                lambda arguments, descriptor: executed.append(arguments) or 0,
+            )
+        self.assertIn(HEAD_REPAIR, str(raised.exception))
+        self.assertEqual(executed, [])
+
+    def test_a_stop_keeps_the_installed_record(self):
+        self._make_task_branch()
+        platform = make_test_platform(self._root)
+        record = install.find_installed_record(platform.home)
+        options = install.Options(apply=True, prune=False, allow_dirty=False, first_merge="")
+
+        record.parent.mkdir(parents=True)
+        install.write_installed_record(record, PREVIOUS_COMMIT, platform)
+        with (
+            mock.patch.object(install, "REPOSITORY_ROOT", self._checkout),
+            mock.patch.object(install, "check_registered_entries"),
+            redirect_stdout(io.StringIO()),
+            self.assertRaises(install.InstallError),
+        ):
+            install.run_install(platform, options)
+        self.assertTrue(record.exists())
+
+    def test_the_scheduled_install_reads_the_source_repository(self):
+        self._make_task_branch()
+        clone = self._clone(str(self._checkout), "clone")
+        seen: list[Path] = []
+
+        def run(installer: Any) -> install.RunResult:
+            seen.append(installer._repository)
+            return install.RunResult(install.Outcome.NEEDS_PERSON, "stand-in")
+
+        with mock.patch.object(install.UnattendedInstall, "run", run):
+            install.install_unattended(clone, make_test_platform(self._root), install.run_command)
+        self.assertEqual(seen, [self._checkout.resolve()])
+
+    def test_an_origin_loop_stops(self):
+        clone = self._clone(str(self._checkout), "clone")
+
+        self._git(self._checkout, "remote", "set-url", "origin", str(clone))
+        self._assert_stops(clone, install.EXIT_COMMAND_FAILED, "leads back")
+
+    def test_a_status_git_cannot_read_stops(self):
+        def run(arguments: Sequence[str]) -> subprocess.CompletedProcess[str]:
+            return subprocess.CompletedProcess(arguments, 128, stdout="", stderr="not a repository")
+
+        with self.assertRaises(install.InstallError) as raised:
+            install.check_repository_clean(run, self._checkout)
+        self.assertEqual(raised.exception.exit_code, install.EXIT_DIRTY_REPOSITORY)
+
+    def test_a_checkout_installs_its_commit_from_a_clone_unless_told_otherwise(self) -> None:
+        """Files only on disk, ignored by Git or hidden from it, passed the clean check and were installed (review,
+        2026-12-17), so a checkout installs its commit from a clone; a copy, or --allow-dirty on purpose, installs
+        where it runs."""
+        platform = make_test_platform(self._root)
+        copy = self._copy(self._read_head(self._checkout))
+        cases = (
+            (self._checkout, install.Options(apply=True, prune=False, allow_dirty=False, first_merge=""), True),
+            (self._checkout, install.Options(apply=False, prune=False, allow_dirty=False, first_merge=""), True),
+            (self._checkout, install.Options(apply=True, prune=False, allow_dirty=True, first_merge=""), False),
+            (copy, install.Options(apply=True, prune=False, allow_dirty=False, first_merge=""), False),
+        )
+
+        for repository, options, clones in cases:
+            with (
+                self.subTest(repository=repository.name, apply=options.apply, allow_dirty=options.allow_dirty),
+                self._patch_install_run(repository) as (installer, commit_copy),
+            ):
+                self.assertEqual(install.run_install(platform, options), 0)
+                self.assertEqual(commit_copy.called, clones)
+                self.assertEqual(installer.called, not clones)
+
+    def test_a_task_branch_installs_nothing(self) -> None:
+        platform = make_test_platform(self._root)
+        options = install.Options(apply=True, prune=False, allow_dirty=False, first_merge="")
+
+        self._make_task_branch()
+        with self._patch_install_run(self._checkout) as (installer, commit_copy):
+            self.assertRaises(install.InstallError, install.run_install, platform, options)
+        installer.assert_not_called()
+        commit_copy.assert_not_called()
+
+    def test_a_hand_apply_stops_before_cloning_without_the_recorded_default_branch(self) -> None:
+        """The copy reads the recorded default branch, so a checkout that passed by asking origin had its installed
+        record forgotten before the copy stopped (review of the plan, 2026-12-17)."""
+        self._git(self._checkout, "config", "remote.origin.followRemoteHEAD", "never")
+        self._git(self._checkout, "remote", "set-head", "origin", "--delete")
+        self._assert_hand_apply_stops_before_cloning(HEAD_REPAIR)
+
+    def test_a_hand_apply_stops_before_cloning_when_the_default_branch_was_renamed(self) -> None:
+        self._git(self._merger, "branch", "-m", "main", "trunk")
+        self._git(self._merger, "push", "-q", "origin", "trunk")
+        self._git(self._remote, "symbolic-ref", "HEAD", "refs/heads/trunk")
+        self._assert_hand_apply_stops_before_cloning(HEAD_REPAIR)
+
+    def test_a_hand_apply_stops_before_cloning_without_the_hook_commands(self) -> None:
+        missing = install.InstallError(install.EXIT_COMMAND_FAILED, "python3 is missing")
+
+        with mock.patch.object(install, "check_hook_commands", side_effect=missing):
+            self._assert_hand_apply_stops_before_cloning("python3 is missing")
+
+    def test_a_commit_copy_forgets_the_installed_commit_only_when_it_applies(self) -> None:
+        platform = make_test_platform(self._root)
+        record = install.find_installed_record(platform.home)
+        cases = (
+            (install.Options(apply=True, prune=False, allow_dirty=False, first_merge=""), record),
+            (install.Options(apply=False, prune=False, allow_dirty=False, first_merge=""), None),
+        )
+
+        for options, forgotten in cases:
+            with self.subTest(apply=options.apply), mock.patch.object(install, "run_copy", return_value=0) as copy:
+                install.run_commit_copy(
+                    self._checkout, self._checkout, platform, options, install.run_command, mock.Mock(), "c", None
+                )
+            self.assertEqual(copy.call_args.args[-1], forgotten)
+
+    def test_a_copy_git_cannot_read_stops_rather_than_cloning_again(self) -> None:
+        copy = self._copy(self._read_head(self._checkout))
+        answer = subprocess.CompletedProcess([], 128, "", "fatal: broken")
+
+        with self.assertRaises(install.InstallError) as raised:
+            install.is_upstream_copy(lambda arguments: answer, copy)
+        self.assertEqual(raised.exception.exit_code, install.EXIT_COMMAND_FAILED)
+
+    def test_a_folder_that_is_no_copy_asks_git_nothing(self) -> None:
+        asked: list[Sequence[str]] = []
+
+        self.assertFalse(install.is_upstream_copy(asked.append, self._checkout))
+        self.assertEqual(asked, [])
+
+    def test_local_and_network_addresses_are_told_apart(self):
+        cases = {
+            "/abs/repository": True,
+            "../relative": True,
+            "./a:b": True,
+            "file:///abs/repository": True,
+            "C:\\repository": sys.platform == "win32",
+            "C:/repository": sys.platform == "win32",
+            "https://github.com/owner/name.git": False,
+            "ssh://host/name": False,
+            "git@github.com:owner/name.git": False,
+            "host:path": False,
+        }
+
+        for url, is_local in cases.items():
+            with self.subTest(url=url):
+                self.assertEqual(install.is_local_url(url), is_local)
+
+    def test_a_clone_of_a_deleted_task_worktree_stops(self):
+        worktree = self._root / "worktree"
+
+        clone = self._root / "clone"
+
+        self._git(self._checkout, "worktree", "add", "-q", "-b", "task", str(worktree), "origin/main")
+        self._commit(worktree, "task work")
+        self._git(self._root, "clone", "-q", str(worktree), str(clone))
+        worktree.rename(self._root / "deleted")
+        self._assert_stops(clone, install.EXIT_COMMAND_FAILED, NOT_A_REPOSITORY)
+
+    def test_a_bare_clone_in_the_chain_does_not_end_it(self):
+        self._make_task_branch()
+        bare = self._root / "task.git"
+        clone = self._root / "clone"
+
+        self._git(self._root, "clone", "-q", "--bare", str(self._checkout), str(bare))
+        self._git(self._root, "clone", "-q", str(bare), str(clone))
+        self._assert_stops(clone, install.EXIT_DIRTY_REPOSITORY, NOT_AT_TIP)
+
+    def test_a_clone_whose_origin_is_a_git_folder_passes(self):
+        clone = self._clone(str(self._checkout / ".git"), "clone")
+
+        self._check(clone)
+
+    def test_paths_with_spaces_pass(self):
+        spaced = self._root / "with space"
+        remote = spaced / "remote.git"
+
+        self._git(self._root, "clone", "-q", "--bare", str(self._remote), str(remote))
+        self._git(remote, "remote", "remove", "origin")
+        self._git(self._root, "clone", "-q", str(remote), str(spaced / "checkout"))
+        self._check(spaced / "checkout")
+        self._check(self._copy_of(spaced / "checkout", self._read_head(spaced / "checkout")))
+
+    def _make_task_branch(self) -> str:
+        self._git(self._checkout, "checkout", "-q", "-b", "task")
+        self._commit(self._checkout, "task work")
+        return self._read_head(self._checkout)
+
+    def _clone(self, source: str, name: str) -> Path:
+        clone = self._root / name
+
+        self._git(self._root, "clone", "-q", source, str(clone))
+        return clone
+
+    def _copy(self, commit: str) -> Path:
+        return self._copy_of(self._checkout, commit)
+
+    def _copy_of(self, repository: Path, commit: str) -> Path:
+        folder = Path(tempfile.mkdtemp(prefix=install.UPSTREAM_COPY_PREFIX, dir=repository.parent))
+        copy = folder / repository.name
+
+        install.clone_commit(install.run_command, str(repository), commit, copy)
+        return copy
+
+    def _check(self, repository: Path) -> None:
+        source = install.find_source_repository(install.run_command, repository)
+        is_copy = install.is_upstream_copy(install.run_command, repository)
+
+        if not is_copy:
+            install.fetch_reviewed_branch(install.run_command, source)
+        install.check_reviewed_source(install.run_command, repository, source, is_copy)
+
+    def _assert_stops(self, repository: Path, exit_code: int, text: str) -> None:
+        with redirect_stdout(io.StringIO()), self.assertRaises(install.InstallError) as raised:
+            self._check(repository)
+        self.assertEqual(raised.exception.exit_code, exit_code)
+        self.assertIn(text, str(raised.exception))
+
+    def _assert_hand_apply_stops_before_cloning(self, text: str) -> None:
+        platform = make_test_platform(self._root)
+        record = install.find_installed_record(platform.home)
+        options = install.Options(apply=True, prune=False, allow_dirty=False, first_merge="")
+
+        record.parent.mkdir(parents=True)
+        install.write_installed_record(record, PREVIOUS_COMMIT, platform)
+        with (
+            mock.patch.object(install, "REPOSITORY_ROOT", self._checkout),
+            mock.patch.object(install, "check_registered_entries"),
+            mock.patch.object(install, "run_copy") as copy,
+            mock.patch.object(install, "Installer") as installer,
+            redirect_stdout(io.StringIO()),
+            self.assertRaises(install.InstallError) as raised,
+        ):
+            install.run_install(platform, options)
+        self.assertIn(text, str(raised.exception))
+        copy.assert_not_called()
+        installer.assert_not_called()
+        self.assertTrue(record.exists())
+
+    @contextmanager
+    def _patch_install_run(self, repository: Path) -> Iterator[tuple[mock.MagicMock, mock.MagicMock]]:
+        with (
+            mock.patch.object(install, "REPOSITORY_ROOT", repository),
+            mock.patch.object(install, "check_registered_entries"),
+            mock.patch.object(install, "check_hook_commands"),
+            mock.patch.object(install, "Installer") as installer,
+            mock.patch.object(install, "run_commit_copy", return_value=0) as commit_copy,
+            redirect_stdout(io.StringIO()),
+        ):
+            yield installer, commit_copy
+
+
 @unittest.skipIf(sys.platform == "win32", "the install lock uses fcntl, which Windows lacks")
 class InstallLockTest(unittest.TestCase):
     """Two runs that write must not interleave, so the second waits; runs that write nothing never wait, and a run that
@@ -3061,6 +3443,8 @@ class InstallLockTest(unittest.TestCase):
         with (
             mock.patch.object(install, "run_copy", run_copy),
             mock.patch.object(install, "read_default_branch", return_value=("origin/main", STUB_COMMIT)),
+            mock.patch.object(install, "find_source_repository", lambda run, repository: repository),
+            mock.patch.object(install, "check_recorded_default_branch"),
             redirect_stdout(io.StringIO()),
         ):
             for apply in (True, False):
@@ -3441,6 +3825,7 @@ class UnattendedInstallTest(unittest.TestCase):
         install.write_installed_record(self._record, PREVIOUS_COMMIT, self._platform)
         for patch in (
             mock.patch.object(install, "read_default_branch", lambda run, repository: ("main", SELECTED_COMMIT)),
+            mock.patch.object(install, "check_recorded_default_branch"),
             mock.patch.object(install, "is_ancestor", lambda run, repository, older, newer: self._is_merged),
             mock.patch.object(install, "clone_commit", self._clone),
             mock.patch.object(install, "run_step", self._step),

@@ -28,6 +28,16 @@ merge made on GitHub skips the local hook, so this job is the check that
 the pull-request workflow requires before a merge (user decision,
 2026-11-13).
 
+With --parallel-tests, as only that job passes it, the tests run one file
+per process, up to four files at once, since the job's one-process run
+neared its 30-minute limit on GitHub's three-core Mac runners; the commit
+hook keeps the one-process run (user decision, 2026-12-17: parallel tests
+only on GitHub's check). Each file runs in a process group of its own
+under a 10-minute limit, so a stuck file is named and stopped with the
+programs its tests started instead of using up the job. The files are the
+ones `unittest discover -s tests` loads, read directly from tests/, so a
+test package there stops the run rather than being left out.
+
 Exit codes:
     0  every check passed
     1  a check failed or the index could not be copied (git stops the commit)
@@ -36,22 +46,33 @@ Exit codes:
 from __future__ import annotations
 
 import argparse
+import contextlib
+import json
 import os
+import signal
 import subprocess
 import sys
 import tempfile
+import threading
+import time
 from collections.abc import Sequence
+from concurrent.futures import ThreadPoolExecutor, as_completed
+from dataclasses import dataclass
+from pathlib import Path
+from unittest.loader import VALID_MODULE_NAME
 
 from secret_files import STAGED_DIFF_ARGUMENTS, find_added_secret_tokens
 
+TESTS_CHECK = "tests"
+TESTS_FOLDER = "tests"
 CHECKS = (
     ("generated rule copies match shared-rules/", ["scripts/sync-shared-rules.py", "--check"]),
     ("references in the rule files resolve", ["scripts/check-references.py"]),
     ("always-loaded rules within their size budgets", ["scripts/check-rule-size.py"]),
     ("adapted Codex skills name their current Claude sources", ["scripts/check-codex-skills.py"]),
-    ("tests", ["-m", "unittest", "discover", "-s", "tests", "-q"]),
+    (TESTS_CHECK, ["-m", "unittest", "discover", "-s", TESTS_FOLDER, "-q"]),
 )
-SLOW_CHECKS = frozenset({"tests"})
+SLOW_CHECKS = frozenset({TESTS_CHECK})
 GIT_VARIABLE_PREFIX = "GIT_"
 CACHED_OPTION = "--cached"
 COPY_FAILURE = "could not copy the index being committed"
@@ -60,15 +81,161 @@ SECRET_FAILURE = "live-looking secret on an added line: {finding}"
 SKIPPED_FAILURE = "{name}: not run, since a check above failed; fix it and commit again"
 EXIT_PASSED = 0
 EXIT_FAILED = 1
+TEST_FILE_PATTERN = "test*.py"
+PACKAGE_MARKER = "__init__.py"
+MAXIMUM_TEST_WORKERS = 4
+TEST_FILE_TIMEOUT_SECONDS = 600.0
+WAIT_POLL_SECONDS = 0.05
+SECONDS_PER_MINUTE = 60.0
+SLOWEST_FILES_SHOWN = 5
+OUTPUT_SUFFIX = ".out"
+RECORD_SUFFIX = ".json"
+ENCODING = "utf-8"
+NO_COUNTS = (0, 0)
+TEST_FILE_PROGRAM = """
+import json
+import os
+import sys
+import unittest
+
+top, name, suite_pattern, record = sys.argv[1:]
+partial = record + ".part"
+sys.path[0] = os.getcwd()
+
+
+class OneFileLoader(unittest.TestLoader):
+    def loadTestsFromModule(self, module, *args, pattern=None, **keywords):
+        passed = suite_pattern if pattern == name else pattern
+        return super().loadTestsFromModule(module, *args, pattern=passed, **keywords)
+
+
+suite = OneFileLoader().discover(top, pattern=name, top_level_dir=top)
+result = unittest.TextTestRunner(verbosity=0, warnings=None if sys.warnoptions else "default").run(suite)
+with open(partial, "w", encoding="utf-8") as stream:
+    json.dump([result.testsRun, len(result.skipped)], stream)
+os.replace(partial, record)
+sys.exit(0 if result.wasSuccessful() else 1)
+"""
+LAYOUT_FAILURE = "the parallel test run reads only test files directly in tests/, so it stops at the packages {paths}"
+NO_TESTS_FAILURE = "no test ran"
+TIMED_OUT_NOTE = "{name} ran past {minutes:.0f} minutes and was stopped"
+STOPPED_NOTE = "the test run was stopped; these files were running and were stopped too: {files}"
+
+
+@dataclass(frozen=True)
+class CheckOptions:
+    against: str | None
+    parallel_tests: bool
+
+
+@dataclass(frozen=True)
+class TestFileResult:
+    name: str
+    tests: int
+    skipped: int
+    passed: bool
+    timed_out: bool
+    seconds: float
+    output: str
+
+
+class TestFileProcesses:
+    """Runs one test file per process, each in a process group of its own, so that a file past its limit or a stopped
+    run also stops the programs its tests started. A file's output goes to a file rather than a pipe, so a program a
+    test leaves running cannot hold the run open; such a program outlives a file that ends by itself, since its group id
+    may already belong to another process once the file is reaped. A process is reaped under the same lock that stop()
+    holds, so stop() never signals a group whose leader is gone and whose id the system may have given to another
+    process."""
+
+    def __init__(self, directory: str, records: Path) -> None:
+        self._directory = directory
+        self._records = records
+        self._environment = make_clean_environment()
+        self._lock = threading.Lock()
+        self._running: dict[int, str] = {}
+        self._stopped = False
+
+    def run(self, path: Path) -> TestFileResult:
+        started = time.monotonic()
+        output = self._records / f"{path.name}{OUTPUT_SUFFIX}"
+        record = self._records / f"{path.name}{RECORD_SUFFIX}"
+        process = self._start(path, output, record)
+        code, timed_out = (None, False) if process is None else self._wait(process)
+
+        return read_test_file_result(path.name, output, record, code, timed_out, time.monotonic() - started)
+
+    def stop(self) -> list[str]:
+        """Stops the running files with the programs they started, keeps further files from starting, and returns the
+        names of the files it stopped."""
+        with self._lock:
+            self._stopped = True
+            for group in self._running:
+                stop_process_group(group)
+            return sorted(self._running.values())
+
+    def _start(self, path: Path, output: Path, record: Path) -> subprocess.Popen[bytes] | None:
+        arguments = [
+            sys.executable,
+            "-c",
+            TEST_FILE_PROGRAM,
+            str(path.parent),
+            path.name,
+            TEST_FILE_PATTERN,
+            str(record),
+        ]
+
+        with self._lock:
+            if self._stopped:
+                return None
+            else:
+                with output.open("wb") as stream:
+                    process = subprocess.Popen(
+                        arguments,
+                        cwd=self._directory,
+                        env=self._environment,
+                        stdin=subprocess.DEVNULL,
+                        stdout=stream,
+                        stderr=subprocess.STDOUT,
+                        start_new_session=True,
+                    )
+                self._running[process.pid] = path.name
+                return process
+
+    def _wait(self, process: subprocess.Popen[bytes]) -> tuple[int | None, bool]:
+        """The file's exit code, or None once it ran past its limit and was stopped, and whether it did."""
+        deadline = time.monotonic() + TEST_FILE_TIMEOUT_SECONDS
+        outcome = self._poll(process, deadline)
+
+        while outcome is None:
+            time.sleep(WAIT_POLL_SECONDS)
+            outcome = self._poll(process, deadline)
+        return outcome
+
+    def _poll(self, process: subprocess.Popen[bytes], deadline: float) -> tuple[int | None, bool] | None:
+        """The outcome once the file ended or ran past its limit, or None while it still runs."""
+        with self._lock:
+            code = process.poll()
+
+            if code is not None:
+                del self._running[process.pid]
+                return code, False
+            elif time.monotonic() >= deadline:
+                stop_process_group(process.pid)
+                process.wait()
+                del self._running[process.pid]
+                return None, True
+            else:
+                return None
 
 
 def main(arguments: Sequence[str]) -> int:
-    against = parse_options(arguments)
+    options = parse_options(arguments)
 
-    if against:
-        failures = run_checks(os.getcwd(), find_secret_failures(make_range_diff_arguments(against)))
+    if options.against:
+        diff_arguments = make_range_diff_arguments(options.against)
+        failures = run_checks(os.getcwd(), find_secret_failures(diff_arguments), options.parallel_tests)
     else:
-        failures = run_checks_on_index(find_secret_failures(list(STAGED_DIFF_ARGUMENTS)))
+        failures = run_checks_on_index(find_secret_failures(list(STAGED_DIFF_ARGUMENTS)), options.parallel_tests)
     if failures:
         print("pre-commit check failed:\n" + "\n".join(f"  - {failure}" for failure in failures), file=sys.stderr)
         return EXIT_FAILED
@@ -76,13 +243,14 @@ def main(arguments: Sequence[str]) -> int:
         return EXIT_PASSED
 
 
-def parse_options(arguments: Sequence[str]) -> str | None:
+def parse_options(arguments: Sequence[str]) -> CheckOptions:
     parser = argparse.ArgumentParser(description="Run this repository's commit checks.")
 
     parser.add_argument("--against", help="check the working tree and the lines added since this commit")
-    against: str | None = parser.parse_args(arguments).against
+    parser.add_argument("--parallel-tests", action="store_true", help="run the test files in several processes")
+    options = parser.parse_args(arguments)
 
-    return against
+    return CheckOptions(against=options.against, parallel_tests=options.parallel_tests)
 
 
 def make_range_diff_arguments(against: str) -> list[str]:
@@ -98,23 +266,30 @@ def find_secret_failures(diff_arguments: list[str]) -> list[str]:
         return [DIFF_FAILURE]
 
 
-def run_checks_on_index(earlier_failures: list[str]) -> list[str]:
+def run_checks_on_index(earlier_failures: list[str], parallel_tests: bool) -> list[str]:
     with tempfile.TemporaryDirectory() as directory:
         if copy_index(directory):
-            return run_checks(directory, earlier_failures)
+            return run_checks(directory, earlier_failures, parallel_tests)
         else:
             return [*earlier_failures, COPY_FAILURE]
 
 
-def run_checks(directory: str, earlier_failures: list[str]) -> list[str]:
+def run_checks(directory: str, earlier_failures: list[str], parallel_tests: bool) -> list[str]:
     failures = list(earlier_failures)
 
     for name, arguments in CHECKS:
         if failures and name in SLOW_CHECKS:
             failures.append(SKIPPED_FAILURE.format(name=name))
-        elif not run_check(arguments, directory):
+        elif not run_named_check(name, arguments, directory, parallel_tests):
             failures.append(name)
     return failures
+
+
+def run_named_check(name: str, arguments: list[str], directory: str, parallel_tests: bool) -> bool:
+    if parallel_tests and name == TESTS_CHECK:
+        return run_parallel_tests(directory)
+    else:
+        return run_check(arguments, directory)
 
 
 def copy_index(directory: str) -> bool:
@@ -131,6 +306,135 @@ def run_check(arguments: list[str], directory: str) -> bool:
 
 def make_clean_environment() -> dict[str, str]:
     return {name: value for name, value in os.environ.items() if not name.startswith(GIT_VARIABLE_PREFIX)}
+
+
+def run_parallel_tests(directory: str) -> bool:
+    folder = Path(directory, TESTS_FOLDER)
+    packages = list_test_packages(folder)
+
+    if packages:
+        print(LAYOUT_FAILURE.format(paths=", ".join(packages)), file=sys.stderr)
+        return False
+    else:
+        return run_test_files(directory, list_test_files(folder))
+
+
+def list_test_packages(folder: Path) -> list[str]:
+    """The folders that make `unittest discover -s tests` load a package, which the one-file runs would leave out:
+    tests/ itself or a folder directly in it holding __init__.py, links followed as discover follows them."""
+    folders = [folder, *(entry for entry in folder.iterdir() if entry.is_dir())]
+
+    return sorted(str(candidate) for candidate in folders if (candidate / PACKAGE_MARKER).is_file())
+
+
+def list_test_files(folder: Path) -> list[Path]:
+    """The files `unittest discover` loads from a folder without packages, largest first so that the longest file
+    is unlikely to start last."""
+    files = [path for path in folder.glob(TEST_FILE_PATTERN) if path.is_file() and VALID_MODULE_NAME.match(path.name)]
+
+    return sorted(files, key=lambda path: (-path.stat().st_size, path.name))
+
+
+def run_test_files(directory: str, files: list[Path]) -> bool:
+    """A stop from GitHub (SIGTERM after SIGINT) counts as an interrupt, so the files it leaves running are stopped."""
+    workers = max(1, min(MAXIMUM_TEST_WORKERS, os.cpu_count() or 1, len(files)))
+    started = time.monotonic()
+    earlier_handler = signal.signal(signal.SIGTERM, signal.default_int_handler)
+
+    try:
+        results = run_test_files_at_once(directory, files, workers)
+    finally:
+        signal.signal(signal.SIGTERM, earlier_handler)
+    print(describe_test_run(results, workers, time.monotonic() - started), file=sys.stderr)
+    return is_test_run_passed(results)
+
+
+def run_test_files_at_once(directory: str, files: list[Path], workers: int) -> list[TestFileResult]:
+    """Prints each failing file as it ends; on an interrupt or any error, stops the running files, names them, and
+    starts no more."""
+    with tempfile.TemporaryDirectory() as records, ThreadPoolExecutor(max_workers=workers) as executor:
+        processes = TestFileProcesses(directory, Path(records))
+        results = []
+
+        try:
+            futures = [executor.submit(processes.run, path) for path in files]
+
+            for future in as_completed(futures):
+                result = future.result()
+
+                if not result.passed:
+                    print(result.output, file=sys.stderr, flush=True)
+                results.append(result)
+        except BaseException:
+            print(STOPPED_NOTE.format(files=", ".join(processes.stop())), file=sys.stderr, flush=True)
+            executor.shutdown(wait=False, cancel_futures=True)
+            raise
+        return results
+
+
+def read_test_file_result(
+    name: str,
+    output: Path,
+    record: Path,
+    code: int | None,
+    timed_out: bool,
+    seconds: float,
+) -> TestFileResult:
+    text = output.read_text(encoding=ENCODING, errors="replace") if output.is_file() else ""
+    counts = read_counts(record)
+    tests, skipped = counts or NO_COUNTS
+
+    return TestFileResult(
+        name=name,
+        tests=tests,
+        skipped=skipped,
+        passed=code == EXIT_PASSED and counts is not None,
+        timed_out=timed_out,
+        seconds=seconds,
+        output=f"[{name}]\n{text}",
+    )
+
+
+def read_counts(record: Path) -> tuple[int, int] | None:
+    """The tests a file ran and skipped as its process recorded them, or None when it recorded nothing whole."""
+    try:
+        tests, skipped = json.loads(record.read_text(encoding=ENCODING))
+
+        return int(tests), int(skipped)
+    except (OSError, ValueError, TypeError):
+        return None
+
+
+def describe_test_run(results: list[TestFileResult], workers: int, seconds: float) -> str:
+    tests = sum(result.tests for result in results)
+    skipped = sum(result.skipped for result in results)
+    slowest = sorted(results, key=lambda result: result.seconds, reverse=True)[:SLOWEST_FILES_SHOWN]
+    slowest_text = ", ".join(f"{result.name} {result.seconds:.0f}s" for result in slowest)
+    failed = sorted(describe_failed_file(result) for result in results if not result.passed)
+    summary = f"Ran {tests} tests ({skipped} skipped) in {len(results)} files, {workers} at once, {seconds:.0f}s"
+
+    if failed:
+        return f"{summary}; slowest: {slowest_text}\nFAILED: {', '.join(failed)}"
+    elif tests == 0:
+        return f"{summary}\nFAILED: {NO_TESTS_FAILURE}"
+    else:
+        return f"{summary}; slowest: {slowest_text}\nOK"
+
+
+def describe_failed_file(result: TestFileResult) -> str:
+    if result.timed_out:
+        return TIMED_OUT_NOTE.format(name=result.name, minutes=TEST_FILE_TIMEOUT_SECONDS / SECONDS_PER_MINUTE)
+    else:
+        return result.name
+
+
+def is_test_run_passed(results: list[TestFileResult]) -> bool:
+    return all(result.passed for result in results) and sum(result.tests for result in results) > 0
+
+
+def stop_process_group(group: int) -> None:
+    with contextlib.suppress(ProcessLookupError, PermissionError):
+        os.killpg(group, signal.SIGKILL)
 
 
 if __name__ == "__main__":

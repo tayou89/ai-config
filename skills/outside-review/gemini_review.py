@@ -93,6 +93,7 @@ EXTRA_DENIED = ("~/.gemini", "~/.codex")
 PERSONAL_FOLDERS = ("~/Desktop", "~/Documents", "~/Downloads", "~/Movies", "~/Music", "~/Pictures")
 UNSCANNED_FOLDERS = ("/", "~", "/tmp", "/private/tmp", "/var", "/private/var")
 FALLBACK_STEP = "use Codex (--reviewer codex) if the user subscribes to it, or use a same-family reviewer if not"
+INSTALL_STEP = "install.py --from-upstream --apply"
 ALWAYS_DENIED = ("write_file(*)", "read_url(*)", "execute_url(*)", "mcp(*)")
 ABSOLUTE_PATH = re.compile(r"(?<![\w.~])(/[^\s`\"'<>()\[\]{}|,;]+)")
 PATH_TRAILING_MARKS = ".:"
@@ -368,10 +369,10 @@ def check_reviewer_agent(home: Path) -> None:
 
     if agent.is_symlink() or not agent.is_file():
         raise GeminiRefusal(
-            f"the read-only reviewer agent {agent} is not installed; run install.py --apply, or else {FALLBACK_STEP}",
+            f"the read-only reviewer agent {agent} is not installed; run {INSTALL_STEP}, or else {FALLBACK_STEP}",
         )
     elif not _is_read_only_agent(agent.read_text(encoding=ENCODING)):
-        raise GeminiRefusal(f"{agent} allows more than reading files; run install.py --apply, or else {FALLBACK_STEP}")
+        raise GeminiRefusal(f"{agent} allows more than reading files; run {INSTALL_STEP}, or else {FALLBACK_STEP}")
 
 
 def read_limits() -> Limits | None:
