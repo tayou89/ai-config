@@ -30,6 +30,7 @@ shell_command = sys.modules["shell_command"]
 # The judge module the guard imported, so the judgments below are its own types.
 rerun_module = sys.modules[guard.RerunCallJudgment.__module__]
 install = load_script("install")
+WEEKLY_INSTRUCTIONS = install.WEEKLY_CHECK_INSTRUCTION_FILE
 HOOK_SCRIPT = SCRIPTS_DIRECTORY / "bypass-guard-hook.py"
 INSTALL_SCRIPT = SCRIPTS_DIRECTORY / "install.py"
 SETTINGS_FILE = SCRIPTS_DIRECTORY.parent / "settings.json"
@@ -101,6 +102,13 @@ SAFETY_ENTRY_SCRIPTS = {
     "pr-merge",
     "worktree-cleanup",
 }
+
+
+def list_folders(path: str) -> list[str]:
+    """The path and each folder above it, any of which an edit denial may name with `/**`."""
+    parts = path.split("/")
+
+    return ["/".join(parts[:count]) for count in range(len(parts), 1, -1)]
 
 
 def list_loaded_modules(source: str) -> list[str]:
@@ -637,6 +645,11 @@ class InstalledSettingsTest(GuardTestCase):
             ("Write", {"file_path": str(config / "output-styles" / "a.md"), "content": "x"}, DENY),
             ("Write", {"file_path": str(config / ".ai-config-install" / "checkout"), "content": "x"}, DENY),
             ("Write", {"file_path": str(config / "keybindings.json"), "content": "{}"}, DENY),
+            (
+                "Write",
+                {"file_path": str(config / WEEKLY_INSTRUCTIONS), "content": "x"},
+                DENY,
+            ),
             ("Write", {"file_path": str(self.world.codex / "prompts" / "a.md"), "content": "x"}, DENY),
             ("Write", {"file_path": str(self.world.home / ".claude.json"), "content": "{}"}, DENY),
             (
@@ -680,6 +693,10 @@ class InstalledSettingsTest(GuardTestCase):
                 (f"ln -s {self.world.temporary}/a {config}/hooks/a", DENY),
                 (f"sed -i '' s/a/b/ {config}/CLAUDE.md", DENY),
                 (f"echo x | tee {config}/rules/x.md", DENY),
+                (f"echo x > {config}/{WEEKLY_INSTRUCTIONS}", DENY),
+                (f"echo x > {config}/scheduled-tasks/other-task/SKILL.md", ASK),
+                (f'F={config}/{WEEKLY_INSTRUCTIONS}; echo x > "$F"', DENY),
+                (f'D={config}/scheduled-tasks; echo x > "$D/second-brain-weekly/SKILL.md"', DENY),
                 ("printf '{}' > ~/.ai-config-install/auto-install/state.json", DENY),
                 (
                     f"git -C {self.world.home}/.ai-config-install/auto-install/repo remote set-url origin /elsewhere",
@@ -996,6 +1013,8 @@ class InstallAndMergeTest(GuardTestCase):
             (["scripts/secret_files.py"], ASK),
             (["settings.json"], ASK),
             ([".github/workflows/check.yml"], ASK),
+            ([WEEKLY_INSTRUCTIONS], ASK),
+            (["scripts/vault-weekly.py"], ASK),
             (None, ASK),
         ]
 
@@ -2591,6 +2610,9 @@ class ReplayFindingsTest(GuardTestCase):
             ('t = pathlib.Path("~/.claude/" + name)', ASK),
             ('t = pathlib.Path("~/.claude/projects/../settings.json")', ASK),
             ('t = pathlib.Path("~/.orca/agent-hooks/claude-hook.sh")', ASK),
+            (f't = pathlib.Path("~/.claude/{WEEKLY_INSTRUCTIONS}")', ASK),
+            ('t = pathlib.Path("~/.claude/scheduled-tasks")', ASK),
+            ('t = pathlib.Path("~/.claude/scheduled-tasks/other-task/SKILL.md")', PASS),
         ]
 
         self.check_commands([(f"python3 -c 'import pathlib; {code}; {write}'", decision) for code, decision in cases])
@@ -3065,6 +3087,7 @@ class ContractTest(unittest.TestCase):
             install.CLAUDE_INSTRUCTION_FILE,
             install.SETTINGS_FILE,
             install.STATUS_LINE_FILE,
+            Path(install.WEEKLY_CHECK_INSTRUCTION_FILE).parent.as_posix(),
             install.RULES_DIRECTORY,
             install.MODS_DIRECTORY,
             install.BACKUPS_DIRECTORY,
@@ -3086,7 +3109,12 @@ class ContractTest(unittest.TestCase):
             *(f"~/.codex/{part}" for part in guard._CODEX_INSTALLED_PARTS),
             *(f"/{path}" if path.startswith("/") else path for path in guard._OTHER_PROTECTED_PATHS),
         ]
-        missing = [path for path in expected if f"Edit({path})" not in denied and f"Edit({path}/**)" not in denied]
+        missing = [
+            path
+            for path in expected
+            if not any(f"Edit({folder}/**)" in denied for folder in list_folders(path))
+            and f"Edit({path})" not in denied
+        ]
 
         self.assertEqual(missing, [])
 
