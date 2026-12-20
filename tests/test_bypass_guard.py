@@ -2642,6 +2642,8 @@ class ReplayFindingsTest(GuardTestCase):
         )
 
     def test_help_and_searches_read_on_github_and_plugin_checks_read_in_claude(self) -> None:
+        """An installed extension reads `--help` as a word, so its help still asks."""
+        (self.world.home / ".local" / "share" / "gh" / "extensions" / "gh-some-extension").mkdir(parents=True)
         self.check_commands(
             [
                 ("gh pr merge --help", PASS),
@@ -2867,6 +2869,49 @@ class ReplayFixReviewTest(GuardTestCase):
                 ("gh repo create --description=hi --help", PASS),
                 ("gh repo create --help", PASS),
                 ("gh pr merge -h", ASK),
+            ],
+            self.world.other,
+        )
+
+    def test_new_gh_help_and_own_repository_writes_pass_while_other_repositories_ask(self) -> None:
+        """A word gh 2.107.0 finds nothing under prints an unknown-command error on `--help`, so a newer command's help
+        passes, while a stub, an extension, or a line that may change what gh finds still asks; `gh event listen`
+        passes on a pull request of the signed-in account's own repository only, and a pull-request write asks where
+        it names another owner's (plan review and code review 2026-12-17)."""
+        hosts = self.world.home / ".config" / "gh" / "hosts.yml"
+
+        hosts.parent.mkdir(parents=True, exist_ok=True)
+        hosts.write_text("github.com:\n    user: o\n", encoding=ENCODING)
+        self.check_commands(
+            [
+                ("gh event --help", PASS),
+                ("gh --version | head -1; gh event --help", PASS),
+                ("gh frobnicate --help", PASS),
+                ("gh stack --help", ASK),
+                ("gh frobnicate --flag --help", ASK),
+                ("XDG_DATA_HOME=/tmp/elsewhere gh frobnicate --help", ASK),
+                ("gh extension install o/gh-frobnicate && gh frobnicate --help", ASK),
+                ("gh event listen --resource https://github.com/o/r/pull/1 --event e", PASS),
+                ("gh event listen --resource https://github.com/someone/else/pull/1 --event e", ASK),
+                ("gh event listen --template --resource=https://github.com/o/r/pull/1 --subscription 1", ASK),
+                ("ssh host 'gh event listen --resource https://github.com/o/r/pull/1 --event e'", ASK),
+                ("printf -v HOME /tmp/elsewhere && gh frobnicate --help", ASK),
+                ("/tmp/gh frobnicate --help", ASK),
+                ("gh pr frobnicate --help", PASS),
+                ("gh event subscription delete 1", ASK),
+                ("gh pr create -R someone/else -t t -b b", ASK),
+                ("gh pr edit https://github.com/someone/else/pull/1 --title t", ASK),
+                ("gh pr create -R o/r -t t -b b", PASS),
+                ("gh pr create -t t -b \"$(cat <<'EOF'\nbody\nEOF\n)\"", PASS),
+                ("gh pr edit 1 -b 'see https://github.com/cli/cli/issues/1'", PASS),
+                ("gh pr create -R ghe.example/o/r -t t -b b", ASK),
+                ('gh pr create -t t "-b$x" -b -Rsomeone/else', ASK),
+                ("gh pr edit 1 --attach shot.png", PASS),
+                ("export GH_REPO=someone/else; gh pr create -t t -b b", ASK),
+                (
+                    "cp /tmp/h ~/.config/gh/hosts.yml && gh event listen --resource https://github.com/o/r/pull/1 --event e",
+                    ASK,
+                ),
             ],
             self.world.other,
         )

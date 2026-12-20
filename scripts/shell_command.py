@@ -1290,12 +1290,140 @@ GH_LITERAL_BLOCK = "|"
 GH_ALIAS_READ_FAILURE = "gh의 별칭 목록을 읽지 못해 이 gh 명령이 무엇을 하는지 알 수 없습니다."
 GH_ALIAS_LIST_COMMAND = ["gh", "alias", "list"]
 GH_CONFIG_VARIABLES = ("GH_CONFIG_DIR", "XDG_CONFIG_HOME", "HOME")
+GH_DATA_HOME_VARIABLE = "XDG_DATA_HOME"
+GH_FOLDER_NAME = "gh"
+GH_DEFAULT_DATA_PARTS = (".local", "share", GH_FOLDER_NAME)
+GH_EXTENSIONS_FOLDER_NAME = "extensions"
+GH_EXTENSION_PREFIX = "gh-"
+GH_OFFICIAL_EXTENSION_STUBS = frozenset({"aw", "stack", "webhook"})
+GH_LONE_HELP_MINIMUM_LENGTH = 3
+GH_HELP_AS_WORD_GROUPS = frozenset({"copilot", "extension", "help"})
+GH_LISTEN_SWITCHES = frozenset({"--follow"})
+GH_LISTEN_VALUE_OPTIONS = frozenset({"--resource", "--event", "--count", "--timeout", "--jq", "-q", "--template", "-t"})
+GH_HOST_VARIABLE = "GH_HOST"
+GITHUB_HOST = "github.com"
+GH_LOGIN_COMMAND = ["gh", "config", "get", "-h", GITHUB_HOST, "user"]
+GH_LOGIN_PATTERN = re.compile(r"[a-z0-9][a-z0-9_-]{0,38}")
+GH_HIDDEN_COMMAND_PREFIX = "__"
+GH_LOCAL_DATA_VARIABLE = "LOCALAPPDATA"
+WINDOWS_OS_NAME = "nt"
+GH_WINDOWS_DATA_FOLDER = "GitHub CLI"
+GH_WORD_SEPARATORS = ("/", "\\")
+GH_EVENT_LISTEN = ["event", "listen"]
+GH_HELP_SWITCHES = frozenset({"-h", GH_HELP_OPTION})
+GH_REPOSITORY_WRITE_SWITCHES: dict[tuple[str, ...], frozenset[str]] = {
+    ("pr", "comment"): frozenset(
+        {
+            "-e",
+            "--editor",
+            "-w",
+            "--web",
+            "--edit-last",
+            "--delete-last",
+            "--yes",
+            "--create-if-none",
+            *GH_HELP_SWITCHES,
+        }
+    ),
+    ("pr", "create"): frozenset(
+        {
+            "-d",
+            "--draft",
+            "-e",
+            "--editor",
+            "-w",
+            "--web",
+            "--fill-verbose",
+            "-f",
+            "--fill",
+            "--fill-first",
+            "--no-maintainer-edit",
+            "--dry-run",
+            *GH_HELP_SWITCHES,
+        }
+    ),
+    ("pr", "edit"): frozenset({"--remove-milestone", *GH_HELP_SWITCHES}),
+}
+GH_REPOSITORY_WRITE_VALUE_OPTIONS: dict[tuple[str, ...], frozenset[str]] = {
+    ("pr", "comment"): frozenset({"-b", "--body", "-F", "--body-file", "--attach", *GH_REPOSITORY_OPTIONS}),
+    ("pr", "create"): frozenset(
+        {
+            "-t",
+            "--title",
+            "-b",
+            "--body",
+            "-F",
+            "--body-file",
+            "-B",
+            "--base",
+            "-H",
+            "--head",
+            "-r",
+            "--reviewer",
+            "-a",
+            "--assignee",
+            "-l",
+            "--label",
+            "-p",
+            "--project",
+            "-m",
+            "--milestone",
+            "--recover",
+            "-T",
+            "--template",
+            "--attach",
+            *GH_REPOSITORY_OPTIONS,
+        }
+    ),
+    ("pr", "edit"): frozenset(
+        {
+            "-t",
+            "--title",
+            "-b",
+            "--body",
+            "-F",
+            "--body-file",
+            "-B",
+            "--base",
+            "--add-reviewer",
+            "--remove-reviewer",
+            "--add-assignee",
+            "--remove-assignee",
+            "--add-label",
+            "--remove-label",
+            "--add-project",
+            "--remove-project",
+            "-m",
+            "--milestone",
+            "--attach",
+            *GH_REPOSITORY_OPTIONS,
+        }
+    ),
+}
+GH_REPOSITORY_VARIABLE = "GH_REPO"
+GH_OWNER_NAME_PARTS = 2
+GH_HOST_OWNER_NAME_PARTS = 3
+GH_ADDRESS_MARKS = (":", "@")
+GH_WWW_PREFIX = "www."
+GH_ADDRESS_SCHEME_PATTERN = re.compile(r"https?://", re.IGNORECASE)
+GH_REPOSITORY_ADDRESS_PATTERN = re.compile(
+    r"https?://(?:www\.)?github\.com/([^/\s]+)/[^/\s]+?(?:\.git)?/?", re.IGNORECASE
+)
+GH_PULL_REQUEST_ADDRESS_PATTERN = re.compile(
+    r"https?://(?:[^@/\s]+@)?([^/:@\s]+)(?::\d+)?/([^/\s]+)/[^/\s]+/pull/\d+(?:[/?#]\S*)?", re.IGNORECASE
+)
+GH_SET_DEFAULT_COMMAND = ("repo", "set-default")
+GH_VIEW_OPTIONS = frozenset({"-v", "--view"})
+GH_RESOURCE_OPTIONS = frozenset({"--resource"})
+GH_PULL_REQUEST_URL_PATTERN = re.compile(r"^https://github\.com/([^/\s]+)/([^/\s]+)/pull/\d+/?$", re.IGNORECASE)
 GH_TIMEOUT_SECONDS = 5
 GH_ALIAS_LINE_PATTERN = re.compile(r"^([^\s:#][^:]*):(?:\s+(.*))?$")
 GH_BLOCK_INDICATORS = ("|", ">")
 GH_SINGLE_QUOTE = "'"
 GH_DOUBLE_QUOTE = '"'
 GH_BUILTIN_COMMANDS = frozenset({
+    "accessibility",
+    "actions",
     "agent-task",
     "alias",
     "api",
@@ -1307,7 +1435,9 @@ GH_BUILTIN_COMMANDS = frozenset({
     "completion",
     "config",
     "copilot",
+    "credits",
     "discussion",
+    "event",
     "extension",
     "gist",
     "gpg-key",
@@ -1325,6 +1455,7 @@ GH_BUILTIN_COMMANDS = frozenset({
     "run",
     "search",
     "secret",
+    "send-telemetry",
     "skill",
     "ssh-key",
     "status",
@@ -1333,6 +1464,7 @@ GH_BUILTIN_COMMANDS = frozenset({
     "workflow",
 })
 GH_COMMAND_ALIASES = {
+    "a11y": "accessibility",
     "agent": "agent-task",
     "agent-tasks": "agent-task",
     "agents": "agent-task",
@@ -1370,6 +1502,8 @@ GH_SUBCOMMANDS: dict[tuple[str, ...], frozenset[str]] = {
     ("codespace", "ports"): frozenset({"forward", "visibility"}),
     ("config",): frozenset({"clear-cache", "get", "list", "ls", "set"}),
     ("discussion",): frozenset({"comment", "create", "edit", "list", "ls", "view"}),
+    ("event",): frozenset({"listen", "subscription"}),
+    ("event", "subscription"): frozenset({"create", "delete", "list", "ls", "view"}),
     ("extension",): frozenset(
         {"browse", "create", "exec", "install", "list", "ls", "remove", "search", "uninstall", "upgrade"}
     ),
@@ -1617,6 +1751,9 @@ class CommandCall:
     `argv` and `write_targets` of words known only when the line runs
     (a command substitution, a variable the line or the environment does
     not set), whose text holds `${...}` or the variable's name.
+    `uncounted_words` holds the positions of words that may stand for any
+    number of words, such as an unquoted variable the shell splits, so
+    the words after them may move.
     `rereads_text` marks a call read from text already read once: a
     loop's later round, a recursion, a function's later call, or a trap
     at the line's end, so a check that matches calls to places in the
@@ -1664,6 +1801,7 @@ class CommandCall:
     runs_unread_code: bool = False
     rereads_unknown_value: bool = False
     dynamic_words: frozenset[int] = frozenset()
+    uncounted_words: frozenset[int] = frozenset()
     dynamic_write_targets: frozenset[int] = frozenset()
     rereads_text: bool = False
     forwarded_words: frozenset[int] = frozenset()
@@ -2061,6 +2199,9 @@ class CommandCall:
 
     def is_dynamic_word(self, index: int) -> bool:
         return index in self.dynamic_words
+
+    def knows_every_word(self) -> bool:
+        return not (self.dynamic_name or self.dynamic_words or self.unknown_arguments)
 
     def is_dynamic_text(self, text: str) -> bool:
         """Whether a word or redirection target with this text is known only when the call runs, for checks that hold
@@ -6914,6 +7055,7 @@ class CommandExpander:
             hides_stdin=any(text.dynamic for text in stdin_texts),
             approximates_stdin=any(text.approximate for text in stdin_texts),
             dynamic_words=dynamic_words,
+            uncounted_words=frozenset(index for index, argument in enumerate(arguments) if not argument.count_known),
             forwarded_words=frozenset(index for index, argument in enumerate(arguments) if argument.forwarded),
             cwd_candidates=state.cwd_candidates if state.cwd is None else (),
             cwd_guesses=() if _list_folders(state) else state.cwd_guesses,
@@ -7333,16 +7475,353 @@ def list_gh_command_readings(argv: list[str]) -> list[list[int]]:
     return sorted(list(words) for words in {words for words, _ in readings})
 
 
-def is_gh_help_call(call: CommandCall) -> bool:
+def is_gh_help_call(call: CommandCall, trusts_unknown_commands: bool = False) -> bool:
     """A gh call that only prints help, read as gh 2.103.3 finds its command (cobra 1.10.2, read 2026-11-30): in
     every way gh may read it, each word of the command path names one of gh's own commands, and the words left for
     that command turn its help flag on, which gh checks before the command runs. A word known only when the line runs
-    may be `--help=false` or `--`, so a call holding one never counts."""
+    may be `--help=false` or `--`, so a call holding one never counts. With `trusts_unknown_commands`, which a
+    caller gives only where `may_trust_gh_help` holds, plain words followed by `--help` alone count too
+    (`_is_lone_gh_help`)."""
     is_gh = bool(call.argv) and os.path.basename(call.argv[0]) in GH_EXECUTABLES
-    knows_every_word = not (call.dynamic_name or call.dynamic_words or call.unknown_arguments)
+    knows_every_word = call.knows_every_word()
     readings = _list_gh_word_readings(call.argv, _names_gh_command) if is_gh and knows_every_word else set()
+    is_listed_help = bool(readings) and all(_reads_gh_help(call.argv, words, stop) for words, stop in readings)
 
-    return bool(readings) and all(_reads_gh_help(call.argv, words, stop) for words, stop in readings)
+    return is_listed_help or (trusts_unknown_commands and is_gh and knows_every_word and _is_lone_gh_help(call.argv))
+
+
+def _is_lone_gh_help(argv: list[str]) -> bool:
+    """`gh <words> --help` with nothing else, where gh 2.107.0 prints help or an unknown-command error and runs
+    nothing: gh turns off flag parsing, and so runs `--help` as a word, only for extensions, official extension stubs,
+    aliases, `copilot`, `extension exec`, and cobra's hidden `__complete` (root.go, extension.go, alias.go,
+    official_extension_stub.go, copilot.go, extension/command.go, read 2026-12-17). Extensions and stubs exist only as a
+    first word, while gh hangs an alias of several words under the command its leading words name (root.go adds
+    `repo review-probe` as `review-probe` under `repo`, and it runs on `--help` too). So a first word naming one of
+    gh's own groups other than those may have any words after it, as a subcommand newer than the guard's list would,
+    unless an alias hangs under that group, and an unknown first word must stand alone and be no alias, installed
+    extension, stub, or hidden command; a command newer than the list, as `gh event` was, then prints its help without a
+    question. gh's settings folders must be absolute, since the hook reads aliases from its own folder."""
+    words = argv[1:-1]
+    first = GH_COMMAND_ALIASES.get(words[0], words[0]) if words else ""
+    is_plain = (
+        len(argv) >= GH_LONE_HELP_MINIMUM_LENGTH
+        and argv[-1] == GH_HELP_OPTION
+        and all(word and not _is_option(word) for word in words)
+        and _reads_gh_settings_here(os.environ)
+    )
+
+    if is_plain and first in GH_BUILTIN_COMMANDS:
+        return first not in GH_HELP_AS_WORD_GROUPS and not _reaches_gh_alias(first)
+    elif is_plain:
+        return len(words) == 1 and _is_unknown_gh_command(words[0])
+    else:
+        return False
+
+
+def _reaches_gh_alias(group: str) -> bool:
+    """Whether an alias of several words hangs under one of gh's own groups: gh adds it under the command its leading
+    words name (root.go, alias/shared/validations.go, read 2026-12-17), so any such alias keeps the group's words from
+    counting as help, whatever subcommands the guard's list knows (review of the code, 2026-12-17)."""
+    names = [_split_gh_alias_name(name) for name in _read_gh_aliases(_read_gh_configuration(os.environ))]
+
+    return any(len(name) > 1 and GH_COMMAND_ALIASES.get(name[0], name[0]) == group for name in names)
+
+
+def _split_gh_alias_name(name: str) -> list[str]:
+    """gh splits an alias name as a shell would and refuses one it cannot split; such a name splits at spaces here,
+    which keeps its first word for `_reaches_gh_alias`."""
+    try:
+        return shlex.split(name)
+    except ValueError:
+        return name.split()
+
+
+def _reads_gh_settings_here(environment: Mapping[str, str]) -> bool:
+    """gh reads a relative settings folder from the folder the line runs in, which the hook's own `gh alias list` and
+    `gh config get` may not share (reviews of the code, 2026-12-17)."""
+    return all(os.path.isabs(value) for value in _read_gh_configuration(environment) if value)
+
+
+def _read_gh_configuration(environment: Mapping[str, str]) -> tuple[str | None, ...]:
+    return tuple(environment.get(variable) for variable in GH_CONFIG_VARIABLES)
+
+
+def listens_to_own_repository(call: CommandCall, environment: Mapping[str, str]) -> bool:
+    """`gh event listen` on a pull request of a repository the signed-in GitHub account owns. It subscribes that
+    account to the pull request's events for a day and deletes, publishes, or runs nothing (gh 2.107.0
+    pkg/cmd/event/listen/listen.go, read 2026-12-17), a reversible write in the user's own repository that widens no
+    access (decision 2026-12-06: `본인 저장소에서 되돌릴 수 있고 권한을 넓히지 않는 gh 쓰기는 묻지 않음 … 남의 저장소는
+    그대로 묻음`). Its words are read against listen's own option table, so an option that takes the next word as its
+    value cannot hide `--subscription` or a second resource; a call that sets any variable, a GitHub host other than
+    github.com, another owner, or an account gh cannot name still asks. The guards let it pass only on a line that
+    leaves gh's settings as the hook reads them (`may_trust_gh_help`)."""
+    knows_every_word = call.knows_every_word()
+    sets_variables = bool(call.assignments) or bool(call.line_variables - {LAST_ARGUMENT_NAME})
+    host = environment.get(GH_HOST_VARIABLE, GITHUB_HOST)
+    is_listen = (
+        call.argv[1:3] == GH_EVENT_LISTEN
+        and knows_every_word
+        and not sets_variables
+        and host == GITHUB_HOST
+        and _reads_gh_settings_here(environment)
+    )
+    options = _read_gh_options(call.argv[3:], GH_LISTEN_SWITCHES, GH_LISTEN_VALUE_OPTIONS) if is_listen else None
+    resources = [found.value for found in options.values if found.name in GH_RESOURCE_OPTIONS] if options else []
+    match = GH_PULL_REQUEST_URL_PATTERN.match(resources[0]) if len(resources) == 1 else None
+    is_alone = options is not None and not options.operands
+
+    return is_alone and match is not None and _is_own_repository((GITHUB_HOST, match.group(1).lower()), environment)
+
+
+def writes_other_repository(call: CommandCall, environment: Mapping[str, str], line_moves_repository: bool) -> bool:
+    """A gh write the guards let through in the user's own repository (`pr comment`, `pr create`, `pr edit`) that
+    names a repository the signed-in GitHub account does not own, on github.com or any other host: through
+    `-R`/`--repo`, `GH_REPO`, or a pull request address. The decision of 2026-12-06 kept other people's repositories
+    asking (`… 남의 저장소는 그대로 묻음`), while these passed with any `-R` (found 2026-12-17). A call whose options gh
+    reads otherwise than the guard can, or whose repository a word known only when the line runs may name, counts as
+    naming another, and so does a line where another call may change the repository gh picks
+    (`line_moves_repository`); one that names none writes where gh's own default points, as it did before."""
+    readings = list_gh_command_readings(call.argv) if _is_gh_call(call) else []
+
+    return any(_names_other_repository(call, reading, environment, line_moves_repository) for reading in readings)
+
+
+def _names_other_repository(
+    call: CommandCall,
+    reading: list[int],
+    environment: Mapping[str, str],
+    line_moves_repository: bool,
+) -> bool:
+    command = _name_gh_command([call.argv[index] for index in reading])
+    values = GH_REPOSITORY_WRITE_VALUE_OPTIONS.get(command)
+    switches = GH_REPOSITORY_WRITE_SWITCHES.get(command, frozenset())
+    positions = [index for index in range(1, len(call.argv)) if index not in reading]
+    options = _read_gh_options([call.argv[index] for index in positions], switches, values) if values else None
+    targets = _list_gh_targets(call, positions, options, environment) if options else None
+
+    if values is None:
+        return False
+    elif options is None or targets is None or line_moves_repository or _hides_gh_target(call, positions, options):
+        return True
+    else:
+        return not all(_is_own_repository(target, environment) for target in targets)
+
+
+def _hides_gh_target(call: CommandCall, positions: list[int], options: _GhOptionWords) -> bool:
+    """Whether a word known only when the line runs may name the repository: any such word but the value of an option
+    other than `-R`/`--repo`, which gh takes as that value whatever it holds, so `--body "$(cat …)"` names none, and
+    any word that may stand for several words, which moves the words after it. A value attached to a short option
+    without `=` counts only when written text comes before its unknown part, since an empty one leaves the option to
+    take the next word, as `-b"$(true)" -b -Rsomeone/else` would (reviews of the code, 2026-12-17)."""
+    value_places = {
+        positions[found.place]
+        for found in options.values
+        if found.name not in GH_REPOSITORY_OPTIONS and not _may_be_empty_bare_value(found)
+    }
+
+    return (
+        call.dynamic_name
+        or call.unknown_arguments
+        or bool(call.dynamic_words - value_places)
+        or bool(call.uncounted_words)
+    )
+
+
+def _may_be_empty_bare_value(found: _GhOptionValue) -> bool:
+    return found.is_bare and found.value.startswith(UNKNOWN_TEXT_START)
+
+
+def _list_gh_targets(
+    call: CommandCall,
+    positions: list[int],
+    options: _GhOptionWords,
+    environment: Mapping[str, str],
+) -> list[tuple[str, str]] | None:
+    """The hosts and owners of the repositories a call names: `-R`/`--repo` and the session's `GH_REPO`, with its
+    `GH_HOST` as the host of a name without one (go-gh repository.ParseWithHost), and a pull request address among its
+    operands, which gh reads before any repository (pr/shared/finder.go); None when one cannot be read. A line that
+    sets either variable asks before this (`moves_gh_repository`). An operand that is no address names a pull request
+    or branch in the repository gh picks."""
+    host = environment.get(GH_HOST_VARIABLE, GITHUB_HOST)
+    variable = environment.get(GH_REPOSITORY_VARIABLE)
+    operands = [call.argv[positions[place]] for place in options.operands]
+    names = [found.value for found in options.values if found.name in GH_REPOSITORY_OPTIONS]
+    targets = [
+        *(_read_repository_name(name, host) for name in [*names, *([variable] if variable else [])]),
+        *(_read_pull_request_address(operand) for operand in operands if GH_ADDRESS_SCHEME_PATTERN.match(operand)),
+    ]
+
+    return [target for target in targets if target] if all(targets) else None
+
+
+def _read_repository_name(name: str, host: str) -> tuple[str, str] | None:
+    """The host and owner of a repository as gh reads `-R` and `GH_REPO`: `OWNER/REPO` on `host`, `HOST/OWNER/REPO`,
+    or a github.com address; any other address counts as unreadable, which makes the caller ask."""
+    address = GH_REPOSITORY_ADDRESS_PATTERN.fullmatch(name)
+    parts = name.split(PATH_SEPARATOR)
+    is_address = any(mark in name for mark in GH_ADDRESS_MARKS)
+
+    if address:
+        return (GITHUB_HOST, address.group(1).lower())
+    elif not is_address and len(parts) == GH_OWNER_NAME_PARTS and all(parts):
+        return (host.lower(), parts[0].lower())
+    elif not is_address and len(parts) == GH_HOST_OWNER_NAME_PARTS and all(parts):
+        return (parts[0].lower(), parts[1].lower())
+    else:
+        return None
+
+
+def _read_pull_request_address(address: str) -> tuple[str, str] | None:
+    """The host and owner of a pull request address as gh's ParseURL reads it, user and port aside
+    (pr/shared/finder.go); None for one it does not read as a pull request's."""
+    match = GH_PULL_REQUEST_ADDRESS_PATTERN.fullmatch(address)
+
+    return (match.group(1).lower(), match.group(2).lower()) if match else None
+
+
+def _is_own_repository(target: tuple[str, str], environment: Mapping[str, str]) -> bool:
+    host, owner = target
+    login = _read_github_login(_read_gh_configuration(environment))
+
+    return host.removeprefix(GH_WWW_PREFIX) == GITHUB_HOST and login is not None and owner == login
+
+
+def changes_gh_default_repository(call: CommandCall) -> bool:
+    """`gh repo set-default` other than `--view`, which changes the repository later gh calls in the folder pick
+    (review of the code, 2026-12-17)."""
+    readings = list_gh_command_readings(call.argv) if _is_gh_call(call) else []
+    commands = {_name_gh_command([call.argv[index] for index in reading]) for reading in readings}
+
+    return GH_SET_DEFAULT_COMMAND in commands and not any(word in GH_VIEW_OPTIONS for word in call.argv)
+
+
+def _is_gh_call(call: CommandCall) -> bool:
+    return bool(call.argv) and os.path.basename(call.argv[0]) in GH_EXECUTABLES and not call.dynamic_name
+
+
+@dataclass(frozen=True)
+class _GhOptionValue:
+    """A value option's name, the position of the word its value is in, the value, and whether the value is attached to
+    a short option without `=` (`is_bare`), where an empty value leaves the option to take the next word."""
+
+    name: str
+    place: int
+    value: str
+    is_bare: bool
+
+
+@dataclass(frozen=True)
+class _GhOptionWords:
+    """The value options one gh command's words give, and the positions of the words no option reads."""
+
+    values: list[_GhOptionValue]
+    operands: list[int]
+
+
+@dataclass(frozen=True)
+class _GhOption:
+    """One option word as pflag reads it: the value option it ends in, none for switches alone, the value written in
+    it, whether that value is attached without `=`, and whether the value is the next word instead."""
+
+    name: str | None
+    value: str
+    is_bare: bool
+    takes_next: bool
+
+
+_GH_SWITCHES_ONLY = _GhOption(None, "", False, False)
+
+
+def _read_gh_options(
+    words: list[str],
+    switches: frozenset[str],
+    value_options: frozenset[str],
+) -> _GhOptionWords | None:
+    """The words of one gh command read as pflag reads them, or None when a word is an option the command does not
+    have, an option lacks its value, or `--` ends the options, which the guards do not follow."""
+    found: list[_GhOptionValue] = []
+    operands = []
+    index = 0
+
+    while index < len(words):
+        is_option = _is_option(words[index])
+        option = _read_gh_option(words[index], switches, value_options) if is_option else None
+        lacks_value = option is not None and option.takes_next and index + 1 == len(words)
+
+        if words[index] == OPTION_END or (is_option and option is None) or lacks_value:
+            return None
+        elif option is None:
+            operands.append(index)
+            index += 1
+        elif option.name is not None and option.takes_next:
+            found.append(_GhOptionValue(option.name, index + 1, words[index + 1], False))
+            index += 2
+        elif option.name is not None:
+            found.append(_GhOptionValue(option.name, index, option.value, option.is_bare))
+            index += 1
+        else:
+            index += 1
+    return _GhOptionWords(found, operands)
+
+
+def _read_gh_option(word: str, switches: frozenset[str], value_options: frozenset[str]) -> _GhOption | None:
+    name, separator, value = word.partition(GH_OPTION_VALUE_SEPARATOR)
+    is_long = word.startswith(LONG_OPTION_PREFIX)
+
+    if is_long and name in switches:
+        return _GH_SWITCHES_ONLY
+    elif is_long and name in value_options:
+        return _GhOption(name, value, False, not separator)
+    elif is_long:
+        return None
+    else:
+        return _read_gh_short_options(word[1:], switches, value_options)
+
+
+def _read_gh_short_options(
+    letters: str,
+    switches: frozenset[str],
+    value_options: frozenset[str],
+) -> _GhOption | None:
+    """A bundle of short options, which pflag reads letter by letter until one takes a value: the rest of the word,
+    after an `=` right after the letter, or else the next word; an `=` after a switch gives that switch its value
+    (pflag parseSingleShortArg)."""
+    stop = next(
+        (place for place, letter in enumerate(letters) if f"{OPTION_PREFIX}{letter}" not in switches),
+        len(letters),
+    )
+    name = f"{OPTION_PREFIX}{letters[stop]}" if stop < len(letters) else None
+    rest = letters[stop + 1 :]
+    is_bare = not rest.startswith(GH_OPTION_VALUE_SEPARATOR) or len(rest) == 1
+    attached = rest if is_bare else rest.removeprefix(GH_OPTION_VALUE_SEPARATOR)
+    gives_switch_value = stop > 0 and letters[stop : stop + 1] == GH_OPTION_VALUE_SEPARATOR
+
+    if name is None or gives_switch_value:
+        return _GH_SWITCHES_ONLY
+    elif name in value_options:
+        return _GhOption(name, attached, is_bare and bool(attached), not attached)
+    else:
+        return None
+
+
+@functools.cache
+def _read_github_login(configuration: tuple[str | None, ...]) -> str | None:
+    """The account gh is signed in to on github.com, lowercase, read from gh's own settings without a network call;
+    none when gh cannot say, which makes the caller ask. `configuration` keys the cache only."""
+    try:
+        result = subprocess.run(
+            GH_LOGIN_COMMAND,
+            capture_output=True,
+            text=True,
+            timeout=GH_TIMEOUT_SECONDS,
+            check=False,
+        )
+    except (OSError, subprocess.SubprocessError):
+        return None
+    else:
+        login = result.stdout.strip().lower() if result.returncode == 0 else ""
+
+        return login if GH_LOGIN_PATTERN.fullmatch(login) else None
 
 
 def _list_gh_word_readings(
@@ -7394,6 +7873,38 @@ def _move_gh_position(index: int, step: int, words: tuple[int, ...]) -> int:
 
 def _is_short_gh_path(words: list[str]) -> bool:
     return len(words) <= GH_COMMAND_PATH_LENGTH
+
+
+def _is_unknown_gh_command(word: str) -> bool:
+    """A first word gh finds no command for: no alias, no installed extension, no official extension stub, which
+    offers to install its extension instead of printing help (gh 2.107.0 pkg/extensions/official.go), and no hidden
+    command such as cobra's `__complete`, which reads `--help` as a word."""
+    return (
+        not _is_option(word)
+        and not word.startswith(GH_HIDDEN_COMMAND_PREFIX)
+        and not any(separator in word for separator in GH_WORD_SEPARATORS)
+        and word not in GH_OFFICIAL_EXTENSION_STUBS
+        and not _is_installed_gh_extension(word)
+        and read_gh_alias(word) is None
+    )
+
+
+def _is_installed_gh_extension(name: str) -> bool:
+    """gh looks for extensions only in its data folder's `extensions`, as `gh-<name>`, and never on the search
+    path (gh 2.107.0 extension manager and go-gh 2.17.1 DataDir, read 2026-12-17). A relative data folder counts as
+    holding one, since gh reads it from the folder the line runs in, which the hook may not share."""
+    data_folder = os.environ.get(GH_DATA_HOME_VARIABLE)
+    local_data = os.environ.get(GH_LOCAL_DATA_VARIABLE) if os.name == WINDOWS_OS_NAME else None
+    base = (
+        Path(data_folder, GH_FOLDER_NAME)
+        if data_folder
+        else Path(local_data, GH_WINDOWS_DATA_FOLDER)
+        if local_data
+        else Path.home().joinpath(*GH_DEFAULT_DATA_PARTS)
+    )
+    extension = base / GH_EXTENSIONS_FOLDER_NAME / f"{GH_EXTENSION_PREFIX}{name}"
+
+    return not base.is_absolute() or os.path.lexists(extension)
 
 
 def _names_gh_command(words: list[str]) -> bool:
@@ -7539,9 +8050,7 @@ def _read_git_config_changes(action: str, positionals: list[str]) -> list[GitCon
 
 def read_gh_alias(name: str) -> str | None:
     """The alias gh defines under a name, read once for each gh configuration with `gh alias list`."""
-    configuration = tuple(os.environ.get(variable) for variable in GH_CONFIG_VARIABLES)
-
-    return _read_gh_aliases(configuration).get(name)
+    return _read_gh_aliases(_read_gh_configuration(os.environ)).get(name)
 
 
 @functools.cache

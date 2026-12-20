@@ -16,7 +16,11 @@ from orca_calls import ORCA_ROUTING_VARIABLES, is_orca_call, is_routing_assigned
 from remote_hosts import SSH_PROGRAM
 from shell_command import (
     ANY_SHELL_BUILTIN_NAMES,
+    GH_EXECUTABLES,
+    GH_HOST_VARIABLE,
+    GH_REPOSITORY_VARIABLE,
     INSTALLED_PROGRAM_FOLDERS,
+    LAST_ARGUMENT_NAME,
     OPTION_END,
     OPTION_PREFIX,
     ORIGIN_SEPARATOR,
@@ -24,7 +28,9 @@ from shell_command import (
     SET_NAME,
     SET_OPTION_NAME_LETTER,
     CommandCall,
+    changes_gh_default_repository,
     find_script_index,
+    is_gh_help_call,
     parse_git_command,
     read_embedded_tool,
     read_set_options,
@@ -265,6 +271,7 @@ _CALLBACK_OPTION_LETTER = "C"
 _LONG_OPTION_PREFIX = "--"
 _SINGLE_SWITCH_LENGTH = 2
 _GH_PROGRAM = "gh"
+_GH_VERSION_CALLS = (("--version",), ("version",))
 _READING_GH_COMMANDS = {
     "pr": frozenset({"view", "list", "checks", "status", "diff"}),
     "run": frozenset({"view", "list", "watch"}),
@@ -436,7 +443,7 @@ def is_reading_call(call: CommandCall) -> bool:
     elif program in _SED_PROGRAMS:
         return _is_print_only_sed(call)
     elif program == _GH_PROGRAM:
-        return arguments[1:2] != [] and arguments[1] in _READING_GH_COMMANDS.get(arguments[0], frozenset())
+        return _is_reading_gh(call, arguments)
     elif program == _CODEX_PROGRAM:
         return _is_read_only_codex(arguments)
     elif program in _SUBSCRIPT_BUILTINS:
@@ -533,6 +540,14 @@ def _read_program_name(word: str) -> str:
     folder, name = os.path.split(word)
 
     return name if not folder or folder in INSTALLED_PROGRAM_FOLDERS else ""
+
+
+def _is_reading_gh(call: CommandCall, arguments: list[str]) -> bool:
+    """A listed reading subcommand, gh's version, or help gh prints for its own commands; an unknown word's help
+    counts only where `may_trust_gh_help` reads the whole line, so `gh --version | head -1; gh event --help` reads."""
+    is_listed = arguments[1:2] != [] and arguments[1] in _READING_GH_COMMANDS.get(arguments[0], frozenset())
+
+    return is_listed or tuple(arguments) in _GH_VERSION_CALLS or is_gh_help_call(call)
 
 
 def _is_reading_git(subcommand: str, arguments: list[str], global_options: list[str]) -> bool:
@@ -1023,6 +1038,45 @@ def names_action(call: CommandCall, action: tuple[str, ...]) -> bool:
     return read_program(call) == action[0] and any(
         tuple(operands[index : index + size]) == action[1:] for index in range(len(operands) - size + 1)
     )
+
+
+def may_trust_gh_help(call: CommandCall, calls: Sequence[CommandCall]) -> bool:
+    """Whether what gh finds under an unknown word, and the account and settings `gh event listen` would use, can be
+    read before the line runs: the call starts the gh this computer installed, runs here, and no call of its line sets
+    a variable in any way the parser records (`export`, `printf -v`, `for`, `${name:=…}`), writes a file, runs code
+    the guard cannot read, or does more than read, since any of them may point gh at other settings or add the alias
+    or extension the word names before gh looks (plan reviews 2026-12-17: `XDG_DATA_HOME=… gh x --help`,
+    `printf -v HOME … && gh x --help`, `/tmp/gh x --help`, `cp … gh/extensions/gh-x … && gh x --help`,
+    `ssh host 'gh x --help'`)."""
+    others = [other for other in calls if other is not call]
+    is_installed_gh = bool(call.argv) and _read_program_name(call.argv[0]) in GH_EXECUTABLES
+
+    return (
+        is_installed_gh
+        and not is_remote(call)
+        and all(_leaves_line_unchanged(item) for item in calls)
+        and all(is_reading_call(other) for other in others)
+    )
+
+
+def moves_gh_repository(calls: Sequence[CommandCall]) -> bool:
+    """Whether a call of the line may change which repository gh picks for another: `GH_REPO` or `GH_HOST` set in any
+    way the parser records, or `gh repo set-default` (review of the code, 2026-12-17)."""
+    return any(
+        is_variable_change(call, GH_REPOSITORY_VARIABLE)
+        or is_variable_change(call, GH_HOST_VARIABLE)
+        or changes_gh_default_repository(call)
+        for call in calls
+    )
+
+
+def _leaves_line_unchanged(call: CommandCall) -> bool:
+    """No variable set, file written, or code run that the guard cannot read, and no word known only when the line
+    runs, since an expansion such as zsh's `${HOME::=…}` sets a variable the parser does not record."""
+    sets_variables = bool(list_assigned_names(call)) or bool(call.line_variables - {LAST_ARGUMENT_NAME})
+    knows_every_word = call.knows_every_word()
+
+    return knows_every_word and not sets_variables and not call.list_written_files() and not call.runs_unread_code
 
 
 def is_remote(call: CommandCall) -> bool:

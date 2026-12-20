@@ -4,12 +4,14 @@ from __future__ import annotations
 
 import importlib.util
 import json
+import os
 import subprocess
 import sys
 import tempfile
 import unittest
 from pathlib import Path
 from types import ModuleType
+from unittest import mock
 
 REPOSITORY_ROOT = Path(__file__).resolve().parent.parent
 SCRIPTS_DIRECTORY = REPOSITORY_ROOT / "scripts"
@@ -18,6 +20,8 @@ CHECK_SCRIPT = SCRIPTS_DIRECTORY / "report_check.py"
 HOME = "/Users/someone"
 NOTES = f"{HOME}/Library/Application Support/Claude/side-session-notes"
 PROJECT_NOTES = f"{HOME}/Documents/session-notes"
+MEMORY_LINE = "- [a](a.md) — x\n"
+CUT_NOTE = "loads only"
 
 
 def load_module(name: str, path: Path) -> ModuleType:
@@ -464,6 +468,60 @@ class ReportCheckHookTest(unittest.TestCase):
         for path in cases:
             self.assertIsNone(report_check_hook.make_output({"tool_input": {"file_path": str(path)}}), path)
         self.assertIsNone(report_check_hook.make_output({"tool_input": {}}))
+
+    def test_an_oversized_memory_index_gets_a_notice(self) -> None:
+        home = Path(self.directory.name) / "home"
+        index = home / ".claude" / "projects" / "-work-project" / "memory" / "MEMORY.md"
+        small = home / ".claude" / "projects" / "-work-other" / "memory" / "MEMORY.md"
+        note = home / ".claude" / "projects" / "-work-project" / "memory" / "state.md"
+
+        for path, text in ((index, MEMORY_LINE * 101), (small, MEMORY_LINE), (note, "x" * 20_000)):
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_text(text, encoding="utf-8")
+        with mock.patch.dict(os.environ, {"HOME": str(home), report_check.CLAUDE_CONFIG_VARIABLE: str(home / ".claude")}):
+            output = report_check_hook.make_output({"tool_input": {"file_path": str(index)}})
+            quiet = [report_check_hook.make_output({"tool_input": {"file_path": str(path)}}) for path in (small, note)]
+        context = output["hookSpecificOutput"]["additionalContext"] if output else ""
+
+        self.assertTrue(context.startswith("[REPORT CHECK] MEMORY.md: the memory index is"), context)
+        self.assertIn("101 lines", context)
+        self.assertNotIn(CUT_NOTE, context)
+        self.assertEqual(quiet, [None, None])
+
+    def test_memory_index_check_measures_bytes_lines_and_the_loaded_part(self) -> None:
+        self.assertEqual(report_check.check_memory_index(MEMORY_LINE * 100), [])
+        self.assertEqual(len(report_check.check_memory_index("x" * 12_289)), 1)
+        self.assertIn(CUT_NOTE, report_check.check_memory_index("x\n" * 201)[0].detail)
+        self.assertIn(CUT_NOTE, report_check.check_memory_index("x" * 25_001)[0].detail)
+        self.assertEqual(report_check.check_memory_index("x" * 12_288), [])
+        self.assertNotIn(CUT_NOTE, report_check.check_memory_index("x\n" * 200)[0].detail)
+        self.assertNotIn(CUT_NOTE, report_check.check_memory_index("x" * 25_000)[0].detail)
+        claude_folder = Path("/home/.claude")
+        self.assertFalse(report_check.is_memory_index("/elsewhere/.claude/projects/p/memory/MEMORY.md", claude_folder))
+        self.assertFalse(report_check.is_memory_index("/home/.claude/projects/p/memory/sub/MEMORY.md", claude_folder))
+        self.assertTrue(report_check.is_memory_index("/home/.claude/projects/p/memory/MEMORY.md", claude_folder))
+        self.assertTrue(report_check.is_memory_index("/home/.claude/projects/q/../p/memory/MEMORY.md", claude_folder))
+
+    def test_memory_index_follows_the_claude_config_folder_and_runs_by_hand(self) -> None:
+        claude_folder = Path(self.directory.name) / "config"
+        index = claude_folder / "projects" / "p" / "memory" / "MEMORY.md"
+
+        index.parent.mkdir(parents=True)
+        index.write_text(MEMORY_LINE * 101, encoding="utf-8")
+        with mock.patch.dict(os.environ, {report_check.CLAUDE_CONFIG_VARIABLE: str(claude_folder)}):
+            found = report_check.is_memory_index(str(index))
+        completed = subprocess.run(
+            [sys.executable, str(CHECK_SCRIPT), str(index)],
+            check=False,
+            capture_output=True,
+            text=True,
+            env={**os.environ, report_check.CLAUDE_CONFIG_VARIABLE: str(claude_folder)},
+        )
+
+        self.assertTrue(found)
+        self.assertEqual(completed.returncode, 1)
+        self.assertIn("MEMORY.md: the memory index is", completed.stdout)
+        self.assertIn("[memory-index]", completed.stdout)
 
     def test_hook_script_prints_the_notice_and_survives_bad_input(self) -> None:
         report = self._write("old.md", BAD_REPORT)
