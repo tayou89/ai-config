@@ -193,6 +193,8 @@ GEMINI_SOURCE_DIRECTORY = REPOSITORY_ROOT / "gemini"
 GEMINI_HOME_NAME = ".gemini"
 SETTINGS_FILE = "settings.json"
 STATUS_LINE_FILE = "statusline-command.sh"
+# The Monday vault check's instructions, which an unattended run follows, so they come only from reviewed commits.
+WEEKLY_CHECK_INSTRUCTION_FILE = "scheduled-tasks/second-brain-weekly/SKILL.md"
 CODEX_CONFIG_FILE = "config.toml"
 RULES_DIRECTORY = "rules"
 SKILLS_DIRECTORY = "skills"
@@ -257,6 +259,7 @@ RUNTIME_SCRIPTS = (
     "claude-commit.py",
     "config-sync-hook.py",
     "atomic_write.py",
+    "cache_folders.py",
     "launch_agents.py",
     "auto-install.py",
     "handed_decisions.py",
@@ -558,6 +561,15 @@ PER_COMPUTER_SETTINGS = (
     "enabledPlugins.discord@claude-plugins-official",
     "env.KNOWLEDGE_VAULT_DIR",
     "skipDangerousModePermissionPrompt",
+)
+VAULT_FOLDER_VARIABLE = "KNOWLEDGE_VAULT_DIR"
+# Signs, under the install's home, that this computer runs the knowledge vault's weekly check: the agent and the state
+# folders scheduled-jobs.py and vault-weekly.py write, and the vault's default place.
+VAULT_COMPUTER_MARKERS = (
+    "Library/LaunchAgents/local.ai-config.vault-weekly.plist",
+    ".local/state/ai-config-jobs/vault-weekly",
+    ".local/state/vault-weekly",
+    "Desktop/project/second-brain",
 )
 ACCOUNT_SKILLS_NAME = "synced"
 CODEX_SYSTEM_SKILLS_NAME = ".system"
@@ -2700,6 +2712,39 @@ def load_json(path: Path) -> dict:
     return json.loads(path.read_text(encoding="utf-8"))
 
 
+def is_present(path: Path) -> bool:
+    """False also when the system refuses this run the place, as macOS does a scheduled run for Desktop and Documents,
+    so an unreadable place is no sign; stat raises every refusal on every Python, where newer pathlib checks answer
+    False for some."""
+    try:
+        path.stat()
+        return True
+    except OSError:
+        return False
+
+
+def describe_vault_folder(value: object, setting: str) -> list[str]:
+    if not isinstance(value, str) or not value.strip():
+        return [f"{setting} is empty or not text; set it to the vault folder's full path."]
+    elif not Path(value).is_absolute():
+        return [f"{setting} is {value!r}, not a full path; write it from / without ~, since nothing expands it."]
+    else:
+        return describe_vault_folder_presence(Path(value), setting)
+
+
+def describe_vault_folder_presence(folder: Path, setting: str) -> list[str]:
+    """A folder the system refuses this run, as macOS may a scheduled run, is left unjudged rather than called missing,
+    and no error here stops the install, whose notes only inform."""
+    missing = [f"{setting} names {folder}, which is not a folder here; correct it."]
+
+    try:
+        return [] if stat.S_ISDIR(folder.stat().st_mode) else missing
+    except (FileNotFoundError, NotADirectoryError):
+        return missing
+    except OSError as error:
+        return [f"Could not check {folder}, which {setting} names, in this run: {error.strerror or error}."]
+
+
 def read_text_if_exists(path: Path) -> str | None:
     return path.read_text(encoding="utf-8") if path.exists() else None
 
@@ -3203,7 +3248,7 @@ class Installer:
         source_commit = read_head_commit(self._run, REPOSITORY_ROOT) if self._options.apply else None
 
         self._report_prerequisites()
-        self._notes.extend(self.list_instruction_file_notes())
+        self._notes.extend(self.list_check_notes())
         self._forget_installed_commit()
         self._set_commit_hooks_path()
         self._install_global_git_ignore()
@@ -3326,6 +3371,10 @@ class Installer:
         if self._which("gh") and self._run(["gh", "auth", "status"]).returncode != 0:
             self._notes.append("GitHub CLI is not signed in (`gh auth login`).")
 
+    def list_check_notes(self) -> list[str]:
+        """Notes for people that the install and --check show alike, leaving the exit code and --check=json alone."""
+        return [*self.list_instruction_file_notes(), *self._list_vault_folder_notes()]
+
     def list_instruction_file_notes(self) -> list[str]:
         """Why Claude Code here would not read AGENTS.md beside CLAUDE.md, which settings.json asks of it; this sees
         only the version and settings.json, so a new session's loaded files remain the proof."""
@@ -3348,6 +3397,25 @@ class Installer:
         if enabled is False:
             notes.append("Claude Code's AGENTS.md support is turned off in settings.json; turn it on, then check.")
         return notes
+
+    def _list_vault_folder_notes(self) -> list[str]:
+        """A vault folder setting that the knowledge-vault skill, in sessions and in the weekly check's runs,
+        cannot use, on any computer, or a computer that holds the vault or runs its weekly check without one; the signs
+        are read only when the setting is missing, so a computer whose vault is elsewhere never touches the default
+        place."""
+        settings_path = self._platform.claude_home / SETTINGS_FILE
+        settings = load_json(settings_path) if settings_path.exists() else {}
+        environment = read_mapping(settings.get(ENVIRONMENT_KEY))
+        setting = f"{ENVIRONMENT_KEY}.{VAULT_FOLDER_VARIABLE} in {settings_path}"
+
+        if VAULT_FOLDER_VARIABLE in environment:
+            return describe_vault_folder(environment[VAULT_FOLDER_VARIABLE], setting)
+        elif any(is_present(self._platform.home / marker) for marker in VAULT_COMPUTER_MARKERS):
+            return [
+                f"This computer holds the knowledge vault or runs its weekly check, but {setting} is not set; set it to the vault folder's full path."
+            ]
+        else:
+            return []
 
     def _set_commit_hooks_path(self) -> None:
         if self._checkout is not None:
@@ -3560,6 +3628,11 @@ class Installer:
                 claude_home,
             )
         self._sync_file(REPOSITORY_ROOT / STATUS_LINE_FILE, claude_home / STATUS_LINE_FILE, claude_home)
+        self._sync_file(
+            REPOSITORY_ROOT / WEEKLY_CHECK_INSTRUCTION_FILE,
+            claude_home / WEEKLY_CHECK_INSTRUCTION_FILE,
+            claude_home,
+        )
         for mod in self._mods:
             self._sync_directory(
                 REPOSITORY_ROOT / MODS_DIRECTORY / mod.name,
@@ -5058,7 +5131,7 @@ def check_here(platform_paths: Platform, options: Options, move: CheckoutMove | 
     else:
         print_checkout_move(move)
         print_check_report(group_differences(differences))
-        print_check_notes(installer.list_instruction_file_notes())
+        print_check_notes(installer.list_check_notes())
         print_hook_coverage([(summary, []) for summary, _ in installer.list_hook_coverage()])
     return EXIT_DIFFERENCES_FOUND if differences else 0
 

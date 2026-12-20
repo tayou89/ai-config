@@ -13,7 +13,8 @@ this script (user decision, 2026-11-16). It checks:
 - a skill or always-loaded rule with a quoted section (`name` "Heading")
   and an instruction file with a quoted section (CLAUDE.md "Heading",
   also in the hook scripts' messages), whose heading must exist outside
-  fenced code;
+  fenced code, except in a scheduled task's instructions under
+  scheduled-tasks/, which run in another repository and name its files;
 - a skill a document says to read, load, follow, or propose (Read `name`),
   which must exist for the tool that reads the document, and a skill it
   says to use (Use `name`, `name` skill), which must not be one only the
@@ -80,6 +81,7 @@ _CODEX_DIRECTORY = _ROOT / "codex"
 _RULES_DIRECTORY = _ROOT / "rules"
 _SCRIPTS_DIRECTORY = _ROOT / "scripts"
 _SOURCE_DIRECTORY = _ROOT / "shared-rules"
+_SCHEDULED_TASKS_DIRECTORY = _ROOT / "scheduled-tasks"
 _PROJECT_RULE_PARTS = (".claude", "rules")
 _CLAUDE_INSTRUCTION_PATH = _ROOT / "CLAUDE.md"
 _CODEX_INSTRUCTION_PATH = _CODEX_DIRECTORY / "global-instructions.md"
@@ -263,6 +265,12 @@ def _find_document_problems(document: Path, loaded: frozenset[Path]) -> list[_Pr
     )
 
 
+def _is_scheduled_task(document: Path) -> bool:
+    """A scheduled task's prompt runs in the repository it works on, so the CLAUDE.md, AGENTS.md, or README.md
+    sections it names are that repository's, not this one's."""
+    return document.is_relative_to(_SCHEDULED_TASKS_DIRECTORY)
+
+
 def _read_text(path: Path) -> str:
     return path.read_text(encoding=_ENCODING)
 
@@ -310,11 +318,12 @@ def _find_section_problems(document: Path, text: str, tools: tuple[_Tool, ...]) 
 def _find_file_section_problems(document: Path, text: str) -> list[_Problem]:
     problems = []
 
-    for match in _FILE_SECTION_PATTERN.finditer(text):
-        file_name, heading = match.groups()
+    if not _is_scheduled_task(document):
+        for match in _FILE_SECTION_PATTERN.finditer(text):
+            file_name, heading = match.groups()
 
-        if not _has_heading(_INSTRUCTION_FILES[file_name], heading):
-            problems.append(_make_problem(document, text, match.start(), f'{file_name} has no section "{heading}"'))
+            if not _has_heading(_INSTRUCTION_FILES[file_name], heading):
+                problems.append(_make_problem(document, text, match.start(), f'{file_name} has no section "{heading}"'))
     return problems
 
 

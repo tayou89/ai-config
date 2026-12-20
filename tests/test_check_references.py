@@ -226,6 +226,14 @@ class CheckReferencesTest(unittest.TestCase):
         self.fixture.append("CLAUDE.md", "\nRead `design` for visual work.\n")
         self.assert_passes()
 
+    def test_a_scheduled_task_names_the_sections_of_the_repository_it_runs_in(self) -> None:
+        self.fixture.write("scheduled-tasks/weekly/SKILL.md", 'Run the procedure in CLAUDE.md "Lint".\n')
+        self.assert_passes()
+
+    def test_a_scheduled_task_still_names_existing_skill_sections(self) -> None:
+        self.fixture.write("scheduled-tasks/weekly/SKILL.md", 'Follow `code-plan` "Plan Location".\n')
+        self.assert_reported('scheduled-tasks/weekly/SKILL.md:1: `code-plan` has no section "Plan Location"')
+
     def test_third_party_copy_is_not_checked(self) -> None:
         self.fixture.write("skills/vendor/SKILL.md", "See [their file](missing.md).\n")
         self.fixture.write("skills/vendor/LICENSE", "MIT\n")
