@@ -15,8 +15,10 @@ and says why (decision 2026-12-17). Origin is followed through local clones,
 bare ones included, to the first repository whose origin is a network address
 or a bare repository with no local origin of its own, and every local origin on
 the way must be there, so a clone of a task worktree, kept or deleted, is
-judged by the real default branch. --allow-dirty is the way to install other
-files on purpose.
+judged by the real default branch. A checkout that passes is installed, and
+previewed, from a clone of its commit, so files only on disk, such as ones Git
+ignores or edits hidden from it, stay out. --allow-dirty is the way to install
+other files on purpose, from disk.
 
 With --from-upstream it installs the commit the default branch of origin
 points at, as last fetched, instead of the files here: it clones that commit
@@ -505,6 +507,7 @@ FILE_URL_PREFIX = "file://"
 URL_SCHEME_SEPARATOR = "://"
 WINDOWS_DRIVE_PATTERN = re.compile(r"^[A-Za-z]:[\\/]")
 BARE_REPOSITORY_ANSWER = "true"
+BRANCH_CHECKED_OUT_EXIT_CODE = 0
 DETACHED_HEAD_EXIT_CODE = 1
 FROM_UPSTREAM_STEP = "install.py --from-upstream --apply"
 TRY_ON_PURPOSE_STEP = (
@@ -2537,13 +2540,23 @@ def read_repository_kind(run: Runner, folder: Path) -> RepositoryKind:
 
 def is_upstream_copy(run: Runner, repository_root: Path) -> bool:
     """A copy an install from upstream makes: a clone in a temporary folder named for it, with one commit checked out
-    on its own (clone_commit); an older installer makes it the same way, so it needs no option of its own."""
-    branch_lookup = run(["git", "-C", str(repository_root), "symbolic-ref", "--quiet", "HEAD"])
+    on its own (clone_commit); an older installer makes it the same way, so it needs no option of its own. Git failing
+    to answer there stops the run, since reading it as no copy would clone the copy again."""
+    if repository_root.resolve().parent.name.startswith(UPSTREAM_COPY_PREFIX):
+        branch_lookup = run(["git", "-C", str(repository_root), "symbolic-ref", "--quiet", "HEAD"])
 
-    return (
-        repository_root.resolve().parent.name.startswith(UPSTREAM_COPY_PREFIX)
-        and branch_lookup.returncode == DETACHED_HEAD_EXIT_CODE
-    )
+        check_branch_lookup_answered(branch_lookup, repository_root)
+        return branch_lookup.returncode == DETACHED_HEAD_EXIT_CODE
+    else:
+        return False
+
+
+def check_branch_lookup_answered(result: subprocess.CompletedProcess[str], repository_root: Path) -> None:
+    if result.returncode not in (BRANCH_CHECKED_OUT_EXIT_CODE, DETACHED_HEAD_EXIT_CODE):
+        raise InstallError(
+            EXIT_COMMAND_FAILED,
+            f"Git could not tell whether {repository_root} has a branch checked out: {describe_git_failure(result)}",
+        )
 
 
 def fetch_reviewed_branch(run: Runner, source: Path) -> None:
@@ -2608,6 +2621,7 @@ def check_at_default_branch_tip(run: Runner, repository_root: Path, source: Path
     head = read_checked_out_commit(run, repository_root)
     name, tip = read_default_branch(run, str(source))
 
+    check_recorded_default_branch(run, str(source), name)
     if head != tip:
         raise InstallError(
             EXIT_DIRTY_REPOSITORY,
@@ -4308,7 +4322,6 @@ def run_from_upstream(
 
     check_recorded_default_branch(run, repository, name)
     commit = read_merged_commit(run, repository, options.revision, name, tip) if options.revision else tip
-    checkout = None if options.leave_checkout else find_working_checkout(options, platform_paths, repository_root)
 
     print(
         f"Installing {name} at {shorten_commit(commit)} from a temporary clone; work in {repository_root} that is not pushed stays out.",
@@ -4320,10 +4333,26 @@ def run_from_upstream(
             f"A scheduled install, where one is on (auto-install.py status), installs {name} again at its next run; `auto-install.py disable` stops it.",
         )
     sys.stdout.flush()
+    with hold_install_lock(platform_paths.home, options.apply) as lock_descriptor:
+        return run_commit_copy(repository_root, source, platform_paths, options, run, execute, commit, lock_descriptor)
+
+
+def run_commit_copy(
+    repository_root: Path,
+    source: Path,
+    platform_paths: Platform,
+    options: Options,
+    run: Runner,
+    execute: Executor,
+    commit: str,
+    lock_descriptor: int | None,
+) -> int:
+    """The working checkout and the installed record as the run that clones sees them, so the copy keeps both; a dry
+    run passes no record, so it forgets no installed commit."""
+    checkout = None if options.leave_checkout else find_working_checkout(options, platform_paths, repository_root)
     record = find_installed_record(platform_paths.home) if options.apply else None
 
-    with hold_install_lock(platform_paths.home, options.apply) as lock_descriptor:
-        return run_copy(run, execute, source, commit, make_copy_arguments(options, checkout), lock_descriptor, record)
+    return run_copy(run, execute, source, commit, make_copy_arguments(options, checkout), lock_descriptor, record)
 
 
 def find_working_checkout(options: Options, platform_paths: Platform, repository_root: Path) -> Path:
@@ -4352,25 +4381,66 @@ def run_copy(
 
 
 def run_install(platform_paths: Platform, options: Options) -> int:
-    with hold_install_lock(platform_paths.home, options.apply):
+    """Every check ends before a clone, so a stop leaves the installed record as it was."""
+    with hold_install_lock(platform_paths.home, options.apply) as lock_descriptor:
         check_registered_entries(REPOSITORY_ROOT)
-        if options.apply and not options.allow_dirty:
-            source = find_source_repository(run_command, REPOSITORY_ROOT)
-            is_copy = is_upstream_copy(run_command, REPOSITORY_ROOT)
+        if options.allow_dirty:
+            check_hook_commands(platform_paths, shutil.which)
+            return install_here(platform_paths, options)
+        else:
+            return install_checked_source(platform_paths, options, lock_descriptor)
 
-            if not is_copy:
-                fetch_reviewed_branch(run_command, source)
-            check_reviewed_source(run_command, REPOSITORY_ROOT, source, is_copy)
-        elif not options.allow_dirty:
-            run_command(["git", "-C", str(REPOSITORY_ROOT), "fetch", "--quiet"])
-            check_repository_clean(run_command, REPOSITORY_ROOT)
-            check_repository_up_to_date(run_command, REPOSITORY_ROOT)
-        check_hook_commands(platform_paths, shutil.which)
-        installer = Installer(platform_paths, options, run_command, shutil.which)
-        installer.install()
-        installer.print_summary()
-        installer.check_conflicts()
+
+def install_checked_source(platform_paths: Platform, options: Options, lock_descriptor: int | None) -> int:
+    is_copy = is_upstream_copy(run_command, REPOSITORY_ROOT)
+
+    check_install_source(options, is_copy)
+    check_hook_commands(platform_paths, shutil.which)
+    if is_copy:
+        return install_here(platform_paths, options)
+    else:
+        return install_from_commit_copy(platform_paths, options, lock_descriptor)
+
+
+def check_install_source(options: Options, is_copy: bool) -> None:
+    if options.apply:
+        source = find_source_repository(run_command, REPOSITORY_ROOT)
+
+        if not is_copy:
+            fetch_reviewed_branch(run_command, source)
+        check_reviewed_source(run_command, REPOSITORY_ROOT, source, is_copy)
+    else:
+        run_command(["git", "-C", str(REPOSITORY_ROOT), "fetch", "--quiet"])
+        check_repository_clean(run_command, REPOSITORY_ROOT)
+        check_repository_up_to_date(run_command, REPOSITORY_ROOT)
+
+
+def install_here(platform_paths: Platform, options: Options) -> int:
+    installer = Installer(platform_paths, options, run_command, shutil.which)
+
+    installer.install()
+    installer.print_summary()
+    installer.check_conflicts()
     return 0
+
+
+def install_from_commit_copy(platform_paths: Platform, options: Options, lock_descriptor: int | None) -> int:
+    """Files only on disk, such as ones Git ignores or edits hidden from Git, never reach the computer: the commit the
+    checks passed is installed from a clone, as an install from upstream does, and a dry run shows that same commit."""
+    commit = read_checked_out_commit(run_command, REPOSITORY_ROOT)
+
+    print(f"Reading {shorten_commit(commit)} from a temporary clone, so files that are only on disk stay out.")
+    sys.stdout.flush()
+    return run_commit_copy(
+        repository_root=REPOSITORY_ROOT,
+        source=REPOSITORY_ROOT,
+        platform_paths=platform_paths,
+        options=options,
+        run=run_command,
+        execute=execute_command,
+        commit=commit,
+        lock_descriptor=lock_descriptor,
+    )
 
 
 def run_codex_hook_removal(platform_paths: Platform, options: Options) -> int:

@@ -128,8 +128,11 @@ READER_OPTIONS_WITH_VALUE = {
     "readarray": frozenset({"-C", "-c", "-d", "-n", "-O", "-s", "-u"}),
 }
 MAX_EXPANSION_DEPTH = 12
-MAX_EXPANDED_COMMANDS = 4000
+# uv's installer, the largest script a guarded line has run, follows 11,464 commands; the limit leaves it about 40%
+# room (measured 2026-12-17).
+MAX_EXPANDED_COMMANDS = 16000
 MAX_SCRIPT_BYTES = 256 * 1024
+_KNOWN_APP_LAUNCHERS = ("/Applications/Orca.app/Contents/Resources/bin/orca",)
 GIT_TIMEOUT_SECONDS = 3
 SNAPSHOT_DIRECTORY_NAME = "shell-snapshots"
 SNAPSHOT_FILE_PATTERN = "snapshot-*.sh"
@@ -232,6 +235,7 @@ MAX_FOLDER_CANDIDATES = 8
 CASE_WORD = "case"
 IN_WORD = "in"
 CASE_HEADER_LENGTH = 3
+HEADER_NAME_LENGTH = 2
 ESAC_WORD = "esac"
 GROUP_OPEN = "{"
 GROUP_CLOSE = "}"
@@ -251,6 +255,7 @@ BRACKET_MATH_OPEN = "$["
 ZSH_OUTPUT_BASE_OPEN = "[#"
 BRACKET_MATH_CLOSE = "]"
 PARAMETER_OPEN = "${"
+PARAMETER_OPEN_PATTERN = re.compile(re.escape(PARAMETER_OPEN))
 MATH_PARENTHESES = ("(", ")")
 MATH_BRACKETS = ("[", BRACKET_MATH_CLOSE)
 MATH_QUOTE_CHARACTERS = frozenset("'\"`")
@@ -299,9 +304,12 @@ INTEGER_DECLARATION_LETTER = "i"
 FLOAT_DECLARATION_LETTER = "F"
 NUMBER_DECLARATION_LETTERS = {"integer": INTEGER_DECLARATION_LETTER, "float": FLOAT_DECLARATION_LETTER}
 NUMBER_DECLARATION_NAMES = frozenset(NUMBER_DECLARATION_LETTERS)
-VALUE_KEEPING_DECLARATIONS = frozenset({"export", "readonly"})
+EXPORT_DECLARATION_NAME = "export"
+EXPORT_DECLARATION_LETTER = "x"
+VALUE_KEEPING_DECLARATIONS = frozenset({EXPORT_DECLARATION_NAME, "readonly"})
 LITERAL_DECLARATION_LETTERS = frozenset("rxg")
 LISTING_DECLARATION_LETTERS = frozenset("pf")
+FUNCTION_DECLARATION_LETTER = "f"
 GLOBAL_DECLARATION_LETTER = "g"
 LOCAL_NAME = "local"
 CURRENT_SHELL_WRAPPERS = frozenset({"builtin", "command", "noglob", "nocorrect", TIME_WORD, DASH_MODIFIER})
@@ -582,6 +590,10 @@ PARAMETER_FORM_PATTERN = re.compile(
 )
 PARAMETER_DEFAULT_PATTERN = re.compile(r":?[-=?](?P<operand>.*)", re.DOTALL)
 PARAMETER_ALTERNATE_PATTERN = re.compile(r":?\+(?P<operand>.*)", re.DOTALL)
+PARAMETER_ASSIGNMENT_PATTERN = re.compile(
+    r"\$\{(?P<flags>[\^=~#]*(?:\([^)]*\))?)(?P<indirect>!?)(?P<name>[A-Za-z_][A-Za-z0-9_]*)(?:\[[^\]]*\])?(?:::=|:=|=)"
+)
+INDIRECT_PARAMETER_FLAG = "P"
 PARAMETER_TRIM_PATTERN = re.compile(r"(?P<operator>##|#|%%|%)(?P<pattern>.*)", re.DOTALL)
 PARAMETER_KEEPING_PATTERN = re.compile(r":(?=[0-9 ($]).*|\^{1,2}|,{1,2}", re.DOTALL)
 PARAMETER_REFERENCE_PATTERN = re.compile(
@@ -1290,12 +1302,140 @@ GH_LITERAL_BLOCK = "|"
 GH_ALIAS_READ_FAILURE = "gh의 별칭 목록을 읽지 못해 이 gh 명령이 무엇을 하는지 알 수 없습니다."
 GH_ALIAS_LIST_COMMAND = ["gh", "alias", "list"]
 GH_CONFIG_VARIABLES = ("GH_CONFIG_DIR", "XDG_CONFIG_HOME", "HOME")
+GH_DATA_HOME_VARIABLE = "XDG_DATA_HOME"
+GH_FOLDER_NAME = "gh"
+GH_DEFAULT_DATA_PARTS = (".local", "share", GH_FOLDER_NAME)
+GH_EXTENSIONS_FOLDER_NAME = "extensions"
+GH_EXTENSION_PREFIX = "gh-"
+GH_OFFICIAL_EXTENSION_STUBS = frozenset({"aw", "stack", "webhook"})
+GH_LONE_HELP_MINIMUM_LENGTH = 3
+GH_HELP_AS_WORD_GROUPS = frozenset({"copilot", "extension", "help"})
+GH_LISTEN_SWITCHES = frozenset({"--follow"})
+GH_LISTEN_VALUE_OPTIONS = frozenset({"--resource", "--event", "--count", "--timeout", "--jq", "-q", "--template", "-t"})
+GH_HOST_VARIABLE = "GH_HOST"
+GITHUB_HOST = "github.com"
+GH_LOGIN_COMMAND = ["gh", "config", "get", "-h", GITHUB_HOST, "user"]
+GH_LOGIN_PATTERN = re.compile(r"[a-z0-9][a-z0-9_-]{0,38}")
+GH_HIDDEN_COMMAND_PREFIX = "__"
+GH_LOCAL_DATA_VARIABLE = "LOCALAPPDATA"
+WINDOWS_OS_NAME = "nt"
+GH_WINDOWS_DATA_FOLDER = "GitHub CLI"
+GH_WORD_SEPARATORS = ("/", "\\")
+GH_EVENT_LISTEN = ["event", "listen"]
+GH_HELP_SWITCHES = frozenset({"-h", GH_HELP_OPTION})
+GH_REPOSITORY_WRITE_SWITCHES: dict[tuple[str, ...], frozenset[str]] = {
+    ("pr", "comment"): frozenset(
+        {
+            "-e",
+            "--editor",
+            "-w",
+            "--web",
+            "--edit-last",
+            "--delete-last",
+            "--yes",
+            "--create-if-none",
+            *GH_HELP_SWITCHES,
+        }
+    ),
+    ("pr", "create"): frozenset(
+        {
+            "-d",
+            "--draft",
+            "-e",
+            "--editor",
+            "-w",
+            "--web",
+            "--fill-verbose",
+            "-f",
+            "--fill",
+            "--fill-first",
+            "--no-maintainer-edit",
+            "--dry-run",
+            *GH_HELP_SWITCHES,
+        }
+    ),
+    ("pr", "edit"): frozenset({"--remove-milestone", *GH_HELP_SWITCHES}),
+}
+GH_REPOSITORY_WRITE_VALUE_OPTIONS: dict[tuple[str, ...], frozenset[str]] = {
+    ("pr", "comment"): frozenset({"-b", "--body", "-F", "--body-file", "--attach", *GH_REPOSITORY_OPTIONS}),
+    ("pr", "create"): frozenset(
+        {
+            "-t",
+            "--title",
+            "-b",
+            "--body",
+            "-F",
+            "--body-file",
+            "-B",
+            "--base",
+            "-H",
+            "--head",
+            "-r",
+            "--reviewer",
+            "-a",
+            "--assignee",
+            "-l",
+            "--label",
+            "-p",
+            "--project",
+            "-m",
+            "--milestone",
+            "--recover",
+            "-T",
+            "--template",
+            "--attach",
+            *GH_REPOSITORY_OPTIONS,
+        }
+    ),
+    ("pr", "edit"): frozenset(
+        {
+            "-t",
+            "--title",
+            "-b",
+            "--body",
+            "-F",
+            "--body-file",
+            "-B",
+            "--base",
+            "--add-reviewer",
+            "--remove-reviewer",
+            "--add-assignee",
+            "--remove-assignee",
+            "--add-label",
+            "--remove-label",
+            "--add-project",
+            "--remove-project",
+            "-m",
+            "--milestone",
+            "--attach",
+            *GH_REPOSITORY_OPTIONS,
+        }
+    ),
+}
+GH_REPOSITORY_VARIABLE = "GH_REPO"
+GH_OWNER_NAME_PARTS = 2
+GH_HOST_OWNER_NAME_PARTS = 3
+GH_ADDRESS_MARKS = (":", "@")
+GH_WWW_PREFIX = "www."
+GH_ADDRESS_SCHEME_PATTERN = re.compile(r"https?://", re.IGNORECASE)
+GH_REPOSITORY_ADDRESS_PATTERN = re.compile(
+    r"https?://(?:www\.)?github\.com/([^/\s]+)/[^/\s]+?(?:\.git)?/?", re.IGNORECASE
+)
+GH_PULL_REQUEST_ADDRESS_PATTERN = re.compile(
+    r"https?://(?:[^@/\s]+@)?([^/:@\s]+)(?::\d+)?/([^/\s]+)/[^/\s]+/pull/\d+(?:[/?#]\S*)?", re.IGNORECASE
+)
+GH_SET_DEFAULT_COMMAND = ("repo", "set-default")
+GH_VIEW_OPTIONS = frozenset({"-v", "--view"})
+GH_RESOURCE_OPTIONS = frozenset({"--resource"})
+GH_PULL_REQUEST_URL_PATTERN = re.compile(r"^https://github\.com/([^/\s]+)/([^/\s]+)/pull/\d+/?$", re.IGNORECASE)
 GH_TIMEOUT_SECONDS = 5
 GH_ALIAS_LINE_PATTERN = re.compile(r"^([^\s:#][^:]*):(?:\s+(.*))?$")
 GH_BLOCK_INDICATORS = ("|", ">")
 GH_SINGLE_QUOTE = "'"
 GH_DOUBLE_QUOTE = '"'
 GH_BUILTIN_COMMANDS = frozenset({
+    "accessibility",
+    "actions",
     "agent-task",
     "alias",
     "api",
@@ -1307,7 +1447,9 @@ GH_BUILTIN_COMMANDS = frozenset({
     "completion",
     "config",
     "copilot",
+    "credits",
     "discussion",
+    "event",
     "extension",
     "gist",
     "gpg-key",
@@ -1325,6 +1467,7 @@ GH_BUILTIN_COMMANDS = frozenset({
     "run",
     "search",
     "secret",
+    "send-telemetry",
     "skill",
     "ssh-key",
     "status",
@@ -1333,6 +1476,7 @@ GH_BUILTIN_COMMANDS = frozenset({
     "workflow",
 })
 GH_COMMAND_ALIASES = {
+    "a11y": "accessibility",
     "agent": "agent-task",
     "agent-tasks": "agent-task",
     "agents": "agent-task",
@@ -1370,6 +1514,8 @@ GH_SUBCOMMANDS: dict[tuple[str, ...], frozenset[str]] = {
     ("codespace", "ports"): frozenset({"forward", "visibility"}),
     ("config",): frozenset({"clear-cache", "get", "list", "ls", "set"}),
     ("discussion",): frozenset({"comment", "create", "edit", "list", "ls", "view"}),
+    ("event",): frozenset({"listen", "subscription"}),
+    ("event", "subscription"): frozenset({"create", "delete", "list", "ls", "view"}),
     ("extension",): frozenset(
         {"browse", "create", "exec", "install", "list", "ls", "remove", "search", "uninstall", "upgrade"}
     ),
@@ -1617,6 +1763,9 @@ class CommandCall:
     `argv` and `write_targets` of words known only when the line runs
     (a command substitution, a variable the line or the environment does
     not set), whose text holds `${...}` or the variable's name.
+    `uncounted_words` holds the positions of words that may stand for any
+    number of words, such as an unquoted variable the shell splits, so
+    the words after them may move.
     `rereads_text` marks a call read from text already read once: a
     loop's later round, a recursion, a function's later call, or a trap
     at the line's end, so a check that matches calls to places in the
@@ -1664,6 +1813,7 @@ class CommandCall:
     runs_unread_code: bool = False
     rereads_unknown_value: bool = False
     dynamic_words: frozenset[int] = frozenset()
+    uncounted_words: frozenset[int] = frozenset()
     dynamic_write_targets: frozenset[int] = frozenset()
     rereads_text: bool = False
     forwarded_words: frozenset[int] = frozenset()
@@ -2061,6 +2211,9 @@ class CommandCall:
 
     def is_dynamic_word(self, index: int) -> bool:
         return index in self.dynamic_words
+
+    def knows_every_word(self) -> bool:
+        return not (self.dynamic_name or self.dynamic_words or self.unknown_arguments)
 
     def is_dynamic_text(self, text: str) -> bool:
         """Whether a word or redirection target with this text is known only when the call runs, for checks that hold
@@ -3167,9 +3320,12 @@ class _Lexer:
         self._skip_blanks()
         return restore_marks(self._read_word().text)
 
-    def read_marked_text(self) -> str:
-        """The text read as the inside of double quotes, with its variables and substitutions marked."""
-        return self._read_double_quoted("")
+    def read_marked_text(self) -> tuple[str, tuple[str, ...]]:
+        """The text read as the inside of double quotes, with its variables and substitutions marked, and the inside of
+        each `${ }` it leaves to the expander."""
+        text = self._read_double_quoted("")
+
+        return text, tuple(part.parameter for part in self._deferred_parts)
 
     def scan_substitutions(self) -> list[SimpleCommand]:
         """The commands the substitutions in a text run, single-quoted ones included, and a command without words
@@ -3211,6 +3367,9 @@ class _Lexer:
             return current
         elif self._text.startswith("\\\n", self._index):
             self._index += 2
+            return current
+        elif character == "\n" and self._is_before_header_end(current):
+            self._index += 1
             return current
         elif character == "\n":
             self._index += 1
@@ -4247,6 +4406,51 @@ class _Lexer:
         self._finish(current)
         return SimpleCommand()
 
+    def _is_before_header_end(self, current: SimpleCommand) -> bool:
+        """A `case word`, `for name`, or `select name` may put line breaks and comments before the `in` that ends its
+        header, and zsh's `case word` before its `{`, so such a line break does not end the command (POSIX shell
+        grammar; bash 3.2, zsh 5.9, sh, and dash, checked 2026-12-17, after uv's installer put `in` on the line after
+        `case :$PATH:` and it was read as a command of its own)."""
+        start_count = _count_command_start_words(current.words)
+        texts = [None if word.quoted else word.text for word in current.words[start_count:]]
+
+        return (
+            len(texts) == HEADER_NAME_LENGTH
+            and not self._pending_heredocs
+            and self._read_next_word() in self._list_header_enders(texts[0])
+        )
+
+    def _list_header_enders(self, keyword: str | None) -> frozenset[str]:
+        if keyword == CASE_WORD:
+            return frozenset(BASH_CASE_CLOSERS if self._shell_reading.bash_rules else ZSH_CASE_CLOSERS)
+        elif keyword in LOOP_KEYWORDS:
+            return frozenset({IN_WORD})
+        else:
+            return frozenset()
+
+    def _read_next_word(self) -> str:
+        """The next word after blanks, line breaks, and comments, read without moving."""
+        start = self._find_next_word_start(self._index)
+        end = start
+
+        while end < len(self._text) and self._text[end] not in WORD_BREAK_CHARACTERS:
+            end += 1
+        return self._text[start:end]
+
+    def _find_next_word_start(self, index: int) -> int:
+        """Where the next word starts after the index, past blanks, line breaks, joined lines, and comments."""
+        while index < len(self._text):
+            if self._text[index] in BLANK_CHARACTERS or self._text[index] == "\n":
+                index += 1
+            elif self._text.startswith("\\\n", index):
+                index += 2
+            elif self._text[index] == "#":
+                end = self._text.find("\n", index)
+                index = end if end >= 0 else len(self._text)
+            else:
+                break
+        return index
+
     def _skip_comment(self) -> None:
         end = self._text.find("\n", self._index)
 
@@ -4305,15 +4509,21 @@ class CommandExpander:
         read_gh_alias: GhAliasReader,
         read_text_file: TextFileReader,
         list_git_settings: Callable[[str], Sequence[str] | None] | None = None,
+        is_app_launcher: Callable[[str], bool] | None = None,
     ) -> None:
         self._definitions = definitions
         self._read_git_alias = read_git_alias
         self._read_gh_alias = read_gh_alias
         self._read_text_file = read_text_file
+        self._is_app_launcher = is_app_launcher or _is_no_app_launcher
         self._list_git_settings = list_git_settings or _list_git_settings_files
         self._git_settings_files: dict[str, Sequence[str] | None] = {}
         self._syntax_checks = 0
         self._grammar_changed = False
+        self._initial_functions: dict[str, tuple[_FunctionDefinition, ...]] = {}
+        self._marks_functions = False
+        self._assigns_by_parameter = False
+        self._exports_names = False
         self._changed_git_aliases: set[str] = set()
         self._hides_all_git_aliases = False
         self._unknown_write_endings: list[str] = []
@@ -4397,6 +4607,10 @@ class CommandExpander:
         self._git_settings_files = {}
         self._syntax_checks = 0
         self._grammar_changed = False
+        self._initial_functions = dict(state.functions)
+        self._marks_functions = False
+        self._assigns_by_parameter = False
+        self._exports_names = False
         self._overridden_pipes = set()
         self._background_writes = set()
         self._pipe_writes = {}
@@ -4453,9 +4667,11 @@ class CommandExpander:
         the arms of a `case`. A text either shell rejects runs none of the line it stops at, while bash runs the
         lines before it, and the rest of an `eval` or `source` caller, or a trap, may run after it, so the text
         leaves the state any of its pipes may leave, in either reading (plan-parser-gaps, 2026-12-02; review of the
-        code, 2026-12-03)."""
+        code, 2026-12-03). A text that may give a variable a value through a `${ }`, here-documents and math included,
+        keeps every app launcher of the line read as its script (review of the code, 2026-12-17)."""
         commands, bash_commands = _read_both_ways(text, state.last_part_in_subshell)
 
+        self._assigns_by_parameter = self._assigns_by_parameter or _may_assign_by_parameter(text)
         if self._is_rejected(text):
             return self._expand_each_stoppable([commands, *([bash_commands] if bash_commands else [])], state)
         else:
@@ -4866,17 +5082,20 @@ class CommandExpander:
         state: _ExpansionState,
     ) -> list[CommandCall]:
         """Resolve the redirection targets before the command runs, as the shell does, so a `cd` or an assignment in
-        the command does not reach them."""
+        the command does not reach them. A command of input redirections alone still reads them, as its written
+        targets are still written: zsh shows the file through `$READNULLCMD` (`more`), and bash reads `$(< file)` as
+        `$(cat file)` (bash(1); zsh 5.9 and bash 3.2 checked 2026-12-17)."""
         reread_calls = self._expand_value_reads(command, state)
         stdin = self._read_stdin(command, state)
         targets = self._resolve_write_targets(command.redirections, state)
-        sources = self._resolve_input_files(command, state)
+        sources = self._resolve_input_files(command.redirections, state)
         cwd = state.cwd
         received = state.read_input()
 
         with state.keep_command_input(None if stdin.own is None else tuple(stdin.own)):
             expanded = self._expand_arguments(arguments, [], stdin.texts, state)
-        calls = [_add_input_files(call, sources, cwd) for call in expanded]
+        readers = expanded or ([self._make_call([], [], state)] if sources else [])
+        calls = [_add_input_files(call, sources, cwd) for call in readers]
 
         if stdin.own is None and state.read_input() == received and not _keeps_input(command, arguments):
             state.mark_input_read()
@@ -5012,10 +5231,12 @@ class CommandExpander:
 
         return [target for operator, target in resolved if _is_file_write(operator, target.text)]
 
-    def _resolve_input_files(self, command: SimpleCommand, state: _ExpansionState) -> list[_Argument]:
+    def _resolve_input_files(self, redirections: list[_FileRedirection], state: _ExpansionState) -> list[_Argument]:
+        """The files input redirections read: a command's, and a function definition's own, which apply on each call
+        (review of plan v1, 2026-12-17, after `f() { cat; } < .env; f` showed the file unseen)."""
         return [
             self._resolve_word(redirection.target, state)
-            for redirection in command.redirections
+            for redirection in redirections
             if redirection.operator in FILE_READ_OPERATORS
         ]
 
@@ -5259,14 +5480,55 @@ class CommandExpander:
         stdin_texts: list[_Argument],
         state: _ExpansionState,
     ) -> list[CommandCall]:
-        """A file run as a program, read as the script it is."""
-        script_words = _list_words_after(arguments, 1)
-        entered = state.enter_process(script.text, f"run:{script.text}").bind_positional(script_words)
-        script_state = dataclasses.replace(entered, stdin=tuple(stdin_texts))
-        script_calls, source = self._expand_script_file(script, script_state, True)
-        call = self._make_call(arguments, assignments, state, stdin_texts)
+        """A file run as a program, read as the script it is. An app launcher this computer knows, such as Orca's
+        `orca`, runs as the program it starts, as a compiled program or its bare name would: the parser cannot follow
+        the words it hands on (`"$@"`), which made every Orca command run by its path look hidden (replay of 7 days of
+        commands, 2026-11-30), and every guard reads it the same way, since the folder guard still read it and refused
+        a master's start of a task tab whose brief named another session's folder (2026-12-16). A launcher still runs
+        what the line hands it, so one started after the line sets a variable or a function is read as the script it is,
+        and so is one the line may change first, through the file, a link on its way, or a folder above it (reviews of
+        the code, 2026-12-17)."""
+        path = join_directory(state.cwd, script.text)
+        places = _list_launcher_places(path) if path is not None else []
+        is_launcher = (
+            path is not None
+            and not assignments
+            and not self._changes_program_environment(state)
+            and self._is_app_launcher(path)
+        )
 
-        return [*script_calls, _mark_unread(call, source in UNREAD_DIRECT_SOURCES)]
+        if is_launcher:
+            self._note_launcher_reads(places)
+        if is_launcher and self._is_unchanged_by_line(places, state):
+            return [self._make_call(arguments, assignments, state, stdin_texts)]
+        else:
+            script_words = _list_words_after(arguments, 1)
+            entered = state.enter_process(script.text, f"run:{script.text}").bind_positional(script_words)
+            script_state = dataclasses.replace(entered, stdin=tuple(stdin_texts))
+            script_calls, source = self._expand_script_file(script, script_state, True)
+            call = self._make_call(arguments, assignments, state, stdin_texts)
+
+            return [*script_calls, _mark_unread(call, source in UNREAD_DIRECT_SOURCES)]
+
+    def _changes_program_environment(self, state: _ExpansionState) -> bool:
+        """Whether the line set a variable or a function that a program it starts may see, since that can change what a
+        launcher runs: Orca's runs the program `ORCA_CLI_COMMAND` names, `PATH` picks the shell its first line names,
+        `BASH_ENV` runs a file before it, and an exported function replaces a command it calls (Orca 1.4 launcher and
+        bash(1), read 2026-12-17). The shell snapshot's own functions do not count, since every session has them and a
+        launcher's bash sees only functions exported to it; one the line defines, changes, or marks with `-f` does
+        (review of plan v1, 2026-12-17). Any text of the line that may assign through a `${ }` counts as setting one,
+        since the parser does not follow every place such an assignment may sit, and so does exporting a name without a
+        value, as `typeset -x` already did, since the value it hands on may come from a builtin the parser does not
+        model, such as zsh's `zformat -f` (reviews of the code, 2026-12-17)."""
+        names = {*state.variables, *state.command_variables} - {LAST_ARGUMENT_NAME}
+        changes_functions = self._marks_functions or state.functions != self._initial_functions
+
+        return (
+            self._assigns_by_parameter
+            or self._exports_names
+            or changes_functions
+            or any(not name.startswith(HASHED_PROGRAM_PREFIX) for name in names)
+        )
 
     def _expand_hash(
         self,
@@ -5465,6 +5727,7 @@ class CommandExpander:
         defined_input = self._read_redirected_input(definition, replaced)
         child = replaced.with_input(defined_input if defined_input is not None else state.command_input)
         targets = self._resolve_write_targets(definition.redirections, child)
+        sources = self._resolve_input_files(definition.redirections, child)
 
         for name, value in state.command_variables.items():
             state.assign(name, value)
@@ -5479,6 +5742,8 @@ class CommandExpander:
                 state.variables[local_name] = before[local_name]
             else:
                 state.variables.pop(local_name, None)
+        if sources:
+            calls = [_add_input_files(call, sources, state.cwd) for call in calls or [self._make_call([], [], child)]]
         if targets:
             calls = [_add_write_targets(call, targets, state.cwd) for call in calls or [self._make_call([], [], child)]]
         state.take_folder(child)
@@ -6009,6 +6274,10 @@ class CommandExpander:
         changed = [] if letters & LISTING_DECLARATION_LETTERS else operands
         reread_calls = self._mark_unknown_values(options, state)
 
+        if FUNCTION_DECLARATION_LETTER in letters and operands:
+            self._marks_functions = True
+        if (name == EXPORT_DECLARATION_NAME or EXPORT_DECLARATION_LETTER in letters) and changed:
+            self._exports_names = True
         if changed and REFERENCE_DECLARATION_LETTER in letters:
             state.variables[NAME_REFERENCE_KEY] = _make_hidden_argument()
         for argument in changed:
@@ -6370,14 +6639,17 @@ class CommandExpander:
 
     def _resolve_heredoc(self, word: Word, state: _ExpansionState) -> _Argument:
         """A here-document whose delimiter is quoted stays as written; any other expands variables and commands as
-        double quotes do, though a double quote in it stays as written."""
+        double quotes do, though a double quote in it stays as written, and a `${name:=value}` in it sets the name as
+        the shell does while it reads the text (review of the code, 2026-12-17)."""
         if word.quoted:
             return _Argument(word.text, True, False, "")
         else:
-            marked = _Lexer(_escape_heredoc_quotes(word.text)).read_marked_text()
+            marked, parameters = _Lexer(_escape_heredoc_quotes(word.text)).read_marked_text()
             resolved = self._resolve_word(Word(marked, True, ""), state)
             approximates = resolved.approximate or any(mark in word.text for mark in _HEREDOC_EXPANSION_MARKS)
 
+            for parameter in parameters:
+                _assign_by_parameter(parameter, state)
             return dataclasses.replace(resolved, approximate=approximates)
 
     def _read_command_output(self, command: SimpleCommand, state: _ExpansionState) -> list[_Argument]:
@@ -6614,13 +6886,16 @@ class CommandExpander:
 
     def _expand_value_reads(self, command: SimpleCommand, state: _ExpansionState) -> list[CommandCall]:
         """The commands a command's own math and zsh's `${(e)name}` run as it reads them. The shell ran the
-        substitutions written in that math already, so only the values of the names it reads are read again."""
+        substitutions written in that math already, so only the values of the names it reads are read again; a
+        `${name:=value}` there sets the name before the math reads it (review of the code, 2026-12-17)."""
         names = [name for text in command.math_texts for name in _list_math_names(text)]
         values = [text for name in dict.fromkeys(names) for text in _list_reread_texts(name, state)]
         unknown_calls = self._mark_unknown_rereads([*names, *command.reexpanded_names], state)
         math_calls = self._expand_math(values, state, set(names))
 
         _assign_math_numbers([name for text in command.math_texts for name in _list_math_assigned_names(text)], state)
+        for parameter in [parameter for text in command.math_texts for parameter in _list_parameter_texts(text)]:
+            _assign_by_parameter(parameter, state)
         return [*unknown_calls, *math_calls, *self._expand_reexpansions(command.reexpanded_names, state)]
 
     def _expand_math(self, texts: list[str], state: _ExpansionState, read_names: set[str]) -> list[CommandCall]:
@@ -6801,7 +7076,8 @@ class CommandExpander:
 
     def _settle_deferred_parts(self, word: Word, state: _ExpansionState) -> str:
         """The word's text with each part the lexer left to the expander marked a number when it is one and unknown
-        otherwise; a text whose marks no longer match its parts, as after a rewrite, leaves every part unknown."""
+        otherwise; a text whose marks no longer match its parts, as after a rewrite, leaves every part unknown. A part
+        that assigns, as `${name:=value}` does, sets its name as the shell does while it reads the word."""
         pieces = word.text.split(DEFERRED_PART)
         counts_match = len(pieces) == len(word.deferred_parts) + 1
         marks = [
@@ -6809,6 +7085,8 @@ class CommandExpander:
             for index in range(len(pieces) - 1)
         ]
 
+        for part in word.deferred_parts:
+            _assign_by_parameter(part.parameter, state)
         return pieces[0] + "".join(mark + piece for mark, piece in zip(marks, pieces[1:]))
 
     def _mark_deferred_part(self, part: _DeferredPart, state: _ExpansionState) -> str:
@@ -6914,6 +7192,7 @@ class CommandExpander:
             hides_stdin=any(text.dynamic for text in stdin_texts),
             approximates_stdin=any(text.approximate for text in stdin_texts),
             dynamic_words=dynamic_words,
+            uncounted_words=frozenset(index for index, argument in enumerate(arguments) if not argument.count_known),
             forwarded_words=frozenset(index for index, argument in enumerate(arguments) if argument.forwarded),
             cwd_candidates=state.cwd_candidates if state.cwd is None else (),
             cwd_guesses=() if _list_folders(state) else state.cwd_guesses,
@@ -7001,6 +7280,17 @@ class CommandExpander:
             elif written or (os.path.exists(path) and not os.path.isdir(path)):
                 return _SearchHit(_make_literal_argument(path), written or not os.path.isabs(entry))
         return None
+
+    def _note_launcher_reads(self, places: list[str]) -> None:
+        """A write in a background job or the same pipe that may run while a launcher's file, link, or folder is read
+        turns that read into one of code the hook could not read (review of the code, 2026-12-17)."""
+        for place in places:
+            self._note_concurrent_read(os.path.realpath(place), True)
+
+    def _is_unchanged_by_line(self, places: list[str], state: _ExpansionState) -> bool:
+        """Whether the line leaves each place as it is now, as far as the hook can tell (review of the code, 2026-12-17,
+        after `ln -sf other /tmp/orca && /tmp/orca` ran the other file)."""
+        return not any(self._is_line_written(place, state) for place in places)
 
     def _is_line_written(self, path: str, state: _ExpansionState) -> bool:
         key = os.path.realpath(path)
@@ -7102,12 +7392,43 @@ def expand_shell_command(
     cwd_guess: str | None = None,
 ) -> list[CommandCall]:
     """The calls a command line may run, with the user's shell aliases and functions and git aliases followed, reading
-    each script it runs with `read_file` (`read_text_file` when none is given), and with `cwd_guess` as the folder a
-    line whose folder is unknown most likely starts in."""
+    each script it runs with `read_file` (`_read_text_file` when none is given) except the app launchers this
+    computer knows, and with `cwd_guess` as the folder a line whose folder is unknown most likely starts in."""
     definitions = load_shell_definitions(config_directory)
-    expander = CommandExpander(definitions, read_git_alias, read_gh_alias, read_file or read_text_file)
+    readers = (read_git_alias, read_gh_alias, read_file or _read_text_file)
+    expander = CommandExpander(definitions, *readers, is_app_launcher=is_known_app_launcher)
 
     return expander.expand(command, cwd, environment, cwd_guess)
+
+
+def list_array_value_texts(text: str) -> list[str]:
+    """The text of each value a command text gives an array with `name=(...)`, which no call carries, so a reader of
+    what a text starts can read each one again (review of the code, 2026-12-17)."""
+    return [
+        restore_marks(word.text)
+        for command in _Lexer(text).parse()
+        for _, words, _ in command.array_values
+        for word in words
+    ]
+
+
+@functools.cache
+def expand_bare_command(command: str) -> list[CommandCall]:
+    """The calls a command line may run read by the shell's grammar alone: in no known folder and without this
+    computer's shell definitions, Git and gh aliases, files, or variables, as a command for another machine is read,
+    which that machine does not share (review of the code, 2026-11-30), and as text a program hands a shell is read
+    to see what it starts (2026-12-17); each text is read once, since several checks read the same one."""
+    expander = CommandExpander(ShellDefinitions({}, {}), _read_nothing, _read_nothing, _read_nothing)
+
+    return expander.expand(command, None, {})
+
+
+def _read_nothing(*_: str | None) -> None:
+    return None
+
+
+def _is_no_app_launcher(_: str) -> bool:
+    return False
 
 
 def _list_either_sed_file_indices(arguments: list[str]) -> list[int]:
@@ -7333,16 +7654,353 @@ def list_gh_command_readings(argv: list[str]) -> list[list[int]]:
     return sorted(list(words) for words in {words for words, _ in readings})
 
 
-def is_gh_help_call(call: CommandCall) -> bool:
+def is_gh_help_call(call: CommandCall, trusts_unknown_commands: bool = False) -> bool:
     """A gh call that only prints help, read as gh 2.103.3 finds its command (cobra 1.10.2, read 2026-11-30): in
     every way gh may read it, each word of the command path names one of gh's own commands, and the words left for
     that command turn its help flag on, which gh checks before the command runs. A word known only when the line runs
-    may be `--help=false` or `--`, so a call holding one never counts."""
+    may be `--help=false` or `--`, so a call holding one never counts. With `trusts_unknown_commands`, which a
+    caller gives only where `may_trust_gh_help` holds, plain words followed by `--help` alone count too
+    (`_is_lone_gh_help`)."""
     is_gh = bool(call.argv) and os.path.basename(call.argv[0]) in GH_EXECUTABLES
-    knows_every_word = not (call.dynamic_name or call.dynamic_words or call.unknown_arguments)
+    knows_every_word = call.knows_every_word()
     readings = _list_gh_word_readings(call.argv, _names_gh_command) if is_gh and knows_every_word else set()
+    is_listed_help = bool(readings) and all(_reads_gh_help(call.argv, words, stop) for words, stop in readings)
 
-    return bool(readings) and all(_reads_gh_help(call.argv, words, stop) for words, stop in readings)
+    return is_listed_help or (trusts_unknown_commands and is_gh and knows_every_word and _is_lone_gh_help(call.argv))
+
+
+def _is_lone_gh_help(argv: list[str]) -> bool:
+    """`gh <words> --help` with nothing else, where gh 2.107.0 prints help or an unknown-command error and runs
+    nothing: gh turns off flag parsing, and so runs `--help` as a word, only for extensions, official extension stubs,
+    aliases, `copilot`, `extension exec`, and cobra's hidden `__complete` (root.go, extension.go, alias.go,
+    official_extension_stub.go, copilot.go, extension/command.go, read 2026-12-17). Extensions and stubs exist only as a
+    first word, while gh hangs an alias of several words under the command its leading words name (root.go adds
+    `repo review-probe` as `review-probe` under `repo`, and it runs on `--help` too). So a first word naming one of
+    gh's own groups other than those may have any words after it, as a subcommand newer than the guard's list would,
+    unless an alias hangs under that group, and an unknown first word must stand alone and be no alias, installed
+    extension, stub, or hidden command; a command newer than the list, as `gh event` was, then prints its help without a
+    question. gh's settings folders must be absolute, since the hook reads aliases from its own folder."""
+    words = argv[1:-1]
+    first = GH_COMMAND_ALIASES.get(words[0], words[0]) if words else ""
+    is_plain = (
+        len(argv) >= GH_LONE_HELP_MINIMUM_LENGTH
+        and argv[-1] == GH_HELP_OPTION
+        and all(word and not _is_option(word) for word in words)
+        and _reads_gh_settings_here(os.environ)
+    )
+
+    if is_plain and first in GH_BUILTIN_COMMANDS:
+        return first not in GH_HELP_AS_WORD_GROUPS and not _reaches_gh_alias(first)
+    elif is_plain:
+        return len(words) == 1 and _is_unknown_gh_command(words[0])
+    else:
+        return False
+
+
+def _reaches_gh_alias(group: str) -> bool:
+    """Whether an alias of several words hangs under one of gh's own groups: gh adds it under the command its leading
+    words name (root.go, alias/shared/validations.go, read 2026-12-17), so any such alias keeps the group's words from
+    counting as help, whatever subcommands the guard's list knows (review of the code, 2026-12-17)."""
+    names = [_split_gh_alias_name(name) for name in _read_gh_aliases(_read_gh_configuration(os.environ))]
+
+    return any(len(name) > 1 and GH_COMMAND_ALIASES.get(name[0], name[0]) == group for name in names)
+
+
+def _split_gh_alias_name(name: str) -> list[str]:
+    """gh splits an alias name as a shell would and refuses one it cannot split; such a name splits at spaces here,
+    which keeps its first word for `_reaches_gh_alias`."""
+    try:
+        return shlex.split(name)
+    except ValueError:
+        return name.split()
+
+
+def _reads_gh_settings_here(environment: Mapping[str, str]) -> bool:
+    """gh reads a relative settings folder from the folder the line runs in, which the hook's own `gh alias list` and
+    `gh config get` may not share (reviews of the code, 2026-12-17)."""
+    return all(os.path.isabs(value) for value in _read_gh_configuration(environment) if value)
+
+
+def _read_gh_configuration(environment: Mapping[str, str]) -> tuple[str | None, ...]:
+    return tuple(environment.get(variable) for variable in GH_CONFIG_VARIABLES)
+
+
+def listens_to_own_repository(call: CommandCall, environment: Mapping[str, str]) -> bool:
+    """`gh event listen` on a pull request of a repository the signed-in GitHub account owns. It subscribes that
+    account to the pull request's events for a day and deletes, publishes, or runs nothing (gh 2.107.0
+    pkg/cmd/event/listen/listen.go, read 2026-12-17), a reversible write in the user's own repository that widens no
+    access (decision 2026-12-06: `본인 저장소에서 되돌릴 수 있고 권한을 넓히지 않는 gh 쓰기는 묻지 않음 … 남의 저장소는
+    그대로 묻음`). Its words are read against listen's own option table, so an option that takes the next word as its
+    value cannot hide `--subscription` or a second resource; a call that sets any variable, a GitHub host other than
+    github.com, another owner, or an account gh cannot name still asks. The guards let it pass only on a line that
+    leaves gh's settings as the hook reads them (`may_trust_gh_help`)."""
+    knows_every_word = call.knows_every_word()
+    sets_variables = bool(call.assignments) or bool(call.line_variables - {LAST_ARGUMENT_NAME})
+    host = environment.get(GH_HOST_VARIABLE, GITHUB_HOST)
+    is_listen = (
+        call.argv[1:3] == GH_EVENT_LISTEN
+        and knows_every_word
+        and not sets_variables
+        and host == GITHUB_HOST
+        and _reads_gh_settings_here(environment)
+    )
+    options = _read_gh_options(call.argv[3:], GH_LISTEN_SWITCHES, GH_LISTEN_VALUE_OPTIONS) if is_listen else None
+    resources = [found.value for found in options.values if found.name in GH_RESOURCE_OPTIONS] if options else []
+    match = GH_PULL_REQUEST_URL_PATTERN.match(resources[0]) if len(resources) == 1 else None
+    is_alone = options is not None and not options.operands
+
+    return is_alone and match is not None and _is_own_repository((GITHUB_HOST, match.group(1).lower()), environment)
+
+
+def writes_other_repository(call: CommandCall, environment: Mapping[str, str], line_moves_repository: bool) -> bool:
+    """A gh write the guards let through in the user's own repository (`pr comment`, `pr create`, `pr edit`) that
+    names a repository the signed-in GitHub account does not own, on github.com or any other host: through
+    `-R`/`--repo`, `GH_REPO`, or a pull request address. The decision of 2026-12-06 kept other people's repositories
+    asking (`… 남의 저장소는 그대로 묻음`), while these passed with any `-R` (found 2026-12-17). A call whose options gh
+    reads otherwise than the guard can, or whose repository a word known only when the line runs may name, counts as
+    naming another, and so does a line where another call may change the repository gh picks
+    (`line_moves_repository`); one that names none writes where gh's own default points, as it did before."""
+    readings = list_gh_command_readings(call.argv) if _is_gh_call(call) else []
+
+    return any(_names_other_repository(call, reading, environment, line_moves_repository) for reading in readings)
+
+
+def _names_other_repository(
+    call: CommandCall,
+    reading: list[int],
+    environment: Mapping[str, str],
+    line_moves_repository: bool,
+) -> bool:
+    command = _name_gh_command([call.argv[index] for index in reading])
+    values = GH_REPOSITORY_WRITE_VALUE_OPTIONS.get(command)
+    switches = GH_REPOSITORY_WRITE_SWITCHES.get(command, frozenset())
+    positions = [index for index in range(1, len(call.argv)) if index not in reading]
+    options = _read_gh_options([call.argv[index] for index in positions], switches, values) if values else None
+    targets = _list_gh_targets(call, positions, options, environment) if options else None
+
+    if values is None:
+        return False
+    elif options is None or targets is None or line_moves_repository or _hides_gh_target(call, positions, options):
+        return True
+    else:
+        return not all(_is_own_repository(target, environment) for target in targets)
+
+
+def _hides_gh_target(call: CommandCall, positions: list[int], options: _GhOptionWords) -> bool:
+    """Whether a word known only when the line runs may name the repository: any such word but the value of an option
+    other than `-R`/`--repo`, which gh takes as that value whatever it holds, so `--body "$(cat …)"` names none, and
+    any word that may stand for several words, which moves the words after it. A value attached to a short option
+    without `=` counts only when written text comes before its unknown part, since an empty one leaves the option to
+    take the next word, as `-b"$(true)" -b -Rsomeone/else` would (reviews of the code, 2026-12-17)."""
+    value_places = {
+        positions[found.place]
+        for found in options.values
+        if found.name not in GH_REPOSITORY_OPTIONS and not _may_be_empty_bare_value(found)
+    }
+
+    return (
+        call.dynamic_name
+        or call.unknown_arguments
+        or bool(call.dynamic_words - value_places)
+        or bool(call.uncounted_words)
+    )
+
+
+def _may_be_empty_bare_value(found: _GhOptionValue) -> bool:
+    return found.is_bare and found.value.startswith(UNKNOWN_TEXT_START)
+
+
+def _list_gh_targets(
+    call: CommandCall,
+    positions: list[int],
+    options: _GhOptionWords,
+    environment: Mapping[str, str],
+) -> list[tuple[str, str]] | None:
+    """The hosts and owners of the repositories a call names: `-R`/`--repo` and the session's `GH_REPO`, with its
+    `GH_HOST` as the host of a name without one (go-gh repository.ParseWithHost), and a pull request address among its
+    operands, which gh reads before any repository (pr/shared/finder.go); None when one cannot be read. A line that
+    sets either variable asks before this (`moves_gh_repository`). An operand that is no address names a pull request
+    or branch in the repository gh picks."""
+    host = environment.get(GH_HOST_VARIABLE, GITHUB_HOST)
+    variable = environment.get(GH_REPOSITORY_VARIABLE)
+    operands = [call.argv[positions[place]] for place in options.operands]
+    names = [found.value for found in options.values if found.name in GH_REPOSITORY_OPTIONS]
+    targets = [
+        *(_read_repository_name(name, host) for name in [*names, *([variable] if variable else [])]),
+        *(_read_pull_request_address(operand) for operand in operands if GH_ADDRESS_SCHEME_PATTERN.match(operand)),
+    ]
+
+    return [target for target in targets if target] if all(targets) else None
+
+
+def _read_repository_name(name: str, host: str) -> tuple[str, str] | None:
+    """The host and owner of a repository as gh reads `-R` and `GH_REPO`: `OWNER/REPO` on `host`, `HOST/OWNER/REPO`,
+    or a github.com address; any other address counts as unreadable, which makes the caller ask."""
+    address = GH_REPOSITORY_ADDRESS_PATTERN.fullmatch(name)
+    parts = name.split(PATH_SEPARATOR)
+    is_address = any(mark in name for mark in GH_ADDRESS_MARKS)
+
+    if address:
+        return (GITHUB_HOST, address.group(1).lower())
+    elif not is_address and len(parts) == GH_OWNER_NAME_PARTS and all(parts):
+        return (host.lower(), parts[0].lower())
+    elif not is_address and len(parts) == GH_HOST_OWNER_NAME_PARTS and all(parts):
+        return (parts[0].lower(), parts[1].lower())
+    else:
+        return None
+
+
+def _read_pull_request_address(address: str) -> tuple[str, str] | None:
+    """The host and owner of a pull request address as gh's ParseURL reads it, user and port aside
+    (pr/shared/finder.go); None for one it does not read as a pull request's."""
+    match = GH_PULL_REQUEST_ADDRESS_PATTERN.fullmatch(address)
+
+    return (match.group(1).lower(), match.group(2).lower()) if match else None
+
+
+def _is_own_repository(target: tuple[str, str], environment: Mapping[str, str]) -> bool:
+    host, owner = target
+    login = _read_github_login(_read_gh_configuration(environment))
+
+    return host.removeprefix(GH_WWW_PREFIX) == GITHUB_HOST and login is not None and owner == login
+
+
+def changes_gh_default_repository(call: CommandCall) -> bool:
+    """`gh repo set-default` other than `--view`, which changes the repository later gh calls in the folder pick
+    (review of the code, 2026-12-17)."""
+    readings = list_gh_command_readings(call.argv) if _is_gh_call(call) else []
+    commands = {_name_gh_command([call.argv[index] for index in reading]) for reading in readings}
+
+    return GH_SET_DEFAULT_COMMAND in commands and not any(word in GH_VIEW_OPTIONS for word in call.argv)
+
+
+def _is_gh_call(call: CommandCall) -> bool:
+    return bool(call.argv) and os.path.basename(call.argv[0]) in GH_EXECUTABLES and not call.dynamic_name
+
+
+@dataclass(frozen=True)
+class _GhOptionValue:
+    """A value option's name, the position of the word its value is in, the value, and whether the value is attached to
+    a short option without `=` (`is_bare`), where an empty value leaves the option to take the next word."""
+
+    name: str
+    place: int
+    value: str
+    is_bare: bool
+
+
+@dataclass(frozen=True)
+class _GhOptionWords:
+    """The value options one gh command's words give, and the positions of the words no option reads."""
+
+    values: list[_GhOptionValue]
+    operands: list[int]
+
+
+@dataclass(frozen=True)
+class _GhOption:
+    """One option word as pflag reads it: the value option it ends in, none for switches alone, the value written in
+    it, whether that value is attached without `=`, and whether the value is the next word instead."""
+
+    name: str | None
+    value: str
+    is_bare: bool
+    takes_next: bool
+
+
+_GH_SWITCHES_ONLY = _GhOption(None, "", False, False)
+
+
+def _read_gh_options(
+    words: list[str],
+    switches: frozenset[str],
+    value_options: frozenset[str],
+) -> _GhOptionWords | None:
+    """The words of one gh command read as pflag reads them, or None when a word is an option the command does not
+    have, an option lacks its value, or `--` ends the options, which the guards do not follow."""
+    found: list[_GhOptionValue] = []
+    operands = []
+    index = 0
+
+    while index < len(words):
+        is_option = _is_option(words[index])
+        option = _read_gh_option(words[index], switches, value_options) if is_option else None
+        lacks_value = option is not None and option.takes_next and index + 1 == len(words)
+
+        if words[index] == OPTION_END or (is_option and option is None) or lacks_value:
+            return None
+        elif option is None:
+            operands.append(index)
+            index += 1
+        elif option.name is not None and option.takes_next:
+            found.append(_GhOptionValue(option.name, index + 1, words[index + 1], False))
+            index += 2
+        elif option.name is not None:
+            found.append(_GhOptionValue(option.name, index, option.value, option.is_bare))
+            index += 1
+        else:
+            index += 1
+    return _GhOptionWords(found, operands)
+
+
+def _read_gh_option(word: str, switches: frozenset[str], value_options: frozenset[str]) -> _GhOption | None:
+    name, separator, value = word.partition(GH_OPTION_VALUE_SEPARATOR)
+    is_long = word.startswith(LONG_OPTION_PREFIX)
+
+    if is_long and name in switches:
+        return _GH_SWITCHES_ONLY
+    elif is_long and name in value_options:
+        return _GhOption(name, value, False, not separator)
+    elif is_long:
+        return None
+    else:
+        return _read_gh_short_options(word[1:], switches, value_options)
+
+
+def _read_gh_short_options(
+    letters: str,
+    switches: frozenset[str],
+    value_options: frozenset[str],
+) -> _GhOption | None:
+    """A bundle of short options, which pflag reads letter by letter until one takes a value: the rest of the word,
+    after an `=` right after the letter, or else the next word; an `=` after a switch gives that switch its value
+    (pflag parseSingleShortArg)."""
+    stop = next(
+        (place for place, letter in enumerate(letters) if f"{OPTION_PREFIX}{letter}" not in switches),
+        len(letters),
+    )
+    name = f"{OPTION_PREFIX}{letters[stop]}" if stop < len(letters) else None
+    rest = letters[stop + 1 :]
+    is_bare = not rest.startswith(GH_OPTION_VALUE_SEPARATOR) or len(rest) == 1
+    attached = rest if is_bare else rest.removeprefix(GH_OPTION_VALUE_SEPARATOR)
+    gives_switch_value = stop > 0 and letters[stop : stop + 1] == GH_OPTION_VALUE_SEPARATOR
+
+    if name is None or gives_switch_value:
+        return _GH_SWITCHES_ONLY
+    elif name in value_options:
+        return _GhOption(name, attached, is_bare and bool(attached), not attached)
+    else:
+        return None
+
+
+@functools.cache
+def _read_github_login(configuration: tuple[str | None, ...]) -> str | None:
+    """The account gh is signed in to on github.com, lowercase, read from gh's own settings without a network call;
+    none when gh cannot say, which makes the caller ask. `configuration` keys the cache only."""
+    try:
+        result = subprocess.run(
+            GH_LOGIN_COMMAND,
+            capture_output=True,
+            text=True,
+            timeout=GH_TIMEOUT_SECONDS,
+            check=False,
+        )
+    except (OSError, subprocess.SubprocessError):
+        return None
+    else:
+        login = result.stdout.strip().lower() if result.returncode == 0 else ""
+
+        return login if GH_LOGIN_PATTERN.fullmatch(login) else None
 
 
 def _list_gh_word_readings(
@@ -7394,6 +8052,38 @@ def _move_gh_position(index: int, step: int, words: tuple[int, ...]) -> int:
 
 def _is_short_gh_path(words: list[str]) -> bool:
     return len(words) <= GH_COMMAND_PATH_LENGTH
+
+
+def _is_unknown_gh_command(word: str) -> bool:
+    """A first word gh finds no command for: no alias, no installed extension, no official extension stub, which
+    offers to install its extension instead of printing help (gh 2.107.0 pkg/extensions/official.go), and no hidden
+    command such as cobra's `__complete`, which reads `--help` as a word."""
+    return (
+        not _is_option(word)
+        and not word.startswith(GH_HIDDEN_COMMAND_PREFIX)
+        and not any(separator in word for separator in GH_WORD_SEPARATORS)
+        and word not in GH_OFFICIAL_EXTENSION_STUBS
+        and not _is_installed_gh_extension(word)
+        and read_gh_alias(word) is None
+    )
+
+
+def _is_installed_gh_extension(name: str) -> bool:
+    """gh looks for extensions only in its data folder's `extensions`, as `gh-<name>`, and never on the search
+    path (gh 2.107.0 extension manager and go-gh 2.17.1 DataDir, read 2026-12-17). A relative data folder counts as
+    holding one, since gh reads it from the folder the line runs in, which the hook may not share."""
+    data_folder = os.environ.get(GH_DATA_HOME_VARIABLE)
+    local_data = os.environ.get(GH_LOCAL_DATA_VARIABLE) if os.name == WINDOWS_OS_NAME else None
+    base = (
+        Path(data_folder, GH_FOLDER_NAME)
+        if data_folder
+        else Path(local_data, GH_WINDOWS_DATA_FOLDER)
+        if local_data
+        else Path.home().joinpath(*GH_DEFAULT_DATA_PARTS)
+    )
+    extension = base / GH_EXTENSIONS_FOLDER_NAME / f"{GH_EXTENSION_PREFIX}{name}"
+
+    return not base.is_absolute() or os.path.lexists(extension)
 
 
 def _names_gh_command(words: list[str]) -> bool:
@@ -7539,9 +8229,7 @@ def _read_git_config_changes(action: str, positionals: list[str]) -> list[GitCon
 
 def read_gh_alias(name: str) -> str | None:
     """The alias gh defines under a name, read once for each gh configuration with `gh alias list`."""
-    configuration = tuple(os.environ.get(variable) for variable in GH_CONFIG_VARIABLES)
-
-    return _read_gh_aliases(configuration).get(name)
+    return _read_gh_aliases(_read_gh_configuration(os.environ)).get(name)
 
 
 @functools.cache
@@ -8147,13 +8835,35 @@ def _read_known_ending(text: str) -> str:
     return "" if ending in CURRENT_FOLDER_NAMES else ending
 
 
-def read_text_file(path: str) -> str | None:
+def _read_text_file(path: str) -> str | None:
     try:
         with open(path, "rb") as handle:
             data = handle.read(MAX_SCRIPT_BYTES)
     except OSError:
         return None
     return data.decode(_TEXT_ENCODING, errors="replace")
+
+
+def is_known_app_launcher(path: str) -> bool:
+    """Whether a path is a launcher an installed app ships whose whole work is to start a program of that app with
+    the words it gets: Orca's `orca` runs the session's own Orca command or the app's program with its command-line
+    script (`exec "$SESSION_CLI" "$@"`, read 2026-11-30). A script that only sits in an app's folder is read like
+    any other, since an app folder can be made anywhere (review of the code, 2026-11-30). A link to it under another
+    name is read too, since checks that know Orca by its program's name would miss it (review of plan v1, 2026-12-17),
+    and so is a hard link with its name in another folder."""
+    return any(
+        os.path.basename(path) == os.path.basename(launcher) and _leads_to_file(path, launcher)
+        for launcher in _KNOWN_APP_LAUNCHERS
+    )
+
+
+def _leads_to_file(path: str, other: str) -> bool:
+    """Whether a path is the other file or a symbolic link to it. A hard link elsewhere is the same file under another
+    folder, from which the launcher finds the app it starts, so a link in a made-up `.app` folder would start that
+    folder's program (review of the code, 2026-12-17)."""
+    resolved = os.path.realpath(os.path.expanduser(path))
+
+    return os.path.isfile(resolved) and resolved == os.path.realpath(other)
 
 
 def _is_credential_file(path: str, content: str) -> bool:
@@ -8893,6 +9603,51 @@ def _is_number_item(item: _Argument) -> bool:
     has_unknown = DYNAMIC_PLACEHOLDER in shown and not item.texts_known
 
     return not has_unknown and _is_number_text(shown)
+
+
+def _may_assign_by_parameter(text: str) -> bool:
+    """Whether a `${ }` in a text may give a variable a value: one holding a `=` before it closes, as
+    `${name:=value}`, zsh's `${name::=value}`, and their forms with flags, subscripts, or a name another `${ }`
+    gives do; a default or pattern holding `=` counts too, which only keeps a launcher read as its script."""
+    return ASSIGNMENT_SEPARATOR in text and any(
+        ASSIGNMENT_SEPARATOR in inside for inside in _list_parameter_texts(text)
+    )
+
+
+def _list_parameter_texts(text: str) -> list[str]:
+    """The inside of each `${ }` in a text, nested ones included."""
+    return [_read_parameter_inside(text, match.end()) for match in PARAMETER_OPEN_PATTERN.finditer(text)]
+
+
+def _read_parameter_inside(text: str, start: int) -> str:
+    """The inside of the `${ }` whose text starts at the index, up to the brace that closes it, counting the braces it
+    nests, or to the text's end when none does."""
+    depths = itertools.accumulate((character == GROUP_OPEN) - (character == GROUP_CLOSE) for character in text[start:])
+    end = next((start + offset for offset, depth in enumerate(depths) if depth < 0), len(text))
+
+    return text[start:end]
+
+
+def _list_path_and_folders(path: str) -> list[str]:
+    return [path, *map(str, Path(path).parents)]
+
+
+def _list_launcher_places(path: str) -> list[str]:
+    """A launcher's file, the file a link there leads to, and each folder above either, any of which a line may change
+    before the launcher runs."""
+    return [*_list_path_and_folders(path), *_list_path_and_folders(os.path.realpath(path))]
+
+
+def _assign_by_parameter(parameter: str, state: _ExpansionState) -> None:
+    """`${name:=value}`, `${name=value}`, and zsh's `${name::=value}`, also inside another `${ }`, give the name
+    a value the hook leaves unknown, and through bash's `${!name:=value}` or zsh's `(P)` flag they give one to the name
+    the value names, so any name may then hold one (review of the code, 2026-12-17, after
+    `${ORCA_CLI_COMMAND:=/usr/bin/git}` set the program Orca's launcher runs)."""
+    for match in PARAMETER_ASSIGNMENT_PATTERN.finditer(f"{PARAMETER_OPEN}{parameter}{GROUP_CLOSE}"):
+        if match.group("indirect") or INDIRECT_PARAMETER_FLAG in match.group("flags"):
+            state.variables[NAME_REFERENCE_KEY] = _make_hidden_argument()
+        else:
+            state.assign(match.group("name"), _make_hidden_argument())
 
 
 def _mark_parameter(inner: str, state: _ExpansionState) -> str:

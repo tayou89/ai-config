@@ -1295,6 +1295,27 @@ class UnattendedRunTest(unittest.TestCase):
         self.assertIn("edited here", rule.read_text(encoding="utf-8"))
         self.assertNotIn("newer", rule.read_text(encoding="utf-8"))
 
+    def test_a_hand_install_leaves_files_only_on_disk_out(self) -> None:
+        """A file Git ignores and an edit hidden from Git passed the clean check and were installed (review,
+        2026-12-17); a hand install now installs the commit from a clone."""
+        ignored = self._clone / "skills" / "code-style" / "cache" / "unreviewed.md"
+        hidden = self._clone / RULE_FILE
+        record = self._home / ".claude" / ".ai-config-install" / "checkout"
+        tip = self._git(self._clone, "rev-parse", "HEAD")
+
+        ignored.parent.mkdir(parents=True)
+        ignored.write_text("unreviewed\n", encoding="utf-8")
+        self._git(self._clone, "update-index", "--skip-worktree", RULE_FILE.as_posix())
+        hidden.write_text(hidden.read_text(encoding="utf-8") + "\nhidden edit\n", encoding="utf-8")
+        record.write_text(f"{self._clone}\n", encoding="utf-8")
+        result = self._run_installer("--apply")
+
+        self.assertEqual(result.returncode, 0, result.stdout[-3000:])
+        self.assertFalse((self._home / ".claude" / "skills" / "code-style" / "cache").exists())
+        self.assertNotIn("hidden edit", (self._home / INSTALLED_RULE).read_text(encoding="utf-8"))
+        self.assertEqual(self._read_record(), tip)
+        self.assertEqual(Path(record.read_text(encoding="utf-8").strip()).resolve(), self._clone.resolve())
+
     def test_without_a_record_nothing_is_installed(self):
         result = self._run_unattended(exit_code=4)
 

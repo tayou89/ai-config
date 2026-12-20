@@ -630,7 +630,7 @@
         "tool_name"
       ],
       "environment": [],
-      "state": "Reads each report just written, by a file tool or a patch.",
+      "state": "Reads each report or Claude memory index just written, by a file tool or a patch.",
       "on_failure": {
         "PostToolUse": "own error: prints it and exits 0; failed run: default"
       }
@@ -2222,6 +2222,36 @@
           "path": "PostToolUse shell commands that run the apply_patch program (shell tool)",
           "status": "missing",
           "reason": "The install puts the report check's Codex line on the patch tool only, so a report a shell command writes by running Codex's apply_patch program, which Codex reports as a shell command, gets no notice."
+        }
+      ]
+    },
+    {
+      "id": "report-check.memory-index",
+      "entry": "report-check-hook.py",
+      "action": "notice",
+      "summary": "Notices a Claude memory index over its budget right after it is written.",
+      "restrictions": {
+        "agy": [
+          "gemini-review-read-only"
+        ]
+      },
+      "rows": [
+        {
+          "environment": "claude-code",
+          "path": "PostToolUse Edit, Write",
+          "status": "applied",
+          "evidence": {
+            "kind": "suite",
+            "tests": [
+              "tests/test_report_check.py::ReportCheckHookTest.test_an_oversized_memory_index_gets_a_notice"
+            ]
+          }
+        },
+        {
+          "environment": "codex-macos",
+          "path": "*",
+          "status": "not-applicable",
+          "reason": "The memory index is Claude Code's auto memory, which Codex neither loads nor keeps."
         }
       ]
     }

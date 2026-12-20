@@ -18,6 +18,7 @@ import io
 import json
 import os
 import random
+import shlex
 import shutil
 import subprocess
 import sys
@@ -254,6 +255,12 @@ def make_record_payload(
     return payload
 
 
+GITHUB_REMOTE_URL = "git@github.com:o/r.git"
+GITHUB_UPSTREAM_URL = "https://github.com/someone/r.git"
+GH_HOSTS_TEXT = "github.com:\n    git_protocol: ssh\n    user: o\n"
+GH_CONFIG_TEXT = "aliases:\n    repo review-probe: '!printf RUN'\n"
+
+
 @dataclass
 class GuardCase:
     group: str
@@ -263,6 +270,11 @@ class GuardCase:
     tool: str = BASH_TOOL
     tab_id: str = ""
     session_id: str = OWN_SESSION
+
+
+def nest_in_runner(command: str, depth: int) -> str:
+    """A command handed `depth` times to a program the guard does not know, each time as one quoted text."""
+    return command if depth == 0 else nest_in_runner(f"runner {shlex.quote(command)}", depth - 1)
 
 
 CASES = [
@@ -655,6 +667,49 @@ CASES = [
     GuardCase("codex start", "nohup setsid codex exec x", DENY),
     GuardCase("codex start", "strace -f codex exec x", DENY),
     GuardCase("codex start", "tmux new -d 'codex exec x'", DENY),
+    GuardCase("codex start", "tmux new -d \"sh -c 'codex exec x'\"", DENY),
+    GuardCase("codex start", "tmux new -d 'echo $(codex exec x)'", DENY),
+    GuardCase("codex start", "tmux new -d \"grep -vE '^(claude|codex)$' names.txt\"", PASS),
+    GuardCase("codex start", "python3 -c 'import os; os.system(\"codex exec x\")'", DENY),
+    GuardCase("codex start", "python3 -c $'import os\\nx = 1 << 2\\nos.system(\"codex exec x\")'", DENY),
+    GuardCase("codex start", "perl -e 'my $a = 1 << 2;\nsystem(\"codex exec x\")'", DENY),
+    GuardCase(
+        "codex start",
+        "node -e 'class A { #p = 1; run() { require(\"child_process\").execSync(\"codex exec x\") } }; new A().run()'",
+        DENY,
+    ),
+    GuardCase("codex start", "ruby -e 'a = <<~X\nhi\nX\nsystem(\"codex exec x\")'", DENY),
+    GuardCase("codex start", "python3 <<'EOF'\nimport os\nos.system(\"codex exec x\")\nEOF", DENY),
+    GuardCase("codex start", "python3 -c 'import os; os.system(\"CODEX exec x\")'", DENY),
+    GuardCase("codex start", "python3 -c 'import json; d = json.load(open(\"s.json\")); print(d[\"codex\"])'", PASS),
+    GuardCase("codex start", "python3 -c 'print(\"run codex later\")'", PASS),
+    GuardCase("codex start", "python3 -c 'import os; os.system(\"echo hi; codex exec x\")'", DENY),
+    GuardCase("codex start", 'node -e \'require("child_process").execSync("codex exec x")\'', DENY),
+    GuardCase("codex start", "python3 -c 'print(123)'", PASS),
+    GuardCase("codex start", "python3 -c 'import os; cmd=\"cd /tmp && codex exec x\"; os.system(cmd)'", DENY),
+    GuardCase("codex start", "python3 -c 'import subprocess; subprocess.Popen(args=\"cd /tmp && codex exec x\", shell=True)'", DENY),
+    GuardCase("codex start", "python3 -c 'import os; x=\" codex exec x\"; os.system(x)'", DENY),
+    GuardCase("codex start", "python3 -c 'import os; cmd=(\"codex exec x\"); os.system(cmd)'", DENY),
+    GuardCase("codex start", "python3 -c 'import os; cmds=(\"codex exec x\",); os.system(cmds[0])'", DENY),
+    GuardCase("codex start", "python3 -c 'import os; test = \"cd /tmp && codex exec x\"; os.system(test)'", DENY),
+    GuardCase("codex start", "python3 -c 'import os; cmd = [\"codex exec x\"]; os.system(cmd[0])'", DENY),
+    GuardCase("codex start", "python3 -c 'import os; cmd=(\"echo hi\"); os.system(cmd)'", PASS),
+    GuardCase("codex start", "python3 -c 'import os; os.system(\"env codex exec x\")'", DENY),
+    GuardCase("codex start", "/opt/tool/runner 'foo \"a;codex\"'", DENY),
+    GuardCase(
+        "codex start",
+        "ssh laptop 'systemctl --user list-timers --no-pager | head -20; pgrep -af \"orca|claude|codex\" | cut -c1-150'",
+        PASS,
+    ),
+    GuardCase("codex start", "pgrep -af \"orca|claude|codex\" | head -5", PASS),
+    GuardCase("codex start", "orca orchestration send --to term_x --subject 'Codex 이름 오판' --body 'x'", PASS),
+    GuardCase("codex start", "orca orchestration send --to term_x --subject s --body '설정은 Codex 리뷰가 끝났습니다'", PASS),
+    GuardCase("codex start", "gh pr create --title 'Fix Codex reads' --body 'uses Codex reviews'", PASS),
+    GuardCase("codex start", "orca terminal send --terminal term_x --text 'codex exec x' --enter", DENY),
+    GuardCase("codex start", "ssh laptop 'PATTERN=\"claude|codex\"; grep -E \"$PATTERN\" names.txt'", PASS),
+    GuardCase("codex start", nest_in_runner("codex exec x", 9), DENY),
+    GuardCase("codex start", nest_in_runner("echo codex", 3), PASS),
+    GuardCase("codex start", "ssh laptop \"ls -a ~ | grep -vE '^[.](claude|codex|gemini)$'\"", PASS),
     GuardCase("codex start", "screen -dm codex exec x", DENY),
     GuardCase("codex start", "npx -c 'codex exec x'", DENY),
     GuardCase("codex start", "npm exec --call='codex exec x'", DENY),
@@ -785,6 +840,76 @@ CASES = [
     GuardCase("github help", "gh help repo review-probe", ASK),
     GuardCase("github help", "gh help -R o/r repo", ASK),
     GuardCase("github help", "gh myext --help", ASK),
+    GuardCase("github help", "gh event --help", PASS),
+    GuardCase("github help", "gh --version | head -1; gh event --help", PASS),
+    GuardCase("github help", "gh event subscription create --help", PASS),
+    GuardCase("github help", "gh frobnicate --help", PASS),
+    GuardCase("github help", "gh a11y --help", PASS),
+    GuardCase("github help", "gh stack --help", ASK),
+    GuardCase("github help", "gh aw --help", ASK),
+    GuardCase("github help", "gh webhook --help", ASK),
+    GuardCase("github help", "gh frobnicate --flag --help", ASK),
+    GuardCase("github help", "gh frobnicate --help --help=false", ASK),
+    GuardCase("github help", "gh -R o/r frobnicate --help", ASK),
+    GuardCase("github help", "gh help frobnicate", ASK),
+    GuardCase("github help", "XDG_DATA_HOME=/tmp/elsewhere gh frobnicate --help", ASK),
+    GuardCase("github help", "export XDG_DATA_HOME=/tmp/elsewhere; gh frobnicate --help", ASK),
+    GuardCase("github help", "GH_CONFIG_DIR=/tmp/elsewhere gh frobnicate --help", ASK),
+    GuardCase("github help", "gh extension install o/gh-frobnicate && gh frobnicate --help", ASK),
+    GuardCase("github help", "gh alias import aliases.yml && gh frobnicate --help", ASK),
+    GuardCase("github help", "cp -R /tmp/x ~/.local/share/gh/extensions/gh-frobnicate && gh frobnicate --help", ASK),
+    GuardCase("github help", "mkdir -p ~/.local/share/gh/extensions/gh-frobnicate && gh frobnicate --help", ASK),
+    GuardCase("github help", "printf 'aliases:\\n  frobnicate: x\\n' > /tmp/gh/config.yml && gh frobnicate --help", ASK),
+    GuardCase("github help", 'gh "$name" --help', ASK),
+    GuardCase("github write", "gh event listen --resource https://github.com/o/r/pull/1 --event e --timeout 25m", PASS, "github"),
+    GuardCase("github write", "gh event listen --resource=https://github.com/O/R/pull/1 --event e", PASS, "github"),
+    GuardCase("github write", "gh event listen --resource https://github.com/someone/else/pull/1 --event e", ASK, "github"),
+    GuardCase("github write", "gh event listen --resource https://github.com/o/r/pull/1 --event e", PASS),
+    GuardCase("github write", 'gh event listen --resource "$url" --event e', ASK, "github"),
+    GuardCase("github write", "gh event listen --subscription 1", ASK, "github"),
+    GuardCase("github write", "gh event subscription create --resource https://github.com/o/r/pull/1 --event e", ASK, "github"),
+    GuardCase("github write", "gh event subscription delete 1", ASK, "github"),
+    GuardCase("github write", "gh event subscription list", ASK, "github"),
+    GuardCase("github write", "gh pr comment 1 -R someone/else -b hi", ASK, "github"),
+    GuardCase("github write", "gh pr create -R someone/else -t t -b b", ASK, "github"),
+    GuardCase("github write", "gh pr edit https://github.com/someone/else/pull/1 --title t", ASK, "github"),
+    GuardCase("github write", "GH_REPO=someone/else gh pr comment 1 -b hi", ASK, "github"),
+    GuardCase("github write", "export GH_REPO=someone/else; gh pr comment 1 -b hi", ASK, "github"),
+    GuardCase("github write", 'gh pr comment 1 -R "$repo" -b hi', ASK, "github"),
+    GuardCase("github write", "gh pr comment 1 -R o/r -R someone/else -b hi", ASK, "github"),
+    GuardCase("github write", "gh pr comment 1 -R o/r -b hi", PASS, "github"),
+    GuardCase("github write", "gh pr comment 1 --repo=O/R -b hi", PASS, "github"),
+    GuardCase("github write", "gh pr edit https://github.com/o/r/pull/1 --title t", PASS, "github"),
+    GuardCase("github write", "gh pr comment 1 -b hi", PASS, "github"),
+    GuardCase("github read", "gh pr view 1 -R someone/else", PASS, "github"),
+    GuardCase("github help", "gh --version | head -1; gh frobnicate --help", PASS),
+    GuardCase("github help", "gh version; gh frobnicate --help", PASS),
+    GuardCase("github help", "gh pr frobnicate --help", PASS),
+    GuardCase("github help", "gh run frobnicate frobnicate --help", PASS),
+    GuardCase("github help", "gh extension frobnicate --help", ASK),
+    GuardCase("github help", "gh copilot frobnicate --help", ASK),
+    GuardCase("github help", "gh frobnicate frobnicate --help", ASK),
+    GuardCase("github help", "printf -v HOME /tmp/elsewhere && gh frobnicate --help", ASK),
+    GuardCase("github help", "for HOME in /tmp/elsewhere; do gh frobnicate --help; done", ASK),
+    GuardCase("github help", 'true "${HOME::=/tmp/elsewhere}" && gh frobnicate --help', ASK),
+    GuardCase("github help", 'true "${XDG_DATA_HOME:=/tmp/elsewhere}" && gh frobnicate --help', ASK),
+    GuardCase("github help", "/tmp/gh frobnicate --help", ASK),
+    GuardCase("github help", "./gh frobnicate --help", ASK),
+    GuardCase("github help", "gh ../frobnicate --help", ASK),
+    GuardCase("github write", "gh event listen --resource https://github.com/someone/r/pull/1 --event e", ASK, "forked"),
+    GuardCase("github write", "gh event listen --template --resource=https://github.com/o/r/pull/1 --subscription 1", ASK, "github"),
+    GuardCase("github write", "gh event listen --resource https://github.com/o/r/pull/1 --subscription 1", ASK, "github"),
+    GuardCase("github write", "gh event listen --resource https://github.com/o/r/pull/1 --event e --hostname x", ASK, "github"),
+    GuardCase("github write", "gh event listen --resource https://github.com/o/r/pull/1 --event e extra", ASK, "github"),
+    GuardCase("github write", 'cd "$unknown_dir" && gh event listen --resource https://github.com/o/r/pull/1 --event e', ASK, "github"),
+    GuardCase("github write", "GH_HOST=other.example gh event listen --resource https://github.com/o/r/pull/1 --event e", ASK, "github"),
+    GuardCase("github write", "GH_TOKEN=x gh event listen --resource https://github.com/o/r/pull/1 --event e", ASK, "github"),
+    GuardCase("github write", "gh event listen --resource https://github.com/o/r/pull/1 --event e -q .x -t t --count 2", PASS, "github"),
+    GuardCase("github write", "gh event listen --resource https://github.com/o/r/pull/1 -e e", ASK, "github"),
+    GuardCase("github write", "gh event listen --resource https://github.com/o/r/pull/1 --event e --follow", PASS, "plain"),
+    GuardCase("github write", "gh pr create -R someone/r -t t -b b", ASK, "forked"),
+    GuardCase("github write", "gh pr comment 1 -Rsomeone/else -b hi", ASK, "github"),
+    GuardCase("github write", "gh pr comment 1 -Ro/r -b hi", PASS, "github"),
     GuardCase("github help", "gh extension exec custom --help", ASK),
     GuardCase("github help", "gh ext exec custom --help", ASK),
     GuardCase("github help", "gh copilot --help", ASK),
@@ -792,7 +917,48 @@ CASES = [
     GuardCase("github help", "gh alias set 'repo review-probe' '!printf RUN' && gh repo review-probe --help", ASK),
     GuardCase("github help", "gh -h repo review-probe --help", ASK),
     GuardCase("github help", "gh -h repo create --help", ASK),
-    GuardCase("github help", "gh pr 3 --help", ASK),
+    GuardCase("github help", "gh pr 3 --help", PASS),
+    GuardCase("github help", "gh repo frobnicate --help", ASK),
+    GuardCase("github help", "gh issue frobnicate --help", PASS),
+    GuardCase("github help", "gh __complete --help", ASK),
+    GuardCase("github help", "gh repo review-probe extra --help", ASK),
+    GuardCase("github write", "gh pr create -t t -b \"$(cat <<'EOF'\nbody {a,b} *\nEOF\n)\"", PASS, "github"),
+    GuardCase("github write", 'gh pr comment 1 -b "$msg"', PASS, "github"),
+    GuardCase("github write", 'gh pr comment 1 --body="$msg"', PASS, "github"),
+    GuardCase("github write", 'gh pr create --title t --body-file "$f"', PASS, "github"),
+    GuardCase("github write", "gh pr comment 1 -b 'see https://github.com/cli/cli/issues/1'", PASS, "github"),
+    GuardCase("github write", "gh pr comment https://github.com/o/r/pull/1 -b hi", PASS, "github"),
+    GuardCase("github write", "gh pr comment 1 -R github.com/o/r -b hi", PASS, "github"),
+    GuardCase("github write", "gh pr comment 1 -R https://github.com/o/r -b hi", PASS, "github"),
+    GuardCase("github write", "gh pr comment 1 -eb hi", PASS, "github"),
+    GuardCase("github write", "gh pr comment 1 -b hi --attach a.png", PASS, "github"),
+    GuardCase("github write", "gh pr create -t t -b b -d=true", PASS, "github"),
+    GuardCase("github write", 'gh pr comment 1 -b"$(true)" -b -Rsomeone/else', ASK, "github"),
+    GuardCase("github write", 'gh pr comment 1 "-b$x" -b -Rsomeone/else', ASK, "github"),
+    GuardCase("github write", 'gh pr comment 1 -eb"$x" -b -Rsomeone/else', ASK, "github"),
+    GuardCase("github write", 'gh pr comment 1 -b"see $x"', PASS, "github"),
+    GuardCase("github write", "echo pr comment 1 -R someone/else -b hi", PASS, "github"),
+    GuardCase("github write", 'gh pr comment "$u" -b hi', ASK, "github"),
+    GuardCase("github write", 'gh pr comment 1 -R "$r" -b hi', ASK, "github"),
+    GuardCase("github write", "gh pr comment 1 -b $msg", ASK, "github"),
+    GuardCase("github write", "gh pr comment 1 -b hi $rest", ASK, "github"),
+    GuardCase("github write", "gh pr comment 1 -eRsomeone/else -b hi", ASK, "github"),
+    GuardCase("github write", "gh pr comment 1 -e -R=someone/else -b hi", ASK, "github"),
+    GuardCase("github write", "gh pr comment 1 --repo=someone/else -b hi", ASK, "github"),
+    GuardCase("github write", "gh pr comment 1 -b hi -- -Rsomeone/else", ASK, "github"),
+    GuardCase("github write", "gh pr comment 1 -R ghe.example/o/r -b hi", ASK, "github"),
+    GuardCase("github write", "GH_HOST=ghe.example gh pr comment 1 -R o/r -b hi", ASK, "github"),
+    GuardCase("github write", "gh pr comment https://ghe.example/o/r/pull/1 -b hi", ASK, "github"),
+    GuardCase("github write", "gh pr comment https://github.com/someone/r/pull/1 -b hi", ASK, "github"),
+    GuardCase("github write", "gh repo set-default someone/else && gh pr comment 1 -b hi", ASK, "github"),
+    GuardCase("github write", "gh pr comment 1 -b hi", PASS, "forked"),
+    GuardCase("github write", "gh event listen --resource https://github.com/o/r/pull/1 --event e", PASS, "forked"),
+    GuardCase(
+        "github write",
+        "cp /tmp/hosts.yml ~/.config/gh/hosts.yml && gh event listen --resource https://github.com/o/r/pull/1 --event e",
+        ASK,
+        "github",
+    ),
     GuardCase("github help", "gh repo create -h https://example.invalid probe --private", ASK),
     GuardCase("github help", "gh repo create probe --public -h --help", ASK),
     GuardCase("github help", "gh repo create --description --help", ASK),
@@ -936,6 +1102,7 @@ class GuardFixture:
         self.config_directory = self.root / "config"
         self.git_config = self.root / "gitconfig"
         self.gh_config_directory = self.root / "gh-config"
+        self.data_directory = self.root / "data"
         self.locations = {
             "plain": self.root / "plain",
             "secrets": self.root / "secrets",
@@ -945,6 +1112,8 @@ class GuardFixture:
             "guarded": self.root / "guarded",
             "detached": self.root / "detached",
             "workflow": self.root / "workflow",
+            "github": self.root / "github",
+            "forked": self.root / "forked",
         }
 
     def create(self) -> None:
@@ -952,6 +1121,7 @@ class GuardFixture:
 
         snapshot_directory.mkdir(parents=True)
         (snapshot_directory / "snapshot-zsh-test.sh").write_text(SNAPSHOT_TEXT)
+        (self.data_directory / "gh" / "extensions" / "gh-myext").mkdir(parents=True)
         self.git_config.write_text("[user]\n\tname = Guard Test\n\temail = guard@example.com\n")
         for location in self.locations.values():
             location.mkdir()
@@ -965,6 +1135,12 @@ class GuardFixture:
             if name != "workflow":
                 record_direct_workflow(location)
         self.create_push_repository(self.locations["workflow"])
+        self.run_git(self.locations["github"], "remote", "add", "origin", GITHUB_REMOTE_URL)
+        self.run_git(self.locations["forked"], "remote", "add", "origin", GITHUB_REMOTE_URL)
+        self.run_git(self.locations["forked"], "remote", "add", "upstream", GITHUB_UPSTREAM_URL)
+        self.gh_config_directory.mkdir(exist_ok=True)
+        (self.gh_config_directory / "hosts.yml").write_text(GH_HOSTS_TEXT)
+        (self.gh_config_directory / "config.yml").write_text(GH_CONFIG_TEXT)
         (self.locations["workflow"] / ".agent-workflow.json").write_text(WORKFLOW_POLICY_TEXT)
         self.run_git(self.locations["detached"], "add", "a.txt")
         self.run_git(self.locations["detached"], "commit", "-q", "-m", "Chore: seed")
@@ -1004,6 +1180,7 @@ class GuardFixture:
             "GIT_CONFIG_GLOBAL": str(self.git_config),
             "GIT_CONFIG_NOSYSTEM": "1",
             "GH_CONFIG_DIR": str(self.gh_config_directory),
+            "XDG_DATA_HOME": str(self.data_directory),
         })
         return environment
 
@@ -4630,6 +4807,23 @@ def print_table() -> None:
     print("\n".join(rows))
     print(f"\n{len(CASES) - failures}/{len(CASES)} cases match. Hook run time per call: "
           f"median {sorted(durations)[len(durations) // 2] * 1000:.0f} ms, max {max(durations) * 1000:.0f} ms.")
+
+
+class GhHelpSettingsTest(unittest.TestCase):
+    def test_a_relative_gh_settings_folder_keeps_unknown_help_asking(self) -> None:
+        """gh reads a relative settings folder from the folder the line runs in, while the hook reads aliases from its
+        own folder (review of the code, 2026-12-17)."""
+        call = shell_command.CommandCall(
+            argv=["gh", "frobnicate", "--help"],
+            assignments=[],
+            cwd=None,
+            dynamic_name=False,
+            unknown_arguments=False,
+            origin="",
+        )
+
+        with mock.patch.dict(os.environ, {"GH_CONFIG_DIR": "relative"}):
+            self.assertFalse(shell_command.is_gh_help_call(call, True))
 
 
 if __name__ == "__main__":

@@ -26,6 +26,25 @@ always-loaded files in bytes (user decision, 2026-11-12):
   independent review, and a shrink stops it until --record lowers the record,
   so freed room is not refilled unreviewed. --record only writes the measured
   totals; the reviewed rule text is what allows them.
+- Claude also loads, in the folder it runs in, CLAUDE.md, .claude/CLAUDE.md,
+  CLAUDE.local.md, and the .claude/rules files without a `paths:` header of
+  that folder and every folder above it, AGENTS.md beside them where the
+  agents-md plugin option says so (otherwise only where no CLAUDE.md is in that
+  chain), and the files they import with @path outside code, up to five
+  hops (Claude Code docs "Manage Claude's memory", read 2026-12-17). Its own
+  folder's CLAUDE.md and rules are the global rules above and are left out.
+  The folders are the working folders of Codex and Claude sessions of the
+  last 30 days, from their logs and transcripts, and this repository; worktrees
+  of one repository count once, by their largest folder. Both tools' project
+  chains get the same thresholds: a warning past 32 KiB and a failure past
+  85% of project_doc_max_bytes. This repository's own Claude project rules,
+  the files inside it, have an approved size in the record too, so the commit
+  check and the pull-request check measure the same total.
+- Each skill file, Claude's and Codex's copies, stays within
+  SKILL_CHARACTER_LIMIT characters, about what Claude Code restores of a skill
+  after a compaction (rule-writing "Size"). A file already over it is held
+  at its SKILL_CEILINGS entry until it is split: growth fails, and so does a
+  shrink until the ceiling is lowered to it, as with the record above.
 
 Exit codes:
     0  every total is within its budget and matches its record, or --record wrote it
@@ -35,11 +54,15 @@ Exit codes:
 
 from __future__ import annotations
 
+import itertools
 import json
 import os
+import re
 import sys
 import tempfile
 import time
+from collections import deque
+from collections.abc import Callable, Iterable
 from pathlib import Path
 from typing import Any, NamedTuple
 
@@ -51,14 +74,58 @@ CODEX_FAILURE_SHARE = 0.85
 CODEX_GLOBAL_BUDGET_BYTES = 32 * 1024
 # Raised by 256 bytes for the work-data location rule (user decision, 2026-12-06).
 CLAUDE_BUDGET_BYTES = 32 * 1024 + 256
+CLAUDE_PROJECT_BUDGET_BYTES = 32 * 1024
+CLAUDE_CONFIG_VARIABLE = "CLAUDE_CONFIG_DIR"
+CLAUDE_PROJECTS_DIRECTORY = "projects"
 SESSION_WINDOW_SECONDS = 30 * 24 * 60 * 60
+PROJECT_WARNING_BYTES = CODEX_DEFAULT_LIMIT_BYTES
+SKILL_CHARACTER_LIMIT = 20_000
+# Skill files over the limit when the check began (2026-12-17), each held at its size until it is split.
+SKILL_CEILINGS = {
+    "skills/session-management/SKILL.md": 38_806,
+    "skills/decisions-and-collaboration/SKILL.md": 28_606,
+    "skills/emil-design-eng/SKILL.md": 27_415,
+    "skills/git-commit/SKILL.md": 26_472,
+    "skills/apple-design/SKILL.md": 22_880,
+    "skills/outside-review/SKILL.md": 22_689,
+    "skills/code-plan/SKILL.md": 21_548,
+    "codex/skills/session-management/SKILL.md": 38_784,
+    "codex/skills/decisions-and-collaboration/SKILL.md": 28_584,
+    "codex/skills/emil-design-eng/SKILL.md": 27_415,
+    "codex/skills/code-style/SKILL.md": 24_911,
+    "codex/skills/code-plan/SKILL.md": 23_365,
+    "codex/skills/apple-design/SKILL.md": 22_880,
+}
+_SKILL_FILE_PATTERNS = ("skills/*/SKILL.md", "codex/skills/*/SKILL.md")
 _ROOT = Path(__file__).resolve().parent.parent
-_CLAUDE_INSTRUCTION_PATH = _ROOT / "CLAUDE.md"
-_CLAUDE_RULES_DIRECTORY = _ROOT / "rules"
+_CLAUDE_INSTRUCTION_NAME = "CLAUDE.md"
+_RULES_DIRECTORY_NAME = "rules"
+_CLAUDE_FOLDER_NAME = ".claude"
+_AGENTS_NAME = "AGENTS.md"
+_CLAUDE_INSTRUCTION_PATH = _ROOT / _CLAUDE_INSTRUCTION_NAME
+_CLAUDE_RULES_DIRECTORY = _ROOT / _RULES_DIRECTORY_NAME
 _CODEX_AGENTS_PATH = _ROOT / "codex" / "global-instructions.md"
 _CODEX_SETTINGS_PATH = _ROOT / "codex" / "settings.json"
+_CLAUDE_SETTINGS_PATH = _ROOT / "settings.json"
+_AGENTS_PLUGIN_PATH = ("pluginConfigs", "cc-plugin-agents-md@builtin", "options", "instructionFiles")
+_AGENTS_BESIDE_CLAUDE = "claude-md-and-agents-md"
+_SHARED_CLAUDE_NAMES = (_CLAUDE_INSTRUCTION_NAME, f"{_CLAUDE_FOLDER_NAME}/{_CLAUDE_INSTRUCTION_NAME}")
+_LOCAL_CLAUDE_NAMES = (*_SHARED_CLAUDE_NAMES, "CLAUDE.local.md")
+_PROJECT_RULES_PATH = Path(_CLAUDE_FOLDER_NAME) / _RULES_DIRECTORY_NAME
+_IMPORT_HOPS = 5
+TRANSCRIPT_HEAD_LINES = 200
+_CWD_KEY = "cwd"
+_CWD_FIELD = f'"{_CWD_KEY}"'
+_CODE_TEXT = re.compile(r"^(`{3,}|~{3,})[\s\S]*?^\1|(`+)[\s\S]*?(?<!`)\2(?!`)", re.MULTILINE)
+_IMPORT_REFERENCE = re.compile(r"(?<![\w`])@((?:~/|\.{0,2}/|/)?[^\s`]+)")
+_TRAILING_PUNCTUATION = ".,;:!?)]}'\""
+_FRONTMATTER = re.compile(r"\A---\n(.*?)\n---[ \t]*(?:\n|\Z)", re.DOTALL)
+_PATH_ERRORS = (OSError, RuntimeError, ValueError)
+_PATHS_FIELD = re.compile(r"^paths\s*:", re.MULTILINE)
+_GIT_FILE_PREFIX = "gitdir:"
+_COMMON_DIRECTORY_NAME = "commondir"
 _PROJECT_ROOT_MARKER = ".git"
-_PROJECT_INSTRUCTION_NAMES = ("AGENTS.override.md", "AGENTS.md")
+_PROJECT_INSTRUCTION_NAMES = ("AGENTS.override.md", _AGENTS_NAME)
 _CLAUDE_FAILURE = (
     "Claude always-loaded rules are {total:,} bytes, over the {budget:,}-byte budget:"
     " remove or move text to a skill as the rule-writing skill describes"
@@ -67,6 +134,16 @@ _CODEX_GLOBAL_FAILURE = (
     "Codex global instructions are {total:,} bytes, over the {budget:,}-byte budget:"
     " remove or move text to a skill as the rule-writing skill describes"
 )
+_CLAUDE_PROJECT_FAILURE = "Claude project rules of this repository are {total:,} bytes, over the {budget:,}-byte budget: remove or move text to a skill as the rule-writing skill describes"
+_CLAUDE_CHAIN_WARNING = "Claude project instructions in {root} are {total:,} bytes, over {warning:,} bytes: every session opened in that folder reads them all"
+_CLAUDE_CHAIN_FAILURE = "Claude project instructions in {root} are {total:,} bytes, over {failure:,} bytes: every session opened in that folder reads them all; shrink that project's rules in its own session"
+_SKILL_OVER_LIMIT = "{path} is {size:,} characters, over the {limit:,}-character limit, past which a compaction restores only its first part: move long examples and rarely needed procedures into a reference file"
+_SKILL_GROWTH = (
+    "{path} grew to {size:,} characters, over its ceiling of {ceiling:,} in SKILL_CEILINGS: remove or move text"
+)
+_SKILL_SHRINK = "{path} shrank to {size:,} characters, under its ceiling of {ceiling:,}: lower its SKILL_CEILINGS entry to {size:,} in scripts/check-rule-size.py"
+_SKILL_WITHIN = "{path} is {size:,} characters, within the {limit:,}-character limit: remove its SKILL_CEILINGS entry"
+_SKILL_MISSING = "{path} has a SKILL_CEILINGS entry but no file: remove the entry"
 _CODEX_WARNING = (
     "Codex project instructions in {root} are {total:,} bytes, over the {warning:,}-byte default"
     " project_doc_max_bytes: a computer without the raised limit cuts their end"
@@ -81,7 +158,8 @@ RECORD_OPTION = "--record"
 _ENCODING = "utf-8"
 _CLAUDE_KEY = "claude"
 _CODEX_GLOBAL_KEY = "codex_global"
-_SIZE_KEYS = (_CLAUDE_KEY, _CODEX_GLOBAL_KEY)
+_CLAUDE_PROJECT_KEY = "claude_project"
+_SIZE_KEYS = (_CLAUDE_KEY, _CODEX_GLOBAL_KEY, _CLAUDE_PROJECT_KEY)
 _APPROVED_SIZES_PATH = _ROOT / APPROVED_SIZES_NAME
 _USAGE = "usage: check-rule-size.py [--record]"
 _GROWTH_FAILURE = "{label} grew to {total:,} bytes, {difference:,} over the approved {approved:,} in {record}: remove or move text, or show the growth in the rule change's report and independent review and then run `python3 scripts/check-rule-size.py --record` and list the record with the rule files in the commit"
@@ -102,13 +180,21 @@ _INCREASE_NOTE = " (an increase: the rule change's report and review must show i
 _NO_PREVIOUS_SIZE = "none"
 _APPROVED_SUMMARY = "Approved sizes in {record}: {sizes}"
 _UNUSABLE_SUMMARY = "Approved sizes in {record}: cannot be used"
-_LABELS = {_CLAUDE_KEY: "Claude always-loaded rules", _CODEX_GLOBAL_KEY: "Codex global instructions"}
-_BUDGETS = {_CLAUDE_KEY: CLAUDE_BUDGET_BYTES, _CODEX_GLOBAL_KEY: CODEX_GLOBAL_BUDGET_BYTES}
+_LABELS = {
+    _CLAUDE_KEY: "Claude always-loaded rules",
+    _CODEX_GLOBAL_KEY: "Codex global instructions",
+    _CLAUDE_PROJECT_KEY: "Claude project rules of this repository",
+}
+_BUDGETS = {
+    _CLAUDE_KEY: CLAUDE_BUDGET_BYTES,
+    _CODEX_GLOBAL_KEY: CODEX_GLOBAL_BUDGET_BYTES,
+    _CLAUDE_PROJECT_KEY: CLAUDE_PROJECT_BUDGET_BYTES,
+}
 _EXIT_PASSED = 0
 _EXIT_FAILED = 1
 
 
-class _CodexProject(NamedTuple):
+class _ProjectSize(NamedTuple):
     root: Path
     project_bytes: int
 
@@ -132,20 +218,32 @@ def _run_size_check() -> int:
     totals = _measure_totals()
     approval = _read_approval()
     limit = _read_codex_limit()
-    projects = _collect_codex_projects()
-    largest = max((project.project_bytes for project in projects), default=0)
+    failure_bytes = int(limit * CODEX_FAILURE_SHARE)
+    folders = _collect_project_folders()
+    codex_projects = _measure_projects(folders, _measure_codex_project)
+    claude_projects = _measure_projects(folders, _measure_claude_project)
+    skills = _measure_skill_files()
     failures = (
         _find_claude_failures(totals[_CLAUDE_KEY])
         + _find_codex_global_failures(totals[_CODEX_GLOBAL_KEY])
+        + _find_claude_project_failures(totals[_CLAUDE_PROJECT_KEY])
         + _find_approval_failures(totals, approval)
-        + _find_codex_project_failures(limit, projects)
+        + _find_codex_project_failures(limit, failure_bytes, codex_projects)
+        + _find_claude_chain_failures(failure_bytes, claude_projects)
+        + _find_skill_failures(skills)
+    )
+    warnings = _find_codex_project_warnings(failure_bytes, codex_projects) + _find_claude_chain_warnings(
+        failure_bytes, claude_projects
     )
 
     print(f"Claude always-loaded rules: {totals[_CLAUDE_KEY]:,} of {CLAUDE_BUDGET_BYTES:,} bytes")
     print(f"Codex global instructions: {totals[_CODEX_GLOBAL_KEY]:,} of {CODEX_GLOBAL_BUDGET_BYTES:,} bytes")
+    print(f"{_LABELS[_CLAUDE_PROJECT_KEY]}: {totals[_CLAUDE_PROJECT_KEY]:,} of {CLAUDE_PROJECT_BUDGET_BYTES:,} bytes")
     print(_describe_approval(approval))
-    print(f"Codex project instructions: largest {largest:,} bytes, limit {limit:,}")
-    for warning in _find_codex_project_warnings(limit, projects):
+    print(f"Codex project instructions: largest {_find_largest(codex_projects):,} bytes, limit {limit:,}")
+    print(f"Claude project instructions: largest {_find_largest(claude_projects):,} bytes, limit {failure_bytes:,}")
+    print(f"Skill files: largest {max(skills.values(), default=0):,} characters, limit {SKILL_CHARACTER_LIMIT:,}")
+    for warning in warnings:
         print(f"warning: {warning}")
     if failures:
         _print_failures("rule size check failed", failures)
@@ -155,7 +253,11 @@ def _run_size_check() -> int:
 
 
 def _measure_totals() -> dict[str, int]:
-    return {_CLAUDE_KEY: _measure_claude_rules(), _CODEX_GLOBAL_KEY: _CODEX_AGENTS_PATH.stat().st_size}
+    return {
+        _CLAUDE_KEY: _measure_claude_rules(),
+        _CODEX_GLOBAL_KEY: _CODEX_AGENTS_PATH.stat().st_size,
+        _CLAUDE_PROJECT_KEY: _measure_repository_claude_rules(),
+    }
 
 
 def _record_sizes(totals: dict[str, int]) -> int:
@@ -336,17 +438,254 @@ def _read_codex_limit() -> int:
     return int(limit)
 
 
-def _collect_codex_projects() -> list[_CodexProject]:
-    largest: dict[Path, _CodexProject] = {}
+def _collect_project_folders() -> list[Path]:
+    excluded = {_resolve_quietly(folder) for folder in (Path.home(), _find_claude_home(), _find_codex_home())}
+    folders = {*_find_codex_folders(), *_find_claude_folders(), _ROOT}
 
-    for folder in _find_codex_folders():
-        root = _find_project_root(folder)
-        key = root or folder
-        project = _CodexProject(key, _measure_project_instructions(folder, root))
+    return sorted(folder for folder in folders if _resolve_quietly(folder) not in excluded)
 
+
+def _measure_projects(folders: list[Path], measure: Callable[[Path], tuple[Path, _ProjectSize]]) -> list[_ProjectSize]:
+    return _keep_largest(project for folder in folders for project in _measure_quietly(folder, measure))
+
+
+def _measure_quietly(
+    folder: Path, measure: Callable[[Path], tuple[Path, _ProjectSize]]
+) -> list[tuple[Path, _ProjectSize]]:
+    """Skip a folder whose files cannot be read or loop, so another project's files never stop this commit."""
+    try:
+        return [measure(folder)]
+    except _PATH_ERRORS:
+        return []
+
+
+def _keep_largest(projects: Iterable[tuple[Path, _ProjectSize]]) -> list[_ProjectSize]:
+    """Keep each repository's largest folder, so the worktrees of one repository count once."""
+    largest: dict[Path, _ProjectSize] = {}
+
+    for key, project in projects:
         if key not in largest or project.project_bytes > largest[key].project_bytes:
             largest[key] = project
     return sorted(largest.values(), key=lambda project: str(project.root))
+
+
+def _find_largest(projects: list[_ProjectSize]) -> int:
+    return max((project.project_bytes for project in projects), default=0)
+
+
+def _measure_codex_project(folder: Path) -> tuple[Path, _ProjectSize]:
+    root = _find_project_root(folder)
+    project = _ProjectSize(root or folder, _measure_project_instructions(folder, root))
+
+    return _find_repository_key(folder, root), project
+
+
+def _measure_claude_project(folder: Path) -> tuple[Path, _ProjectSize]:
+    files = _list_claude_instruction_files([folder, *folder.parents], _LOCAL_CLAUDE_NAMES)
+    project = _ProjectSize(folder, _sum_imported_files(files))
+
+    return _find_repository_key(folder, _find_project_root(folder)), project
+
+
+def _measure_repository_claude_rules() -> int:
+    """Only the files inside this repository, so a copy of it and the pull-request check measure the same total."""
+    return _sum_imported_files(_list_claude_instruction_files([_ROOT], _SHARED_CLAUDE_NAMES), _ROOT.resolve())
+
+
+def _find_repository_key(folder: Path, root: Path | None) -> Path:
+    """A linked worktree's `.git` file leads to its main checkout's Git folder, so all its worktrees share one key."""
+    marker = root / _PROJECT_ROOT_MARKER if root else None
+
+    try:
+        if marker is None:
+            return folder.resolve()
+        elif marker.is_file():
+            git_directory = (marker.parent / _read_git_file(marker)).resolve()
+            common = git_directory / _COMMON_DIRECTORY_NAME
+
+            return _read_common_directory(git_directory, common) if common.is_file() else git_directory
+        else:
+            return marker.resolve()
+    except _PATH_ERRORS:
+        return folder
+
+
+def _read_common_directory(git_directory: Path, common: Path) -> Path:
+    return (git_directory / common.read_text(encoding=_ENCODING).strip()).resolve()
+
+
+def _read_git_file(marker: Path) -> str:
+    text = marker.read_text(encoding=_ENCODING).strip()
+
+    return text.removeprefix(_GIT_FILE_PREFIX).strip()
+
+
+def _list_claude_instruction_files(directories: list[Path], names: tuple[str, ...]) -> list[Path]:
+    instructions = [directory / name for directory in directories for name in names if (directory / name).is_file()]
+    rules = [path for directory in directories for path in _list_project_rules(directory)]
+    agents = [directory / _AGENTS_NAME for directory in directories if (directory / _AGENTS_NAME).is_file()]
+    has_claude_file = any(
+        path.name == _CLAUDE_INSTRUCTION_NAME and not _is_claude_home_file(path) for path in instructions
+    )
+    reads_agents = _reads_agents_beside_claude() or not has_claude_file
+
+    return instructions + rules + (agents if reads_agents else [])
+
+
+def _list_project_rules(directory: Path) -> list[Path]:
+    rules = directory / _PROJECT_RULES_PATH
+
+    return [path for path in sorted(rules.rglob("*.md")) if path.is_file() and not _is_conditional_rule(path)]
+
+
+def _is_conditional_rule(path: Path) -> bool:
+    frontmatter = _FRONTMATTER.match(_read_text(path.read_bytes()))
+
+    return bool(frontmatter and _PATHS_FIELD.search(frontmatter.group(1)))
+
+
+def _reads_agents_beside_claude() -> bool:
+    try:
+        setting: Any = json.loads(_CLAUDE_SETTINGS_PATH.read_text(encoding=_ENCODING))
+    except (OSError, ValueError):
+        setting = None
+    for key in _AGENTS_PLUGIN_PATH:
+        setting = setting.get(key) if isinstance(setting, dict) else None
+    return bool(setting == _AGENTS_BESIDE_CLAUDE)
+
+
+def _sum_imported_files(files: list[Path], inside: Path | None = None) -> int:
+    """Sum each file and the files it imports, once each by real path.
+
+    Breadth first, so a file reached by two import paths is expanded at its fewest hops. A chain outside this
+    repository leaves out Claude's own global rules, which the global total already counts; inside this
+    repository nothing is left out, since its CLAUDE.md is that global file and Claude reads it here too.
+    """
+    sizes: dict[Path, int] = {}
+    pending = deque((path, 0) for path in files)
+
+    while pending:
+        path, hops = pending.popleft()
+        resolved = path.resolve()
+        is_global_file = inside is None and _is_claude_home_file(path)
+        is_in_scope = inside is None or resolved.is_relative_to(inside)
+
+        if resolved not in sizes and is_in_scope and not is_global_file and resolved.is_file():
+            data = resolved.read_bytes()
+
+            sizes[resolved] = len(data)
+            pending.extend(
+                (target, hops + 1) for target in _find_imports(resolved, _read_text(data)) if hops < _IMPORT_HOPS
+            )
+    return sum(sizes.values())
+
+
+def _find_imports(path: Path, text: str) -> list[Path]:
+    references = (
+        match.group(1).rstrip(_TRAILING_PUNCTUATION) for match in _IMPORT_REFERENCE.finditer(_CODE_TEXT.sub(" ", text))
+    )
+    targets = (Path(os.path.expanduser(reference)) for reference in references if reference)
+
+    return [target if target.is_absolute() else path.parent / target for target in targets]
+
+
+def _read_text(data: bytes) -> str:
+    return data.decode(_ENCODING, errors="replace").replace("\r\n", "\n")
+
+
+def _is_claude_home_file(path: Path) -> bool:
+    """Checked by the path's own place and by the file a link leads to, since the Claude folder may hold links."""
+    claude_home = _find_claude_home()
+    global_files = {claude_home / _CLAUDE_INSTRUCTION_NAME, _resolve_quietly(claude_home / _CLAUDE_INSTRUCTION_NAME)}
+    rule_folders = (claude_home / _RULES_DIRECTORY_NAME, _resolve_quietly(claude_home / _RULES_DIRECTORY_NAME))
+    places = (path, _resolve_quietly(path))
+
+    return any(
+        place in global_files or any(place.is_relative_to(folder) for folder in rule_folders) for place in places
+    )
+
+
+def _resolve_quietly(path: Path) -> Path:
+    try:
+        return path.resolve()
+    except _PATH_ERRORS:
+        return path
+
+
+def _is_directory_quietly(path: Path) -> bool:
+    try:
+        return path.is_dir()
+    except _PATH_ERRORS:
+        return False
+
+
+def _find_claude_home() -> Path:
+    if os.environ.get(CLAUDE_CONFIG_VARIABLE):
+        return Path(os.environ[CLAUDE_CONFIG_VARIABLE])
+    else:
+        return Path.home() / _CLAUDE_FOLDER_NAME
+
+
+def _find_claude_folders() -> set[Path]:
+    transcripts = _find_claude_home() / CLAUDE_PROJECTS_DIRECTORY
+    oldest = time.time() - SESSION_WINDOW_SECONDS
+    folders = (_read_transcript_folder(transcript, oldest) for transcript in transcripts.glob("*/*.jsonl"))
+
+    return {folder for folder in folders if folder and _is_directory_quietly(folder)}
+
+
+def _read_transcript_folder(transcript: Path, oldest: float) -> Path | None:
+    try:
+        if transcript.is_file() and transcript.stat().st_mtime >= oldest:
+            with transcript.open(encoding=_ENCODING, errors="replace") as stream:
+                lines = (line for line in itertools.islice(stream, TRANSCRIPT_HEAD_LINES) if _CWD_FIELD in line)
+
+                return next(filter(None, (_parse_transcript_folder(line) for line in lines)), None)
+        else:
+            return None
+    except OSError:
+        return None
+
+
+def _parse_transcript_folder(line: str) -> Path | None:
+    try:
+        record: Any = json.loads(line)
+    except (ValueError, RecursionError):
+        record = None
+    folder = record.get(_CWD_KEY) if isinstance(record, dict) else None
+
+    if isinstance(folder, str) and folder:
+        return Path(folder)
+    else:
+        return None
+
+
+def _measure_skill_files() -> dict[str, int]:
+    paths = sorted({path for pattern in _SKILL_FILE_PATTERNS for path in _ROOT.glob(pattern) if path.is_file()})
+
+    return {path.relative_to(_ROOT).as_posix(): len(_read_text(path.read_bytes())) for path in paths}
+
+
+def _find_skill_failures(skills: dict[str, int]) -> list[str]:
+    missing = [_SKILL_MISSING.format(path=path) for path in SKILL_CEILINGS if path not in skills]
+
+    return [failure for path, size in skills.items() for failure in _compare_skill_size(path, size)] + missing
+
+
+def _compare_skill_size(path: str, size: int) -> list[str]:
+    ceiling = SKILL_CEILINGS.get(path)
+    values = {"path": path, "size": size, "ceiling": ceiling, "limit": SKILL_CHARACTER_LIMIT}
+
+    if ceiling is None:
+        return [_SKILL_OVER_LIMIT.format(**values)] if size > SKILL_CHARACTER_LIMIT else []
+    elif size <= SKILL_CHARACTER_LIMIT:
+        return [_SKILL_WITHIN.format(**values)]
+    elif size > ceiling:
+        return [_SKILL_GROWTH.format(**values)]
+    elif size < ceiling:
+        return [_SKILL_SHRINK.format(**values)]
+    else:
+        return []
 
 
 def _find_codex_folders() -> set[Path]:
@@ -354,7 +693,7 @@ def _find_codex_folders() -> set[Path]:
     oldest = time.time() - SESSION_WINDOW_SECONDS
     folders = (_read_session_folder(log, oldest) for log in sessions.rglob("*.jsonl"))
 
-    return {folder for folder in folders if folder and folder.is_dir()}
+    return {folder for folder in folders if folder and _is_directory_quietly(folder)}
 
 
 def _find_codex_home() -> Path:
@@ -419,6 +758,30 @@ def _find_claude_failures(total: int) -> list[str]:
         return []
 
 
+def _find_claude_project_failures(total: int) -> list[str]:
+    if total > CLAUDE_PROJECT_BUDGET_BYTES:
+        return [_CLAUDE_PROJECT_FAILURE.format(total=total, budget=CLAUDE_PROJECT_BUDGET_BYTES)]
+    else:
+        return []
+
+
+def _find_claude_chain_failures(failure: int, projects: list[_ProjectSize]) -> list[str]:
+    return [
+        _CLAUDE_CHAIN_FAILURE.format(root=project.root, total=project.project_bytes, failure=failure)
+        for project in projects
+        if project.project_bytes > failure
+    ]
+
+
+def _find_claude_chain_warnings(failure: int, projects: list[_ProjectSize]) -> list[str]:
+    warned = [project for project in projects if PROJECT_WARNING_BYTES < project.project_bytes <= failure]
+
+    return [
+        _CLAUDE_CHAIN_WARNING.format(root=project.root, total=project.project_bytes, warning=PROJECT_WARNING_BYTES)
+        for project in warned
+    ]
+
+
 def _find_codex_global_failures(total: int) -> list[str]:
     if total > CODEX_GLOBAL_BUDGET_BYTES:
         return [_CODEX_GLOBAL_FAILURE.format(total=total, budget=CODEX_GLOBAL_BUDGET_BYTES)]
@@ -426,8 +789,7 @@ def _find_codex_global_failures(total: int) -> list[str]:
         return []
 
 
-def _find_codex_project_failures(limit: int, projects: list[_CodexProject]) -> list[str]:
-    failure = int(limit * CODEX_FAILURE_SHARE)
+def _find_codex_project_failures(limit: int, failure: int, projects: list[_ProjectSize]) -> list[str]:
     over = [project for project in projects if project.project_bytes > failure]
 
     return [
@@ -442,12 +804,11 @@ def _find_codex_project_failures(limit: int, projects: list[_CodexProject]) -> l
     ]
 
 
-def _find_codex_project_warnings(limit: int, projects: list[_CodexProject]) -> list[str]:
-    failure = int(limit * CODEX_FAILURE_SHARE)
-    warned = [project for project in projects if CODEX_DEFAULT_LIMIT_BYTES < project.project_bytes <= failure]
+def _find_codex_project_warnings(failure: int, projects: list[_ProjectSize]) -> list[str]:
+    warned = [project for project in projects if PROJECT_WARNING_BYTES < project.project_bytes <= failure]
 
     return [
-        _CODEX_WARNING.format(root=project.root, total=project.project_bytes, warning=CODEX_DEFAULT_LIMIT_BYTES)
+        _CODEX_WARNING.format(root=project.root, total=project.project_bytes, warning=PROJECT_WARNING_BYTES)
         for project in warned
     ]
 
