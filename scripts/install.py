@@ -15,8 +15,10 @@ and says why (decision 2026-12-17). Origin is followed through local clones,
 bare ones included, to the first repository whose origin is a network address
 or a bare repository with no local origin of its own, and every local origin on
 the way must be there, so a clone of a task worktree, kept or deleted, is
-judged by the real default branch. --allow-dirty is the way to install other
-files on purpose.
+judged by the real default branch. A checkout that passes is installed, and
+previewed, from a clone of its commit, so files only on disk, such as ones Git
+ignores or edits hidden from it, stay out. --allow-dirty is the way to install
+other files on purpose, from disk.
 
 With --from-upstream it installs the commit the default branch of origin
 points at, as last fetched, instead of the files here: it clones that commit
@@ -193,6 +195,8 @@ GEMINI_SOURCE_DIRECTORY = REPOSITORY_ROOT / "gemini"
 GEMINI_HOME_NAME = ".gemini"
 SETTINGS_FILE = "settings.json"
 STATUS_LINE_FILE = "statusline-command.sh"
+# The Monday vault check's instructions, which an unattended run follows, so they come only from reviewed commits.
+WEEKLY_CHECK_INSTRUCTION_FILE = "scheduled-tasks/second-brain-weekly/SKILL.md"
 CODEX_CONFIG_FILE = "config.toml"
 RULES_DIRECTORY = "rules"
 SKILLS_DIRECTORY = "skills"
@@ -257,6 +261,7 @@ RUNTIME_SCRIPTS = (
     "claude-commit.py",
     "config-sync-hook.py",
     "atomic_write.py",
+    "cache_folders.py",
     "launch_agents.py",
     "auto-install.py",
     "handed_decisions.py",
@@ -502,6 +507,7 @@ FILE_URL_PREFIX = "file://"
 URL_SCHEME_SEPARATOR = "://"
 WINDOWS_DRIVE_PATTERN = re.compile(r"^[A-Za-z]:[\\/]")
 BARE_REPOSITORY_ANSWER = "true"
+BRANCH_CHECKED_OUT_EXIT_CODE = 0
 DETACHED_HEAD_EXIT_CODE = 1
 FROM_UPSTREAM_STEP = "install.py --from-upstream --apply"
 TRY_ON_PURPOSE_STEP = (
@@ -558,6 +564,15 @@ PER_COMPUTER_SETTINGS = (
     "enabledPlugins.discord@claude-plugins-official",
     "env.KNOWLEDGE_VAULT_DIR",
     "skipDangerousModePermissionPrompt",
+)
+VAULT_FOLDER_VARIABLE = "KNOWLEDGE_VAULT_DIR"
+# Signs, under the install's home, that this computer runs the knowledge vault's weekly check: the agent and the state
+# folders scheduled-jobs.py and vault-weekly.py write, and the vault's default place.
+VAULT_COMPUTER_MARKERS = (
+    "Library/LaunchAgents/local.ai-config.vault-weekly.plist",
+    ".local/state/ai-config-jobs/vault-weekly",
+    ".local/state/vault-weekly",
+    "Desktop/project/second-brain",
 )
 ACCOUNT_SKILLS_NAME = "synced"
 CODEX_SYSTEM_SKILLS_NAME = ".system"
@@ -2525,13 +2540,23 @@ def read_repository_kind(run: Runner, folder: Path) -> RepositoryKind:
 
 def is_upstream_copy(run: Runner, repository_root: Path) -> bool:
     """A copy an install from upstream makes: a clone in a temporary folder named for it, with one commit checked out
-    on its own (clone_commit); an older installer makes it the same way, so it needs no option of its own."""
-    branch_lookup = run(["git", "-C", str(repository_root), "symbolic-ref", "--quiet", "HEAD"])
+    on its own (clone_commit); an older installer makes it the same way, so it needs no option of its own. Git failing
+    to answer there stops the run, since reading it as no copy would clone the copy again."""
+    if repository_root.resolve().parent.name.startswith(UPSTREAM_COPY_PREFIX):
+        branch_lookup = run(["git", "-C", str(repository_root), "symbolic-ref", "--quiet", "HEAD"])
 
-    return (
-        repository_root.resolve().parent.name.startswith(UPSTREAM_COPY_PREFIX)
-        and branch_lookup.returncode == DETACHED_HEAD_EXIT_CODE
-    )
+        check_branch_lookup_answered(branch_lookup, repository_root)
+        return branch_lookup.returncode == DETACHED_HEAD_EXIT_CODE
+    else:
+        return False
+
+
+def check_branch_lookup_answered(result: subprocess.CompletedProcess[str], repository_root: Path) -> None:
+    if result.returncode not in (BRANCH_CHECKED_OUT_EXIT_CODE, DETACHED_HEAD_EXIT_CODE):
+        raise InstallError(
+            EXIT_COMMAND_FAILED,
+            f"Git could not tell whether {repository_root} has a branch checked out: {describe_git_failure(result)}",
+        )
 
 
 def fetch_reviewed_branch(run: Runner, source: Path) -> None:
@@ -2596,6 +2621,7 @@ def check_at_default_branch_tip(run: Runner, repository_root: Path, source: Path
     head = read_checked_out_commit(run, repository_root)
     name, tip = read_default_branch(run, str(source))
 
+    check_recorded_default_branch(run, str(source), name)
     if head != tip:
         raise InstallError(
             EXIT_DIRTY_REPOSITORY,
@@ -2698,6 +2724,39 @@ def read_execute_bits(path: Path) -> int:
 
 def load_json(path: Path) -> dict:
     return json.loads(path.read_text(encoding="utf-8"))
+
+
+def is_present(path: Path) -> bool:
+    """False also when the system refuses this run the place, as macOS does a scheduled run for Desktop and Documents,
+    so an unreadable place is no sign; stat raises every refusal on every Python, where newer pathlib checks answer
+    False for some."""
+    try:
+        path.stat()
+        return True
+    except OSError:
+        return False
+
+
+def describe_vault_folder(value: object, setting: str) -> list[str]:
+    if not isinstance(value, str) or not value.strip():
+        return [f"{setting} is empty or not text; set it to the vault folder's full path."]
+    elif not Path(value).is_absolute():
+        return [f"{setting} is {value!r}, not a full path; write it from / without ~, since nothing expands it."]
+    else:
+        return describe_vault_folder_presence(Path(value), setting)
+
+
+def describe_vault_folder_presence(folder: Path, setting: str) -> list[str]:
+    """A folder the system refuses this run, as macOS may a scheduled run, is left unjudged rather than called missing,
+    and no error here stops the install, whose notes only inform."""
+    missing = [f"{setting} names {folder}, which is not a folder here; correct it."]
+
+    try:
+        return [] if stat.S_ISDIR(folder.stat().st_mode) else missing
+    except (FileNotFoundError, NotADirectoryError):
+        return missing
+    except OSError as error:
+        return [f"Could not check {folder}, which {setting} names, in this run: {error.strerror or error}."]
 
 
 def read_text_if_exists(path: Path) -> str | None:
@@ -3203,7 +3262,7 @@ class Installer:
         source_commit = read_head_commit(self._run, REPOSITORY_ROOT) if self._options.apply else None
 
         self._report_prerequisites()
-        self._notes.extend(self.list_instruction_file_notes())
+        self._notes.extend(self.list_check_notes())
         self._forget_installed_commit()
         self._set_commit_hooks_path()
         self._install_global_git_ignore()
@@ -3326,6 +3385,10 @@ class Installer:
         if self._which("gh") and self._run(["gh", "auth", "status"]).returncode != 0:
             self._notes.append("GitHub CLI is not signed in (`gh auth login`).")
 
+    def list_check_notes(self) -> list[str]:
+        """Notes for people that the install and --check show alike, leaving the exit code and --check=json alone."""
+        return [*self.list_instruction_file_notes(), *self._list_vault_folder_notes()]
+
     def list_instruction_file_notes(self) -> list[str]:
         """Why Claude Code here would not read AGENTS.md beside CLAUDE.md, which settings.json asks of it; this sees
         only the version and settings.json, so a new session's loaded files remain the proof."""
@@ -3348,6 +3411,25 @@ class Installer:
         if enabled is False:
             notes.append("Claude Code's AGENTS.md support is turned off in settings.json; turn it on, then check.")
         return notes
+
+    def _list_vault_folder_notes(self) -> list[str]:
+        """A vault folder setting that the knowledge-vault skill, in sessions and in the weekly check's runs,
+        cannot use, on any computer, or a computer that holds the vault or runs its weekly check without one; the signs
+        are read only when the setting is missing, so a computer whose vault is elsewhere never touches the default
+        place."""
+        settings_path = self._platform.claude_home / SETTINGS_FILE
+        settings = load_json(settings_path) if settings_path.exists() else {}
+        environment = read_mapping(settings.get(ENVIRONMENT_KEY))
+        setting = f"{ENVIRONMENT_KEY}.{VAULT_FOLDER_VARIABLE} in {settings_path}"
+
+        if VAULT_FOLDER_VARIABLE in environment:
+            return describe_vault_folder(environment[VAULT_FOLDER_VARIABLE], setting)
+        elif any(is_present(self._platform.home / marker) for marker in VAULT_COMPUTER_MARKERS):
+            return [
+                f"This computer holds the knowledge vault or runs its weekly check, but {setting} is not set; set it to the vault folder's full path."
+            ]
+        else:
+            return []
 
     def _set_commit_hooks_path(self) -> None:
         if self._checkout is not None:
@@ -3560,6 +3642,11 @@ class Installer:
                 claude_home,
             )
         self._sync_file(REPOSITORY_ROOT / STATUS_LINE_FILE, claude_home / STATUS_LINE_FILE, claude_home)
+        self._sync_file(
+            REPOSITORY_ROOT / WEEKLY_CHECK_INSTRUCTION_FILE,
+            claude_home / WEEKLY_CHECK_INSTRUCTION_FILE,
+            claude_home,
+        )
         for mod in self._mods:
             self._sync_directory(
                 REPOSITORY_ROOT / MODS_DIRECTORY / mod.name,
@@ -4235,7 +4322,6 @@ def run_from_upstream(
 
     check_recorded_default_branch(run, repository, name)
     commit = read_merged_commit(run, repository, options.revision, name, tip) if options.revision else tip
-    checkout = None if options.leave_checkout else find_working_checkout(options, platform_paths, repository_root)
 
     print(
         f"Installing {name} at {shorten_commit(commit)} from a temporary clone; work in {repository_root} that is not pushed stays out.",
@@ -4247,10 +4333,26 @@ def run_from_upstream(
             f"A scheduled install, where one is on (auto-install.py status), installs {name} again at its next run; `auto-install.py disable` stops it.",
         )
     sys.stdout.flush()
+    with hold_install_lock(platform_paths.home, options.apply) as lock_descriptor:
+        return run_commit_copy(repository_root, source, platform_paths, options, run, execute, commit, lock_descriptor)
+
+
+def run_commit_copy(
+    repository_root: Path,
+    source: Path,
+    platform_paths: Platform,
+    options: Options,
+    run: Runner,
+    execute: Executor,
+    commit: str,
+    lock_descriptor: int | None,
+) -> int:
+    """The working checkout and the installed record as the run that clones sees them, so the copy keeps both; a dry
+    run passes no record, so it forgets no installed commit."""
+    checkout = None if options.leave_checkout else find_working_checkout(options, platform_paths, repository_root)
     record = find_installed_record(platform_paths.home) if options.apply else None
 
-    with hold_install_lock(platform_paths.home, options.apply) as lock_descriptor:
-        return run_copy(run, execute, source, commit, make_copy_arguments(options, checkout), lock_descriptor, record)
+    return run_copy(run, execute, source, commit, make_copy_arguments(options, checkout), lock_descriptor, record)
 
 
 def find_working_checkout(options: Options, platform_paths: Platform, repository_root: Path) -> Path:
@@ -4279,25 +4381,66 @@ def run_copy(
 
 
 def run_install(platform_paths: Platform, options: Options) -> int:
-    with hold_install_lock(platform_paths.home, options.apply):
+    """Every check ends before a clone, so a stop leaves the installed record as it was."""
+    with hold_install_lock(platform_paths.home, options.apply) as lock_descriptor:
         check_registered_entries(REPOSITORY_ROOT)
-        if options.apply and not options.allow_dirty:
-            source = find_source_repository(run_command, REPOSITORY_ROOT)
-            is_copy = is_upstream_copy(run_command, REPOSITORY_ROOT)
+        if options.allow_dirty:
+            check_hook_commands(platform_paths, shutil.which)
+            return install_here(platform_paths, options)
+        else:
+            return install_checked_source(platform_paths, options, lock_descriptor)
 
-            if not is_copy:
-                fetch_reviewed_branch(run_command, source)
-            check_reviewed_source(run_command, REPOSITORY_ROOT, source, is_copy)
-        elif not options.allow_dirty:
-            run_command(["git", "-C", str(REPOSITORY_ROOT), "fetch", "--quiet"])
-            check_repository_clean(run_command, REPOSITORY_ROOT)
-            check_repository_up_to_date(run_command, REPOSITORY_ROOT)
-        check_hook_commands(platform_paths, shutil.which)
-        installer = Installer(platform_paths, options, run_command, shutil.which)
-        installer.install()
-        installer.print_summary()
-        installer.check_conflicts()
+
+def install_checked_source(platform_paths: Platform, options: Options, lock_descriptor: int | None) -> int:
+    is_copy = is_upstream_copy(run_command, REPOSITORY_ROOT)
+
+    check_install_source(options, is_copy)
+    check_hook_commands(platform_paths, shutil.which)
+    if is_copy:
+        return install_here(platform_paths, options)
+    else:
+        return install_from_commit_copy(platform_paths, options, lock_descriptor)
+
+
+def check_install_source(options: Options, is_copy: bool) -> None:
+    if options.apply:
+        source = find_source_repository(run_command, REPOSITORY_ROOT)
+
+        if not is_copy:
+            fetch_reviewed_branch(run_command, source)
+        check_reviewed_source(run_command, REPOSITORY_ROOT, source, is_copy)
+    else:
+        run_command(["git", "-C", str(REPOSITORY_ROOT), "fetch", "--quiet"])
+        check_repository_clean(run_command, REPOSITORY_ROOT)
+        check_repository_up_to_date(run_command, REPOSITORY_ROOT)
+
+
+def install_here(platform_paths: Platform, options: Options) -> int:
+    installer = Installer(platform_paths, options, run_command, shutil.which)
+
+    installer.install()
+    installer.print_summary()
+    installer.check_conflicts()
     return 0
+
+
+def install_from_commit_copy(platform_paths: Platform, options: Options, lock_descriptor: int | None) -> int:
+    """Files only on disk, such as ones Git ignores or edits hidden from Git, never reach the computer: the commit the
+    checks passed is installed from a clone, as an install from upstream does, and a dry run shows that same commit."""
+    commit = read_checked_out_commit(run_command, REPOSITORY_ROOT)
+
+    print(f"Reading {shorten_commit(commit)} from a temporary clone, so files that are only on disk stay out.")
+    sys.stdout.flush()
+    return run_commit_copy(
+        repository_root=REPOSITORY_ROOT,
+        source=REPOSITORY_ROOT,
+        platform_paths=platform_paths,
+        options=options,
+        run=run_command,
+        execute=execute_command,
+        commit=commit,
+        lock_descriptor=lock_descriptor,
+    )
 
 
 def run_codex_hook_removal(platform_paths: Platform, options: Options) -> int:
@@ -5058,7 +5201,7 @@ def check_here(platform_paths: Platform, options: Options, move: CheckoutMove | 
     else:
         print_checkout_move(move)
         print_check_report(group_differences(differences))
-        print_check_notes(installer.list_instruction_file_notes())
+        print_check_notes(installer.list_check_notes())
         print_hook_coverage([(summary, []) for summary, _ in installer.list_hook_coverage()])
     return EXIT_DIFFERENCES_FOUND if differences else 0
 

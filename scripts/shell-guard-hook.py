@@ -94,7 +94,13 @@ from pathlib import Path
 from typing import Any
 
 from command_calls import add_inner_calls
-from command_reading import hands_codex_over, is_codex_run_start, is_variable_change
+from command_reading import (
+    hands_codex_over,
+    is_codex_run_start,
+    is_variable_change,
+    may_trust_gh_help,
+    moves_gh_repository,
+)
 from commit_arguments import CommitArguments, CommitArgumentsError, parse_commit_arguments
 from folder_owner import find_linked_worktree
 from hook_failure import (
@@ -169,8 +175,10 @@ from shell_command import (
     join_directory,
     list_gh_command_readings,
     list_git_config_changes,
+    listens_to_own_repository,
     parse_git_command,
     read_gh_alias,
+    writes_other_repository,
 )
 from tool_calls import SHELL_TOOLS, read_call_folder
 from workflow_policy import (
@@ -968,19 +976,36 @@ def is_push_route_setting(name: str) -> bool:
 
 
 def find_github_write_reasons(command: str, calls: list[CommandCall]) -> list[str]:
-    """The merge check already refuses or asks before a merge, so a merge is not asked about twice; a re-run the
-    workflow judge allows passes, since the user decided a re-run that cannot deploy needs no question (2026-12-01)."""
+    """The gh writes of the line that ask, as `is_asked_github_write` judges each."""
     moves_settings = moves_gh_settings(calls)
+    moves_repository = moves_gh_repository(calls)
     reruns = {id(item.call): item.judgment for item in judge_rerun_calls(command, calls, os.environ)}
     writing = [
         call
         for call in calls
-        if is_github_write(call, moves_settings)
-        and not is_pull_request_merge(call)
-        and not is_allowed_rerun(reruns.get(id(call)), moves_settings)
+        if is_asked_github_write(call, calls, moves_settings, moves_repository, reruns.get(id(call)))
     ]
 
     return [describe_github_write(call, reruns.get(id(call))) for call in writing]
+
+
+def is_asked_github_write(
+    call: CommandCall,
+    calls: list[CommandCall],
+    moves_settings: bool,
+    moves_repository: bool,
+    judgment: RerunJudgment | None,
+) -> bool:
+    """A gh write outside the pull-request flow, or one of its writes that names another owner's repository (decision
+    2026-12-06: `남의 저장소는 그대로 묻음`). The merge check already refuses or asks before a merge, so a merge is not
+    asked about twice; a re-run the workflow judge allows passes, since the user decided a re-run that cannot deploy
+    needs no question (2026-12-01)."""
+    trusts_line = may_trust_gh_help(call, calls) and not moves_settings
+    writes = is_github_write(call, moves_settings, trusts_line) or writes_other_repository(
+        call, os.environ, moves_repository
+    )
+
+    return writes and not is_pull_request_merge(call) and not is_allowed_rerun(judgment, moves_settings)
 
 
 def is_allowed_rerun(judgment: RerunJudgment | None, moves_settings: bool) -> bool:
@@ -1011,16 +1036,18 @@ def is_gh_settings_file(path: str) -> bool:
     return name in GH_CONFIG_FILE_NAMES and os.path.basename(folder) == GH_CONFIG_FOLDER_NAME
 
 
-def is_github_write(call: CommandCall, moves_settings: bool) -> bool:
+def is_github_write(call: CommandCall, moves_settings: bool, trusts_line: bool) -> bool:
     """A gh call that changes a repository on GitHub directly, or may: see `reads_github_write`. Each way gh may
-    read its command words counts."""
+    read its command words counts; help counts as reading, an unknown word's too, and listening to the user's own pull
+    request passes, where the line lets gh's lookup and settings be read first (`trusts_line`, `may_trust_gh_help`)."""
     is_gh = bool(call.argv) and os.path.basename(call.argv[0]) == GH_PROGRAM
-    readings = list_gh_command_readings(call.argv) if is_gh and not is_gh_help_call(call) else []
+    is_help = is_gh_help_call(call, trusts_line)
+    readings = list_gh_command_readings(call.argv) if is_gh and not is_help else []
 
-    return any(reads_github_write(call, reading, moves_settings) for reading in readings)
+    return any(reads_github_write(call, reading, moves_settings, trusts_line) for reading in readings)
 
 
-def reads_github_write(call: CommandCall, reading: list[int], moves_settings: bool) -> bool:
+def reads_github_write(call: CommandCall, reading: list[int], moves_settings: bool, trusts_line: bool) -> bool:
     """A writing API request, one of gh's own commands outside the list known to only read or to write what the
     pull-request flow writes, a command word known only when it runs, or a word that is neither gh's own command nor
     an alias gh is known to have, such as an extension. The merge check judges `gh pr merge` itself."""
@@ -1033,7 +1060,11 @@ def reads_github_write(call: CommandCall, reading: list[int], moves_settings: bo
     if is_api:
         return hides_command or is_writing_api_call(call, call.argv[reading[0] + 1 :])
     else:
-        return hides_command or (is_own_command and not is_allowed_gh_command(words)) or is_unknown
+        return hides_command or (is_own_command and not is_allowed_own_command(call, words, trusts_line)) or is_unknown
+
+
+def is_allowed_own_command(call: CommandCall, words: list[str], trusts_line: bool) -> bool:
+    return is_allowed_gh_command(words) or (trusts_line and listens_to_own_repository(call, os.environ))
 
 
 def is_allowed_gh_command(words: list[str]) -> bool:

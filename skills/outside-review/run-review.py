@@ -67,8 +67,6 @@ OPEN_WHEN_NEEDED_HEADING = re.compile(r"^\s*#{1,6}\s+\W*(open when needed\b|ì—´ì
 MARKDOWN_HEADING = re.compile(r"^\s*(#{1,6})\s+\S")
 LARGE_BRIEF_LINE = re.compile(r"^Large brief:[ \t]*(?!<reason>)\S", re.MULTILINE)
 CODE_FENCE = re.compile(r"^\s*(```|~~~)")
-LINE_REFERENCE = re.compile(r"(#L\d+(-L?\d+)?|(:\d+(-\d+)?)+)$")
-FILE_URL_START = "file:"
 STOPPED_OUTPUT_WAIT_SECONDS = 30
 GEMINI_REVIEWER = "gemini"
 CODEX_REVIEWER = "codex"
@@ -349,8 +347,10 @@ def _run_gemini_review_in_slot(brief: Path, brief_text: str, root: Path, slot: g
     gemini.check_argument_size(prompt, "brief")
     gemini.check_reviewer_agent(Path.home())
     gemini.check_limits(gemini.read_limits(), len(slot.others))
-    scanned = [root, folder, *gemini.list_brief_folders(brief_text)]
-    settings = gemini.build_settings(gemini.list_denied_paths(scanned))
+    reviewed = [root, folder, *gemini.list_brief_folders(brief_text)]
+    scanned = [*reviewed, *gemini.list_cut_path_folders(brief_text)]
+    used = [str(root), str(folder), *gemini.list_brief_paths(brief_text)]
+    settings = gemini.build_settings(gemini.list_denied_paths(scanned, used), reviewed)
     command = gemini.build_command(prompt, [root.resolve(), folder.resolve()], settings, model)
 
     gemini.check_argument_size(settings, "list of refused paths")
@@ -538,12 +538,7 @@ def list_read_first_paths(brief_text: str) -> tuple[set[str], bool]:
     """The local files under the 'Read first' heading, or in the whole brief when it has none, each once whatever line
     range or link form names it, and whether the heading was there."""
     lines, has_heading = _find_read_first_lines(brief_text.splitlines())
-    paths = {
-        path
-        for line in lines
-        for match in gemini.ABSOLUTE_PATH.finditer(line)
-        if (path := _find_local_path(line, match))
-    }
+    paths = {path for named in gemini.list_named_paths("\n".join(lines)) if (path := _find_local_path(named))}
 
     return paths, has_heading
 
@@ -584,14 +579,11 @@ def _is_part_end(line: str, level: int) -> bool:
     return bool(OPEN_WHEN_NEEDED_HEADING.match(line)) or (heading is not None and len(heading.group(1)) <= level)
 
 
-def _find_local_path(line: str, match: re.Match[str]) -> str:
-    """The matched path without its line range, or nothing for a web address's '//host/...' or a one-part name such as
-    a slash command; a file URL counts as its file."""
-    raw = match.group(1)
-    is_web_address = raw.startswith("//") and not line[: match.start()].lower().endswith(FILE_URL_START)
-    path = "/" + LINE_REFERENCE.sub("", raw.rstrip(gemini.PATH_TRAILING_MARKS)).lstrip("/")
+def _find_local_path(named: str) -> str:
+    """The named path without its line range, or nothing for a one-part name such as a slash command."""
+    path = gemini.LINE_REFERENCE.sub("", named)
 
-    if is_web_address or "/" not in path[1:]:
+    if "/" not in path[1:]:
         return ""
     else:
         return path

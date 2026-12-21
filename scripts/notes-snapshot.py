@@ -23,6 +23,8 @@ from collections.abc import Generator, Iterator
 from datetime import date, datetime
 from pathlib import Path
 
+from cache_folders import is_tagged_cache
+
 _HOME = Path(os.environ.get("NOTES_SNAPSHOT_HOME", Path.home()))
 _SNAPSHOT_DIRECTORY = Path(os.environ.get("NOTES_SNAPSHOT_DIR", _HOME / "backups/notes-snapshots"))
 _BULLETIN_FILE = Path(
@@ -33,6 +35,7 @@ _BULLETIN_FILE = Path(
 _NOTES_FOLDER = Path("Documents/session-notes")
 _BULLETIN_FOLDER = Path("Library/Application Support/Claude/side-session-notes")
 _MEMORY_PATTERN = ".claude/projects/*/memory"
+_PYTHON_CACHE_FOLDER = "__pycache__"
 _KEEP_COUNT = 30
 _SNAPSHOT_PREFIX = "notes-"
 _SNAPSHOT_SUFFIX = ".tar.gz"
@@ -92,10 +95,11 @@ def _make_snapshot() -> Path:
 
 
 def _list_sources() -> list[Path]:
-    """The notes must be there and hold something: an empty copy would push a good one out of the 30 kept."""
+    """The notes must be there and hold a note outside the caches: a copy without one would push a good one out of the
+    30 kept."""
     notes = _HOME / _NOTES_FOLDER
 
-    if notes.is_dir() and any(notes.iterdir()):
+    if notes.is_dir() and any(path.is_file() for path in _iterate_files([notes])):
         others = [_HOME / _BULLETIN_FOLDER, *sorted(_HOME.glob(_MEMORY_PATTERN))]
 
         return [notes, *(path for path in others if path.is_dir())]
@@ -112,13 +116,19 @@ def _write_archive(partial: Path, sources: list[Path]) -> None:
 
 
 def _iterate_files(sources: list[Path]) -> Iterator[Path]:
-    """Each folder and file under the sources, links as links; sessions keep writing while this reads."""
+    """Each folder and file under the sources, links as links, leaving out the caches below them that tools make again;
+    sessions keep writing while this reads."""
     for source in sources:
         yield source
         for folder, folder_names, file_names in os.walk(source):
-            folder_names.sort()
+            folder_names[:] = sorted(name for name in folder_names if not _is_cache_folder(Path(folder) / name))
             for name in [*folder_names, *sorted(file_names)]:
                 yield Path(folder) / name
+
+
+def _is_cache_folder(folder: Path) -> bool:
+    """A link is copied as a link, whatever its name or target."""
+    return (folder.name == _PYTHON_CACHE_FOLDER and not folder.is_symlink()) or is_tagged_cache(folder)
 
 
 def _add_file(archive: tarfile.TarFile, path: Path) -> None:

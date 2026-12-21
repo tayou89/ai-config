@@ -37,6 +37,19 @@ SHORTENING_ENGLISH_COLUMNS = (_REQUIREMENT, _SURVIVING_TEXT, "place and reading 
 SHORTENING_MARKER = "<!-- shortening-rows {source} {count} -->"
 APP_NOTES_PATH = Path("Library") / "Application Support" / "Claude" / "side-session-notes"
 PROJECT_NOTES_PATH = Path("Documents") / "session-notes"
+CLAUDE_CONFIG_VARIABLE = "CLAUDE_CONFIG_DIR"
+_CLAUDE_FOLDER_NAME = ".claude"
+_CLAUDE_PROJECTS_NAME = "projects"
+_MEMORY_INDEX_NAME = "MEMORY.md"
+_MEMORY_INDEX_DEPTH = 3
+_MEMORY_FOLDER_NAME = "memory"
+_MEMORY_INDEX_CHECK = "memory-index"
+# Half of what Claude Code loads of a memory index, its first 200 lines or 25 KB (Claude Code docs "Manage
+# Claude's memory", read 2026-12-17), since the whole index rides along in every session of its project.
+_MEMORY_INDEX_BYTE_BUDGET = 12 * 1024
+_MEMORY_INDEX_LINE_BUDGET = 100
+_MEMORY_INDEX_LOADED_BYTES = 25_000
+_MEMORY_INDEX_LOADED_LINES = 200
 _NOTES_DIRECTORY_NAME = APP_NOTES_PATH.name
 _PROJECT_NOTES_PARTS = PROJECT_NOTES_PATH.parts
 _SESSION_FOLDER_PREFIX = "local_"
@@ -155,6 +168,49 @@ def is_app_session_folder_file(path: str, home: Path | None = None) -> bool:
         return False
     else:
         return len(relative_parts) > 1 and relative_parts[0].startswith(_SESSION_FOLDER_PREFIX)
+
+
+def is_memory_index(path: str, claude_folder: Path | None = None) -> bool:
+    """Whether a path is a Claude project's memory index, `<Claude folder>/projects/<project>/memory/MEMORY.md`.
+
+    The Claude folder is CLAUDE_CONFIG_DIR when it is set, as in Claude Code, and `~/.claude` otherwise.
+    """
+    root = Path(os.path.normpath((claude_folder or _find_claude_folder()) / _CLAUDE_PROJECTS_NAME))
+    candidate = Path(os.path.normpath(os.path.expanduser(path)))
+
+    try:
+        relative_parts = candidate.relative_to(root).parts
+    except ValueError:
+        return False
+    else:
+        is_index_name = relative_parts[1:] == (_MEMORY_FOLDER_NAME, _MEMORY_INDEX_NAME)
+
+        return len(relative_parts) == _MEMORY_INDEX_DEPTH and is_index_name
+
+
+def check_memory_index(text: str) -> list[Finding]:
+    size = len(text.encode(_ENCODING))
+    line_count = len(text.splitlines())
+    is_cut = size > _MEMORY_INDEX_LOADED_BYTES or line_count > _MEMORY_INDEX_LOADED_LINES
+    cut = (
+        f" Claude Code loads only its first {_MEMORY_INDEX_LOADED_LINES} lines or {_MEMORY_INDEX_LOADED_BYTES:,} bytes, so the rest is not loaded."
+        if is_cut
+        else ""
+    )
+
+    if size > _MEMORY_INDEX_BYTE_BUDGET or line_count > _MEMORY_INDEX_LINE_BUDGET:
+        detail = f"the memory index is {size:,} bytes and {line_count} lines, over its budget of {_MEMORY_INDEX_BYTE_BUDGET:,} bytes or {_MEMORY_INDEX_LINE_BUDGET} lines; pointers to finished work can move to an archive memory file.{cut}"
+
+        return [Finding(_MEMORY_INDEX_CHECK, detail)]
+    else:
+        return []
+
+
+def _find_claude_folder() -> Path:
+    if os.environ.get(CLAUDE_CONFIG_VARIABLE):
+        return Path(os.environ[CLAUDE_CONFIG_VARIABLE])
+    else:
+        return Path.home() / _CLAUDE_FOLDER_NAME
 
 
 def _is_inside_app_notes(parts: tuple[str, ...]) -> bool:
@@ -474,7 +530,8 @@ def main(arguments: list[str]) -> int:
 def _check_file(path: Path) -> bool:
     """Print one file's findings; True when it has some or cannot be read."""
     try:
-        findings = check_report(path.read_text(encoding=_ENCODING))
+        text = path.read_text(encoding=_ENCODING)
+        findings = check_memory_index(text) if is_memory_index(os.path.abspath(path)) else check_report(text)
 
         print(format_findings(path.name, findings) if findings else f"{path.name}: no findings")
         return bool(findings)

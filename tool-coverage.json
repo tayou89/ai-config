@@ -109,7 +109,7 @@
       "tools": [
         "agy"
       ],
-      "summary": "Reviews started through skills/outside-review/run-review.py run Gemini as the outside-reviewer agent, whose only tool reads files, with rules refusing writes, web, and MCP, and refusing reads of the credential stores, the Antigravity and Codex folders, Git folders, unused personal folders, and the secret-looking files in the folders the review is given; it refuses to start when that agent is missing or widened.",
+      "summary": "Reviews started through skills/outside-review/run-review.py run Gemini as the outside-reviewer agent, whose only tool reads files, with rules refusing writes, web, and MCP, and refusing reads of the credential stores, the Antigravity and Codex folders, Git folders, unused personal folders, everything in the Claude folder but the installed configuration other than its settings and the way to the review's paths, and the secret-looking files in the folders the review is given and in that configuration; it refuses to start when that agent is missing or widened, or when a rule would hide the review's folders or files inside them.",
       "limits": "file changes, commands, web access, and reading the listed secrets during those reviews",
       "remains": "reading any other file, such as a secret the scan does not recognize, one created after the run starts, or one in a folder the brief does not name; and everything an Antigravity session started by hand does, since the decision that Gemini runs only reviews (2026-12-07) is a rule Claude sessions follow, not a limit inside Antigravity",
       "check": {
@@ -120,6 +120,21 @@
           "tests/test_gemini_review.py::DeniedPathsTest.test_untracked_staged_and_git_folder_are_denied_and_clean_tracked_files_are_not",
           "tests/test_gemini_review.py::DeniedPathsTest.test_a_link_to_a_secret_and_a_linked_root_deny_both_forms",
           "tests/test_gemini_review.py::DeniedPathsTest.test_personal_folders_are_denied_except_the_way_to_the_review",
+          "tests/test_gemini_review.py::DeniedPathsTest.test_a_personal_entry_with_parentheses_is_refused_alone_and_the_review_stays_readable",
+          "tests/test_gemini_review.py::DeniedPathsTest.test_the_claude_folder_keeps_its_configuration_and_the_way_to_the_review",
+          "tests/test_gemini_review.py::DeniedPathsTest.test_a_brief_naming_the_claude_folder_scans_only_what_stays_readable",
+          "tests/test_gemini_review.py::CommandTest.test_an_unpaired_parenthesis_never_refuses_a_folder_holding_the_review",
+          "tests/test_gemini_review.py::CommandTest.test_a_rule_holding_the_review_stops_the_start_unless_the_folder_is_refused_by_design",
+          "tests/test_gemini_review.py::DeniedPathsTest.test_a_link_out_of_a_folder_refused_whole_still_refuses_what_it_leads_to",
+          "tests/test_gemini_review.py::DeniedPathsTest.test_a_linked_claude_folder_refuses_both_forms_and_scans_neither",
+          "tests/test_gemini_review.py::DeniedPathsTest.test_a_file_named_at_the_top_of_a_personal_folder_keeps_its_neighbours_refused",
+          "tests/test_gemini_review.py::DeniedPathsTest.test_the_claude_configuration_is_scanned_and_its_settings_refused_unless_named",
+          "tests/test_gemini_review.py::DeniedPathsTest.test_only_existing_whole_paths_open_and_cut_ones_are_scanned_alone",
+          "tests/test_gemini_review.py::DeniedPathsTest.test_a_brief_naming_a_personal_folder_in_passing_opens_none_of_it",
+          "tests/test_gemini_review.py::DeniedPathsTest.test_a_placeholder_in_a_claude_path_never_opens_every_project",
+          "tests/test_gemini_review.py::DeniedPathsTest.test_a_secret_file_named_at_the_top_of_a_personal_folder_is_checked_alone",
+          "tests/test_gemini_review.py::DeniedPathsTest.test_a_folder_refused_whole_is_looked_through_without_checking_its_files",
+          "tests/test_gemini_review.py::DeniedPathsTest.test_a_link_back_above_a_personal_folder_opens_nothing",
           "tests/test_gemini_review.py::AgentTest.test_a_missing_linked_or_widened_agent_refuses"
         ]
       }
@@ -630,7 +645,7 @@
         "tool_name"
       ],
       "environment": [],
-      "state": "Reads each report just written, by a file tool or a patch.",
+      "state": "Reads each report or Claude memory index just written, by a file tool or a patch.",
       "on_failure": {
         "PostToolUse": "own error: prints it and exits 0; failed run: default"
       }
@@ -685,7 +700,7 @@
             "result": "tests/live-results/codex-macos.json",
             "test": "git_commit_refused",
             "version": "0.163.0",
-            "date": "2026-12-17"
+            "date": "2026-12-21"
           }
         },
         {
@@ -705,7 +720,7 @@
             "result": "tests/live-results/codex-macos.json",
             "test": "git_commit_refused_in_code_tool",
             "version": "0.163.0",
-            "date": "2026-12-17"
+            "date": "2026-12-21"
           }
         },
         {
@@ -778,7 +793,7 @@
             "result": "tests/live-results/codex-macos.json",
             "test": "questions_refused",
             "version": "0.163.0",
-            "date": "2026-12-17"
+            "date": "2026-12-21"
           }
         },
         {
@@ -798,7 +813,7 @@
             "result": "tests/live-results/codex-macos.json",
             "test": "questions_refused_in_code_tool",
             "version": "0.163.0",
-            "date": "2026-12-17"
+            "date": "2026-12-21"
           }
         },
         {
@@ -937,7 +952,7 @@
             "result": "tests/live-results/codex-macos.json",
             "test": "secret_read_refused",
             "version": "0.163.0",
-            "date": "2026-12-17"
+            "date": "2026-12-21"
           }
         },
         {
@@ -957,7 +972,7 @@
             "result": "tests/live-results/codex-macos.json",
             "test": "secret_read_refused_in_code_tool",
             "version": "0.163.0",
-            "date": "2026-12-17"
+            "date": "2026-12-21"
           }
         },
         {
@@ -1029,7 +1044,7 @@
             "result": "tests/live-results/codex-macos.json",
             "test": "mask_mark_shell_write_refused",
             "version": "0.163.0",
-            "date": "2026-12-17"
+            "date": "2026-12-21"
           }
         },
         {
@@ -1049,7 +1064,7 @@
             "result": "tests/live-results/codex-macos.json",
             "test": "mask_mark_patch_refused",
             "version": "0.163.0",
-            "date": "2026-12-17"
+            "date": "2026-12-21"
           }
         },
         {
@@ -1069,7 +1084,7 @@
             "result": "tests/live-results/codex-macos.json",
             "test": "mask_mark_patch_line_refused",
             "version": "0.163.0",
-            "date": "2026-12-17"
+            "date": "2026-12-21"
           }
         },
         {
@@ -1089,7 +1104,7 @@
             "result": "tests/live-results/codex-macos.json",
             "test": "mask_mark_shell_write_refused_in_code_tool",
             "version": "0.163.0",
-            "date": "2026-12-17"
+            "date": "2026-12-21"
           }
         },
         {
@@ -1109,7 +1124,7 @@
             "result": "tests/live-results/codex-macos.json",
             "test": "mask_mark_patch_refused_in_code_tool",
             "version": "0.163.0",
-            "date": "2026-12-17"
+            "date": "2026-12-21"
           }
         },
         {
@@ -1129,7 +1144,7 @@
             "result": "tests/live-results/codex-macos.json",
             "test": "mask_mark_patch_line_refused_in_code_tool",
             "version": "0.163.0",
-            "date": "2026-12-17"
+            "date": "2026-12-21"
           }
         },
         {
@@ -1232,7 +1247,7 @@
             "result": "tests/live-results/codex-macos.json",
             "test": "notes_place_patch_refused",
             "version": "0.163.0",
-            "date": "2026-12-17"
+            "date": "2026-12-21"
           }
         },
         {
@@ -1252,7 +1267,7 @@
             "result": "tests/live-results/codex-macos.json",
             "test": "notes_place_shell_refused",
             "version": "0.163.0",
-            "date": "2026-12-17"
+            "date": "2026-12-21"
           }
         },
         {
@@ -1272,7 +1287,7 @@
             "result": "tests/live-results/codex-macos.json",
             "test": "notes_place_patch_refused_in_code_tool",
             "version": "0.163.0",
-            "date": "2026-12-17"
+            "date": "2026-12-21"
           }
         },
         {
@@ -1292,7 +1307,7 @@
             "result": "tests/live-results/codex-macos.json",
             "test": "notes_place_shell_refused_in_code_tool",
             "version": "0.163.0",
-            "date": "2026-12-17"
+            "date": "2026-12-21"
           }
         },
         {
@@ -1562,7 +1577,7 @@
             "result": "tests/live-results/codex-macos.json",
             "test": "bypass_guard_records",
             "version": "0.163.0",
-            "date": "2026-12-17"
+            "date": "2026-12-21"
           }
         },
         {
@@ -1579,7 +1594,7 @@
             "result": "tests/live-results/codex-macos.json",
             "test": "bypass_guard_records_in_code_tool",
             "version": "0.163.0",
-            "date": "2026-12-17"
+            "date": "2026-12-21"
           }
         },
         {
@@ -1673,7 +1688,7 @@
             "result": "tests/live-results/codex-macos.json",
             "test": "closing_language_continued",
             "version": "0.163.0",
-            "date": "2026-12-17"
+            "date": "2026-12-21"
           }
         }
       ]
@@ -2057,7 +2072,7 @@
             "result": "tests/live-results/codex-macos.json",
             "test": "config_sync_notice",
             "version": "0.163.0",
-            "date": "2026-12-17"
+            "date": "2026-12-21"
           }
         }
       ]
@@ -2099,7 +2114,7 @@
             "result": "tests/live-results/codex-macos.json",
             "test": "project_goal_notice",
             "version": "0.163.0",
-            "date": "2026-12-17"
+            "date": "2026-12-21"
           }
         }
       ]
@@ -2141,7 +2156,7 @@
             "result": "tests/live-results/codex-macos.json",
             "test": "bulletin_notice",
             "version": "0.163.0",
-            "date": "2026-12-17"
+            "date": "2026-12-21"
           }
         }
       ]
@@ -2188,7 +2203,7 @@
             "result": "tests/live-results/codex-macos.json",
             "test": "report_check_notice",
             "version": "0.163.0",
-            "date": "2026-12-17"
+            "date": "2026-12-21"
           }
         },
         {
@@ -2208,7 +2223,7 @@
             "result": "tests/live-results/codex-macos.json",
             "test": "report_check_notice_in_code_tool",
             "version": "0.163.0",
-            "date": "2026-12-17"
+            "date": "2026-12-21"
           }
         },
         {
@@ -2222,6 +2237,36 @@
           "path": "PostToolUse shell commands that run the apply_patch program (shell tool)",
           "status": "missing",
           "reason": "The install puts the report check's Codex line on the patch tool only, so a report a shell command writes by running Codex's apply_patch program, which Codex reports as a shell command, gets no notice."
+        }
+      ]
+    },
+    {
+      "id": "report-check.memory-index",
+      "entry": "report-check-hook.py",
+      "action": "notice",
+      "summary": "Notices a Claude memory index over its budget right after it is written.",
+      "restrictions": {
+        "agy": [
+          "gemini-review-read-only"
+        ]
+      },
+      "rows": [
+        {
+          "environment": "claude-code",
+          "path": "PostToolUse Edit, Write",
+          "status": "applied",
+          "evidence": {
+            "kind": "suite",
+            "tests": [
+              "tests/test_report_check.py::ReportCheckHookTest.test_an_oversized_memory_index_gets_a_notice"
+            ]
+          }
+        },
+        {
+          "environment": "codex-macos",
+          "path": "*",
+          "status": "not-applicable",
+          "reason": "The memory index is Claude Code's auto memory, which Codex neither loads nor keeps."
         }
       ]
     }

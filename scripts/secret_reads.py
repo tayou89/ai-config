@@ -17,7 +17,7 @@ import glob
 import os
 import re
 from collections.abc import Sequence
-from dataclasses import replace
+from dataclasses import dataclass, replace
 from enum import Enum
 from pathlib import Path
 from urllib.parse import unquote, urlparse
@@ -36,11 +36,12 @@ from command_reading import (
     is_unplaced_path,
     join_cwd,
     join_folder,
+    list_code_strings,
     list_operands,
     names_action,
-    read_inline_code,
     read_program,
 )
+from remote_hosts import SSH_PROGRAM
 from secret_files import (
     is_secret_variable_name,
     names_secret_variable,
@@ -67,12 +68,16 @@ from secret_text import (
 )
 from shell_command import (
     FIND_EXEC_ACTIONS,
+    FIND_EXEC_TERMINATORS,
+    LONG_OPTION_PREFIX,
     LOOP_KEYWORDS,
+    OPTION_END,
     OPTION_PREFIX,
     CommandCall,
     find_script_index,
     is_gh_help_call,
     parse_git_command,
+    split_ssh_command,
 )
 from skill_gate_records import get_config_directory
 
@@ -107,6 +112,39 @@ _CONTENT_FREE_PROGRAMS = frozenset(
     }
 )
 _NAME_ONLY_GIT_ACTIONS = frozenset({"check-ignore", "ls-files", "status", "rm"})
+_INPUT_ONLY_PROGRAMS = frozenset({"cd", "pwd", "cut", "tr", "head", "tail", "uniq"})
+_NON_SHOWING_SHELL_WORDS = frozenset(
+    {
+        "case",
+        "local",
+        "typeset",
+        "declare",
+        "integer",
+        "float",
+        "readonly",
+        "export",
+        "return",
+        "exit",
+        "break",
+        "continue",
+        "shift",
+        "unset",
+        "getopts",
+        "true",
+        "false",
+        ":",
+    }
+)
+_TREE_PROGRAM = "tree"
+_TREE_CONTENT_OPTIONS = ("--fromfile", "--fromtabfile", "--hintro", "--houtro", "--infofile", "--info", "--gitfile")
+_NAME_LIST_LONG_OPTIONS = {
+    "du": ("--files0-from",),
+    "wc": ("--files0-from",),
+    "file": ("--files-from", "--magic-file"),
+}
+_NAME_LIST_LETTERS = {"file": frozenset("fm")}
+_FIND_NAME_LIST_OPTION = "-files0-from"
+_NO_MATCH_PATTERN = r"(?!)"
 _FIND_PATTERN_TESTS = frozenset(
     {"-name", "-iname", "-path", "-ipath", "-wholename", "-iwholename", "-regex", "-iregex"}
 )
@@ -190,16 +228,381 @@ _TAR_PRINT_OPTION = "--to-stdout"
 _IN_PLACE_LETTER = "i"
 _IN_PLACE_OPTION = "--in-place"
 _OUTPUT_DEVICES = ("/dev/stdout", "/dev/stderr", "/dev/tty", "/dev/fd/1", "/dev/fd/2")
-_PATTERN_FIRST_PROGRAMS = frozenset(
-    {"grep", "egrep", "fgrep", "rg", "ag", "ugrep", "jq", "awk", "gawk", "sed", "gsed", "perl"}
-)
-_PATTERN_OPTIONS = frozenset({"-e", "-f", "--regexp", "--file", "--from-file"})
+_GREP_FAMILY = ("grep", "egrep", "fgrep", "ggrep")
+_PATTERN_FIRST_PROGRAMS = frozenset({*_GREP_FAMILY, "rg", "ag", "ugrep", "jq", "awk", "gawk", "sed", "gsed", "perl"})
 _SEARCH_TEXT_OPTIONS = frozenset({"-e", "--regexp"})
 _TEXT_VALUE_OPTIONS = {
-    **dict.fromkeys(("grep", "egrep", "fgrep", "rg", "ag", "ugrep"), _SEARCH_TEXT_OPTIONS),
+    **dict.fromkeys((*_GREP_FAMILY, "rg", "ag", "ugrep"), _SEARCH_TEXT_OPTIONS),
     **dict.fromkeys(("sed", "gsed"), frozenset({"-e", "--expression"})),
     "diff": frozenset({"--label", "-L"}),
 }
+_EXCLUDED_NAME_OPTIONS = {
+    **dict.fromkeys((*_GREP_FAMILY, "ugrep"), frozenset({"--exclude", "--exclude-dir"})),
+    "ag": frozenset({"--ignore", "--ignore-dir"}),
+    "ack": frozenset({"--ignore-file", "--ignore-dir", "--ignore-directory"}),
+    "diff": frozenset({"-x", "--exclude"}),
+}
+_GLOB_SHORT_OPTION = "-g"
+_GLOB_OPTION = "--glob"
+_GLOB_OPTIONS = frozenset({_GLOB_SHORT_OPTION, _GLOB_OPTION, "--iglob"})
+_GLOB_NEGATIONS = {"rg": ("!",), "ugrep": ("!", "^")}
+_GLOB_LIST_PROGRAMS = frozenset({"ugrep"})
+_GLOB_LIST_SEPARATOR = ","
+_PATTERN_LETTERS = frozenset("ef")
+_LONG_PATTERN_OPTIONS = ("--regexp", "--file", "--from-file", "--expression", "--source")
+_GLOB_LETTER = "g"
+_FIND_OR_WORDS = frozenset({"-o", "-or"})
+_FIND_GROUP_CLOSE = ")"
+_FIND_BARE_WORDS = frozenset(
+    {
+        "-print",
+        "-print0",
+        "-ls",
+        "-depth",
+        "-xdev",
+        "-mount",
+        "-follow",
+        "-empty",
+        "-true",
+        "-false",
+        "-nouser",
+        "-nogroup",
+        "-readable",
+        "-writable",
+        "-executable",
+        "-delete",
+        "-quit",
+    }
+)
+
+
+@dataclass(frozen=True)
+class _OptionGrammar:
+    """How a program reads its options: the short letters every common build of that name reads as flags or rejects,
+    those every build that knows them reads with a value, and the long options that take none. Any other option may
+    take the next word as its value, which keeps more words to judge rather than fewer, so a letter the builds of one
+    name read apart, as GNU grep's `-X` takes a value where macOS grep's is a flag, is in neither set; `-C` takes a
+    value in macOS grep (`C:` in its option string, and `grep -C a file` reads `a` as the count, checked 2026-12-17)
+    as in GNU grep's manual, though the usage line writes `-C[num]`; ugrep, whose `-O` takes a value where macOS
+    grep's is a flag and whose `-C` its option list gives an optional value, has a grammar of its own. Read from the
+    programs' option lists (reviews of the code, 2026-12-17)."""
+
+    flag_letters: frozenset[str] = frozenset()
+    value_letters: frozenset[str] = frozenset()
+    long_flags: frozenset[str] = frozenset()
+
+
+_NO_OPTION_GRAMMAR = _OptionGrammar()
+_GREP_GRAMMAR = _OptionGrammar(
+    frozenset("0123456789EFGHIJLMOPRSTUVWYZabchijklnopqrsuvwxyz"),
+    frozenset("ABCDdefm"),
+    frozenset(
+        {
+            "--recursive",
+            "--dereference-recursive",
+            "--ignore-case",
+            "--no-ignore-case",
+            "--invert-match",
+            "--word-regexp",
+            "--line-regexp",
+            "--count",
+            "--files-with-matches",
+            "--files-without-match",
+            "--line-number",
+            "--with-filename",
+            "--no-filename",
+            "--only-matching",
+            "--quiet",
+            "--silent",
+            "--no-messages",
+            "--extended-regexp",
+            "--fixed-strings",
+            "--basic-regexp",
+            "--perl-regexp",
+            "--text",
+            "--null",
+            "--null-data",
+            "--byte-offset",
+            "--initial-tab",
+            "--line-buffered",
+            "--color",
+            "--colour",
+        }
+    ),
+)
+_UGREP_GRAMMAR = replace(
+    _GREP_GRAMMAR,
+    flag_letters=frozenset("EFGHILPRSTUVabchilnoqrsvwxz"),
+    value_letters=frozenset("ABDdefm"),
+)
+_OPTION_GRAMMARS = {
+    **dict.fromkeys(_GREP_FAMILY, _GREP_GRAMMAR),
+    "ugrep": _UGREP_GRAMMAR,
+    "rg": _OptionGrammar(
+        frozenset(".0FHILNPSUVabchilnopqsuvwxz"),
+        frozenset("ABCEMTdefgjmrt"),
+        frozenset(
+            {
+                "--hidden",
+                "--no-ignore",
+                "--no-ignore-vcs",
+                "--no-config",
+                "--ignore-case",
+                "--smart-case",
+                "--case-sensitive",
+                "--fixed-strings",
+                "--invert-match",
+                "--word-regexp",
+                "--line-regexp",
+                "--files-with-matches",
+                "--files-without-match",
+                "--files",
+                "--count",
+                "--count-matches",
+                "--line-number",
+                "--no-line-number",
+                "--with-filename",
+                "--no-filename",
+                "--only-matching",
+                "--quiet",
+                "--follow",
+                "--text",
+                "--multiline",
+                "--pcre2",
+                "--unrestricted",
+                "--null",
+                "--heading",
+                "--no-heading",
+                "--json",
+                "--vimgrep",
+                "--pretty",
+                "--search-zip",
+                "--no-messages",
+            }
+        ),
+    ),
+    "ag": _OptionGrammar(
+        frozenset("0HLQSUacfilnorstuvwz"),
+        frozenset("ABCGWgmp"),
+        frozenset(
+            {
+                "--hidden",
+                "--ignore-case",
+                "--smart-case",
+                "--case-sensitive",
+                "--literal",
+                "--word-regexp",
+                "--invert-match",
+                "--count",
+                "--files-with-matches",
+                "--files-without-matches",
+                "--unrestricted",
+                "--all-types",
+                "--all-text",
+                "--follow",
+                "--search-zip",
+                "--skip-vcs-ignores",
+                "--recurse",
+                "--norecurse",
+                "--group",
+                "--nogroup",
+                "--color",
+                "--nocolor",
+                "--null",
+            }
+        ),
+    ),
+    "ack": _OptionGrammar(
+        frozenset("1HILQRScfhiklnorsvwx"),
+        frozenset("ABCgm"),
+        frozenset(
+            {
+                "--ignore-case",
+                "--smart-case",
+                "--no-smart-case",
+                "--invert-match",
+                "--word-regexp",
+                "--literal",
+                "--count",
+                "--files-with-matches",
+                "--files-without-matches",
+                "--with-filename",
+                "--no-filename",
+                "--recurse",
+                "--no-recurse",
+                "--follow",
+                "--nofollow",
+                "--color",
+                "--nocolor",
+                "--heading",
+                "--noheading",
+                "--group",
+                "--nogroup",
+                "--column",
+                "--nocolumn",
+                "--sort-files",
+                "--print0",
+                "--passthru",
+            }
+        ),
+    ),
+    "diff": _OptionGrammar(
+        frozenset("BEHNPTZabcdefhilnpqrstuvwy"),
+        frozenset("CDFILSUWXx"),
+        frozenset(
+            {
+                "--recursive",
+                "--brief",
+                "--new-file",
+                "--unidirectional-new-file",
+                "--text",
+                "--ignore-case",
+                "--no-ignore-case",
+                "--ignore-all-space",
+                "--ignore-space-change",
+                "--ignore-blank-lines",
+                "--ignore-tab-expansion",
+                "--ignore-trailing-space",
+                "--ignore-file-name-case",
+                "--no-ignore-file-name-case",
+                "--side-by-side",
+                "--normal",
+                "--report-identical-files",
+                "--expand-tabs",
+                "--initial-tab",
+                "--minimal",
+                "--speed-large-files",
+                "--strip-trailing-cr",
+                "--suppress-common-lines",
+                "--left-column",
+                "--show-c-function",
+                "--paginate",
+                "--no-dereference",
+                "--unified",
+                "--context",
+                "--color",
+            }
+        ),
+    ),
+    **dict.fromkeys(
+        ("sed", "gsed"),
+        _OptionGrammar(
+            frozenset("Eanrsuz"),
+            frozenset("efil"),
+            frozenset(
+                {
+                    "--quiet",
+                    "--silent",
+                    "--regexp-extended",
+                    "--separate",
+                    "--unbuffered",
+                    "--null-data",
+                    "--posix",
+                    "--debug",
+                    "--sandbox",
+                    "--follow-symlinks",
+                    "--in-place",
+                }
+            ),
+        ),
+    ),
+    _TREE_PROGRAM: _OptionGrammar(
+        frozenset("ACDFJNQRSUXacdfghilnpqrstuvx"),
+        frozenset("HILPTo"),
+        frozenset(
+            {
+                "--noreport",
+                "--dirsfirst",
+                "--filesfirst",
+                "--prune",
+                "--matchdirs",
+                "--ignore-case",
+                "--inodes",
+                "--device",
+                "--du",
+                "--si",
+                "--fflinks",
+                "--nolinks",
+                "--gitignore",
+            }
+        ),
+    ),
+}
+
+
+class _FindWordKind(str, Enum):
+    """What a word of a find expression is, as one letter, so the shapes of an expression that leave a pattern out read
+    as patterns over those letters."""
+
+    PATTERN_TEST = "P"
+    NEGATION = "N"
+    AND = "A"
+    OR = "O"
+    LIST = ","
+    GROUP_OPEN = "("
+    GROUP_CLOSE = ")"
+    PRUNE = "R"
+    RUN = "X"
+    OTHER = "T"
+    UNKNOWN = "U"
+
+
+_FIND_GROUP_OPEN = "("
+_FIND_LIST_WORD = ","
+_FIND_AND_WORDS = frozenset({"-a", "-and"})
+_FIND_LEADING_OPTIONS = frozenset({"-H", "-L", "-P", "-E", "-X", "-d", "-s", "-x"})
+_FIND_VALUE_WORDS = frozenset(
+    {
+        "-type",
+        "-xtype",
+        "-user",
+        "-group",
+        "-uid",
+        "-gid",
+        "-size",
+        "-perm",
+        "-mtime",
+        "-atime",
+        "-ctime",
+        "-mmin",
+        "-amin",
+        "-cmin",
+        "-newer",
+        "-anewer",
+        "-cnewer",
+        "-samefile",
+        "-inum",
+        "-links",
+        "-maxdepth",
+        "-mindepth",
+        "-fstype",
+        "-fprint",
+        "-fprint0",
+        "-fls",
+        "-printf",
+        "-lname",
+        "-ilname",
+        "-regextype",
+    }
+)
+_FIND_WORD_KINDS = {
+    **dict.fromkeys(_FIND_BARE_WORDS, _FindWordKind.OTHER),
+    **dict.fromkeys(_FIND_NEGATIONS, _FindWordKind.NEGATION),
+    **dict.fromkeys(_FIND_AND_WORDS, _FindWordKind.AND),
+    **dict.fromkeys(_FIND_OR_WORDS, _FindWordKind.OR),
+    _FIND_PRUNE: _FindWordKind.PRUNE,
+    _FIND_GROUP_OPEN: _FindWordKind.GROUP_OPEN,
+    _FIND_GROUP_CLOSE: _FindWordKind.GROUP_CLOSE,
+    _FIND_LIST_WORD: _FindWordKind.LIST,
+}
+_FIND_PRUNE_SHAPE = re.compile(r"(?:P|\(P(?:OP)*\))RO|\(PR\)O")
+_FIND_UNSURE_KINDS = frozenset("O,()U")
+_PATHSPEC_SHORT_MAGIC_PATTERN = re.compile(r":[/!^]*[!^]")
+_PATHSPEC_LONG_MAGIC_PATTERN = re.compile(r":\(([^)]*)\)")
+_PATHSPEC_MAGIC_SEPARATOR = ","
+_PATHSPEC_EXCLUDE = "exclude"
+_LITERAL_PATHSPECS_OPTION = "--literal-pathspecs"
+_LITERAL_PATHSPECS_VARIABLE = "GIT_LITERAL_PATHSPECS"
 _OBJECT_PATH_SEPARATOR = ":"
 _FILE_URL_PREFIX = "file://"
 _WILDCARD_MATCH_LIMIT = 256
@@ -237,7 +640,6 @@ _CONSUMING_LONG_OPTIONS = frozenset(
     }
 )
 _CONSUMING_SHORT_OPTIONS = {"curl": frozenset({"-K", "-E"})}
-_CODE_STRING_PATTERN = re.compile(r"""(['"])([^'"\n]{1,4096})\1""")
 _PRINTING_REASON = "`{command}` prints stored credentials"
 
 
@@ -312,8 +714,9 @@ def list_secret_reads(calls: Sequence[CommandCall]) -> list[str]:
     a file without printing it, moves it, or edits it in place passes, and so does the masked reader; a listing of the
     environment passes too, and the masking after the call hides its values (plan v2). A loop's list counts only when
     a program of the line shows a word known only at run time, such as the loop's variable, since a loop that moves
-    or deletes the files it lists shows none of them (seven days of replayed calls, 2026-12-01)."""
-    shows_unknown = any(_shows_unknown_word(call) for call in calls)
+    or deletes the files it lists shows none of them (seven days of replayed calls, 2026-12-01), and never when every
+    call of the line keeps names only, as a size count over each match of `.gemini/*` does (2026-12-17)."""
+    shows_unknown = not all(map(_keeps_names_only, calls)) and any(map(_shows_unknown_word, calls))
     printed = [_describe_printing(call) for call in calls if _prints_stored_secrets(call)]
     shown = [
         finding.describe()
@@ -365,22 +768,77 @@ def _sees_names_only(call: CommandCall) -> bool:
     git_command = parse_git_command(call.argv, call.cwd)
 
     return (
-        read_program(call) in _CONTENT_FREE_PROGRAMS
+        (read_program(call) in _CONTENT_FREE_PROGRAMS and not _reads_name_list(call))
         or (git_command is not None and git_command.subcommand in _NAME_ONLY_GIT_ACTIONS)
         or _finds_names_only(call)
+        or _lists_tree_names(call)
+    )
+
+
+def _lists_tree_names(call: CommandCall) -> bool:
+    """tree prints the names in the folders it gets, so `-I .env` and `-P .env` name no file it shows (2026-12-17);
+    it shows a file's content when it reads a listing from one (`--fromfile`, `--fromtabfile`), copies one into its
+    HTML (`--hintro`, `--houtro`), or prints comments from one (`--infofile`, `--info`, `--gitfile`), each also
+    when shortened (tree(1); review of plan v1, 2026-12-17). After `--` every word is a folder, as `-- --info` is
+    (review of the code, 2026-12-17)."""
+    words = call.argv[1:]
+    end = next(
+        (
+            index
+            for index, word in enumerate(words)
+            if word == OPTION_END and not _takes_word_before(_TREE_PROGRAM, words, index)
+        ),
+        len(words),
+    )
+
+    return read_program(call) == _TREE_PROGRAM and not any(
+        _starts_long_option(word, _TREE_CONTENT_OPTIONS) for word in words[:end]
+    )
+
+
+def _reads_name_list(call: CommandCall) -> bool:
+    """Whether a program that otherwise shows only names reads a file of names or rules, whose lines its messages
+    print, as `du --files0-from=.env` and `file -f .env` do with each line they cannot open (review of the code,
+    2026-12-17); a long option also counts when shortened, as getopt takes it."""
+    program = read_program(call)
+    options = _NAME_LIST_LONG_OPTIONS.get(program, ())
+    letters = _NAME_LIST_LETTERS.get(program, frozenset())
+
+    return any(
+        _starts_long_option(word, options) or (is_short_option(word) and not letters.isdisjoint(word[1:]))
+        for word in call.argv[1:]
+    )
+
+
+def _starts_long_option(word: str, options: Sequence[str]) -> bool:
+    """Whether a word is one of the long options or a start of one, with or without its value; a start several options
+    share counts too, as the program may take it for any of them."""
+    name = word.partition(VALUE_SEPARATOR)[0]
+
+    return (
+        len(name) > len(LONG_OPTION_PREFIX)
+        and name.startswith(LONG_OPTION_PREFIX)
+        and any(option.startswith(name) for option in options)
     )
 
 
 def _finds_names_only(call: CommandCall) -> bool:
     """find prints the names it finds and shows content only through a program it runs on them (`-exec` and its kin),
     so its tests name no file it shows; an ssh search's `-not -path '*/node_modules/*'` was refused as the secret
-    names that pattern could match (2026-12-01)."""
-    return read_program(call) == FIND_PROGRAM and FIND_EXEC_ACTIONS.isdisjoint(call.argv[1:])
+    names that pattern could match (2026-12-01). GNU find's `-files0-from` reads its folders from a file, whose lines
+    its messages print (review of the code, 2026-12-17)."""
+    arguments = call.argv[1:]
+
+    return (
+        read_program(call) == FIND_PROGRAM
+        and FIND_EXEC_ACTIONS.isdisjoint(arguments)
+        and _FIND_NAME_LIST_OPTION not in arguments
+    )
 
 
 def _list_read_words(call: CommandCall) -> list[str]:
     """The words after the program, without the key file ssh and its kin sign in with, which they read themselves
-    like a program reading its own settings."""
+    like a program reading its own settings, and without the names the call leaves out."""
     arguments = call.argv[1:]
     key_files = (
         {index + 1 for index, argument in enumerate(arguments) if argument == _SSH_KEY_OPTION}
@@ -388,7 +846,7 @@ def _list_read_words(call: CommandCall) -> list[str]:
         else set()
     )
 
-    return [argument for index, argument in enumerate(arguments) if index not in key_files]
+    return _drop_exclusions(call, [argument for index, argument in enumerate(arguments) if index not in key_files])
 
 
 def _list_named_files(words: Sequence[str]) -> list[str]:
@@ -502,15 +960,26 @@ def _may_be_credential_store(path: str) -> bool:
     """Whether what can be read of a path in an unknown folder matches an end of a store's path that tells it apart,
     from a part that holds a name rather than only a wildcard."""
     end = path.removeprefix(RUN_TIME_PREFIX).casefold()
-    stores = [Path(resolve_path(store).casefold()).parts for store in list_credential_stores()]
-    tails = [
+    stores = tuple(resolve_path(store).casefold() for store in list_credential_stores())
+
+    return _compile_store_ends(stores).match(end) is not None
+
+
+@functools.cache
+def _compile_store_ends(stores: tuple[str, ...]) -> re.Pattern[str]:
+    """One pattern for every distinctive end of the stores' paths, since matching each end alone compiled it again for
+    every path once there were more ends than fnmatch keeps compiled (273 against 256, which made uv's installer take
+    35 seconds to judge, 2026-12-17)."""
+    parts_list = [Path(store).parts for store in stores]
+    tails = dict.fromkeys(
         os.path.join(*parts[index:])
-        for parts in stores
+        for parts in parts_list
         for index in range(1, len(parts))
         if parts[index].strip(_WILDCARD_MARK) and is_distinctive_end(parts, index)
-    ]
+    )
+    pattern = "|".join(f"(?:{fnmatch.translate(tail)})" for tail in tails)
 
-    return any(fnmatch.fnmatchcase(end, tail) for tail in tails)
+    return re.compile(pattern or _NO_MATCH_PATTERN)
 
 
 def _note_content_read(content_reads: list[str], path: str) -> None:
@@ -607,17 +1076,50 @@ def _list_fed_secrets(call: CommandCall) -> list[SecretFinding]:
 
 
 def _shows_unknown_word(call: CommandCall) -> bool:
+    """Whether a call shows a word known only when the line runs: one it is given, one its input feeds, or one code
+    it cannot read picks, as `xargs cat` does with the names a loop prints (review of the code, 2026-12-17)."""
     return _read_program_use(call) == _ProgramUse.SHOWS and (
-        bool(call.dynamic_words) or any(map(is_hidden, call.input_files))
+        bool(call.dynamic_words)
+        or call.unknown_arguments
+        or call.runs_unread_code
+        or any(map(is_hidden, call.input_files))
     )
 
 
+def _keeps_names_only(call: CommandCall) -> bool:
+    """Whether a call shows no file whatever names reach it: a loop's own keyword, which only puts its list into its
+    variable, a program that sees names only, or one that gets no word or input known only at run time and prints
+    only text fed to it, as `cut` and `cd` do, or what a command on another machine prints (2026-12-17, after `du`
+    over each match of `.gemini/*` was refused), or an assignment alone, whose value's own calls are judged apart
+    (review of plan v1, 2026-12-17)."""
+    program = read_program(call)
+    is_fixed = (
+        not call.dynamic_words and not call.unknown_arguments and not call.input_files and not call.runs_unread_code
+    )
+    is_assignment = not call.argv and not call.input_files and not call.runs_unread_code
+
+    return (
+        program in LOOP_KEYWORDS
+        or is_assignment
+        or _read_program_use(call) == _ProgramUse.LISTS
+        or (is_fixed and (program in _INPUT_ONLY_PROGRAMS or _runs_remote_command(call)))
+    )
+
+
+def _runs_remote_command(call: CommandCall) -> bool:
+    """ssh given a command shows only what that command prints, and the line reads that command as calls of its
+    own; given none, it runs the text fed to it as code."""
+    return read_program(call) == SSH_PROGRAM and bool(split_ssh_command(call.argv[1:]).command_words)
+
+
 def _read_program_use(call: CommandCall) -> _ProgramUse:
-    """Git shows content only through the actions that print files or changes; any other Git action moves files."""
+    """Git shows content only through the actions that print files or changes; any other Git action moves files. A
+    shell word that sets, tests, or leaves names, such as `export ENV_FILE=.env` or `case`, shows no file (2026-12-17);
+    the bypass guard still counts the names they give, which set up a later use."""
     program = read_program(call)
     git_command = parse_git_command(call.argv, call.cwd)
 
-    if _sees_names_only(call) or _is_masked_read_call(call):
+    if _sees_names_only(call) or _is_masked_read_call(call) or program in _NON_SHOWING_SHELL_WORDS:
         return _ProgramUse.LISTS
     elif _prints_archive_members(call):
         return _ProgramUse.SHOWS
@@ -665,13 +1167,15 @@ def _names_output_device(call: CommandCall) -> bool:
 
 def _list_shown_paths(call: CommandCall) -> list[str]:
     """The files a call may show: the words after its program without a search's pattern and a file an option hands
-    to the program to use, and the strings in the code an interpreter gets inline."""
+    to the program to use, read as the program reads its options, so in `rg --replace --config KEY .env` the word
+    `--config` is the replacement text and `.env` the file searched (review of the code, 2026-12-17), and the
+    strings in the code an interpreter gets inline."""
     program = read_program(call)
     consumed = _CONSUMING_LONG_OPTIONS | _CONSUMING_SHORT_OPTIONS.get(program, frozenset())
-    read_words = _drop_find_exclusions(program, _list_read_words(call))
-    words = _drop_option_values(_drop_pattern(program, read_words), consumed)
-    strings = [match.group(2) for match in _CODE_STRING_PATTERN.finditer(read_inline_code(call))]
-    paths = [path for path in [*_list_named_files(words), *strings] if _may_be_path(call, path)]
+    words = _drop_listed_options(program, _drop_pattern(program, _list_read_words(call)), consumed)
+    attached = _list_attached_values(program, words)
+    strings = list_code_strings(call)
+    paths = [path for path in [*_list_named_files([*words, *attached]), *strings] if _may_be_path(call, path)]
 
     return [expanded for path in paths for expanded in _expand_wildcards(call, path)]
 
@@ -679,10 +1183,12 @@ def _list_shown_paths(call: CommandCall) -> list[str]:
 def _drop_pattern(program: str, words: list[str]) -> list[str]:
     """grep, rg, jq, awk, sed, and perl take a pattern, filter, or script first unless an option gave it, and a
     pattern such as `.env` named no file in a week of replayed calls (plan v2); the text an option gives, as grep's
-    `-e .env` or diff's `--label .env`, names none either (review of the code, 2026-12-01)."""
-    gives_pattern = any(word.partition(VALUE_SEPARATOR)[0] in _PATTERN_OPTIONS for word in words)
-    kept = _drop_option_values(words, _TEXT_VALUE_OPTIONS.get(program, frozenset()))
-    first = next((index for index, word in enumerate(kept) if not word.startswith(OPTION_PREFIX)), None)
+    `-e .env` or diff's `--label .env`, names none either (review of the code, 2026-12-01). A word that may give the
+    pattern, as `-ve`, `-efoo`, and `--regex=foo` do, keeps the first operand, which after `--` may start with "-"
+    (review of the code, 2026-12-17)."""
+    gives_pattern = any(map(_may_give_pattern, words))
+    kept = _drop_listed_options(program, words, _TEXT_VALUE_OPTIONS.get(program, frozenset()))
+    first = _find_first_operand(kept)
 
     if program in _PATTERN_FIRST_PROGRAMS and not gives_pattern:
         return [word for index, word in enumerate(kept) if index != first]
@@ -690,34 +1196,312 @@ def _drop_pattern(program: str, words: list[str]) -> list[str]:
         return kept
 
 
+def _drop_exclusions(call: CommandCall, words: list[str]) -> list[str]:
+    """The words without the names a call leaves out, which it neither shows nor uses: find's excluded tests, the
+    values of options that skip files, as grep's `--exclude=.env` and diff's `-x .env`, the globs ripgrep and ugrep
+    skip, as `-g '!.env'`, and Git's excluding pathspecs, as `':!.env'` (2026-12-17, after a search that left
+    `.env` out was refused). A glob that keeps files stays as a `--glob=` word, so its name is judged and is not
+    taken for the search's pattern."""
+    program = read_program(call)
+    excluded = _EXCLUDED_NAME_OPTIONS.get(program, frozenset())
+    kept = _drop_listed_options(program, _drop_find_exclusions(program, words), excluded)
+
+    if program in _GLOB_NEGATIONS:
+        return _join_glob_values(program, kept)
+    elif _reads_pathspec_magic(call):
+        return [word for word in kept if not _is_excluding_pathspec(word)]
+    else:
+        return kept
+
+
+def _join_glob_values(program: str, words: list[str]) -> list[str]:
+    """The words with each glob option joined to its glob, a glob option in a group of short letters included, as
+    `-ig GLOB`."""
+    joined: list[str] = []
+
+    for index, takes_next in _read_listed_option_places(program, words, _GLOB_OPTIONS):
+        if takes_next is None:
+            joined.append(words[index])
+        else:
+            value = _read_glob_value(words[index], words[index + 1 : index + 2], takes_next)
+
+            joined.extend(_read_glob_words(program, value))
+    return joined
+
+
+def _read_glob_words(program: str, value: str) -> list[str]:
+    """A `--glob=` word for each glob a glob option's value keeps files with; ugrep takes a comma-separated list in one
+    value, and `!` or its `^` before a glob skips the files it matches."""
+    globs = value.split(_GLOB_LIST_SEPARATOR) if program in _GLOB_LIST_PROGRAMS else [value]
+
+    return [f"{_GLOB_OPTION}{VALUE_SEPARATOR}{glob}" for glob in globs if not glob.startswith(_GLOB_NEGATIONS[program])]
+
+
+def _read_glob_value(word: str, rest: list[str], takes_next: bool) -> str:
+    """The glob a glob option gives: the next word, the value after "=", or the text after its letter in a group of
+    short letters, as `-gGLOB` and `-igGLOB` give it, without the "=" ripgrep's parser skips there, as in `-g=GLOB`."""
+    name, separator, value = word.partition(VALUE_SEPARATOR)
+
+    if takes_next:
+        return "".join(rest)
+    elif separator and name.startswith(LONG_OPTION_PREFIX):
+        return value
+    else:
+        return word.partition(_GLOB_LETTER)[2].removeprefix(VALUE_SEPARATOR)
+
+
+def _reads_pathspec_magic(call: CommandCall) -> bool:
+    """Whether a Git call reads `:!`, `:^`, and `:(exclude)` as pathspec magic, which `--literal-pathspecs` and
+    GIT_LITERAL_PATHSPECS on the call turn off."""
+    is_literal = (
+        _LITERAL_PATHSPECS_OPTION in call.argv
+        or _LITERAL_PATHSPECS_VARIABLE in {*(name for name, _ in call.assignments), *call.line_variables}
+        or _LITERAL_PATHSPECS_VARIABLE in os.environ
+    )
+
+    return parse_git_command(call.argv, call.cwd) is not None and not is_literal
+
+
+def _is_excluding_pathspec(word: str) -> bool:
+    long_magic = _PATHSPEC_LONG_MAGIC_PATTERN.match(word)
+
+    if long_magic is not None:
+        return _PATHSPEC_EXCLUDE in long_magic.group(1).split(_PATHSPEC_MAGIC_SEPARATOR)
+    else:
+        return _PATHSPEC_SHORT_MAGIC_PATTERN.match(word) is not None
+
+
 def _drop_find_exclusions(program: str, words: list[str]) -> list[str]:
-    """A find that runs a program on what it finds shows the files its tests keep, not those `-not -path X`,
-    `! -name X`, or `-path X -prune` leave out."""
+    """A find that runs a program on what it finds shows the files its tests keep, not those its expression leaves
+    out for certain."""
     if program == FIND_PROGRAM:
-        excluded = {index + 1 for index in range(len(words) - 1) if _is_find_exclusion(words, index)}
+        excluded = _list_find_exclusions(words)
 
         return [word for index, word in enumerate(words) if index not in excluded]
     else:
         return words
 
 
-def _is_find_exclusion(words: list[str], index: int) -> bool:
-    """Whether the test at the index leaves out what its pattern matches: a negated test, or one `-prune` follows."""
-    is_negated = index > 0 and words[index - 1] in _FIND_NEGATIONS
-    is_pruned = words[index + 2 : index + 3] == [_FIND_PRUNE]
+def _list_find_exclusions(words: list[str]) -> set[int]:
+    """Where the patterns are that a find leaves out for certain, its expression read from the left as find reads it:
+    the tests `-prune -o` cuts off at its start, alone or joined by `-o` in one group, and after them the tests an
+    odd number of `!` or `-not` turns around, in an expression joined only by "and" and before any action that runs
+    a program. Any other shape, or a word whose values the hook does not know, leaves out nothing, since
+    `! ! -name X`, `! -name X -o -exec`, `( -name X -prune -o -true ) -exec`, and `-fprintf FILE ! -name X` each
+    run their action on X, and so does GNU find's `,` list anywhere in it, which runs what follows it on every file
+    (POSIX and GNU find; review of the code, 2026-12-17)."""
+    kinds = _read_find_kinds(words)
+    shape = "".join(kind.value for kind, _ in kinds)
+    prune = None if _FindWordKind.LIST.value in shape else _FIND_PRUNE_SHAPE.match(shape)
+    prefix = prune.end() if prune else 0
+    pruned = {value for kind, value in kinds[:prefix] if kind == _FindWordKind.PATTERN_TEST}
 
-    return words[index] in _FIND_PATTERN_TESTS and (is_negated or is_pruned)
+    if _FIND_UNSURE_KINDS.isdisjoint(shape[prefix:]):
+        return pruned | _list_negated_patterns(kinds[prefix:])
+    else:
+        return pruned
 
 
-def _drop_option_values(words: list[str], options: frozenset[str]) -> list[str]:
-    """The words without the options given and their values, as the next word or after "="."""
-    values = {index + 1 for index, word in enumerate(words) if word in options}
+def _read_find_kinds(words: list[str]) -> list[tuple[_FindWordKind, int]]:
+    """The kind of each word of a find expression with the place of the value after it, read from the first word
+    after the starting points, and the options before them, that is an option, `!`, or `(`; a word of no known
+    kind ends the reading."""
+    index = _find_expression_start(words)
+    kinds: list[tuple[_FindWordKind, int]] = []
 
-    return [
-        word
-        for index, word in enumerate(words)
-        if index not in values and word.partition(VALUE_SEPARATOR)[0] not in options
+    while index < len(words):
+        kind, size = _read_find_word(words, index)
+
+        kinds.append((kind, index + 1))
+        index = len(words) if kind == _FindWordKind.UNKNOWN else index + size
+    return kinds
+
+
+def _find_expression_start(words: list[str]) -> int:
+    options_end = next((index for index, word in enumerate(words) if word not in _FIND_LEADING_OPTIONS), len(words))
+
+    return next(
+        (index for index in range(options_end, len(words)) if _starts_find_expression(words[index])),
+        len(words),
+    )
+
+
+def _starts_find_expression(word: str) -> bool:
+    return word.startswith(OPTION_PREFIX) or word in _FIND_NEGATIONS or word == _FIND_GROUP_OPEN
+
+
+def _read_find_word(words: list[str], index: int) -> tuple[_FindWordKind, int]:
+    """A find word's kind and how many words it spans with its values: an action that runs a program runs up to its
+    `;` or `+`, where the hook's reading of the program it runs ends too."""
+    word = words[index]
+
+    if word in FIND_EXEC_ACTIONS:
+        return _FindWordKind.RUN, _count_exec_words(words, index)
+    elif word in _FIND_PATTERN_TESTS:
+        return _FindWordKind.PATTERN_TEST, 2
+    elif word in _FIND_VALUE_WORDS:
+        return _FindWordKind.OTHER, 2
+    else:
+        return _FIND_WORD_KINDS.get(word, _FindWordKind.UNKNOWN), 1
+
+
+def _count_exec_words(words: list[str], index: int) -> int:
+    end = next(
+        (position for position in range(index + 1, len(words)) if words[position] in FIND_EXEC_TERMINATORS),
+        len(words) - 1,
+    )
+
+    return end - index + 1
+
+
+def _list_negated_patterns(kinds: list[tuple[_FindWordKind, int]]) -> set[int]:
+    """The values of the pattern tests right after an odd number of negations, up to the first action that runs a
+    program, as a test after it leaves out nothing that action already got."""
+    runs = next((position for position, (kind, _) in enumerate(kinds) if kind == _FindWordKind.RUN), len(kinds))
+    excluded: set[int] = set()
+    negations = 0
+
+    for kind, value in kinds[:runs]:
+        if kind == _FindWordKind.PATTERN_TEST and negations % 2 == 1:
+            excluded.add(value)
+        negations = negations + 1 if kind == _FindWordKind.NEGATION else 0
+    return excluded
+
+
+def _drop_listed_options(program: str, words: list[str], options: frozenset[str]) -> list[str]:
+    """The words without the options given and their values."""
+    places = _read_listed_option_places(program, words, options)
+
+    return [words[index] for index, takes_next in places if takes_next is None]
+
+
+def _read_listed_option_places(
+    program: str,
+    words: list[str],
+    options: frozenset[str],
+) -> list[tuple[int, bool | None]]:
+    """The place of each word that is no listed option's value, with whether it gives a listed option that takes its
+    value from the next word (True) or holds it (False), or gives none (None), read from the left as getopt reads
+    them: a value is the next word even when it looks like an option, every word after "--" is an operand, and an
+    option counts only where the word before it cannot take it as its own value, so `grep -e --exclude .env` and
+    `grep -e --exclude=.env .env` keep the file grep searches (POSIX Utility Syntax Guidelines 6 and 10; reviews of
+    plan v1 and of the code, 2026-12-17). An option the program's grammar does not know may take a value, which keeps
+    more words."""
+    places: list[tuple[int, bool | None]] = []
+    is_value = False
+    is_operand = False
+
+    for index, word in enumerate(words):
+        takes_next = None if is_value or is_operand else _read_listed_option(program, word, options)
+        follows_value_option = takes_next is not None and _takes_word_before(program, words, index)
+
+        if is_value:
+            is_value = False
+        elif takes_next is None or follows_value_option:
+            places.append((index, None))
+            is_operand = is_operand or word == OPTION_END
+        else:
+            places.append((index, takes_next))
+            is_value = takes_next
+    return places
+
+
+def _read_listed_option(program: str, word: str, options: frozenset[str]) -> bool | None:
+    """Whether a word that gives one of the options takes its value from the next word (True) or holds it (False),
+    and None for another word: the option alone or with "=" and its value, or the option's letter after flags of the
+    program in a group of short letters, as diff's `-rux .env` gives `-x .env`."""
+    letters = word[1:] if is_short_option(word) else ""
+    position = _find_value_letter(program, letters)
+
+    if word in options:
+        return True
+    elif word.partition(VALUE_SEPARATOR)[0] in options:
+        return False
+    elif position is not None and f"{OPTION_PREFIX}{letters[position]}" in options:
+        return position == len(letters) - 1
+    else:
+        return None
+
+
+def _takes_word_before(program: str, words: Sequence[str], index: int) -> bool:
+    """Whether the word before the one at the index may take that one as its value. Only a program whose grammar the
+    guard knows is read so: the letters of another cannot be told apart, as `_list_attached_values` says, and reading
+    every group of them as taking a value refused `docker run -it --env-file .env img`, where docker reads `-it` as
+    flags and loads the file without showing it (third review of the code, 2026-12-17)."""
+    return index > 0 and program in _OPTION_GRAMMARS and _may_take_value(program, words[index - 1])
+
+
+def _may_take_value(program: str, word: str) -> bool:
+    """Whether a word may take the next word as its value: a long option without "=" that the program's grammar does
+    not list as a flag, or a group of short letters whose first letter that is no flag ends it or is not known to
+    take its value attached; "--", "-", and words that are no option take none."""
+    grammar = _OPTION_GRAMMARS.get(program, _NO_OPTION_GRAMMAR)
+    letters = word[1:] if is_short_option(word) else ""
+    position = _find_value_letter(program, letters)
+
+    if word.startswith(LONG_OPTION_PREFIX):
+        return word != OPTION_END and VALUE_SEPARATOR not in word and word not in grammar.long_flags
+    elif position is None:
+        return False
+    else:
+        return position == len(letters) - 1 or letters[position] not in grammar.value_letters
+
+
+def _find_value_letter(program: str, letters: str) -> int | None:
+    """Where the first letter of a group of short options that is not a flag of the program is, or None."""
+    flags = _OPTION_GRAMMARS.get(program, _NO_OPTION_GRAMMAR).flag_letters
+
+    return next((index for index, letter in enumerate(letters) if letter not in flags), None)
+
+
+def _may_give_pattern(word: str) -> bool:
+    """Whether a word may give the pattern, filter, or script itself: `-e` or `-f` alone, in a group of short
+    letters, or holding its value, as `-ve` and `-efoo` do, or a long option for it or an unambiguous start of one,
+    as `--regex=foo` is of `--regexp` (review of the code, 2026-12-17); reading too many words so keeps more words."""
+    return _starts_long_option(word, _LONG_PATTERN_OPTIONS) or (
+        is_short_option(word) and not _PATTERN_LETTERS.isdisjoint(word[1:])
+    )
+
+
+def _list_attached_values(program: str, words: list[str]) -> list[str]:
+    """The values short options hold after their letter, as grep's `-f.env` and `-vf.env` hold `.env`, for a program
+    whose grammar the guard knows, so a file an option names counts as it does given in two words; the letters of
+    other programs cannot be told apart, so their reading stays (review of the code, 2026-12-17)."""
+    end = _find_option_end(words)
+    values = [
+        _read_attached_value(program, word)
+        for index, word in enumerate(words[:end])
+        if program in _OPTION_GRAMMARS and is_short_option(word) and not _takes_word_before(program, words, index)
     ]
+
+    return [value for value in values if value]
+
+
+def _read_attached_value(program: str, word: str) -> str:
+    letters = word[1:]
+    position = _find_value_letter(program, letters)
+
+    return letters[position + 1 :] if position is not None else ""
+
+
+def _find_option_end(words: list[str]) -> int:
+    return words.index(OPTION_END) if OPTION_END in words else len(words)
+
+
+def _find_first_operand(words: list[str]) -> int | None:
+    """Where the first operand is: the first word before "--" that is no option, a lone "-" included, which grep reads
+    as the pattern "-" (POSIX Utility Syntax Guideline 13; review of the code, 2026-12-17), or the first word after
+    it."""
+    end = _find_option_end(words)
+
+    return next(
+        (
+            index
+            for index, word in enumerate(words)
+            if index > end or (index < end and (word == OPTION_PREFIX or not word.startswith(OPTION_PREFIX)))
+        ),
+        None,
+    )
 
 
 def _expand_wildcards(call: CommandCall, path: str) -> list[str]:
