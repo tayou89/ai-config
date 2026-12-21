@@ -201,6 +201,9 @@ _CLAUDE_INSTALLED_PARTS = (
     "output-styles",
     "mods",
     "backups",
+    # The Monday vault check's instructions, which an unattended run follows (plan for the new MacBook's schedules,
+    # 2026-12-17); the app's other scheduled tasks stay asked about below.
+    "scheduled-tasks/second-brain-weekly",
     _INSTALL_STATE_DIRECTORY,
 )
 _CLAUDE_TOOL_PARTS = ("hooks", "plugins", _LOG_DIRECTORY)
@@ -1592,7 +1595,7 @@ _PULL_REQUEST_FILES_ARGUMENTS = ("pr", "diff", "--name-only")
 _PULL_REQUEST_TIMEOUT_SECONDS = 15
 _MERGE_VALUE_OPTIONS = frozenset({"--wait-minutes", "--poll-seconds"})
 _SAFETY_FILES = frozenset({"settings.json", ".agent-workflow.json"})
-_SAFETY_FOLDERS = (".githooks/", ".github/workflows/")
+_SAFETY_FOLDERS = (".githooks/", ".github/workflows/", "scheduled-tasks/")
 _SCRIPTS_FOLDER = "scripts/"
 _PYTHON_SUFFIX = ".py"
 _PACKAGE_INIT = "__init__.py"
@@ -1607,6 +1610,7 @@ _SAFETY_SCRIPTS = frozenset(
         "auto-install",
         "branch_sweep",
         "bypass-guard-hook",
+        "cache_folders",
         "check-commit",
         "claude-commit",
         "command_calls",
@@ -1641,6 +1645,7 @@ _SAFETY_SCRIPTS = frozenset(
         "skill_gate_records",
         "tool_calls",
         "tool_protocol",
+        "vault-weekly",
         "workflow_policy",
         "workflow_rerun",
         "worktree-cleanup",
@@ -2215,19 +2220,24 @@ def _names_installed_settings(text: str) -> bool:
 
 
 def _is_settings_mention(match: re.Match[str]) -> bool:
-    """A path into a settings folder counts unless its first part, past any `.` or doubled `/`, is plainly one the
-    install does not write; a part known only when the line runs, a pattern, and a step up count (review of the code,
-    2026-11-30)."""
+    """A path into a settings folder counts unless its leading parts, past any `.` or doubled `/`, plainly leave
+    every part the install writes, one of which (the weekly check's instructions) lies two folders deep; a part known
+    only when the line runs, a pattern, and a step up count (reviews of the code, 2026-11-30 and 2026-12-17)."""
     joined = _JOINED_PATH_PATTERN.sub(os.sep, match.group(2) or "").split(os.sep)
-    parts = [part for part in joined if part not in _EMPTY_PATH_PARTS]
-    first = parts[0] if parts else ""
-    installed = {part.casefold() for part in _SETTINGS_FOLDER_PARTS[match.group(1).lower()]}
+    parts = [part.casefold() for part in joined if part not in _EMPTY_PATH_PARTS]
+    installed = [part.casefold().split(_PATH_SEPARATOR) for part in _SETTINGS_FOLDER_PARTS[match.group(1).lower()]]
 
-    return (
-        not first
-        or any(character in _UNREAD_PATH_CHARACTERS for character in first)
-        or _PARENT_FOLDER in parts
-        or first.casefold() in installed
+    return not parts or _PARENT_FOLDER in parts or any(_is_path_toward_part(parts, part) for part in installed)
+
+
+def _is_path_toward_part(parts: Sequence[str], installed: Sequence[str]) -> bool:
+    """True when the written parts lead into or toward an installed part: each pair matches until either runs out,
+    and a part only the run decides may match anything."""
+    pairs = zip(parts, installed)
+
+    return all(
+        written == expected or any(character in _UNREAD_PATH_CHARACTERS for character in written)
+        for written, expected in pairs
     )
 
 

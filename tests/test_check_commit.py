@@ -12,6 +12,7 @@ from __future__ import annotations
 import contextlib
 import io
 import os
+import re
 import shutil
 import signal
 import subprocess
@@ -53,6 +54,8 @@ PACKAGE_MARKER = "__init__.py"
 LONG_SLEEP_SECONDS = 300
 PASSING_NAME = "test_passing.py"
 HELPER_NAME = "helper_value.py"
+SKIPPING_NAME = "test_skipping.py"
+FILE_TIME_LINE = r"\n +\d+\.\ds +2 tests  {name}\n"
 HELPER_TEXT = "VALUE = 1\n"
 PASSING_FILE = '''import unittest
 
@@ -505,12 +508,38 @@ class ParallelTestsTest(unittest.TestCase):
 
     def test_counts_every_file_with_its_skips_and_helpers(self) -> None:
         self.write_passing_files()
-        self.write_test("test_skipping.py", SKIPPING_FILE)
+        self.write_test(SKIPPING_NAME, SKIPPING_FILE)
         passed, output = self.run_tests()
 
         self.assertTrue(passed, output)
         self.assertIn("Ran 4 tests (1 skipped) in 2 files, 2 at once", output)
         self.assertIn("slowest:", output)
+        self.assertIn(f"{self.check_commit.FILE_TIMES_HEADING}\n", output)
+        for name in (PASSING_NAME, SKIPPING_NAME):
+            self.assertRegex(output, FILE_TIME_LINE.format(name=re.escape(name)))
+
+    def test_lists_every_file_slowest_first_with_ties_by_name(self) -> None:
+        make_result = self.check_commit.TestFileResult
+        results = [
+            make_result("test_fast.py", 1, 0, True, False, 0.4, ""),
+            make_result("test_tie_b.py", 12, 0, True, False, 5.2, ""),
+            make_result("test_tie_a.py", 3, 1, True, False, 5.2, ""),
+            make_result("test_slow.py", 109, 0, False, False, 120.3, ""),
+        ]
+        passing = self.check_commit.describe_test_run(results[:3], 3, 5.6)
+        failing = self.check_commit.describe_test_run(results, 3, 120.4)
+        summary = "Ran 16 tests (1 skipped) in 3 files, 3 at once, 6s"
+        slowest = "slowest: test_tie_a.py 5s, test_tie_b.py 5s, test_fast.py 0s"
+        heading = self.check_commit.FILE_TIMES_HEADING
+        listed = (
+            "      5.2s     3 tests  test_tie_a.py\n"
+            "      5.2s    12 tests  test_tie_b.py\n"
+            "      0.4s     1 tests  test_fast.py\n"
+        )
+        failing_end = f"{heading}\n    120.3s   109 tests  test_slow.py\n{listed}FAILED: test_slow.py"
+
+        self.assertEqual(passing, f"{summary}; {slowest}\n{heading}\n{listed}OK")
+        self.assertTrue(failing.endswith(failing_end), failing)
 
     def test_a_load_tests_hook_gets_the_suite_pattern(self) -> None:
         self.write_test("test_delegating.py", DELEGATING_FILE)

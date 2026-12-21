@@ -4,6 +4,7 @@ runner's Gemini path end to end with `agy` and Git answered by a stand-in."""
 from __future__ import annotations
 
 import contextlib
+import importlib.util
 import io
 import json
 import os
@@ -35,6 +36,9 @@ USAGE = (
 SECRET_LINE = "API_KEY=FAKEKEY0123456789ABCDEF0123456789\n"
 ENV_NAME = "." + "env"
 FAKE_PID = 4242
+MISSING_FOLDER = "/nonexistent-outside-review-test-folder"
+INSTALL_SCRIPT = ROOT / "scripts" / "install.py"
+INSTALL_MODULE = "install_for_review_test"
 
 
 def result_line(status: object, response: object, denied: list[object] | None = None) -> str:
@@ -61,10 +65,24 @@ def make_repository(folder: Path) -> None:
     )
 
 
+def load_install() -> Any:
+    """Registered before it runs, since its data classes look their module up while they are made."""
+    specification = importlib.util.spec_from_file_location(INSTALL_MODULE, INSTALL_SCRIPT)
+
+    if specification and specification.loader:
+        module = importlib.util.module_from_spec(specification)
+
+        sys.modules[INSTALL_MODULE] = module
+        specification.loader.exec_module(module)
+        return module
+    else:
+        raise ImportError(f"cannot load {INSTALL_SCRIPT}")
+
+
 def deny_without_stores(folders: list[Path]) -> list[str]:
-    with mock.patch.object(gemini, "list_credential_stores", return_value=()), mock.patch.object(
-        gemini, "EXTRA_DENIED", ()
-    ), mock.patch.object(gemini, "PERSONAL_FOLDERS", ()):
+    with mock.patch.object(gemini, "list_credential_stores", return_value=()), mock.patch.multiple(
+        gemini, EXTRA_DENIED=(), PERSONAL_FOLDERS=(), CLAUDE_HOME=MISSING_FOLDER
+    ):
         return gemini.list_denied_paths(folders)
 
 
@@ -254,13 +272,48 @@ class CommandTest(unittest.TestCase):
         self.assertEqual([command[i + 1] for i, part in enumerate(command) if part == "--add-dir"], ["/a", "/b"])
 
     def test_settings_refuse_writes_web_and_the_given_paths(self) -> None:
-        settings = json.loads(gemini.build_settings(["/x/secret", "/x/secret", "/x/a)b/c"]))
+        settings = json.loads(gemini.build_settings(["/x/secret", "/x/secret", "/x/a)b/c"], [Path("/review")]))
 
         self.assertEqual(settings["agentMode"], "")
         self.assertEqual(
             settings["permissions"]["deny"],
             ["write_file(*)", "read_url(*)", "execute_url(*)", "mcp(*)", "read_file(/x)", "read_file(/x/secret)"],
         )
+
+    def test_paired_parentheses_are_refused_exactly(self) -> None:
+        settings = json.loads(gemini.build_settings(["/desk/report (1).pdf", "/desk/(a) b/(c)"], [Path("/desk/proj")]))
+
+        self.assertEqual(
+            settings["permissions"]["deny"][len(gemini.ALWAYS_DENIED) :],
+            ["read_file(/desk/(a) b/(c))", "read_file(/desk/report (1).pdf)"],
+        )
+
+    def test_an_unpaired_parenthesis_is_refused_through_the_nearest_folder_that_pairs(self) -> None:
+        paired_across_folders = json.loads(gemini.build_settings(["/desk/old (a/b)c.txt"], [Path("/elsewhere")]))
+        paired_folder = json.loads(gemini.build_settings(["/desk/old (a)/b)c.txt"], [Path("/desk/proj")]))
+        unpaired = json.loads(gemini.build_settings(["/desk/old/b)c.txt"], [Path("/desk/proj")]))
+        start = len(gemini.ALWAYS_DENIED)
+
+        self.assertEqual(paired_across_folders["permissions"]["deny"][start:], ["read_file(/desk)"])
+        self.assertEqual(paired_folder["permissions"]["deny"][start:], ["read_file(/desk/old (a))"])
+        self.assertEqual(unpaired["permissions"]["deny"][start:], ["read_file(/desk/old)"])
+
+    def test_an_unpaired_parenthesis_never_refuses_a_folder_holding_the_review(self) -> None:
+        paths = ("/desk/a)b.pdf", "/desk/(draft", "/desk/proj/x)y/.env", "/desk/proj/src/x)y/.env", "/desk/old (a/b)c")
+
+        for path in paths:
+            with self.subTest(path=path), self.assertRaisesRegex(gemini.GeminiRefusal, "parenthesis without its pair"):
+                gemini.build_settings([path], [Path("/desk/proj")])
+
+    def test_a_rule_holding_the_review_stops_the_start_unless_the_folder_is_refused_by_design(self) -> None:
+        with self.assertRaisesRegex(gemini.GeminiRefusal, "/desk would be refused"):
+            gemini.build_settings(["/desk"], [Path("/desk/proj")])
+        with mock.patch.object(gemini, "list_credential_stores", return_value=()), mock.patch.object(
+            gemini, "EXTRA_DENIED", ("/store",)
+        ):
+            settings = json.loads(gemini.build_settings(["/store"], [Path("/store/agents"), Path("/desk/proj")]))
+
+        self.assertIn("read_file(/store)", settings["permissions"]["deny"])
 
     def test_reviewer_agent_has_only_the_read_tool(self) -> None:
         self.assertTrue(gemini._is_read_only_agent(AGENT_SOURCE.read_text(encoding="utf-8")))
@@ -281,9 +334,9 @@ class DeniedPathsTest(unittest.TestCase):
         (self.base / "c" / "Users" / "a" / ".ssh").mkdir(parents=True)
         stores = ("/h/u/.ssh/id_*", f"{self.base}/*/Users/*/.ssh/id_*", "/h/u/.g/**", "/h/p/**/x", f"{self.base}/*/no/x")
 
-        with mock.patch.object(gemini, "list_credential_stores", return_value=stores), mock.patch.object(
-            gemini, "EXTRA_DENIED", ()
-        ), mock.patch.object(gemini, "PERSONAL_FOLDERS", ()):
+        with mock.patch.object(gemini, "list_credential_stores", return_value=stores), mock.patch.multiple(
+            gemini, EXTRA_DENIED=(), PERSONAL_FOLDERS=(), CLAUDE_HOME=MISSING_FOLDER
+        ):
             denied = gemini.list_denied_paths([])
 
         self.assertEqual(denied, sorted(["/h/u/.ssh", "/h/u/.g", "/h/p", f"{self.base}/c/Users/a/.ssh"]))
@@ -348,9 +401,339 @@ class DeniedPathsTest(unittest.TestCase):
             folder.mkdir(parents=True)
         (documents / "cv.pdf").write_text("x", encoding="utf-8")
         with mock.patch.object(gemini, "PERSONAL_FOLDERS", (str(documents), str(pictures))):
-            denied = gemini._list_unused_personal_folders([notes])
+            denied = gemini._list_unused_personal_folders([str(notes)])
 
         self.assertEqual(sorted(denied), sorted([str(documents / "resumes"), str(documents / "cv.pdf"), str(pictures)]))
+
+    def test_a_personal_entry_with_parentheses_is_refused_alone_and_the_review_stays_readable(self) -> None:
+        desktop = self.base / "Desktop"
+        project = desktop / "codes" / "project"
+        document = desktop / "report (1).pdf"
+
+        project.mkdir(parents=True)
+        document.write_text("x", encoding="utf-8")
+        with mock.patch.object(gemini, "PERSONAL_FOLDERS", (str(desktop),)):
+            denied = gemini._list_unused_personal_folders([str(project)])
+        deny = json.loads(gemini.build_settings(denied, [project]))["permissions"]["deny"]
+
+        self.assertIn(f"read_file({document})", deny)
+        self.assertNotIn(f"read_file({desktop})", deny)
+
+    def test_the_claude_folder_keeps_its_configuration_and_the_way_to_the_review(self) -> None:
+        claude = self.base / ".claude"
+        transcripts = claude / "projects" / "this-project"
+
+        for folder in (claude / "rules", claude / "skills" / "x", claude / "file-history" / "s", transcripts):
+            folder.mkdir(parents=True)
+        for name in ("CLAUDE.md", "history.jsonl"):
+            (claude / name).write_text("x", encoding="utf-8")
+        (claude / "projects" / "other-project").mkdir()
+        (claude / "projects" / "loose.jsonl").write_text("x", encoding="utf-8")
+        with mock.patch.object(gemini, "CLAUDE_HOME", str(claude)):
+            denied = gemini._list_unused_claude_entries([str(claude), str(transcripts)])
+
+        self.assertEqual(
+            sorted(denied),
+            sorted(
+                [
+                    str(claude / "file-history"),
+                    str(claude / "history.jsonl"),
+                    str(claude / "projects" / "other-project"),
+                    str(claude / "projects" / "loose.jsonl"),
+                ],
+            ),
+        )
+
+    def test_a_brief_naming_the_claude_folder_scans_only_what_stays_readable(self) -> None:
+        claude = self.base / ".claude"
+        backups = claude / "file-history" / "session"
+        skill = claude / "skills" / "x"
+        patches = (
+            mock.patch.object(gemini, "list_credential_stores", return_value=()),
+            mock.patch.object(gemini, "EXTRA_DENIED", ()),
+            mock.patch.object(gemini, "PERSONAL_FOLDERS", ()),
+            mock.patch.object(gemini, "CLAUDE_HOME", str(claude)),
+            mock.patch.object(gemini, "find_file_secret", wraps=gemini.find_file_secret),
+        )
+
+        for folder in (backups, skill):
+            folder.mkdir(parents=True)
+        (claude / "CLAUDE.md").write_text("x", encoding="utf-8")
+        (backups / ENV_NAME).write_text(SECRET_LINE, encoding="utf-8")
+        (skill / ENV_NAME).write_text(SECRET_LINE, encoding="utf-8")
+        with patches[0], patches[1], patches[2], patches[3], patches[4] as check:
+            denied = gemini.list_denied_paths([claude])
+        checked = [call.args[0] for call in check.call_args_list]
+
+        self.assertIn(str(claude / "file-history"), denied)
+        self.assertIn(str(skill / ENV_NAME), denied)
+        self.assertNotIn(str(backups / ENV_NAME), denied)
+        self.assertFalse([path for path in checked if "file-history" in path])
+
+    def test_a_link_out_of_a_folder_refused_whole_still_refuses_what_it_leads_to(self) -> None:
+        claude = self.base / ".claude"
+        plugin = claude / "plugins" / "foo"
+        outside = self.base / "work" / ENV_NAME
+
+        plugin.mkdir(parents=True)
+        outside.parent.mkdir()
+        outside.write_text(SECRET_LINE, encoding="utf-8")
+        (plugin / "note.link").symlink_to(outside)
+        with mock.patch.object(gemini, "list_credential_stores", return_value=()), mock.patch.multiple(
+            gemini, EXTRA_DENIED=(), PERSONAL_FOLDERS=(), CLAUDE_HOME=str(claude)
+        ):
+            denied = gemini.list_denied_paths([claude])
+
+        self.assertIn(str(claude / "plugins"), denied)
+        self.assertIn(str(outside), denied)
+
+    def test_a_linked_claude_folder_refuses_both_forms_and_scans_neither(self) -> None:
+        real = self.base / "dotfiles" / "claude"
+        linked = self.base / ".claude"
+        backups = real / "file-history" / "s"
+
+        backups.mkdir(parents=True)
+        (backups / ENV_NAME).write_text(SECRET_LINE, encoding="utf-8")
+        (real / "CLAUDE.md").write_text("x", encoding="utf-8")
+        linked.symlink_to(real)
+        with mock.patch.object(gemini, "list_credential_stores", return_value=()), mock.patch.multiple(
+            gemini, EXTRA_DENIED=(), PERSONAL_FOLDERS=(), CLAUDE_HOME=str(linked)
+        ), mock.patch.object(gemini, "find_file_secret", wraps=gemini.find_file_secret) as check:
+            denied = gemini.list_denied_paths([linked])
+        checked = [call.args[0] for call in check.call_args_list]
+
+        self.assertIn(str(linked / "file-history"), denied)
+        self.assertIn(str(real / "file-history"), denied)
+        self.assertFalse([path for path in checked if "file-history" in path])
+
+    def test_a_linked_folder_on_the_way_to_the_review_stays_open(self) -> None:
+        desktop = self.base / "Desktop"
+        other = desktop / "other"
+        real_codes = self.base / "Volumes" / "codes"
+        project = real_codes / "app"
+
+        for folder in (project, other):
+            folder.mkdir(parents=True)
+        (desktop / "codes").symlink_to(real_codes)
+        (desktop / "cv.pdf").write_text("x", encoding="utf-8")
+        with mock.patch.object(gemini, "PERSONAL_FOLDERS", (str(desktop),)):
+            via_link = gemini._list_unused_personal_folders([str(desktop / "codes" / "app")])
+            via_resolved = gemini._list_unused_personal_folders([str(other), str(project)])
+
+        self.assertEqual(via_link, [str(desktop / "cv.pdf"), str(other)])
+        self.assertEqual(via_resolved, [str(desktop / "cv.pdf")])
+        gemini.build_settings(via_link, [project, desktop / "codes" / "app"])
+        gemini.build_settings({form for path in via_resolved for form in gemini._path_forms(path)}, [project, other])
+
+    def test_a_link_back_above_a_personal_folder_opens_nothing(self) -> None:
+        desktop = self.base / "Desktop"
+        link = desktop / "up"
+
+        desktop.mkdir()
+        (desktop / "cv2.pdf").write_text("x", encoding="utf-8")
+        link.symlink_to(self.base)
+        with mock.patch.object(gemini, "list_credential_stores", return_value=()), mock.patch.multiple(
+            gemini, EXTRA_DENIED=(), PERSONAL_FOLDERS=(str(desktop),), CLAUDE_HOME=MISSING_FOLDER
+        ):
+            denied = gemini.list_denied_paths([], [str(link)])
+
+        self.assertEqual(sorted(denied), sorted([str(desktop / "cv2.pdf"), str(link)]))
+        with self.assertRaises(gemini.GeminiRefusal):
+            gemini.build_settings(denied, [link])
+
+    def test_a_linked_claude_entry_on_the_way_to_the_review_stays_open(self) -> None:
+        claude = self.base / ".claude"
+        real_projects = self.base / "Volumes" / "projects"
+        transcripts = claude / "projects" / "slug"
+
+        (real_projects / "slug").mkdir(parents=True)
+        claude.mkdir()
+        (claude / "projects").symlink_to(real_projects)
+        (claude / "history.jsonl").write_text("x", encoding="utf-8")
+        with mock.patch.object(gemini, "CLAUDE_HOME", str(claude)):
+            denied = gemini._list_unused_claude_entries([str(transcripts)])
+
+        self.assertEqual(denied, [str(claude / "history.jsonl")])
+        gemini.build_settings(denied, [transcripts])
+
+    def test_a_file_named_at_the_top_of_a_personal_folder_keeps_its_neighbours_refused(self) -> None:
+        documents = self.base / "Documents"
+        notes = documents / "my notes"
+        text = f"Read {documents}/spec.md, then {notes}/a.md and <{notes}/b.md#L3>."
+
+        notes.mkdir(parents=True)
+        for path in (documents / "spec.md", documents / "cv.pdf", notes / "a.md", notes / "b.md"):
+            path.write_text("x", encoding="utf-8")
+        with mock.patch.object(gemini, "list_credential_stores", return_value=()), mock.patch.multiple(
+            gemini, EXTRA_DENIED=(), PERSONAL_FOLDERS=(str(documents),), CLAUDE_HOME=MISSING_FOLDER
+        ):
+            unwrapped = gemini.list_denied_paths([documents], [str(documents / "spec.md"), str(documents / "my")])
+            wrapped = gemini.list_denied_paths(gemini.list_brief_folders(text), gemini.list_brief_paths(text))
+
+        self.assertEqual(sorted(unwrapped), sorted([str(documents / "cv.pdf"), str(notes)]))
+        self.assertEqual(wrapped, [str(documents / "cv.pdf")])
+
+    def test_the_claude_configuration_is_scanned_and_its_settings_refused_unless_named(self) -> None:
+        claude = self.base / ".claude"
+        skill = claude / "skills" / "x"
+        project = self.base / "project"
+
+        skill.mkdir(parents=True)
+        project.mkdir()
+        (skill / ENV_NAME).write_text(SECRET_LINE, encoding="utf-8")
+        (claude / "settings.json").write_text("{}", encoding="utf-8")
+        with mock.patch.object(gemini, "list_credential_stores", return_value=()), mock.patch.multiple(
+            gemini, EXTRA_DENIED=(), PERSONAL_FOLDERS=(), CLAUDE_HOME=str(claude)
+        ):
+            unnamed = gemini.list_denied_paths([project])
+            named = gemini.list_denied_paths([project, claude], [str(project), str(claude / "settings.json")])
+
+        self.assertEqual(sorted(unnamed), sorted([str(skill / ENV_NAME), str(claude / "settings.json")]))
+        self.assertEqual(named, [str(skill / ENV_NAME)])
+
+    def test_named_paths_are_read_whole_and_never_again_in_pieces(self) -> None:
+        parts = [
+            "Open </a b/c.md#L3>",
+            '"/q r/s"',
+            "/w(2)/etc/app.py:12",
+            "[n](file:///z/dir(1)/y.md#L5)",
+            "/u/.claude/projects/<slug>/s.jsonl",
+            "/desk/bad)dir/a.py",
+            "${HOME}/x and https://x.org/p.",
+        ]
+        text = ", ".join(parts)
+        named = [
+            "/a b/c.md#L3",
+            "/q r/s",
+            "/w(2)/etc/app.py:12",
+            "/z/dir(1)/y.md#L5",
+            "/u/.claude/projects/",
+            "/desk/bad",
+        ]
+
+        self.assertEqual(gemini.list_named_paths(text), named)
+
+    def test_only_existing_whole_paths_open_and_cut_ones_are_scanned_alone(self) -> None:
+        documents = self.base / "Documents"
+        notes = documents / "my notes"
+        work = self.base / "work"
+        text = f"Read <{notes}/b.md#L3>, {work}/my app/x.py, {documents}/ and {self.base}/missing/y.md."
+
+        for folder in (notes, documents / "my", work / "my app"):
+            folder.mkdir(parents=True)
+        (notes / "b.md").write_text("x", encoding="utf-8")
+        with mock.patch.multiple(gemini, PERSONAL_FOLDERS=(str(documents),), CLAUDE_HOME=MISSING_FOLDER):
+            paths = gemini.list_brief_paths(text)
+            folders = gemini.list_brief_folders(text)
+            cut = gemini.list_cut_path_folders(text)
+
+        self.assertEqual(paths, [str(notes / "b.md")])
+        self.assertEqual(folders, [notes])
+        self.assertEqual(cut, [work])
+
+    def test_a_brief_naming_a_personal_folder_in_passing_opens_none_of_it(self) -> None:
+        desktop = self.base / "Desktop"
+        project = self.base / "work" / "project"
+        text = f"The copy sits outside {desktop}/ now."
+
+        for folder in (desktop / "other", project):
+            folder.mkdir(parents=True)
+        with mock.patch.object(gemini, "list_credential_stores", return_value=()), mock.patch.multiple(
+            gemini, EXTRA_DENIED=(), PERSONAL_FOLDERS=(str(desktop),), CLAUDE_HOME=MISSING_FOLDER
+        ):
+            reviewed = [project, *gemini.list_brief_folders(text)]
+            denied = gemini.list_denied_paths(reviewed, [str(project), *gemini.list_brief_paths(text)])
+            gemini.build_settings(denied, reviewed)
+
+        self.assertEqual(denied, [str(desktop)])
+
+    def test_a_placeholder_in_a_claude_path_never_opens_every_project(self) -> None:
+        claude = self.base / ".claude"
+        chosen = claude / "projects" / "my slug"
+        other = claude / "projects" / "other-slug"
+        text = f"Read <{chosen}/s1.jsonl>; the skill names {claude}/projects/<working-directory-slug>/session.jsonl."
+
+        for folder in (chosen, other):
+            folder.mkdir(parents=True)
+        (chosen / "s1.jsonl").write_text("x", encoding="utf-8")
+        (other / "s2.jsonl").write_text("x", encoding="utf-8")
+        with mock.patch.object(gemini, "list_credential_stores", return_value=()), mock.patch.multiple(
+            gemini, EXTRA_DENIED=(), PERSONAL_FOLDERS=(), CLAUDE_HOME=str(claude)
+        ):
+            reviewed = gemini.list_brief_folders(text)
+            scanned = [*reviewed, *gemini.list_cut_path_folders(text)]
+            denied = gemini.list_denied_paths(scanned, gemini.list_brief_paths(text))
+            gemini.build_settings(denied, reviewed)
+
+        self.assertEqual(reviewed, [chosen])
+        self.assertIn(str(other), denied)
+        self.assertNotIn(str(chosen), denied)
+
+    def test_a_secret_file_named_at_the_top_of_a_personal_folder_is_checked_alone(self) -> None:
+        documents = self.base / "Documents"
+        secret = documents / ENV_NAME
+
+        documents.mkdir()
+        secret.write_text(SECRET_LINE, encoding="utf-8")
+        (documents / "cv.pdf").write_text("x", encoding="utf-8")
+        with mock.patch.object(gemini, "list_credential_stores", return_value=()), mock.patch.multiple(
+            gemini, EXTRA_DENIED=(), PERSONAL_FOLDERS=(str(documents),), CLAUDE_HOME=MISSING_FOLDER
+        ):
+            text = f"Read {secret}."
+            denied = gemini.list_denied_paths(gemini.list_brief_folders(text), gemini.list_brief_paths(text))
+
+        self.assertEqual(sorted(denied), sorted([str(secret), str(documents / "cv.pdf")]))
+
+    def test_a_folder_refused_whole_is_looked_through_without_checking_its_files(self) -> None:
+        claude = self.base / ".claude"
+        backups = claude / "file-history" / "s"
+        outside = self.base / "work" / ENV_NAME
+
+        backups.mkdir(parents=True)
+        outside.parent.mkdir()
+        outside.write_text(SECRET_LINE, encoding="utf-8")
+        for index in range(20):
+            (backups / f"f{index}.txt").write_text("x", encoding="utf-8")
+        (backups / "note.link").symlink_to(outside)
+        with mock.patch.object(gemini, "list_credential_stores", return_value=()), mock.patch.multiple(
+            gemini, EXTRA_DENIED=(), PERSONAL_FOLDERS=(), CLAUDE_HOME=str(claude)
+        ), mock.patch.object(gemini.os.path, "islink", wraps=os.path.islink) as islink:
+            denied = gemini.list_denied_paths([])
+        checked = [str(call.args[0]) for call in islink.call_args_list]
+
+        self.assertIn(str(outside), denied)
+        self.assertFalse([path for path in checked if path.endswith(".txt")])
+
+    def test_an_unresolved_temporary_claude_folder_refuses_both_forms_and_scans_neither(self) -> None:
+        with tempfile.TemporaryDirectory() as raw_folder:
+            claude = Path(raw_folder) / ".claude"
+            backups = claude / "file-history" / "s"
+
+            backups.mkdir(parents=True)
+            (backups / ENV_NAME).write_text(SECRET_LINE, encoding="utf-8")
+            (claude / "CLAUDE.md").write_text("x", encoding="utf-8")
+            with mock.patch.object(gemini, "list_credential_stores", return_value=()), mock.patch.multiple(
+                gemini, EXTRA_DENIED=(), PERSONAL_FOLDERS=(), CLAUDE_HOME=str(claude)
+            ), mock.patch.object(gemini, "find_file_secret", wraps=gemini.find_file_secret) as check:
+                denied = gemini.list_denied_paths([])
+            checked = [call.args[0] for call in check.call_args_list]
+
+            self.assertIn(str(claude / "file-history"), denied)
+            self.assertIn(str(claude.resolve() / "file-history"), denied)
+            self.assertFalse([path for path in checked if "file-history" in path])
+
+    def test_readable_claude_entries_are_what_the_install_puts_there(self) -> None:
+        install = load_install()
+        installed = {
+            install.CLAUDE_INSTRUCTION_FILE,
+            install.RULES_DIRECTORY,
+            install.SETTINGS_FILE,
+            install.STATUS_LINE_FILE,
+            *install.CLAUDE_CONFIG_DIRECTORIES,
+            *install.CLAUDE_CONFIG_FILES,
+        }
+
+        self.assertEqual(gemini.REVIEWABLE_CLAUDE_ENTRIES, installed - {install.SETTINGS_FILE})
 
     def test_folders_already_refused_whole_are_not_scanned(self) -> None:
         store = self.base / "store"
@@ -358,13 +741,14 @@ class DeniedPathsTest(unittest.TestCase):
             mock.patch.object(gemini, "list_credential_stores", return_value=(str(store),)),
             mock.patch.object(gemini, "EXTRA_DENIED", ()),
             mock.patch.object(gemini, "PERSONAL_FOLDERS", ()),
+            mock.patch.object(gemini, "CLAUDE_HOME", MISSING_FOLDER),
             mock.patch.object(gemini, "_find_secret_files", wraps=gemini._find_secret_files),
         )
 
         (store / "inner").mkdir(parents=True)
         (store / "inner" / ENV_NAME).write_text(SECRET_LINE, encoding="utf-8")
         make_repository(self.base / "project")
-        with patches[0], patches[1], patches[2], patches[3] as scan:
+        with patches[0], patches[1], patches[2], patches[3], patches[4] as scan:
             denied = gemini.list_denied_paths([store / "inner", self.base / "project" / ".git"])
 
         self.assertIn(str(store), denied)
@@ -521,6 +905,12 @@ class ReadingListTest(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "names 13 files"):
             runner.check_reading_list(f"Large brief: <reason>\n## Read first\n{paths}\n")
 
+    def test_wrapped_and_parenthesized_paths_count_once_each(self) -> None:
+        brief = "## Read first\n- </a/my notes/one.md#L1-L5> and </a/my notes/two.md>\n- /a/app(2)/src/main.py:10\n"
+        expected = {"/a/my notes/one.md", "/a/my notes/two.md", "/a/app(2)/src/main.py"}
+
+        self.assertEqual(runner.list_read_first_paths(brief), (expected, True))
+
     def test_web_addresses_and_slash_commands_are_not_files(self) -> None:
         brief = (
             "## Read first\n- https://www.figma.com/design/abc and http://localhost:3000/board\n"
@@ -586,6 +976,7 @@ class GeminiRunTest(unittest.TestCase):
         for patcher in (
             mock.patch.object(Path, "home", return_value=self.home),
             mock.patch.object(gemini, "PERSONAL_FOLDERS", ()),
+            mock.patch.object(gemini, "CLAUDE_HOME", str(self.home / ".claude")),
             mock.patch.object(gemini, "list_credential_stores", return_value=()),
         ):
             patcher.start()

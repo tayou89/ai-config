@@ -104,6 +104,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
+from cache_folders import CACHE_TAG_FILE, is_cache_tag
 from integration_commands import (
     BRANCH_REF_PREFIX,
     ENCODING,
@@ -159,8 +160,7 @@ REPOSITORY_PROBLEM = "folders holding their own Git repository, whose commits ma
 KEPT_PROBLEM = "ignored files that nothing shows are made again or kept elsewhere"
 KEPT_ADVICE = "Whether they may go is the project's call, not this tool's: list what its tools make again in cleanupIgnored in .agent-workflow.json through a pull request (patterns are read from the repository root; write **/<name> for any depth), or move what is worth keeping out of the worktree, then run this again. Without asking, this tool already removes caches a CACHEDIR.TAG marks, copies the original checkout's .worktreeinclude names that still equal its files, and files the program that made them listed, still unchanged, in disposable-files.sha256 in the worktree's Git folder"
 MAX_SHOWN_PATHS = 5
-CACHE_TAG_FILE = b"CACHEDIR.TAG"
-CACHE_TAG_SIGNATURE = b"Signature: 8a477f597d28d172789f06886806bc55"
+CACHE_TAG_NAME = os.fsencode(CACHE_TAG_FILE)
 WORKTREE_INCLUDE_FILE = ".worktreeinclude"
 DISPOSABLE_RECORD_FILE = "disposable-files.sha256"
 GIT_FOLDER_QUERY = ("rev-parse", "--absolute-git-dir")
@@ -741,22 +741,9 @@ def _is_unlinked_file(root: Path, name: str) -> bool:
 def _list_tagged_caches(worktree: Path, ignored: Sequence[bytes]) -> list[bytes]:
     """The specification marks a folder's whole tree as rebuildable; only an ignored tag counts, so one Git tracks
     cannot vouch for files beside it."""
-    tags = [path for path in ignored if os.path.basename(path) == CACHE_TAG_FILE]
+    tags = [path for path in ignored if os.path.basename(path) == CACHE_TAG_NAME]
 
-    return [os.path.dirname(tag) for tag in tags if _is_cache_tag(worktree / os.fsdecode(tag))]
-
-
-def _is_cache_tag(path: Path) -> bool:
-    """The specification requires an ordinary file, not a link, whose first 43 bytes are the signature."""
-    try:
-        return stat.S_ISREG(path.lstat().st_mode) and _read_start(path, len(CACHE_TAG_SIGNATURE)) == CACHE_TAG_SIGNATURE
-    except OSError:
-        return False
-
-
-def _read_start(path: Path, size: int) -> bytes:
-    with path.open("rb") as opened:
-        return opened.read(size)
+    return [os.path.dirname(tag) for tag in tags if is_cache_tag(worktree / os.fsdecode(tag))]
 
 
 def _list_nested_repositories(worktree: Path) -> list[bytes]:

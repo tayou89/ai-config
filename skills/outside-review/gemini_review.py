@@ -3,9 +3,10 @@
 The reviewer runs as the `outside-reviewer` agent, whose only tool is `read_file`: Antigravity's permission rules
 did not stop its web search, subagent, schedule, and message tools, while an agent's tool list removed them (tests on
 2026-12-07, Antigravity CLI 1.5.25), so the run checks that agent before it starts. Deny rules still refuse writes, web,
-and MCP, and refuse reading the credential stores, Git folders, personal folders the review does not use, and every
-secret-looking file in the folders the review is given. A read a deny rule refuses lets the run go on, while a refused
-action ends it with no answer, so an empty answer, a refused action, or a failed exit fails the review.
+and MCP, and refuse reading the credential stores, Git folders, personal folders the review does not use, everything in
+the Claude folder but the configuration the install puts there other than its settings, and every secret-looking file
+in the folders the review is given and in that configuration. A read a deny rule refuses lets the run go on, while a
+refused action ends it with no answer, so an empty answer, a refused action, or a failed exit fails the review.
 """
 
 from __future__ import annotations
@@ -13,6 +14,7 @@ from __future__ import annotations
 import contextlib
 import functools
 import glob
+import itertools
 import json
 import os
 import re
@@ -86,7 +88,8 @@ USAGE_TIMEOUT_SECONDS = 60
 WILDCARDS = "*?["
 RECURSIVE_WILDCARD = "**"
 FOLDER_WILDCARD = "/**"
-RULE_END = ")"
+RULE_OPEN = "("
+RULE_CLOSE = ")"
 GIT_FOLDER = ".git"
 GIT_NULL_SEPARATED = "-z"
 NULL_SEPARATOR = "\0"
@@ -94,11 +97,44 @@ SKIPPED_FOLDERS = frozenset({GIT_FOLDER, "node_modules", ".venv", "__pycache__",
 MAXIMUM_SCANNED_FILES = 50_000
 EXTRA_DENIED = ("~/.gemini", "~/.codex")
 PERSONAL_FOLDERS = ("~/Desktop", "~/Documents", "~/Downloads", "~/Movies", "~/Music", "~/Pictures")
+CLAUDE_HOME = "~/.claude"
+# What install.py puts in the Claude folder that a review checks the work against, but its settings, which keep each
+# computer's own lines and open only when a brief names them. The rest of the folder is every session's transcripts,
+# file backups, prompt history, and app state.
+REVIEWABLE_CLAUDE_ENTRIES = frozenset(
+    {
+        "CLAUDE.md",
+        "rules",
+        "skills",
+        "scripts",
+        "agents",
+        "commands",
+        "output-styles",
+        "statusline-command.sh",
+        "keybindings.json",
+    },
+)
 UNSCANNED_FOLDERS = ("/", "~", "/tmp", "/private/tmp", "/var", "/private/var")
 FALLBACK_STEP = "use Codex (--reviewer codex) if the user subscribes to it, or use a same-family reviewer if not"
 INSTALL_STEP = "install.py --from-upstream --apply"
 ALWAYS_DENIED = ("write_file(*)", "read_url(*)", "execute_url(*)", "mcp(*)")
-ABSOLUTE_PATH = re.compile(r"(?<![\w.~])(/[^\s`\"'<>()\[\]{}|,;]+)")
+PATH_CHARACTERS = r"[^\s`\"'<>()\[\]{}|,;]"
+PATH_BODY = rf"{PATH_CHARACTERS}*(?:\({PATH_CHARACTERS}*\){PATH_CHARACTERS}*)*"
+# One scan from left to right, so a path wrapped in angle brackets or quotes, which may hold spaces, is read whole and
+# never again in pieces (2026-12-21: the pieces of a wrapped path opened a neighbour with the same start); a plain path
+# may hold paired parentheses and follow `file://`, while a web address's `//host` and what follows a closing
+# parenthesis are no path.
+FILE_URL_START = r"(?:file://)?"
+ANGLE_PATH = rf"<{FILE_URL_START}(/[^\n<>]+)>"
+DOUBLE_QUOTED_PATH = rf"\"{FILE_URL_START}(/[^\n\"]+)\""
+SINGLE_QUOTED_PATH = rf"'{FILE_URL_START}(/[^\n']+)'"
+PLAIN_PATH = rf"(?<![\w.~/)>}}]){FILE_URL_START}(?P<plain>/(?!/){PATH_BODY})"
+BRIEF_PATH = re.compile(f"{ANGLE_PATH}|{DOUBLE_QUOTED_PATH}|{SINGLE_QUOTED_PATH}|{PLAIN_PATH}")
+PLAIN_GROUP = "plain"
+# A plain path followed by one of these, or by a closing parenthesis inside a word, was cut off mid-name, as in a
+# placeholder such as `projects/<slug>/` or a name with a parenthesis that has no pair.
+CUT_MARKS = "<({["
+LINE_REFERENCE = re.compile(r"(#L\d+(-L?\d+)?|(:\d+(-\d+)?)+)$")
 PATH_TRAILING_MARKS = ".:"
 
 
@@ -174,38 +210,130 @@ def build_command(prompt: str, folders: Iterable[Path], settings: str, model: st
     return command
 
 
-def build_settings(denied_paths: Iterable[str]) -> str:
-    """Default mode (`agentMode` empty), so an action that would ask is refused in a run nobody watches."""
-    deny = [*ALWAYS_DENIED, *(f"{READ_TOOL}({path})" for path in sorted({_cut_rule_end(path) for path in denied_paths}))]
+def build_settings(denied_paths: Iterable[str], review_folders: Iterable[Path]) -> str:
+    """Default mode (`agentMode` empty), so an action that would ask is refused in a run nobody watches; the review's
+    folders, but those refused by design, are the ones a rule must never hide, as the reviewer would read nothing
+    there."""
+    stores = _list_stores()
+    readable = [folder for folder in review_folders if not _is_denied_folder(folder, stores)]
+    folders = [form for folder in readable for form in _path_forms(str(folder))]
+    targets = sorted({_find_rule_target(path, folders) for path in denied_paths})
+    deny = [*ALWAYS_DENIED, *(f"{READ_TOOL}({target})" for target in targets)]
     settings = {"agentMode": "", "permissions": {"deny": deny, "allow": [f"{READ_TOOL}(*)"]}}
 
     return json.dumps(settings, ensure_ascii=False)
 
 
+def list_named_paths(text: str) -> list[str]:
+    """Each absolute local path the text names, as written but for a `file://` start and closing marks: whole when
+    wrapped or plain, and cut off mid-name, each where it appears."""
+    return [path for path, _ in _find_named_paths(text)]
+
+
+def list_brief_paths(brief_text: str) -> list[str]:
+    """Each existing path the brief names whole, without a line reference that is not part of its name: the paths the
+    review reads, whose way stays open. A wide folder named alone (the home, a temporary, a personal, or the Claude
+    folder) opens nothing, as briefs name one in passing, and a path cut off mid-name or missing opens nothing, since
+    what it meant is unknown (2026-12-21: such pieces opened a neighbour, every project's transcripts, and the whole
+    Desktop)."""
+    whole, _ = _read_brief_paths(brief_text)
+
+    return [path for path in whole if os.path.lexists(path) and not _is_wide_folder(path)]
+
+
 def list_brief_folders(brief_text: str) -> list[Path]:
-    """The folders of the absolute paths the brief names, since the reviewer is sent to read there; a folder as wide as
-    the home folder is left out, as scanning it would take too long, and its secrets rely on the store list alone."""
-    unscanned = {os.path.realpath(os.path.expanduser(folder)) for folder in UNSCANNED_FOLDERS}
-    folders: dict[str, Path] = {}
+    """The folders the brief sends the reviewer to read, which a rule must never hide: each named folder and each named
+    file's folder, but a wide folder, which would take too long to scan; a file at the top of one is checked alone."""
+    folders = [_find_folder(path) for path in list_brief_paths(brief_text)]
 
-    for match in ABSOLUTE_PATH.finditer(brief_text):
-        path = match.group(1).rstrip(PATH_TRAILING_MARKS)
-        folder = path if os.path.isdir(path) else os.path.dirname(path)
-
-        if os.path.isdir(folder) and os.path.realpath(folder) not in unscanned:
-            folders.setdefault(os.path.abspath(folder), Path(os.path.abspath(folder)))
-    return list(folders.values())
+    return _list_narrow_folders(folders)
 
 
-def list_denied_paths(folders: Iterable[Path]) -> list[str]:
-    """Every credential store, the Antigravity and Codex folders, the personal folders the review does not use, each
-    Git folder, and each secret-looking file inside the folders the review gets, as written and as resolved."""
-    stores = [path for store in (*list_credential_stores(), *EXTRA_DENIED) for path in _expand_store(store)]
-    scanned = [Path(os.path.abspath(folder)) for folder in folders if not _is_denied_folder(folder, stores)]
-    found = [path for folder in scanned for path in (*_find_git_folders(folder), *_find_secret_files(folder))]
-    paths = {*stores, *_list_unused_personal_folders(scanned), *found}
+def list_cut_path_folders(brief_text: str) -> list[Path]:
+    """The folder of each path the brief names cut off mid-name or missing, when that folder exists, such as a path with
+    a space outside angle brackets or quotes: scanned for secrets as the folders of every named path once were, but
+    neither opened nor kept from rules, since what the brief meant is unknown."""
+    whole, cut = _read_brief_paths(brief_text)
+    unsure = [*cut, *(path for path in whole if not os.path.lexists(path))]
 
-    return sorted({form for path in paths for form in _path_forms(path)})
+    return _list_narrow_folders([folder for folder in map(_find_folder, unsure) if os.path.isdir(folder)])
+
+
+def _find_folder(path: str) -> str:
+    return path if os.path.isdir(path) else os.path.dirname(path)
+
+
+def _list_narrow_folders(folders: list[str]) -> list[Path]:
+    """Each folder once, but a wide one, whose scan would take too long and whose entries are judged one by one."""
+    return [Path(folder) for folder in dict.fromkeys(folders) if not _is_wide_folder(folder)]
+
+
+def _find_named_paths(text: str) -> Iterator[tuple[str, bool]]:
+    """A path's closing marks end the sentence around it rather than its name."""
+    for match in BRIEF_PATH.finditer(text):
+        after = text[match.end() : match.end() + 2]
+        is_cut = match.group(PLAIN_GROUP) is not None and _is_cut_end(after)
+        path = next(group for group in match.groups() if group is not None)
+
+        yield path.rstrip(PATH_TRAILING_MARKS), is_cut
+
+
+def _is_cut_end(after: str) -> bool:
+    """A placeholder or an unpaired parenthesis right after a plain path shows its name went on, while a closing
+    parenthesis followed by a space or the end closes the text around it."""
+    if after.startswith(RULE_CLOSE):
+        return bool(re.match(PATH_CHARACTERS, after[1:]))
+    else:
+        return bool(after) and after[0] in CUT_MARKS
+
+
+def _read_brief_paths(brief_text: str) -> tuple[list[str], list[str]]:
+    named = list(_find_named_paths(brief_text))
+    whole = [_clean_brief_path(path) for path, is_cut in named if not is_cut]
+    cut = [os.path.abspath(path) for path, is_cut in named if is_cut]
+
+    return list(dict.fromkeys(whole)), list(dict.fromkeys(cut))
+
+
+def _is_wide_folder(path: str) -> bool:
+    return bool(_path_forms(path) & _list_folder_forms((*UNSCANNED_FOLDERS, *PERSONAL_FOLDERS, CLAUDE_HOME)))
+
+
+def _list_folder_forms(folders: Iterable[str]) -> set[str]:
+    return {form for folder in folders for form in _path_forms(os.path.expanduser(folder))}
+
+
+def _find_claude_home() -> str:
+    return os.path.abspath(os.path.expanduser(CLAUDE_HOME))
+
+
+def _clean_brief_path(path: str) -> str:
+    trimmed = path.rstrip(PATH_TRAILING_MARKS)
+
+    return os.path.abspath(trimmed if os.path.lexists(trimmed) else LINE_REFERENCE.sub("", trimmed))
+
+
+def list_denied_paths(folders: Iterable[Path], used_paths: Iterable[str] | None = None) -> list[str]:
+    """Every credential store, the Antigravity and Codex folders, the personal folders the review does not use, the
+    Claude folder's private entries, each Git folder, and each secret-looking file inside the folders the review gets
+    and the Claude configuration it can read, as written and as resolved. The existing used paths (the given folders
+    when none are given) are what the review reads: the way to each stays open, and a used file outside the scanned
+    folders, such as one at the top of a personal folder, is checked alone. A scan passes over what is refused whole."""
+    stores = _list_stores()
+    claude_home = Path(_find_claude_home())
+    given = [Path(os.path.abspath(folder)) for folder in folders if not _is_denied_folder(folder, stores)]
+    claude = [claude_home] if claude_home.is_dir() and not _is_denied_folder(claude_home, stores) else []
+    scanned = list(dict.fromkeys([*given, *claude]))
+    named = [str(folder) for folder in given] if used_paths is None else list(used_paths)
+    readable = [path for path in named if os.path.lexists(path) and not _is_denied_folder(Path(path), stores)]
+    used = _list_way_ends(readable)
+    refused = [*stores, *_list_unused_personal_folders(used), *_list_unused_claude_entries(used)]
+    skipped = _list_skipped_paths(refused)
+    found = [path for folder in scanned for path in (*_find_git_folders(folder), *_find_secret_files(folder, skipped))]
+    alone = [path for path in readable if os.path.isfile(path) and not _is_inside_any(path, scanned)]
+    paths = {*refused, *found, *(path for path in alone if _is_secret_file(path))}
+
+    return sorted({form for path in paths for form in _refusal_forms(path)})
 
 
 def check_argument_size(text: str, label: str) -> None:
@@ -508,11 +636,47 @@ def _has_wildcard(path: str) -> bool:
     return any(mark in path for mark in WILDCARDS)
 
 
-def _cut_rule_end(path: str) -> str:
-    """A `)` would end the rule early, so such a path is refused through the nearest folder above it without one."""
-    while RULE_END in path:
-        path = os.path.dirname(path)
-    return path
+def _find_rule_target(path: str, review_folders: list[str]) -> str:
+    """Antigravity 1.6.1 takes a rule's target from its first opening parenthesis to the closing one that ends the rule
+    and compares it as a plain path, with no pattern (read from the program on 2026-12-21), so every parenthesis in a
+    target stays in it; as no run has shown it, a name whose parentheses do not pair is still refused through the
+    nearest folder above it whose names pair."""
+    target = path
+
+    while not _has_paired_parentheses(target):
+        target = os.path.dirname(target)
+    _check_rule_target(path, target, review_folders)
+    return target
+
+
+def _has_paired_parentheses(path: str) -> bool:
+    """Each name pairs on its own, so an opening in a folder's name and a closing in a file's name inside it never
+    count as one pair."""
+    return all(_has_paired_name(name) for name in path.split(os.sep))
+
+
+def _has_paired_name(text: str) -> bool:
+    depths = list(itertools.accumulate((int(mark == RULE_OPEN) - int(mark == RULE_CLOSE) for mark in text), initial=0))
+
+    return min(depths) >= 0 and depths[-1] == 0
+
+
+def _check_rule_target(path: str, target: str, review_folders: list[str]) -> None:
+    """A rule that holds the review's own folders, or that refuses a folder inside them in place of one path, would hide
+    files the reviewer must read, as a Desktop file whose name had a parenthesis once did to every project on the
+    Desktop (2026-12-21)."""
+    covered = [folder for folder in review_folders if _is_within(folder, target)]
+    hidden = [folder for folder in review_folders if target != path and _is_within(target, folder)]
+
+    if covered or hidden:
+        reason = (
+            f"{path} has a parenthesis without its pair, so {target} would be refused in its place"
+            if target != path
+            else f"{path} would be refused"
+        )
+        guidance = f"put the review's files elsewhere or {FALLBACK_STEP}, and leave that entry as it is, as it may be the user's own file"
+
+        raise GeminiRefusal(f"{reason}, hiding files of the review's folder {(covered or hidden)[0]}; {guidance}")
 
 
 def _path_forms(path: str) -> set[str]:
@@ -520,29 +684,122 @@ def _path_forms(path: str) -> set[str]:
     return {os.path.abspath(path), os.path.realpath(path)}
 
 
-def _list_unused_personal_folders(scanned: list[Path]) -> list[str]:
-    """Each personal folder that holds none of the review's folders, and in one that does, each entry that is not on the
-    way to them, so a review of notes kept in Documents cannot read a resume kept beside them."""
-    used = [os.path.realpath(folder) for folder in scanned]
+def _list_way_ends(paths: list[str]) -> list[str]:
+    """Where the way to each path the review uses ends: a folder is itself, and a file is its folder, but at the top of
+    a personal or the Claude folder, where unrelated entries sit side by side, a file is itself (2026-12-21: a brief
+    naming a file at the top of Documents left all of Documents readable)."""
+    tops = _list_folder_forms((*PERSONAL_FOLDERS, CLAUDE_HOME))
+    ends: list[str] = []
+
+    for absolute_path in map(os.path.abspath, paths):
+        folder = _find_folder(absolute_path)
+
+        ends.append(absolute_path if _path_forms(folder) & tops and folder != absolute_path else folder)
+    return ends
+
+
+def _list_unused_personal_folders(used: list[str]) -> list[str]:
+    """Each personal folder that holds none of the review's paths, and in one that does, each entry that is not on the
+    way to any of them, so a review of notes kept in Documents cannot read a resume kept beside them; a linked entry
+    leading to a used path named in its resolved form is on the way too, as refusing it would refuse that path."""
     denied: list[str] = []
 
-    for personal in (os.path.realpath(os.path.expanduser(folder)) for folder in PERSONAL_FOLDERS):
-        inside = [path for path in used if _is_within(path, personal)]
-
+    for personal in (os.path.abspath(os.path.expanduser(folder)) for folder in PERSONAL_FOLDERS):
         if os.path.isdir(personal):
-            denied.extend(_list_unused_entries(personal, inside))
+            denied.extend(_list_unused_entries(personal, used))
     return denied
 
 
-def _list_unused_entries(personal: str, inside: list[str]) -> list[str]:
+def _list_unused_entries(personal: str, used: list[str]) -> list[str]:
+    inside = [path for path in used if _is_on_the_way(personal, path)]
+
     if not inside:
         return [personal]
-    elif personal in inside:
+    elif any(_is_within(personal, os.path.abspath(path)) for path in inside):
         return []
     else:
-        entries = [os.path.join(personal, name) for name in os.listdir(personal)]
+        entries = [os.path.join(personal, name) for name in sorted(os.listdir(personal))]
 
-        return [entry for entry in entries if not any(_is_within(path, entry) for path in inside)]
+        return [entry for entry in entries if _is_link_back(entry) or not _is_on_any_way(entry, used)]
+
+
+def _list_unused_claude_entries(used: list[str]) -> list[str]:
+    """Everything in the Claude folder but the installed configuration and the way to the review's paths: the folder
+    keeps every session's transcripts, file backups, and prompt history, and a brief naming its CLAUDE.md had the scan
+    walk all of it, refusing 1,113 paths in 116,608 bytes, more than one argument carries (2026-12-21)."""
+    home = _find_claude_home()
+
+    if os.path.isdir(home):
+        return _list_entries_off_the_way(home, used, REVIEWABLE_CLAUDE_ENTRIES, frozenset())
+    else:
+        return []
+
+
+def _list_entries_off_the_way(folder: str, used: list[str], kept: frozenset[str], seen: frozenset[str]) -> list[str]:
+    """Each entry neither kept nor on the way to a used path, and the same inside each entry on the way that is not a
+    used path itself, so nothing beside the way stays readable, at any depth; a link back to a folder already passed is
+    refused whole, which stops the start if it holds the review's folders."""
+    refused: list[str] = []
+    passed = seen | {os.path.realpath(folder)}
+
+    for entry in (os.path.join(folder, name) for name in sorted(os.listdir(folder)) if name not in kept):
+        inside = [path for path in used if _is_on_the_way(entry, path)]
+
+        if not inside or os.path.realpath(entry) in passed or _is_link_back(entry):
+            refused.append(entry)
+        elif not any(_is_on_the_way(path, entry) for path in inside):
+            refused.extend(_list_entries_off_the_way(entry, used, frozenset(), passed))
+    return refused
+
+
+def _is_inside_any(path: str, folders: list[Path]) -> bool:
+    return any(_is_on_the_way(str(folder), path) for folder in folders)
+
+
+def _is_on_any_way(entry: str, used: list[str]) -> bool:
+    return any(_is_on_the_way(entry, path) for path in used)
+
+
+def _is_on_the_way(entry: str, path: str) -> bool:
+    """Whether `path` is `entry` or inside it, as written or as resolved, so a linked folder on the way stays open."""
+    return _is_within(os.path.abspath(path), os.path.abspath(entry)) or _is_within(
+        os.path.realpath(path), os.path.realpath(entry)
+    )
+
+
+def _is_link_back(entry: str) -> bool:
+    """Whether the entry is a link to the folder it sits in or one above it, so that, as resolved, it would hold every
+    entry beside it (2026-12-21: a Desktop link to the user folder, named in a brief, opened the whole Desktop)."""
+    return os.path.islink(entry) and _is_within(os.path.realpath(os.path.dirname(entry)), os.path.realpath(entry))
+
+
+def _refusal_forms(path: str) -> set[str]:
+    """A link that leads back above itself is refused as written alone, as its resolved form would refuse the folders
+    the review reads and the entries beside it are refused on their own."""
+    return {os.path.abspath(path)} if _is_link_back(path) else _path_forms(path)
+
+
+def _list_skipped_paths(refused: list[str]) -> list[str]:
+    """What a scan passes over: paths refused whole, whose files need no rule of their own, in both of their forms."""
+    return sorted({form for path in refused for form in _refusal_forms(path)})
+
+
+def _is_skipped(path: str, skipped: list[str]) -> bool:
+    return any(_is_within(path, folder) for folder in skipped)
+
+
+def _is_passed_over(path: str, skipped: list[str]) -> bool:
+    """A path refused whole needs no check of its own, unless it is a link that leads out of what is refused, since the
+    file it leads to was refused through it when every file was scanned."""
+    return _is_skipped(path, skipped) and not _is_link_out(path, skipped)
+
+
+def _is_link_out(path: str, skipped: list[str]) -> bool:
+    return os.path.islink(path) and not _is_skipped(os.path.realpath(path), skipped)
+
+
+def _list_stores() -> list[str]:
+    return [path for store in (*list_credential_stores(), *EXTRA_DENIED) for path in _expand_store(store)]
 
 
 def _is_denied_folder(folder: Path, stores: list[str]) -> bool:
@@ -565,10 +822,10 @@ def _find_git_folders(folder: Path) -> list[str]:
     return found
 
 
-def _find_secret_files(folder: Path) -> list[str]:
+def _find_secret_files(folder: Path, skipped: list[str]) -> list[str]:
     """Inside a repository, untracked and changed files by name and content, tracked files by name; elsewhere every
     file by name and content. A link is judged by its own name and by the file it leads to."""
-    full_check, name_check = _list_candidate_files(folder)
+    full_check, name_check = _list_candidate_files(folder, skipped)
 
     if len(full_check) + len(name_check) > MAXIMUM_SCANNED_FILES:
         raise GeminiRefusal(
@@ -633,35 +890,65 @@ def _read_scanned_file(path: str) -> bytes | None:
         raise _UnreadableFileError(path) from error
 
 
-def _list_candidate_files(folder: Path) -> tuple[list[str], list[str]]:
+def _list_candidate_files(folder: Path, skipped: list[str]) -> tuple[list[str], list[str]]:
     untracked = _read_git_names(folder, ["ls-files", "--others"])
 
     if untracked is None:
-        return list(_walk_files(folder)), []
+        return list(_walk_files(folder, skipped)), []
     else:
         changed = set(_read_git_names(folder, ["diff", "--name-only", "--no-renames", "HEAD"]) or [])
         tracked = _read_git_names(folder, ["ls-files"]) or []
-        full_check = [path for name in [*untracked, *changed] for path in _expand_entry(folder, name)]
+        full_check = [path for name in [*untracked, *changed] for path in _expand_entry(folder, name, skipped)]
+        name_check = [str(folder / name) for name in tracked if name not in changed]
 
-        return full_check, [str(folder / name) for name in tracked if name not in changed]
+        return full_check, [path for path in name_check if not _is_passed_over(path, skipped)]
 
 
-def _expand_entry(folder: Path, name: str) -> list[str]:
+def _expand_entry(folder: Path, name: str, skipped: list[str]) -> list[str]:
     """Git lists a nested repository or a linked folder as one entry, so the folder is walked instead."""
     path = folder / name
 
-    if SKIPPED_FOLDERS.intersection(Path(name).parts):
+    if SKIPPED_FOLDERS.intersection(Path(name).parts) or _is_passed_over(str(path), skipped):
         return []
     elif path.is_dir():
-        return list(_walk_files(path))
+        return list(_walk_files(Path(os.path.realpath(path)) if _is_skipped(str(path), skipped) else path, skipped))
     else:
         return [str(path)]
 
 
-def _walk_files(folder: Path) -> Iterator[str]:
-    for current, folders, files in os.walk(folder):
-        folders[:] = [name for name in folders if name not in SKIPPED_FOLDERS]
-        yield from (os.path.join(current, name) for name in files)
+def _walk_files(folder: Path, skipped: list[str]) -> Iterator[str]:
+    """Every file but those refused whole; a folder refused whole is still looked through, for the links that lead out
+    of it, by its entries' types alone, so its other files cost no check (the Claude folder, scanned on every start,
+    held 36,071 files on 2026-12-21)."""
+    if _is_skipped(str(folder), skipped):
+        yield from _find_links_out(str(folder), skipped)
+    else:
+        for current, folders, files in os.walk(folder):
+            children = [(name, os.path.join(current, name)) for name in folders if name not in SKIPPED_FOLDERS]
+            refused = [path for _, path in children if _is_skipped(path, skipped) and not os.path.islink(path)]
+            paths = [os.path.join(current, name) for name in files]
+
+            folders[:] = [name for name, path in children if not _is_skipped(path, skipped)]
+            yield from (path for path in paths if not _is_passed_over(path, skipped))
+            for path in refused:
+                yield from _find_links_out(path, skipped)
+
+
+def _find_links_out(folder: str, skipped: list[str]) -> Iterator[str]:
+    for entry in _read_entries(folder):
+        if entry.is_dir(follow_symlinks=False) and entry.name not in SKIPPED_FOLDERS:
+            yield from _find_links_out(entry.path, skipped)
+        elif entry.is_symlink() and not entry.is_dir() and _is_link_out(entry.path, skipped):
+            yield entry.path
+
+
+def _read_entries(folder: str) -> list[os.DirEntry[str]]:
+    """A folder that cannot be listed has nothing to check, as `os.walk` treats it."""
+    try:
+        with os.scandir(folder) as entries:
+            return list(entries)
+    except OSError:
+        return []
 
 
 def _read_git_names(folder: Path, arguments: list[str]) -> list[str] | None:
