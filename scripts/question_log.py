@@ -108,6 +108,8 @@ _SECRET_PATTERNS = (
     re.compile(r"\b[rs]k_(?:live|test)_[A-Za-z0-9]{6,}"),
     re.compile(r"\b(?:ghp|gho|ghu|ghs|ghr|github_pat|glpat|xox[abpors])[-_][A-Za-z0-9_-]{16,}"),
     re.compile(r"\b(?:AKIA|ASIA)[0-9A-Z]{16}\b"),
+)
+_LONG_SECRET_PATTERNS = (
     re.compile(r"\b[A-Za-z0-9+/_-]{40,}={0,2}"),
     re.compile(r"\b[0-9a-fA-F]{32,}\b"),
 )
@@ -117,27 +119,43 @@ _VALUE_WORD_GROUP = "value_word"
 _VALUE_GROUP = "value"
 _QUOTES = "\"'`"
 _KOREAN_VALUE_WORDS = r"값|키|번호|코드"
-_KOREAN_PARTICLES = r"으로|로|은|는|이|가|을|를"
+_KOREAN_PARTICLES = r"으로|로|은|는|이|가|을|를|도|만"
 _LABEL_ASSIGNMENT_PATTERN = re.compile(
-    rf"(?i)(?P<{_LABEL_GROUP}>(?:{_SECRET_WORDS})[A-Za-z0-9_.-]{{0,40}}(?:[ \t]?(?:{_KOREAN_VALUE_WORDS}))?"
+    rf"(?i)(?P<{_LABEL_GROUP}>(?:{_SECRET_WORDS})[A-Za-z0-9_.가-힣-]{{0,80}}(?:[ \t]?(?:{_KOREAN_VALUE_WORDS}))?"
     rf"[{_QUOTES}]?\s*[:=]\s*(?:[{_QUOTES}]\s*)?)"
     rf"(?P<{_VALUE_GROUP}>[^\s{_QUOTES},]+)"
 )
+_NESTED_LABEL_VALUE = re.compile(
+    rf"(?:[A-Za-z0-9가-힣]*[_.-]|[a-z0-9]+(?=[A-Z]))?(?i:{_SECRET_WORDS})(?:[_.-][A-Za-z0-9_.가-힣-]*)?[{_QUOTES}]?[:=]"
+)
 _LABEL_PARTICLE_PATTERN = re.compile(
     rf"(?i)(?P<{_LABEL_GROUP}>(?P<{_WORD_GROUP}>{_SECRET_WORDS})s?(?P<{_VALUE_WORD_GROUP}>[ \t]?값)?"
-    rf"[{_QUOTES}]?(?:{_KOREAN_PARTICLES})\s*[{_QUOTES}]?)"
+    rf"[{_QUOTES}]?(?:{_KOREAN_PARTICLES})[{_QUOTES}]?\s*[{_QUOTES}]?)"
     rf"(?P<{_VALUE_GROUP}>[^\s{_QUOTES},]+)"
 )
+_SPACED_SHORT_WORDS = rf"(?:(?<![A-Za-z])|(?<=[tThH])|(?<=[dD][bB])|(?-i:(?<=[a-z0-9])(?=[A-Z])))(?:{_SHORT_WORDS})"
 _LABEL_SPACE_PATTERN = re.compile(
-    rf"(?P<{_LABEL_GROUP}>(?P<{_WORD_GROUP}>(?i:{_STRONG_WORDS}|{_LONG_WEAK_WORDS})"
-    rf"|(?:(?<![A-Za-z])|(?<=[a-z0-9])(?=[A-Z]))(?i:{_SHORT_WORDS}))"
-    rf"(?i:s?(?P<{_VALUE_WORD_GROUP}>[ \t]?값)?(?:[{_QUOTES}]?(?![A-Za-z])\s+[{_QUOTES}]?|[{_QUOTES}](?!s(?![A-Za-z0-9])))))"
+    rf"(?i)(?P<{_LABEL_GROUP}>(?P<{_WORD_GROUP}>{_STRONG_WORDS}|{_LONG_WEAK_WORDS}|{_SPACED_SHORT_WORDS})s?"
+    rf"(?P<{_VALUE_WORD_GROUP}>[ \t]?값)?"
+    rf"(?:[{_QUOTES}]?(?![A-Za-z])\s+[{_QUOTES}]?|[{_QUOTES}]{{1,2}}(?!s(?![A-Za-z0-9]))))"
     rf"(?P<{_VALUE_GROUP}>[^\s{_QUOTES},]+)"
 )
 _LABEL_GLUED_PATTERN = re.compile(
-    rf"(?i)(?P<{_LABEL_GROUP}>(?P<{_WORD_GROUP}>{_SECRET_WORDS})(?P<{_VALUE_WORD_GROUP}>값)?)(?!(?:{_KOREAN_PARTICLES}))"
-    rf"(?P<{_VALUE_GROUP}>[^\s{_QUOTES},:=]+)(?![^\s{_QUOTES},:=])(?!\s*[:=])"
+    rf"(?P<{_LABEL_GROUP}>(?P<{_WORD_GROUP}>(?i:{_STRONG_WORDS}|{_LONG_WEAK_WORDS})"
+    rf"|(?:(?<![A-Za-z])|(?<=[a-z0-9])(?=[A-Z]))(?i:{_SHORT_WORDS})|(?i:{_SHORT_WORDS})(?![A-Za-z]))"
+    rf"(?P<{_VALUE_WORD_GROUP}>값)?)(?!(?:{_KOREAN_PARTICLES}))"
+    rf"(?P<{_VALUE_GROUP}>[^\s{_QUOTES},:=]+)(?![^\s{_QUOTES},:=])"
 )
+_ASSIGNMENT_AFTER = re.compile(r"[ \t]*[:=]")
+_SEGMENT_GROUP = "segment"
+_MIXED_SEGMENT_MIN_LENGTH = 8
+_NAME_CONTINUATION = re.compile(rf"[sS]?[-_/.#\]]+(?P<{_SEGMENT_GROUP}>[^-_/.#\]]*)")
+_PLURAL_MARK = "s"
+_ENCRYPTION_LABEL = "암호"
+_ENCRYPTION_NEXT = "화"
+_POSSESSIVE_QUOTE = "'"
+_IDENTIFIER_JOINERS = "_-"
+_SECRET_WORD = re.compile(rf"(?i){_SECRET_WORDS}")
 _STRONG_LABEL = re.compile(rf"(?i)(?:{_STRONG_WORDS})")
 _KOREAN_TEXT = re.compile(r"[가-힣ㄱ-ㅎㅏ-ㅣ]")
 _DIGIT = re.compile(r"\d")
@@ -146,13 +164,19 @@ _KOREAN_TAIL = re.compile(r"(?<=[^가-힣ㄱ-ㅎㅏ-ㅣ])[가-힣ㄱ-ㅎㅏ-ㅣ]
 _BARE_NUMBER_SECRET_MIN_LENGTH = 6
 _LONGEST_PROSE_VALUE = 128
 _KOREAN_COUNTER_VALUE = re.compile(
-    r"\d+(?:[.~-]\d+)?(?:번|단계|자리|자|개|회|분|초|시간|일|주|개월|달|년|차|종류|가지)"
+    r"\d+(?:[.~-]\d+)?(?:번째|번|배|단계|자리|자|개|회|분|초|시간|일|주|개월|달|년|차|종류|가지)"
 )
 _MARKDOWN_LINK_VALUE = re.compile(r"\[[^\]\s]+\]\([^)\s]+\)")
+_VALUE_ENDING = re.compile(
+    r"(?:입니다|입니까|이에요|예요|이라서|라서|이라고|라고|이라|이고|이며|인데요|인데|이면|"
+    r"으로|에서|까지|부터|처럼|이나|하고|을|를|이|가|은|는|에|의|로|과|와|도|만|요|씩|면)$"
+)
 _COUNTED_LABELS = ("token", "토큰")
-_PLURAL_MARK = "s"
-_COUNT_VALUE = re.compile(r"[~≈<>≤≥]?\d[\d._]*(?P<unit>[kKmM]|만|천)?%?")
+_COUNT_VALUE = re.compile(r"(?P<prefix>[~≈<>≤≥])?\d[\d._]*(?P<unit>[kKmM]|만|천)?%?")
+_COUNT_PREFIX_GROUP = "prefix"
 _COUNT_UNIT_GROUP = "unit"
+_COUNT_PARTICLES = frozenset({"을", "를", "까지", "부터", "씩", "만", "도", "으로", "에서", "에", "이", "가", "이면"})
+_OBJECT_PARTICLES = ("을", "를")
 _PERCENT = "%"
 _LEADING_PUNCTUATION = "([*~"
 _TRAILING_PUNCTUATION = ".;:!?)]*~"
@@ -203,35 +227,31 @@ class Search:
 
 
 def mask_secrets(text: str) -> str:
-    """Mask secret shapes, then the value written after a secret's label: any value after `:` or `=`; after a particle
-    or a space, any value after a password's or a code's label but a Korean word without a digit, and after a weaker
-    label (token, secret, api key, pwd, otp) only a value with a digit, a symbol, or 16 characters. Prose, Korean
-    counters (2단계, 8자리), Markdown marks, and token counts stay, since masking every word after a label hid lesson
-    conditions such as "토큰 사용량을" and left "비밀번호를 hunter2로" visible (second-brain weekly run and the Gemini
-    review of this fix, 2026-12-21)."""
+    """Mask secret shapes, then the value written after a secret's label: any value after `:` or `=`; after a particle,
+    a space, or a quote, any value after a password's or a code's label (or a label with 값) but a Korean word without
+    a digit or quotes, and after a weaker label (token, secret, api key, pwd, otp) only a value with a digit, a symbol,
+    or 16 characters; and a word glued to a label when it holds a digit or a secret's shape (password123). Prose,
+    Korean counters (2단계, 8자리입니다), Markdown links, code such as dict["password"].strip(), file names, and token
+    counts stay, since masking every word after a label hid lesson conditions such as "토큰 사용량을", and every value
+    the installed rule hid that holds a digit stays hidden (second-brain weekly run and two Gemini reviews,
+    2026-12-21 and 12-22)."""
     masked = text
 
     for pattern in _SECRET_PATTERNS:
         masked = pattern.sub(_MASK, masked)
-    masked = _LABEL_ASSIGNMENT_PATTERN.sub(_mask_label_value, masked)
-    masked = _mask_prose_values(_LABEL_PARTICLE_PATTERN, masked, _find_value_suffix, _LABEL_GROUP)
-    masked = _mask_prose_values(_LABEL_SPACE_PATTERN, masked, _find_value_suffix, _LABEL_GROUP)
-    return _mask_prose_values(_LABEL_GLUED_PATTERN, masked, _find_glued_suffix, _VALUE_GROUP)
+    masked = _mask_label_values(_LABEL_ASSIGNMENT_PATTERN, masked, _find_assignment_suffix)
+    masked = _mask_label_values(_LABEL_PARTICLE_PATTERN, masked, _find_value_suffix)
+    masked = _mask_label_values(_LABEL_SPACE_PATTERN, masked, _find_value_suffix)
+    masked = _mask_label_values(_LABEL_GLUED_PATTERN, masked, _find_glued_suffix)
+    for pattern in _LONG_SECRET_PATTERNS:
+        masked = pattern.sub(_MASK, masked)
+    return masked
 
 
-def _mask_label_value(found: re.Match[str]) -> str:
-    return found.group(_LABEL_GROUP) + _MASK
-
-
-def _mask_prose_values(
-    pattern: re.Pattern[str],
-    text: str,
-    find_suffix: Callable[[re.Match[str]], str | None],
-    resume_group: str,
-) -> str:
-    """When the word after a label is prose, the search goes on from the end of `resume_group`: past the label alone
-    for spaced and particle values, so a label right after it (token password X, 토큰은 비밀번호가 X) is still read,
-    and past the glued word for glued values, whose later labels lie inside that word."""
+def _mask_label_values(pattern: re.Pattern[str], text: str, find_suffix: Callable[[re.Match[str]], str | None]) -> str:
+    """When the word after a label is prose, the search goes on right after the label, so a label inside or right
+    after that word (token password X, 토큰과password1234) is still read; past a prose word longer than any prose
+    word, from its last label on, so a long run of labels (토큰은토큰은…) is read once rather than once per label."""
     pieces: list[str] = []
     cursor = 0
     found = pattern.search(text, cursor)
@@ -239,42 +259,96 @@ def _mask_prose_values(
     while found is not None:
         suffix = find_suffix(found)
 
-        if suffix is None:
-            pieces.append(text[cursor : found.end(resume_group)])
-            cursor = found.end(resume_group)
-        else:
+        if suffix is not None:
             pieces.extend((text[cursor : found.start()], found.group(_LABEL_GROUP), _MASK, suffix))
             cursor = found.end()
+        elif len(found.group(_VALUE_GROUP)) > _LONGEST_PROSE_VALUE:
+            resume = _find_last_label_start(found)
+            pieces.append(text[cursor:resume])
+            cursor = resume
+        else:
+            pieces.append(text[cursor : found.end(_LABEL_GROUP)])
+            cursor = found.end(_LABEL_GROUP)
         found = pattern.search(text, cursor)
     pieces.append(text[cursor:])
     return "".join(pieces)
 
 
+def _find_last_label_start(found: re.Match[str]) -> int:
+    """Where the last label inside a long prose word starts, or the word's end when it holds none, so its value is
+    still read (토큰은 가가…비밀번호는hunter2) while each long word is read once."""
+    last_start = found.end()
+
+    for inner in _SECRET_WORD.finditer(found.string, found.start(_VALUE_GROUP), found.end()):
+        last_start = inner.start()
+    return last_start
+
+
+def _find_assignment_suffix(found: re.Match[str]) -> str | None:
+    """Any value after a colon or an equals sign is masked, unless it is the next label of a nested list
+    (Passwords:\npassword: X), whose own value is masked when the search reaches it."""
+    if _NESTED_LABEL_VALUE.fullmatch(found.group(_VALUE_GROUP)) is not None:
+        return None
+    else:
+        return ""
+
+
 def _find_value_suffix(found: re.Match[str]) -> str | None:
-    """The text to keep after the masked value, or None when the word after the label is prose. Letter-only values
-    under 16 characters after a weaker label and Korean words without a digit stay, so names (Claude, GitHub) and verbs
-    (바꾸면) survive; a password written that way is not masked."""
-    return _find_secret_suffix(found, _is_secret_value)
+    """The text to keep after the masked value, or None when the word after the label is prose, a quote closing a
+    quoted label (dict["password"].strip()), or a plural possessive (passwords' strength). Letter-only values under
+    16 characters and Korean words after a weaker label, and Korean words without a digit after a password's label
+    unless quoted, stay, so names (Claude, GitHub) and verbs (바꾸면) survive; a secret written that way is not
+    masked."""
+    if _is_closing_label_quote(found) or _is_plural_possessive(found):
+        return None
+    elif _is_quoted_strong_value(found):
+        return _split_value(found.group(_VALUE_GROUP))[1]
+    else:
+        return _find_secret_suffix(found, _is_secret_value)
 
 
 def _find_glued_suffix(found: re.Match[str]) -> str | None:
     """A word glued to a label (password123, 비밀번호hunter2로) is masked only when it holds a digit or a secret's
-    shape, since glued letters are mostly the rest of a word (passwordless, tokens, 토큰수)."""
-    return _find_secret_suffix(found, _is_glued_secret)
+    shape, since glued letters are mostly the rest of a word (passwordless, tokens, 토큰수). A name that goes on after
+    a joiner (plan-secret-mask-v2.md, tiktoken-0.7.0, max_tokens_2) stays, unless a password's label is followed by a
+    segment with a digit (password-1234) or any label by a long number or a long mix of letters and digits
+    (token-482913, secret_9fj2k3l4m5); 암호화 and the name before an assignment stay too."""
+    raw_value = found.group(_VALUE_GROUP)
+    continuation = _NAME_CONTINUATION.match(raw_value)
+    is_name = continuation is not None and not _is_secret_segment(found, continuation)
+    is_encryption = found.group(_WORD_GROUP) == _ENCRYPTION_LABEL and raw_value.startswith(_ENCRYPTION_NEXT)
+    is_assignment_name = _ASSIGNMENT_AFTER.match(found.string, found.end()) is not None
+
+    if is_name or is_encryption or is_assignment_name:
+        return None
+    else:
+        return _find_secret_suffix(found, _is_glued_secret)
+
+
+def _is_secret_segment(found: re.Match[str], continuation: re.Match[str]) -> bool:
+    """Dates and versions (token-budget-2026-12-21, tiktoken-0.7.0) are short numbers, so a weaker label's segment
+    reads as a secret only when it is a long number standing alone or a long mix of letters and digits."""
+    segment = continuation.group(_SEGMENT_GROUP)
+    is_last_segment = continuation.end() == len(found.group(_VALUE_GROUP))
+    is_long_number = segment.isdigit() and len(segment) >= _BARE_NUMBER_SECRET_MIN_LENGTH and is_last_segment
+    is_long_mix = (
+        len(segment) >= _MIXED_SEGMENT_MIN_LENGTH
+        and _DIGIT.search(segment) is not None
+        and _LATIN_LETTER.search(segment) is not None
+    )
+    has_digit = _DIGIT.search(segment) is not None
+
+    return (_is_strong_label(found) and has_digit) or is_long_number or is_long_mix
 
 
 def _find_secret_suffix(found: re.Match[str], is_secret: Callable[[str, bool], bool]) -> str | None:
-    """Mask the word after the label whole when it is a secret, keeping its particle (hunter2로 keeps 로); otherwise
-    mask only a Latin head before Korean ending text (hunter2입니다 keeps 입니다), unless the head is a short number
-    with a Korean unit (2배로, 3번째). A word longer than any prose word is masked whole, which also keeps a long
-    run of labels (토큰은토큰은…) from being read again from each label."""
+    """Mask the word after the label whole when it is a secret, keeping its ending (hunter2로 keeps 로, hunter2입니다
+    keeps 입니다); otherwise mask only a Latin head or a long number before other Korean text (1234사과나무)."""
     raw_value = found.group(_VALUE_GROUP)
     stem, suffix, core = _split_value(raw_value)
-    is_strong = _STRONG_LABEL.fullmatch(found.group(_WORD_GROUP)) is not None
+    is_strong = _is_strong_label(found)
 
-    if len(raw_value) > _LONGEST_PROSE_VALUE:
-        return ""
-    elif _is_plain_mention(raw_value, stem, core) or _is_token_count(found, core, bool(suffix)):
+    if _is_plain_mention(raw_value, stem, core) or _is_token_count(found, core, suffix):
         return None
     elif is_secret(core, is_strong):
         return suffix
@@ -289,23 +363,64 @@ def _find_korean_tail_suffix(
 
     if tail is None:
         return None
-    head = stem[: tail.start()].lstrip(_LEADING_PUNCTUATION).rstrip(_TRAILING_PUNCTUATION)
-    is_secret_head = (
-        any(character.isalnum() for character in head)
-        and (_LATIN_LETTER.search(head) is not None or len(head) >= _BARE_NUMBER_SECRET_MIN_LENGTH)
-        and is_secret(head, is_strong)
-        and not _is_token_count(found, head, True)
+    else:
+        head = stem[: tail.start()].lstrip(_LEADING_PUNCTUATION).rstrip(_TRAILING_PUNCTUATION)
+        is_secret_head = (
+            any(character.isalnum() for character in head)
+            and (_LATIN_LETTER.search(head) is not None or len(head) >= _BARE_NUMBER_SECRET_MIN_LENGTH)
+            and is_secret(head, is_strong)
+            and not _is_token_count(found, head, tail.group())
+        )
+        return tail.group() + suffix if is_secret_head else None
+
+
+def _is_strong_label(found: re.Match[str]) -> bool:
+    """A password's or a code's label, or any label followed by 값 (토큰 값은 X), names a value outright."""
+    return _STRONG_LABEL.fullmatch(found.group(_WORD_GROUP)) is not None or bool(found.group(_VALUE_WORD_GROUP))
+
+
+def _is_closing_label_quote(found: re.Match[str]) -> bool:
+    separator = found.string[found.end(_WORD_GROUP) : found.end(_LABEL_GROUP)]
+    quote = separator[1:] if separator[:1].lower() == _PLURAL_MARK else separator
+
+    return len(quote) == 1 and quote in _QUOTES and _read_before_name(found) == quote
+
+
+def _is_plural_possessive(found: re.Match[str]) -> bool:
+    separator = found.string[found.end(_WORD_GROUP) : found.end(_LABEL_GROUP)]
+
+    return (
+        separator[:2].lower() == _PLURAL_MARK + _POSSESSIVE_QUOTE
+        and separator[2:3].isspace()
+        and _read_before_name(found) != _POSSESSIVE_QUOTE
     )
 
-    if is_secret_head:
-        return stem[tail.start() :] + suffix
-    else:
-        return None
+
+def _is_quoted_strong_value(found: re.Match[str]) -> bool:
+    """A value between matching quotes after a password's label (비밀번호는 '무궁화삼천리') is a value even when it is
+    a Korean word."""
+    label = found.group(_LABEL_GROUP)
+    after = found.string[found.end() : found.end() + 1]
+
+    return _is_strong_label(found) and label[-1:] in _QUOTES and after == label[-1:]
+
+
+def _read_before_name(found: re.Match[str]) -> str:
+    """The character before the identifier that holds the label, so the quote opening "password" in
+    dict["password"] is found."""
+    index = found.start(_WORD_GROUP)
+
+    while index > 0 and (found.string[index - 1].isalnum() or found.string[index - 1] in _IDENTIFIER_JOINERS):
+        index -= 1
+    return found.string[index - 1 : index]
 
 
 def _split_value(raw_value: str) -> tuple[str, str, str]:
-    """The value without its particle, the particle, and the value without surrounding punctuation."""
-    ending = _PARTICLE_ENDING.search(raw_value)
+    """The value without its particle or copula, that ending with any sentence mark after it (hunter2입니다. keeps
+    입니다.), and the value without surrounding punctuation. A value with no ending is masked with its last mark, which
+    can be part of a password (hunter2!)."""
+    trimmed = raw_value.rstrip(_TRAILING_PUNCTUATION)
+    ending = _VALUE_ENDING.search(trimmed)
     split = ending.start() if ending is not None and ending.start() > 0 else len(raw_value)
     stem = raw_value[:split]
 
@@ -333,27 +448,35 @@ def _is_secret_value(core: str, is_strong: bool) -> bool:
 
 
 def _is_glued_secret(core: str, is_strong: bool) -> bool:
-    has_secret_mark = _DIGIT.search(core) is not None or any(pattern.search(core) for pattern in _SECRET_PATTERNS)
+    has_secret_mark = _DIGIT.search(core) is not None or any(
+        pattern.search(core) for pattern in (*_SECRET_PATTERNS, *_LONG_SECRET_PATTERNS)
+    )
 
     return has_secret_mark and (is_strong or _KOREAN_TEXT.search(core) is None)
 
 
-def _is_token_count(found: re.Match[str], core: str, has_particle: bool) -> bool:
-    """A short number after a bare token label counts tokens when it reads as a count: after "tokens", with a unit
-    (200k, 30%), or with a particle (150000을); "토큰은 482913", "accessToken은 482913", and "토큰 값은 482913" stay
-    masked."""
+def _is_token_count(found: re.Match[str], core: str, ending: str) -> bool:
+    """A short number after a bare token label counts tokens when it reads as a count: after "tokens", with a unit or
+    a sign (200k, 30%, ~1500), or before an object or range particle (150000을); "토큰은 482913입니다",
+    "access_token은 482913", and "토큰 값은 482913" stay masked."""
     word_start = found.start(_WORD_GROUP)
     word_end = found.end(_WORD_GROUP)
     before = found.string[word_start - 1 : word_start]
     is_plural = found.string[word_end : word_end + 1].lower() == _PLURAL_MARK
     is_bare_token = (
         found.group(_WORD_GROUP).lower() in _COUNTED_LABELS
-        and not (before.isascii() and before.isalnum())
+        and not before.isalnum()
+        and not (before and before in _IDENTIFIER_JOINERS)
         and not found.group(_VALUE_WORD_GROUP)
     )
     count = _COUNT_VALUE.fullmatch(core) if len(core) < _SPACED_VALUE_MIN_LENGTH else None
     reads_as_count = count is not None and (
-        is_plural or has_particle or count.group(_COUNT_UNIT_GROUP) is not None or core.endswith(_PERCENT)
+        is_plural
+        or ending in _COUNT_PARTICLES
+        or ending.startswith(_OBJECT_PARTICLES)
+        or count.group(_COUNT_UNIT_GROUP) is not None
+        or count.group(_COUNT_PREFIX_GROUP) is not None
+        or core.endswith(_PERCENT)
     )
 
     return is_bare_token and reads_as_count

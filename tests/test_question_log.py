@@ -56,6 +56,16 @@ PROSE_AFTER_LABELS = (
     "비밀번호 2단계 인증을 켠다",
     "비밀번호를 2번 틀리면 잠긴다",
     "비밀번호는 8자리 이상으로 정한다",
+    "비밀번호는 8자리입니다",
+    "인증 번호는 6자리입니다",
+    "비밀번호 2번째 칸",
+    "비밀번호는 2배로 길게",
+    "인증 코드 5분이면 끝난다",
+    "비밀번호는 필수입니다",
+    "토큰 150000으로 제한한다",
+    "토큰 150000이 넘으면",
+    "토큰 150000에서 멈춘다",
+    "비밀번호 " + "가" * 129,
     "인증 번호 6자리를 입력한다",
     "인증 코드 5분 안에 넣는다",
     "인증 코드가 오지 않으면 다시 보낸다",
@@ -100,6 +110,24 @@ GLUED_PROSE = (
     "token 2배로",
     "secret 2배로",
     "OTP 2번째",
+    "hotpot123",
+    "footpath2",
+    "plans/plan-secret-mask-v2.done.md",
+    "review-secret-urls-2026-12-07.md",
+    "scripts/secret_files.py#L120",
+    "[[token-budget-2026-12-21]]",
+    "[[비밀번호-교훈-2026-12-21]]",
+    "tiktoken-0.7.0",
+    "max_tokens_2",
+    "암호화2단계",
+    'dict["password"].strip()',
+    'row["token"][0]',
+    'os.getenv("PASSWORD").strip()',
+    '"password"(optional)',
+    "check the passwords' strength",
+    "python-otp-1.2",
+    "[[token-2026-12-21]]",
+    "pyotp 2.9.0",
 )
 SECOND_BRAIN_PROSE = (
     "토큰 사용량을 줄인다",
@@ -619,6 +647,56 @@ class MaskSecretsTest(unittest.TestCase):
             with self.subTest(text=text):
                 self.assertEqual(self.question_log.mask_secrets(text), text)
 
+    def test_masks_what_the_installed_rule_hid(self) -> None:
+        """Values the earlier rule hid stay hidden: before a Korean copula, after a qualified or compound token or
+        one-time code label, after a quoted label, between quotes, inside a glued chunk with a second label, and in a
+        nested list (second Gemini review, 2026-12-22)."""
+        cases = {
+            "OTP는 1234입니다": f"OTP는 {MASK}입니다",
+            "pwd 9999입니다": f"pwd {MASK}입니다",
+            "otp1234입니다": f"otp{MASK}입니다",
+            "secret은 !@#12입니다": f"secret은 {MASK}입니다",
+            "비밀번호는 hunter2입니다": f"비밀번호는 {MASK}입니다",
+            "토큰은 482913입니다": f"토큰은 {MASK}입니다",
+            "토큰은 482913요": f"토큰은 {MASK}요",
+            "MFA token 482913입니다": f"MFA token {MASK}입니다",
+            "access_token은 482913로": f"access_token은 {MASK}로",
+            "refresh-token은 98765432입니다": f"refresh-token은 {MASK}입니다",
+            "보안토큰은 482913입니다": f"보안토큰은 {MASK}입니다",
+            "totp 482913": f"totp {MASK}",
+            "HOTP 482913": f"HOTP {MASK}",
+            "dbpwd 123456": f"dbpwd {MASK}",
+            "TOTP'482913": f"TOTP'{MASK}",
+            "'비밀번호는' hunter2": f"'비밀번호는' {MASK}",
+            '"토큰은" abc123def': f'"토큰은" {MASK}',
+            '"password""hunter2"': f'"password""{MASK}"',
+            "'비밀번호''사과나무12'": f"'비밀번호''{MASK}'",
+            "비밀번호는 '무궁화삼천리'": f"비밀번호는 '{MASK}'",
+            '비밀번호로 "사과나무"를 썼다': f'비밀번호로 "{MASK}"를 썼다',
+            "토큰과password1234": f"토큰과password{MASK}",
+            "token_비밀번호1234": f"token_비밀번호{MASK}",
+            "토큰은 " + "가" * 130 + "비밀번호는hunter2": "토큰은 " + "가" * 130 + f"비밀번호는{MASK}",
+            "토큰도hunter2": f"토큰도{MASK}",
+            "Passwords:\npassword: hunter2": f"Passwords:\npassword: {MASK}",
+            "비밀번호확인=hunter2": f"비밀번호확인={MASK}",
+            "password-1234": f"password{MASK}",
+            "OTP는 1234입니다.": f"OTP는 {MASK}입니다.",
+            "토큰은 482913입니다;": f"토큰은 {MASK}입니다;",
+            "token-482913": f"token{MASK}",
+            "OTP_123456": f"OTP{MASK}",
+            "secret_9fj2k3l4m5": f"secret{MASK}",
+            "password: hunter2pwd=": f"password: {MASK}",
+            "conf: my_api_key: abc123": f"conf: my_api_key: {MASK}",
+            "보안토큰은 482913을": f"보안토큰은 {MASK}을",
+            "비밀번호_1234": f"비밀번호{MASK}",
+            "토큰 값은 abcdefgh": f"토큰 값은 {MASK}",
+            "secret값 mysecret!": f"secret값 {MASK}",
+        }
+
+        for text, expected in cases.items():
+            with self.subTest(text=text):
+                self.assertEqual(self.question_log.mask_secrets(text), expected)
+
     def test_still_masks_every_secret_shape(self) -> None:
         texts = (
             "-----BEGIN RSA " + "PRIVATE KEY-----\n" + make_fake(64) + "\n-----END RSA " + "PRIVATE KEY-----",
@@ -704,6 +782,8 @@ class MaskSecretsTest(unittest.TestCase):
             "토큰은" * 10000,
             "비밀번호가" * 8000,
             "token." * 7000 + "1",
+            "token." * 7000 + "= ",
+            "비번" * 20000 + " :",
         )
 
         for text in texts:
