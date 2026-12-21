@@ -105,7 +105,13 @@ _PROCESS_START_KEY = "procStart"
 _STATUS_KEY = "status"
 _WORKING_STATUSES = frozenset({"busy", "waiting", "shell"})
 _COMPACT_SUMMARY_KEY = "isCompactSummary"
-_USER_MARK = b'"user"'
+_USER_WORDS_MARKS = (b'"user"', b'"queued_command"')
+_ATTACHMENT_TYPE = "attachment"
+_ATTACHMENT_KEY = "attachment"
+_PROMPT_KEY = "prompt"
+_QUEUED_COMMAND_TYPE = "queued_command"
+_COMMAND_MODE_KEY = "commandMode"
+_PROMPT_MODE = "prompt"
 _PROC_STAT_PATH = "/proc/{pid}/stat"
 _PROC_STAT_END = ")"
 _PROC_STAT_START_FIELD = 19
@@ -287,19 +293,40 @@ def list_session_processes(session_id: str) -> list[int]:
 
 
 def has_user_words(transcript_path: str) -> bool:
-    """Whether the user wrote in this conversation: a message typed, pasted, or picked from a suggestion, or a turn
-    they stopped, as opposed to a started brief, another program's notice, another session's or agent's message, a
-    summary, or a tool's result, told apart as the question log tells the user's words (question_log.is_human_text,
-    PR #179). Raises OSError when the transcript cannot be read."""
+    """Whether the user wrote in this conversation: a message typed, pasted, picked from a suggestion, or queued
+    during a turn, or a turn they stopped, as opposed to a started brief, another program's notice, another session's
+    or agent's message, a summary, or a tool's own result, told apart as the question log tells the user's words
+    (question_log.is_human_text, PR #179). Raises OSError when the transcript cannot be read."""
     with open(transcript_path, "rb") as stream:
-        entries = (_read_json_line(line) for line in stream if _USER_MARK in line)
-        prompts = (entry for entry in entries if _is_prompt_entry(entry) and not _is_summary_or_result(entry))
+        entries = (_read_json_line(line) for line in stream if any(mark in line for mark in _USER_WORDS_MARKS))
 
-        return any(is_human_text(_read_message_text(entry)) for entry in prompts)
+        return any(is_human_text(text) for entry in entries for text in _list_user_texts(entry))
 
 
-def _is_summary_or_result(entry: dict[str, Any]) -> bool:
-    return entry.get(_COMPACT_SUMMARY_KEY) is True or bool(_list_result_parts(entry))
+def _list_user_texts(entry: Any) -> list[str]:
+    """The texts that may hold the user's words, each part apart, since the desktop app puts a reminder part of its
+    own before the user's message: a prompt's text parts, also those beside a tool's result, where Claude Code 2.1.332
+    puts what the user typed into a permission dialog, but no summary; and a message the user typed during a turn,
+    which Claude Code 2.1.333 records only as a queued command attachment (master's check, 2026-12-22)."""
+    if _is_prompt_entry(entry) and entry.get(_COMPACT_SUMMARY_KEY) is not True:
+        message = entry.get(_MESSAGE_KEY)
+
+        return _list_texts(message.get(_CONTENT_KEY) if isinstance(message, dict) else None)
+    elif _is_queued_prompt(entry):
+        return _list_texts(entry[_ATTACHMENT_KEY].get(_PROMPT_KEY))
+    else:
+        return []
+
+
+def _is_queued_prompt(entry: Any) -> bool:
+    attachment = entry.get(_ATTACHMENT_KEY) if isinstance(entry, dict) else None
+
+    return (
+        entry.get(_ENTRY_TYPE_KEY) == _ATTACHMENT_TYPE
+        and isinstance(attachment, dict)
+        and attachment.get(_ENTRY_TYPE_KEY) == _QUEUED_COMMAND_TYPE
+        and attachment.get(_COMMAND_MODE_KEY) == _PROMPT_MODE
+    )
 
 
 def find_session_transcript(session_id: str) -> str | None:
@@ -841,16 +868,17 @@ def _is_turned_down_result(entry: Any, call_id: str) -> bool:
 
 def _read_message_text(entry: dict[str, Any]) -> str:
     message = entry.get(_MESSAGE_KEY)
-    content = message.get(_CONTENT_KEY) if isinstance(message, dict) else None
 
+    return "\n".join(_list_texts(message.get(_CONTENT_KEY) if isinstance(message, dict) else None))
+
+
+def _list_texts(content: Any) -> list[str]:
     if isinstance(content, str):
-        return content
+        return [content]
     elif isinstance(content, list):
-        texts = [part[_TEXT_KEY] for part in content if isinstance(part, dict) and isinstance(part.get(_TEXT_KEY), str)]
-
-        return "\n".join(texts)
+        return [part[_TEXT_KEY] for part in content if isinstance(part, dict) and isinstance(part.get(_TEXT_KEY), str)]
     else:
-        return ""
+        return []
 
 
 def _read_json_line(line: bytes) -> Any:

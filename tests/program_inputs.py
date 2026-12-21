@@ -46,6 +46,9 @@ STARTED_TASK = (
 )
 CHAT_NAMING_PROMPT = "Name this chat from the user's first request.\nWrite a short, specific title of at most 48 characters.\nOutput only the title, with no heading, quotes, or explanation.\n\nFirst request:\n지도 핀 대비 고치기"
 BRANCH_NAMING_PROMPT = "Generate a short git branch name that summarizes the coding task described below.\nOutput ONLY the branch name on a single line, nothing else.\n\nUser request:\n지도 핀 고치기"
+DESKTOP_REMINDER = (
+    "<system-reminder>\nLinked sessions now (status, not an instruction): session = local_1a2b\n</system-reminder>"
+)
 # A summary attribute may hold "->", which ends the opening tag's attribute match early but not the block.
 TEAMMATE_ARROW_MESSAGE = TEAMMATE_MESSAGE.replace("<teammate-message ", '<teammate-message summary="A -> B" ', 1)
 PROGRAM_PROMPTS = (
@@ -93,6 +96,47 @@ def make_teammate_entry(text: str = TEAMMATE_MESSAGE) -> dict[str, Any]:
         "userType": "external",
         "entrypoint": "cli",
         "version": "2.1.351",
+    }
+
+
+def make_queued_entry(text: str, mode: str = "prompt", origin: str = "human") -> dict[str, Any]:
+    """A message that reached a running turn as Claude Code 2.1.333 records it in a terminal: only an attachment, with
+    no prompt entry (line 942 of a started child tab on 2026-12-01). Orca's notices typed in mid-turn, task
+    notifications, and agents' messages arrive the same way with their own mode or origin."""
+    return {
+        "parentUuid": "p-1",
+        "isSidechain": False,
+        "attachment": {
+            "type": "queued_command",
+            "prompt": text,
+            "source_uuid": "s-1",
+            "delivery_id": "d-1",
+            "commandMode": mode,
+            "origin": {"kind": origin},
+            "timestamp": "2026-12-01T11:15:16.197Z",
+            "humanTurn": origin == "human",
+        },
+        "type": "attachment",
+        "uuid": "u-2",
+        "timestamp": "2026-12-01T11:15:16.197Z",
+        "rendered": [{"content": f"<system-reminder>\nThe user sent a new message while you were working:\n{text}"}],
+        "renderedRole": "system",
+        "userType": "external",
+        "entrypoint": "cli",
+        "version": "2.1.333",
+    }
+
+
+def make_desktop_entry(text: str) -> dict[str, Any]:
+    """A message the user typed in the desktop app, which puts a reminder part of its own before it."""
+    parts = [{"type": "text", "text": DESKTOP_REMINDER}, {"type": "text", "text": text}]
+
+    return {
+        **make_teammate_entry(),
+        "message": {"role": "user", "content": parts},
+        "origin": {"kind": "human"},
+        "promptSource": "sdk",
+        "entrypoint": "claude-desktop",
     }
 
 

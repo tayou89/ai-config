@@ -21,6 +21,8 @@ from program_inputs import (
     ORCA_CHAT_MESSAGE,
     TEAMMATE_MESSAGE,
     TEAMMATE_MESSAGES,
+    make_desktop_entry,
+    make_queued_entry,
     make_teammate_entry,
     make_typed_entry,
 )
@@ -132,6 +134,33 @@ class CallOutcomesTest(unittest.TestCase):
         self.write(*entries, make_typed_entry(f"{TEAMMATE_MESSAGE}\n이거 무슨 말이야?"))
         self.assertTrue(session_lineage.has_user_words(str(self.transcript)))
         self.write(*entries, make_typed_entry("응 그렇게 해줘"))
+        self.assertTrue(session_lineage.has_user_words(str(self.transcript)))
+
+    def test_words_typed_during_a_turn_into_a_dialog_or_after_the_apps_reminder_are_the_users(self) -> None:
+        """Claude Code records what the user types while a turn runs only as a queued command, and what they type into
+        a permission dialog as a text part beside the tool's result, and the desktop app puts a reminder part of its
+        own before what the user types; started child tabs on 2026-12-01 held the user's words only the first two ways,
+        so they read as tabs the user never wrote in (master's check, 2026-12-22). Orca's notices, task notifications,
+        and agents' messages queued the same way, a result alone, and the reminder alone stay program input."""
+        notice = "You have 1 orchestration message. Run `orca orchestration check --terminal term_a`."
+        result = {"type": "tool_result", "tool_use_id": CALL_ID, "content": ""}
+        dialog_words = {"type": "text", "text": "이건 왜 허락을 받아야 하는 거지?"}
+        entries = [
+            {"type": "user", "message": {"role": "user", "content": [result]}},
+            {"type": "user", "message": {"role": "user", "content": "[STARTED BY SESSION abc]\nbrief"}},
+            make_queued_entry(notice),
+            make_queued_entry("<task-notification>\n<task-id>t1</task-id>", "task-notification", "task-notification"),
+            make_queued_entry(TEAMMATE_MESSAGE, origin="peer"),
+            make_desktop_entry(notice),
+        ]
+
+        self.write(*entries)
+        self.assertFalse(session_lineage.has_user_words(str(self.transcript)))
+        self.write(*entries, make_queued_entry("메모리별로 몇 개까지 돌릴 수 있는지 알려줘"))
+        self.assertTrue(session_lineage.has_user_words(str(self.transcript)))
+        self.write(*entries, make_desktop_entry("네, 맞아요"))
+        self.assertTrue(session_lineage.has_user_words(str(self.transcript)))
+        self.write(*entries, {"type": "user", "message": {"role": "user", "content": [result, dialog_words]}})
         self.assertTrue(session_lineage.has_user_words(str(self.transcript)))
 
     def test_no_calls_read_nothing(self) -> None:
