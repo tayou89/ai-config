@@ -14,9 +14,10 @@ import sys
 import tempfile
 import time
 import unittest
+from collections.abc import Callable
 from pathlib import Path
 from types import ModuleType
-from typing import Any, NamedTuple
+from typing import Any, NamedTuple, Optional
 from unittest import mock
 
 import question_log_installed_rule
@@ -200,8 +201,10 @@ CHECKER_PROSE = (
     "비밀번호 이름표",
     "토큰 150000으로 제한한다",
     "토큰이 200k를 넘으면",
+    "토큰 값을 줄인다",
 )
-# The shapes the independent check of 7d6d93e showed (2026-12-22), masked at least as the installed rule masked them.
+# The shapes the independent check of 7d6d93e and the fourth review of ed864ea showed (2026-12-22), masked at least as
+# the installed rule masked them.
 CHECKED_LEAKS = {
     "token-482913이다": MASK,
     "OTP는 1234이다": f"OTP는 {MASK}",
@@ -225,6 +228,53 @@ CHECKED_LEAKS = {
     "토큰은 비밀번호가 hunter2": f"토큰은 {MASK} {MASK}",
     "token password otp 1234": f"token {MASK} otp {MASK}",
     "Passwords:\n  password1: hunter2": f"Passwords:\n  {MASK} {MASK}",
+    "Passwords: dbPassword: hunter2": f"Passwords: db{MASK}",
+    "tokens: access_token = hunter2": f"tokens: access_{MASK}",
+    "비밀번호1: 관리자비밀번호는 hunter2": f"{MASK} 관리자{MASK}",
+    "token password my_password: hunter2": f"token {MASK} my_{MASK}",
+    "secrets: (api_key: hunter2)": f"secrets: (api_key: {MASK}",
+    "password1: passwords": f"{MASK} {MASK}",
+    "password1: 암호화": f"{MASK} {MASK}",
+    "password1: 비밀번호4자리": f"{MASK} {MASK}",
+    "password1: token200k": f"{MASK} {MASK}",
+    "password1: secret_v2.py": f"{MASK} {MASK}",
+    "[[비밀번호: hunter2]]": f"[[비밀번호: {MASK}",
+    "[[비밀번호는 hunter2]]": f"[[비밀번호는 {MASK}",
+    "[[token=abc123def]]": f"[[token={MASK}",
+    "[[password-hunter2]]": f"[[{MASK}",
+    "[메모: 비밀번호=hunter2](https://example.com)": f"[메모: 비밀번호={MASK}",
+    "토큰 [문서](https://example.com?token=hunter2)": f"토큰 {MASK}",
+    'password="[a](b)"': f'password="{MASK}"',
+    '비밀번호: "1225일"': f'비밀번호: "{MASK}"',
+    "OTP=482913번": f"OTP={MASK}",
+    "비밀번호는 19951225일": f"비밀번호는 {MASK}",
+    "암호는 1234-5678번": f"암호는 {MASK}",
+    'password: "---"': f'password: "{MASK}"',
+    "(1) 비밀번호는 변경)": f"(1) 비밀번호는 {MASK}",
+    "123456passwords": f"123456{MASK}",
+    "abc123hotpot": f"abc123h{MASK}",
+    '비밀번호를 "hunter2"로 바꿨다': f'비밀번호를 "{MASK}"로 바꿨다',
+    "비밀번호를 'hunter2'로 바꿨다": f"비밀번호를 '{MASK}'로 바꿨다",
+    '토큰 값은 "hunter2"': f'토큰 값은 "{MASK}"',
+    'password1: "hunter2"': f'{MASK} "{MASK}"',
+    '{"password1": "hunter2"}': f'{{"{MASK}": "{MASK}"}}',
+    "access token 482913k": f"access token {MASK}",
+    "인증 토큰 482913k": f"인증 토큰 {MASK}",
+    "mytoken12.34": f"my{MASK}",
+    "token-2026-12-21-482913.md": MASK,
+    "auth.secret_key는: password']": f"auth.{MASK} password'{MASK}",
+    "hunter2pwd를 입력했다": f"hunter2{MASK} 입력했다",
+    "db-secret-1.2.3": f"db-{MASK}",
+    "password1: 비밀번호를 hunter2로": f"{MASK} 비밀번호를 {MASK}",
+    "password1: 비밀번호도 hunter2": f"{MASK} 비밀번호도 {MASK}",
+    "password1: 암호를 hunter2 입니다": f"{MASK} 암호를 {MASK} 입니다",
+    "password1: 비밀번호값 hunter2": f"{MASK} 비밀번호값 {MASK}",
+    "password1: 비밀번호 값은 hunter2": f"{MASK} 비밀번호 값은 {MASK}",
+    "secret: (password: hunter2)": f"secret: {MASK} {MASK}",
+    "password:= hunter2": f"password:{MASK} {MASK}",
+    "passwords: password1: hunter2": f"passwords: {MASK} {MASK}",
+    "[[token-9999-99-99]]": f"[[{MASK}",
+    "token-9999-99-99.md": MASK,
 }
 ORACLE_LABELS = (
     "password",
@@ -410,12 +460,38 @@ ORACLE_AFTER = (
     " hunter2",
     " 482913",
     " password hunter2",
+    " dbPassword: hunter2",
+    " access_token = hunter2",
+    " 관리자비밀번호는 hunter2",
+    " (api_key: hunter2)",
+    " my_password: hunter2",
+    " passwords",
+    " 암호화",
+    " token200k",
+    " 'hunter2'",
+    ' "hunter2"',
+    " 비밀번호를 hunter2로",
     "요",
     "이에요",
     " 다",
     "군요",
 )
 LABEL_RULES = frozenset({"label word", "connector"})
+TraceDecider = Callable[[re.Match[str]], tuple[tuple[int, int, Optional[str]], ...]]
+INSTALLED_VALUE = r"[^\s\"',]+"
+INSTALLED_VALUE_GROUP = "value"
+HIDDEN_VALUE = "hidden value"
+# The same span in places a rule reads differently, so a rendering kept for one place and reused in another shows.
+KEPT_SPAN_TEXTS = (
+    "(토큰 사용량) 토큰 사용량) 끝",
+    "토큰을 아낀다 x토큰을 아낀다",
+    "hotpot 123hotpot hotpot",
+    "[[token-budget]] token-budget]]",
+    "tiktoken-0.7.0 mytoken-0.7.0 tiktoken-0.7.0",
+    "password1: x password1: x",
+    "비밀번호를 hunter2로 hunter2pwd를 입력 비밀번호를 hunter2로",
+    "토큰 150000으로 제한 (토큰 150000으로 제한",
+)
 ORACLE_SEED = 20261222
 ORACLE_SAMPLE_SIZE = 12000
 ORACLE_LEAKS_SHOWN = 20
@@ -938,9 +1014,8 @@ class MaskSecretsTest(unittest.TestCase):
                 self.assertEqual(self.question_log.mask_secrets(text), expected)
 
     def test_masks_a_value_glued_to_a_label(self) -> None:
-        """A value written right after its label, or after a quote, is masked: after a password's label any word but
-        an ending or a listed word, after a weaker label one that holds a digit or a secret's shape, as the earlier
-        rule did, while words that only start with a label stay."""
+        """A value written right after its label, or after a quote, is masked as the installed rule masked it,
+        unless a named prose rule shows it, while words that only start with a label stay."""
         value = make_fake(10, 14)
         cases = {
             "passwordhunter2": f"{MASK}",
@@ -1173,7 +1248,14 @@ class MaskSecretsTest(unittest.TestCase):
 
         self.assertTrue(masked.startswith("토큰 150000으로 제한한다 토큰 150001으로 제한한다"))
         self.assertTrue(masked.endswith(f"토큰 {MASK} 제한한다"))
-        self.assertEqual(_compare_with_installed(self.question_log, text[:200]).leaked, set())
+        self.assertEqual(_compare_with_installed(self.question_log, text).leaked, set())
+
+    def test_keeps_the_anchors_of_later_steps_after_many_spans(self) -> None:
+        text = "토큰 150000으로 " * MANY_SPANS + "비밀번호를 hunter2로, 토큰 값은 hunter2"
+        comparison = _compare_with_installed(self.question_log, text)
+
+        self.assertTrue(comparison.output.endswith(f"비밀번호를 {MASK}, 토큰 값은 {MASK}"))
+        self.assertEqual(comparison.leaked, set())
 
 
 class MaskOracleTest(unittest.TestCase):
@@ -1233,18 +1315,25 @@ class MaskComparison(NamedTuple):
 class MaskTrace(NamedTuple):
     output: str
     hidden: set[int]
+    values: set[int]
     shown: dict[int, str]
     visible: set[int]
 
 
 def _compare_with_installed(question_log: ModuleType, text: str) -> MaskComparison:
     """Traces the frozen installed rule and the live steps over text. leaked holds the indexes the installed rule
-    hid that the live output shows outside any named rule; restored maps the others it shows to their rule."""
-    installed = _trace_masking(
-        text, [(pattern, _hide_whole) for pattern in question_log_installed_rule._SECRET_PATTERNS]
-    )
-    branch = _trace_masking(text, list(question_log._list_mask_steps()))
+    hid that the live output shows outside any named prose rule, and those it hid as a label's value that the live
+    output shows only as a label word or connector; restored maps the others it shows to their rule. The live steps
+    are traced without the renderings the masking keeps, so the comparison of outputs also checks that keeping them
+    changes nothing."""
+    installed = _trace_masking(text, _list_installed_steps())
+    branch = _trace_masking(text, _list_live_steps(question_log))
     shown_again = installed.hidden & branch.visible
+    leaked = {
+        index
+        for index in shown_again
+        if index not in branch.shown or (index in installed.values and branch.shown[index] in LABEL_RULES)
+    }
 
     if installed.output != question_log_installed_rule.mask_secrets(text):
         raise AssertionError(f"the trace of the installed rule differs from it on {text!r}")
@@ -1252,17 +1341,40 @@ def _compare_with_installed(question_log: ModuleType, text: str) -> MaskComparis
         raise AssertionError(f"the trace of the live steps differs from mask_secrets on {text!r}")
     return MaskComparison(
         branch.output,
-        {index for index in shown_again if index not in branch.shown},
-        {index: branch.shown[index] for index in shown_again if index in branch.shown},
+        leaked,
+        {index: branch.shown[index] for index in shown_again if index not in leaked},
     )
 
 
-def _trace_masking(text: str, steps: list[tuple[re.Pattern[str], Any]]) -> MaskTrace:
+def _list_installed_steps() -> list[tuple[re.Pattern[str], TraceDecider]]:
+    """The installed steps, with the label pattern given a group around its value (which changes none of its
+    matches), so the trace knows which hidden indexes were a value."""
+    steps: list[tuple[re.Pattern[str], TraceDecider]] = []
+
+    for pattern in question_log_installed_rule._SECRET_PATTERNS:
+        if question_log_installed_rule._SECRET_WORDS in pattern.pattern and pattern.pattern.endswith(INSTALLED_VALUE):
+            head = pattern.pattern[: -len(INSTALLED_VALUE)]
+            steps.append((re.compile(f"{head}(?P<{INSTALLED_VALUE_GROUP}>{INSTALLED_VALUE})"), _hide_label_and_value))
+        else:
+            steps.append((pattern, _hide_whole))
+    return steps
+
+
+def _list_live_steps(question_log: ModuleType) -> list[tuple[re.Pattern[str], TraceDecider]]:
+    """The live steps, each label step split by a renderer of its own, as mask_secrets makes one for each step."""
+    return [
+        (pattern, decide if decide is question_log._mask_whole else question_log._LabelRenderer(decide).decide)
+        for pattern, decide in question_log._list_mask_steps()
+    ]
+
+
+def _trace_masking(text: str, steps: list[tuple[re.Pattern[str], TraceDecider]]) -> MaskTrace:
     """Runs the steps as mask_secrets does, rendering each match from its decided pieces, and follows every
-    character of text: the indexes any step hid, the rule that showed each index inside a match, and the indexes
-    left in the output."""
+    character of text: the indexes any step hid, those hidden as a label's value, the prose rule (or else the
+    label rule) that showed each index inside a match, and the indexes left in the output."""
     current, origins = text, list(range(len(text)))
     hidden: set[int] = set()
+    values: set[int] = set()
     shown: dict[int, str] = {}
 
     for pattern, decide in steps:
@@ -1275,14 +1387,21 @@ def _trace_masking(text: str, steps: list[tuple[re.Pattern[str], Any]]) -> MaskT
             is_after_mask = False
             for start, end, rule in decide(found):
                 piece_origins = [origin for origin in origins[start:end] if origin >= 0]
-                if rule is None:
+                if rule is None or rule == HIDDEN_VALUE:
                     hidden.update(piece_origins)
+                    values.update(piece_origins if rule == HIDDEN_VALUE else [])
                     if not is_after_mask:
                         parts.append(MASK)
                         kept.extend([-1] * len(MASK))
                     is_after_mask = True
                 else:
-                    shown.update(dict.fromkeys(piece_origins, rule))
+                    shown.update(
+                        {
+                            origin: rule
+                            for origin in piece_origins
+                            if shown.get(origin) is None or shown[origin] in LABEL_RULES
+                        }
+                    )
                     parts.append(current[start:end])
                     kept.extend(origins[start:end])
                     is_after_mask = False
@@ -1290,11 +1409,17 @@ def _trace_masking(text: str, steps: list[tuple[re.Pattern[str], Any]]) -> MaskT
         parts.append(current[last:])
         kept.extend(origins[last:])
         current, origins = "".join(parts), kept
-    return MaskTrace(current, hidden, shown, {origin for origin in origins if origin >= 0})
+    return MaskTrace(current, hidden, values, shown, {origin for origin in origins if origin >= 0})
 
 
 def _hide_whole(found: re.Match[str]) -> tuple[tuple[int, int, None], ...]:
     return ((found.start(), found.end(), None),)
+
+
+def _hide_label_and_value(found: re.Match[str]) -> tuple[tuple[int, int, str | None], ...]:
+    value_start = found.start(INSTALLED_VALUE_GROUP)
+
+    return ((found.start(), value_start, None), (value_start, found.end(), HIDDEN_VALUE))
 
 
 def _list_oracle_texts() -> list[str]:
@@ -1319,7 +1444,11 @@ def _list_checked_texts() -> list[str]:
         *json.loads(path.read_text(encoding="utf-8")),
         *CHECKED_LEAKS,
         *UNRESTORED_SHAPES,
+        *KEPT_SPAN_TEXTS,
         "secret key는sk-" + make_fake(24, 25),
+        "password=sk_live_" + make_fake(24, 26) + "(hunter2)",
+        "토큰 150000으로 " * MANY_SPANS + "비밀번호를 hunter2로 토큰 (사용량) 토큰을 아낀다 토큰 150000으로 제한",
+        "토큰 사용량을 줄인다 " * MANY_SPANS,
     ]
 
 

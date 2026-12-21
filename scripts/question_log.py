@@ -119,34 +119,50 @@ _VALUE_GROUP = "value"
 # then the value [^\s"',]+, all masked. Each run of spaces is read whole here, through a lookahead and a
 # backreference, since a value never starts with a space; the installed pattern found the same matches but went back
 # through the run one space at a time, 0.3 s after a label and 8,000 spaces and growing with the square of the run.
-# A value that is itself a key glued to the label (password1:, secretKey:, passwordHash:) or another label
-# (토큰은 비밀번호가, token password) is followed by the real value, which the installed rule left shown; the
-# pattern takes that next word along as a nested value, which is always masked, unless it starts another label,
-# which the next match masks instead.
+# A value that is itself a key glued to the label (password1:, secretKey:, "password1":, password:=), a key that
+# holds another label (secret: (password: X), api_key: secret_key= X), or another label (토큰은 비밀번호가, token
+# password) is followed by the real value, which the installed rule left shown; the pattern takes that next word
+# along as a nested value, which is always masked. A next word that is a label or key with a value of its own
+# (dbPassword: X, access_token = X, 관리자비밀번호는 X, 비밀번호를 X로, password1: X, otp 1234) is left to the next
+# match, which masks that value as the installed rule and the later steps do; a word longer than any key is left
+# too, so no label inside it is swallowed. The lookaheads read at most that many characters of a word, then the run
+# of spaces after it once.
+_VALUE_CHARACTER = r"[^\s\"',]"
 _INNER_KEY_GROUP = "inner_key"
 _NESTED_GROUP = "nested"
-_GLUED_KEY = r"(?:(?<![\s\"':=은는이가로])[^\s\"',]*|(?<=[은는이가로]))[:=](?![^\s\"',])"
-_LABEL_AS_VALUE = rf"(?:{_SECRET_WORDS})(?:은|는|이|가|을|를|으로|로|[:=])?(?![^\s\"',])"
+_LONGEST_NESTED_VALUE = 60
+_SHORT_WORD = rf"(?={_VALUE_CHARACTER}{{1,{_LONGEST_NESTED_VALUE}}}(?!{_VALUE_CHARACTER}))"
+_GLUED_KEY = rf"(?:(?<![\s\"':=은는이가로]){_VALUE_CHARACTER}*[\"']?|(?<=[은는이가로:=]))[:=](?!{_VALUE_CHARACTER})"
+_LABEL_AS_VALUE = rf"(?:{_SECRET_WORDS})(?:은|는|이|가|을|를|으로|로|[:=])?(?!{_VALUE_CHARACTER})"
+_KEY_WITH_LABEL = rf"{_SHORT_WORD}{_VALUE_CHARACTER}*?(?:{_SECRET_WORDS}){_VALUE_CHARACTER}*[:=](?!{_VALUE_CHARACTER})"
+# What the installed rule and the two later steps read after a label before its value.
+_LABEL_ENDING = r"(?:[:=]|값(?:은|는|이|가|을|를|으로|로)?|은|는|이|가|을|를|도|만|에서|에|와|과|의|으로|로)"
+_LABEL_WITH_OWN_VALUE = (
+    rf"{_VALUE_CHARACTER}*?(?:{_SECRET_WORDS})(?:{_LABEL_ENDING}|{_VALUE_CHARACTER}*[:=])?(?!{_VALUE_CHARACTER})"
+    rf"[\"']?(?=(?P<own_first_spaces>\s*))(?P=own_first_spaces)[\"']?(?=(?P<own_second_spaces>\s*))(?P=own_second_spaces)"
+    rf"{_VALUE_CHARACTER}"
+)
+_NESTED_VALUE = rf"{_SHORT_WORD}(?!{_LABEL_WITH_OWN_VALUE})(?P<{_NESTED_GROUP}>{_VALUE_CHARACTER}+)"
 _LABEL_VALUE_PATTERN = re.compile(
     rf"(?i)(?P<{_WORD_GROUP}>{_SECRET_WORDS})"
     rf"(?P<{_CONNECTOR_GROUP}>[\"']?(?=(?P<first_spaces>\s*))(?P=first_spaces)(?:[:=]|은|는|이|가|으로|로)?"
     rf"(?=(?P<second_spaces>\s*))(?P=second_spaces)[\"']?(?=(?P<third_spaces>\s*))(?P=third_spaces))"
-    rf"(?:(?=(?P<{_INNER_KEY_GROUP}>{_GLUED_KEY}|{_LABEL_AS_VALUE})))?"
-    rf"(?P<{_VALUE_GROUP}>[^\s\"',]+)"
-    rf"(?({_INNER_KEY_GROUP})(?:(?=(?P<nested_spaces>[ \t]+))(?P=nested_spaces)(?!{_SECRET_WORDS})"
-    rf"(?P<{_NESTED_GROUP}>[^\s\"',]+))?)"
+    rf"(?:(?=(?P<{_INNER_KEY_GROUP}>{_GLUED_KEY}|{_LABEL_AS_VALUE}|{_KEY_WITH_LABEL})))?"
+    rf"(?P<{_VALUE_GROUP}>{_VALUE_CHARACTER}+)"
+    rf"(?({_INNER_KEY_GROUP})(?:(?=(?P<nested_spaces>[\"']?[:=]?[ \t]+[\"']?))(?P=nested_spaces){_NESTED_VALUE})?)"
 )
-# Two additions mask what the base rule left: the word after "값" (토큰 값은 X, 비밀번호값 X), and the word after
-# a particle the base rule lacks (비밀번호를 X로), except after a token's label, where 토큰을 is mostly prose.
+# Two additions mask what the base rule left: the word after "값" (토큰 값은 X, 비밀번호값 "X"), and the word after
+# a particle the base rule lacks (비밀번호를 X로, 비밀번호를 'X'로), except after a token's label, where 토큰을 is mostly
+# prose.
 _VALUE_WORD_PATTERN = re.compile(
     rf"(?i)(?P<{_WORD_GROUP}>{_SECRET_WORDS})"
-    rf"(?P<{_CONNECTOR_GROUP}>[ \t]?값(?:은|는|이|가|을|를|으로|로)?[ \t]*(?:[:=][ \t]*)?(?<=[ \t:=]))"
-    rf"(?P<{_VALUE_GROUP}>[^\s\"',]+)"
+    rf"(?P<{_CONNECTOR_GROUP}>[ \t]?값(?:은|는|이|가|을|를|으로|로)?[ \t]*(?:[:=][ \t]*)?(?<=[ \t:=])[\"']?)"
+    rf"(?P<{_VALUE_GROUP}>{_VALUE_CHARACTER}+)"
 )
 _PARTICLE_VALUE_PATTERN = re.compile(
     rf"(?i)(?P<{_WORD_GROUP}>(?!token|토큰)(?:{_SECRET_WORDS}))"
-    rf"(?P<{_CONNECTOR_GROUP}>(?:을|를|도|만|에서|에|와|과|의)[ \t]+)"
-    rf"(?P<{_VALUE_GROUP}>[^\s\"',]+)"
+    rf"(?P<{_CONNECTOR_GROUP}>(?:을|를|도|만|에서|에|와|과|의)[ \t]+[\"']?)"
+    rf"(?P<{_VALUE_GROUP}>{_VALUE_CHARACTER}+)"
 )
 # A masked span is shown again only when one of these names a prose shape that the masking cut out of the
 # second-brain lessons, the reviews, and the master's checks; none of them asks whether a value looks secret.
@@ -185,7 +201,7 @@ _PROSE_KOREAN_WORDS = frozenset(
     "잊었다 잊으면 잊은 잊었을 모르면 모른다 모르는 같은 같이 같다 있는 있으면 있다 있음 있고 오지 온다 "
     "오면 받는 받으면 보낸다 쓰는 쓴다 묻는 남지 남는 남기지 섞일 섞인 달라질 다르면 가리지 "
     "가린 가려 가린다 가려진 읽는 읽어 정한다 만든다 찾는 아닙니다 아니다 아니면 아닌 등 칸 창 탭 든 "
-    "그대로 바꿀까요 넣을까요 있는지 없는지 맞는지 아끼려면 아낀다 거둬집니다 빠뜨리지 셉니다 센다 한".split()
+    "그대로 바꿀까요 넣을까요 있는지 없는지 맞는지 아끼려면 아낀다 줄인다 줄이면 줄이고 줄일 거둬집니다 빠뜨리지 셉니다 센다 한".split()
 )
 _PROSE_NAMES = re.compile(rf"(?:Claude|GitHub|Codex|Gemini|\.env)(?:{_PROSE_ENDING.pattern})?")
 _PROSE_ENGLISH_WORDS = frozenset(
@@ -204,15 +220,16 @@ _GLUED_PROSE_WORDS = frozenset(
 )
 _LONE_PARTICLES = frozenset("을 를 도 만 에 에서 의 와 과 에게 까지 부터 처럼 보다 이나 나 랑 이랑 하고".split())
 _COUNTER_VALUE = re.compile(
-    rf"\d+(?:[.~-]\d+)?(?:단계|자리|번째|번|배|분|초|글자|자|개|회|가지|종류|시간|일)(?:{_PROSE_ENDING.pattern})?"
+    rf"(?:\d{{1,4}}|\d{{1,3}}[.~-]\d{{1,3}})(?:단계|자리|번째|번|배|분|초|글자|자|개|회|가지|종류|시간|일)(?:{_PROSE_ENDING.pattern})?"
 )
 _ENCRYPTION_LABEL = "암호"
 _ENCRYPTION_FORM = re.compile(rf"화(?:{_PROSE_ENDING.pattern}|{_COUNTER_VALUE.pattern})?")
 _COUNTED_LABELS = frozenset({"token", "토큰"})
 _TOKEN_QUALIFIER = re.compile(
-    r"(?:\b[A-Z]{2,}|보안|세션|접근|액세스|갱신|리프레시|로그인|접속|일회용|임시|개인용?)[ \t]$"
+    r"(?:\b[A-Z]{2,}|\b(?i:mfa|otp|totp|hotp|api|auth|access|refresh|session|bearer|secret|login|temp|personal)|"
+    r"인증|보안|세션|접근|액세스|갱신|리프레시|로그인|접속|일회용|임시|개인용?)[ \t]$"
 )
-_QUALIFIER_WINDOW = 12
+_QUALIFIER_WINDOW = 16
 _NAME_JOINERS = "._-"
 # Longest first, so a connector ending in 으로 is not read as 로.
 _LABEL_SEPARATOR_SYLLABLES = ("으로", "은", "는", "이", "가", "로")
@@ -225,12 +242,20 @@ _UNIT_COUNT_PARTICLES = frozenset({"", "을", "를"})
 _SUBJECT_CONNECTORS = frozenset({"이", "가"})
 _COUNT_WORD_AFTER = re.compile(r"[ \t]+(?:넘|제한|허용|멈|초과|줄|늘|남|요약|한도|이내|이하|이상)")
 _ASSIGNING_MARKS = ":=\"'"
+_VALUE_WORD = "값"
+_ASSIGNED_RULES = frozenset({_RULE_GLUED_WORD, _RULE_CODE_KEY})
 _MARKS_VALUE = re.compile("[-\u2013\u2014\u2192\u2190/|\u00b7>]{1,3}")
 _MARKDOWN_LINK_VALUE = re.compile(r"\[[^\]\s]+\]\([^)\s]+\)[가-힣]*")
-_MARKDOWN_LINK_TAIL = re.compile(r"[^\]\s]*\]\([^)\s]+\)[가-힣]*")
+_LINK_HEAD_GROUP = "head"
+_MARKDOWN_LINK_TAIL = re.compile(rf"(?P<{_LINK_HEAD_GROUP}>[^\]\s]*)\]\([^)\s]+\)[가-힣]*")
 _OPEN_MARKDOWN_LINK = re.compile(r"\[[^\]\n]*$")
-_OPEN_WIKILINK = re.compile(r"\[\[[^\[\]\n]*$")
-_WIKILINK_END = re.compile(r"\]\][가-힣]*")
+_LINK_TARGET_GROUP = "target"
+_WIKILINK_BEFORE = re.compile(rf"\[\[(?P<{_LINK_TARGET_GROUP}>[^\[\]\n]*)$")
+_WIKILINK_END = re.compile(r"\]\][가-힣]*$")
+_WIKILINK_JOINERS = re.compile(r"[-_/]+")
+_LINK_BRACKETS = "[]"
+_PACKAGE_LABELS = frozenset({"token", "otp"})
+_HYPHEN = "-"
 _PACKAGE_NAME_BEFORE = re.compile(r"(?<![A-Za-z0-9])[A-Za-z][A-Za-z0-9]*-?$")
 _PACKAGE_VERSION = re.compile(rf"-?\d+(?:\.\d+)+\.?(?:{_PROSE_ENDING.pattern})?")
 _FILE_NAME = re.compile(r"[A-Za-z0-9_./#-]+")
@@ -242,7 +267,7 @@ _FILE_NAME_WORDS = frozenset(
     "report reports test tests".split()
 )
 _VERSION_TAG = re.compile(r"v\d+")
-_DATE_IN_NAME = re.compile(r"\d{4}-\d{2}-\d{2}")
+_DATE_IN_NAME = re.compile(r"\d{4}-(?:0[1-9]|1[0-2])-(?:0[1-9]|[12]\d|3[01])")
 _CODE_KEY_TAIL = re.compile(r"[\])]+(?:\.[A-Za-z_]\w*\(\)|\[\d+\])*\.?")
 _SENTENCE_MARKS = ".,?!:;"
 _CLOSING_PARENTHESIS = ")"
@@ -319,6 +344,7 @@ class _Piece(NamedTuple):
 
 
 _Decider = Callable[[re.Match[str]], tuple[_Piece, ...]]
+_Check = tuple[str, Callable[[re.Match[str]], bool]]
 
 
 def mask_secrets(text: str) -> str:
@@ -354,43 +380,58 @@ class _LabelRenderer:
     """Renders the label matches of one step in one text as decide splits them, within a fixed
     amount of work per match, so a long line of labels stays near the installed rule's time.
 
-    A span that _reads_context says no rule looks beyond is decided from the character before it, the span, and
-    the character after it alone, so its rendering is kept under those three and reused for the next same span;
-    whether a span reads context depends only on the span, so a key is either always kept or never. After
-    _MOST_RESTORE_CHECKS spans have been checked against the restore rules, the rest are rendered as no rule
-    matched, which masks at least what a check would have masked."""
+    The first _MOST_RESTORE_CHECKS spans are checked against every restore rule, and the rest only for a lone
+    particle or a listed word starting with 값, the anchors of the later steps (비밀번호를 X, 토큰 값은 X), and masked
+    otherwise, so they show no more than a full check would and leave no value a later step would have masked. A
+    span that _reads_context says no rule looks beyond is decided from the character before it, the span, and the
+    character after it alone, so its rendering is kept under those three and which checks ran, and reused for the
+    next same span; a reused full check still counts against the budget, so keeping changes no output."""
 
     def __init__(self, decide: _Decider) -> None:
         self._decide = decide
-        self._kept: dict[tuple[str, str, str], str] = {}
+        self._kept: dict[tuple[bool, str, str, str], str] = {}
         self._checks_left = _MOST_RESTORE_CHECKS
 
     def render(self, found: re.Match[str]) -> str:
-        key = (_read_character_before(found), found.group(), found.string[found.end() : found.end() + 1])
+        is_full_check = self._checks_left > 0
+        key = (is_full_check, _read_character_before(found), found.group(), found.string[found.end() : found.end() + 1])
         rendered = self._kept.get(key)
 
         if rendered is not None:
+            self._count_check(is_full_check)
             return rendered
-        elif self._checks_left <= 0:
-            return _render(found, _split_label_value(found, None))
         else:
-            self._checks_left -= 1
-            rendered = _render(found, self._decide(found))
+            rendered = _render(found, self._decide_with(found, is_full_check))
 
             if not _reads_context(found.group(_CONNECTOR_GROUP), found.group(_VALUE_GROUP)):
                 self._kept[key] = rendered
             return rendered
 
+    def decide(self, found: re.Match[str]) -> tuple[_Piece, ...]:
+        """The split of one span without the kept renderings, which the masking tests trace and compare with the
+        output to check that keeping them changes nothing."""
+        return self._decide_with(found, self._checks_left > 0)
+
+    def _decide_with(self, found: re.Match[str], is_full_check: bool) -> tuple[_Piece, ...]:
+        self._count_check(is_full_check)
+
+        if is_full_check:
+            return self._decide(found)
+        else:
+            return _split_label_value(found, _find_restore_rule(found, _list_anchor_checks()))
+
+    def _count_check(self, is_full_check: bool) -> None:
+        if is_full_check:
+            self._checks_left -= 1
+
 
 def _reads_context(connector: str, value: str) -> bool:
-    """Whether a restore rule may read the line before the span: a closing bracket (a parenthesis opened before the
-    label, a markdown link, a wikilink), a dot (a file name, a package version), a digit (a token count after a
-    qualified label, a package version), or, for a value that does not start with a Korean letter, a label glued to
-    the value (the letters before a glued word). The other rules read only the span and one character on each
-    side (the label's word edges, a lone particle, a quoted code key)."""
-    is_glued = connector in _GLUED_CONNECTORS and _KOREAN_LETTER.match(value) is None
-
-    return is_glued or _CONTEXT_MARKS.search(value) is not None
+    """Whether a restore rule may read beyond the span and one character on each side: a label glued to the value
+    (the letters before a glued word, a package name), or a closing bracket (a parenthesis opened before the label,
+    a markdown link, a wikilink), a dot (a file name, a package version), or a digit (a token count after a
+    qualified label) in the value. The other rules read only the span and one character on each side (the label's
+    word edges, a lone particle, a quoted code key)."""
+    return connector in _GLUED_CONNECTORS or _CONTEXT_MARKS.search(value) is not None
 
 
 def _render(found: re.Match[str], pieces: tuple[_Piece, ...]) -> str:
@@ -411,7 +452,7 @@ def _mask_whole(found: re.Match[str]) -> tuple[_Piece, ...]:
 
 
 def _decide_label_value(found: re.Match[str]) -> tuple[_Piece, ...]:
-    return _split_label_value(found, _find_restore_rule(found))
+    return _split_label_value(found, _find_restore_rule(found, _list_all_checks()))
 
 
 def _split_label_value(found: re.Match[str], rule: str | None) -> tuple[_Piece, ...]:
@@ -437,7 +478,8 @@ def _split_label_value(found: re.Match[str], rule: str | None) -> tuple[_Piece, 
 
 
 def _split_nested_value(found: re.Match[str]) -> tuple[_Piece, ...]:
-    """The spaces before a nested value, shown, and the nested value, masked; nothing when the match has none."""
+    """The spaces, colon, or quote before a nested value, shown, and the nested value, masked; nothing when the match
+    has none."""
     if _NESTED_GROUP not in found.re.groupindex or found.group(_NESTED_GROUP) is None:
         return ()
     else:
@@ -473,13 +515,31 @@ def _is_name_character(character: str) -> bool:
     return _is_word_character(character) or (character != "" and character in _NAME_JOINERS)
 
 
-def _find_restore_rule(found: re.Match[str]) -> str | None:
-    """The first prose rule that recognizes the span, or None. Each looks for a shape of prose (a listed word, a
-    counter, a token count, a link, a file or package name, a code key) and never at whether the value looks secret."""
-    return next((name for name, check in _list_all_checks() if check(found)), None)
+def _find_restore_rule(found: re.Match[str], checks: tuple[_Check, ...]) -> str | None:
+    """The first prose rule of checks that recognizes the span, or None. Each looks for a shape of prose (a listed
+    word, a counter, a token count, a link, a file or package name, a code key) and never at whether the value looks
+    secret. A word after a colon, an equals sign, or a quote is a value as written (password: manager, OTP=1234번),
+    so there only a glued word (password's) and a quoted code key (row["token"]) are read."""
+    is_assigned = _is_assigned(found.group(_CONNECTOR_GROUP))
+
+    return next(
+        (name for name, check in checks if (not is_assigned or name in _ASSIGNED_RULES) and check(found)),
+        None,
+    )
 
 
-def _list_all_checks() -> tuple[tuple[str, Callable[[re.Match[str]], bool]], ...]:
+def _is_assigned(connector: str) -> bool:
+    return any(character in _ASSIGNING_MARKS for character in connector)
+
+
+def _list_anchor_checks() -> tuple[_Check, ...]:
+    return (
+        (_RULE_PARTICLE, _is_lone_particle),
+        (_RULE_LISTED_WORD, _is_value_word),
+    )
+
+
+def _list_all_checks() -> tuple[_Check, ...]:
     return (
         (_RULE_PARTICLE, _is_lone_particle),
         (_RULE_LISTED_WORD, _is_listed_word),
@@ -497,12 +557,13 @@ def _list_all_checks() -> tuple[tuple[str, Callable[[re.Match[str]], bool]], ...
 
 
 def _is_lone_particle(found: re.Match[str]) -> bool:
-    """A particle the base rule took for a value (비밀번호를 X, 토큰을 아낀다): glued to the label, alone before a
-    space or the end."""
+    """A particle the base rule took for a value (비밀번호를 X, 토큰을 아낀다): glued to a label that stands as its own
+    word (not hunter2pwd를), alone before a space or the end."""
     after = found.string[found.end(_VALUE_GROUP) : found.end(_VALUE_GROUP) + 1]
 
     return (
         found.group(_CONNECTOR_GROUP) == ""
+        and not _is_name_character(_read_character_before(found))
         and found.group(_VALUE_GROUP) in _LONE_PARTICLES
         and (after == "" or after.isspace())
     )
@@ -510,12 +571,13 @@ def _is_lone_particle(found: re.Match[str]) -> bool:
 
 def _is_listed_word(found: re.Match[str]) -> bool:
     """A listed Korean word or noun with a listed ending (사용량을, 변경할까요?, **사용량**을, (사용량)), a listed
-    name (Claude, GitHub에서), or, after a space, a listed English word (manager, budget, code를). A word after a
-    colon, an equals sign, or a quote is a value as written (password: manager)."""
-    connector = found.group(_CONNECTOR_GROUP)
-    is_assigned = any(character in _ASSIGNING_MARKS for character in connector)
+    name (Claude, GitHub에서), or, after a space, a listed English word (manager, budget, code를)."""
+    return _is_listed_text(found.group(_CONNECTOR_GROUP), found.group(_VALUE_GROUP), found)
 
-    return not is_assigned and _is_listed_text(connector, found.group(_VALUE_GROUP), found)
+
+def _is_value_word(found: re.Match[str]) -> bool:
+    """A listed word that starts with 값, which the step after the label rule reads as its anchor (토큰 값은 X)."""
+    return found.group(_VALUE_GROUP).startswith(_VALUE_WORD) and _is_listed_word(found)
 
 
 def _is_listed_text(connector: str, value: str, found: re.Match[str]) -> bool:
@@ -553,7 +615,7 @@ def _is_prose_word(word: str, is_spaced: bool) -> bool:
 
 
 def _is_counter(found: re.Match[str]) -> bool:
-    """A number with a Korean counter (2단계, 8자리였습니다, 2번째, 5분이면, 비밀번호4자리)."""
+    """A number of at most four digits, or a range, with a Korean counter (2단계, 8자리였습니다, 2번째, 5분이면, 비밀번호4자리)."""
     core = _read_prose_core(found.group(_VALUE_GROUP), found) if found.group(_VALUE_GROUP)[:1].isdigit() else None
 
     return core is not None and _COUNTER_VALUE.fullmatch(core) is not None
@@ -608,47 +670,72 @@ def _is_bare_token_label(found: re.Match[str]) -> bool:
 
 
 def _is_marks(found: re.Match[str]) -> bool:
-    """A dash, arrow, or slash between words (토큰 - 사용량, 토큰 → 요약, 토큰 / 세션)."""
-    return _has_space(found.group(_CONNECTOR_GROUP)) and _MARKS_VALUE.fullmatch(found.group(_VALUE_GROUP)) is not None
+    """A dash, arrow, or slash standing between words (토큰 - 사용량, 토큰 → 요약, 토큰 / 세션)."""
+    after = found.string[found.end(_VALUE_GROUP) : found.end(_VALUE_GROUP) + 1]
+
+    return (
+        _has_space(found.group(_CONNECTOR_GROUP))
+        and (after == "" or after.isspace())
+        and _MARKS_VALUE.fullmatch(found.group(_VALUE_GROUP)) is not None
+    )
 
 
 def _is_markdown_link(found: re.Match[str]) -> bool:
-    """A Markdown link after the label ([문서](https://…)) or around it ([토큰 사용량](https://…)을)."""
+    """A Markdown link after the label ([문서](https://…)) or around it with listed words before its end
+    ([토큰 사용량](https://…)을), holding no other label (a token=… in its address) and no span an earlier step
+    masked."""
     value = found.group(_VALUE_GROUP)
 
-    if len(value) > _LONGEST_NAME or _MARKDOWN_LINK_MIDDLE not in value:
+    if (
+        len(value) > _LONGEST_NAME
+        or _MARKDOWN_LINK_MIDDLE not in value
+        or _MASK in value
+        or _LABEL_WORD.search(value) is not None
+    ):
         return False
     elif _MARKDOWN_LINK_VALUE.fullmatch(value) is not None:
         return True
     else:
-        is_tail = _MARKDOWN_LINK_TAIL.fullmatch(value) is not None
+        tail = _MARKDOWN_LINK_TAIL.fullmatch(value)
+        head = tail.group(_LINK_HEAD_GROUP) if tail is not None else None
+        is_prose_head = head is not None and (
+            head == "" or _is_listed_value(head, _has_space(found.group(_CONNECTOR_GROUP)), found)
+        )
 
-        return is_tail and _OPEN_MARKDOWN_LINK.search(_read_line_before(found)) is not None
+        return is_prose_head and _OPEN_MARKDOWN_LINK.search(_read_line_before(found)) is not None
 
 
 def _is_glued_word(found: re.Match[str]) -> bool:
     """A listed English word that holds a label (passwords, passwordless, password's, tokens, secretary는,
-    hotpot, max_tokens), read with the letters before the label and without an ending or a sentence mark."""
-    if len(found.group(_VALUE_GROUP)) > _LONGEST_PROSE_VALUE or found.group(_CONNECTOR_GROUP) not in _GLUED_CONNECTORS:
+    hotpot, max_tokens) and stands as its own word (not 123hotpot), read with the letters before the label and
+    without an ending or a sentence mark."""
+    core = _read_prose_core(found.group(_VALUE_GROUP), found)
+
+    if core is None or found.group(_CONNECTOR_GROUP) not in _GLUED_CONNECTORS:
         return False
     else:
         letters_before = _LETTERS_BEFORE.search(found.string, max(0, found.start() - _LOOK_BACK), found.start())
         before = letters_before.group() if letters_before is not None else ""
-        value = found.group(_VALUE_GROUP).rstrip(_SENTENCE_MARKS + _CLOSING_PARENTHESIS)
-        ending = _KOREAN_SUFFIX.search(value)
-        stem = value[: ending.start()] if ending is not None and _PROSE_ENDING.fullmatch(ending.group()) else value
+        word_start = found.start() - len(before)
+        ending = _KOREAN_SUFFIX.search(core)
+        stem = core[: ending.start()] if ending is not None and _PROSE_ENDING.fullmatch(ending.group()) else core
+        word = (before + found.group(_WORD_GROUP) + found.group(_CONNECTOR_GROUP) + stem).lower()
 
-        return (before + found.group(_WORD_GROUP) + found.group(_CONNECTOR_GROUP) + stem).lower() in _GLUED_PROSE_WORDS
+        return not _is_name_character(found.string[word_start - 1 : word_start]) and word in _GLUED_PROSE_WORDS
 
 
 def _is_package_version(found: re.Match[str]) -> bool:
-    """A package name holding a label, then its version (pyotp 2.9.0, tiktoken-0.7.0, python-otp-1.2)."""
-    is_spaced_or_glued = found.group(_CONNECTOR_GROUP) == "" or found.group(_CONNECTOR_GROUP).isspace()
-    core = found.group(_VALUE_GROUP).rstrip(_SENTENCE_MARKS)
+    """A package name ending in token or otp, then its version after a space or a hyphen (pyotp 2.9.0,
+    tiktoken-0.7.0, python-otp-1.2)."""
+    connector = found.group(_CONNECTOR_GROUP)
+    value = found.group(_VALUE_GROUP)
+    is_version_joined = connector.isspace() or (connector == "" and value.startswith(_HYPHEN))
+    core = value.rstrip(_SENTENCE_MARKS)
 
     if (
-        len(found.group(_VALUE_GROUP)) > _LONGEST_PROSE_VALUE
-        or not is_spaced_or_glued
+        len(value) > _LONGEST_PROSE_VALUE
+        or found.group(_WORD_GROUP).lower() not in _PACKAGE_LABELS
+        or not is_version_joined
         or _PACKAGE_VERSION.fullmatch(core) is None
     ):
         return False
@@ -657,18 +744,31 @@ def _is_package_version(found: re.Match[str]) -> bool:
 
 
 def _is_wikilink(found: re.Match[str]) -> bool:
-    """A label inside a note link ([[token-budget-2026-12-21]], [[비밀번호-교훈-2026-12-21]]를)."""
+    """A label glued inside a note link whose parts are listed words, labels, version tags, or a date (2026-12-21)
+    ([[token-budget-2026-12-21]], [[비밀번호-교훈-2026-12-21]]를)."""
     value = found.group(_VALUE_GROUP)
     closing = _WIKILINK_END.search(value) if len(value) <= _LONGEST_NAME and _WIKILINK_CLOSE in value else None
-    is_closed = closing is not None and closing.end() == len(value)
+    opened = _WIKILINK_BEFORE.search(_read_line_before(found)) if closing is not None else None
 
-    return is_closed and _OPEN_WIKILINK.search(_read_line_before(found)) is not None
+    if found.group(_CONNECTOR_GROUP) != "" or closing is None or opened is None:
+        return False
+    else:
+        target = opened.group(_LINK_TARGET_GROUP) + found.group(_WORD_GROUP) + value[: closing.start()]
+        parts = [part for part in _WIKILINK_JOINERS.split(_DATE_IN_NAME.sub("", target)) if part]
+
+        return not any(bracket in target for bracket in _LINK_BRACKETS) and all(_is_link_part(part) for part in parts)
+
+
+def _is_link_part(part: str) -> bool:
+    return _is_file_name_part(part) or _is_prose_word(part, False)
 
 
 def _is_file_name(found: re.Match[str]) -> bool:
-    """A file name or path holding a label whose other parts are listed words, version tags, or, in a dated name,
-    numbers (plans/plan-secret-mask-v2.done.md, review-secret-urls-2026-12-07.md, scripts/secret_files.py#L120)."""
-    if _FILE_EXTENSION_MARK in found.group(_VALUE_GROUP):
+    """A file name or path holding a label whose other parts are listed words, version tags, or a date (2026-12-21)
+    (plans/plan-secret-mask-v2.done.md, review-secret-urls-2026-12-07.md, scripts/secret_files.py#L120)."""
+    value = found.group(_VALUE_GROUP)
+
+    if len(value) <= _LONGEST_NAME and _FILE_EXTENSION_MARK in value:
         name_before = _FILE_NAME_BEFORE.search(_read_line_before(found))
         value_part = found.string[found.start() : found.end(_VALUE_GROUP)]
         name = (name_before.group() if name_before is not None else "") + value_part
@@ -684,16 +784,14 @@ def _is_listed_file_name(name: str) -> bool:
     if len(name) > _LONGEST_NAME or _FILE_NAME.fullmatch(name) is None or extension is None:
         return False
     else:
-        parts = [part for part in _FILE_NAME_JOINERS.split(name[: extension.start()]) if part]
-        has_date = _DATE_IN_NAME.search(name) is not None
+        stem = _DATE_IN_NAME.sub("", name[: extension.start()])
 
-        return all(_is_file_name_part(part, has_date) for part in parts)
+        return all(_is_file_name_part(part) for part in _FILE_NAME_JOINERS.split(stem) if part)
 
 
-def _is_file_name_part(part: str, has_date: bool) -> bool:
+def _is_file_name_part(part: str) -> bool:
     return (
         part.lower() in _FILE_NAME_WORDS
-        or (part.isdigit() and has_date)
         or _VERSION_TAG.fullmatch(part) is not None
         or _LABEL_WORD.fullmatch(part) is not None
     )
@@ -745,10 +843,11 @@ def _read_prose_core(value: str, found: re.Match[str]) -> str | None:
 
 
 def _is_closed_before(found: re.Match[str], core: str) -> bool:
-    """Whether a closing parenthesis ends the core and its opening one comes before the label on the same line."""
+    """Whether a closing parenthesis ends the core and closes one left open before the label on the same line."""
     is_unopened = core.endswith(_CLOSING_PARENTHESIS) and _OPENING_PARENTHESIS not in core
+    line_before = _read_line_before(found) if is_unopened else ""
 
-    return is_unopened and _OPENING_PARENTHESIS in _read_line_before(found)
+    return is_unopened and line_before.count(_OPENING_PARENTHESIS) > line_before.count(_CLOSING_PARENTHESIS)
 
 
 def _unwrap_word(core: str) -> tuple[str, str] | None:
