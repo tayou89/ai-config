@@ -292,6 +292,11 @@ CASES = [
     GuardCase("commit", "eval 'git commit -m x'", DENY),
     GuardCase("commit", "echo x | xargs git commit -m", DENY),
     GuardCase("commit", "G=git; $G commit -m x", DENY),
+    GuardCase("commit", "x='commit -m x'; git $=x", DENY),
+    GuardCase("commit", "x='commit -m x'; git \"$=x\"", DENY),
+    GuardCase("commit", "x='. commit -m m'; git -C $=x", DENY),
+    GuardCase("commit", "x='. commit -m m'; git -C \"$=x\" status", DENY),
+    GuardCase("commit", "git -C \"$d\" status", PASS),
     GuardCase("commit", "sudo -u me git commit -m x", DENY),
     GuardCase("commit", "f() { git commit -m x; }; f", DENY),
     GuardCase("commit", "git -c alias.ci=commit ci -m x", DENY),
@@ -411,6 +416,7 @@ CASES = [
     GuardCase("push", "git -C {pushing} push", PASS),
     GuardCase("push", "sh -c 'git push'", PASS, "pushing"),
     GuardCase("push", "G=git; $G push", PASS, "pushing"),
+    GuardCase("push", "x='push --force origin main'; git $=x", ASK, "pushing"),
     GuardCase("push", "echo 'git push' | sh", PASS, "pushing"),
     GuardCase("push", "bash <<EOF\ngit push\nEOF", PASS, "pushing"),
     GuardCase("push", "gp", PASS, "pushing", tool=MONITOR_TOOL),
@@ -683,6 +689,56 @@ CASES = [
     GuardCase("codex start", "python3 -c 'import os; os.system(\"CODEX exec x\")'", DENY),
     GuardCase("codex start", "python3 -c 'import json; d = json.load(open(\"s.json\")); print(d[\"codex\"])'", PASS),
     GuardCase("codex start", "python3 -c 'print(\"run codex later\")'", PASS),
+    GuardCase("codex name", "xattr -l /usr/local/bin/codex", PASS),
+    GuardCase("codex name", "codesign -dv /usr/local/bin/codex", PASS),
+    GuardCase("codex name", "chmod +x /usr/local/bin/codex && rm -f /tmp/codex", PASS),
+    GuardCase("codex name", "mkdir -p ~/.codex/bin && tar -xzf /tmp/codex.tar.gz -C ~/.codex/bin --strip-components=1 codex", PASS),
+    GuardCase("codex name", "mv /tmp/no-such-file /usr/local/bin/codex", DENY),
+    GuardCase("codex name", "ln -sf /opt/codex-aarch64-apple-darwin /usr/local/bin/codex", DENY),
+    GuardCase("codex name", "ln -s /tmp/runner /tmp/codex", DENY),
+    GuardCase("codex name", "tar xzf a.tar codex", PASS),
+    GuardCase("codex name", "PATH=~/bin:$PATH tar xzf a.tar codex", DENY),
+    GuardCase("codex name", "export PATH=/tmp/x:$PATH && tar xzf a.tar codex", DENY),
+    GuardCase("codex name", "tar -fvx --to-command='codex exec'", DENY),
+    GuardCase("codex name", "tar -Cf --to-command='codex exec' -xf a.tar", DENY),
+    GuardCase("codex name", "curl -o /tmp/c.tgz https://example.invalid/c.tgz && tar -xzf /tmp/c.tgz codex", DENY),
+    GuardCase("codex name", "export GH_EDITOR='codex exec' && gh pr edit 1", DENY),
+    GuardCase("codex name", "GH_EDITOR='codex exec'; gh pr edit 1", DENY),
+    GuardCase("codex name", "export TAR_OPTIONS='--to-command=codex' && tar -xf a.tar codex", DENY),
+    GuardCase("codex name", "export TAR_OPTIONS=\"$X\" && tar -xf a.tar codex", DENY),
+    GuardCase("codex name", "export PATTERN=codex && grep -r \"$PATTERN\" .", PASS),
+    GuardCase("codex name", "gh release view rust-v1 --repo openai/codex", PASS),
+    GuardCase("codex name", "gh -R openai/codex pr view 1", PASS),
+    GuardCase("codex name", "cp /usr/local/bin/codex /tmp/x/runner", DENY),
+    GuardCase("codex name", "mv /usr/local/bin/codex /tmp/x/runner", DENY),
+    GuardCase("codex name", "ln -s /usr/local/bin/codex /tmp/x/runner", DENY),
+    GuardCase("codex name", "ditto /usr/local/bin/codex /tmp/x/runner", DENY),
+    GuardCase("codex name", "mv codex codex.bak", DENY),
+    GuardCase("codex name", "cp /usr/local/bin/codex", DENY),
+    GuardCase("codex name", "cp -t /tmp /usr/local/bin/codex", DENY),
+    GuardCase("codex name", "cp -b /usr/local/bin/codex /tmp/codex", DENY),
+    GuardCase("codex name", "cp -S .x /usr/local/bin/codex /tmp/codex", DENY),
+    GuardCase("codex name", "cp --suffix=.x /usr/local/bin/codex /tmp/codex", DENY),
+    GuardCase("codex name", "cp \"$src\" /tmp/codex", DENY),
+    GuardCase("codex name", "mv /usr/local/bin/codex \"$dest\"", DENY),
+    GuardCase("codex name", "/tmp/mv /usr/local/bin/codex /tmp/codex", DENY),
+    GuardCase("codex name", "./xattr -l /usr/local/bin/codex", DENY),
+    GuardCase("codex name", "tar -F x -cf a.tar codex", DENY),
+    GuardCase("codex name", "tar --info-script=x -cf a.tar codex", DENY),
+    GuardCase("codex name", "tar --new-volume-script=x -cf a.tar codex", DENY),
+    GuardCase("codex name", "tar --checkpoint-action 'exec=sh' -cf a.tar codex", DENY),
+    GuardCase("codex name", "tar --to-com=codex -xf a.tar", DENY),
+    GuardCase("codex name", "tar cIf a.tar codex .", DENY),
+    GuardCase("codex name", "tar -xzf a.tar -s /codex/runner/ codex", DENY),
+    GuardCase("codex name", "TAR_OPTIONS=--to-command=sh tar -xf a.tar codex", DENY),
+    GuardCase("codex name", "gh codespace ssh -- -o ProxyCommand='codex exec'", DENY),
+    GuardCase("codex name", "gh alias set -s x 'codex exec'", DENY),
+    GuardCase("codex name", "gh config set pager 'codex exec'", DENY),
+    GuardCase("codex name", "GH_EDITOR='codex exec' gh pr edit 1", DENY),
+    GuardCase("codex name", "setsid codex", DENY),
+    GuardCase("codex name", "env codex", DENY),
+    GuardCase("codex name", "xargs codex", DENY),
+    GuardCase("codex name", "PATTERN='claude|codex' ssh host ls", PASS),
     GuardCase("codex start", "python3 -c 'import os; os.system(\"echo hi; codex exec x\")'", DENY),
     GuardCase("codex start", 'node -e \'require("child_process").execSync("codex exec x")\'', DENY),
     GuardCase("codex start", "python3 -c 'print(123)'", PASS),
@@ -951,7 +1007,25 @@ CASES = [
     GuardCase("github write", "gh pr comment https://ghe.example/o/r/pull/1 -b hi", ASK, "github"),
     GuardCase("github write", "gh pr comment https://github.com/someone/r/pull/1 -b hi", ASK, "github"),
     GuardCase("github write", "gh repo set-default someone/else && gh pr comment 1 -b hi", ASK, "github"),
-    GuardCase("github write", "gh pr comment 1 -b hi", PASS, "forked"),
+    GuardCase("github write", "gh pr comment 1 -b hi", ASK, "forked"),
+    GuardCase("github write", "gh pr create -t t -b b", ASK, "forked"),
+    GuardCase("github write", "gh pr create -R o/r -t t -b b", PASS, "forked"),
+    GuardCase("github write", "gh pr view 1", PASS, "forked"),
+    GuardCase("github write", "gh pr create -t t -b b", PASS, "workflow"),
+    GuardCase("github write", "cd /tmp && gh pr comment 1 -b hi", PASS, "github"),
+    GuardCase("github write", "cd \"$d\" && gh pr comment 1 -b hi", ASK, "github"),
+    GuardCase("github write", "ssh host 'gh repo delete o/r --yes'", ASK),
+    GuardCase("github write", "ssh host gh pr create -t t -b b", ASK),
+    GuardCase("github write", "ssh host gh pr comment 1 -R o/r -b hi", ASK),
+    GuardCase("github write", "ssh host gh pr merge 3", ASK),
+    GuardCase("github write", "ssh host gh pr merge 3", ASK, "workflow"),
+    GuardCase("github write", "ssh host gh pr view 1", PASS),
+    GuardCase("github write", "x='hi -R someone/else'; gh pr comment 1 -b \"$=x\"", ASK, "github"),
+    GuardCase("github write", "x='hi -R someone/else'; gh pr comment 1 -b \"${=x}\"", ASK, "github"),
+    GuardCase("github write", "gh pr comment 1 -b \"$x\"", PASS, "github"),
+    GuardCase("github write", "uv run gh pr merge 3", ASK, "github"),
+    GuardCase("github write", "npx gh pr merge 3", ASK, "github"),
+    GuardCase("github write", "uv run gh pr merge 3", DENY, "workflow"),
     GuardCase("github write", "gh event listen --resource https://github.com/o/r/pull/1 --event e", PASS, "forked"),
     GuardCase(
         "github write",
@@ -1417,6 +1491,86 @@ class ShellGuardHookTest(unittest.TestCase):
 
         self.assertEqual(decision, ASK, reason)
         self.assertIn("asks before each push", reason)
+
+    def test_a_copy_passes_only_when_every_new_file_is_codex_and_no_link(self) -> None:
+        """A copy, move, or link keeps Codex's name only when its source is on the disk and no link that the program
+        keeps as one, the place it writes is named Codex and is no link, and a link leads to a file named Codex, so a
+        link planted first cannot make the copy put Codex under another name (review of the code, 2026-12-21)."""
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder)
+            release = root / "codex-aarch64-apple-darwin"
+            package, place, runner = root / "pkg", root / "bin", root / "runner"
+            planted, link = root / "planted", root / "to-runner"
+
+            for path in (release, runner):
+                path.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+            for path in (package, place, planted):
+                path.mkdir()
+            (package / "codex").write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+            (planted / "codex").symlink_to(runner)
+            link.symlink_to(runner)
+            for command, expected in [
+                (f"mv {release} {place}/codex", PASS),
+                (f"cp -p {release} {place}/codex", PASS),
+                (f"cp {package}/codex {place}", PASS),
+                (f"ln -sf {package}/codex {place}/codex", PASS),
+                (f"cp {link} {place}/codex", PASS),
+                (f"cp {package}/codex {planted}/codex", DENY),
+                (f"cp {package}/codex {planted}", DENY),
+                (f"mv {link} {place}/codex", DENY),
+                (f"cp -P {link} {place}/codex", DENY),
+                (f"ln -s {runner} {place}/codex", DENY),
+                (f"ln -sf {package}/codex {place}/codex && cp {release} {place}/codex", DENY),
+            ]:
+                with self.subTest(command=command):
+                    decision, reason = self.fixture.run_hook(GuardCase("codex name", command, expected))
+
+                    self.assertEqual(decision, expected, reason)
+
+    def test_a_remote_gh_alias_and_a_trailing_slash_remote_ask(self) -> None:
+        """An alias on this computer says nothing of what gh runs on another, and a fork's upstream written with a
+        trailing slash is still another owner's repository (review of the code, 2026-12-21)."""
+        location = self.fixture.locations["github"]
+
+        config = self.fixture.gh_config_directory / "config.yml"
+        original = config.read_text(encoding="utf-8")
+
+        config.write_text(f"{original}    pv: pr view\n", encoding="utf-8")
+        self.addCleanup(config.write_text, original, encoding="utf-8")
+        for command, expected in [("gh pv 1", PASS), ("ssh host 'gh pv'", ASK), ("ssh host gh pr view 1", PASS)]:
+            with self.subTest(command=command):
+                decision, reason = self.fixture.run_hook(GuardCase("github write", command, expected))
+
+                self.assertEqual(decision, expected, reason)
+        remote = ["git", "-C", str(location), "remote"]
+
+        subprocess.run([*remote, "add", "trailing", "git@github.com:someone/r.git/"], check=True)
+        self.addCleanup(subprocess.run, [*remote, "remove", "trailing"], check=True)
+        decision, reason = self.fixture.run_hook(GuardCase("github write", "gh pr create -t t -b b", ASK, "github"))
+
+        self.assertEqual(decision, ASK, reason)
+
+    def test_a_program_that_leads_to_codex_under_another_name_is_refused(self) -> None:
+        """Copies and moves pass only when the new name is codex too, so a renamed copy cannot start unseen; a link
+        that leads to codex counts by where it leads, whether it runs by its path or by PATH (plan-guard-misreads-3,
+        2026-12-21)."""
+        with tempfile.TemporaryDirectory() as folder:
+            programs = Path(folder)
+            runner = programs / "runner"
+
+            (programs / "codex").write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+            (programs / "codex").chmod(0o755)
+            runner.symlink_to(programs / "codex")
+            for command, expected in [
+                (f"{runner} exec x", DENY),
+                ("runner exec x", DENY),
+                (f"xattr -l {runner}", PASS),
+            ]:
+                with self.subTest(command=command):
+                    case = GuardCase("codex name", command, expected)
+                    decision, reason = self.fixture.run_hook(case, programs)
+
+                    self.assertEqual(decision, expected, reason)
 
     def test_a_line_codex_applies_as_a_patch_is_not_read_as_commands(self) -> None:
         """Codex applies a whole-line `apply_patch` here-document itself, and its protocol hands the line on as the

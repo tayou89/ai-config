@@ -157,6 +157,41 @@ class ArgumentTest(unittest.TestCase):
                 runner.check_brief_text(text)
 
 
+class FailureTextTest(unittest.TestCase):
+    """Only a failure to make the run's own files is reported as one; another names its file and reason, since an
+    unreadable file in the reviewed folder was once reported as an answer file that could not be written
+    (plan-guard-misreads-3, 2026-12-21)."""
+
+    def test_each_failure_names_what_failed(self) -> None:
+        outcome = "the review did not run"
+        unreadable = PermissionError(13, "Permission denied", "/r/notes.md")
+        own_file = runner.RunFileError(13, "Permission denied", "review-x.md")
+
+        self.assertEqual(
+            runner.describe_failure(unreadable, outcome),
+            "/r/notes.md could not be read or written (Permission denied), so the review did not run.",
+        )
+        self.assertEqual(
+            runner.describe_failure(own_file, outcome),
+            "the answer and log files could not be written (Permission denied: review-x.md), so the review did not run.",
+        )
+
+    def test_only_the_run_files_own_failures_become_run_file_errors(self) -> None:
+        with tempfile.TemporaryDirectory() as name:
+            folder = Path(name)
+            descriptor = os.open(folder, os.O_RDONLY)
+
+            try:
+                (folder / "taken.md").write_text("", encoding="utf-8")
+                self.assertRaises(FileExistsError, runner.open_new_file, descriptor, "taken.md")
+                self.assertRaises(runner.RunFileError, runner.open_new_file, descriptor, "no-folder/new.md")
+                with runner.open_new_file(descriptor, "new.md") as made:
+                    made.write("x")
+                self.assertEqual((folder / "new.md").read_text(encoding="utf-8"), "x")
+            finally:
+                os.close(descriptor)
+
+
 class RunTest(unittest.TestCase):
     def setUp(self) -> None:
         folder = tempfile.TemporaryDirectory()

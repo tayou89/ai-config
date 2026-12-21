@@ -3625,7 +3625,8 @@ def _is_asked_gh(
     """Help passes, as do listed commands, a re-run the workflow judge allows, since the user decided a re-run that
     cannot deploy needs no question (2026-12-01), and listening to the user's own pull request where the line lets gh's
     settings be read first; a pull-request write that names another owner's repository asks (decision 2026-12-06:
-    `남의 저장소는 그대로 묻음`)."""
+    `남의 저장소는 그대로 묻음`), and so does one ssh runs on another machine, whose account and repository are unknown
+    (plan-guard-misreads-3, 2026-12-21)."""
     trusts_line = may_trust_gh_help(call, calls)
     is_passed = (
         (trusts_line and listens_to_own_repository(call, os.environ))
@@ -3634,7 +3635,7 @@ def _is_asked_gh(
     )
 
     return not is_gh_help_call(call, trusts_line) and (
-        writes_other_repository(call, os.environ, moves_repository) or not is_passed
+        writes_other_repository(call, os.environ, moves_repository or is_remote(call)) or not is_passed
     )
 
 

@@ -97,6 +97,7 @@ from command_calls import add_inner_calls
 from command_reading import (
     hands_codex_over,
     is_codex_run_start,
+    is_remote,
     is_variable_change,
     may_trust_gh_help,
     moves_gh_repository,
@@ -701,7 +702,7 @@ def _judge_calls(command: str, calls: list[CommandCall], session_id: str | None)
     """Run each check on its own, so a check that fails gives its own answer and keeps the others' findings."""
     offers: list[IncludeOffer] = []
     git_commands = find_git_commands(calls)
-    merge_calls = [call for call in calls if is_pull_request_merge(call)]
+    merge_calls = [call for call in add_inner_calls(calls).calls if is_pull_request_merge(call) and not is_remote(call)]
     git_environment = find_git_environment_names(calls)
     checks = [
         make_git_check("commit", Decision.DENY, functools.partial(find_commit_reasons, git_commands)),
@@ -976,14 +977,17 @@ def is_push_route_setting(name: str) -> bool:
 
 
 def find_github_write_reasons(command: str, calls: list[CommandCall]) -> list[str]:
-    """The gh writes of the line that ask, as `is_asked_github_write` judges each."""
-    moves_settings = moves_gh_settings(calls)
-    moves_repository = moves_gh_repository(calls)
+    """The gh writes of the line that ask, as `is_asked_github_write` judges each, the gh calls ssh runs on another
+    machine and a package runner starts included (plan-guard-misreads-3, 2026-12-21, after `ssh host 'gh repo delete
+    o/r --yes'` passed); a re-run is judged by this machine's workflow files, so only a local one may pass."""
+    inner_calls = add_inner_calls(calls).calls
+    moves_settings = moves_gh_settings(inner_calls)
+    moves_repository = moves_gh_repository(inner_calls)
     reruns = {id(item.call): item.judgment for item in judge_rerun_calls(command, calls, os.environ)}
     writing = [
         call
-        for call in calls
-        if is_asked_github_write(call, calls, moves_settings, moves_repository, reruns.get(id(call)))
+        for call in inner_calls
+        if is_asked_github_write(call, inner_calls, moves_settings, moves_repository, reruns.get(id(call)))
     ]
 
     return [describe_github_write(call, reruns.get(id(call))) for call in writing]
@@ -999,13 +1003,22 @@ def is_asked_github_write(
     """A gh write outside the pull-request flow, or one of its writes that names another owner's repository (decision
     2026-12-06: `남의 저장소는 그대로 묻음`). The merge check already refuses or asks before a merge, so a merge is not
     asked about twice; a re-run the workflow judge allows passes, since the user decided a re-run that cannot deploy
-    needs no question (2026-12-01)."""
-    trusts_line = may_trust_gh_help(call, calls) and not moves_settings
-    writes = is_github_write(call, moves_settings, trusts_line) or writes_other_repository(
-        call, os.environ, moves_repository
+    needs no question (2026-12-01). On another machine the account and the repository gh picks are unknown, so a
+    write the pull-request flow allows here asks there, and so does a merge, which the merge check reads only here
+    (plan-guard-misreads-3, 2026-12-21). gh's settings there, its aliases included, are that machine's, so a call
+    there is read as if the line had moved them (review of the code, 2026-12-21, after `ssh host 'gh pv'` passed on
+    this Mac's alias)."""
+    is_remote_call = is_remote(call)
+    has_unknown_settings = moves_settings or is_remote_call
+    trusts_line = not has_unknown_settings and may_trust_gh_help(call, calls)
+    is_merge = is_pull_request_merge(call)
+    writes = (
+        is_github_write(call, has_unknown_settings, trusts_line)
+        or writes_other_repository(call, os.environ, moves_repository or is_remote_call)
+        or (is_merge and is_remote_call)
     )
 
-    return writes and not is_pull_request_merge(call) and not is_allowed_rerun(judgment, moves_settings)
+    return writes and (is_remote_call or not is_merge) and not is_allowed_rerun(judgment, has_unknown_settings)
 
 
 def is_allowed_rerun(judgment: RerunJudgment | None, moves_settings: bool) -> bool:
@@ -1759,7 +1772,9 @@ def find_codex_start_reasons(command: str, calls: list[CommandCall]) -> list[str
     may start it, and a line read only part of the way refuses."""
     expanded = add_inner_calls(calls)
     starts = [describe_call(CODEX_START_REASON, call) for call in expanded.calls if is_codex_run_start(call)]
-    handed = [describe_call(CODEX_HANDED_REASON, call) for call in expanded.calls if hands_codex_over(call)]
+    handed = [
+        describe_call(CODEX_HANDED_REASON, call) for call in expanded.calls if hands_codex_over(call, expanded.calls)
+    ]
     nesting = [] if expanded.is_complete else [CODEX_NESTING_REASON.format(command=command)]
     variables = [
         describe_call(SESSION_VARIABLE_REASON, call, variable=CLI_SESSION_VARIABLE)

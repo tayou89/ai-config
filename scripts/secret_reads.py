@@ -49,14 +49,17 @@ from secret_files import (
 from secret_paths import (
     DENIED_HERE_DETAIL,
     PUBLIC_KEY_SUFFIX,
+    WHOLE_FOLDER_SUFFIX,
     SecretFinding,
     SecretKind,
     find_file_secret,
     is_credential_store,
     is_denied_here,
     is_in_store_folder,
+    is_within_denied_rule,
     judge_file_name,
     list_credential_stores,
+    names_denied_folder,
     read_file_bytes,
     resolve_path,
 )
@@ -109,6 +112,7 @@ _CONTENT_FREE_PROGRAMS = frozenset(
         "dirname",
         "realpath",
         "readlink",
+        "df",
     }
 )
 _NAME_ONLY_GIT_ACTIONS = frozenset({"check-ignore", "ls-files", "status", "rm"})
@@ -133,6 +137,10 @@ _NON_SHOWING_SHELL_WORDS = frozenset(
         "true",
         "false",
         ":",
+        "cd",
+        "pushd",
+        "popd",
+        "pwd",
     }
 )
 _TREE_PROGRAM = "tree"
@@ -960,9 +968,16 @@ def _may_be_credential_store(path: str) -> bool:
     """Whether what can be read of a path in an unknown folder matches an end of a store's path that tells it apart,
     from a part that holds a name rather than only a wildcard."""
     end = path.removeprefix(RUN_TIME_PREFIX).casefold()
-    stores = tuple(resolve_path(store).casefold() for store in list_credential_stores())
+    resolved = [resolve_path(store).casefold() for store in list_credential_stores()]
+    folders = [f"{store}{WHOLE_FOLDER_SUFFIX}" for store in resolved if _is_store_folder(store)]
 
-    return _compile_store_ends(stores).match(end) is not None
+    return _compile_store_ends((*resolved, *folders)).match(end) is not None
+
+
+def _is_store_folder(store: str) -> bool:
+    """A store written as a folder without `/**`, whose files Claude Code refuses too (plan v2's condition,
+    2026-12-17)."""
+    return not any(mark in store for mark in _WILDCARD_MARKS) and os.path.isdir(store)
 
 
 @functools.cache
@@ -1059,8 +1074,39 @@ def _list_shown_secrets(call: CommandCall) -> list[SecretFinding]:
     host:.env /dev/stdout` does."""
     use = _read_program_use(call)
     is_shown = use == _ProgramUse.SHOWS or (use != _ProgramUse.LISTS and _names_output_device(call))
+    is_local = not is_remote(call)
 
-    return list_certain_secrets(_list_shown_paths(call), call.cwd, not is_remote(call)) if is_shown else []
+    if is_shown:
+        return [*list_certain_secrets(_list_shown_paths(call), call.cwd, is_local), *_list_code_secrets(call, is_local)]
+    else:
+        return []
+
+
+def _list_code_secrets(call: CommandCall, is_local: bool) -> list[SecretFinding]:
+    """The secret files the strings in an interpreter's inline code may name. A string naming a folder that only holds
+    a folder this computer's rules refuse deeper down, as `'~'` and `'/'` do where code builds a path or splits
+    text, counts no more (user decision 2026-12-20, "2. 추천대로 해줘": 좁혀서 빼기, after three such commands were
+    refused on 2026-12-17); one naming that folder or a path in it, also by the folder's last name alone, still does,
+    so `os.path.join(home, ".config", "ttogallae-server", "x")` is refused (review of plan v2, 2026-12-17), and so does
+    one that ends as a store's path does, its leading `/` left out, as `'/.config/gh/hosts.yml'` added to the home
+    folder does (plan v2's condition, missed in the code until its review, 2026-12-21)."""
+    strings = [text for text in list_code_strings(call) if _may_be_path(call, text)]
+    paths = [expanded for text in strings for expanded in _expand_wildcards(call, text)]
+    findings = [finding for finding in list_certain_secrets(paths, call.cwd, is_local) if not _only_holds_rule(finding)]
+    named = [SecretFinding(text, SecretKind.STORE, DENIED_HERE_DETAIL) for text in strings if names_denied_folder(text)]
+    ends = [SecretFinding(text, SecretKind.STORE, "") for text in strings if _ends_as_code_store(text)]
+
+    return [*findings, *named, *ends]
+
+
+def _ends_as_code_store(text: str) -> bool:
+    end = text.lstrip(_PATH_SEPARATOR)
+
+    return bool(end) and not end.lower().endswith(PUBLIC_KEY_SUFFIX) and _may_be_credential_store(end)
+
+
+def _only_holds_rule(finding: SecretFinding) -> bool:
+    return finding.detail == DENIED_HERE_DETAIL and not is_within_denied_rule(finding.path)
 
 
 def _list_fed_secrets(call: CommandCall) -> list[SecretFinding]:
@@ -1168,14 +1214,13 @@ def _names_output_device(call: CommandCall) -> bool:
 def _list_shown_paths(call: CommandCall) -> list[str]:
     """The files a call may show: the words after its program without a search's pattern and a file an option hands
     to the program to use, read as the program reads its options, so in `rg --replace --config KEY .env` the word
-    `--config` is the replacement text and `.env` the file searched (review of the code, 2026-12-17), and the
-    strings in the code an interpreter gets inline."""
+    `--config` is the replacement text and `.env` the file searched (review of the code, 2026-12-17); the strings in
+    the code an interpreter gets inline are judged apart (`_list_code_secrets`)."""
     program = read_program(call)
     consumed = _CONSUMING_LONG_OPTIONS | _CONSUMING_SHORT_OPTIONS.get(program, frozenset())
     words = _drop_listed_options(program, _drop_pattern(program, _list_read_words(call)), consumed)
     attached = _list_attached_values(program, words)
-    strings = list_code_strings(call)
-    paths = [path for path in [*_list_named_files([*words, *attached]), *strings] if _may_be_path(call, path)]
+    paths = [path for path in _list_named_files([*words, *attached]) if _may_be_path(call, path)]
 
     return [expanded for path in paths for expanded in _expand_wildcards(call, path)]
 

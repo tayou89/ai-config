@@ -27,6 +27,7 @@ from dataclasses import dataclass, field
 from enum import Enum
 from pathlib import Path
 from typing import Callable, Optional, TypeVar, Union
+from urllib.parse import SplitResult, urlsplit
 
 from patch_files import PATCH_PROGRAMS, PatchError, PatchFile, read_patch
 from remote_hosts import (
@@ -151,6 +152,12 @@ GROUP_DEPTH_CHANGES = {"(": 1, ")": -1}
 PROCESS_SUBSTITUTION_STARTS = ("<(", ">(")
 ZSH_PROCESS_SUBSTITUTION_START = "=("
 DOLLAR_GLOB_SUBST_PATTERN = re.compile(r"\$[\^=~]*~")
+DOLLAR_FLAGGED_NAME_PATTERN = re.compile(r"\$([\^=~]+(?:[A-Za-z_][A-Za-z0-9_]*|[1-9][0-9]*|[0@*#?$!-]))")
+ZSH_SPLITTING_PARAMETER_PATTERN = re.compile(r"(?:\(([^)]*)\))?([\^=~#+]*)")
+ZSH_SPLITTING_FLAG_LETTERS = frozenset("sfz0@")
+ZSH_SPLITTING_MARKS = frozenset("=^")
+ZSH_SPLIT_FLAG = "="
+ZSH_SUBSCRIPT_OPEN = "["
 PARAMETER_GLOB_SUBST_PATTERN = re.compile(r"(?:\([^)]*\))?[\^=~]*~")
 PARAMETER_FLAGS_PATTERN = re.compile(r"[\^=~#]*\([^)]*\)")
 GLOB_SUBST_OPTION = "globsubst"
@@ -1418,6 +1425,13 @@ GH_HOST_OWNER_NAME_PARTS = 3
 GH_ADDRESS_MARKS = (":", "@")
 GH_WWW_PREFIX = "www."
 GH_ADDRESS_SCHEME_PATTERN = re.compile(r"https?://", re.IGNORECASE)
+GIT_REMOTE_URL_PATTERN = re.compile(r"[A-Za-z][A-Za-z0-9+.-]*://")
+GIT_REMOTE_SCP_PATTERN = re.compile(r"(?:[^@/:\s]+@)?([^/:\s]+):/?([^/\s]+)/[^/\s]+/*")
+WINDOWS_DRIVE_PATTERN = re.compile(r"[A-Za-z]:[/\\]")
+GIT_FILE_SCHEME = "file"
+GIT_REMOTE_LIST = ("remote", "-v")
+GIT_REMOTE_FIELD_SEPARATOR = "\t"
+GIT_REMOTE_KIND_SEPARATOR = " ("
 GH_REPOSITORY_ADDRESS_PATTERN = re.compile(
     r"https?://(?:www\.)?github\.com/([^/\s]+)/[^/\s]+?(?:\.git)?/?", re.IGNORECASE
 )
@@ -4048,9 +4062,13 @@ class _Lexer:
 
     def _read_dollar(self, inside_double_quotes: bool) -> tuple[str, bool]:
         """Read a `$` form; outside double quotes, zsh's `$~name` reads the value as a glob, whose qualifiers may run
-        code only the run knows (checked in zsh 5.9, 2026-12-03)."""
+        code only the run knows (checked in zsh 5.9, 2026-12-03). zsh reads `$=name`, `$^name`, and `$~name` as
+        `${=name}` and its kin, inside double quotes too, so `$=x` splits the value into words as `${=x}` does,
+        where bash reads plain text (checked in zsh 5.9, 2026-12-21, after `x='commit -m m'; git $=x` passed the commit
+        check)."""
         following = self._text[self._index + 1:self._index + 2]
         glob_subst_match = None if inside_double_quotes else DOLLAR_GLOB_SUBST_PATTERN.match(self._text, self._index)
+        flagged_match = DOLLAR_FLAGGED_NAME_PATTERN.match(self._text, self._index)
 
         if glob_subst_match:
             self._add_hidden_code(glob_subst_match.group())
@@ -4072,6 +4090,21 @@ class _Lexer:
             return self._mark_command_substitution(self._text[body_start : self._index - 1], start), False
         elif following == "{":
             return self._read_braced_parameter(inside_double_quotes), False
+        elif flagged_match:
+            parameter = flagged_match.group(1)
+            name = parameter.lstrip(ZSH_SPLIT_FLAG)
+
+            self._index = flagged_match.end()
+            self._read_zsh_subscript()
+            is_whole_value = not self._text.startswith(ZSH_SUBSCRIPT_OPEN, self._index)
+
+            flags = parameter[: len(parameter) - len(name)]
+
+            if is_whole_value and flags == ZSH_SPLIT_FLAG and NAME_PATTERN.fullmatch(name):
+                return _mark_variable(name, False), False
+            else:
+                self._open_count = self._open_count or _splits_in_zsh(parameter)
+                return self._defer_part(_DeferredPart(parameter=parameter)), False
         elif NAME_PATTERN.match(self._text, self._index + 1):
             match = NAME_PATTERN.match(self._text, self._index + 1)
 
@@ -4161,7 +4194,7 @@ class _Lexer:
         elif FORWARD_ALL_PATTERN.fullmatch(inner):
             return _mark_variable(POSITIONAL_ALL, True)
         else:
-            self._open_count = self._open_count or POSITIONAL_ALL in inner
+            self._open_count = self._open_count or POSITIONAL_ALL in inner or _splits_in_zsh(inner)
             self._math_texts.extend(_find_parameter_math(inner))
             self._reexpanded_names.extend(_find_reexpanded_names(inner))
             self._read_parameter_body(inner, inside_double_quotes)
@@ -7783,7 +7816,70 @@ def _names_other_repository(
     elif options is None or targets is None or line_moves_repository or _hides_gh_target(call, positions, options):
         return True
     else:
-        return not all(_is_own_repository(target, environment) for target in targets)
+        picked = targets or _list_remote_repositories(call.cwd)
+
+        return picked is None or not all(_is_own_repository(target, environment) for target in picked)
+
+
+def _list_remote_repositories(folder: str | None) -> list[tuple[str, str]] | None:
+    """The hosts and owners of the network remotes of a folder's repository, among which gh picks the repository a
+    call names none of: a fork's upstream may be the one it picks, so a folder with another owner's remote asks
+    (decision of the shared-configuration master, 2026-12-17). None when the folder is known only when the line runs;
+    a folder outside any repository has none, since gh then finds no repository to write to."""
+    if folder is None:
+        return None
+    elif _read_git_folder(folder, GIT_FOLDER_OPTION) is None:
+        return []
+    else:
+        return _read_remote_owners(_read_git_output(["git", "-C", folder, *GIT_REMOTE_LIST]))
+
+
+def _read_remote_owners(listing: str | None) -> list[tuple[str, str]] | None:
+    """The owners in a `git remote -v` listing, or None when Git could not list them or one cannot be read; a remote
+    on this computer's disk is no repository gh picks."""
+    lines = listing.splitlines() if listing is not None else []
+    urls = dict.fromkeys(
+        line.partition(GIT_REMOTE_FIELD_SEPARATOR)[2].rpartition(GIT_REMOTE_KIND_SEPARATOR)[0] for line in lines
+    )
+    owners = [_read_remote_owner(url) for url in urls if not _is_disk_remote(url)]
+
+    return None if listing is None or not all(owners) else [owner for owner in owners if owner]
+
+
+def _is_disk_remote(url: str) -> bool:
+    """A remote Git reads from this computer's disk: a `file://` address, or a path, which has no colon, a slash
+    before its first colon, or a Windows drive; any other address, and any `host:path` form however many folders its
+    path has, is a network remote (git-clone(1) "GIT URLS", review of the code, 2026-12-21, after
+    `git@github.com:someone/r.git/` was read as a path)."""
+    head, separator, _ = url.partition(":")
+
+    if GIT_REMOTE_URL_PATTERN.match(url):
+        return head.lower() == GIT_FILE_SCHEME
+    else:
+        return not separator or PATH_SEPARATOR in head or WINDOWS_DRIVE_PATTERN.match(url) is not None
+
+
+def _read_remote_owner(url: str) -> tuple[str, str] | None:
+    """The host and owner of a network remote, `ssh://git@github.com/o/r.git` and `git@github.com:o/r.git` alike."""
+    scp = None if GIT_REMOTE_URL_PATTERN.match(url) else GIT_REMOTE_SCP_PATTERN.fullmatch(url)
+    parsed = _split_url(url) if scp is None else None
+    parts = [part for part in parsed.path.split(PATH_SEPARATOR) if part] if parsed is not None else []
+
+    if scp is not None:
+        return (scp.group(1).lower(), scp.group(2).lower())
+    elif parsed is not None and parsed.hostname and len(parts) >= GH_OWNER_NAME_PARTS:
+        return (parsed.hostname.lower(), parts[0].lower())
+    else:
+        return None
+
+
+def _split_url(url: str) -> SplitResult | None:
+    """The parts of an address, or None for one Python cannot split, such as `ssh://[x/o/r`, whose owner is unknown
+    (checklist review, 2026-12-21)."""
+    try:
+        return urlsplit(url)
+    except ValueError:
+        return None
 
 
 def _hides_gh_target(call: CommandCall, positions: list[int], options: _GhOptionWords) -> bool:
@@ -8994,6 +9090,17 @@ def _remove_marks(text: str, marks: Sequence[str]) -> str:
 def _changes_field_splitting(state: _ExpansionState) -> bool:
     """Whether the line sets `IFS`, for the whole shell or for the command being read."""
     return FIELD_SEPARATOR_VARIABLE in state.variables or FIELD_SEPARATOR_VARIABLE in state.command_variables
+
+
+def _splits_in_zsh(parameter: str) -> bool:
+    """Whether zsh may make several words of a parameter even inside double quotes: `$=x` and `${=x}` split it,
+    `$^x` joins each element to the text around it, and the flags `s`, `f`, `z`, `0`, and `@` split it or keep
+    an array's elements apart (zsh 5.9, checked 2026-12-21, after `gh pr comment 1 -b "$=x"` hid `-R` in x)."""
+    match = ZSH_SPLITTING_PARAMETER_PATTERN.match(parameter)
+    flags = (match.group(1) or "") if match else ""
+    marks = match.group(2) if match else ""
+
+    return not ZSH_SPLITTING_FLAG_LETTERS.isdisjoint(flags) or not ZSH_SPLITTING_MARKS.isdisjoint(marks)
 
 
 def _opens_field_count(text: str) -> bool:

@@ -1177,6 +1177,9 @@ class GitHubTest(GuardTestCase):
                 ("gh api graphql -F query=@query.graphql", ASK),
                 ("gh skill install owner/skill --scope user", DENY),
                 ("gh skill install owner/skill --scope=user", DENY),
+                ("ssh host gh pr comment 1 -b hi", ASK),
+                ("ssh host 'gh pr create --fill'", ASK),
+                ("ssh host gh pr view 1", PASS),
             ]
         )
 
@@ -1873,6 +1876,8 @@ class SecretTest(GuardTestCase):
 
             self.assertEqual(self.bash("echo $GITHUB_TOKEN"), ASK)
             self.assertEqual(self.bash("echo ${GITHUB_TOKEN:-none}"), ASK)
+            self.assertEqual(self.bash("echo $=GITHUB_TOKEN"), ASK)
+            self.assertEqual(self.bash('echo "${=GITHUB_TOKEN}"'), ASK)
             self.assertEqual(self.bash("echo $HOME"), PASS)
         self.assertEqual(output[OUTPUT_KEY][DECISION_KEY], ASK)
         self.assertNotIn(token, output[OUTPUT_KEY][REASON_KEY])

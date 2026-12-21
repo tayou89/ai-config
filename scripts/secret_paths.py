@@ -10,6 +10,7 @@ import functools
 import json
 import os
 import re
+from collections.abc import Callable
 from dataclasses import dataclass
 from enum import Enum
 from pathlib import Path
@@ -64,6 +65,8 @@ _READ_RULE_PATTERN = re.compile(r"Read\((?P<path>(?:~/|//).+)\)")
 _ROOT_RULE_PREFIX = "//"
 _RULE_WILDCARD_PATTERN = re.compile(r"(\*\*/|/\*\*$|\*\*|\*|\?)")
 _RULE_CONTENTS_EXPRESSION = "(?:/.*)?"
+WHOLE_FOLDER_SUFFIX = "/**"
+_RECURSIVE_RULE_MARK = "**"
 _RULE_WILDCARD_EXPRESSIONS = {
     "**/": "(?:.*/)?",
     "/**": _RULE_CONTENTS_EXPRESSION,
@@ -137,16 +140,53 @@ def is_denied_here(path: str) -> bool:
     as written and by where its links lead, or a folder holds what such a rule names, since a search from it would
     show it (review of the code, 2026-12-01). The rule names the path itself, so the public-key exception of the
     shared stores does not apply."""
+    return _is_denied_by(path, _is_folder_above_rule)
+
+
+def is_within_denied_rule(path: str) -> bool:
+    """Whether such a rule names a path, or a folder is or lies inside a rule's folder; a folder that only holds one
+    deeper down, as the home folder and the root do, is left out, for the strings in an interpreter's inline code,
+    which name such a folder to build a path or split text far more often than to search it (user decision
+    2026-12-20, "2. 추천대로 해줘": 좁혀서 빼기)."""
+    return _is_denied_by(path, _is_folder_within_rule)
+
+
+def names_denied_folder(text: str) -> bool:
+    """Whether a text holds, as a part of a path, the last name of a folder this computer's own read deny rules refuse,
+    as `.config/ttogallae-server/key` and a lone `ttogallae-server` do for a rule on `~/.config/ttogallae-server/**`,
+    so code that builds the path from pieces still counts once the folders above stop counting (review of plan v2,
+    2026-12-17). Only a rule that refuses a whole folder other than the home folder and the root gives a name, since
+    the folder of `~/secret-*.key` is the home folder, whose name is the user's own and starts every path in it
+    (review of the code, 2026-12-21); such file rules count through the ends of the stores' paths instead."""
+    shared = {os.sep, os.path.expanduser("~").casefold()}
+    folders = [_read_whole_rule_folder(_expand_rule(rule)) for rule in _list_own_rules()]
+    names = {os.path.basename(folder).casefold() for folder in folders if folder and folder not in shared} - {""}
+
+    return not names.isdisjoint(text.casefold().split(os.sep))
+
+
+def _read_whole_rule_folder(expanded: str) -> str | None:
+    """The folder a rule refuses whole, `~/x` for `~/x/**` and for `~/x` itself, or None for a rule on some files."""
+    folder = expanded.removesuffix(WHOLE_FOLDER_SUFFIX)
+
+    return folder.rstrip(os.sep) or os.sep if _RULE_WILDCARD_PATTERN.search(folder) is None else None
+
+
+def _is_denied_by(path: str, is_near_folder: Callable[[str, str], bool]) -> bool:
     written = os.path.normpath(os.path.abspath(os.path.expanduser(path)))
     targets = {written.casefold(), os.path.realpath(written).casefold()}
-    rules = [_expand_rule(rule) for rule in _read_settings_stores() if rule not in CREDENTIAL_STORES]
+    rules = [_expand_rule(rule) for rule in _list_own_rules()]
     is_folder = os.path.isdir(written)
 
     return any(
-        _compile_rule(rule).fullmatch(target) is not None or (is_folder and _is_folder_above_rule(target, rule))
+        _compile_rule(rule).fullmatch(target) is not None or (is_folder and is_near_folder(target, rule))
         for rule in rules
         for target in targets
     )
+
+
+def _list_own_rules() -> list[str]:
+    return [rule for rule in _read_settings_stores() if rule not in CREDENTIAL_STORES]
 
 
 def _read_settings_stores() -> tuple[str, ...]:
@@ -170,10 +210,32 @@ def _compile_rule(expanded: str) -> re.Pattern[str]:
 def _is_folder_above_rule(folder: str, expanded: str) -> bool:
     """Whether a folder is, holds, or lies inside the fixed part of a rule, the folder named before its first
     wildcard."""
-    fixed = _RULE_WILDCARD_PATTERN.split(expanded)[0]
-    rule_folder = fixed.rstrip(os.sep) if _RULE_WILDCARD_PATTERN.search(expanded) is None else os.path.dirname(fixed)
+    rule_folder = _read_rule_folder(expanded)
 
     return os.path.commonpath([folder, rule_folder]) in (folder, rule_folder)
+
+
+def _is_folder_within_rule(folder: str, expanded: str) -> bool:
+    """Whether a folder is a rule's folder, or lies inside it when the rule reaches into folders below (`**`, or a
+    rule on a whole folder); a folder below one whose rule names only files directly in it holds none of them."""
+    rule_folder = _read_rule_folder(expanded)
+    reaches_below = _RECURSIVE_RULE_MARK in expanded or _read_whole_rule_folder(expanded) is not None
+
+    if reaches_below:
+        return os.path.commonpath([folder, rule_folder]) == rule_folder
+    else:
+        return folder == rule_folder
+
+
+def _read_rule_folder(expanded: str) -> str:
+    """The folder named before a rule's first wildcard: `~/x` for `~/x/**`, `~/x/**/y`, and `~/x/a*` alike. The
+    split before 2026-12-21 left `~/x` of `~/x/**` and took its parent, so every folder beside `~/x` counted too,
+    which the inline-code narrowing of that day would have read as the rule's own folder."""
+    wildcard = _RULE_WILDCARD_PATTERN.search(expanded)
+    fixed = expanded[: wildcard.start()] if wildcard else expanded
+    names_folder = wildcard is None or wildcard.group().startswith(os.sep) or fixed.endswith(os.sep)
+
+    return (fixed.rstrip(os.sep) if names_folder else os.path.dirname(fixed)) or os.sep
 
 
 def _read_file_stamp(path: Path) -> tuple[int, int] | None:
