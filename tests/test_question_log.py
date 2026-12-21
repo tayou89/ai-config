@@ -7,14 +7,21 @@ import datetime
 import importlib.util
 import json
 import os
+import random
+import re
 import subprocess
 import sys
 import tempfile
+import time
 import unittest
+from collections.abc import Callable
 from pathlib import Path
 from types import ModuleType
-from typing import Any
+from typing import Any, NamedTuple, Optional
 from unittest import mock
+
+import question_log_installed_rule
+from secret_fakes import make_fake
 
 REPOSITORY_ROOT = Path(__file__).resolve().parent.parent
 HOOK_SCRIPT = REPOSITORY_ROOT / "scripts" / "question-log-hook.py"
@@ -42,6 +49,509 @@ PROGRAM_INPUTS = (
     "<pasted_content>\n[STARTED BY SESSION s-1]\n할 일\n</pasted_content>",
     '\n<pasted_content id="63be">\n[STARTED BY SESSION s-1]\n작업 탭 브리프\n</pasted_content id="63be">\n',
     '<pasted_content id="7f0a">\n[STARTED AS TOP-LEVEL BY SESSION s-1]\n새 마스터\n</pasted_content id="7f0a">',
+)
+MASK = "[masked]"
+PROSE_AFTER_LABELS = (
+    "토큰 사용량을 줄인다",
+    "토큰을 아끼려면 요약을 먼저 읽는다",
+    "모든 토큰이 거둬집니다",
+    "토큰은 세션마다 따로 셉니다",
+    "비밀번호를 바꾸면 다시 로그인합니다",
+    "비밀번호 2단계 인증을 켠다",
+    "비밀번호를 2번 틀리면 잠긴다",
+    "비밀번호는 8자리 이상으로 정한다",
+    "비밀번호는 8자리입니다",
+    "인증 번호는 6자리입니다",
+    "비밀번호 2번째 칸",
+    "비밀번호는 2배로 길게",
+    "인증 코드 5분이면 끝난다",
+    "비밀번호는 필수입니다",
+    "토큰 150000으로 제한한다",
+    "비밀번호를 변경할까요?",
+    "비밀번호는 필수인가요?",
+    "비밀번호가 있는지 확인",
+    "비밀번호는 8자리였습니다",
+    "pytotp 2.9.0",
+    "authotp 2.1",
+    "비밀번호 이름표",
+    "password question",
+    "비밀번호 변경 화면",
+    "비밀번호를 입력한다",
+    "비밀번호 없음",
+    "비밀번호가 필요하다",
+    "비밀번호 관리자에 넣는다",
+    "비밀번호 정책과 규칙",
+    "비밀번호를 재설정한다",
+    "암호화된 파일",
+    "password manager",
+    "password reset link",
+    "passwords are stored",
+    "토큰 150000이 넘으면",
+    "토큰 150000에서 멈춘다",
+    "인증 번호 6자리를 입력한다",
+    "인증 코드 5분 안에 넣는다",
+    "인증 코드가 오지 않으면 다시 보낸다",
+    "토큰 (사용량) 기준",
+    "토큰 (200k) 한도",
+    "토큰 **사용량**을 줄인다",
+    "토큰 `사용량`을 줄인다",
+    "토큰 - 사용량 요약",
+    "토큰 → 요약",
+    "토큰 / 세션",
+    "토큰 [문서](https://example.com) 참고",
+    "tokens are counted per session",
+    "tokens (budget)",
+    "token budget",
+    "secret santa list",
+    "pwd command in bash",
+    "OTP code login",
+    "토큰이 200k를 넘으면 요약한다",
+    "토큰이 150000을 넘으면 요약한다",
+    "tokens 1500",
+    "secretary는 Kim",
+    "hotpot 123",
+)
+SLOW_TEXT_SECONDS = 1.0
+GLUED_PROSE = (
+    "passwordless login",
+    "password-protected file",
+    "password's strength",
+    "passwords",
+    "tokens",
+    "tokenizer",
+    "token_count",
+    "token200k",
+    "secretary",
+    "토큰수",
+    "토큰수가 200k를 넘으면",
+    "토큰이200k를",
+    "비밀번호변경",
+    "비밀번호4자리",
+    "인증번호6자리",
+    "암호화",
+    "token 2배로",
+    "secret 2배로",
+    "OTP 2번째",
+    "plans/plan-secret-mask-v2.done.md",
+    "review-secret-urls-2026-12-07.md",
+    "scripts/secret_files.py#L120",
+    "[[token-budget-2026-12-21]]",
+    "[[비밀번호-교훈-2026-12-21]]",
+    "tiktoken-0.7.0",
+    "암호화2단계",
+    'dict["password"].strip()',
+    'row["token"][0]',
+    'os.getenv("PASSWORD").strip()',
+    "check the passwords' strength",
+    "python-otp-1.2",
+    "[[token-2026-12-21]]",
+    "pyotp 2.9.0",
+    "[[비밀번호-2026-12-21]]",
+    'row["token값"][0]',
+    'dict["비밀번호 값"].strip()',
+    "tiktoken-0.7.0.",
+)
+# Names and counts no restore rule can tell from a secret; they stay masked as the installed rule masked them.
+UNRESTORED_SHAPES = (
+    "hotpot123",
+    "footpath2",
+    "max_tokens_2",
+    '"password"(optional)',
+    "password-1234.md",
+    "(토큰 150000까지)",
+    "토큰 150000으로.",
+)
+CHECKER_PROSE = (
+    "토큰 사용량을 줄인다",
+    "비밀번호 2단계 인증을 켠다",
+    "토큰 (사용량)을 본다",
+    "토큰 **사용량**이 늘었다",
+    "토큰 - 사용량 표",
+    "[토큰 사용량](https://example.com/a)을 본다",
+    "비밀번호를 변경할까요?",
+    "비밀번호는 필수인가요?",
+    "비밀번호가 있는지 확인",
+    "비밀번호는 8자리였습니다",
+    "토큰 수를 센다",
+    "비밀번호 정책을 바꾼다",
+    "password manager를 쓴다",
+    "password reset 메일을 보낸다",
+    "the token budget is large",
+    "토큰이 부족하다",
+    "토큰 한도를 올렸다",
+    "암호화 방식을 정한다",
+    "비밀번호 입력 칸이 비어 있다",
+    "비밀번호 관리자를 설치한다",
+    "secret 값은 .env에 둔다",
+    "[[비밀번호-교훈-2026-12-21]]를 읽는다",
+    "tokiktoken-0.7.0은 설치됨",
+    "OTP code를 입력한다",
+    "pwd command를 쓴다",
+    "토큰 150000까지 허용",
+    "토큰을 아낀다",
+    "Passwords:\n  check the policy",
+    "API key rotation 정책",
+    "secret scanning을 켠다",
+    "토큰 사용량 (월간)",
+    "비밀번호 재설정 링크",
+    "비밀번호를 잊었을 때",
+    "password policy: at least 12 characters",
+    "api key는 .env에서 읽는다",
+    "토큰은 세션마다 따로 센다",
+    "비밀번호 이름표",
+    "토큰 150000으로 제한한다",
+    "토큰이 200k를 넘으면",
+    "토큰 값을 줄인다",
+)
+# The shapes the independent check of 7d6d93e and the fourth review of ed864ea showed (2026-12-22), masked at least as
+# the installed rule masked them.
+CHECKED_LEAKS = {
+    "token-482913이다": MASK,
+    "OTP는 1234이다": f"OTP는 {MASK}",
+    "pwd 9999이다": f"pwd {MASK}",
+    "secret-12345678이다": MASK,
+    "token-482913야": MASK,
+    "secret key는hunter2": f"secret {MASK}",
+    "secret_key는hunter2": MASK,
+    "secret-key는hunter2": MASK,
+    'password("mysecret")': f'password{MASK}"my{MASK}',
+    "password['mysecret']": f"password{MASK}'my{MASK}",
+    'password("my-token")': f'password{MASK}"my-{MASK}',
+    "token a사과12": f"token {MASK}",
+    "token 사과1234": f"token {MASK}",
+    "token 가나다1": f"token{MASK}",
+    "비밀번호  는 hunter2": f"비밀번호  는 {MASK}",
+    "secrets:\n  api key: abc12345xyz": f"secrets:\n  api key: {MASK}",
+    'password("mysecret!"': f'password{MASK}"my{MASK}"',
+    "password는: mysecret!": f"password{MASK} {MASK}",
+    "xotp는 X": f"x{MASK}",
+    "토큰은 비밀번호가 hunter2": f"토큰은 {MASK} {MASK}",
+    "token password otp 1234": f"token {MASK} otp {MASK}",
+    "Passwords:\n  password1: hunter2": f"Passwords:\n  {MASK} {MASK}",
+    "Passwords: dbPassword: hunter2": f"Passwords: db{MASK}",
+    "tokens: access_token = hunter2": f"tokens: access_{MASK}",
+    "비밀번호1: 관리자비밀번호는 hunter2": f"{MASK} 관리자{MASK}",
+    "token password my_password: hunter2": f"token {MASK} my_{MASK}",
+    "secrets: (api_key: hunter2)": f"secrets: (api_key: {MASK}",
+    "password1: passwords": f"{MASK} {MASK}",
+    "password1: 암호화": f"{MASK} {MASK}",
+    "password1: 비밀번호4자리": f"{MASK} {MASK}",
+    "password1: token200k": f"{MASK} {MASK}",
+    "password1: secret_v2.py": f"{MASK} {MASK}",
+    "[[비밀번호: hunter2]]": f"[[비밀번호: {MASK}",
+    "[[비밀번호는 hunter2]]": f"[[비밀번호는 {MASK}",
+    "[[token=abc123def]]": f"[[token={MASK}",
+    "[[password-hunter2]]": f"[[{MASK}",
+    "[메모: 비밀번호=hunter2](https://example.com)": f"[메모: 비밀번호={MASK}",
+    "토큰 [문서](https://example.com?token=hunter2)": f"토큰 {MASK}",
+    'password="[a](b)"': f'password="{MASK}"',
+    '비밀번호: "1225일"': f'비밀번호: "{MASK}"',
+    "OTP=482913번": f"OTP={MASK}",
+    "비밀번호는 19951225일": f"비밀번호는 {MASK}",
+    "암호는 1234-5678번": f"암호는 {MASK}",
+    'password: "---"': f'password: "{MASK}"',
+    "(1) 비밀번호는 변경)": f"(1) 비밀번호는 {MASK}",
+    "123456passwords": f"123456{MASK}",
+    "abc123hotpot": f"abc123h{MASK}",
+    '비밀번호를 "hunter2"로 바꿨다': f'비밀번호를 "{MASK}"로 바꿨다',
+    "비밀번호를 'hunter2'로 바꿨다": f"비밀번호를 '{MASK}'로 바꿨다",
+    '토큰 값은 "hunter2"': f'토큰 값은 "{MASK}"',
+    'password1: "hunter2"': f'{MASK} "{MASK}"',
+    '{"password1": "hunter2"}': f'{{"{MASK}": "{MASK}"}}',
+    "access token 482913k": f"access token {MASK}",
+    "인증 토큰 482913k": f"인증 토큰 {MASK}",
+    "mytoken12.34": f"my{MASK}",
+    "token-2026-12-21-482913.md": MASK,
+    "auth.secret_key는: password']": f"auth.{MASK} password'{MASK}",
+    "hunter2pwd를 입력했다": f"hunter2{MASK} 입력했다",
+    "db-secret-1.2.3": f"db-{MASK}",
+    "password1: 비밀번호를 hunter2로": f"{MASK} 비밀번호를 {MASK}",
+    "password1: 비밀번호도 hunter2": f"{MASK} 비밀번호도 {MASK}",
+    "password1: 암호를 hunter2 입니다": f"{MASK} 암호를 {MASK} 입니다",
+    "password1: 비밀번호값 hunter2": f"{MASK} 비밀번호값 {MASK}",
+    "password1: 비밀번호 값은 hunter2": f"{MASK} 비밀번호 값은 {MASK}",
+    "secret: (password: hunter2)": f"secret: {MASK} {MASK}",
+    "password:= hunter2": f"password:{MASK} {MASK}",
+    "passwords: password1: hunter2": f"passwords: {MASK} {MASK}",
+    "[[token-9999-99-99]]": f"[[{MASK}",
+    "token-9999-99-99.md": MASK,
+    "passwords: api key=값": f"passwords: api key={MASK}",
+    "password1: 인증 번호:값": f"{MASK} 인증 번호:{MASK}",
+    "비밀번호는: 비밀 키=값": f"비밀번호{MASK} 비밀 키={MASK}",
+    "secrets: Api Key=값": f"secrets: Api Key={MASK}",
+    "passwords: (api key=값)": f"passwords: (api key={MASK}",
+}
+ORACLE_LABELS = (
+    "password",
+    "Password",
+    "PASSWORD",
+    "passwd",
+    "passphrase",
+    "pwd",
+    "secret",
+    "token",
+    "Token",
+    "api key",
+    "api_key",
+    "apikey",
+    "API_KEY",
+    "access key",
+    "client secret",
+    "private key",
+    "authorization",
+    "otp",
+    "OTP",
+    "비밀번호",
+    "비번",
+    "암호",
+    "토큰",
+    "비밀값",
+    "비밀 키",
+    "비밀키",
+    "접속 키",
+    "인증 번호",
+    "인증코드",
+    "secret key",
+    "secret_key",
+    "secret-key",
+    "secrets",
+    "accessToken",
+    "토큰 값",
+)
+ORACLE_BEFORE = ("", "", "", "x", "my", "(", '"', "MFA ", "보안 ", "auth.", "_", "그럼 ", "\n  ", "Please use ")
+ORACLE_CONNECTORS = (
+    "",
+    " ",
+    "  ",
+    ":",
+    ": ",
+    " : ",
+    "=",
+    " = ",
+    "은 ",
+    "는 ",
+    "이 ",
+    "가 ",
+    "으로 ",
+    "로 ",
+    "를 ",
+    "을 ",
+    "도 ",
+    "는",
+    "은",
+    "이",
+    "가",
+    " 는 ",
+    "  는 ",
+    "는: ",
+    "는  ",
+    "'",
+    " '",
+    '"',
+    ' "',
+    '("',
+    "['",
+    "-",
+    "_",
+    "#",
+    " - ",
+    " → ",
+    "\t",
+    ":\n  ",
+    " 값은 ",
+    "값 ",
+    "값",
+    "에 ",
+    "와 ",
+    "의 ",
+    "는 *",
+    "는 (",
+    ': "',
+    "입니다 ",
+    "/",
+    ".",
+    "(",
+    "[",
+    "<",
+)
+ORACLE_VALUES = (
+    "hunter2",
+    "Passw0rd",
+    "1234",
+    "12345",
+    "123456",
+    "12345678",
+    "482913",
+    "a사과12",
+    "사과1234",
+    "가나다1",
+    "나비7",
+    "hunter사과",
+    "1234사과",
+    "abc123한글",
+    "hunter2!",
+    "mysecret!",
+    "H2o!",
+    "p4ss",
+    "x7k9",
+    "aB3$",
+    "!@#$",
+    "abc",
+    "x",
+    "7",
+    "99",
+    "my-token",
+    "abc12345xyz",
+    "token-482913",
+    "나비",
+    "오렌지",
+    "화이트-하우스",
+    "무궁화삼천리",
+    "변경불가",
+    "correcthorse",
+    "this",
+    "manager",
+    "관리자",
+    "with",
+    "blue-sky",
+    "사과나무",
+    "Tiger",
+    "한글abc",
+    "가나다",
+    "꽃",
+    "사용량을",
+    "2단계",
+    "8자리",
+    "이름표",
+    "150000으로",
+    "(200k)",
+    "200k를",
+    "**사용량**이",
+    "-",
+    "→",
+    "password",
+    "비밀번호가",
+    "otp",
+    "Key:",
+    "1:",
+    "Hash:",
+    "s:",
+    "값은",
+    ".env에",
+    "policy.md",
+    "v2.md",
+    "2026-12-21.md",
+    "[[x]]",
+    "](https://example.com)",
+)
+ORACLE_AFTER = (
+    "",
+    "",
+    "",
+    "이다",
+    "야",
+    "입니다",
+    " 입니다",
+    "입니다.",
+    ".",
+    ")",
+    '")',
+    "']",
+    " 끝",
+    ", ok",
+    "를",
+    "로",
+    "\n",
+    " hunter2",
+    " 482913",
+    " password hunter2",
+    " dbPassword: hunter2",
+    " access_token = hunter2",
+    " 관리자비밀번호는 hunter2",
+    " (api_key: hunter2)",
+    " my_password: hunter2",
+    " passwords",
+    " 암호화",
+    " token200k",
+    " 'hunter2'",
+    ' "hunter2"',
+    " 비밀번호를 hunter2로",
+    " api key=hunter2",
+    " (Api Key=hunter2)",
+    " CLIENT SECRET:hunter2",
+    " private key=hunter2",
+    " 인증 번호:hunter2",
+    " (비밀 키=hunter2)",
+    " 접속 키:hunter2",
+    " 인증 코드=hunter2",
+    "요",
+    "이에요",
+    " 다",
+    "군요",
+)
+LABEL_RULES = frozenset({"label word", "connector"})
+TraceDecider = Callable[[re.Match[str]], tuple[tuple[int, int, Optional[str]], ...]]
+INSTALLED_VALUE = r"[^\s\"',]+"
+INSTALLED_VALUE_GROUP = "value"
+HIDDEN_VALUE = "hidden value"
+# The same span in places a rule reads differently, so a rendering kept for one place and reused in another shows.
+KEPT_SPAN_TEXTS = (
+    "(토큰 사용량) 토큰 사용량) 끝",
+    "토큰을 아낀다 x토큰을 아낀다",
+    "hotpot 123hotpot hotpot",
+    "[[token-budget]] token-budget]]",
+    "tiktoken-0.7.0 mytoken-0.7.0 tiktoken-0.7.0",
+    "password1: x password1: x",
+    "비밀번호를 hunter2로 hunter2pwd를 입력 비밀번호를 hunter2로",
+    "토큰 150000으로 제한 (토큰 150000으로 제한",
+)
+ORACLE_SEED = 20261222
+ORACLE_SAMPLE_SIZE = 12000
+ORACLE_LEAKS_SHOWN = 20
+ORACLE_EXAMPLES_SHOWN = 40
+ORACLE_REPORT_SWITCH = "MASK_ORACLE_REPORT"
+MANY_SPANS = 2100
+TIMING_RUNS = 2
+SLOWER_THAN_INSTALLED = 10
+# Lines where the installed rule's pattern went back through a run of spaces one at a time (0.3 s at 8,000).
+QUADRATIC_BEFORE_TEXTS = (
+    "token:" + " " * 400000,
+    'token: "' + " " * 400000,
+    "password" + " " * 400000 + "x",
+    "token" + "\n" * 400000 + "x",
+    "비밀번호를" + " " * 400000 + "x",
+    "password1:" + " " * 400000 + "x",
+    "토큰 값" + " " * 400000 + "x",
+)
+LONG_LINES = {
+    "repeated 비번": "비번" * 600000,
+    "repeated 비번 and a space": "비번 " * 300000,
+    "repeated token and a space": "token " * 150000,
+    "repeated 토큰은 and a space": "토큰은 " * 200000,
+    "repeated password and a colon": "password: " * 80000,
+    "repeated password file": "password.txt " * 60000,
+    "repeated token count": "토큰 150000으로 " * 60000,
+    "one label and a long value": "비밀번호는 " + "x" * 800000,
+    "letters": "a" * 800000,
+    "lines of labels": "\n".join(["비밀번호: x"] * 80000),
+    "token.": "token." * 100000,
+}
+SECOND_BRAIN_PROSE = (
+    "토큰 사용량을 줄인다",
+    "토큰을 아끼려면",
+    "0토큰 비서 줄",
+    "그 승인에 딸린 모든 토큰이 거둬집니다",
+    "크기 토큰이 없었습니다",
+    "'토큰은 표면만 바꾼다'",
+    "tokens are counted",
+    "Token expiration and revocation",
+    "token budget",
+    "hotpot recipe",
+    "options menu",
+    "토큰 한 줄 거두기",
+    "대조군에 필요한 토큰을 빠뜨리지",
+    "토큰은 Claude Code가 셉니다",
+    "토큰을 GitHub에서 만든다",
 )
 
 
@@ -422,6 +932,554 @@ class QuestionLogTest(unittest.TestCase):
 
         return [json.loads(line) for line in lines if line.strip()]
 
+
+class MaskSecretsTest(unittest.TestCase):
+    """The label rule masks the value after a secret's label, never the words, counters, or Markdown marks of a
+    sentence that only mentions one (second-brain weekly run and the Gemini review of the fix, 2026-12-21)."""
+
+    def setUp(self) -> None:
+        self.question_log = _load_question_log()
+
+    def test_keeps_sentences_that_only_mention_a_label(self) -> None:
+        for text in PROSE_AFTER_LABELS:
+            with self.subTest(text=text):
+                self.assertEqual(self.question_log.mask_secrets(text), text)
+
+    def test_masks_the_value_after_a_korean_particle(self) -> None:
+        value = make_fake(12, 5)
+        cases = {
+            f"비밀번호를 {value}로 바꿨다": f"비밀번호를 {MASK} 바꿨다",
+            f"비밀번호는 {value} 입니다": f"비밀번호는 {MASK} 입니다",
+            f"'비밀번호'는 {value}": f"'비밀번호'는 {MASK}",
+            f"비밀번호를 `{value}`로 바꿨다": f"비밀번호를 {MASK} 바꿨다",
+            "비밀번호는 a사과나무12": f"비밀번호는 {MASK}",
+            "비밀번호는 !사과나무12": f"비밀번호는 {MASK}",
+            "비밀번호는 1234사과나무": f"비밀번호는 {MASK}",
+            "비밀번호는 ㄱㄴㄷ1234": f"비밀번호는 {MASK}",
+            "비밀번호는사과나무12": f"비밀번호{MASK}",
+            "비밀번호를 사과나무12로 바꿨다": f"비밀번호를 {MASK} 바꿨다",
+            "비밀키는 사과나무12": f"비밀키는 {MASK}",
+            "접속키는 사과나무12": f"접속키는 {MASK}",
+            "인증 토큰은 482913": f"인증 토큰은 {MASK}",
+            "accessToken은 482913": f"access{MASK}",
+            "refreshToken이 98765432": f"refresh{MASK}",
+            "토큰 값은 482913": f"토큰 값은 {MASK}",
+            "토큰은 482913": f"토큰은 {MASK}",
+            "토큰은 12345678901234567890": f"토큰은 {MASK}",
+            f"토큰은 비밀번호가 {value}": f"토큰은 {MASK} {MASK}",
+            f"토큰은 password가 {value}": f"토큰은 {MASK} {MASK}",
+            f"토큰 값은 {value}": f"토큰 값은 {MASK}",
+            f"토큰이 {value}": f"토큰이 {MASK}",
+            f"비번으로 '{value}'를 넣었다": f"비번으로 '{MASK}'를 넣었다",
+            f"accessToken은 {value}": f"access{MASK}",
+            f"인증 번호가 {value}": f"인증 번호가 {MASK}",
+            f'"토큰"은 {value}': f'"토큰"은 {MASK}',
+        }
+
+        for text, expected in cases.items():
+            with self.subTest(text=text):
+                self.assertEqual(self.question_log.mask_secrets(text), expected)
+
+    def test_masks_a_secret_looking_value_after_a_space(self) -> None:
+        value = make_fake(10, 7)
+        cases = {
+            f"password {value}": f"password {MASK}",
+            f'"password" {value}': f'"password" {MASK}',
+            f"dbPassword {value}": f"db{MASK}",
+            f"accessToken {value}": f"access{MASK}",
+            f"비밀번호 값 {value}": f"비밀번호 값 {MASK}",
+            f"token password {value}": f"token {MASK} {MASK}",
+            "token otp 482913": f"token {MASK} {MASK}",
+            "MFA token 482913": f"MFA token {MASK}",
+            "인증 토큰 482913": f"인증 토큰 {MASK}",
+            "token 1234_5678_9012_3456": f"token {MASK}",
+            f"토큰 {value}": f"토큰 {MASK}",
+            "비밀번호 hunter": f"비밀번호 {MASK}",
+            "비밀번호 !사과나무12": f"비밀번호 {MASK}",
+            "otp 482913": f"otp {MASK}",
+            f"secret {value.lower()}{value.lower()}": f"secret {MASK}",
+            f"stripeApiKey sk_live_{value}": f"stripe{MASK}",
+        }
+
+        for text, expected in cases.items():
+            with self.subTest(text=text):
+                self.assertEqual(self.question_log.mask_secrets(text), expected)
+
+    def test_masks_the_value_after_a_colon_or_equals(self) -> None:
+        value = make_fake(14, 9)
+        cases = {
+            f"token={value}": f"token={MASK}",
+            f'"password": "{value}"': f'"password": "{MASK}"',
+            f"api_key: {value}": f"api_key: {MASK}",
+            f"DB_PASSWORD_PROD={value}": f"DB_{MASK}",
+            f"client-secret = {value}": f"client-secret = {MASK}",
+            f"password : {value}": f"password : {MASK}",
+            f"비밀번호: {value}": f"비밀번호: {MASK}",
+            f"토큰값={value}": f"{MASK}",
+            f"비밀번호값={value}": f"{MASK}",
+            f"토큰값:{value}": f"{MASK}",
+            f"토큰 값: {value}": f"토큰 값: {MASK}",
+            f"token:    {value}": f"token:    {MASK}",
+        }
+
+        for text, expected in cases.items():
+            with self.subTest(text=text):
+                self.assertEqual(self.question_log.mask_secrets(text), expected)
+
+    def test_masks_a_value_glued_to_a_label(self) -> None:
+        """A value written right after its label, or after a quote, is masked as the installed rule masked it,
+        unless a named prose rule shows it, while words that only start with a label stay."""
+        value = make_fake(10, 14)
+        cases = {
+            "passwordhunter2": f"{MASK}",
+            "password123": f"{MASK}",
+            "PASSWORD1234 끝": f"{MASK} 끝",
+            "mypassword2024!": f"my{MASK}",
+            "비밀번호hunter2로 바꿨다": f"{MASK} 바꿨다",
+            "비밀번호사과나무12": f"{MASK}",
+            "otp482913": f"{MASK}",
+            "accessToken123abc": f"access{MASK}",
+            "mytoken123": f"my{MASK}",
+            "password'hunter2": f"password'{MASK}",
+            f'token"{value}': f'token"{MASK}',
+            f"mytoken {value}": f"my{MASK}",
+            "token hunter2입니다": f"token {MASK}",
+            "otp 482913입니다": f"otp {MASK}",
+        }
+
+        for text, expected in cases.items():
+            with self.subTest(text=text):
+                self.assertEqual(self.question_log.mask_secrets(text), expected)
+        for text in GLUED_PROSE:
+            with self.subTest(text=text):
+                self.assertEqual(self.question_log.mask_secrets(text), text)
+
+    def test_masks_what_the_installed_rule_hid(self) -> None:
+        """Values the earlier rule hid stay hidden: before a Korean copula, after a qualified or compound token or
+        one-time code label, after a quoted label, between quotes, inside a glued chunk with a second label, and in a
+        nested list (second Gemini review, 2026-12-22); after a joiner, a symbol, an unmatched wrapper, a spaced
+        particle, a past copula, a qualified token label, or a short label inside a word (third review)."""
+        cases = {
+            "OTP는 1234입니다": f"OTP는 {MASK}",
+            "pwd 9999입니다": f"pwd {MASK}",
+            "otp1234입니다": f"{MASK}",
+            "secret은 !@#12입니다": f"secret은 {MASK}",
+            "비밀번호는 hunter2입니다": f"비밀번호는 {MASK}",
+            "토큰은 482913입니다": f"토큰은 {MASK}",
+            "토큰은 482913요": f"토큰은 {MASK}",
+            "MFA token 482913입니다": f"MFA token {MASK}",
+            "access_token은 482913로": f"access_{MASK}",
+            "refresh-token은 98765432입니다": f"refresh-{MASK}",
+            "보안토큰은 482913입니다": f"보안{MASK}",
+            "totp 482913": f"t{MASK}",
+            "HOTP 482913": f"H{MASK}",
+            "dbpwd 123456": f"db{MASK}",
+            "TOTP'482913": f"T{MASK}",
+            "'비밀번호는' hunter2": f"'비밀번호는' {MASK}",
+            '"토큰은" abc123def': f'"토큰은" {MASK}',
+            '"password""hunter2"': f'"password""{MASK}"',
+            "'비밀번호''사과나무12'": f"'비밀번호''{MASK}'",
+            "비밀번호는 '무궁화삼천리'": f"비밀번호는 '{MASK}'",
+            '비밀번호로 "사과나무"를 썼다': f'비밀번호로 "{MASK}"를 썼다',
+            "토큰과password1234": f"{MASK}",
+            "token_비밀번호1234": f"{MASK}",
+            "토큰은 " + "가" * 130 + "비밀번호는hunter2": f"토큰은 {MASK}",
+            "토큰도hunter2": f"{MASK}",
+            "Passwords:\npassword: hunter2": f"Passwords:\npassword: {MASK}",
+            "비밀번호확인=hunter2": f"{MASK}",
+            "password-1234": f"{MASK}",
+            "비밀번호 " + "가" * 129: f"비밀번호{MASK}",
+            "비밀번호는 무궁화삼천리": f"비밀번호는 {MASK}",
+            "비밀번호를 무궁화로 바꿨다": f"비밀번호를 {MASK} 바꿨다",
+            "passwordabcdefgh": f"{MASK}",
+            "password sunshine": f"password {MASK}",
+            "암호 사과나무": f"암호 {MASK}",
+            "passphrase correcthorse": f"passphrase {MASK}",
+            "비밀번호가 짧으면": f"비밀번호가 {MASK}",
+            "비밀번호는 나비": f"비밀번호는 {MASK}",
+            "비밀번호는 오렌지": f"비밀번호는 {MASK}",
+            "비밀번호는 화이트": f"비밀번호는 {MASK}",
+            "비밀번호는 과일": f"비밀번호는 {MASK}",
+            "비밀번호는 창문": f"비밀번호는 {MASK}",
+            "비밀번호는 나비!": f"비밀번호는 {MASK}",
+            "비밀번호는 오렌지#": f"비밀번호는 {MASK}",
+            "비밀번호는 변경!불가": f"비밀번호는 {MASK}",
+            "비밀번호는 화이트-하우스": f"비밀번호는 {MASK}",
+            "비밀번호는 변경불가": f"비밀번호는 {MASK}",
+            "비밀번호는 호랑이": f"비밀번호는 {MASK}",
+            "암호는 사과": f"암호는 {MASK}",
+            "비밀번호는 '변경불가'": f"비밀번호는 '{MASK}'",
+            "암호화이트": f"{MASK}",
+            "비밀번호나비": f"{MASK}",
+            "password a": f"password {MASK}",
+            "토큰 값hunter2": f"토큰 {MASK}",
+            "password-correct-horse-2": f"{MASK}",
+            "비밀번호-사과-1234": f"{MASK}",
+            "password#!@#$": f"password{MASK}",
+            "password *manager": f"password {MASK}",
+            "비밀번호는 변경)": f"비밀번호는 {MASK}",
+            "암호화hunter2": f"{MASK}",
+            "암호화한강": f"{MASK}",
+            "passwordthis": f"{MASK}",
+            '비밀번호는 " hunter2"': f'비밀번호는 " {MASK}"',
+            "비밀번호 는 hunter2": f"비밀번호 는 {MASK}",
+            "password: hunter2Pwd=": f"password: {MASK}",
+            "Passwords:\n  password1: hunter2": f"Passwords:\n  {MASK} {MASK}",
+            'secrets:\n  "api_key": "abc12345"': f'secrets:\n  "api_key": "{MASK}"',
+            "OTP는 1234였어요": f"OTP는 {MASK}",
+            "token-482913.": f"{MASK}",
+            "OTP_123456로": f"{MASK}",
+            "secret_v2_9fj2k3l4m5": f"{MASK}",
+            "토큰은 482913이 맞다": f"토큰은 {MASK} 맞다",
+            "MFA token 482913을 입력": f"MFA token {MASK} 입력",
+            "보안 토큰은 482913을 썼다": f"보안 토큰은 {MASK} 썼다",
+            "userpwd 123456": f"user{MASK}",
+            "SMSOTP 482913": f"SMS{MASK}",
+            "password: abc`123": f"password: {MASK}",
+            "password_abc.md": f"{MASK}",
+            "token-hunter2로": f"{MASK}",
+            "토큰은 " + "가" * 130 + ";xotp는 hunter2": f"토큰은 {MASK} hunter2",
+            "auth.token 150000까지": f"auth.{MASK}",
+            "세션 토큰 150000을": f"세션 토큰 {MASK}",
+            "API token 482913을": f"API token {MASK}",
+            'password " hunter2"': f'password " {MASK}"',
+            'token " abc123"': f'token " {MASK}"',
+            "password-1234.md": f"{MASK}",
+            "토큰 값는this": f"토큰 {MASK}",
+            "passwordhunter2Pwd=": f"{MASK}",
+            "토큰은 " + "가" * 115 + ";비밀번호는hunter2;rootpath": f"토큰은 {MASK}",
+            "OTP는 1234입니다.": f"OTP는 {MASK}",
+            "토큰은 482913입니다;": f"토큰은 {MASK}",
+            "token-482913": f"{MASK}",
+            "OTP_123456": f"{MASK}",
+            "secret_9fj2k3l4m5": f"{MASK}",
+            "password: hunter2pwd=": f"password: {MASK}",
+            "conf: my_api_key: abc123": f"conf: my_{MASK}",
+            "보안토큰은 482913을": f"보안{MASK}",
+            "비밀번호_1234": f"{MASK}",
+            "토큰 값은 abcdefgh": f"토큰 값은 {MASK}",
+            "secret값 mysecret!": f"secret값 {MASK}",
+        }
+
+        for text, expected in cases.items():
+            with self.subTest(text=text):
+                self.assertEqual(self.question_log.mask_secrets(text), expected)
+
+    def test_still_masks_every_secret_shape(self) -> None:
+        texts = (
+            "-----BEGIN RSA " + "PRIVATE KEY-----\n" + make_fake(64) + "\n-----END RSA " + "PRIVATE KEY-----",
+            "Bearer " + make_fake(24, 1),
+            "Basic " + make_fake(16, 2),
+            "https://user:" + make_fake(12, 3) + "@example.com",
+            "sk-" + make_fake(24, 4),
+            "sk_" + "test_" + make_fake(20, 10),
+            "ghp_" + make_fake(36, 5),
+            "glpat-" + make_fake(20, 6),
+            "AKIA" + make_fake(16, 7).upper(),
+            "ASIA" + make_fake(16, 13).upper(),
+            make_fake(44, 8),
+            "0123456789abcdef" * 3,
+        )
+
+        for text in texts:
+            with self.subTest(text=text[:12]):
+                masked = self.question_log.mask_secrets(f"값 {text} 끝")
+
+                self.assertNotIn(text, masked)
+                self.assertIn(MASK, masked)
+
+    def test_masks_the_second_brain_probe_cases(self) -> None:
+        """All 27 secret forms and 13 sentences of the second-brain probe (masking_probe.py, 2026-12-21) and the forms
+        its reviewer added, checked against exact masked outputs."""
+        fake = make_fake(10, 11)
+        cases = {
+            f"token={fake}": f"token={MASK}",
+            "ghp_" + make_fake(30, 12): MASK,
+            '"password": "Example-Only-42"': f'"password": "{MASK}"',
+            "비밀번호는 Example-Only-43 입니다": f"비밀번호는 {MASK} 입니다",
+            "Authorization: Bearer abc.def": f"Authorization: {MASK}",
+            "https://user:Example-Only-44@example.com": f"https{MASK}example.com",
+            "token=EXAMPLEONLY99": f"token={MASK}",
+            "비밀번호는 hunter2": f"비밀번호는 {MASK}",
+            "비밀번호 1234": f"비밀번호 {MASK}",
+            "토큰 abcdEFGH1234": f"토큰 {MASK}",
+            "API key: sk-live-xyz": f"API key: {MASK}",
+            f"password={fake}": f"password={MASK}",
+            'secret="hello"': f'secret="{MASK}"',
+            "토큰값은 abc123": f"토큰값은 {MASK}",
+            "비밀번호를 hunter2로 바꿨다": f"비밀번호를 {MASK} 바꿨다",
+            "pwd: x": f"pwd: {MASK}",
+            "OTP 482913": f"OTP {MASK}",
+            "인증 번호 482913": f"인증 번호 {MASK}",
+            "비번은 qwerty": f"비번은 {MASK}",
+            f"accessToken={fake}": f"access{MASK}",
+            "dbPassword: hunter2": f"db{MASK}",
+            f"appSecret={fake}": f"app{MASK}",
+            "SECRET_KEY=django-insecure-xyz": f"{MASK}",
+            "token2=abc": f"{MASK}",
+            "stripeApiKey: sk_live_abc": f"stripe{MASK}",
+            f"refreshToken: {fake}": f"refresh{MASK}",
+            "APITOKEN=xyz789": f"API{MASK}",
+            f'"authToken": "{fake}"': f'"auth{MASK}"',
+            f"SECRET_KEY_BASE={fake}": f"{MASK}",
+            f"tokenValue={fake}": f"{MASK}",
+            "mytoken=abc": f"my{MASK}",
+            f"secretKey: {fake}": f"{MASK} {MASK}",
+            "password1: hunter2": f"{MASK} {MASK}",
+            "passwordHash: $2b$10$abcdefgh": f"{MASK} {MASK}",
+            "password sunshine": f"password {MASK}",
+            "비밀번호 사과나무12": f"비밀번호 {MASK}",
+            "비밀번호를 사과나무12로 바꿨다": f"비밀번호를 {MASK} 바꿨다",
+        }
+
+        for text, expected in cases.items():
+            with self.subTest(text=text):
+                self.assertEqual(self.question_log.mask_secrets(text), expected)
+        for text in SECOND_BRAIN_PROSE:
+            with self.subTest(text=text):
+                self.assertEqual(self.question_log.mask_secrets(text), text)
+
+    def test_masks_a_long_label_line_quickly(self) -> None:
+        for text in QUADRATIC_BEFORE_TEXTS:
+            with self.subTest(text=text[:8]):
+                started = time.monotonic()
+
+                self.question_log.mask_secrets(text)
+                self.assertLess(time.monotonic() - started, SLOW_TEXT_SECONDS)
+
+    def test_stays_near_the_installed_rules_time_on_long_lines(self) -> None:
+        for name, text in LONG_LINES.items():
+            with self.subTest(text=name):
+                installed_seconds = _time_masking(question_log_installed_rule.mask_secrets, text)
+                branch_seconds = _time_masking(self.question_log.mask_secrets, text)
+
+                self.assertLess(branch_seconds, SLOWER_THAN_INSTALLED * installed_seconds + SLOW_TEXT_SECONDS / 4)
+
+    def test_stops_restoring_after_many_spans_in_one_text(self) -> None:
+        text = " ".join(f"토큰 {count}으로 제한한다" for count in range(150000, 150000 + MANY_SPANS))
+        masked = self.question_log.mask_secrets(text)
+
+        self.assertTrue(masked.startswith("토큰 150000으로 제한한다 토큰 150001으로 제한한다"))
+        self.assertTrue(masked.endswith(f"토큰 {MASK} 제한한다"))
+        self.assertEqual(_compare_with_installed(self.question_log, text).leaked, set())
+
+    def test_keeps_the_anchors_of_later_steps_after_many_spans(self) -> None:
+        text = "토큰 150000으로 " * MANY_SPANS + "비밀번호를 hunter2로, 토큰 값은 hunter2"
+        comparison = _compare_with_installed(self.question_log, text)
+
+        self.assertTrue(comparison.output.endswith(f"비밀번호를 {MASK}, 토큰 값은 {MASK}"))
+        self.assertEqual(comparison.leaked, set())
+
+
+class MaskOracleTest(unittest.TestCase):
+    """The masking installed on 2026-12-21 is the base (frozen in question_log_installed_rule.py). These tests fail
+    when a character it masks is shown outside any named rule, for example through the rendering or the pieces a
+    rule returns; whether each named rule is narrow enough is what the expected outputs in MaskSecretsTest and the
+    printed record check. Set MASK_ORACLE_REPORT=1 to print what each rule restored over the grid."""
+
+    def setUp(self) -> None:
+        self.question_log = _load_question_log()
+
+    def test_restores_only_through_named_rules_over_the_grid(self) -> None:
+        restored: dict[str, list[tuple[str, str]]] = {}
+        leaks = []
+
+        for text in _list_oracle_texts():
+            comparison = _compare_with_installed(self.question_log, text)
+            if comparison.leaked:
+                leaks.append((text, comparison.output))
+            for rule in sorted(set(comparison.restored.values())):
+                restored.setdefault(rule, []).append((text, comparison.output))
+        if os.environ.get(ORACLE_REPORT_SWITCH):
+            _print_restored(restored)
+        self.assertEqual(leaks[:ORACLE_LEAKS_SHOWN], [])
+
+    def test_masks_the_shapes_the_independent_check_found(self) -> None:
+        for text, expected in CHECKED_LEAKS.items():
+            with self.subTest(text=text):
+                comparison = _compare_with_installed(self.question_log, text)
+
+                self.assertEqual(comparison.output, expected)
+                self.assertEqual(comparison.leaked, set())
+
+    def test_prose_is_shown_through_named_rules(self) -> None:
+        for text in PROSE_AFTER_LABELS + GLUED_PROSE + SECOND_BRAIN_PROSE + CHECKER_PROSE:
+            with self.subTest(text=text):
+                comparison = _compare_with_installed(self.question_log, text)
+
+                self.assertEqual(comparison.output, text)
+                self.assertEqual(comparison.leaked, set())
+
+    def test_names_it_cannot_tell_from_a_secret_are_not_restored(self) -> None:
+        for text in UNRESTORED_SHAPES:
+            with self.subTest(text=text):
+                comparison = _compare_with_installed(self.question_log, text)
+
+                self.assertIn(MASK, comparison.output)
+                self.assertLessEqual(set(comparison.restored.values()), LABEL_RULES)
+
+
+class MaskComparison(NamedTuple):
+    output: str
+    leaked: set[int]
+    restored: dict[int, str]
+
+
+class MaskTrace(NamedTuple):
+    output: str
+    hidden: set[int]
+    values: set[int]
+    shown: dict[int, str]
+    visible: set[int]
+
+
+def _compare_with_installed(question_log: ModuleType, text: str) -> MaskComparison:
+    """Traces the frozen installed rule and the live steps over text. leaked holds the indexes the installed rule
+    hid that the live output shows outside any named prose rule, and those it hid as a label's value that the live
+    output shows only as a label word or connector; restored maps the others it shows to their rule. The live steps
+    are traced without the renderings the masking keeps, so the comparison of outputs also checks that keeping them
+    changes nothing."""
+    installed = _trace_masking(text, _list_installed_steps())
+    branch = _trace_masking(text, _list_live_steps(question_log))
+    shown_again = installed.hidden & branch.visible
+    leaked = {
+        index
+        for index in shown_again
+        if index not in branch.shown or (index in installed.values and branch.shown[index] in LABEL_RULES)
+    }
+
+    if installed.output != question_log_installed_rule.mask_secrets(text):
+        raise AssertionError(f"the trace of the installed rule differs from it on {text!r}")
+    elif branch.output != question_log.mask_secrets(text):
+        raise AssertionError(f"the trace of the live steps differs from mask_secrets on {text!r}")
+    return MaskComparison(
+        branch.output,
+        leaked,
+        {index: branch.shown[index] for index in shown_again if index not in leaked},
+    )
+
+
+def _list_installed_steps() -> list[tuple[re.Pattern[str], TraceDecider]]:
+    """The installed steps, with the label pattern given a group around its value (which changes none of its
+    matches), so the trace knows which hidden indexes were a value."""
+    steps: list[tuple[re.Pattern[str], TraceDecider]] = []
+
+    for pattern in question_log_installed_rule._SECRET_PATTERNS:
+        if question_log_installed_rule._SECRET_WORDS in pattern.pattern and pattern.pattern.endswith(INSTALLED_VALUE):
+            head = pattern.pattern[: -len(INSTALLED_VALUE)]
+            steps.append((re.compile(f"{head}(?P<{INSTALLED_VALUE_GROUP}>{INSTALLED_VALUE})"), _hide_label_and_value))
+        else:
+            steps.append((pattern, _hide_whole))
+    return steps
+
+
+def _list_live_steps(question_log: ModuleType) -> list[tuple[re.Pattern[str], TraceDecider]]:
+    """The live steps, each label step split by a renderer of its own, as mask_secrets makes one for each step."""
+    return [
+        (pattern, decide if decide is question_log._mask_whole else question_log._LabelRenderer(decide).decide)
+        for pattern, decide in question_log._list_mask_steps()
+    ]
+
+
+def _trace_masking(text: str, steps: list[tuple[re.Pattern[str], TraceDecider]]) -> MaskTrace:
+    """Runs the steps as mask_secrets does, rendering each match from its decided pieces, and follows every
+    character of text: the indexes any step hid, those hidden as a label's value, the prose rule (or else the
+    label rule) that showed each index inside a match, and the indexes left in the output."""
+    current, origins = text, list(range(len(text)))
+    hidden: set[int] = set()
+    values: set[int] = set()
+    shown: dict[int, str] = {}
+
+    for pattern, decide in steps:
+        parts: list[str] = []
+        kept: list[int] = []
+        last = 0
+        for found in pattern.finditer(current):
+            parts.append(current[last : found.start()])
+            kept.extend(origins[last : found.start()])
+            is_after_mask = False
+            for start, end, rule in decide(found):
+                piece_origins = [origin for origin in origins[start:end] if origin >= 0]
+                if rule is None or rule == HIDDEN_VALUE:
+                    hidden.update(piece_origins)
+                    values.update(piece_origins if rule == HIDDEN_VALUE else [])
+                    if not is_after_mask:
+                        parts.append(MASK)
+                        kept.extend([-1] * len(MASK))
+                    is_after_mask = True
+                else:
+                    shown.update(
+                        {
+                            origin: rule
+                            for origin in piece_origins
+                            if shown.get(origin) is None or shown[origin] in LABEL_RULES
+                        }
+                    )
+                    parts.append(current[start:end])
+                    kept.extend(origins[start:end])
+                    is_after_mask = False
+            last = found.end()
+        parts.append(current[last:])
+        kept.extend(origins[last:])
+        current, origins = "".join(parts), kept
+    return MaskTrace(current, hidden, values, shown, {origin for origin in origins if origin >= 0})
+
+
+def _hide_whole(found: re.Match[str]) -> tuple[tuple[int, int, None], ...]:
+    return ((found.start(), found.end(), None),)
+
+
+def _hide_label_and_value(found: re.Match[str]) -> tuple[tuple[int, int, str | None], ...]:
+    value_start = found.start(INSTALLED_VALUE_GROUP)
+
+    return ((found.start(), value_start, None), (value_start, found.end(), HIDDEN_VALUE))
+
+
+def _list_oracle_texts() -> list[str]:
+    """A seeded sample of labels, words before them, connectors, values, and words after them, with the shapes of
+    the independent checks of 2026-12-22 among them."""
+    sample = random.Random(ORACLE_SEED)
+    parts = (ORACLE_BEFORE, ORACLE_LABELS, ORACLE_CONNECTORS, _list_oracle_values(), ORACLE_AFTER)
+    texts = ["".join(sample.choice(choices) for choices in parts) for _ in range(ORACLE_SAMPLE_SIZE)]
+    every_pair = [label + connector + "hunter2" for label in ORACLE_LABELS for connector in ORACLE_CONNECTORS]
+
+    return texts + every_pair + _list_checked_texts()
+
+
+def _list_oracle_values() -> tuple[str, ...]:
+    return (*ORACLE_VALUES, make_fake(12, 21), "sk-" + make_fake(24, 22), make_fake(44, 23), "ghp_" + make_fake(36, 24))
+
+
+def _list_checked_texts() -> list[str]:
+    path = REPOSITORY_ROOT / "tests" / "fixtures" / "mask-leak-cases.json"
+
+    return [
+        *json.loads(path.read_text(encoding="utf-8")),
+        *CHECKED_LEAKS,
+        *UNRESTORED_SHAPES,
+        *KEPT_SPAN_TEXTS,
+        "secret key는sk-" + make_fake(24, 25),
+        "password=sk_live_" + make_fake(24, 26) + "(hunter2)",
+        "토큰 150000으로 " * MANY_SPANS + "비밀번호를 hunter2로 토큰 (사용량) 토큰을 아낀다 토큰 150000으로 제한",
+        "토큰 사용량을 줄인다 " * MANY_SPANS,
+    ]
+
+
+def _print_restored(restored: dict[str, list[tuple[str, str]]]) -> None:
+    for rule, pairs in sorted(restored.items()):
+        print(f"\n{rule}: {len(pairs)} texts")
+        for text, output in pairs[:ORACLE_EXAMPLES_SHOWN]:
+            print(f"    {text!r} -> {output!r}")
+
+
+def _time_masking(mask: Any, text: str) -> float:
+    durations = []
+
+    for _ in range(TIMING_RUNS):
+        started = time.perf_counter()
+        mask(text)
+        durations.append(time.perf_counter() - started)
+    return min(durations)
 
 
 def _load_question_log() -> ModuleType:
