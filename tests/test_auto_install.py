@@ -1571,6 +1571,7 @@ class ContractTest(unittest.TestCase):
             {state.value for state in install.CheckoutState},
         )
         self.assertEqual(install.INSTALL_LOCK_VARIABLE, resources["install_lock_variable"])
+        self.assertEqual(install.AUTO_INSTALL_RUN_VARIABLE, resources["run_variable"])
         self.assertEqual(
             f"~/{install.STATE_DIRECTORY}/{install.INSTALL_LOCK_FILE}",
             resources["install_lock"],

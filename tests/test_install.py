@@ -22,6 +22,7 @@ import stat
 import subprocess
 import sys
 import tempfile
+import time
 import unittest
 from collections.abc import Callable, Iterator
 from contextlib import contextmanager, redirect_stderr, redirect_stdout
@@ -996,6 +997,7 @@ class CheckJsonTest(unittest.TestCase):
         install.CODEX_HOOKS_SECTION: ["untrusted line"],
         install.LOCAL_ONLY_SECTION: ["/home/x/.claude/settings.json: env.X"],
         install.MISSING_COMMANDS_SECTION: ["Command `codex` is missing"],
+        install.CLAUDE_SHELL_SECTION: ["`python3` is a function in the snapshot"],
     }
     CHECKOUT = [install.Difference(install.DifferenceKind.UNPULLED, "1 commits on the remote are not pulled into /r")]
 
@@ -1014,6 +1016,7 @@ class CheckJsonTest(unittest.TestCase):
                     {"kind": "codex-hooks", "text": "untrusted line"},
                     {"kind": "local-only", "text": "/home/x/.claude/settings.json: env.X"},
                     {"kind": "missing-commands", "text": "Command `codex` is missing"},
+                    {"kind": "claude-shell", "text": "`python3` is a function in the snapshot"},
                 ],
             },
         )
@@ -1037,6 +1040,7 @@ class CheckJsonTest(unittest.TestCase):
                 install.CODEX_HOOKS_SECTION,
                 install.LOCAL_ONLY_SECTION,
                 install.MISSING_COMMANDS_SECTION,
+                install.CLAUDE_SHELL_SECTION,
             ],
         )
 
@@ -1052,6 +1056,7 @@ class CheckJsonTest(unittest.TestCase):
                 "codex-hooks",
                 "local-only",
                 "missing-commands",
+                "claude-shell",
             },
         )
 
@@ -1197,6 +1202,183 @@ class LoginShellProbeTest(unittest.TestCase):
                 shell.write_text(f'#!/bin/sh\n{startup}\nexec /bin/sh -c "$2"\n', encoding="utf-8")
                 shell.chmod(0o755)
                 self.assertEqual(installer._list_login_shell_problems() == [], works)
+
+
+@unittest.skipUnless(shutil.which("zsh") and shutil.which("bash"), "the probe runs the real zsh and bash")
+class ClaudeShellSnapshotTest(unittest.TestCase):
+    """The probe as the real shells run it, on snapshots written here: a person's function or alias that fails in
+    Claude Code's shell while the command itself works is reported, and nothing else is (2026-12-17: python3 exited
+    127 in every new session because the snapshot dropped the helper its function called)."""
+
+    BROKEN_FUNCTION = 'python3 () {\n\t_run_everyday_python_command python3 "$@"\n}\n'
+
+    def setUp(self) -> None:
+        directory = tempfile.TemporaryDirectory()
+
+        self.addCleanup(directory.cleanup)
+        self._home = Path(directory.name)
+        self._snapshots = self._home / ".claude" / install.CLAUDE_SHELL_SNAPSHOTS_DIRECTORY
+        self._commands = self._home / "bin"
+        self._snapshots.mkdir(parents=True)
+        self._commands.mkdir()
+        for command in ("python3", "git"):
+            self._write_command(command)
+
+    def test_a_function_whose_helper_the_snapshot_dropped_is_reported(self) -> None:
+        self._write_snapshot("snapshot-zsh-1.sh", self.BROKEN_FUNCTION)
+
+        problems = self._check()
+
+        self.assertEqual(len(problems), 1)
+        self.assertIn("`python3` is a function in Claude Code's zsh shell snapshot and exits 127", problems[0])
+        self.assertIn("~/.zshrc", problems[0])
+        self.assertNotIn(install.DifferenceKind.CLAUDE_SHELL.value, install.FAILING_KINDS)
+
+    def test_a_broken_alias_is_reported_in_zsh_and_bash(self) -> None:
+        for name, shell in (("snapshot-zsh-1.sh", "zsh"), ("snapshot-bash-1.sh", "bash")):
+            with self.subTest(shell=shell):
+                for snapshot in self._snapshots.iterdir():
+                    snapshot.unlink()
+                self._write_snapshot(name, "alias python3='_run_everyday_python_command python3'\n")
+                problems = self._check()
+
+                self.assertEqual(len(problems), 1)
+                self.assertIn(f"`python3` is an alias in Claude Code's {shell} shell snapshot", problems[0])
+
+    def test_a_bash_snapshot_is_run_by_bash(self) -> None:
+        self._write_snapshot("snapshot-bash-1.sh", self.BROKEN_FUNCTION)
+
+        self.assertIn("bash shell snapshot and exits 127", self._check()[0])
+
+    def test_any_failing_exit_counts_and_every_command_is_still_tried(self) -> None:
+        self._write_snapshot("snapshot-zsh-1.sh", "python3 () { exit 1; }\ngit () { return 3; }\n")
+
+        problems = self._check()
+
+        self.assertEqual(len(problems), 2)
+        self.assertIn("`git` is a function", problems[0])
+        self.assertIn("exits 3", problems[0])
+        self.assertIn("`python3` is a function", problems[1])
+        self.assertIn("exits 1", problems[1])
+
+    def test_options_output_and_failures_in_the_snapshot_do_not_stop_the_probe(self) -> None:
+        noise = "echo noise\necho more noise >&2\nunalias not_an_alias\nfalse\n"
+        options = "set -e\nset -u\n"
+
+        for name in ("snapshot-zsh-1.sh", "snapshot-bash-1.sh"):
+            with self.subTest(snapshot=name):
+                for snapshot in self._snapshots.iterdir():
+                    snapshot.unlink()
+                self._write_snapshot(name, noise + self.BROKEN_FUNCTION + options)
+                problems = self._check()
+
+                self.assertEqual(len(problems), 1)
+                self.assertIn("exits 127", problems[0])
+
+    def test_a_working_function_or_a_command_missing_anyway_is_not_reported(self) -> None:
+        working = 'python3 () {\n\tcommand python3 "$@"\n}\n'
+        missing_anyway = 'node () {\n\t_missing_helper node "$@"\n}\n'
+
+        self._write_snapshot("snapshot-zsh-1.sh", working + missing_anyway)
+        self.assertEqual(self._check(), [])
+
+    def test_no_snapshot_or_only_empty_ones_are_not_checked(self) -> None:
+        self.assertEqual(self._check(), [])
+        (self._snapshots / "snapshot-zsh-2.sh").write_text("", encoding="utf-8")
+        self.assertEqual(self._check(), [])
+
+    def test_the_newest_snapshot_with_content_is_the_one_checked(self) -> None:
+        self._write_snapshot("snapshot-zsh-old.sh", self.BROKEN_FUNCTION, age=60)
+        self._write_snapshot("snapshot-zsh-new.sh", 'python3 () {\n\tcommand python3 "$@"\n}\n', age=30)
+        (self._snapshots / "snapshot-zsh-empty.sh").write_text("", encoding="utf-8")
+        self.assertEqual(self._check(), [])
+
+    def test_two_snapshots_with_other_names_give_the_same_lines(self) -> None:
+        self._write_snapshot("snapshot-zsh-1111.sh", self.BROKEN_FUNCTION)
+        first = self._check()
+
+        (self._snapshots / "snapshot-zsh-1111.sh").unlink()
+        self._write_snapshot("snapshot-zsh-2222.sh", self.BROKEN_FUNCTION)
+        self.assertEqual(self._check(), first)
+
+    def test_a_startup_file_changed_after_the_snapshot_is_noted(self) -> None:
+        self._write_snapshot("snapshot-zsh-1.sh", self.BROKEN_FUNCTION, age=60)
+        (self._home / ".zshrc").write_text("# fixed\n", encoding="utf-8")
+
+        problems = self._check()
+
+        self.assertEqual(len(problems), 2)
+        self.assertIn("~/.zshrc changed after Claude Code took this snapshot", problems[1])
+
+    def test_a_process_the_snapshot_leaves_gets_no_lock_and_is_ended(self) -> None:
+        record = self._home / "record"
+        body = f"echo \"${{{install.INSTALL_LOCK_VARIABLE}:-none}} ${{{install.AUTO_INSTALL_RUN_VARIABLE}:-none}}\" > '{record}'\n/bin/sleep 30 &\necho $! >> '{record}'\n"
+        environment = {install.INSTALL_LOCK_VARIABLE: "9", install.AUTO_INSTALL_RUN_VARIABLE: "1"}
+
+        self._write_snapshot("snapshot-zsh-1.sh", body + self.BROKEN_FUNCTION)
+        with mock.patch.dict(os.environ, environment):
+            started = time.monotonic()
+            problems = self._check()
+            elapsed = time.monotonic() - started
+        names, process = record.read_text(encoding="utf-8").splitlines()
+
+        self.assertEqual(names, "none none")
+        self.assertEqual(len(problems), 1)
+        self.assertLess(elapsed, 4)
+        self.assertFalse(self._is_running(int(process)))
+
+    def test_a_snapshot_that_runs_too_long_is_not_checked(self) -> None:
+        self._write_snapshot("snapshot-zsh-1.sh", "/bin/sleep 30\n" + self.BROKEN_FUNCTION)
+
+        with mock.patch.object(install, "CLAUDE_SHELL_TIMEOUT_SECONDS", 0.5):
+            started = time.monotonic()
+            problems = self._check()
+        self.assertLess(time.monotonic() - started, 4)
+        self.assertEqual(problems, ["Could not check Claude Code's zsh shell snapshot: it did not finish within 0.5 seconds"])
+
+    def test_a_snapshot_that_ends_the_shell_is_not_checked(self) -> None:
+        self._write_snapshot("snapshot-zsh-1.sh", "exit 0\n" + self.BROKEN_FUNCTION)
+
+        self.assertEqual(self._check(), ["Could not check Claude Code's zsh shell snapshot: it ended the shell before the check finished"])
+
+    def test_a_missing_shell_is_said_and_windows_is_left_out(self) -> None:
+        self._write_snapshot("snapshot-zsh-1.sh", self.BROKEN_FUNCTION)
+
+        missing = self._check(which=lambda command: None)
+        windows = self._check(system_name=install.SYSTEM_WINDOWS)
+
+        self.assertEqual(missing, ["Could not check Claude Code's zsh shell snapshot: `zsh` is not found"])
+        self.assertEqual(windows, [])
+
+    def _check(self, which: Callable[[str], object] = find_any_command, system_name: str = "Darwin") -> list[str]:
+        options = install.Options(apply=False, prune=False, allow_dirty=True, first_merge="", check=True)
+        platform = dataclasses.replace(make_test_platform(self._home), system_name=system_name)
+        installer = install.Installer(platform, options, install.run_command, which)
+
+        return installer._list_claude_shell_problems()
+
+    def _write_snapshot(self, name: str, body: str, age: float = 0) -> None:
+        path = self._snapshots / name
+        modified = time.time() - age
+
+        path.write_text(f"# Snapshot file\nunalias -a 2>/dev/null || true\nexport PATH='{self._commands}'\n{body}", encoding="utf-8")
+        os.utime(path, (modified, modified))
+
+    def _write_command(self, name: str) -> None:
+        path = self._commands / name
+
+        path.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+        path.chmod(0o755)
+
+    def _is_running(self, process: int) -> bool:
+        try:
+            os.kill(process, 0)
+        except ProcessLookupError:
+            return False
+        except PermissionError:
+            return True
+        else:
+            return True
 
 
 class InstallerTest(unittest.TestCase):
@@ -1492,6 +1674,7 @@ class InstallerTest(unittest.TestCase):
                 install.CODEX_HOOKS_SECTION: [],
                 install.LOCAL_ONLY_SECTION: [],
                 install.MISSING_COMMANDS_SECTION: [],
+                install.CLAUDE_SHELL_SECTION: [],
             },
         )
 
@@ -1560,6 +1743,7 @@ class InstallerTest(unittest.TestCase):
                 install.CODEX_HOOKS_SECTION: [],
                 install.LOCAL_ONLY_SECTION: [],
                 install.MISSING_COMMANDS_SECTION: [],
+                install.CLAUDE_SHELL_SECTION: [],
             },
         )
 
@@ -1660,6 +1844,7 @@ class InstallerTest(unittest.TestCase):
                     f"{settings}: hooks Paseo added (1), kept by the install",
                 ],
                 install.MISSING_COMMANDS_SECTION: [],
+                install.CLAUDE_SHELL_SECTION: [],
             },
         )
 
@@ -1691,6 +1876,7 @@ class InstallerTest(unittest.TestCase):
                 install.CODEX_HOOKS_SECTION: [],
                 install.LOCAL_ONLY_SECTION: [],
                 install.MISSING_COMMANDS_SECTION: [],
+                install.CLAUDE_SHELL_SECTION: [],
             },
         )
 
@@ -1759,6 +1945,7 @@ class InstallerTest(unittest.TestCase):
                 install.CODEX_HOOKS_SECTION: [],
                 install.LOCAL_ONLY_SECTION: [],
                 install.MISSING_COMMANDS_SECTION: [],
+                install.CLAUDE_SHELL_SECTION: [],
             },
         )
 
@@ -1935,6 +2122,7 @@ class InstallerTest(unittest.TestCase):
                 install.CODEX_HOOKS_SECTION: [],
                 install.LOCAL_ONLY_SECTION: [],
                 install.MISSING_COMMANDS_SECTION: [],
+                install.CLAUDE_SHELL_SECTION: [],
             },
         )
 
