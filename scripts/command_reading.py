@@ -21,6 +21,7 @@ from shell_command import (
     GH_EXECUTABLES,
     GH_HOST_VARIABLE,
     GH_REPOSITORY_VARIABLE,
+    GIT_EXECUTABLES,
     INSTALLED_PROGRAM_FOLDERS,
     LAST_ARGUMENT_NAME,
     OPTION_END,
@@ -37,6 +38,7 @@ from shell_command import (
     is_gh_help_call,
     list_array_value_texts,
     list_gh_command_readings,
+    list_git_config_changes,
     parse_git_command,
     read_embedded_tool,
     read_set_options,
@@ -332,7 +334,25 @@ _GH_REPOSITORY_MAKERS = frozenset({"clone", "fork", "create"})
 _GIT_REPOSITORY_MAKERS = frozenset({"clone", "init"})
 _GIT_REMOTE_SUBCOMMAND = "remote"
 _GIT_REMOTE_CHANGES = frozenset({"add", "set-url", "rename", "remove", "rm"})
-_GIT_FOLDER_VARIABLES = ("GIT_DIR", "GIT_WORK_TREE")
+_GIT_REPOSITORY_VARIABLES = (
+    "GIT_DIR",
+    "GIT_WORK_TREE",
+    "GIT_COMMON_DIR",
+    "GIT_CONFIG",
+    "GIT_CONFIG_COUNT",
+    "GIT_CONFIG_PARAMETERS",
+    "GIT_CONFIG_GLOBAL",
+    "GIT_CONFIG_SYSTEM",
+    "GIT_CEILING_DIRECTORIES",
+    "HOME",
+    "XDG_CONFIG_HOME",
+)
+_GIT_SUBMODULE_SUBCOMMAND = "submodule"
+_GIT_SUBMODULE_DEFAULT_ACTION = "status"
+_GIT_SUBMODULE_READINGS = frozenset({_GIT_SUBMODULE_DEFAULT_ACTION, "summary"})
+_GIT_FOLDER_NAME = ".git"
+_REPOSITORY_SETTING = re.compile(r"(?:remote|url|include|includeif)(?:\..+)?", re.IGNORECASE)
+_UNPLACED_WRITERS = frozenset({"tar", "bsdtar", "gtar", "unzip", "ditto", "cpio", "pax", "7z", "7za", "7zz"})
 _FOLDER_MERGING_PROGRAM = "ditto"
 _TAR_PROGRAM = "tar"
 _PROGRAM_SEARCH_VARIABLE = "PATH"
@@ -1429,15 +1449,20 @@ def may_trust_gh_help(call: CommandCall, calls: Sequence[CommandCall]) -> bool:
 
 def moves_gh_repository(calls: Sequence[CommandCall]) -> bool:
     """Whether a call of the line may change which repository gh picks for another: `GH_REPO` or `GH_HOST` set in any
-    way the parser records, or `gh repo set-default` (review of the code, 2026-12-17), or a call that makes a
-    repository or changes its remotes, or Git's folder variables, since the guard reads the remotes from the disk
-    before the line runs, when `git clone … /tmp/r && cd /tmp/r` has not made them yet (second review of the code,
-    2026-12-22)."""
+    way the parser records, or `gh repo set-default` (review of the code, 2026-12-17), or a call that may make a
+    repository, change its remotes or the settings Git reads them with, or fill a gh call's folder, since the guard
+    reads the remotes from the disk before the line runs, when `git clone … /tmp/r && cd /tmp/r` has not made them yet
+    (second review of the code, 2026-12-22). Filling covers any write the parser places at a gh call's folder or a
+    folder above it or inside a `.git` folder, and any unpacker or unread code, whose places it cannot list (check of
+    the code, 2026-12-22, after `cp -R …/r /tmp/r && cd /tmp/r && gh pr comment …` passed)."""
+    gh_folders = [call.cwd for call in calls if read_program(call).casefold() in GH_EXECUTABLES]
+
     return any(
         is_variable_change(call, GH_REPOSITORY_VARIABLE)
         or is_variable_change(call, GH_HOST_VARIABLE)
         or changes_gh_default_repository(call)
         or _changes_repositories(call)
+        or _may_fill_folders(call, gh_folders)
         for call in calls
     )
 
@@ -1445,7 +1470,8 @@ def moves_gh_repository(calls: Sequence[CommandCall]) -> bool:
 def _changes_repositories(call: CommandCall) -> bool:
     git_command = parse_git_command(call.argv, call.cwd)
     remote_words = git_command.arguments if git_command is not None else []
-    remote_action = [word for word in remote_words if not word.startswith(OPTION_PREFIX)][:1]
+    action = [word for word in remote_words if not word.startswith(OPTION_PREFIX)][:1]
+    submodule_action = action or [_GIT_SUBMODULE_DEFAULT_ACTION]
     is_gh = read_program(call).casefold() in GH_EXECUTABLES
     makes_with_gh = is_gh and any(
         word == _GH_REPOSITORY_GROUP and following in _GH_REPOSITORY_MAKERS
@@ -1454,12 +1480,67 @@ def _changes_repositories(call: CommandCall) -> bool:
     sets_remote_address = any(map(_REMOTE_ADDRESS_SETTING.match, call.argv[1:]))
     changes_with_git = git_command is not None and (
         git_command.subcommand in _GIT_REPOSITORY_MAKERS
-        or (git_command.subcommand == _GIT_REMOTE_SUBCOMMAND and bool(set(remote_action) & _GIT_REMOTE_CHANGES))
+        or (git_command.subcommand == _GIT_REMOTE_SUBCOMMAND and bool(set(action) & _GIT_REMOTE_CHANGES))
+        or (git_command.subcommand == _GIT_SUBMODULE_SUBCOMMAND and not set(submodule_action) & _GIT_SUBMODULE_READINGS)
+        or (git_command.subcommand == _CONFIG_SUBCOMMAND and _changes_repository_settings(git_command.arguments))
         or sets_remote_address
     )
-    sets_folder = any(is_variable_change(call, name) for name in _GIT_FOLDER_VARIABLES)
+    sets_folder = any(is_variable_change(call, name) for name in _GIT_REPOSITORY_VARIABLES)
 
     return makes_with_gh or changes_with_git or sets_folder
+
+
+def _changes_repository_settings(arguments: list[str]) -> bool:
+    """A `git config` write to a remote, a URL rewrite such as `url.<base>.insteadOf`, which Git applies to every
+    remote address it reports, or an include, or an editor that may write any of them."""
+    return any(
+        change.name is None or _REPOSITORY_SETTING.fullmatch(change.name)
+        for change in list_git_config_changes(arguments)
+    )
+
+
+def _may_fill_folders(call: CommandCall, folders: list[str | None]) -> bool:
+    """Programs that may write where the parser lists no place, such as an archive's members, count in any use, since
+    their places are unknown, and so does code the guard cannot read. Writers the parser does not list at all, as
+    `curl -o` or `git apply`, are outside this check (checklist review, 2026-12-22)."""
+    if read_program(call).casefold() in _UNPLACED_WRITERS or call.runs_unread_code:
+        return True
+    else:
+        places = [
+            None if call.is_dynamic_text(place) else _join_place(call.cwd, place)
+            for place in call.list_changed_files()
+        ]
+
+        return any(_reaches_folder(place, folder) for place in places for folder in folders)
+
+
+def _join_place(cwd: str | None, place: str) -> str | None:
+    """A written place as an absolute path, `~` expanded as the shell does, so it matches a later `cd ~/r`; None when
+    it is relative to a folder known only when the line runs."""
+    expanded = os.path.expanduser(place)
+
+    if cwd is None and not os.path.isabs(expanded):
+        return None
+    else:
+        return os.path.normpath(os.path.join(cwd or os.sep, expanded))
+
+
+def _reaches_folder(place: str | None, folder: str | None) -> bool:
+    """Whether a written place may change the repository Git finds from a folder: an unknown one, one inside a
+    `.git` folder, or the folder itself or one above it, which a copy, move, or link may replace whole. Both are
+    compared without case, since this Mac's disks ignore it, and `place` is already normalized, so only a root `/`
+    ends with a separator."""
+    if place is None or folder is None:
+        return True
+    else:
+        folder_key = os.path.normpath(folder).casefold()
+        place_key = place.casefold()
+
+        return (
+            _GIT_FOLDER_NAME in Path(place_key).parts
+            or folder_key == place_key
+            or folder_key.startswith(place_key.rstrip(os.sep) + os.sep)
+        )
 
 
 def _leaves_line_unchanged(call: CommandCall) -> bool:
@@ -1469,6 +1550,20 @@ def _leaves_line_unchanged(call: CommandCall) -> bool:
     knows_every_word = call.knows_every_word()
 
     return knows_every_word and not sets_variables and not call.list_written_files() and not call.runs_unread_code
+
+
+def may_move_git_subcommand(call: CommandCall) -> bool:
+    """Whether a word before a git call's subcommand, such as the value of `-C`, `-c`, or `--work-tree`, may stand
+    for several words or none, as zsh's `${(s: :)x}` or `$^x` and bash's unquoted `$r` may, so the subcommand
+    stands where the guard cannot tell (check of the code, 2026-12-22, after `git -C "${(z)x}"` with
+    `x='. commit -m m'` passed). The callers refuse it only when no subcommand is written, so a loop such as
+    `for r in a b; do git -C $r push; done` or a glob in `git -c remote.origin.push=refs/heads/*:refs/heads/* push`
+    asks rather than being refused; words after the subcommand do not count."""
+    git_command = parse_git_command(call.argv, call.cwd)
+    end = git_command.subcommand_index if git_command is not None else len(call.argv)
+    is_git = bool(call.argv) and os.path.basename(call.argv[0]) in GIT_EXECUTABLES
+
+    return is_git and any(0 < index < end for index in call.uncounted_words)
 
 
 def is_remote(call: CommandCall) -> bool:

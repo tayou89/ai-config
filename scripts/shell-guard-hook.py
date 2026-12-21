@@ -99,6 +99,7 @@ from command_reading import (
     is_codex_run_start,
     is_remote,
     is_variable_change,
+    may_move_git_subcommand,
     may_trust_gh_help,
     moves_gh_repository,
 )
@@ -333,6 +334,10 @@ CONFIGURED_LINE_PUSH_REASON = (
 MOVED_CONFIG_SUBCOMMAND_REASON = (
     "This git command runs a subcommand Git does not have while the line moves or adds Git settings, so an alias "
     "the guard cannot read could commit or push: {command}{origin}. Write the Git command out."
+)
+MOVED_SUBCOMMAND_REASON = (
+    "A word before this git command's subcommand may stand for several words, which may come before the subcommand "
+    "written and replace it: {command}{origin}. Quote that word so it stays one word."
 )
 HIDDEN_SUBCOMMAND_REASON = (
     "This git command's subcommand, or an option before it, is known only when it runs, so it could commit or push "
@@ -709,6 +714,7 @@ def _judge_calls(command: str, calls: list[CommandCall], session_id: str | None)
         make_git_check("commit", Decision.DENY, functools.partial(find_commit_reasons, git_commands)),
         make_git_check("hidden subcommand", Decision.DENY, functools.partial(find_hidden_subcommand_reasons, calls)),
         make_git_check("unread code", Decision.DENY, functools.partial(find_unread_code_reasons, calls)),
+        make_git_check("moved subcommand", Decision.ASK, functools.partial(find_moved_subcommand_reasons, calls)),
         make_git_check(
             "moved settings",
             Decision.DENY,
@@ -843,7 +849,9 @@ def has_hidden_git_subcommand(call: CommandCall) -> bool:
     """A subcommand known only when the line runs: a word the line does not set, words `xargs` or a wrapper adds
     after a git with no subcommand, or the first word after a program that is itself hidden. That last one counts only
     in the line itself and only when the program's own name is hidden too: a script on disk runs its own arguments,
-    which the hook does not read, and launchers such as Orca's and Paseo's run `"$APP" "$@"` on every call."""
+    which the hook does not read, and launchers such as Orca's and Paseo's run `"$APP" "$@"` on every call. A git with
+    no written subcommand after a word that may stand for several words hides it too, as `git -C "${(z)x}"`
+    does when the value holds `. commit` (check of the code, 2026-12-22)."""
     name = os.path.basename(call.argv[0]) if call.argv else ""
     git_command = parse_git_command(call.argv, call.cwd)
     hides_program = call.dynamic_name and not call.is_from_script_file and not has_written_name(call.argv[0])
@@ -851,8 +859,21 @@ def has_hidden_git_subcommand(call: CommandCall) -> bool:
     is_hidden = git_command is not None and call.is_dynamic_word(git_command.subcommand_index)
     is_appended = name in GIT_EXECUTABLES and git_command is None and call.unknown_arguments
     hides_both = hidden_program is not None and call.is_dynamic_word(hidden_program.subcommand_index)
+    hides_behind_folder = git_command is None and may_move_git_subcommand(call)
 
-    return is_hidden or is_appended or hides_both
+    return is_hidden or is_appended or hides_both or hides_behind_folder
+
+
+def find_moved_subcommand_reasons(calls: list[CommandCall]) -> list[str]:
+    """A git call with a word that may stand for several words before a written subcommand, as in `for r in …; do
+    git -C $r push; done` or `git -C "${(z)x}" status`: the words it brings may come before that subcommand and
+    replace it, so the call asks rather than being read by the subcommand written (check of the code, 2026-12-22).
+    One with no written subcommand is refused as hidden instead."""
+    return [
+        describe_call(MOVED_SUBCOMMAND_REASON, call)
+        for call in calls
+        if may_move_git_subcommand(call) and parse_git_command(call.argv, call.cwd) is not None
+    ]
 
 
 def has_written_name(program: str) -> bool:

@@ -74,6 +74,7 @@ try:
         join_folder,
         list_assigned_names,
         list_operands,
+        may_move_git_subcommand,
         may_trust_gh_help,
         moves_gh_repository,
         names_action,
@@ -3353,7 +3354,11 @@ def _find_git_risk(calls: Sequence[CommandCall]) -> list[Finding]:
     for call in calls:
         git_command = parse_git_command(call.argv, call.cwd)
 
-        if git_command is not None and (_is_risky_git(git_command, call) or _has_risky_git_settings(git_command, call)):
+        is_risky = git_command is not None and (
+            _is_risky_git(git_command, call) or _has_risky_git_settings(git_command, call)
+        )
+
+        if is_risky or may_move_git_subcommand(call):
             findings.append(Finding(Decision.ASK, _GIT_REASON.format(command=_describe(call))))
     return findings
 
