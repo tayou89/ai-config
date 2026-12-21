@@ -80,6 +80,27 @@ PROSE_AFTER_LABELS = (
     "hotpot 123",
 )
 SLOW_TEXT_SECONDS = 1.0
+GLUED_PROSE = (
+    "passwordless login",
+    "password-protected file",
+    "password's strength",
+    "passwords",
+    "tokens",
+    "tokenizer",
+    "token_count",
+    "token200k",
+    "secretary",
+    "토큰수",
+    "토큰수가 200k를 넘으면",
+    "토큰이200k를",
+    "비밀번호변경",
+    "비밀번호4자리",
+    "인증번호6자리",
+    "암호화",
+    "token 2배로",
+    "secret 2배로",
+    "OTP 2번째",
+)
 SECOND_BRAIN_PROSE = (
     "토큰 사용량을 줄인다",
     "토큰을 아끼려면",
@@ -570,6 +591,34 @@ class MaskSecretsTest(unittest.TestCase):
             with self.subTest(text=text):
                 self.assertEqual(self.question_log.mask_secrets(text), expected)
 
+    def test_masks_a_value_glued_to_a_label(self) -> None:
+        """A value written right after its label, or after a quote, is masked when it holds a digit, as the earlier
+        rule did, while words that only start with a label stay."""
+        value = make_fake(10, 14)
+        cases = {
+            "passwordhunter2": f"password{MASK}",
+            "password123": f"password{MASK}",
+            "PASSWORD1234 끝": f"PASSWORD{MASK} 끝",
+            "mypassword2024!": f"mypassword{MASK}",
+            "비밀번호hunter2로 바꿨다": f"비밀번호{MASK}로 바꿨다",
+            "비밀번호사과나무12": f"비밀번호{MASK}",
+            "otp482913": f"otp{MASK}",
+            "accessToken123abc": f"accessToken{MASK}",
+            "mytoken123": f"mytoken{MASK}",
+            "password'hunter2": f"password'{MASK}",
+            f'token"{value}': f'token"{MASK}',
+            f"mytoken {value}": f"mytoken {MASK}",
+            "token hunter2입니다": f"token {MASK}입니다",
+            "otp 482913입니다": f"otp {MASK}입니다",
+        }
+
+        for text, expected in cases.items():
+            with self.subTest(text=text):
+                self.assertEqual(self.question_log.mask_secrets(text), expected)
+        for text in GLUED_PROSE:
+            with self.subTest(text=text):
+                self.assertEqual(self.question_log.mask_secrets(text), text)
+
     def test_still_masks_every_secret_shape(self) -> None:
         texts = (
             "-----BEGIN RSA " + "PRIVATE KEY-----\n" + make_fake(64) + "\n-----END RSA " + "PRIVATE KEY-----",
@@ -652,6 +701,9 @@ class MaskSecretsTest(unittest.TestCase):
             "토큰은 " * 10000,
             "token " * 8000,
             "비밀번호 " + "가" * 40000,
+            "토큰은" * 10000,
+            "비밀번호가" * 8000,
+            "token." * 7000 + "1",
         )
 
         for text in texts:

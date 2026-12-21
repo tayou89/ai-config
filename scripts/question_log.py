@@ -29,7 +29,7 @@ import socket
 import tempfile
 import time
 import uuid
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
@@ -94,9 +94,9 @@ _MASK = "[masked]"
 _STRONG_WORDS = (
     r"password|passwd|passphrase|비밀번호|비번|암호|비밀값|비밀\s?키|접속\s?키|인증\s?번호|인증\s?코드|인증\s?토큰"
 )
-_WEAK_WORDS = (
-    r"pwd|secret|token|api[_ -]?key|access[_ -]?key|client[_ -]?secret|private[_ -]?key|authorization|otp|토큰"
-)
+_SHORT_WORDS = r"pwd|otp"
+_LONG_WEAK_WORDS = r"secret|token|api[_ -]?key|access[_ -]?key|client[_ -]?secret|private[_ -]?key|authorization|토큰"
+_WEAK_WORDS = rf"{_LONG_WEAK_WORDS}|{_SHORT_WORDS}"
 _SECRET_WORDS = rf"{_STRONG_WORDS}|{_WEAK_WORDS}"
 _SECRET_QUESTION = re.compile(rf"(?i)(?:{_SECRET_WORDS})")
 _SECRET_PATTERNS = (
@@ -129,14 +129,22 @@ _LABEL_PARTICLE_PATTERN = re.compile(
     rf"(?P<{_VALUE_GROUP}>[^\s{_QUOTES},]+)"
 )
 _LABEL_SPACE_PATTERN = re.compile(
-    rf"(?:(?<![A-Za-z])|(?<=[a-z0-9])(?=[A-Z]))"
-    rf"(?i:(?P<{_LABEL_GROUP}>(?P<{_WORD_GROUP}>{_SECRET_WORDS})s?(?P<{_VALUE_WORD_GROUP}>[ \t]?값)?"
-    rf"[{_QUOTES}]?(?![A-Za-z])\s+[{_QUOTES}]?)"
-    rf"(?P<{_VALUE_GROUP}>[^\s{_QUOTES},]+))"
+    rf"(?P<{_LABEL_GROUP}>(?P<{_WORD_GROUP}>(?i:{_STRONG_WORDS}|{_LONG_WEAK_WORDS})"
+    rf"|(?:(?<![A-Za-z])|(?<=[a-z0-9])(?=[A-Z]))(?i:{_SHORT_WORDS}))"
+    rf"(?i:s?(?P<{_VALUE_WORD_GROUP}>[ \t]?값)?(?:[{_QUOTES}]?(?![A-Za-z])\s+[{_QUOTES}]?|[{_QUOTES}](?!s(?![A-Za-z0-9])))))"
+    rf"(?P<{_VALUE_GROUP}>[^\s{_QUOTES},]+)"
+)
+_LABEL_GLUED_PATTERN = re.compile(
+    rf"(?i)(?P<{_LABEL_GROUP}>(?P<{_WORD_GROUP}>{_SECRET_WORDS})(?P<{_VALUE_WORD_GROUP}>값)?)(?!(?:{_KOREAN_PARTICLES}))"
+    rf"(?P<{_VALUE_GROUP}>[^\s{_QUOTES},:=]+)(?![^\s{_QUOTES},:=])(?!\s*[:=])"
 )
 _STRONG_LABEL = re.compile(rf"(?i)(?:{_STRONG_WORDS})")
 _KOREAN_TEXT = re.compile(r"[가-힣ㄱ-ㅎㅏ-ㅣ]")
 _DIGIT = re.compile(r"\d")
+_LATIN_LETTER = re.compile(r"[A-Za-z]")
+_KOREAN_TAIL = re.compile(r"(?<=[^가-힣ㄱ-ㅎㅏ-ㅣ])[가-힣ㄱ-ㅎㅏ-ㅣ]+$")
+_BARE_NUMBER_SECRET_MIN_LENGTH = 6
+_LONGEST_PROSE_VALUE = 128
 _KOREAN_COUNTER_VALUE = re.compile(
     r"\d+(?:[.~-]\d+)?(?:번|단계|자리|자|개|회|분|초|시간|일|주|개월|달|년|차|종류|가지)"
 )
@@ -206,27 +214,34 @@ def mask_secrets(text: str) -> str:
     for pattern in _SECRET_PATTERNS:
         masked = pattern.sub(_MASK, masked)
     masked = _LABEL_ASSIGNMENT_PATTERN.sub(_mask_label_value, masked)
-    masked = _mask_prose_values(_LABEL_PARTICLE_PATTERN, masked)
-    return _mask_prose_values(_LABEL_SPACE_PATTERN, masked)
+    masked = _mask_prose_values(_LABEL_PARTICLE_PATTERN, masked, _find_value_suffix, _LABEL_GROUP)
+    masked = _mask_prose_values(_LABEL_SPACE_PATTERN, masked, _find_value_suffix, _LABEL_GROUP)
+    return _mask_prose_values(_LABEL_GLUED_PATTERN, masked, _find_glued_suffix, _VALUE_GROUP)
 
 
 def _mask_label_value(found: re.Match[str]) -> str:
     return found.group(_LABEL_GROUP) + _MASK
 
 
-def _mask_prose_values(pattern: re.Pattern[str], text: str) -> str:
-    """A label whose next word is prose moves the search only past the label, so a label right after it (token
-    password X, 토큰은 비밀번호가 X) is still read, where a plain substitution would skip it."""
+def _mask_prose_values(
+    pattern: re.Pattern[str],
+    text: str,
+    find_suffix: Callable[[re.Match[str]], str | None],
+    resume_group: str,
+) -> str:
+    """When the word after a label is prose, the search goes on from the end of `resume_group`: past the label alone
+    for spaced and particle values, so a label right after it (token password X, 토큰은 비밀번호가 X) is still read,
+    and past the glued word for glued values, whose later labels lie inside that word."""
     pieces: list[str] = []
     cursor = 0
     found = pattern.search(text, cursor)
 
     while found is not None:
-        suffix = _find_value_suffix(found)
+        suffix = find_suffix(found)
 
         if suffix is None:
-            pieces.append(text[cursor : found.end(_LABEL_GROUP)])
-            cursor = found.end(_LABEL_GROUP)
+            pieces.append(text[cursor : found.end(resume_group)])
+            cursor = found.end(resume_group)
         else:
             pieces.extend((text[cursor : found.start()], found.group(_LABEL_GROUP), _MASK, suffix))
             cursor = found.end()
@@ -236,28 +251,74 @@ def _mask_prose_values(pattern: re.Pattern[str], text: str) -> str:
 
 
 def _find_value_suffix(found: re.Match[str]) -> str | None:
-    """The particle to keep after the masked value (hunter2로 keeps 로), or None when the word after the label is
-    prose. Letter-only values under 16 characters after a weaker label and Korean words without a digit stay, so names
-    (Claude, GitHub) and verbs (바꾸면) survive; a password written that way is not masked."""
+    """The text to keep after the masked value, or None when the word after the label is prose. Letter-only values
+    under 16 characters after a weaker label and Korean words without a digit stay, so names (Claude, GitHub) and verbs
+    (바꾸면) survive; a password written that way is not masked."""
+    return _find_secret_suffix(found, _is_secret_value)
+
+
+def _find_glued_suffix(found: re.Match[str]) -> str | None:
+    """A word glued to a label (password123, 비밀번호hunter2로) is masked only when it holds a digit or a secret's
+    shape, since glued letters are mostly the rest of a word (passwordless, tokens, 토큰수)."""
+    return _find_secret_suffix(found, _is_glued_secret)
+
+
+def _find_secret_suffix(found: re.Match[str], is_secret: Callable[[str, bool], bool]) -> str | None:
+    """Mask the word after the label whole when it is a secret, keeping its particle (hunter2로 keeps 로); otherwise
+    mask only a Latin head before Korean ending text (hunter2입니다 keeps 입니다), unless the head is a short number
+    with a Korean unit (2배로, 3번째). A word longer than any prose word is masked whole, which also keeps a long
+    run of labels (토큰은토큰은…) from being read again from each label."""
     raw_value = found.group(_VALUE_GROUP)
+    stem, suffix, core = _split_value(raw_value)
+    is_strong = _STRONG_LABEL.fullmatch(found.group(_WORD_GROUP)) is not None
+
+    if len(raw_value) > _LONGEST_PROSE_VALUE:
+        return ""
+    elif _is_plain_mention(raw_value, stem, core) or _is_token_count(found, core, bool(suffix)):
+        return None
+    elif is_secret(core, is_strong):
+        return suffix
+    else:
+        return _find_korean_tail_suffix(found, stem, suffix, is_secret, is_strong)
+
+
+def _find_korean_tail_suffix(
+    found: re.Match[str], stem: str, suffix: str, is_secret: Callable[[str, bool], bool], is_strong: bool
+) -> str | None:
+    tail = _KOREAN_TAIL.search(stem)
+
+    if tail is None:
+        return None
+    head = stem[: tail.start()].lstrip(_LEADING_PUNCTUATION).rstrip(_TRAILING_PUNCTUATION)
+    is_secret_head = (
+        any(character.isalnum() for character in head)
+        and (_LATIN_LETTER.search(head) is not None or len(head) >= _BARE_NUMBER_SECRET_MIN_LENGTH)
+        and is_secret(head, is_strong)
+        and not _is_token_count(found, head, True)
+    )
+
+    if is_secret_head:
+        return stem[tail.start() :] + suffix
+    else:
+        return None
+
+
+def _split_value(raw_value: str) -> tuple[str, str, str]:
+    """The value without its particle, the particle, and the value without surrounding punctuation."""
     ending = _PARTICLE_ENDING.search(raw_value)
     split = ending.start() if ending is not None and ending.start() > 0 else len(raw_value)
     stem = raw_value[:split]
-    core = stem.lstrip(_LEADING_PUNCTUATION).rstrip(_TRAILING_PUNCTUATION)
-    is_strong = _STRONG_LABEL.fullmatch(found.group(_WORD_GROUP)) is not None
-    is_secret = (
-        stem != _MASK
-        and _MARKDOWN_LINK_VALUE.fullmatch(raw_value) is None
-        and any(character.isalnum() for character in core)
-        and _KOREAN_COUNTER_VALUE.fullmatch(core) is None
-        and _is_secret_value(core, is_strong)
-        and not _is_token_count(found, core, split < len(raw_value))
-    )
 
-    if is_secret:
-        return raw_value[split:]
-    else:
-        return None
+    return stem, raw_value[split:], stem.lstrip(_LEADING_PUNCTUATION).rstrip(_TRAILING_PUNCTUATION)
+
+
+def _is_plain_mention(raw_value: str, stem: str, core: str) -> bool:
+    return (
+        stem == _MASK
+        or _MARKDOWN_LINK_VALUE.fullmatch(raw_value) is not None
+        or not any(character.isalnum() for character in core)
+        or _KOREAN_COUNTER_VALUE.fullmatch(core) is not None
+    )
 
 
 def _is_secret_value(core: str, is_strong: bool) -> bool:
@@ -269,6 +330,12 @@ def _is_secret_value(core: str, is_strong: bool) -> bool:
             or any(character.isdigit() or not character.isalnum() for character in core)
             or len(core) >= _SPACED_VALUE_MIN_LENGTH
         )
+
+
+def _is_glued_secret(core: str, is_strong: bool) -> bool:
+    has_secret_mark = _DIGIT.search(core) is not None or any(pattern.search(core) for pattern in _SECRET_PATTERNS)
+
+    return has_secret_mark and (is_strong or _KOREAN_TEXT.search(core) is None)
 
 
 def _is_token_count(found: re.Match[str], core: str, has_particle: bool) -> bool:
