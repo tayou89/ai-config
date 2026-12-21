@@ -82,6 +82,53 @@ class RestingProcessTest(unittest.TestCase):
         self.assertEqual(table.list_busy([20, 21, 30, 31]), {20, 21, 30, 31})
         self.assertEqual(table.list_busy([40, 41, 42]), {40, 41})
 
+    def test_claude_codes_file_monitor_with_settings_before_its_command_rests(self) -> None:
+        """Claude Code 2.1.351 starts Git's file monitor with dozens of `-c` settings, one holding spaces, inside a
+        shell that ends it with its parent; the pattern that wanted `fsmonitor--daemon` right after `git` matched none
+        of them (2026-12-17), while a command that only names the monitor in a message stays busy."""
+        settings = '-c protocol.ext.allow=never -c core.alternateRefsCommand=f() { git --git-dir="$1" for-each-ref; }; f -c core.fsmonitor= -c core.quotePath=false'
+        monitor = f"/Library/Developer/CommandLineTools/usr/bin/git {settings} fsmonitor--daemon run"
+        wrapper = f'/bin/sh -c exec 3<&0; "$@" & watcher=$!; (read -r _ <&3; kill 0) & stopper=$!; wait $watcher; kill $stopper sh /usr/bin/git {settings} fsmonitor--daemon run'
+        parents = {10: 1, 11: 10, 12: 10, 20: 1}
+        programs = {10: "/bin/sh", 11: "/Library/Developer/CommandLineTools/usr/bin/git", 12: "sh", 20: "/usr/bin/git"}
+        commands = {10: wrapper, 11: monitor, 12: wrapper, 20: "git commit -m fsmonitor--daemon run now"}
+        table = integration_commands.ProcessTable(parents, programs, commands)
+
+        self.assertEqual(table.list_busy([10, 11, 12]), set())
+        self.assertEqual(table.list_busy([20]), {20})
+
+    def test_only_gits_own_options_stand_before_a_resting_file_monitor(self) -> None:
+        """The monitor's command follows Git's own options and ends with its own, a count given after a space
+        included; a Git command whose message ends in the monitor's words is at work (review, 2026-12-21)."""
+        cases = {
+            "/usr/bin/git fsmonitor--daemon run --ipc-threads 8": set(),
+            "/usr/bin/git -c core.fsmonitor= fsmonitor--daemon run --detach": set(),
+            "/usr/bin/git commit -m fix fsmonitor--daemon run": {10},
+            "/usr/bin/git log fsmonitor--daemon run": {10},
+            "/usr/bin/git --git-dir=/x commit -m foo fsmonitor--daemon run": {10},
+            "/usr/bin/git -C /x commit -m note git fsmonitor--daemon run": {10},
+        }
+
+        for command, expected in cases.items():
+            with self.subTest(command=command):
+                table = integration_commands.ProcessTable({10: 1}, {10: "/usr/bin/git"}, {10: command})
+
+                self.assertEqual(table.list_busy([10]), expected)
+        named_python = integration_commands.ProcessTable({10: 1}, {10: "python3"}, {10: "git fsmonitor--daemon run"})
+
+        self.assertEqual(named_python.list_busy([10]), {10})
+
+    def test_a_shell_rests_only_when_all_under_it_rests_or_is_named_resting(self) -> None:
+        """Processes the caller names as resting count as helpers do, so a shell above them rests, while a program
+        other than a shell above them still works (review, 2026-12-21: a runner above a finished child was skipped)."""
+        parents = {10: 1, 11: 10, 20: 1, 21: 20}
+        programs = {10: "-zsh", 11: "claude", 20: "python3", 21: "claude"}
+        table = integration_commands.ProcessTable(parents, programs, {})
+
+        self.assertEqual(table.list_busy([10, 11], resting=[11]), set())
+        self.assertEqual(table.list_busy([20, 21], resting=[21]), {20})
+        self.assertEqual(table.list_busy([10, 11]), {10, 11})
+
     def test_a_terminal_whose_seen_processes_are_only_helpers_has_a_program_besides(self) -> None:
         """macOS hides an Apple-signed shell's terminal handle from `ps -E` but shows gitstatusd's, so helpers seen
         alone stand for a shell that cannot be seen (review, 2026-12-14)."""

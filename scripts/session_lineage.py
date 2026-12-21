@@ -40,6 +40,7 @@ from pathlib import Path
 from typing import Any
 
 from integration_commands import is_linux, list_processes_naming
+from question_log import is_human_text
 
 CLAUDE_SESSION_ID_PATTERN = re.compile(r"[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}", re.IGNORECASE)
 HOST_SESSION_VARIABLE = "CLAUDE_CODE_HOST_SESSION_ID"
@@ -102,6 +103,9 @@ _RUNNING_FILE_SUFFIX = ".json"
 _PID_KEY = "pid"
 _PROCESS_START_KEY = "procStart"
 _STATUS_KEY = "status"
+_WORKING_STATUSES = frozenset({"busy", "waiting", "shell"})
+_COMPACT_SUMMARY_KEY = "isCompactSummary"
+_USER_MARK = b'"user"'
 _PROC_STAT_PATH = "/proc/{pid}/stat"
 _PROC_STAT_END = ")"
 _PROC_STAT_START_FIELD = 19
@@ -147,16 +151,23 @@ class CallOutcome:
 
 @dataclass(frozen=True)
 class RunningSession:
-    """A Claude Code process running a conversation now: its process id and its status, such as "idle" between turns,
-    "busy" during one, and "waiting" or "shell" at other times (files read 2026-12-07)."""
+    """A Claude Code process running a conversation now: its process id, its status, such as "idle" between turns,
+    "busy" during one, and "waiting" or "shell" at other times (files read 2026-12-07), and the conversation's id."""
 
     pid: int
     status: str
+    session_id: str
 
     @property
     def is_idle(self) -> bool:
         """Between turns, waiting for its next message."""
         return self.status == _IDLE_STATUS
+
+    @property
+    def is_working(self) -> bool:
+        """In a turn, at a permission dialog, or running a command the user typed; a status this does not know is
+        neither this nor idle (review, 2026-12-21)."""
+        return self.status in _WORKING_STATUSES
 
 
 class LineageSource(str, Enum):
@@ -241,6 +252,22 @@ def find_running_session(session_id: str) -> RunningSession | None:
         return next((session for session in sessions if session is not None), None)
 
 
+def find_process_session(pid: int) -> RunningSession | None:
+    """The conversation the Claude Code process with this id runs now, from the running-session file named after it,
+    or None when the process keeps no such file, as a program other than Claude Code does, or when the file is left
+    from an ended process or names another. Raises OSError as find_running_session does for a file that cannot be
+    read while its process runs or that was written where process ids differ from here."""
+    path = _get_config_directory() / _RUNNING_SESSIONS_FOLDER / f"{pid}{_RUNNING_FILE_SUFFIX}"
+    row = _read_running_file(path)
+    session_id = row.get(_SESSION_ID_KEY) if row is not None else None
+    is_named = isinstance(session_id, str) and bool(session_id)
+
+    if row is not None and type(row[_PID_KEY]) is int and row[_PID_KEY] == pid and is_named:
+        return _prove_running(row)
+    else:
+        return None
+
+
 def _is_same_session(recorded: object, session_id: str) -> bool:
     """Claude Code checks a session id in any case (`/…/i`, binary read 2026-12-07), and a file system that ignores
     case, as the Mac's does, finds the same transcript for it (review, 2026-12-08)."""
@@ -257,6 +284,22 @@ def list_session_processes(session_id: str) -> list[int]:
     pattern = re.compile(rf"{start}{re.escape(session_id)}(?![{_SESSION_WORD_EDGE}])", re.IGNORECASE)
 
     return list_processes_naming(pattern)
+
+
+def has_user_words(transcript_path: str) -> bool:
+    """Whether the user wrote in this conversation: a message typed, pasted, or picked from a suggestion, or a turn
+    they stopped, as opposed to a started brief, another program's notice, a summary, or a tool's result, told apart
+    as the question log tells the user's words (question_log.is_human_text, PR #179). Raises OSError when the
+    transcript cannot be read."""
+    with open(transcript_path, "rb") as stream:
+        entries = (_read_json_line(line) for line in stream if _USER_MARK in line)
+        prompts = (entry for entry in entries if _is_prompt_entry(entry) and not _is_summary_or_result(entry))
+
+        return any(is_human_text(_read_message_text(entry)) for entry in prompts)
+
+
+def _is_summary_or_result(entry: dict[str, Any]) -> bool:
+    return entry.get(_COMPACT_SUMMARY_KEY) is True or bool(_list_result_parts(entry))
 
 
 def find_session_transcript(session_id: str) -> str | None:
@@ -686,7 +729,7 @@ def _prove_running(row: dict[str, Any]) -> RunningSession | None:
     if domain is not None and domain != _read_pid_domain():
         raise OSError(f"process {pid} recorded the conversation where process ids differ from this computer's")
     elif _is_process_running(pid) and _is_recorded_start(pid, row.get(_PROCESS_START_KEY)):
-        return RunningSession(pid, status if isinstance(status, str) else "")
+        return RunningSession(pid, status if isinstance(status, str) else "", str(row.get(_SESSION_ID_KEY, "")))
     else:
         return None
 

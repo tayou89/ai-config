@@ -128,6 +128,7 @@ from orca_calls import (
     OrcaTerminal,
     find_launch_folder,
     find_reopened_session,
+    has_unread_messages,
     is_orca_call,
     list_path_words,
     list_stopped_terminals,
@@ -137,13 +138,16 @@ from orca_calls import (
     writes_no_folder,
 )
 from path_listing import list_matching_paths
+from project_rules import list_role_titles
 from remote_hosts import SSH_PROGRAM, is_other_computer
 from session_lineage import (
     CLI_SESSION_VARIABLE,
     HOST_SESSION_VARIABLE,
     RunningSession,
+    find_process_session,
     find_running_session,
     find_session_transcript,
+    has_user_words,
     list_session_processes,
     read_brief_mark,
 )
@@ -294,6 +298,36 @@ _STOP_BUSY_QUESTION = (
     "이 명령은 터미널을 닫아, 그 안에서 돌고 있는 것을 멈춥니다: {terminals}\n"
     "개발 서버나 다른 세션이 돌고 있을 수 있어 여쭙니다. 사용자가 쓰는 앱이나 세션을 멈출지는 사용자만 정할 수 있습니다. "
     "승인하시면 닫히고, 다시 쓰려면 그 터미널을 새로 열어야 합니다. 거절하시면 이 명령은 실행되지 않습니다.\n하려던 일: {what}"
+)
+_STOP_WORKING_REASON = (
+    "A Claude Code session in the terminals this command would close is in the middle of a turn, waiting for a "
+    "script's result or a dialog, so closing now would stop its work half done: {terminals} ({what}). Close it once "
+    "its turn has ended and it waits for its next message; if it stays stuck, tell the user which tab it is."
+)
+# Claude Code keeps the computer awake during its work with `caffeinate -i -t <seconds>`, started as its own child
+# (2.1.351, seen under Claude Code processes between turns on the Mac, 2026-12-21).
+_CLAUDE_SLEEP_GUARD_PATTERN = re.compile(r"^(?:\S*/)?caffeinate -i -t \d+$")
+_CLAUDE_SETTINGS_FILE = ".claude.json"
+_PROJECTS_KEY = "projects"
+_MCP_SERVERS_KEY = "mcpServers"
+_LSP_SERVERS_KEY = "lspServers"
+_PLUGINS_FOLDER = "plugins"
+_INSTALLED_PLUGINS_FILE = "installed_plugins.json"
+_PLUGINS_KEY = "plugins"
+_INSTALL_PATH_KEY = "installPath"
+_PLUGIN_MANIFEST_PATH = Path(".claude-plugin") / "plugin.json"
+_PLUGIN_MCP_FILE = ".mcp.json"
+_PLUGIN_LSP_FILE = ".lsp.json"
+_SERVER_COMMAND_KEY = "command"
+_SERVER_ARGUMENTS_KEY = "args"
+_PLUGIN_ROOT_VARIABLE = "${CLAUDE_PLUGIN_ROOT}"
+_VARIABLE_MARK = "${"
+# Programs that run the server they are given rather than being one (review, 2026-12-21).
+_SERVER_LAUNCHERS = frozenset(
+    {
+        "bash", "bun", "bunx", "deno", "node", "npm", "npx", "pnpm",
+        "python", "python3", "sh", "tsx", "uv", "uvx", "yarn",
+    },
 )
 _NO_OPERATION_PROGRAM = "true"
 _ORCA_ROUTING_QUESTION = (
@@ -719,9 +753,9 @@ def _judge_terminal_stops(call: CommandCall, identity: _IdentityReader) -> _Verd
     """Closing or stopping terminals writes no file but ends what runs in them, so the user is asked when Orca lists a
     terminal the call would end, other than the caller's own terminal and those in its own task worktree, in which a
     process is at work besides idle shells, or whose processes cannot be seen; the user is asked too when the
-    terminals or processes cannot be listed (reviews, 2026-12-07). Orca's list covers a terminal named by
-    its handle and every workspace selector, which the folder's owner record did not, and sees the dev servers and
-    shells that no owner record names."""
+    terminals or processes cannot be listed (reviews, 2026-12-07); a terminal whose Claude Code session is in the
+    middle of a turn is not closed. Orca's list covers a terminal named by its handle and every workspace selector,
+    which the folder's owner record did not, and sees the dev servers and shells that no owner record names."""
     if stops_terminals(call):
         return _ask_terminal_stops(call, identity)
     else:
@@ -732,13 +766,26 @@ def _ask_terminal_stops(call: CommandCall, identity: _IdentityReader) -> _Verdic
     what = _describe_call(call)
 
     try:
-        busy = _list_busy_terminals(call, identity)
-    except (OrcaLookupError, CommandError) as error:
+        work = _read_terminal_work(call, identity)
+    except (OrcaLookupError, CommandError, OSError) as error:
         return _Verdict([], [_STOP_UNKNOWN_QUESTION.format(what=what, error=error)], [])
     else:
-        questions = [_STOP_BUSY_QUESTION.format(what=what, terminals=_describe_terminals(busy))] if busy else []
+        return _judge_terminal_work(work, what)
 
-        return _Verdict([], questions, [])
+
+def _judge_terminal_work(work: _TerminalWork, what: str) -> _Verdict:
+    """A terminal whose Claude Code session is known to be in the middle of a turn is not closed, in the caller's own
+    task worktree too, since the same dialog for every close let one be approved half done (2026-12-17 11:44: a tab
+    holding a lock and unsaved changes was closed); the others are asked about when something in them would stop."""
+    working = [terminal for terminal in work.terminals if work.is_mid_turn(terminal)]
+    busy = [terminal for terminal in work.judged if work.is_busy(terminal)]
+
+    if working:
+        return _Verdict([_STOP_WORKING_REASON.format(terminals=_describe_terminals(working), what=what)], [], [])
+    elif busy:
+        return _Verdict([], [_STOP_BUSY_QUESTION.format(what=what, terminals=_describe_terminals(busy))], [])
+    else:
+        return _NO_VERDICT
 
 
 def _judge_reopenings(call: CommandCall) -> _Verdict:
@@ -788,53 +835,64 @@ def _judge_running_conversation(
 
 @dataclass(frozen=True)
 class _TerminalWork:
-    """What runs where, read once for the terminals a call would close: the processes in each terminal and those of
-    the caller's children waiting between turns, which do not count. Closing a terminal ends only the processes under
-    its shell, since Orca's terminal host lists the shell's descendants from the process table, signals them, and then
-    kills the shell (orcad 0.1.0 `tl`, `Pu`, and `ai`, read 2026-12-14), and the hangup of its closed pty reaches only
-    programs attached to that terminal, so a program another terminal or no terminal runs in its folder keeps running
-    and does not count (2026-12-14: closing tabs whose session had ended asked twice, and each dialog stopped a master
-    for two hours, because the folder's dev server and four other sessions worked in that folder)."""
+    """What runs where, read once for the terminals a call would close: those judged, outside the caller's own task
+    worktree, the processes in each terminal, the Claude Code sessions among them, and the processes that do not count,
+    those of the caller's finished children. Closing a terminal ends only the processes under its shell, since Orca's
+    terminal host lists the shell's descendants from the process table, signals them, and then kills the shell (orcad
+    0.1.0 `tl`, `Pu`, and `ai`, read 2026-12-14), and the hangup of its closed pty reaches only programs attached to
+    that terminal, so a program another terminal or no terminal runs in its folder keeps running and does not count
+    (2026-12-14: closing tabs whose session had ended asked twice, and each dialog stopped a master for two hours,
+    because the folder's dev server and four other sessions worked in that folder)."""
 
+    terminals: list[OrcaTerminal]
+    judged: list[OrcaTerminal]
     processes: ProcessTable
     in_terminals: dict[str, set[int]]
+    sessions: dict[int, RunningSession]
     waiting: set[int]
 
     def is_busy(self, terminal: OrcaTerminal) -> bool:
         """A terminal on another computer, one in no known folder, and one Orca holds a process for while no process
         but a resident helper holds its handle, as when Orca gave the terminal a new handle or macOS hides its shell's,
-        cannot be seen, so they count as busy."""
+        cannot be seen, so they count as busy. A shell above a finished child rests only when everything under it
+        rests, so a program such as an editor or a runner that started the child still counts (review, 2026-12-21)."""
         inside = self.in_terminals.get(terminal.handle, set())
         is_hidden = terminal.is_connected and not self.processes.has_non_helper(inside)
         is_unseen = terminal.is_remote or terminal.folder is None or is_hidden
 
-        return is_unseen or bool(self.processes.list_busy(inside) - self.waiting)
+        return is_unseen or bool(self.processes.list_busy(inside, self.waiting))
+
+    def is_mid_turn(self, terminal: OrcaTerminal) -> bool:
+        """Whether a Claude Code session in the terminal is known to be at work: in a turn, which includes waiting for a
+        script's result, or waiting for a permission dialog (status files read 2026-12-17). A status this does not know,
+        as a later Claude Code may write, is neither at work nor between turns, so closing asks (review, 2026-12-21)."""
+        inside = self.in_terminals.get(terminal.handle, set())
+
+        return any(self.sessions[pid].is_working for pid in inside if pid in self.sessions)
 
 
-def _list_busy_terminals(call: CommandCall, identity: _IdentityReader) -> list[OrcaTerminal]:
-    """The listed terminals outside the caller's own task worktree whose closing would stop something: a process at
-    work besides idle shells among those holding the terminal's handle and those under them, wherever they work
-    (review, 2026-12-07: a program outside the folder was missed). A session the
-    caller started, as the first line of its brief names its starter, that waits for its next message is the
-    caller's to close: its Claude Code process and those above it, such as its shell, do not count, but programs it
-    started still do, such as a dev server or a test run it left in the background (review, 2026-12-07). The
+def _read_terminal_work(call: CommandCall, identity: _IdentityReader) -> _TerminalWork:
+    """The listed terminals with what runs in each: the processes holding the terminal's handle and those under them,
+    wherever they work (review, 2026-12-07: a program outside the folder was missed), and the Claude Code sessions
+    among them, found by their own running-session files rather than by the folder's owner record, which a tab in the
+    original checkout or a role folder lacks (2026-12-17: 13 of 17 dialogs on the Mac closed such finished tabs). The
     terminals' holders are read before the process table, so that one starting between the readings is still in the
     table (review, 2026-12-08)."""
     terminals = list_stopped_terminals(call)
     current = _require_identity(identity)
     folders = {terminal.folder for terminal in terminals if terminal.folder is not None}
-    accesses = {folder: _list_folder_accesses(folder, current) for folder in folders}
-    own = {folder for folder, found in accesses.items() if _is_own_folder(found)}
+    own = {folder for folder in folders if _is_own_folder(_list_folder_accesses(folder, current))}
     judged = [terminal for terminal in terminals if terminal.folder not in own]
-    holders = list_terminal_holders([terminal.handle for terminal in judged])
+    holders = list_terminal_holders([terminal.handle for terminal in terminals])
     processes = read_process_table()
-    work = _TerminalWork(
-        processes,
-        {handle: processes.list_tree(found) for handle, found in holders.items()},
-        {pid for found in accesses.values() for pid in _list_waiting_children(found, current, processes)},
-    )
+    in_terminals = {handle: processes.list_tree(found) for handle, found in holders.items()}
+    sessions = _find_terminal_sessions({pid for inside in in_terminals.values() for pid in inside})
+    callers = {name for name in (current.cli_session, current.app_session) if name}
+    children = _list_finished_children(judged, in_terminals, sessions, callers)
+    servers = _read_registered_servers() if children else ()
+    waiting = {pid for child in children for pid in _list_waiting_processes(child.pid, processes, servers)}
 
-    return [terminal for terminal in judged if work.is_busy(terminal)]
+    return _TerminalWork(terminals, judged, processes, in_terminals, sessions, waiting)
 
 
 def _list_folder_accesses(folder: Path, current: SessionIdentity) -> list[FolderAccess]:
@@ -845,33 +903,185 @@ def _is_own_folder(accesses: list[FolderAccess]) -> bool:
     return bool(accesses) and all(access.kind == AccessKind.OWN for access in accesses)
 
 
-def _list_waiting_children(
-    accesses: list[FolderAccess], current: SessionIdentity, processes: ProcessTable
-) -> list[int]:
-    """The Claude Code process of each session owning the folder that the caller started and that runs now between
-    turns, with the processes above it (review, 2026-12-07: a child in the middle of a turn was closed without a
-    question); a session whose state cannot be read counts as at work."""
-    sessions = [access.owner.owner.cli_session for access in accesses if access.owner is not None]
-    callers = {name for name in (current.cli_session, current.app_session) if name}
-    started = [session for session in sessions if session and _is_started_by(session, callers)]
-    waiting = [running for running in map(_find_waiting_session, started) if running is not None]
+def _find_terminal_sessions(pids: set[int]) -> dict[int, RunningSession]:
+    """The Claude Code sessions among these processes. Raises OSError when one's state cannot be read."""
+    found = {pid: find_process_session(pid) for pid in pids}
 
-    return [pid for running in waiting for pid in processes.list_ancestors(running.pid)]
+    return {pid: session for pid, session in found.items() if session is not None}
 
 
-def _is_started_by(session: str, callers: set[str]) -> bool:
-    mark = read_brief_mark(find_session_transcript(session))
+def _list_finished_children(
+    terminals: list[OrcaTerminal],
+    in_terminals: dict[str, set[int]],
+    sessions: dict[int, RunningSession],
+    callers: set[str],
+) -> list[RunningSession]:
+    """The caller's task tabs whose Claude Code session has finished its turn and has no message waiting for it, outside
+    the project's role tabs, which the user works with directly: the conditions the user approved (dialog survey,
+    2026-12-17, "사용자께 여쭐 문장": "그 뒤 새 메시지나 기다리는 일이 없습니다", "역할 탭과 마스터 탭 … 은 지금처럼
+    여쭙니다"). Raises OrcaLookupError when Orca cannot tell whether a message waits."""
+    found = [
+        (terminal, sessions[pid])
+        for terminal in terminals
+        if not _is_role_tab(terminal)
+        for pid in sorted(in_terminals.get(terminal.handle, set()))
+        if pid in sessions and sessions[pid].is_idle
+    ]
+    children = [(terminal, session) for terminal, session in found if _is_closable_child(session, callers)]
 
-    return mark is not None and mark.starter_id in callers
+    return [session for terminal, session in children if not has_unread_messages(terminal.handle)]
 
 
-def _find_waiting_session(session: str) -> RunningSession | None:
-    try:
-        running = find_running_session(session)
-    except OSError:
-        return None
+def _is_role_tab(terminal: OrcaTerminal) -> bool:
+    titles = list_role_titles(terminal.folder) if terminal.folder is not None else set()
+
+    return terminal.title.strip() in titles
+
+
+def _is_closable_child(session: RunningSession, callers: set[str]) -> bool:
+    """A session whose brief's first line names the caller as its starter, other than one started to lead on its own,
+    such as a new master, and in which the user never wrote, is the caller's to close (user decision, 2026-12-18:
+    "예 해주고 어떤 작업을 마쳤는지는 간략하게라도 마스터가 알고 있든지 기록해뒀으면 좋겠는데 가능한가?", to the
+    question that listed "사용자가 그 탭에 직접 말을 건 적이 없습니다"). Raises OSError when the conversation cannot be
+    read."""
+    transcript = find_session_transcript(session.session_id)
+    mark = read_brief_mark(transcript)
+    is_started_task = mark is not None and not mark.is_top_level and mark.starter_id in callers
+
+    return is_started_task and transcript is not None and not has_user_words(transcript)
+
+
+def _list_waiting_processes(pid: int, processes: ProcessTable, servers: tuple[tuple[str, ...], ...]) -> set[int]:
+    """The Claude Code process of a finished child and the helpers Claude Code itself keeps beside it, which hold no
+    work of the child's. Programs the child started through its shell tool, such as a dev server or a test run left in
+    the background, still count, as do helpers nothing here recognizes: the shell tool's own shell is a child of the
+    Claude Code process too, so a shell is never taken for a helper whatever its command names (review, 2026-12-21);
+    Git's monitor wrapper, a shell, rests on its own once the monitor under it does."""
+    children = [child for child, parent in processes.parents.items() if parent == pid and not processes.is_shell(child)]
+    helpers = [child for child in children if _is_claude_helper(processes.commands.get(child, ""), servers)]
+
+    return {pid, *processes.list_tree(helpers)}
+
+
+def _is_claude_helper(command: str, servers: tuple[tuple[str, ...], ...]) -> bool:
+    """A program Claude Code starts itself beside a session, read from its command line: its sleep guard, or a
+    connection or language server registered in Claude Code's settings or an installed plugin. Claude Code 2.1.351
+    starts them as its own children (Mac, 2026-12-17), so a program the session's shell tool starts, under a shell, is
+    never taken for one."""
+    return bool(_CLAUDE_SLEEP_GUARD_PATTERN.match(command)) or any(
+        _has_every_word(command, words) for words in servers
+    )
+
+
+def _has_every_word(command: str, words: tuple[str, ...]) -> bool:
+    """Whether each word stands whole in the command line, or as the last part of a path, as `npx` shows its package
+    after renaming itself `npm exec`, and `node` shows a server's path."""
+    return all(re.search(rf"(?:^|[\s/]){re.escape(word)}(?:\s|$)", command) for word in words)
+
+
+def _read_registered_servers() -> tuple[tuple[str, ...], ...]:
+    """The words that name each local server Claude Code may start: the user's and each project's connection servers
+    in Claude Code's settings file, and the connection and language servers of every installed plugin. A file that
+    cannot be read adds none, and servers registered elsewhere, such as in a project's own file or a plugin given at
+    start, are not read, so they stay unrecognized and closing asks."""
+    configs = [
+        *(_read_settings_servers(path) for path in _list_settings_files()),
+        *(_read_plugin_servers(Path(root)) for root in _list_plugin_roots()),
+    ]
+
+    return tuple(sorted({words for servers in configs for words in servers}))
+
+
+def _list_settings_files() -> list[Path]:
+    """Claude Code keeps its settings file in the home folder, or in the folder CLAUDE_CONFIG_DIR names; both are read,
+    since a server registered in either one is still Claude Code's."""
+    return sorted({Path.home() / _CLAUDE_SETTINGS_FILE, _get_config_directory() / _CLAUDE_SETTINGS_FILE})
+
+
+def _read_settings_servers(path: Path) -> list[tuple[str, ...]]:
+    settings = _read_json_object(path)
+    projects = settings.get(_PROJECTS_KEY)
+    project_settings = list(projects.values()) if isinstance(projects, dict) else []
+    entries = [settings, *(value for value in project_settings if isinstance(value, dict))]
+
+    return [words for entry in entries for words in _list_server_words(entry.get(_MCP_SERVERS_KEY), Path())]
+
+
+def _list_plugin_roots() -> list[str]:
+    """The folders of the installed plugins, as Claude Code records them in its plugins folder."""
+    installed = _read_json_object(_get_config_directory() / _PLUGINS_FOLDER / _INSTALLED_PLUGINS_FILE).get(_PLUGINS_KEY)
+    versions = [value for value in installed.values() if isinstance(value, list)] if isinstance(installed, dict) else []
+    entries = [entry for listed in versions for entry in listed if isinstance(entry, dict)]
+
+    return [entry[_INSTALL_PATH_KEY] for entry in entries if isinstance(entry.get(_INSTALL_PATH_KEY), str)]
+
+
+def _read_plugin_servers(root: Path) -> list[tuple[str, ...]]:
+    """A plugin's servers, from its `.mcp.json` and `.lsp.json` files and from its manifest's `mcpServers` and
+    `lspServers`, each a table of servers, the path of a file holding one, or a list of either."""
+    manifest = _read_json_object(root / _PLUGIN_MANIFEST_PATH)
+    declared = [manifest.get(key) for key in (_MCP_SERVERS_KEY, _LSP_SERVERS_KEY)]
+    entries = [item for value in declared for item in (value if isinstance(value, list) else [value])]
+    tables = [
+        _read_server_table(root / _PLUGIN_MCP_FILE),
+        _read_server_table(root / _PLUGIN_LSP_FILE),
+        *(_resolve_server_table(entry, root) for entry in entries),
+    ]
+
+    return [words for table in tables for words in _list_server_words(table, root)]
+
+
+def _resolve_server_table(value: object, root: Path) -> object:
+    if isinstance(value, str):
+        return _read_server_table(root / value)
     else:
-        return running if running is not None and running.is_idle else None
+        return value
+
+
+def _read_server_table(path: Path) -> object:
+    """A file's table of servers, under `mcpServers` or `lspServers`, or at its top."""
+    content = _read_json_object(path)
+    wrapped = [content[key] for key in (_MCP_SERVERS_KEY, _LSP_SERVERS_KEY) if key in content]
+
+    return wrapped[0] if wrapped else content
+
+
+def _list_server_words(table: object, root: Path) -> list[tuple[str, ...]]:
+    """The words that name each server of a table, with the plugin's folder put in for `${CLAUDE_PLUGIN_ROOT}`. A
+    server whose words hold another variable, known only when it starts, is left out, so it stays unrecognized."""
+    servers = [server for server in table.values() if isinstance(server, dict)] if isinstance(table, dict) else []
+    found = [_find_server_words(server, root) for server in servers]
+
+    return [words for words in found if words is not None]
+
+
+def _find_server_words(server: dict[str, Any], root: Path) -> tuple[str, ...] | None:
+    """The program's name and each argument that is not an option, all of which a server's command line holds. A
+    launcher such as `npx` or `node` names no server by itself, and `npx` shows itself as `npm exec`, so its words are
+    its arguments alone, and a launcher given only options names nothing (review, 2026-12-21: an option's value, or a
+    bare launcher, matched other programs)."""
+    command = server.get(_SERVER_COMMAND_KEY)
+    arguments = server.get(_SERVER_ARGUMENTS_KEY, [])
+
+    if isinstance(command, str) and isinstance(arguments, list) and all(isinstance(word, str) for word in arguments):
+        expanded = [word.replace(_PLUGIN_ROOT_VARIABLE, str(root)) for word in [command, *arguments]]
+        program = os.path.basename(expanded[0])
+        operands = [word for word in expanded[1:] if not word.startswith(OPTION_PREFIX)]
+        words = tuple(operands) if program in _SERVER_LAUNCHERS else (program, *operands)
+        is_known = bool(words) and all(word and _VARIABLE_MARK not in word for word in words)
+
+        return words if is_known else None
+    else:
+        return None
+
+
+def _read_json_object(path: Path) -> dict[str, Any]:
+    try:
+        content = json.loads(path.read_text(encoding=_ENCODING))
+    except (OSError, RecursionError, ValueError):
+        return {}
+    else:
+        return content if isinstance(content, dict) else {}
 
 
 def _describe_terminals(terminals: list[OrcaTerminal]) -> str:
