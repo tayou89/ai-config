@@ -348,11 +348,22 @@ class ShellGuardFailureTest(unittest.TestCase):
         self.assertEqual(output["permissionDecision"], DENY)
         self.assertIn(shell_guard.COMMIT_REASON, output["permissionDecisionReason"])
 
-    def test_a_failing_production_check_asks(self) -> None:
-        output = self.decide_with("find_production_reasons", "ls")
+    def test_a_failing_check_that_asks_says_the_guard_could_not_judge(self) -> None:
+        """Each asking check that fails asks with the unjudged test as its first line (decision 2026-12-20)."""
+        cases = {
+            "find_production_reasons": "운영 모드 검사",
+            "find_session_start_reasons": "세션 시작 검사",
+            "find_surface_reasons": "탭 종류 검사",
+        }
 
-        self.assertEqual(output["permissionDecision"], ASK)
-        self.assertIn("운영 모드 검사", output["permissionDecisionReason"])
+        for failing, check in cases.items():
+            with self.subTest(failing=failing):
+                output = self.decide_with(failing, "ls")
+                reason = output["permissionDecisionReason"]
+
+                self.assertEqual(output["permissionDecision"], ASK)
+                self.assertTrue(reason.startswith("여쭙는 까닭: 감시가 판단하지 못한 일.\n"), reason)
+                self.assertIn(check, reason)
 
     def test_a_failing_git_check_refuses_even_where_it_would_ask(self) -> None:
         output = self.decide_with("find_push_reasons", "git push")

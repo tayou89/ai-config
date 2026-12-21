@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import os
+import shutil
 import time
 import unittest
 from pathlib import Path
@@ -21,6 +22,14 @@ RUN_ID = "100"
 JOB_ID = "200"
 OTHER_RUN_ID = "300"
 RERUN_LINE = f"gh run rerun {RUN_ID}"
+OWN_REPOSITORY = "owner/repo"
+OWN_REPOSITORY_PATH = f"repos/{OWN_REPOSITORY}/"
+NOT_OWNED = "does not own"
+NOT_PICKED = "but gh picks owner/repo"
+UNREAD_NAME = "does not read as OWNER/REPO"
+OTHER_PATH = "a path other than the one PATH finds it at"
+OTHER_GH = "not the one this check finds on PATH"
+HIDDEN_WORD = "hidden-word"
 NOT_PLAIN = "more than one re-run in plain words"
 UNREAD_OPTION = "option this check does not read"
 REPEATS = "repeats"
@@ -67,6 +76,12 @@ class ShapeTest(unittest.TestCase):
             "permissions none": replace_line("  contents: read", "  contents: none"),
             "two steps with the same keys": replace_line("      - uses: actions/checkout@v4", "      - uses: actions/checkout@v4\n      - uses: actions/setup-python@v5"),
             "job permissions read": replace_line("    runs-on: ubuntu-24.04", "    permissions:\n      checks: read\n    runs-on: ubuntu-24.04"),
+            "checkout without the token": replace_line("      - uses: actions/checkout@v4", "      - uses: actions/checkout@v4\n        with:\n          persist-credentials: false"),
+            "token kept out after another option": replace_line("      - uses: actions/checkout@v4", "      - uses: actions/checkout@v4\n        with:\n          fetch-depth: 0\n          persist-credentials: false"),
+            "backslash in a plain value": replace_line("      - run: |\n          echo {a: 1} &anchor", "      - run: echo a\\b"),
+            "backslash in a single-quoted value": replace_line("      - run: |\n          echo {a: 1} &anchor", "      - run: 'echo a\\b'"),
+            "quotes and a backslash inside a plain value": replace_line("      - run: |\n          echo {a: 1} &anchor", "      - run: echo \"a\" 'b' \\c"),
+            "closed double-quoted value": replace_line("      - run: |\n          echo {a: 1} &anchor", '      - run: "echo a"'),
         }
 
         for name, text in cases.items():
@@ -115,6 +130,16 @@ class ShapeTest(unittest.TestCase):
             "reusable workflow": replace_line("    runs-on: ubuntu-24.04\n    steps:", "    uses: org/repo/.github/workflows/deploy.yml@main\n  other:\n    runs-on: ubuntu-24.04\n    steps:"),
             "no on": replace_line("on:\n  pull_request:\n  push:\n    branches: [main]\n", ""),
             "no jobs": SIMPLE.split("jobs:")[0],
+            "token kept with a comment": replace_line("      - uses: actions/checkout@v4", "      - uses: actions/checkout@v4\n        with:\n          persist-credentials: false # keep"),
+            "token kept outside with": replace_line("    runs-on: ubuntu-24.04", "    persist-credentials: false\n    runs-on: ubuntu-24.04"),
+            "token kept in": replace_line("      - uses: actions/checkout@v4", "      - uses: actions/checkout@v4\n        with:\n          persist-credentials: true"),
+            "token kept out in quotes": replace_line("      - uses: actions/checkout@v4", "      - uses: actions/checkout@v4\n        with:\n          persist-credentials: 'false'"),
+            "tagged value": replace_line("      - run: |\n          echo {a: 1} &anchor", '      - run: !!str "echo"'),
+            "local tag": replace_line("  contents: read", "  contents: !level read"),
+            "tag in a flow sequence": replace_line("    runs-on: ubuntu-24.04", "    runs-on: [!!str ubuntu-24.04]"),
+            "double-quoted value over two lines": replace_line("      - run: |\n          echo {a: 1} &anchor", '      - run: "echo\n          \\x41"'),
+            "double-quoted value with an escape on a continued line": replace_line("      - run: |\n          echo {a: 1} &anchor", '      - run: "echo a\n          b"'),
+            "single-quoted value over two lines": replace_line("      - run: |\n          echo {a: 1} &anchor", "      - run: 'echo\n          a'"),
         }
 
         for name, text in cases.items():
@@ -243,10 +268,13 @@ class JudgeTest(WorldTestCase):
         with mock.patch.object(
             workflow_rerun,
             "_read_api",
-            side_effect=lambda path, cwd, deadline: listing if path.endswith(f"workflows?ref={head}") else real_read(path, cwd, deadline),
+            side_effect=lambda path, github: (
+                listing if path.endswith(f"workflows?ref={head}") else real_read(path, github)
+            ),
         ):
             judgment = self.judge()
         self.assertFalse(judgment.allowed)
+        self.assertIn("something other than an object", " ".join(judgment.reasons))
 
     def test_refuses_when_github_cannot_be_read(self) -> None:
         self.push_files({CHECKS_FILE: REAL_WORKFLOW})
@@ -275,7 +303,17 @@ class CommandTest(WorldTestCase):
         return shell_command.expand_shell_command(line, str(self.world.original), self.world.home / ".claude")
 
     def judge_line(self, line: str, environment: dict[str, str] | None = None) -> list[Any]:
-        return workflow_rerun.judge_rerun_calls(line, self.expand(line), environment or {})
+        """Judged in the environment the test runs in, as the guards pass theirs, with `environment` added."""
+        return workflow_rerun.judge_rerun_calls(line, self.expand(line), {**os.environ, **(environment or {})})
+
+    def assert_allowed(self, line: str) -> None:
+        judgments = self.judge_line(line)
+
+        self.assertEqual(len(judgments), 1)
+        self.assertTrue(judgments[0].judgment.allowed, judgments[0].judgment.reasons)
+
+    def list_api_paths(self) -> list[str]:
+        return [call[1] for call in self.world.list_gh_calls() if call[:1] == ["api"]]
 
     def assert_refused(self, line: str, reason: str, environment: dict[str, str] | None = None) -> None:
         judgments = [item.judgment for item in self.judge_line(line, environment)]
@@ -316,8 +354,7 @@ class CommandTest(WorldTestCase):
     def test_refuses_a_line_that_is_more_than_the_rerun_itself(self) -> None:
         """Each of these can change how often, as whom, or where gh runs (outside and checklist reviews, 2026-12-01)."""
         lines = [
-            f"{RERUN_LINE} -R someone/else",
-            f"gh run rerun --job={JOB_ID}",
+            f"{RERUN_LINE} -R https://github.com/owner/repo",
             f"cd {self.world.original} && {RERUN_LINE}",
             f"GH_REPO=someone/else {RERUN_LINE}",
             f"export PATH=/tmp/elsewhere:$PATH; {RERUN_LINE}",
@@ -340,8 +377,11 @@ class CommandTest(WorldTestCase):
     def test_refuses_words_it_cannot_tie_to_one_run(self) -> None:
         cases = {
             "gh run rerun": "names no run",
-            f"{RERUN_LINE} --repo elsewhere": UNREAD_OPTION,
-            f"{RERUN_LINE} -R elsewhere": UNREAD_OPTION,
+            f"gh run rerun --job={JOB_ID}": UNREAD_OPTION,
+            f"{RERUN_LINE} -R{OWN_REPOSITORY}": UNREAD_OPTION,
+            f"{RERUN_LINE} --repo elsewhere": UNREAD_NAME,
+            f"{RERUN_LINE} -R elsewhere": UNREAD_NAME,
+            f"{RERUN_LINE} -R": "no value",
             f"{RERUN_LINE} --failed --failed": REPEATS,
             f"{RERUN_LINE} --debug -d": REPEATS,
             f"{RERUN_LINE} {RUN_ID}": REPEATS,
@@ -357,7 +397,8 @@ class CommandTest(WorldTestCase):
 
     def test_refuses_where_the_shell_would_run_other_words(self) -> None:
         """A session's alias or function can turn the line's words into others, which the expanded call shows."""
-        judgments = workflow_rerun.judge_rerun_calls(RERUN_LINE, self.expand(f"{RERUN_LINE} --failed"), {})
+        calls = self.expand(f"{RERUN_LINE} --failed")
+        judgments = workflow_rerun.judge_rerun_calls(RERUN_LINE, calls, dict(os.environ))
 
         self.assertIn("other words than the line's", " ".join(judgments[0].judgment.reasons))
 
@@ -372,7 +413,7 @@ class CommandTest(WorldTestCase):
     def test_refuses_when_the_time_for_reading_has_run_out(self) -> None:
         call = self.expand(RERUN_LINE)[0]
 
-        self.assertIn("ran out", " ".join(workflow_rerun.judge_rerun_call(call, time.monotonic()).reasons))
+        self.assertIn("ran out", " ".join(workflow_rerun.judge_rerun_call(call, os.environ, time.monotonic()).reasons))
 
     def test_refuses_when_github_answers_too_slowly_for_the_guard(self) -> None:
         self.world.update_state(apiDelaySeconds=SLOW_ANSWER_SECONDS)
@@ -386,6 +427,100 @@ class CommandTest(WorldTestCase):
 
     def test_leaves_other_gh_calls_to_the_guards(self) -> None:
         self.assertEqual(self.judge_line("gh run cancel 1; gh run view 1; gh workflow run checks.yml"), [])
+
+    def test_allows_the_folder_s_repository_by_name_and_names_it_in_every_read(self) -> None:
+        """Every read names the repository gh picked, so a renamed repository's placeholder cannot point elsewhere
+        (review of the plan, 2026-12-22); GitHub names do not depend on case."""
+        lines = [
+            RERUN_LINE,
+            f"{RERUN_LINE} -R {OWN_REPOSITORY}",
+            f"gh run rerun --repo={OWN_REPOSITORY} {RUN_ID}",
+            f"{RERUN_LINE} --repo github.com/{OWN_REPOSITORY}",
+            f"{RERUN_LINE} -R Owner/Repo",
+        ]
+
+        for line in lines:
+            with self.subTest(line=line):
+                self.assert_allowed(line)
+        paths = self.list_api_paths()
+
+        self.assertTrue(paths)
+        self.assertTrue(all(f"{path}/".startswith(OWN_REPOSITORY_PATH) for path in paths), paths)
+
+    def test_refuses_another_owner_s_repository_before_reading_github(self) -> None:
+        self.assert_refused(f"{RERUN_LINE} -R someone/else", NOT_OWNED)
+        self.assertEqual([call for call in self.world.list_gh_calls() if call[:1] in (["api"], ["repo"])], [])
+
+    def test_refuses_names_it_does_not_tie_to_the_folder_s_repository(self) -> None:
+        cases = {
+            f"{RERUN_LINE} -R owner/other": NOT_PICKED,
+            f"{RERUN_LINE} -R gitlab.com/{OWN_REPOSITORY}": UNREAD_NAME,
+            f"{RERUN_LINE} -R www.github.com/{OWN_REPOSITORY}": UNREAD_NAME,
+            f"{RERUN_LINE} -R {OWN_REPOSITORY}.git": UNREAD_NAME,
+            f"{RERUN_LINE} -R owner/..": UNREAD_NAME,
+            f"{RERUN_LINE} -R ./repo": UNREAD_NAME,
+            f"{RERUN_LINE} -R {OWN_REPOSITORY} -R {OWN_REPOSITORY}": "more than once",
+        }
+
+        for line, reason in cases.items():
+            with self.subTest(line=line):
+                self.assert_refused(line, reason)
+        self.assert_refused(
+            f"{RERUN_LINE} -R {OWN_REPOSITORY}",
+            "points gh at another repository",
+            {"GH_HOST": "github.com"},
+        )
+
+    def test_refuses_a_named_repository_whose_checkout_asks_before_each_push(self) -> None:
+        self.world.git(self.world.original, "config", "shellGuard.askBeforePush", "true")
+
+        self.assert_refused(f"{RERUN_LINE} -R {OWN_REPOSITORY}", "asks before each push")
+
+    def test_requires_gh_s_repository_to_be_the_origin_remote(self) -> None:
+        """gh may pick another repository than the checkout's, whose deploy mark the judge reads (review of the plan,
+        2026-12-22); a fork whose upstream is another owner's still judges its own origin."""
+        cases = {
+            "https://github.com/owner/repo.git": "",
+            "git@github.com:Owner/repo.git": "",
+            "git@github.com:owner/fork.git": "the origin remote is owner/fork",
+            "https://github.com/someone/repo": "the origin remote is someone/repo",
+            "https://gitlab.com/owner/repo.git": "is not a github.com repository: it is on gitlab.com",
+            f"https://reader:{HIDDEN_WORD}@gitlab.com/owner/repo.git": "it is on gitlab.com",
+        }
+
+        self.world.git(self.world.original, "remote", "add", "upstream", "https://github.com/someone/else.git")
+        for origin, reason in cases.items():
+            with self.subTest(origin=origin):
+                self.world.git(self.world.original, "remote", "set-url", "origin", origin)
+                if reason:
+                    self.assert_refused(RERUN_LINE, reason)
+                    self.assertNotIn(HIDDEN_WORD, " ".join(self.judge_line(RERUN_LINE)[0].judgment.reasons))
+                else:
+                    self.assert_allowed(RERUN_LINE)
+
+    def test_refuses_where_gh_s_repository_belongs_to_another_owner(self) -> None:
+        self.world.update_state(repositoryUrl="https://github.com/someone/repo")
+
+        self.assert_refused(RERUN_LINE, "gh picks someone/repo, which the account gh is signed in to does not own")
+
+    def test_judges_gh_called_by_the_path_path_finds_it_at(self) -> None:
+        """A link on PATH and the file it links to both name the gh PATH finds; a link elsewhere could be swapped while
+        the judge reads GitHub, and a line whose PATH finds another gh runs another program."""
+        shim = Path(shutil.which("gh") or "")
+        linked = Path(self.world.root) / "linked"
+        elsewhere = Path(self.world.root) / "elsewhere"
+        path = os.pathsep.join([str(linked), os.environ["PATH"]])
+
+        for folder in (linked, elsewhere):
+            folder.mkdir()
+            (folder / "gh").symlink_to(shim)
+        with mock.patch.dict(os.environ, {"PATH": path}):
+            for program in (linked / "gh", shim):
+                with self.subTest(program=program):
+                    self.assert_allowed(f"{program} run rerun {RUN_ID}")
+            self.assert_refused(f"{elsewhere / 'gh'} run rerun {RUN_ID}", OTHER_PATH)
+            self.assert_refused(f"{linked}/../linked/gh run rerun {RUN_ID}", OTHER_PATH)
+            self.assert_refused(RERUN_LINE, OTHER_GH, {"PATH": str(elsewhere)})
 
 
 if __name__ == "__main__":

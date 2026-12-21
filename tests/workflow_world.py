@@ -41,6 +41,8 @@ PULL_HEAD_REF = "refs/pull/{number}/head"
 APP_SUPPORT = Path("Library") / "Application Support" / "Claude"
 RECORDS_FOLDER = APP_SUPPORT / "claude-code-sessions" / "group" / "folder"
 GH_PROGRAM = "gh"
+GH_HOSTS_FILE = "hosts.yml"
+GH_HOSTS_TEXT = "github.com:\n    git_protocol: https\n    user: owner\n"
 BIN_FOLDER = "bin"
 EXECUTABLE_MODE = 0o755
 PATH_VARIABLE = "PATH"
@@ -141,6 +143,7 @@ class WorkflowWorld:
         self.original = self.root / "original"
         self.state_folder = self.root / "github"
         self.home = self.root / "home"
+        self.gh_folder = self.home / ".config" / GH_PROGRAM
         self._shim = self.root / BIN_FOLDER / GH_PROGRAM
         self._shim_text = f'#!/bin/sh\nexec "{sys.executable}" "{DOUBLE_SCRIPT}" "$@"\n'
         self.environment = self._make_environment()
@@ -358,9 +361,12 @@ class WorkflowWorld:
 
         git_config.write_text("[user]\n\tname = Test\n\temail = test@example.com\n", encoding=ENCODING)
         self.home.mkdir()
+        self.gh_folder.mkdir(parents=True)
+        (self.gh_folder / GH_HOSTS_FILE).write_text(GH_HOSTS_TEXT, encoding=ENCODING)
         environment.update(
             {
                 "HOME": str(self.home),
+                "GH_CONFIG_DIR": str(self.gh_folder),
                 "GIT_CONFIG_GLOBAL": str(git_config),
                 "GIT_CONFIG_NOSYSTEM": "1",
                 "GITHUB_DOUBLE_STATE": str(self.state_folder),

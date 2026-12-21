@@ -81,6 +81,9 @@ class UserStepHookTest(unittest.TestCase):
             "카카오 키는 비밀 값이라 사용자께서 직접 넣으셔야 합니다.",
             "원래 폴더는 안전장치가 막아 두어, 직접 하시려면 아래 한 줄을 붙여 넣어 주세요.",
             "Cloudflare에 결제 카드를 등록해 주세요.",
+            "운영체제 동의 창에서 허용을 눌러 주세요.",
+            "블루투스 설정에서 키보드를 연결해 주세요.",
+            "Open the Bluetooth settings and pair the keyboard.",
         ]
 
         for message in messages:

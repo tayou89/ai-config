@@ -656,7 +656,7 @@
       "id": "shell-guard.git-refusals",
       "entry": "shell-guard-hook.py",
       "action": "block",
-      "summary": "Refuses a direct git commit, a commit whose file list is known only at run time, staging credential files, hidden Git subcommands, moved Git settings, and a pull-request merge where pr-merge.py must merge.",
+      "summary": "Refuses a direct git commit, a commit whose file list is known only at run time, staging credential files, hidden Git subcommands, moved Git settings, a pull-request merge where pr-merge.py must merge, and a push it cannot read, one that goes around git push, or one in a line that changes Git settings.",
       "restrictions": {
         "codex": [
           "codex-review-read-only",
@@ -679,6 +679,7 @@
             "tests": [
               "tests/test_shell_guard.py::ShellGuardHookTest.test_cases",
               "tests/test_shell_guard.py::ShellGuardHookTest.test_wrapper_refuses_staged_credential_file",
+              "tests/test_shell_guard.py::ShellGuardHookTest.test_unread_and_bypassing_pushes_are_refused_with_how_to_write_them",
               "tests/test_guard_failures.py::ShellGuardFailureTest"
             ]
           }
@@ -753,7 +754,7 @@
       "id": "shell-guard.questions",
       "entry": "shell-guard-hook.py",
       "action": "ask",
-      "summary": "Asks before a push that is not routine, a merge in another repository, a GitHub write, or starting an application in production, staging, or live mode.",
+      "summary": "Asks before a push that is not routine or goes to another system, a remote address or Git settings file change, a merge in another owner's repository or one outside this folder's pull-request workflow, a GitHub write, and starting an application in production, staging, or live mode or when that check fails; each question's first line names the ask tests it meets, and Codex turns each question into a refusal.",
       "restrictions": {
         "codex": [
           "codex-review-read-only",
@@ -772,7 +773,8 @@
           "evidence": {
             "kind": "suite",
             "tests": [
-              "tests/test_shell_guard.py::ShellGuardHookTest.test_cases"
+              "tests/test_shell_guard.py::ShellGuardHookTest.test_cases",
+              "tests/test_shell_guard.py::ShellGuardHookTest.test_questions_name_the_tests_that_make_them_the_users"
             ]
           }
         },
@@ -846,7 +848,7 @@
       "id": "shell-guard.session-state",
       "entry": "shell-guard-hook.py",
       "action": "ask",
-      "summary": "Asks before committing lines this session did not write or taking over another session's files, and refuses an Orca Claude start whose brief does not name its starter.",
+      "summary": "Asks before committing lines this session did not write, taking over another session's files, or going on when the session-start or tab-kind check fails, each question's first line naming the ask tests it meets, and refuses an Orca Claude start whose brief does not name its starter.",
       "restrictions": {
         "codex": [
           "codex-review-read-only"

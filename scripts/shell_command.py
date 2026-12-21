@@ -7954,6 +7954,12 @@ def _read_pull_request_address(address: str) -> tuple[str, str] | None:
     return (match.group(1).lower(), match.group(2).lower()) if match else None
 
 
+def is_own_github_owner(owner: str, environment: Mapping[str, str]) -> bool:
+    """Whether the account gh is signed in to on github.com is this owner, read from gh's own settings without a
+    network call; GitHub names do not depend on case (decision 2026-12-06: `남의 저장소는 그대로 묻음`)."""
+    return _is_own_repository((GITHUB_HOST, owner.lower()), environment)
+
+
 def _is_own_repository(target: tuple[str, str], environment: Mapping[str, str]) -> bool:
     host, owner = target
     login = _read_github_login(_read_gh_configuration(environment))
