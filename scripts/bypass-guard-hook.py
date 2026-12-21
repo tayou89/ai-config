@@ -1629,6 +1629,8 @@ _SAFETY_SCRIPTS = frozenset(
         "patch_files",
         "path_listing",
         "pr-merge",
+        "project_rules",
+        "question_log",
         "remote_hosts",
         "scheduled-jobs",
         "secret_files",

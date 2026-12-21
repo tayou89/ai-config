@@ -64,6 +64,7 @@ world = Path(__file__).resolve().parent.parent
 rows_file = world / "orca-terminals.json"
 hosts_file = world / "orca-hosts.json"
 paths_file = world / "orca-paths.json"
+unread_file = world / "orca-unread.json"
 arguments = sys.argv[1:]
 selector = arguments[arguments.index("--worktree") + 1] if "--worktree" in arguments else "path:"
 if arguments[:2] == ["worktree", "show"] and (world / "orca-stopped").exists():
@@ -73,6 +74,11 @@ elif arguments[:2] == ["worktree", "show"]:
     paths = json.loads(paths_file.read_text(encoding="utf-8")) if paths_file.exists() else {}
     shown = {"hostId": hosts.get(selector, "local"), **({"path": paths[selector]} if selector in paths else {})}
     print(json.dumps({"result": {"worktree": shown}}))
+    sys.exit(0)
+elif arguments[:2] == ["orchestration", "check"] and "--peek" in arguments:
+    handle = arguments[arguments.index("--terminal") + 1]
+    unread = json.loads(unread_file.read_text(encoding="utf-8")) if unread_file.exists() else []
+    print(json.dumps({"ok": True, "result": {"messages": [{"id": "msg_unread"}] if handle in unread else []}}))
     sys.exit(0)
 elif arguments[:2] != ["terminal", "list"] or not rows_file.exists():
     sys.exit(1)
@@ -91,6 +97,7 @@ print(json.dumps({"result": {**listing, "terminals": kept}}))
 '''
 HOSTS_FILE_NAME = "orca-hosts.json"
 PATHS_FILE_NAME = "orca-paths.json"
+UNREAD_FILE_NAME = "orca-unread.json"
 STOPPED_ORCA_FILE_NAME = "orca-stopped"
 # Programs at work in a terminal run on Python rather than `sleep` or `sh`, since macOS hides the environment, and so
 # the terminal handle, of Apple-signed programs such as sleep, sh, zsh, and their copies from `ps -E` while it shows
@@ -330,6 +337,10 @@ class OwnerWorld:
         listing = {"terminals": rows, "totalCount": len(rows) + int(truncated), "truncated": truncated}
 
         (self.root / TERMINALS_FILE_NAME).write_text(json.dumps(listing), encoding=ENCODING)
+
+    def leave_unread_message(self, handle: str) -> None:
+        """A message Orca holds for the terminal that its agent has not read yet."""
+        (self.root / UNREAD_FILE_NAME).write_text(json.dumps([handle]), encoding=ENCODING)
 
     def show_workspace_host(self, folder: Path, host: str) -> None:
         """The computer that runs the workspace at the folder, as `orca worktree show` reports it."""

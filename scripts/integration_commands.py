@@ -29,9 +29,16 @@ _NAME_FIELD = "n"
 _SHELL_PROGRAMS = frozenset({"bash", "dash", "fish", "sh", "zsh"})
 # Helpers that live beside a terminal's shell or a session's Git and hold no work of their own: the prompt's Git status
 # daemon (gitstatusd, which Powerlevel10k starts) and Git's file-change monitor, which Git starts again when it needs
-# it (both seen in an idle child's terminal on the Mac, where they made its close ask, 2026-12-14).
+# it (both seen in an idle child's terminal on the Mac, where they made its close ask, 2026-12-14). Claude Code 2.1.351
+# starts the monitor with dozens of `-c` settings between `git` and its command, one holding spaces, so the command
+# is matched at the end of the line after Git's own options only (2026-12-17: the earlier pattern matched none of 20
+# such monitors on the Mac; review, 2026-12-21: a commit message ending in the monitor's words matched too).
 _HELPER_PROGRAM_PREFIXES = ("gitstatusd",)
-_HELPER_COMMAND_PATTERN = re.compile(r"^(?:\S*/)?git\s+fsmonitor--daemon\s+run(?:\s|$)")
+_GIT_PROGRAM = "git"
+_HELPER_COMMAND_PATTERN = re.compile(
+    r"^(?:\S*/)?git(?:\s+(?:-c\s+[A-Za-z][\w.-]*=.*?|-C\s+\S+|--[a-z][\w-]*(?:=\S*)?))*\s+fsmonitor--daemon\s+run"
+    r"(?:\s+--[a-z][\w-]*(?:=\S+|\s+\d+)?)*\s*$"
+)
 _LOGIN_SHELL_MARK = "-"
 _PROCESS_FOLDER = Path("/proc")
 _ENVIRONMENT_FILE = "environ"
@@ -189,13 +196,17 @@ class ProcessTable:
             waiting.extend(below)
         return found
 
-    def list_busy(self, pids: Collection[int]) -> set[int]:
-        """The running processes among these other than resting ones: a resident helper, or a shell with nothing but
-        resting processes under it, such as the prompt a terminal shows once its program ended, runs nothing that
-        closing its terminal would end."""
+    def list_busy(self, pids: Collection[int], resting: Collection[int] = ()) -> set[int]:
+        """The running processes among these other than resting ones: a resident helper, one the caller names as
+        resting, or a shell with nothing but resting processes under it, such as the prompt a terminal shows once its
+        program ended, runs nothing that closing its terminal would end."""
         children = self._list_children()
+        named = set(resting)
 
-        return {pid for pid in pids if pid in self.parents and not self._is_resting(pid, children)}
+        return {pid for pid in pids if pid in self.parents and not self._is_resting(pid, children, named)}
+
+    def is_shell(self, pid: int) -> bool:
+        return _is_shell_program(self.programs.get(pid, ""))
 
     def has_non_helper(self, pids: Collection[int]) -> bool:
         """Whether a running process among these is other than a resident helper: macOS hides the terminal handle of
@@ -210,19 +221,20 @@ class ProcessTable:
             children.setdefault(parent, []).append(pid)
         return children
 
-    def _is_resting(self, pid: int, children: dict[int, list[int]]) -> bool:
+    def _is_resting(self, pid: int, children: dict[int, list[int]], named: set[int]) -> bool:
         is_shell = _is_shell_program(self.programs.get(pid, ""))
 
-        return self._is_helper(pid) or (
-            is_shell and all(self._is_resting(child, children) for child in children.get(pid, []))
+        return (
+            pid in named
+            or self._is_helper(pid)
+            or (is_shell and all(self._is_resting(child, children, named) for child in children.get(pid, [])))
         )
 
     def _is_helper(self, pid: int) -> bool:
         program = os.path.basename(self.programs.get(pid, ""))
+        is_monitor = program == _GIT_PROGRAM and bool(_HELPER_COMMAND_PATTERN.match(self.commands.get(pid, "")))
 
-        return program.startswith(_HELPER_PROGRAM_PREFIXES) or bool(
-            _HELPER_COMMAND_PATTERN.search(self.commands.get(pid, ""))
-        )
+        return program.startswith(_HELPER_PROGRAM_PREFIXES) or is_monitor
 
 
 def read_process_table() -> ProcessTable:
