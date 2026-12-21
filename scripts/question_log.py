@@ -147,6 +147,21 @@ _LABEL_GLUED_PATTERN = re.compile(
     rf"(?P<{_VALUE_GROUP}>[^\s{_QUOTES},:=]+)(?![^\s{_QUOTES},:=])"
 )
 _ASSIGNMENT_AFTER = re.compile(r"[ \t]*[:=]")
+_ORDINARY_KOREAN_AFTER_STRONG = tuple(
+    "파일 관리 가리 가려 가림 가린 사용 읽 없 변경 저장 입력 넣 바꾸 바꿔 바꿀 바꿨 바뀌 "
+    "대화 든 감시 그대로 처리 직접 검사 보호 함께 단어 도움말 같 탭 필요 필수 묻 노출 "
+    "명령 아니 아닙 정하 정책 규칙 섞 출력 폴더 로그인 옮기 도구 생성 문구 쓰 인증 남 "
+    "자체 달라 문장 다음 기록 재설정 설정 확인 찾 분실 만료 길이 조건 형식 유출 화 틀리 "
+    "틀렸 맞 잊 모르 공유 전달 보내 받 요구 칸 창 화면 목록 등 대신 있 만들 복잡 강도 "
+    "힌트 초기화 나 라 란 랑 에 의 와 과 로 처럼 까지 부터 보다 오 온".split()
+)
+_ORDINARY_ENGLISH_AFTER_STRONG = frozenset(
+    "a an the is are was were be for to of in on at by as and or with from that this it not no must "
+    "should will can may s es less manager managers policy policies rule rules reset change changed "
+    "changes field fields prompt prompts required protected protection hash hashes input login file files "
+    "store stored storage auth authentication strength length expiry expired leak leaks leaked hint hints "
+    "entry screen dialog".split()
+)
 _SEGMENT_GROUP = "segment"
 _MIXED_SEGMENT_MIN_LENGTH = 8
 _NAME_CONTINUATION = re.compile(rf"[sS]?[-_/.#\]]+(?P<{_SEGMENT_GROUP}>[^-_/.#\]]*)")
@@ -227,14 +242,14 @@ class Search:
 
 
 def mask_secrets(text: str) -> str:
-    """Mask secret shapes, then the value written after a secret's label: any value after `:` or `=`; after a particle,
-    a space, or a quote, any value after a password's or a code's label (or a label with 값) but a Korean word without
-    a digit or quotes, and after a weaker label (token, secret, api key, pwd, otp) only a value with a digit, a symbol,
-    or 16 characters; and a word glued to a label when it holds a digit or a secret's shape (password123). Prose,
-    Korean counters (2단계, 8자리입니다), Markdown links, code such as dict["password"].strip(), file names, and token
-    counts stay, since masking every word after a label hid lesson conditions such as "토큰 사용량을", and every value
-    the installed rule hid that holds a digit stays hidden (second-brain weekly run and two Gemini reviews,
-    2026-12-21 and 12-22)."""
+    """Mask secret shapes, then the value written after a secret's label: any value after `:` or `=`; after a
+    password's or a code's label (or a label with 값), any value, spaced or glued, but a word of a short closed list of
+    ordinary prose (변경, 입력, 관리자, passwordless), since passwords never belong in these logs; after a weaker label
+    (token, secret, api key, pwd, otp) only a value with a digit, a symbol, or 16 characters, or a glued word with a
+    digit or a secret's shape. Prose after weaker labels, Korean counters (2단계, 8자리입니다), Markdown links, code
+    such as dict["password"].strip(), file names, and token counts stay, since masking every word after a label hid
+    lesson conditions such as "토큰 사용량을" (second-brain weekly run, two Gemini reviews, and the settings master's
+    decision, 2026-12-21 and 12-22)."""
     masked = text
 
     for pattern in _SECRET_PATTERNS:
@@ -296,9 +311,8 @@ def _find_assignment_suffix(found: re.Match[str]) -> str | None:
 def _find_value_suffix(found: re.Match[str]) -> str | None:
     """The text to keep after the masked value, or None when the word after the label is prose, a quote closing a
     quoted label (dict["password"].strip()), or a plural possessive (passwords' strength). Letter-only values under
-    16 characters and Korean words after a weaker label, and Korean words without a digit after a password's label
-    unless quoted, stay, so names (Claude, GitHub) and verbs (바꾸면) survive; a secret written that way is not
-    masked."""
+    16 characters and Korean words after a weaker label stay, so names (Claude, GitHub) survive; after a password's
+    label only words of a short closed list (변경, 바꾸면, 관리자) stay."""
     if _is_closing_label_quote(found) or _is_plural_possessive(found):
         return None
     elif _is_quoted_strong_value(found):
@@ -437,13 +451,13 @@ def _is_plain_mention(raw_value: str, stem: str, core: str) -> bool:
 
 
 def _is_secret_value(core: str, is_strong: bool) -> bool:
-    if _KOREAN_TEXT.search(core) is not None:
-        return is_strong and _DIGIT.search(core) is not None
+    if is_strong:
+        return not _is_ordinary_after_strong(core)
+    elif _KOREAN_TEXT.search(core) is not None:
+        return False
     else:
-        return (
-            is_strong
-            or any(character.isdigit() or not character.isalnum() for character in core)
-            or len(core) >= _SPACED_VALUE_MIN_LENGTH
+        return any(character.isdigit() or not character.isalnum() for character in core) or (
+            len(core) >= _SPACED_VALUE_MIN_LENGTH
         )
 
 
@@ -452,7 +466,23 @@ def _is_glued_secret(core: str, is_strong: bool) -> bool:
         pattern.search(core) for pattern in (*_SECRET_PATTERNS, *_LONG_SECRET_PATTERNS)
     )
 
-    return has_secret_mark and (is_strong or _KOREAN_TEXT.search(core) is None)
+    if is_strong:
+        return not _is_ordinary_after_strong(core)
+    else:
+        return has_secret_mark and _KOREAN_TEXT.search(core) is None
+
+
+def _is_ordinary_after_strong(core: str) -> bool:
+    """A password's label hides any value after it except a word from a short closed list of what follows such a
+    label in prose, drawn from the question log and the notes (변경, 입력, 없음, 관리자, manager, reset): a Korean word
+    without a digit or a Latin letter that starts with one, a lone particle or ending, or an English word in it."""
+    if _KOREAN_TEXT.search(core) is not None:
+        is_plain_korean = _DIGIT.search(core) is None and _LATIN_LETTER.search(core) is None
+        return is_plain_korean and (
+            _VALUE_ENDING.fullmatch(core) is not None or core.startswith(_ORDINARY_KOREAN_AFTER_STRONG)
+        )
+    else:
+        return core.lower() in _ORDINARY_ENGLISH_AFTER_STRONG
 
 
 def _is_token_count(found: re.Match[str], core: str, ending: str) -> bool:
