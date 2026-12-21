@@ -401,6 +401,67 @@ LOGIN_SHELL_TIMEOUT_SECONDS = 5
 LOGIN_SHELL_PROBE_ANSWER = "ai-config-probe-answer"
 LOGIN_SHELL_PROBE_REASON = "ai-config-probe-reason"
 LOGIN_SHELL_PROBE = f"printf %s {LOGIN_SHELL_PROBE_ANSWER}; AI_CONFIG_SHELL_PROBE=1 false || {{ echo {LOGIN_SHELL_PROBE_REASON} >&2; exit 2; }}"
+# Claude Code runs each shell command after a snapshot of the user's shell setup; the probe runs that snapshot in a shell
+# that read no startup file, then each needed command that is a function or an alias there with harmless arguments,
+# in a subshell so an `exit` in it ends only that trial, through eval so an alias expands as it would when typed, and
+# reports one that fails while the command itself works. python3 runs `-c pass`, since the hooks start it to run code.
+# The probe's own steps are defined before the snapshot is read (bash reads a command substitution only when it runs, so
+# those start with a backslash) and their variables carry a prefix, so the snapshot's aliases, positional parameters,
+# read-only variables, and traps cannot change them; each line it reports is tagged and
+# read back field by field (code review of 2026-12-22).
+CLAUDE_SHELL_SNAPSHOTS_DIRECTORY = "shell-snapshots"
+CLAUDE_SHELL_TIMEOUT_SECONDS = 2.0
+CLAUDE_SHELL_PROBE_PROBLEM = "ai-config-snapshot-probe-problem"
+CLAUDE_SHELL_PROBE_DONE = "ai-config-snapshot-probe-done"
+CLAUDE_SHELL_PROBE_UNREADABLE = "ai-config-snapshot-probe-unreadable"
+CLAUDE_SHELL_UNCHECKED = "Could not check Claude Code's {shell} shell snapshot: {reason}"
+SNAPSHOT_KIND_NAMES = {"function": "a function", "alias": "an alias"}
+CLAUDE_SHELL_PROBE = (
+    """__ai_config_probe_run() {
+  case "${ZSH_VERSION:-}" in ?*) builtin setopt aliases ;; *) builtin shopt -s expand_aliases ;; esac
+  for __ai_config_name in "$@"; do
+    case "$__ai_config_name" in *[!A-Za-z0-9_.-]*) continue ;; esac
+    case "${ZSH_VERSION:-}" in
+      ?*) __ai_config_kind=$(\\builtin whence -w -- "$__ai_config_name" 2>/dev/null); __ai_config_kind=${__ai_config_kind##*: } ;;
+      *) __ai_config_kind=$(\\builtin type -t -- "$__ai_config_name" 2>/dev/null) ;;
+    esac
+    case "$__ai_config_kind" in function|alias) ;; *) continue ;; esac
+    case "$__ai_config_name" in python3) __ai_config_trial='-c pass' ;; *) __ai_config_trial='--version' ;; esac
+    ( builtin eval "$__ai_config_name $__ai_config_trial" ) </dev/null >/dev/null 2>&1
+    __ai_config_code=$?
+    case "$__ai_config_code" in
+      0) ;;
+      *) if ( builtin eval '\\command "$__ai_config_name" '"$__ai_config_trial" ) </dev/null >/dev/null 2>&1; then
+           builtin printf '%s\\t%s\\t%s\\t%s\\n' """
+    + CLAUDE_SHELL_PROBE_PROBLEM
+    + """ "$__ai_config_name" "$__ai_config_kind" "$__ai_config_code"
+         fi ;;
+    esac
+  done
+  builtin printf '%s\\n' """
+    + CLAUDE_SHELL_PROBE_DONE
+    + """
+}
+__ai_config_snapshot=$1
+shift
+__ai_config_commands=("$@")
+set --
+if [ ! -r "$__ai_config_snapshot" ]; then
+  builtin printf '%s\\n' """
+    + CLAUDE_SHELL_PROBE_UNREADABLE
+    + """
+  exit 3
+fi
+{ source "$__ai_config_snapshot" || true; builtin set +e +u; builtin unsetopt err_return; builtin trap - EXIT DEBUG ERR; builtin trap - RETURN; } </dev/null >/dev/null 2>&1
+__ai_config_probe_run "${__ai_config_commands[@]}"
+"""
+)
+# A command run apart from this run's locks starts without them and without the variables that name them or mark a
+# scheduled install, so a process it leaves behind never passes for an install still writing; the name matches
+# RUN_VARIABLE in auto-install.py.
+AUTO_INSTALL_RUN_VARIABLE = "AI_CONFIG_AUTO_INSTALL_RUN"
+ISOLATED_LEFT_OUT_VARIABLES = frozenset({INSTALL_LOCK_VARIABLE, INTEGRATION_LOCK_VARIABLE, AUTO_INSTALL_RUN_VARIABLE})
+ISOLATED_END_GRACE_SECONDS = 0.5
 DEFAULT_SHELL = "/bin/sh"
 SHELL_VARIABLE = "SHELL"
 CODEX_HOOK_EVENTS = frozenset(
@@ -609,6 +670,7 @@ NOT_INSTALLED_SECTION = "Repository changes not installed here"
 CODEX_HOOKS_SECTION = "Codex check lines that do not run as tested until you act"
 LOCAL_ONLY_SECTION = "Only on this computer (bring into the repository, or list as per-computer in install.py)"
 MISSING_COMMANDS_SECTION = "Commands the setup needs that this computer does not find"
+CLAUDE_SHELL_SECTION = "Commands that Claude Code's shell snapshot breaks"
 IN_SYNC_MESSAGE = "This computer matches the repository."
 CHECK_TEXT = "text"
 CHECK_JSON = "json"
@@ -700,6 +762,30 @@ class Platform:
 
 
 @dataclass(frozen=True)
+class SnapshotShell:
+    """A shell Claude Code takes snapshots of: the snapshots' file pattern, how to start the shell with no startup file
+    so only the snapshot decides what a name runs, and the startup file a person fixes."""
+
+    pattern: str
+    program: str
+    no_startup_options: tuple[str, ...]
+    startup_file: str
+
+
+@dataclass(frozen=True)
+class FoundSnapshot:
+    path: Path
+    modified: float
+    shell: SnapshotShell
+
+
+CLAUDE_SNAPSHOT_SHELLS = (
+    SnapshotShell("snapshot-zsh-*.sh", "zsh", ("-f",), ".zshrc"),
+    SnapshotShell("snapshot-bash-*.sh", "bash", ("--norc", "--noprofile"), ".bashrc"),
+)
+
+
+@dataclass(frozen=True)
 class Mod:
     name: str
     marketplace: str
@@ -733,6 +819,7 @@ class DifferenceKind(str, Enum):
     CODEX_HOOKS = "codex-hooks"
     LOCAL_ONLY = "local-only"
     MISSING_COMMANDS = "missing-commands"
+    CLAUDE_SHELL = "claude-shell"
 
 
 @dataclass(frozen=True)
@@ -750,15 +837,18 @@ KIND_HEADINGS: Dict[DifferenceKind, str] = {
     DifferenceKind.CODEX_HOOKS: CODEX_HOOKS_SECTION,
     DifferenceKind.LOCAL_ONLY: LOCAL_ONLY_SECTION,
     DifferenceKind.MISSING_COMMANDS: MISSING_COMMANDS_SECTION,
+    DifferenceKind.CLAUDE_SHELL: CLAUDE_SHELL_SECTION,
 }
 INSTALLER_KINDS = (
     DifferenceKind.NOT_INSTALLED,
     DifferenceKind.CODEX_HOOKS,
     DifferenceKind.LOCAL_ONLY,
     DifferenceKind.MISSING_COMMANDS,
+    DifferenceKind.CLAUDE_SHELL,
 )
 # The kinds that mean the setup here is not the commit checked, which an unattended run judges by; codex-hooks waits on
-# the user's trust in Codex and local-only is this computer's own, so neither fails a check.
+# the user's trust in Codex, local-only is this computer's own, and claude-shell comes from the user's own shell
+# startup file, so none of them fails a check.
 FAILING_KINDS = frozenset({DifferenceKind.NOT_INSTALLED.value, DifferenceKind.MISSING_COMMANDS.value})
 KNOWN_KINDS = frozenset(kind.value for kind in DifferenceKind)
 
@@ -961,6 +1051,98 @@ def run_command(arguments: Sequence[str], timeout: float | None = None) -> "subp
         pass_fds=locks,
         env=make_locked_environment(os.environ) if locks else None,
     )
+
+
+def run_isolated_command(arguments: Sequence[str], timeout: float) -> subprocess.CompletedProcess[str]:
+    """Run a command apart from this run's locks (ISOLATED_LEFT_OUT_VARIABLES), with no input and its errors dropped,
+    in a process group of its own that is ended when the command runs out of time or leaves a process behind, so a
+    process it started can neither hold a lock nor keep its output open."""
+    environment = {name: value for name, value in os.environ.items() if name not in ISOLATED_LEFT_OUT_VARIABLES}
+
+    with subprocess.Popen(
+        list(arguments),
+        stdin=subprocess.DEVNULL,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.DEVNULL,
+        text=True,
+        encoding="utf-8",
+        errors="replace",
+        pass_fds=(),
+        start_new_session=True,
+        env=environment,
+    ) as process:
+        try:
+            output, _ = process.communicate(timeout=timeout)
+        finally:
+            if is_group_alive(process):
+                end_process_group(process, ISOLATED_END_GRACE_SECONDS, ISOLATED_END_GRACE_SECONDS)
+    return subprocess.CompletedProcess(list(arguments), process.returncode, output, "")
+
+
+def find_newest_snapshot(directory: Path) -> FoundSnapshot | None:
+    """The newest snapshot with content: Claude Code writes one for each session it starts, so it stands for the
+    sessions that start next, and an empty one may still be being written."""
+    snapshots = [snapshot for shell in CLAUDE_SNAPSHOT_SHELLS for snapshot in list_snapshots(directory, shell)]
+
+    if snapshots:
+        return max(snapshots, key=lambda snapshot: (snapshot.modified, snapshot.path.name))
+    else:
+        return None
+
+
+def list_snapshots(directory: Path, shell: SnapshotShell) -> list[FoundSnapshot]:
+    snapshots = []
+
+    for path in directory.glob(shell.pattern):
+        status = read_link_status(path)
+
+        if status is not None and stat.S_ISREG(status.st_mode) and status.st_size > 0:
+            snapshots.append(FoundSnapshot(path, status.st_mtime, shell))
+    return snapshots
+
+
+def read_link_status(path: Path) -> os.stat_result | None:
+    """A file another session removes between a listing and this read is simply not there; a link is not followed, so
+    a snapshot that is a link is never run."""
+    try:
+        status = path.lstat()
+    except OSError:
+        return None
+    else:
+        return status
+
+
+def read_file_status(path: Path) -> os.stat_result | None:
+    """A link is followed, since a startup file such as ~/.zshrc often links into a folder of shared settings, and the
+    time that matters is when the file it names changed."""
+    try:
+        status = path.stat()
+    except OSError:
+        return None
+    else:
+        return status
+
+
+def parse_snapshot_problems(lines: Sequence[str], shell: SnapshotShell) -> list[str] | None:
+    """None when a line is not one the probe writes, so output that leaked from the snapshot is reported as not
+    checked rather than turned into a broken sentence."""
+    problems = []
+
+    for line in lines:
+        fields = line.split("\t")
+
+        if (
+            len(fields) == 4
+            and fields[0] == CLAUDE_SHELL_PROBE_PROBLEM
+            and fields[2] in SNAPSHOT_KIND_NAMES
+            and fields[3].isdigit()
+        ):
+            problems.append(
+                f"`{fields[1]}` is {SNAPSHOT_KIND_NAMES[fields[2]]} in Claude Code's {shell.program} shell snapshot and exits {fields[3]} there while the command itself works; fix it in ~/{shell.startup_file} or a file it loads, then start a new Claude Code session",
+            )
+        else:
+            return None
+    return problems
 
 
 def execute_command(arguments: Sequence[str], lock_descriptor: int | None) -> int:
@@ -3298,6 +3480,7 @@ class Installer:
             CODEX_HOOKS_SECTION: self._codex_attention,
             LOCAL_ONLY_SECTION: self._local_only,
             MISSING_COMMANDS_SECTION: self._list_missing_commands(),
+            CLAUDE_SHELL_SECTION: self._list_claude_shell_problems(),
         }
 
     def remove_codex_hooks(self) -> None:
@@ -3612,9 +3795,87 @@ class Installer:
     def _list_missing_commands(self) -> list[str]:
         """The install skips the plugins without claude or codex and no hook starts without python3, so a check that
         cannot find one fails, as a check in the scheduled install's environment must."""
-        commands = dict.fromkeys((*REQUIRED_COMMANDS, *self._platform.hook_commands))
+        return [f"Command `{command}` is missing" for command in self._list_needed_commands() if not self._which(command)]
 
-        return [f"Command `{command}` is missing" for command in commands if not self._which(command)]
+    def _list_needed_commands(self) -> list[str]:
+        return list(dict.fromkeys((*REQUIRED_COMMANDS, *self._platform.hook_commands)))
+
+    def _list_claude_shell_problems(self) -> list[str]:
+        """Claude Code keeps the functions and aliases of the user's shell setup in its snapshot but drops functions
+        whose names start with one underscore, so a function that calls such a helper fails in every new session while
+        it works in a terminal (python3 exited 127 there from 2026-12-17). This is the user's own startup file, so it
+        never fails an unattended check. Windows is left out, as process groups cannot be ended there this way: both
+        the platform this run installs for and the system it runs on are asked, since a test may name either."""
+        if self._platform.system_name == SYSTEM_WINDOWS or sys.platform == "win32":
+            return []
+        else:
+            snapshot = find_newest_snapshot(self._platform.claude_home / CLAUDE_SHELL_SNAPSHOTS_DIRECTORY)
+
+            if snapshot is None:
+                return []
+            else:
+                return self._probe_snapshot(snapshot)
+
+    def _probe_snapshot(self, snapshot: FoundSnapshot) -> list[str]:
+        shell = snapshot.shell.program
+        shell_arguments = (*snapshot.shell.no_startup_options, "-c", CLAUDE_SHELL_PROBE, shell, str(snapshot.path))
+
+        if self._which(shell):
+            return self._read_snapshot_probe([shell, *shell_arguments, *self._list_needed_commands()], snapshot)
+        else:
+            return [self._make_unchecked_line(snapshot, f"`{shell}` is not found")]
+
+    def _read_snapshot_probe(self, arguments: Sequence[str], snapshot: FoundSnapshot) -> list[str]:
+        """The probe prints a last line of its own, so a snapshot that ended the shell partway reads as not checked
+        rather than as nothing found; the lines carry no snapshot name, so a notice judged by its text stays the same
+        from one session to the next."""
+        shell = snapshot.shell.program
+
+        try:
+            result = run_isolated_command(arguments, CLAUDE_SHELL_TIMEOUT_SECONDS)
+        except subprocess.TimeoutExpired:
+            return self._add_snapshot_age([self._make_unchecked_line(snapshot, f"it did not finish within {CLAUDE_SHELL_TIMEOUT_SECONDS:g} seconds")], snapshot)
+        except OSError:
+            return [self._make_unchecked_line(snapshot, f"`{shell}` did not start")]
+        else:
+            return self._read_probe_lines(result.stdout.splitlines(), snapshot)
+
+    def _read_probe_lines(self, lines: Sequence[str], snapshot: FoundSnapshot) -> list[str]:
+        """A snapshot that another session removed after it was listed is skipped; one still there that the probe could
+        not read, or whose output the probe cannot read back, is reported as not checked."""
+        if lines == [CLAUDE_SHELL_PROBE_UNREADABLE]:
+            return self._report_unreadable_snapshot(snapshot)
+        elif lines[-1:] == [CLAUDE_SHELL_PROBE_DONE]:
+            return self._report_snapshot_problems(lines[:-1], snapshot)
+        else:
+            return self._add_snapshot_age([self._make_unchecked_line(snapshot, "it ended the shell before the check finished")], snapshot)
+
+    def _report_unreadable_snapshot(self, snapshot: FoundSnapshot) -> list[str]:
+        if snapshot.path.exists():
+            return [self._make_unchecked_line(snapshot, "the snapshot could not be read")]
+        else:
+            return []
+
+    def _report_snapshot_problems(self, lines: Sequence[str], snapshot: FoundSnapshot) -> list[str]:
+        problems = parse_snapshot_problems(lines, snapshot.shell)
+
+        if problems is None:
+            return self._add_snapshot_age([self._make_unchecked_line(snapshot, "the probe's output could not be read")], snapshot)
+        else:
+            return self._add_snapshot_age(problems, snapshot)
+
+    def _add_snapshot_age(self, lines: Sequence[str], snapshot: FoundSnapshot) -> list[str]:
+        """A startup file changed after the snapshot may already be fixed, which only a new session's snapshot shows."""
+        startup_file = snapshot.shell.startup_file
+        status = read_file_status(self._platform.home / startup_file)
+
+        if lines and status is not None and status.st_mtime > snapshot.modified:
+            return [*lines, f"~/{startup_file} changed after Claude Code took this snapshot, so a session started now may give another result"]
+        else:
+            return list(lines)
+
+    def _make_unchecked_line(self, snapshot: FoundSnapshot, reason: str) -> str:
+        return CLAUDE_SHELL_UNCHECKED.format(shell=snapshot.shell.program, reason=reason)
 
     def _find_install_problem(self) -> str | None:
         """The checkout matches what is installed only when every file was written from that one commit."""
@@ -4831,7 +5092,7 @@ def finish_step(process: subprocess.Popen[str], output: str) -> StepResult:
         return StepResult(process.returncode, False, output)
 
 
-def end_process_group(process: subprocess.Popen[str], grace_seconds: float) -> bool:
+def end_process_group(process: subprocess.Popen[str], grace_seconds: float, reap_seconds: float = REAP_SECONDS) -> bool:
     """Ask the whole group to stop, then kill what is left of it even when the direct child ended at once, since a
     grandchild that ignores the request may still be writing. True only when the group is seen empty afterwards; a
     descendant that left the group is never seen here, which the install lock and the job's process scan cover."""
@@ -4841,7 +5102,7 @@ def end_process_group(process: subprocess.Popen[str], grace_seconds: float) -> b
     while is_group_alive(process) and time.monotonic() < deadline:
         time.sleep(GROUP_POLL_SECONDS)
     signal_group(process.pid, signal.SIGKILL)
-    return wait_for_empty_group(process, time.monotonic() + REAP_SECONDS)
+    return wait_for_empty_group(process, time.monotonic() + reap_seconds)
 
 
 def wait_for_empty_group(process: subprocess.Popen[str], deadline: float) -> bool:
