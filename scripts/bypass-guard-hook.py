@@ -48,7 +48,6 @@ try:
         URL_PATTERN,
         expand_calls,
         expand_command,
-        is_known_app_launcher,
         list_remote_texts,
         read_remote_command,
         read_runner_words,
@@ -75,6 +74,8 @@ try:
         join_folder,
         list_assigned_names,
         list_operands,
+        may_trust_gh_help,
+        moves_gh_repository,
         names_action,
         normalize_interpreter,
         read_inline_code,
@@ -136,10 +137,13 @@ try:
         SecretCodeError,
         find_script_index,
         is_gh_help_call,
+        is_known_app_launcher,
+        listens_to_own_repository,
         parse_git_command,
         read_embedded_tool,
         split_ssh_command,
         split_ssh_words,
+        writes_other_repository,
     )
     from tool_calls import read_command
     from workflow_policy import GitReadError, list_filter_off_options
@@ -197,6 +201,9 @@ _CLAUDE_INSTALLED_PARTS = (
     "output-styles",
     "mods",
     "backups",
+    # The Monday vault check's instructions, which an unattended run follows (plan for the new MacBook's schedules,
+    # 2026-12-17); the app's other scheduled tasks stay asked about below.
+    "scheduled-tasks/second-brain-weekly",
     _INSTALL_STATE_DIRECTORY,
 )
 _CLAUDE_TOOL_PARTS = ("hooks", "plugins", _LOG_DIRECTORY)
@@ -1588,7 +1595,7 @@ _PULL_REQUEST_FILES_ARGUMENTS = ("pr", "diff", "--name-only")
 _PULL_REQUEST_TIMEOUT_SECONDS = 15
 _MERGE_VALUE_OPTIONS = frozenset({"--wait-minutes", "--poll-seconds"})
 _SAFETY_FILES = frozenset({"settings.json", ".agent-workflow.json"})
-_SAFETY_FOLDERS = (".githooks/", ".github/workflows/")
+_SAFETY_FOLDERS = (".githooks/", ".github/workflows/", "scheduled-tasks/")
 _SCRIPTS_FOLDER = "scripts/"
 _PYTHON_SUFFIX = ".py"
 _PACKAGE_INIT = "__init__.py"
@@ -1603,6 +1610,7 @@ _SAFETY_SCRIPTS = frozenset(
         "auto-install",
         "branch_sweep",
         "bypass-guard-hook",
+        "cache_folders",
         "check-commit",
         "claude-commit",
         "command_calls",
@@ -1637,6 +1645,7 @@ _SAFETY_SCRIPTS = frozenset(
         "skill_gate_records",
         "tool_calls",
         "tool_protocol",
+        "vault-weekly",
         "workflow_policy",
         "workflow_rerun",
         "worktree-cleanup",
@@ -2211,19 +2220,24 @@ def _names_installed_settings(text: str) -> bool:
 
 
 def _is_settings_mention(match: re.Match[str]) -> bool:
-    """A path into a settings folder counts unless its first part, past any `.` or doubled `/`, is plainly one the
-    install does not write; a part known only when the line runs, a pattern, and a step up count (review of the code,
-    2026-11-30)."""
+    """A path into a settings folder counts unless its leading parts, past any `.` or doubled `/`, plainly leave
+    every part the install writes, one of which (the weekly check's instructions) lies two folders deep; a part known
+    only when the line runs, a pattern, and a step up count (reviews of the code, 2026-11-30 and 2026-12-17)."""
     joined = _JOINED_PATH_PATTERN.sub(os.sep, match.group(2) or "").split(os.sep)
-    parts = [part for part in joined if part not in _EMPTY_PATH_PARTS]
-    first = parts[0] if parts else ""
-    installed = {part.casefold() for part in _SETTINGS_FOLDER_PARTS[match.group(1).lower()]}
+    parts = [part.casefold() for part in joined if part not in _EMPTY_PATH_PARTS]
+    installed = [part.casefold().split(_PATH_SEPARATOR) for part in _SETTINGS_FOLDER_PARTS[match.group(1).lower()]]
 
-    return (
-        not first
-        or any(character in _UNREAD_PATH_CHARACTERS for character in first)
-        or _PARENT_FOLDER in parts
-        or first.casefold() in installed
+    return not parts or _PARENT_FOLDER in parts or any(_is_path_toward_part(parts, part) for part in installed)
+
+
+def _is_path_toward_part(parts: Sequence[str], installed: Sequence[str]) -> bool:
+    """True when the written parts lead into or toward an installed part: each pair matches until either runs out,
+    and a part only the run decides may match anything."""
+    pairs = zip(parts, installed)
+
+    return all(
+        written == expected or any(character in _UNREAD_PATH_CHARACTERS for character in written)
+        for written, expected in pairs
     )
 
 
@@ -3590,9 +3604,9 @@ def _run_git(folder: str | None, arguments: list[str], environment: dict[str, st
 
 
 def _find_gh_write(command: str, calls: Sequence[CommandCall]) -> list[Finding]:
-    """A re-run the workflow judge allows passes, since the user decided a re-run that cannot deploy needs no question
-    (2026-12-01)."""
+    """A `gh skill` write to the user scope is refused; other gh calls ask as `_is_asked_gh` judges them."""
     reruns = {id(item.call): item for item in judge_rerun_calls(command, calls, os.environ)}
+    moves_repository = moves_gh_repository(calls)
     findings = []
 
     for call in calls:
@@ -3606,14 +3620,32 @@ def _find_gh_write(command: str, calls: Sequence[CommandCall]) -> list[Finding]:
             and _has_pair(call.argv, _GH_USER_SCOPE)
         ):
             findings.append(Finding(Decision.DENY, _GH_SKILL_REASON.format(command=_describe(call))))
-        elif (
-            read_program(call) == _GH_PROGRAM
-            and not is_gh_help_call(call)
-            and not _is_passed_gh(words, call.argv[1:])
-            and not (rerun is not None and rerun.judgment.allowed)
-        ):
+        elif read_program(call) == _GH_PROGRAM and _is_asked_gh(call, calls, words, rerun, moves_repository):
             findings.append(Finding(Decision.ASK, _describe_gh_ask(call, rerun)))
     return findings
+
+
+def _is_asked_gh(
+    call: CommandCall,
+    calls: Sequence[CommandCall],
+    words: list[str],
+    rerun: RerunCallJudgment | None,
+    moves_repository: bool,
+) -> bool:
+    """Help passes, as do listed commands, a re-run the workflow judge allows, since the user decided a re-run that
+    cannot deploy needs no question (2026-12-01), and listening to the user's own pull request where the line lets gh's
+    settings be read first; a pull-request write that names another owner's repository asks (decision 2026-12-06:
+    `남의 저장소는 그대로 묻음`)."""
+    trusts_line = may_trust_gh_help(call, calls)
+    is_passed = (
+        (trusts_line and listens_to_own_repository(call, os.environ))
+        or _is_passed_gh(words, call.argv[1:])
+        or (rerun is not None and rerun.judgment.allowed)
+    )
+
+    return not is_gh_help_call(call, trusts_line) and (
+        writes_other_repository(call, os.environ, moves_repository) or not is_passed
+    )
 
 
 def _describe_gh_ask(call: CommandCall, rerun: RerunCallJudgment | None) -> str:

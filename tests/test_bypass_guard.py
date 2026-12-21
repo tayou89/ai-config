@@ -26,9 +26,11 @@ from workflow_world import SCRIPTS_DIRECTORY, load_script
 guard = load_script("bypass-guard-hook")
 command_calls = sys.modules["command_calls"]
 command_reading = sys.modules["command_reading"]
+shell_command = sys.modules["shell_command"]
 # The judge module the guard imported, so the judgments below are its own types.
 rerun_module = sys.modules[guard.RerunCallJudgment.__module__]
 install = load_script("install")
+WEEKLY_INSTRUCTIONS = install.WEEKLY_CHECK_INSTRUCTION_FILE
 HOOK_SCRIPT = SCRIPTS_DIRECTORY / "bypass-guard-hook.py"
 INSTALL_SCRIPT = SCRIPTS_DIRECTORY / "install.py"
 SETTINGS_FILE = SCRIPTS_DIRECTORY.parent / "settings.json"
@@ -100,6 +102,13 @@ SAFETY_ENTRY_SCRIPTS = {
     "pr-merge",
     "worktree-cleanup",
 }
+
+
+def list_folders(path: str) -> list[str]:
+    """The path and each folder above it, any of which an edit denial may name with `/**`."""
+    parts = path.split("/")
+
+    return ["/".join(parts[:count]) for count in range(len(parts), 1, -1)]
 
 
 def list_loaded_modules(source: str) -> list[str]:
@@ -636,6 +645,11 @@ class InstalledSettingsTest(GuardTestCase):
             ("Write", {"file_path": str(config / "output-styles" / "a.md"), "content": "x"}, DENY),
             ("Write", {"file_path": str(config / ".ai-config-install" / "checkout"), "content": "x"}, DENY),
             ("Write", {"file_path": str(config / "keybindings.json"), "content": "{}"}, DENY),
+            (
+                "Write",
+                {"file_path": str(config / WEEKLY_INSTRUCTIONS), "content": "x"},
+                DENY,
+            ),
             ("Write", {"file_path": str(self.world.codex / "prompts" / "a.md"), "content": "x"}, DENY),
             ("Write", {"file_path": str(self.world.home / ".claude.json"), "content": "{}"}, DENY),
             (
@@ -679,6 +693,10 @@ class InstalledSettingsTest(GuardTestCase):
                 (f"ln -s {self.world.temporary}/a {config}/hooks/a", DENY),
                 (f"sed -i '' s/a/b/ {config}/CLAUDE.md", DENY),
                 (f"echo x | tee {config}/rules/x.md", DENY),
+                (f"echo x > {config}/{WEEKLY_INSTRUCTIONS}", DENY),
+                (f"echo x > {config}/scheduled-tasks/other-task/SKILL.md", ASK),
+                (f'F={config}/{WEEKLY_INSTRUCTIONS}; echo x > "$F"', DENY),
+                (f'D={config}/scheduled-tasks; echo x > "$D/second-brain-weekly/SKILL.md"', DENY),
                 ("printf '{}' > ~/.ai-config-install/auto-install/state.json", DENY),
                 (
                     f"git -C {self.world.home}/.ai-config-install/auto-install/repo remote set-url origin /elsewhere",
@@ -995,6 +1013,8 @@ class InstallAndMergeTest(GuardTestCase):
             (["scripts/secret_files.py"], ASK),
             (["settings.json"], ASK),
             ([".github/workflows/check.yml"], ASK),
+            ([WEEKLY_INSTRUCTIONS], ASK),
+            (["scripts/vault-weekly.py"], ASK),
             (None, ASK),
         ]
 
@@ -1877,6 +1897,25 @@ class SecretTest(GuardTestCase):
         self.assertNotIn(token, output[OUTPUT_KEY][REASON_KEY])
         self.assertIn("$GITHUB_TOKEN", output[OUTPUT_KEY][REASON_KEY])
 
+    def test_a_search_that_leaves_a_secret_file_out_is_not_asked_about(self) -> None:
+        """The names a call leaves out are no use of them (2026-12-17); a search that keeps the file, and shell words
+        that set its name up for a later use, are still asked about."""
+        folder = self.world.other
+
+        (folder / ".env").write_text("API_KEY=placeholder\n", encoding=ENCODING)
+        self.check_commands(
+            [
+                ("grep -r --exclude=.env KEY .", PASS),
+                ("rg -g '!.env' KEY .", PASS),
+                ("git grep KEY -- . ':!.env'", PASS),
+                ("tree -a -I .env", PASS),
+                ("grep -r --include=.env KEY .", ASK),
+                ("export ENV_FILE=.env", ASK),
+                ("case .env in *.env) true;; esac", ASK),
+            ],
+            folder,
+        )
+
 
 class OutwardTest(GuardTestCase):
     def test_sending_out_publishing_and_tunnels_are_asked_about(self) -> None:
@@ -2538,7 +2577,7 @@ class ReplayFindingsTest(GuardTestCase):
         known = self.make_program(self.world.other / "Orca.app" / "Contents" / "Resources" / "bin" / "orca", launcher)
         other = self.make_program(self.world.home / "Applications" / "Tool.app" / "Contents" / "bin" / "tool", launcher)
 
-        with mock.patch.object(command_calls, "_KNOWN_APP_LAUNCHERS", (str(known),)):
+        with mock.patch.object(shell_command, "_KNOWN_APP_LAUNCHERS", (str(known),)):
             self.check_commands([(f"{known} status", PASS), (f"{other} status", ASK)], self.world.other)
 
     def test_uv_runs_python_scripts_and_web_addresses_with_python(self) -> None:
@@ -2571,6 +2610,9 @@ class ReplayFindingsTest(GuardTestCase):
             ('t = pathlib.Path("~/.claude/" + name)', ASK),
             ('t = pathlib.Path("~/.claude/projects/../settings.json")', ASK),
             ('t = pathlib.Path("~/.orca/agent-hooks/claude-hook.sh")', ASK),
+            (f't = pathlib.Path("~/.claude/{WEEKLY_INSTRUCTIONS}")', ASK),
+            ('t = pathlib.Path("~/.claude/scheduled-tasks")', ASK),
+            ('t = pathlib.Path("~/.claude/scheduled-tasks/other-task/SKILL.md")', PASS),
         ]
 
         self.check_commands([(f"python3 -c 'import pathlib; {code}; {write}'", decision) for code, decision in cases])
@@ -2642,6 +2684,8 @@ class ReplayFindingsTest(GuardTestCase):
         )
 
     def test_help_and_searches_read_on_github_and_plugin_checks_read_in_claude(self) -> None:
+        """An installed extension reads `--help` as a word, so its help still asks."""
+        (self.world.home / ".local" / "share" / "gh" / "extensions" / "gh-some-extension").mkdir(parents=True)
         self.check_commands(
             [
                 ("gh pr merge --help", PASS),
@@ -2678,7 +2722,7 @@ class ReplayFindingsTest(GuardTestCase):
         outside = self.make_program(self.world.other / "x.py", code)
 
         self.check_commands([(f"python3 {inside}", ASK), (f"python3 {outside}", ASK)], self.world.other)
-        with mock.patch.object(command_calls, "_KNOWN_APP_LAUNCHERS", (str(inside),)):
+        with mock.patch.object(shell_command, "_KNOWN_APP_LAUNCHERS", (str(inside),)):
             self.check_commands([(f"python3 {inside}", PASS)], self.world.other)
 
 
@@ -2871,6 +2915,49 @@ class ReplayFixReviewTest(GuardTestCase):
             self.world.other,
         )
 
+    def test_new_gh_help_and_own_repository_writes_pass_while_other_repositories_ask(self) -> None:
+        """A word gh 2.107.0 finds nothing under prints an unknown-command error on `--help`, so a newer command's help
+        passes, while a stub, an extension, or a line that may change what gh finds still asks; `gh event listen`
+        passes on a pull request of the signed-in account's own repository only, and a pull-request write asks where
+        it names another owner's (plan review and code review 2026-12-17)."""
+        hosts = self.world.home / ".config" / "gh" / "hosts.yml"
+
+        hosts.parent.mkdir(parents=True, exist_ok=True)
+        hosts.write_text("github.com:\n    user: o\n", encoding=ENCODING)
+        self.check_commands(
+            [
+                ("gh event --help", PASS),
+                ("gh --version | head -1; gh event --help", PASS),
+                ("gh frobnicate --help", PASS),
+                ("gh stack --help", ASK),
+                ("gh frobnicate --flag --help", ASK),
+                ("XDG_DATA_HOME=/tmp/elsewhere gh frobnicate --help", ASK),
+                ("gh extension install o/gh-frobnicate && gh frobnicate --help", ASK),
+                ("gh event listen --resource https://github.com/o/r/pull/1 --event e", PASS),
+                ("gh event listen --resource https://github.com/someone/else/pull/1 --event e", ASK),
+                ("gh event listen --template --resource=https://github.com/o/r/pull/1 --subscription 1", ASK),
+                ("ssh host 'gh event listen --resource https://github.com/o/r/pull/1 --event e'", ASK),
+                ("printf -v HOME /tmp/elsewhere && gh frobnicate --help", ASK),
+                ("/tmp/gh frobnicate --help", ASK),
+                ("gh pr frobnicate --help", PASS),
+                ("gh event subscription delete 1", ASK),
+                ("gh pr create -R someone/else -t t -b b", ASK),
+                ("gh pr edit https://github.com/someone/else/pull/1 --title t", ASK),
+                ("gh pr create -R o/r -t t -b b", PASS),
+                ("gh pr create -t t -b \"$(cat <<'EOF'\nbody\nEOF\n)\"", PASS),
+                ("gh pr edit 1 -b 'see https://github.com/cli/cli/issues/1'", PASS),
+                ("gh pr create -R ghe.example/o/r -t t -b b", ASK),
+                ('gh pr create -t t "-b$x" -b -Rsomeone/else', ASK),
+                ("gh pr edit 1 --attach shot.png", PASS),
+                ("export GH_REPO=someone/else; gh pr create -t t -b b", ASK),
+                (
+                    "cp /tmp/h ~/.config/gh/hosts.yml && gh event listen --resource https://github.com/o/r/pull/1 --event e",
+                    ASK,
+                ),
+            ],
+            self.world.other,
+        )
+
     def test_inline_delete_calls_count_whatever_their_spacing_or_object(self) -> None:
         self.check_commands(
             [
@@ -3000,6 +3087,7 @@ class ContractTest(unittest.TestCase):
             install.CLAUDE_INSTRUCTION_FILE,
             install.SETTINGS_FILE,
             install.STATUS_LINE_FILE,
+            Path(install.WEEKLY_CHECK_INSTRUCTION_FILE).parent.as_posix(),
             install.RULES_DIRECTORY,
             install.MODS_DIRECTORY,
             install.BACKUPS_DIRECTORY,
@@ -3021,7 +3109,12 @@ class ContractTest(unittest.TestCase):
             *(f"~/.codex/{part}" for part in guard._CODEX_INSTALLED_PARTS),
             *(f"/{path}" if path.startswith("/") else path for path in guard._OTHER_PROTECTED_PATHS),
         ]
-        missing = [path for path in expected if f"Edit({path})" not in denied and f"Edit({path}/**)" not in denied]
+        missing = [
+            path
+            for path in expected
+            if not any(f"Edit({folder}/**)" in denied for folder in list_folders(path))
+            and f"Edit({path})" not in denied
+        ]
 
         self.assertEqual(missing, [])
 

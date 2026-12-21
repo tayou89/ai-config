@@ -23,8 +23,8 @@ import subprocess
 import sys
 import tempfile
 import unittest
-from collections.abc import Callable
-from contextlib import redirect_stderr, redirect_stdout
+from collections.abc import Callable, Iterator
+from contextlib import contextmanager, redirect_stderr, redirect_stdout
 from pathlib import Path, PurePosixPath, PureWindowsPath
 from typing import Any, List, Sequence
 from unittest import mock
@@ -1495,6 +1495,33 @@ class InstallerTest(unittest.TestCase):
             },
         )
 
+    def test_the_weekly_check_instructions_come_only_from_the_repository(self) -> None:
+        """The installed instructions are the reviewed file, a hand edit shows as not installed and is backed up when
+        the install puts the file back, and the app's other scheduled tasks are neither changed nor listed."""
+        tasks = self._platform.claude_home / SCHEDULED_TASKS_DIRECTORY
+        instructions = self._platform.claude_home / install.WEEKLY_CHECK_INSTRUCTION_FILE
+        source = install.REPOSITORY_ROOT / install.WEEKLY_CHECK_INSTRUCTION_FILE
+        other_task = tasks / "other-task" / "SKILL.md"
+        note = instructions.parent / "note.md"
+
+        self._run_installer(apply=True)
+        other_task.parent.mkdir(parents=True)
+        other_task.write_text("other\n", encoding="utf-8")
+        note.write_text("note\n", encoding="utf-8")
+        instructions.write_text("hand edit\n", encoding="utf-8")
+        expected = f"copy {install.WEEKLY_CHECK_INSTRUCTION_FILE} -> {instructions}"
+        sections = self._check()
+        applied = self._run_installer(apply=True)
+        listed = [line for section in sections.values() for line in section if SCHEDULED_TASKS_DIRECTORY in str(line)]
+        backups = list((self._platform.claude_home / "backups").rglob("SKILL.md"))
+
+        self.assertEqual(listed, [expected])
+        self.assertEqual(applied._changes, [expected])
+        self.assertEqual(instructions.read_bytes(), source.read_bytes())
+        self.assertEqual(other_task.read_text(encoding="utf-8"), "other\n")
+        self.assertEqual(note.read_text(encoding="utf-8"), "note\n")
+        self.assertEqual([path.read_text(encoding="utf-8") for path in backups], ["hand edit\n"])
+
     def test_execute_bits_alone_are_reported_and_set(self):
         self._run_installer(apply=True)
         script = self._platform.claude_home / "scripts" / "claude-commit.py"
@@ -1772,6 +1799,109 @@ class InstallerTest(unittest.TestCase):
 
         self.assertFalse(find_settings_record(self._platform).exists())
 
+    def test_a_vault_folder_setting_that_cannot_be_used_gets_a_note(self) -> None:
+        """Any computer: an empty value, one that is not a full path, or a folder that is not there; a good folder gets
+        none, and the notes stay out of what --check=json and the exit code read."""
+        vault = Path(self._directory.name) / "vault"
+        cases = [
+            (str(vault), None),
+            (str(vault / "gone"), "which is not a folder here"),
+            ("~/vault", "not a full path"),
+            ("", "is empty"),
+        ]
+
+        vault.mkdir()
+        for value, expected in cases:
+            with self.subTest(value=value):
+                write_settings(self._platform, {"env": {VAULT_VARIABLE: value}})
+                notes = self._list_vault_notes()
+                listed = [line for section in self._check().values() for line in section if VAULT_VARIABLE in line]
+
+                self.assertEqual(listed, [])
+                if expected is None:
+                    self.assertEqual(notes, [])
+                else:
+                    self.assertEqual(len(notes), 1)
+                    self.assertIn(expected, notes[0])
+
+    def test_a_vault_computer_without_the_setting_gets_a_note(self) -> None:
+        """The agent's file and the state and vault folders each count, made as the kind of place they are."""
+        self.assertEqual(self._list_vault_notes(), [])
+        for marker in install.VAULT_COMPUTER_MARKERS:
+            path = self._platform.home / marker
+            is_file = path.suffix == ".plist"
+
+            path.parent.mkdir(parents=True, exist_ok=True)
+            with self.subTest(marker=marker):
+                try:
+                    if is_file:
+                        path.touch()
+                    else:
+                        path.mkdir()
+                    notes = self._list_vault_notes()
+                finally:
+                    if is_file:
+                        path.unlink()
+                    else:
+                        path.rmdir()
+
+                self.assertEqual(len(notes), 1)
+                self.assertIn("is not set", notes[0])
+
+    @unittest.skipIf(os.name == "nt" or os.geteuid() == 0, "needs folder permissions that apply to this user")
+    def test_a_folder_the_system_refuses_is_not_judged(self) -> None:
+        """A real refusal, a folder inside one this user cannot search, as macOS refuses a scheduled run the Desktop:
+        the sign counts as absent and the setting's folder is left unjudged, on whichever Python runs the tests."""
+        locked = Path(self._directory.name) / "locked"
+        folder = locked / "vault"
+
+        folder.mkdir(parents=True)
+        locked.chmod(0)
+        try:
+            notes = install.describe_vault_folder_presence(folder, VAULT_VARIABLE)
+            is_marked = install.is_present(folder)
+        finally:
+            locked.chmod(0o700)
+
+        self.assertFalse(is_marked)
+        self.assertEqual(len(notes), 1)
+        self.assertIn("Could not check", notes[0])
+
+    def test_check_shows_vault_notes_without_changing_its_result(self) -> None:
+        """--check prints the note for people, while its exit code and --check=json stay what they are without the
+        bad setting, since the scheduled install reads them."""
+        self._run_installer(apply=True)
+        settings = read_settings(self._platform)
+        outputs = {False: self._run_check_here(json_output=False), True: self._run_check_here(json_output=True)}
+
+        write_settings(self._platform, {**settings, "env": {**settings.get("env", {}), VAULT_VARIABLE: "~/vault"}})
+        text_code, text = self._run_check_here(json_output=False)
+        json_code, json_text = self._run_check_here(json_output=True)
+
+        self.assertEqual(text_code, outputs[False][0])
+        self.assertIn("not a full path", text)
+        self.assertNotIn("not a full path", outputs[False][1])
+        self.assertEqual((json_code, json_text), outputs[True])
+
+    def _run_check_here(self, json_output: bool) -> tuple[int, str]:
+        options = install.Options(
+            apply=False,
+            prune=False,
+            allow_dirty=True,
+            first_merge="",
+            check=True,
+            json_output=json_output,
+            leave_checkout=True,
+        )
+        stdout = io.StringIO()
+
+        run = mock.patch.object(install, "run_command", self._commands.run)
+        which = mock.patch.object(install.shutil, "which", find_any_command)
+
+        with run, which, redirect_stdout(stdout):
+            code = install.check_here(self._platform, options, None)
+        return code, stdout.getvalue()
+
     def test_vault_folder_setting_survives_and_is_not_reported(self):
         write_settings(self._platform, {"env": {VAULT_VARIABLE: FIRST_VAULT_FOLDER}})
         self._run_installer(apply=True)
@@ -1822,7 +1952,7 @@ class InstallerTest(unittest.TestCase):
             self.assertEqual(read_settings(platform)["env"][VAULT_VARIABLE], folder)
         self.assertFalse(install.list_setting_names(repository) & set(install.PER_COMPUTER_SETTINGS))
 
-    def test_scheduled_tasks_are_left_alone(self):
+    def test_scheduled_tasks_of_the_app_are_left_alone(self):
         task = self._platform.claude_home / SCHEDULED_TASKS_DIRECTORY / "weekly-review" / "SKILL.md"
         task.parent.mkdir(parents=True)
         task.write_text(LOCAL_LINE + "\n", encoding="utf-8")
@@ -1830,11 +1960,22 @@ class InstallerTest(unittest.TestCase):
         local_only = "\n".join(self._check()[install.LOCAL_ONLY_SECTION])
 
         self.assertEqual(task.read_text(encoding="utf-8"), LOCAL_LINE + "\n")
-        self.assertFalse(any(SCHEDULED_TASKS_DIRECTORY in change for change in installer._changes))
+        other_changes = [
+            change
+            for change in installer._changes
+            if SCHEDULED_TASKS_DIRECTORY in change and install.WEEKLY_CHECK_INSTRUCTION_FILE not in change
+        ]
+
+        self.assertEqual(other_changes, [])
         self.assertNotIn(SCHEDULED_TASKS_DIRECTORY, local_only)
 
     def _check(self) -> dict[str, Any]:
         return list_check_sections(self._platform, self._commands)
+
+    def _list_vault_notes(self) -> list[str]:
+        notes = self._run_installer(apply=False)._notes
+
+        return [note for note in notes if VAULT_VARIABLE in note]
 
     def _run_installer(
         self,
@@ -3104,28 +3245,85 @@ class ReviewedSourceTest(CheckoutRepositoriesTestCase):
             install.check_repository_clean(run, self._checkout)
         self.assertEqual(raised.exception.exit_code, install.EXIT_DIRTY_REPOSITORY)
 
-    def test_only_an_apply_without_allow_dirty_checks_the_source(self):
-        self._make_task_branch()
+    def test_a_checkout_installs_its_commit_from_a_clone_unless_told_otherwise(self) -> None:
+        """Files only on disk, ignored by Git or hidden from it, passed the clean check and were installed (review,
+        2026-12-17), so a checkout installs its commit from a clone; a copy, or --allow-dirty on purpose, installs
+        where it runs."""
         platform = make_test_platform(self._root)
+        copy = self._copy(self._read_head(self._checkout))
         cases = (
-            (install.Options(apply=True, prune=False, allow_dirty=False, first_merge=""), True),
-            (install.Options(apply=True, prune=False, allow_dirty=True, first_merge=""), False),
-            (install.Options(apply=False, prune=False, allow_dirty=False, first_merge=""), False),
+            (self._checkout, install.Options(apply=True, prune=False, allow_dirty=False, first_merge=""), True),
+            (self._checkout, install.Options(apply=False, prune=False, allow_dirty=False, first_merge=""), True),
+            (self._checkout, install.Options(apply=True, prune=False, allow_dirty=True, first_merge=""), False),
+            (copy, install.Options(apply=True, prune=False, allow_dirty=False, first_merge=""), False),
         )
 
-        for options, stops in cases:
+        for repository, options, clones in cases:
             with (
-                self.subTest(apply=options.apply, allow_dirty=options.allow_dirty),
-                mock.patch.object(install, "REPOSITORY_ROOT", self._checkout),
-                mock.patch.object(install, "check_registered_entries"),
-                mock.patch.object(install, "check_hook_commands"),
-                mock.patch.object(install, "Installer") as installer,
+                self.subTest(repository=repository.name, apply=options.apply, allow_dirty=options.allow_dirty),
+                self._patch_install_run(repository) as (installer, commit_copy),
             ):
-                if stops:
-                    self.assertRaises(install.InstallError, install.run_install, platform, options)
-                else:
-                    self.assertEqual(install.run_install(platform, options), 0)
-                self.assertEqual(installer.called, not stops)
+                self.assertEqual(install.run_install(platform, options), 0)
+                self.assertEqual(commit_copy.called, clones)
+                self.assertEqual(installer.called, not clones)
+
+    def test_a_task_branch_installs_nothing(self) -> None:
+        platform = make_test_platform(self._root)
+        options = install.Options(apply=True, prune=False, allow_dirty=False, first_merge="")
+
+        self._make_task_branch()
+        with self._patch_install_run(self._checkout) as (installer, commit_copy):
+            self.assertRaises(install.InstallError, install.run_install, platform, options)
+        installer.assert_not_called()
+        commit_copy.assert_not_called()
+
+    def test_a_hand_apply_stops_before_cloning_without_the_recorded_default_branch(self) -> None:
+        """The copy reads the recorded default branch, so a checkout that passed by asking origin had its installed
+        record forgotten before the copy stopped (review of the plan, 2026-12-17)."""
+        self._git(self._checkout, "config", "remote.origin.followRemoteHEAD", "never")
+        self._git(self._checkout, "remote", "set-head", "origin", "--delete")
+        self._assert_hand_apply_stops_before_cloning(HEAD_REPAIR)
+
+    def test_a_hand_apply_stops_before_cloning_when_the_default_branch_was_renamed(self) -> None:
+        self._git(self._merger, "branch", "-m", "main", "trunk")
+        self._git(self._merger, "push", "-q", "origin", "trunk")
+        self._git(self._remote, "symbolic-ref", "HEAD", "refs/heads/trunk")
+        self._assert_hand_apply_stops_before_cloning(HEAD_REPAIR)
+
+    def test_a_hand_apply_stops_before_cloning_without_the_hook_commands(self) -> None:
+        missing = install.InstallError(install.EXIT_COMMAND_FAILED, "python3 is missing")
+
+        with mock.patch.object(install, "check_hook_commands", side_effect=missing):
+            self._assert_hand_apply_stops_before_cloning("python3 is missing")
+
+    def test_a_commit_copy_forgets_the_installed_commit_only_when_it_applies(self) -> None:
+        platform = make_test_platform(self._root)
+        record = install.find_installed_record(platform.home)
+        cases = (
+            (install.Options(apply=True, prune=False, allow_dirty=False, first_merge=""), record),
+            (install.Options(apply=False, prune=False, allow_dirty=False, first_merge=""), None),
+        )
+
+        for options, forgotten in cases:
+            with self.subTest(apply=options.apply), mock.patch.object(install, "run_copy", return_value=0) as copy:
+                install.run_commit_copy(
+                    self._checkout, self._checkout, platform, options, install.run_command, mock.Mock(), "c", None
+                )
+            self.assertEqual(copy.call_args.args[-1], forgotten)
+
+    def test_a_copy_git_cannot_read_stops_rather_than_cloning_again(self) -> None:
+        copy = self._copy(self._read_head(self._checkout))
+        answer = subprocess.CompletedProcess([], 128, "", "fatal: broken")
+
+        with self.assertRaises(install.InstallError) as raised:
+            install.is_upstream_copy(lambda arguments: answer, copy)
+        self.assertEqual(raised.exception.exit_code, install.EXIT_COMMAND_FAILED)
+
+    def test_a_folder_that_is_no_copy_asks_git_nothing(self) -> None:
+        asked: list[Sequence[str]] = []
+
+        self.assertFalse(install.is_upstream_copy(asked.append, self._checkout))
+        self.assertEqual(asked, [])
 
     def test_local_and_network_addresses_are_told_apart(self):
         cases = {
@@ -3214,6 +3412,39 @@ class ReviewedSourceTest(CheckoutRepositoriesTestCase):
             self._check(repository)
         self.assertEqual(raised.exception.exit_code, exit_code)
         self.assertIn(text, str(raised.exception))
+
+    def _assert_hand_apply_stops_before_cloning(self, text: str) -> None:
+        platform = make_test_platform(self._root)
+        record = install.find_installed_record(platform.home)
+        options = install.Options(apply=True, prune=False, allow_dirty=False, first_merge="")
+
+        record.parent.mkdir(parents=True)
+        install.write_installed_record(record, PREVIOUS_COMMIT, platform)
+        with (
+            mock.patch.object(install, "REPOSITORY_ROOT", self._checkout),
+            mock.patch.object(install, "check_registered_entries"),
+            mock.patch.object(install, "run_copy") as copy,
+            mock.patch.object(install, "Installer") as installer,
+            redirect_stdout(io.StringIO()),
+            self.assertRaises(install.InstallError) as raised,
+        ):
+            install.run_install(platform, options)
+        self.assertIn(text, str(raised.exception))
+        copy.assert_not_called()
+        installer.assert_not_called()
+        self.assertTrue(record.exists())
+
+    @contextmanager
+    def _patch_install_run(self, repository: Path) -> Iterator[tuple[mock.MagicMock, mock.MagicMock]]:
+        with (
+            mock.patch.object(install, "REPOSITORY_ROOT", repository),
+            mock.patch.object(install, "check_registered_entries"),
+            mock.patch.object(install, "check_hook_commands"),
+            mock.patch.object(install, "Installer") as installer,
+            mock.patch.object(install, "run_commit_copy", return_value=0) as commit_copy,
+            redirect_stdout(io.StringIO()),
+        ):
+            yield installer, commit_copy
 
 
 @unittest.skipIf(sys.platform == "win32", "the install lock uses fcntl, which Windows lacks")

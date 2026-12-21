@@ -46,7 +46,7 @@ from collections import Counter
 from collections.abc import Iterable, Iterator
 from typing import Any
 
-from command_calls import expand_calls
+from command_calls import INNER_DEPTH, add_inner_calls, expand_calls, expand_command
 from command_reading import join_cwd, join_folder
 from hook_failure import (
     OUTPUT_KEY,
@@ -72,7 +72,7 @@ from secret_text import (
     split_key,
 )
 from shell_command import PIPE_TEXT_COMMANDS, CommandCall, SecretCodeError
-from tool_calls import FILE_PATH_KEYS, SHELL_TOOLS, read_tool_patch
+from tool_calls import FILE_PATH_KEYS, SHELL_TOOLS, read_command, read_tool_patch
 
 _HOOK_NAME = "secret-read-guard-hook"
 _EVENT_KEY = "hook_event_name"
@@ -103,6 +103,11 @@ _REFUSAL_ADVICE = (
 _FAILURE_REASON = (
     "The secret read guard could not finish judging this call ({error}), so it refuses it rather than let a secret "
     "through. Retry it; if it keeps failing, tell the user."
+)
+_NESTING_START = "The secret read guard refused this call, since it holds commands it does not read:"
+_NESTING_REASON = (
+    f"commands nested more than {INNER_DEPTH} levels deep in ssh and package runners such as npx, so a secret one of "
+    "them shows would pass unseen; run the inner command with fewer levels around it"
 )
 _MASKING_FAILURE_NOTICE = "[hidden: the secret masking hook failed on this result]"
 _MARK_PATTERN = re.compile(f"{MASK_MARK_PATTERN.pattern}|{re.escape(_MASKING_FAILURE_NOTICE)}")
@@ -148,7 +153,9 @@ def _judge_call(hook_input: dict[str, Any]) -> dict[str, Any] | None:
     reads = _list_secret_reads(tool_name, tool_input, cwd)
     mark_writes = _list_mark_writes(tool_name, tool_input, cwd)
 
-    if reads:
+    if reads == [_NESTING_REASON]:
+        return make_decision(Decision.DENY, [_NESTING_START, _NESTING_REASON])
+    elif reads:
         return make_decision(Decision.DENY, [_REFUSAL_START, *reads, _REFUSAL_ADVICE])
     elif mark_writes:
         return make_decision(Decision.DENY, [_MARK_WRITE_START, *mark_writes, _MARK_WRITE_ADVICE])
@@ -159,7 +166,7 @@ def _judge_call(hook_input: dict[str, Any]) -> dict[str, Any] | None:
 def _list_secret_reads(tool_name: str, tool_input: dict[str, Any], cwd: str | None) -> list[str]:
     """The connector check comes last, since the terminal connector runs shell commands and is read as one."""
     if tool_name in SHELL_TOOLS:
-        return list_secret_reads(expand_calls(tool_name, tool_input, cwd))
+        return _list_shell_reads(read_command(tool_input), cwd)
     elif tool_name in _READ_PATH_KEYS:
         return _list_file_tool_reads(tool_name, tool_input, cwd)
     elif tool_name == _GREP_TOOL:
@@ -168,6 +175,16 @@ def _list_secret_reads(tool_name: str, tool_input: dict[str, Any], cwd: str | No
         return _describe_secrets(list(_list_input_paths(tool_input)), cwd)
     else:
         return []
+
+
+def _list_shell_reads(command: str, cwd: str | None) -> list[str]:
+    """The secrets a shell line shows, and the commands it nests too deep to read: the guard refuses those rather
+    than pass a read it did not see, as the shell guard does for Codex (review of plan v1, 2026-12-17, after a loop's
+    names handed through four levels of `ssh` to `xargs cat` passed)."""
+    expanded = add_inner_calls(expand_command(command, cwd))
+    nesting = [] if expanded.is_complete else [_NESTING_REASON]
+
+    return [*list_secret_reads(expanded.calls), *nesting]
 
 
 def _list_file_tool_reads(tool_name: str, tool_input: dict[str, Any], cwd: str | None) -> list[str]:

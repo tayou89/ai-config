@@ -81,6 +81,9 @@ OTHER_WORK_DIRECTORY = "/home/someone"
 NESTING_DEPTH = 16
 NESTING_READ_LIMIT = 2 * NESTING_DEPTH
 VALUE_CHAIN_LENGTH = 10
+LONG_LINE_COMMANDS = 5000
+SMALL_COMMAND_LIMIT = 10
+LAUNCHER_TEXT = b'#!/bin/bash\nexec "$CLI" "$@"\n'
 TEMP_FOLDER = os.environ.get("TMPDIR", "/tmp").rstrip("/")
 GH_ALIAS_LIST_TEXT = "co: pr checkout\nml: |-\n    pr\n    merge\nq: 'pr view'\n"
 HOSTILE_INPUT = "a[$(mark)]\n*\n\u0663 \u06f1 \u0967 \uff11\nInf 1e+06\n"
@@ -913,6 +916,16 @@ EVERY_RUN_CASES: dict[str, tuple[str, list[list[str]]]] = {
     "a definition after then": (
         'f() { if true; then g() { git "$1"; }; fi; g commit; }; f status',
         [["git", "commit"]],
+    ),
+}
+HEADER_LINE_BREAK_CASES: dict[str, tuple[str, str]] = {
+    "in on the line after case": ('case "$1"\nin s) git status;; esac', 'case "$1" in s) git status;; esac'),
+    "a comment before in": ('case "$1" # the folder\nin s) git status;; esac', 'case "$1" in s) git status;; esac'),
+    "blank lines before in": ("case x\n\n  in x) git status;; esac", "case x in x) git status;; esac"),
+    "in on the line after for": ('for x\nin status; do git "$x"; done', 'for x in status; do git "$x"; done'),
+    "in on the line after select": (
+        'select x\nin status; do git "$x"; break; done',
+        'select x in status; do git "$x"; break; done',
     ),
 }
 CONDITIONAL_CASES: dict[str, tuple[str, list[str]]] = {
@@ -1760,6 +1773,42 @@ class MathAndParameterReadingTest(unittest.TestCase):
         with self.assertRaises(ExpansionLimitError):
             expand_shell_command(command, WORK_DIRECTORY, NO_CONFIG_DIRECTORY)
 
+    def test_a_line_within_the_command_limit_is_followed(self) -> None:
+        """uv's installer, the largest script a guarded line has run, follows 11,464 commands, past the earlier limit
+        of 4,000 (2026-12-17)."""
+        command = "; ".join(["git status"] * LONG_LINE_COMMANDS)
+
+        self.assertEqual(len(expand_shell_command(command, WORK_DIRECTORY, NO_CONFIG_DIRECTORY)), LONG_LINE_COMMANDS)
+
+    def test_a_line_past_the_command_limit_is_not_followed(self) -> None:
+        command = "; ".join(["git status"] * (SMALL_COMMAND_LIMIT + 1))
+        limit = {"MAX_EXPANDED_COMMANDS": SMALL_COMMAND_LIMIT}
+
+        with mock.patch.dict(expand_shell_command.__globals__, limit), self.assertRaises(ExpansionLimitError):
+            expand_shell_command(command, WORK_DIRECTORY, NO_CONFIG_DIRECTORY)
+
+    def test_line_breaks_before_a_header_end_read_as_one_line(self) -> None:
+        """`case word`, `for name`, and `select name` may put line breaks and comments before their `in`, and zsh's
+        `case word` before its `{`, as uv's installer does after `case :$PATH:` (2026-12-17); zsh's form is read below."""
+        for name, (split, joined) in HEADER_LINE_BREAK_CASES.items():
+            with self.subTest(name, command=split):
+                calls = expand_shell_command(split, WORK_DIRECTORY, NO_CONFIG_DIRECTORY)
+                one_line = expand_shell_command(joined, WORK_DIRECTORY, NO_CONFIG_DIRECTORY)
+
+                self.assertEqual([call.argv for call in calls], [call.argv for call in one_line])
+
+    def test_zsh_reads_a_line_break_before_the_brace_of_case(self) -> None:
+        calls = expand_shell_command("zsh -c 'case x\n{ (x) git status;; }'", WORK_DIRECTORY, NO_CONFIG_DIRECTORY)
+
+        self.assertIn(["case", "x", "{"], [call.argv for call in calls])
+
+    def test_a_line_break_before_another_word_ends_the_header(self) -> None:
+        for command in ["case x\ngit status", "for x\ngit status"]:
+            with self.subTest(command=command):
+                calls = expand_shell_command(command, WORK_DIRECTORY, NO_CONFIG_DIRECTORY)
+
+                self.assertIn(["git", "status"], [call.argv for call in calls])
+
     def test_nested_math_is_read_a_bounded_number_of_times(self) -> None:
         """Math found not to close is taken back and read as a substitution, and a line with quotes in math is read
         by both shells' rules, so without the record of places found not to be arithmetic a nesting
@@ -1794,6 +1843,24 @@ class WrittenFilesTest(unittest.TestCase):
                 last = expand_shell_command(command, OTHER_WORK_DIRECTORY, NO_CONFIG_DIRECTORY)[-1]
 
                 self.assertEqual((last.write_targets, last.cwd), (expected, cwd))
+
+    def test_a_command_of_input_redirections_alone_reads_them(self) -> None:
+        """Like a command of written targets alone, it still opens and reads its input: bash reads `$(< in)` as
+        `$(cat in)`, and zsh shows a lone `< in` through `more` (2026-12-17)."""
+        commands = ["< in", "x=$(< in)", 'echo "$(<in)"', "x=1 < in > out"]
+
+        for command in commands:
+            with self.subTest(command=command):
+                calls = expand_shell_command(command, WORK_DIRECTORY, NO_CONFIG_DIRECTORY)
+
+                self.assertIn(([], ["in"]), [(call.argv, call.input_files) for call in calls])
+
+    def test_a_function_reads_its_definition_input_on_each_call(self) -> None:
+        """A function definition's own input redirections apply on each call, so `f() { cat; } < in; f` shows the
+        file (review of plan v1, 2026-12-17)."""
+        calls = expand_shell_command("f() { cat; } < in; f", WORK_DIRECTORY, NO_CONFIG_DIRECTORY)
+
+        self.assertIn((["cat"], ["in"]), [(call.argv, call.input_files) for call in calls])
 
 
 class RemoteCopyOperandTest(unittest.TestCase):
@@ -2658,6 +2725,188 @@ class UnreadCodeTest(unittest.TestCase):
                 calls = expand_shell_command(command, str(self.folder), NO_CONFIG_DIRECTORY)
 
                 self.assertEqual([call.argv[1:] for call in calls if call.argv[:1] == ["git"]], [git_words])
+
+    def test_a_known_app_launcher_runs_as_the_program_it_starts(self) -> None:
+        """Orca's launcher hands its words to the program it starts (`exec "$CLI" "$@"`), so a call of it by its path
+        is read as the call itself for every guard, while another script with the same text is read (2026-12-16,
+        after the folder guard refused a master's start of a task tab)."""
+        launcher = self.folder / "orca"
+        other = self.folder / "tool"
+        command = "{} worktree create --prompt 'read /work/a.md'"
+        known_launchers = {"_KNOWN_APP_LAUNCHERS": (str(launcher),)}
+
+        for path in (launcher, other):
+            path.write_bytes(LAUNCHER_TEXT)
+            path.chmod(PROGRAM_MODE)
+        with mock.patch.dict(expand_shell_command.__globals__, known_launchers):
+            known = expand_shell_command(command.format(launcher), str(self.folder), NO_CONFIG_DIRECTORY)
+            unknown = expand_shell_command(command.format(other), str(self.folder), NO_CONFIG_DIRECTORY)
+
+        self.assertEqual([call.argv[1:] for call in known], [["worktree", "create", "--prompt", "read /work/a.md"]])
+        self.assertFalse(known[0].runs_unread_code or known[0].dynamic_name)
+        self.assertTrue(any(call.dynamic_name for call in unknown))
+
+    def test_a_known_app_launcher_is_read_when_the_line_changes_what_it_runs(self) -> None:
+        """A launcher runs the program a variable names, and a variable or a function the line sets can change any of
+        its commands, so then it is read as the script it is (2026-12-17)."""
+        launcher = self.folder / "orca"
+        commands = [
+            f"CLI=/bin/rm {launcher} -rf x",
+            f"export CLI=/bin/rm; {launcher} -rf x",
+            f"env CLI=/bin/rm {launcher} -rf x",
+        ]
+        function_line = f"cat() {{ :; }}; export -f cat; {launcher} -rf x"
+        export_lines = [f"export CLI; {launcher} -rf x", f"typeset -x CLI; {launcher} -rf x"]
+        known_launchers = {"_KNOWN_APP_LAUNCHERS": (str(launcher),)}
+
+        launcher.write_bytes(LAUNCHER_TEXT)
+        launcher.chmod(PROGRAM_MODE)
+        with mock.patch.dict(expand_shell_command.__globals__, known_launchers):
+            for command in commands:
+                with self.subTest(command=command):
+                    calls = expand_shell_command(command, str(self.folder), NO_CONFIG_DIRECTORY)
+
+                    self.assertIn(["/bin/rm", "-rf", "x"], [call.argv for call in calls])
+            function_calls = expand_shell_command(function_line, str(self.folder), NO_CONFIG_DIRECTORY)
+            export_calls = [
+                expand_shell_command(line, str(self.folder), NO_CONFIG_DIRECTORY) for line in export_lines
+            ]
+
+        self.assertTrue(any(call.dynamic_name for call in function_calls))
+        for line, calls in zip(export_lines, export_calls):
+            with self.subTest(line=line):
+                self.assertTrue(any(call.dynamic_name for call in calls))
+
+    def test_a_known_app_launcher_stays_one_call_beside_the_snapshot_functions(self) -> None:
+        """Every session's shell snapshot defines functions, which a launcher's bash never sees, so they leave it one
+        call, while a line that marks one with `-f` has it read (review of plan v1, 2026-12-17)."""
+        launcher = self.folder / "orca"
+        config = self.folder / "config"
+        snapshots = config / "shell-snapshots"
+        known_launchers = {"_KNOWN_APP_LAUNCHERS": (str(launcher),)}
+
+        snapshots.mkdir(parents=True)
+        (snapshots / "snapshot-zsh-1-a.sh").write_text("greet () {\n\techo hi\n}\n")
+        launcher.write_bytes(LAUNCHER_TEXT)
+        launcher.chmod(PROGRAM_MODE)
+        with mock.patch.dict(expand_shell_command.__globals__, known_launchers):
+            greeting = expand_shell_command("greet", str(self.folder), config)
+            plain = expand_shell_command(f"{launcher} -rf x", str(self.folder), config)
+            marked = expand_shell_command(f"export -f greet; {launcher} -rf x", str(self.folder), config)
+
+        self.assertIn(["echo", "hi"], [call.argv for call in greeting])
+        self.assertEqual([call.argv for call in plain], [[str(launcher), "-rf", "x"]])
+        self.assertTrue(any(call.dynamic_name for call in marked))
+
+    def test_a_link_to_a_known_app_launcher_under_another_name_is_read(self) -> None:
+        """Checks that know Orca by its program's name would miss a link named otherwise, so such a link is read as
+        the script it is, while one with the launcher's name stays one call (review of plan v1, 2026-12-17)."""
+        launcher = self.folder / "app" / "orca"
+        other_name = self.folder / "mytool"
+        same_name = self.folder / "bin" / "orca"
+        known_launchers = {"_KNOWN_APP_LAUNCHERS": (str(launcher),)}
+
+        launcher.parent.mkdir()
+        same_name.parent.mkdir()
+        launcher.write_bytes(LAUNCHER_TEXT)
+        launcher.chmod(PROGRAM_MODE)
+        other_name.symlink_to(launcher)
+        same_name.symlink_to(launcher)
+        with mock.patch.dict(expand_shell_command.__globals__, known_launchers):
+            other_calls = expand_shell_command(f"{other_name} -rf x", str(self.folder), NO_CONFIG_DIRECTORY)
+            same_calls = expand_shell_command(f"{same_name} -rf x", str(self.folder), NO_CONFIG_DIRECTORY)
+
+        self.assertTrue(any(call.dynamic_name for call in other_calls))
+        self.assertEqual([call.argv for call in same_calls], [[str(same_name), "-rf", "x"]])
+
+    def test_a_known_app_launcher_is_read_when_the_line_may_change_its_file(self) -> None:
+        """A line that replaces the launcher, the link it is called by, or a folder on its way before or while it
+        runs, runs whatever takes its place, so the launcher is read as the script it is then (review of the code,
+        2026-12-17)."""
+        launcher = self.folder / "app" / "orca"
+        link = self.folder / "lnk" / "orca"
+        linked_folder = self.folder / "linked"
+        other = self.folder / "other.sh"
+        known_launchers = {"_KNOWN_APP_LAUNCHERS": (str(launcher),)}
+        commands = [
+            f"ln -sf {other} {link} && {link} -rf x",
+            f"({link} -rf x) & ln -sf {other} {link}",
+            f"ln -sfn {self.folder} {linked_folder} && {linked_folder}/orca -rf x",
+            f"cp {other} {launcher}; {launcher} -rf x",
+        ]
+
+        launcher.parent.mkdir()
+        link.parent.mkdir()
+        launcher.write_bytes(LAUNCHER_TEXT)
+        launcher.chmod(PROGRAM_MODE)
+        other.write_bytes(LAUNCHER_TEXT)
+        link.symlink_to(launcher)
+        linked_folder.symlink_to(launcher.parent)
+        with mock.patch.dict(expand_shell_command.__globals__, known_launchers):
+            for command in commands:
+                with self.subTest(command=command):
+                    calls = expand_shell_command(command, str(self.folder), NO_CONFIG_DIRECTORY)
+
+                    self.assertTrue(any(call.dynamic_name or call.runs_unread_code for call in calls))
+            plain = expand_shell_command(f'echo "${{HOME:-/tmp}}"; {link} -rf x', str(self.folder), NO_CONFIG_DIRECTORY)
+
+        self.assertEqual(plain[-1].argv, [str(link), "-rf", "x"])
+        self.assertFalse(any(call.dynamic_name or call.runs_unread_code for call in plain))
+
+    def test_a_hard_link_to_a_known_app_launcher_is_read(self) -> None:
+        """A hard link is the same file under another path, which a check that knows Orca by its path would miss, so
+        it is read as the script it is (review of the code, 2026-12-17)."""
+        launcher = self.folder / "app" / "orca"
+        hard_link = self.folder / "bin" / "orca"
+        known_launchers = {"_KNOWN_APP_LAUNCHERS": (str(launcher),)}
+
+        launcher.parent.mkdir()
+        hard_link.parent.mkdir()
+        launcher.write_bytes(LAUNCHER_TEXT)
+        launcher.chmod(PROGRAM_MODE)
+        os.link(launcher, hard_link)
+        with mock.patch.dict(expand_shell_command.__globals__, known_launchers):
+            calls = expand_shell_command(f"{hard_link} -rf x", str(self.folder), NO_CONFIG_DIRECTORY)
+
+        self.assertTrue(any(call.dynamic_name for call in calls))
+
+    def test_a_parameter_that_assigns_makes_its_variable_unknown(self) -> None:
+        """`${NAME:=value}` and its kin set the variable when they expand, and the parser does not follow `unset` or
+        whether it was set, so the variable holds an unknown value from then on, and through `${!NAME:=…}` any name
+        may (review of the code, 2026-12-17)."""
+        launcher = self.folder / "orca"
+        commands = [
+            'C=status; : "${C::=commit}"; git $C',
+            'C=status; : "${C:=commit}"; git $C',
+            'C=status; N=C; : "${!N:=commit}"; git $C',
+            "C=status; true <<EOF\n${C::=commit}\nEOF\ngit $C",
+            "C=status; (( 0 && 1${C:=commit} )); git $C",
+        ]
+        launcher_lines = [
+            f'true "${{CLI:=/bin/rm}}"; export CLI; {launcher} -rf x',
+            f'true "${{CLI::=/bin/rm}}"; {launcher} -rf x',
+            f"true <<EOF\n${{CLI::=/bin/rm}}\nEOF\n{launcher} -rf x",
+            f"true 3<<EOF\n${{CLI::=/bin/rm}}\nEOF\n{launcher} -rf x",
+            f"(( 0 && 1${{CLI::=/bin/rm}} )); {launcher} -rf x",
+            f'true "${{(q)^CLI::=/bin/rm}}"; {launcher} -rf x',
+            f'true "${{(P)${{N:-CLI}}::=/bin/rm}}"; {launcher} -rf x',
+            f'true "${{a[b[0]]:=x}}"; {launcher} -rf x',
+        ]
+        known_launchers = {"_KNOWN_APP_LAUNCHERS": (str(launcher),)}
+
+        launcher.write_bytes(LAUNCHER_TEXT)
+        launcher.chmod(PROGRAM_MODE)
+        for command in commands:
+            with self.subTest(command=command):
+                calls = expand_shell_command(command, str(self.folder), NO_CONFIG_DIRECTORY)
+
+                self.assertIn(1, calls[-1].dynamic_words)
+        with mock.patch.dict(expand_shell_command.__globals__, known_launchers):
+            for command in launcher_lines:
+                with self.subTest(command=command):
+                    calls = expand_shell_command(command, str(self.folder), NO_CONFIG_DIRECTORY)
+
+                    self.assertTrue(any(call.dynamic_name for call in calls))
 
 
 class GitSettingsFilesTest(unittest.TestCase):
