@@ -10,19 +10,19 @@ Apply these rules before spawning any agent (sub-agent or team agent) and when c
 
 ## 1. Plan Agents Before Starting Them
 
-Start an agent only as part of a plan or step that `work-principles` 2 lets go on after its independent review, with its count, role/scope for each, and cost concerns in that plan, without waiting for approval (decision 2026-12-05). A user-invoked skill whose instructions spawn agents (e.g. `/domain-pass`) covers the agents it describes. A reviewer a rule requires needs no separate approval: the checklist reviewer of a large commit (`git-commit`) and a checkpoint reviewer (section 7), on Gemini or Codex or on a Claude model in its place; record that it ran in its packet or the pull request (user decisions, 2026-11-09 and 2026-11-18). Ask before max effort and before any Codex or Gemini run other than the reviews section 14 allows. An agent that only stands in for a tool the session lacks, such as the app's web-fetch agent reading a page, is a tool call: it needs no approval, and its prompt needs no skills (user decision, 2026-11-11). Starting another session follows the session rules in `collaboration-core` and `session-management` "Working alongside other sessions", not this section.
+Start an agent only as part of a plan or step that `work-principles` 2 lets go on after its independent review, with its count, role/scope for each, and cost concerns in that plan, without waiting for approval (decision 2026-12-05). A stage subagent a main session or project master starts under `session-management` "Stages and subagents", such as the one that writes the plan, needs no earlier plan: its prompt holds that stage's scope, model, and effort (decision 2026-12-20). A user-invoked skill whose instructions spawn agents (e.g. `/domain-pass`) covers the agents it describes. A reviewer a rule requires needs no separate approval: the checklist reviewer of a large commit (`git-commit`) and a checkpoint reviewer (section 7), on Gemini or Codex or on a Claude model in its place; record that it ran in its packet or the pull request (user decisions, 2026-11-09 and 2026-11-18). Ask before max effort and before any Codex or Gemini run other than the reviews section 14 allows. An agent that only stands in for a tool the session lacks, such as the app's web-fetch agent reading a page, is a tool call: it needs no approval, and its prompt needs no skills (user decision, 2026-11-11). Starting another session follows the session rules in `collaboration-core` and `session-management` "Working alongside other sessions", not this section.
 
 ## 2. Propose Delegation When It Improves the Work
 
-For optional delegation, propose a split when the expected gain in correctness or completion outweighs the added context, coordination, and review work, and state that gain and the proposed scope under section 1.
+For optional delegation, which a coordinating session's stage subagents are not, propose a split when the expected gain in correctness or completion outweighs the added context, coordination, and review work, and state that gain and the proposed scope under section 1.
 
 ## 3. Parallel Work Needs Independent Tracks
 
-Propose parallel agents only for sizeable tracks that can proceed without each other's results, and show their ownership and dependencies in the split plan.
+Propose parallel agents only for sizeable tracks that can proceed without each other's results, and show their ownership and dependencies in the split plan; a coordinating session's independent stage subagents need no such proposal. Agents that write files also follow the file-overlap, one-at-a-time merge, and test rules in `session-management` "Stages and subagents", since parallel writers to the same files conflict.
 
 ## 4. Keep Small Optional Tasks in the Current Session
 
-Handle optional tasks that need only a handful of tool calls in the current session, and use one agent when one is enough. These choices do not replace the reviews section 7 requires or agents the user asks for.
+Handle optional tasks that need only a handful of tool calls in the current session, apart from a coordinating session, which keeps only what `session-management` allows it, and use one agent when one is enough. These choices do not replace the reviews section 7 requires or agents the user asks for.
 
 ## 5. Token Budgeting
 

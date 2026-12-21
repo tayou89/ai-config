@@ -88,6 +88,7 @@ TEST_FILE_TIMEOUT_SECONDS = 600.0
 WAIT_POLL_SECONDS = 0.05
 SECONDS_PER_MINUTE = 60.0
 SLOWEST_FILES_SHOWN = 5
+FILE_TIMES_HEADING = "Time per file, slowest first:"
 OUTPUT_SUFFIX = ".out"
 RECORD_SUFFIX = ".json"
 ENCODING = "utf-8"
@@ -408,17 +409,23 @@ def read_counts(record: Path) -> tuple[int, int] | None:
 def describe_test_run(results: list[TestFileResult], workers: int, seconds: float) -> str:
     tests = sum(result.tests for result in results)
     skipped = sum(result.skipped for result in results)
-    slowest = sorted(results, key=lambda result: result.seconds, reverse=True)[:SLOWEST_FILES_SHOWN]
-    slowest_text = ", ".join(f"{result.name} {result.seconds:.0f}s" for result in slowest)
+    by_time = sorted(results, key=lambda result: (-result.seconds, result.name))
+    slowest_text = ", ".join(f"{result.name} {result.seconds:.0f}s" for result in by_time[:SLOWEST_FILES_SHOWN])
+    file_times = "\n".join([FILE_TIMES_HEADING, *map(describe_file_time, by_time)])
     failed = sorted(describe_failed_file(result) for result in results if not result.passed)
     summary = f"Ran {tests} tests ({skipped} skipped) in {len(results)} files, {workers} at once, {seconds:.0f}s"
 
     if failed:
-        return f"{summary}; slowest: {slowest_text}\nFAILED: {', '.join(failed)}"
+        return f"{summary}; slowest: {slowest_text}\n{file_times}\nFAILED: {', '.join(failed)}"
     elif tests == 0:
         return f"{summary}\nFAILED: {NO_TESTS_FAILURE}"
     else:
-        return f"{summary}; slowest: {slowest_text}\nOK"
+        return f"{summary}; slowest: {slowest_text}\n{file_times}\nOK"
+
+
+def describe_file_time(result: TestFileResult) -> str:
+    """Every file's time, so the file whose time grows shows in the next check's log."""
+    return f"  {result.seconds:7.1f}s {result.tests:5d} tests  {result.name}"
 
 
 def describe_failed_file(result: TestFileResult) -> str:
