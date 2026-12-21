@@ -7841,12 +7841,12 @@ def _read_remote_owners(listing: str | None) -> list[tuple[str, str]] | None:
     urls = dict.fromkeys(
         line.partition(GIT_REMOTE_FIELD_SEPARATOR)[2].rpartition(GIT_REMOTE_KIND_SEPARATOR)[0] for line in lines
     )
-    owners = [_read_remote_owner(url) for url in urls if not _is_disk_remote(url)]
+    owners = [_read_remote_owner(url) for url in urls if not is_disk_remote(url)]
 
     return None if listing is None or not all(owners) else [owner for owner in owners if owner]
 
 
-def _is_disk_remote(url: str) -> bool:
+def is_disk_remote(url: str) -> bool:
     """A remote Git reads from this computer's disk: a `file://` address, or a path, which has no colon, a slash
     before its first colon, or a Windows drive; any other address, and any `host:path` form however many folders its
     path has, is a network remote (git-clone(1) "GIT URLS", review of the code, 2026-12-21, after
@@ -7956,8 +7956,24 @@ def _read_pull_request_address(address: str) -> tuple[str, str] | None:
 
 def is_own_github_owner(owner: str, environment: Mapping[str, str]) -> bool:
     """Whether the account gh is signed in to on github.com is this owner, read from gh's own settings without a
-    network call; GitHub names do not depend on case (decision 2026-12-06: `남의 저장소는 그대로 묻음`)."""
-    return _is_own_repository((GITHUB_HOST, owner.lower()), environment)
+    network call; GitHub names do not depend on case (decision 2026-12-06: `남의 저장소는 그대로 묻음`). A relative
+    settings folder counts as another owner's, since gh reads it from the folder the line runs in (code review,
+    2026-12-22)."""
+    return _reads_gh_settings_here(environment) and _is_own_repository((GITHUB_HOST, owner.lower()), environment)
+
+
+def has_only_own_remotes(folder: str | None, environment: Mapping[str, str]) -> bool:
+    """Whether a folder is in a repository whose network remotes, among which gh picks the one a call names none of, all
+    belong to the signed-in github.com account; False when the folder is known only when the line runs, outside any
+    repository, or Git cannot list its remotes (code review, 2026-12-22)."""
+    is_repository = folder is not None and _read_git_folder(folder, GIT_FOLDER_OPTION) is not None
+    remotes = _list_remote_repositories(folder) if is_repository else None
+
+    return (
+        remotes is not None
+        and _reads_gh_settings_here(environment)
+        and all(_is_own_repository(target, environment) for target in remotes)
+    )
 
 
 def _is_own_repository(target: tuple[str, str], environment: Mapping[str, str]) -> bool:

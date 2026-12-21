@@ -87,6 +87,7 @@ from __future__ import annotations
 
 import base64
 import fcntl
+import itertools
 import json
 import os
 import re
@@ -149,6 +150,9 @@ HOSTS_FILE = "hosts.yml"
 HOST_LINE = f"{GITHUB_HOST}:"
 USER_LINE = re.compile(r"^\s+user:\s*(\S+)\s*$")
 GH_FOLDER = "gh"
+GH_SETTINGS_VARIABLE = "GH_CONFIG_DIR"
+USER_SETTINGS_VARIABLE = "XDG_CONFIG_HOME"
+USER_SETTINGS_FOLDER = ".config"
 API_DELAY_KEY = "apiDelaySeconds"
 MERGE_DELAY_KEY = "mergeDelaySeconds"
 DELAY_KEYS = (API_DELAY_KEY, MERGE_DELAY_KEY)
@@ -184,8 +188,8 @@ def dispatch(state: dict[str, Any], arguments: list[str]) -> int:
         return list_pull_requests(state, arguments[2:])
     elif arguments[:2] == ["pr", "merge"]:
         return merge_pull_request(state, arguments[2:])
-    elif arguments[:1] == ["api"] and arguments[2:4] == [HOSTNAME_OPTION, GITHUB_HOST]:
-        return answer_api(state, read_api_path(state, arguments[1]), arguments[4:])
+    elif arguments[:1] == ["api"] and HOSTNAME_OPTION in arguments[2:]:
+        return answer_named_host_api(state, arguments[1], arguments[2:])
     elif arguments[:1] == ["api"]:
         return answer_api(state, read_api_path(state, arguments[1]), arguments[2:])
     elif arguments == REPOSITORY_URL_COMMAND:
@@ -202,6 +206,20 @@ def dispatch(state: dict[str, Any], arguments: list[str]) -> int:
 
 def read_repository_url(state: dict[str, Any]) -> str:
     return state.get(REPOSITORY_URL_KEY, f"https://{GITHUB_HOST}/owner/repo")
+
+
+def answer_named_host_api(state: dict[str, Any], path: str, options: list[str]) -> int:
+    """A read naming its server, as the command guards send: it is answered only on the server the repository is on and
+    only when its path names the repository, so a read that kept gh's placeholder fails here (code review,
+    2026-12-22)."""
+    host = urlparse(read_repository_url(state)).hostname or ""
+    is_placeholder = path == REPOSITORY_PATH or path.startswith(f"{REPOSITORY_PATH}/")
+
+    if options[:2] == [HOSTNAME_OPTION, host] and not is_placeholder:
+        return answer_api(state, read_api_path(state, path), options[2:])
+    else:
+        print(f"github_double: no answer for {path} with {' '.join(options[:2])}", file=sys.stderr)
+        return EXIT_FAILED
 
 
 def read_api_path(state: dict[str, Any], path: str) -> str:
@@ -225,23 +243,21 @@ def print_login() -> int:
 
 def find_gh_folder() -> Path:
     """gh's settings folder as gh finds it: GH_CONFIG_DIR, then XDG_CONFIG_HOME/gh, then ~/.config/gh."""
-    if os.environ.get("GH_CONFIG_DIR"):
-        return Path(os.environ["GH_CONFIG_DIR"])
-    elif os.environ.get("XDG_CONFIG_HOME"):
-        return Path(os.environ["XDG_CONFIG_HOME"]) / GH_FOLDER
+    gh_settings = os.environ.get(GH_SETTINGS_VARIABLE)
+    user_settings = os.environ.get(USER_SETTINGS_VARIABLE)
+
+    if gh_settings:
+        return Path(gh_settings)
+    elif user_settings:
+        return Path(user_settings) / GH_FOLDER
     else:
-        return Path.home() / ".config" / GH_FOLDER
+        return Path.home() / USER_SETTINGS_FOLDER / GH_FOLDER
 
 
 def read_hosts_login(path: Path) -> str | None:
     lines = path.read_text(encoding=ENCODING).splitlines() if path.is_file() else []
     start = lines.index(HOST_LINE) + 1 if HOST_LINE in lines else len(lines)
-    block = []
-
-    for line in lines[start:]:
-        if line and not line[0].isspace():
-            break
-        block.append(line)
+    block = itertools.takewhile(lambda line: not line or line[0].isspace(), lines[start:])
     matches = [match.group(1) for match in (USER_LINE.match(line) for line in block) if match]
 
     return matches[0] if matches else None

@@ -168,6 +168,7 @@ from shell_command import (
     GH_BUILTIN_COMMANDS,
     GH_CONFIG_VARIABLES,
     GH_EXECUTABLES,
+    GH_HOST_VARIABLE,
     GH_OPTION_VALUE_SEPARATOR,
     GH_REPOSITORY_OPTIONS,
     GH_REPOSITORY_VARIABLE,
@@ -184,6 +185,7 @@ from shell_command import (
     count_option_mentions,
     find_option_values,
     find_script_index,
+    has_only_own_remotes,
     is_gh_help_call,
     join_directory,
     list_gh_command_readings,
@@ -491,6 +493,9 @@ COMMIT_SUBCOMMAND = "commit"
 PUSH_SUBCOMMAND = "push"
 STAGE_SUBCOMMANDS = frozenset({"add", "stage"})
 RISKY_GIT_SUBCOMMANDS = frozenset({COMMIT_SUBCOMMAND, PUSH_SUBCOMMAND}) | STAGE_SUBCOMMANDS
+PUSH_ROUTE_SUBCOMMANDS = (
+    frozenset({REMOTE_SUBCOMMAND, GIT_CONFIG_SUBCOMMAND}) | LOW_LEVEL_PUSH_SUBCOMMANDS | frozenset(FOREIGN_PUSH_ACTIONS)
+)
 ADD_ALL_FLAGS = frozenset({"-A", "--all", "--no-ignore-removal"})
 ADD_UPDATE_FLAGS = frozenset({"-u", "--update"})
 ADD_FORCE_FLAGS = frozenset({"-f", "--force"})
@@ -501,6 +506,9 @@ ADD_OPTIONS_WITH_ARGUMENT = frozenset({PATHSPEC_FILE_OPTION})
 WHOLE_TREE_PATHSPEC = ":/"
 PATHSPEC_MAGIC_PREFIX = ":"
 OPTION_END = "--"
+ATTACHED_REPOSITORY_PREFIX = "-R"
+GIT_FOLDER_SUFFIX = "/.git"
+GH_TARGET_VARIABLES = frozenset({GH_REPOSITORY_VARIABLE, GH_HOST_VARIABLE})
 STATUS_TIMEOUT_SECONDS = 10
 NO_FILE_MONITOR_OPTIONS = ("-c", "core.fsmonitor=false")
 GIT_LOCATION_OPTIONS = ("--git-dir", "--work-tree")
@@ -838,26 +846,38 @@ def make_merge_finding(call: CommandCall, moves_repository: bool) -> Finding:
 
 
 def list_merge_tests(call: CommandCall, moves_repository: bool) -> list[AskTest]:
-    """Every merge reaches GitHub. The guard reads no remote repository's owner or workflow record, so a merge it cannot
-    read, or one that names its repository, is unjudged; one in this checkout asks because its recorded workflow is not
-    pull requests, which the user decides."""
-    if call.knows_every_word() and not names_merge_repository(call, moves_repository):
+    """Every merge reaches GitHub. The guard reads no remote repository's workflow record, so a merge it cannot read,
+    one that names its repository or server, and one in a folder it cannot place or whose remotes include another
+    owner's are unjudged; one in the user's own checkout asks because its recorded workflow is not pull requests, which
+    the user decides (code review, 2026-12-22)."""
+    is_own_checkout = has_only_own_remotes(call.cwd, os.environ)
+
+    if call.knows_every_word() and is_own_checkout and not names_merge_repository(call, moves_repository):
         return [AskTest.OUTSIDE, AskTest.USERS_OWN]
     else:
         return [AskTest.OUTSIDE, AskTest.UNJUDGED]
 
 
 def names_merge_repository(call: CommandCall, moves_repository: bool) -> bool:
-    """Whether a merge names its repository: -R/--repo, a pull request address, GH_REPO, or a gh api request, whose
-    path or GraphQL query names one."""
+    """Whether a merge names its repository or server: -R/--repo, a pull request address, GH_REPO or GH_HOST, or a gh
+    api request, whose path or GraphQL query names one."""
     readings = list_gh_command_readings(call.argv)
-    names_option = bool(find_option_values(call.argv[1:], GH_REPOSITORY_OPTIONS))
     names_address = any(GH_ADDRESS_SCHEME_PATTERN.match(word) for word in call.argv[1:])
     assigned = {name for name, _ in list_call_assignments(call)}
-    names_variable = GH_REPOSITORY_VARIABLE in assigned or GH_REPOSITORY_VARIABLE in os.environ
+    names_variable = bool((assigned | set(os.environ)) & GH_TARGET_VARIABLES)
     is_api = any(call.argv[reading[0]] == GH_API_COMMAND for reading in readings if reading)
 
-    return names_option or names_address or names_variable or is_api or moves_repository
+    return has_gh_repository_option(call.argv[1:]) or names_address or names_variable or is_api or moves_repository
+
+
+def has_gh_repository_option(arguments: list[str]) -> bool:
+    """-R or --repo with its value apart or after `=`, and any word that may be -R with its value attached, which gh's
+    option reader takes too; it labels questions only, since the pull-request merge refusal must not become a question
+    (code review, 2026-12-22)."""
+    options = arguments[: arguments.index(OPTION_END)] if OPTION_END in arguments else arguments
+    has_attached = any(word.startswith(ATTACHED_REPOSITORY_PREFIX) for word in options)
+
+    return bool(find_option_values(arguments, GH_REPOSITORY_OPTIONS)) or has_attached
 
 
 def find_git_commands(calls: list[CommandCall]) -> list[tuple[CommandCall, GitCommand]]:
@@ -885,12 +905,23 @@ def parse_dashed_git_command(call: CommandCall) -> GitCommand | None:
 
 
 def parse_dynamic_git_command(call: CommandCall) -> GitCommand | None:
+    """A git whose program is hidden, as `$(which git) push` is. A subcommand that pushes around git push, changes
+    where pushes go, or changes Git's settings counts only where the line itself hides the program's name, as
+    has_hidden_git_subcommand reads it, since launchers and scripts on disk pass such words to other programs (code
+    review, 2026-12-22)."""
     git_command = parse_git_command(["git", *call.argv[1:]], call.cwd) if call.dynamic_name else None
+    hides_program = call.dynamic_name and not call.is_from_script_file and not has_written_name(call.argv[0])
+    is_risky = git_command is not None and git_command.subcommand in RISKY_GIT_SUBCOMMANDS
+    is_route = git_command is not None and hides_program and is_push_route_subcommand(git_command.subcommand)
 
-    if git_command and git_command.subcommand in RISKY_GIT_SUBCOMMANDS:
+    if is_risky or is_route:
         return git_command
     else:
         return None
+
+
+def is_push_route_subcommand(subcommand: str) -> bool:
+    return subcommand in PUSH_ROUTE_SUBCOMMANDS or subcommand.startswith(REMOTE_HELPER_PREFIX)
 
 
 def find_commit_reasons(git_commands: list[tuple[CommandCall, GitCommand]]) -> list[str]:
@@ -1038,7 +1069,11 @@ def list_configuring_calls(
 
 
 def list_git_config_file_writes(calls: list[CommandCall]) -> list[CommandCall]:
-    return [call for call in calls if any(is_git_config_file(path) for path in call.list_written_files())]
+    """Calls that write or replace a Git settings file, copies and moves included, read from the folder each runs in
+    (code review, 2026-12-22)."""
+    return [
+        call for call in calls if any(is_git_config_file(path, call.cwd) for path in call.list_changed_files())
+    ]
 
 
 def changes_git_settings(git_command: GitCommand) -> bool:
@@ -1050,8 +1085,14 @@ def changes_git_settings(git_command: GitCommand) -> bool:
     return is_config_write or gives_settings
 
 
-def is_git_config_file(path: str) -> bool:
-    return f"/{path}".endswith(GIT_CONFIG_FILE_SUFFIXES)
+def is_git_config_file(path: str, folder: str | None) -> bool:
+    """A Git settings file, or a `.git` folder a copy or move may put one into, as `cp x .git/` does (code review,
+    2026-12-22)."""
+    expanded = os.path.expanduser(path)
+    placed = os.path.join(folder, expanded) if folder else expanded
+    normalized = f"/{os.path.normpath(placed).casefold()}"
+
+    return normalized.endswith(GIT_CONFIG_FILE_SUFFIXES) or normalized.endswith(GIT_FOLDER_SUFFIX)
 
 
 def find_moved_config_reasons(
@@ -1061,7 +1102,7 @@ def find_moved_config_reasons(
     """Refuse a subcommand Git does not have, which runs an alias, when the line moves Git's settings or writes them by
     hand, since the alias the expansion read may not be the one that runs; a plain `git config alias.x` write is
     followed by the expansion itself."""
-    moves_settings = moves_git_settings(calls) or any(is_git_config_file(path) for path in list_line_writes(calls))
+    moves_settings = moves_git_settings(calls) or bool(list_git_config_file_writes(calls))
     unknown = [
         call
         for call, git_command in git_commands
@@ -1868,7 +1909,10 @@ def label_ask(tests: Iterable[AskTest], reason: str) -> str:
     """Each question's first line names the tests that make it the user's (decision 2026-12-20)."""
     names = ASK_TEST_SEPARATOR.join(dict.fromkeys(test.value for test in tests))
 
-    return ASK_TEST_LINE.format(tests=names) + reason
+    if names:
+        return ASK_TEST_LINE.format(tests=names) + reason
+    else:
+        raise ValueError("a question must name at least one ask test")
 
 
 def find_production_reasons(calls: list[CommandCall]) -> list[str]:

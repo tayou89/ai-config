@@ -65,7 +65,7 @@ from pathlib import Path
 from typing import Any
 from urllib.parse import quote, urlparse
 
-from shell_command import CommandCall, is_own_github_owner
+from shell_command import CommandCall, is_disk_remote, is_own_github_owner
 
 RUN_PATH = "repos/{repository}/actions/runs/{run}"
 JOB_PATH = "repos/{repository}/actions/jobs/{job}"
@@ -155,8 +155,9 @@ GITHUB_REMOTE = re.compile(
     r"(?:https://(?:[^@/]+@)?github\.com/|ssh://git@github\.com/|git@github\.com:)([A-Za-z0-9_.-]+?)/([A-Za-z0-9_.-]+?)(?:\.git)?/?",
     re.IGNORECASE,
 )
-FILE_URL_PREFIX = "file://"
 URL_MARK = "://"
+ERROR_TEXT_LIMIT = 200
+NOT_OWNED_TEXT = "the account gh is signed in to does not own"
 REMOTE_SEPARATOR = ":"
 ORIGIN_REMOTE = "origin"
 NO_SUCH_REMOTE_EXIT = 2
@@ -286,12 +287,8 @@ def judge_rerun_call(call: CommandCall, environment: Mapping[str, str], deadline
 
         if call.cwd is None:
             return _make_refusal(["the folder it runs in is not known"])
-        elif target.repository is not None and not _is_own_repository_name(target.repository, environment):
-            return _make_refusal([f"it names {target.repository}, which the account gh is signed in to does not own"])
-        elif _is_asked_before_push(call.cwd, deadline):
-            return _make_refusal([f"the repository asks before each push ({ASK_BEFORE_PUSH_KEY})"])
         else:
-            return _judge_target(target, Path(call.cwd), deadline, program, environment)
+            return _judge_checkout(target, call.cwd, deadline, program, environment)
     except _CommandError as error:
         return _make_refusal([str(error)])
     except _ReadError as error:
@@ -388,12 +385,22 @@ def _find_gh_program(program: str, environment: Mapping[str, str]) -> str:
     line_path = environment.get(PATH_VARIABLE)
     found_for_line = shutil.which(GH_PROGRAM, path=line_path) if line_path is not None else None
 
-    if found is None or found != found_for_line or not os.path.isabs(found):
+    if found is None or found != found_for_line or not _is_found_through_absolute_entries(found, line_path or ""):
         raise _CommandError("the gh the line would run is not the one this check finds on PATH")
     elif program == GH_PROGRAM or _is_found_gh(program, found):
         return found
     else:
         raise _CommandError(f"gh is called by a path other than the one PATH finds it at: {program}")
+
+
+def _is_found_through_absolute_entries(found: str, search_path: str) -> bool:
+    """Whether every PATH entry up to the one that finds gh is absolute: a relative or empty entry is looked up from the
+    folder the line runs in, which this check's own lookup does not share (code review, 2026-12-22)."""
+    folder = os.path.normpath(os.path.dirname(found))
+    entries = [os.path.normpath(entry) if entry else entry for entry in search_path.split(os.pathsep)]
+    searched = entries[: entries.index(folder) + 1] if folder in entries else []
+
+    return bool(searched) and all(entry and os.path.isabs(entry) for entry in searched)
 
 
 def _is_found_gh(program: str, found: str) -> bool:
@@ -432,7 +439,7 @@ def _is_asked_before_push(folder: str, deadline: float) -> bool:
     elif result.returncode == GIT_CONFIG_UNSET_EXIT:
         return False
     else:
-        raise _ReadError(f"git config {ASK_BEFORE_PUSH_KEY} failed: {result.stderr.strip()[:200]}")
+        raise _ReadError(f"git config {ASK_BEFORE_PUSH_KEY} failed: {result.stderr.strip()[:ERROR_TEXT_LIMIT]}")
 
 
 def _read_origin_address(folder: str, deadline: float) -> str:
@@ -444,7 +451,7 @@ def _read_origin_address(folder: str, deadline: float) -> str:
     elif result.returncode == NO_SUCH_REMOTE_EXIT:
         return ""
     else:
-        raise _ReadError(f"git remote get-url {ORIGIN_REMOTE} failed: {result.stderr.strip()[:200]}")
+        raise _ReadError(f"git remote get-url {ORIGIN_REMOTE} failed: {result.stderr.strip()[:ERROR_TEXT_LIMIT]}")
 
 
 def _run_git(folder: str, arguments: list[str], deadline: float) -> subprocess.CompletedProcess[str]:
@@ -478,8 +485,44 @@ def _run_program(
             raise _ReadError(f"{' '.join([os.path.basename(command[0]), *command[1:]])}: {error}") from error
 
 
+def _judge_checkout(
+    target: _RerunTarget,
+    folder: str,
+    deadline: float,
+    program: str,
+    environment: Mapping[str, str],
+) -> RerunJudgment:
+    """The checkout's origin must be a github.com repository of the signed-in account and the one a name on the line
+    gives, both read on this computer, so another owner's repository is refused before GitHub is read, and gh cannot
+    pick another remote's repository past this checkout's deploy mark (decision 2026-12-06; code review, 2026-12-22)."""
+    origin = _read_origin_remote_repository(folder, deadline)
+    problems = _list_named_problems(target, origin, environment)
+
+    if problems:
+        return _make_refusal(problems)
+    elif _is_asked_before_push(folder, deadline):
+        return _make_refusal([f"the repository asks before each push ({ASK_BEFORE_PUSH_KEY})"])
+    else:
+        return _judge_target(target, origin, Path(folder), deadline, program, environment)
+
+
+def _list_named_problems(target: _RerunTarget, origin: str, environment: Mapping[str, str]) -> list[str]:
+    named = target.repository
+    problems = [
+        (
+            named is not None and not _is_own_repository_name(named, environment),
+            f"it names {named}, which {NOT_OWNED_TEXT}",
+        ),
+        (not _is_own_repository_name(origin, environment), f"the origin remote is {origin}, which {NOT_OWNED_TEXT}"),
+        (named is not None and named.lower() != origin.lower(), f"it names {named}, but the origin remote is {origin}"),
+    ]
+
+    return [text for applies, text in problems if applies]
+
+
 def _judge_target(
     target: _RerunTarget,
+    origin: str,
     cwd: Path,
     deadline: float,
     program: str,
@@ -493,20 +536,21 @@ def _judge_target(
     host, repository = _read_viewed_repository(_GitHub(cwd, deadline, (), FOLDER_REPOSITORY, program))
 
     if host == GITHUB_HOST:
-        return _judge_repository(target, repository, cwd, deadline, program, environment)
+        return _judge_repository(target, origin, repository, cwd, deadline, program, environment)
     else:
         return _make_refusal([f"the repository is on {host}, not {GITHUB_HOST}"])
 
 
 def _judge_repository(
     target: _RerunTarget,
+    origin: str,
     repository: str,
     cwd: Path,
     deadline: float,
     program: str,
     environment: Mapping[str, str],
 ) -> RerunJudgment:
-    problems = _list_repository_problems(target, repository, cwd, deadline, environment)
+    problems = _list_repository_problems(origin, repository, environment)
 
     if problems:
         return _make_refusal(problems)
@@ -516,42 +560,30 @@ def _judge_repository(
         return _judge_run(_read_target_run(target, github), github)
 
 
-def _list_repository_problems(
-    target: _RerunTarget,
-    repository: str,
-    cwd: Path,
-    deadline: float,
-    environment: Mapping[str, str],
-) -> list[str]:
-    origin = _read_origin_remote_repository(str(cwd), deadline)
+def _list_repository_problems(origin: str, repository: str, environment: Mapping[str, str]) -> list[str]:
     problems = [
+        (not _is_own_repository_name(repository, environment), f"gh picks {repository}, which {NOT_OWNED_TEXT}"),
         (
-            not _is_own_repository_name(repository, environment),
-            f"gh picks {repository}, which the account gh is signed in to does not own",
-        ),
-        (
-            target.repository is not None and target.repository.lower() != repository.lower(),
-            f"it names {target.repository}, but gh picks {repository} in this folder",
-        ),
-        (
-            origin is not None and origin.lower() != repository.lower(),
-            f"the origin remote is {origin}, not {repository}",
+            origin.lower() != repository.lower(),
+            f"the origin remote is {origin}, but gh picks {repository} in this folder",
         ),
     ]
 
     return [text for applies, text in problems if applies]
 
 
-def _read_origin_remote_repository(folder: str, deadline: float) -> str | None:
-    """The OWNER/REPO of a github.com origin; None when the folder has no origin or a local one, as a test repository
-    has; another address is refused."""
+def _read_origin_remote_repository(folder: str, deadline: float) -> str:
+    """The OWNER/REPO of the checkout's github.com origin; a missing, local, or other origin is refused, since gh may
+    then pick another remote's repository, whose deploy mark this checkout does not hold (code review, 2026-12-22)."""
     address = _read_origin_address(folder, deadline)
     match = GITHUB_REMOTE.fullmatch(address)
 
-    if match:
+    if match and not _is_unread_repository_name(match.group(1), match.group(2)):
         return f"{match.group(1)}/{match.group(2)}"
-    elif not address or address.startswith(FILE_URL_PREFIX) or REMOTE_SEPARATOR not in address:
-        return None
+    elif not address:
+        raise _CommandError(f"the checkout has no {ORIGIN_REMOTE} remote")
+    elif is_disk_remote(address):
+        raise _CommandError(f"the origin remote is not a {GITHUB_HOST} repository: it is a local path")
     else:
         host = _read_address_host(address)
 
@@ -562,7 +594,7 @@ def _read_address_host(address: str) -> str:
     """The server of a remote address without its user part, which may hold a key."""
     host = urlparse(address).hostname if URL_MARK in address else address.partition(REMOTE_SEPARATOR)[0]
 
-    return (host or "").rpartition("@")[2][:200]
+    return (host or "").rpartition("@")[2][:ERROR_TEXT_LIMIT]
 
 
 def _read_viewed_repository(github: _GitHub) -> tuple[str, str]:
@@ -574,7 +606,7 @@ def _read_viewed_repository(github: _GitHub) -> tuple[str, str]:
     if parsed.hostname and len(parts) == 2:
         return parsed.hostname, "/".join(parts)
     else:
-        raise _ReadError(f"gh named no repository: {url[:200]}")
+        raise _ReadError(f"gh named no repository: {url[:ERROR_TEXT_LIMIT]}")
 
 
 def _read_target_run(target: _RerunTarget, github: _GitHub) -> str:
@@ -789,7 +821,7 @@ def _run_gh(arguments: Sequence[str], github: _GitHub) -> str:
     if result.returncode == 0:
         return result.stdout
     else:
-        raise _ReadError(f"{' '.join([GH_PROGRAM, *arguments])} failed: {result.stderr.strip()[:200]}")
+        raise _ReadError(f"{' '.join([GH_PROGRAM, *arguments])} failed: {result.stderr.strip()[:ERROR_TEXT_LIMIT]}")
 
 
 def _parse_json(path: str, text: str) -> Any:

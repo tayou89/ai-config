@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import os
 import shutil
+import subprocess
 import time
 import unittest
 from pathlib import Path
@@ -25,10 +26,22 @@ RERUN_LINE = f"gh run rerun {RUN_ID}"
 OWN_REPOSITORY = "owner/repo"
 OWN_REPOSITORY_PATH = f"repos/{OWN_REPOSITORY}/"
 NOT_OWNED = "does not own"
-NOT_PICKED = "but gh picks owner/repo"
+NOT_OWNED_BY_LOGIN = "the account gh is signed in to does not own"
+NOT_PICKED = "but the origin remote is owner/repo"
 UNREAD_NAME = "does not read as OWNER/REPO"
 OTHER_PATH = "a path other than the one PATH finds it at"
 OTHER_GH = "not the one this check finds on PATH"
+OWN_ORIGIN = "https://github.com/owner/repo.git"
+API_READ_KINDS = (
+    "/actions/runs/",
+    "/actions/jobs/",
+    "/actions/runners",
+    "/git/ref/heads/",
+    "/contents/",
+    "/commits?sha=",
+    "/compare/",
+    "/pulls",
+)
 HIDDEN_WORD = "hidden-word"
 NOT_PLAIN = "more than one re-run in plain words"
 UNREAD_OPTION = "option this check does not read"
@@ -298,6 +311,14 @@ class CommandTest(WorldTestCase):
 
         self.record_run(head)
         self.world.update_state(jobs={JOB_ID: {"id": int(JOB_ID), "run_id": int(RUN_ID)}})
+        self.point_origin_at(OWN_ORIGIN)
+
+    def point_origin_at(self, address: str) -> None:
+        """The origin the judge reads names `address`, while pushes still go to the world's local stand-in."""
+        stand_in = self.world.git(self.world.original, "remote", "get-url", "--push", "origin")
+
+        self.world.git(self.world.original, "remote", "set-url", "origin", address)
+        self.world.git(self.world.original, "remote", "set-url", "--push", "origin", stand_in)
 
     def expand(self, line: str) -> list[Any]:
         return shell_command.expand_shell_command(line, str(self.world.original), self.world.home / ".claude")
@@ -442,10 +463,22 @@ class CommandTest(WorldTestCase):
         for line in lines:
             with self.subTest(line=line):
                 self.assert_allowed(line)
+        self.record_run(self.open_task(), event="pull_request")
+        self.assert_allowed(f"gh run rerun --job {JOB_ID} -R {OWN_REPOSITORY}")
         paths = self.list_api_paths()
+        read_kinds = {kind for path in paths for kind in API_READ_KINDS if kind in path}
 
-        self.assertTrue(paths)
+        self.assertEqual(read_kinds, set(API_READ_KINDS), paths)
         self.assertTrue(all(f"{path}/".startswith(OWN_REPOSITORY_PATH) for path in paths), paths)
+
+    def test_the_stand_in_answers_no_placeholder_on_a_named_server(self) -> None:
+        """So a read that kept gh's placeholder, or names another server, fails here (code review, 2026-12-22)."""
+        for path, host in (("repos/{owner}/{repo}", "github.com"), (f"repos/{OWN_REPOSITORY}", "example.invalid")):
+            with self.subTest(path=path, host=host):
+                command = ["gh", "api", path, "--hostname", host]
+                result = subprocess.run(command, cwd=self.world.original, capture_output=True, text=True, check=False)
+
+                self.assertNotEqual(result.returncode, 0, result.stdout)
 
     def test_refuses_another_owner_s_repository_before_reading_github(self) -> None:
         self.assert_refused(f"{RERUN_LINE} -R someone/else", NOT_OWNED)
@@ -480,7 +513,7 @@ class CommandTest(WorldTestCase):
         """gh may pick another repository than the checkout's, whose deploy mark the judge reads (review of the plan,
         2026-12-22); a fork whose upstream is another owner's still judges its own origin."""
         cases = {
-            "https://github.com/owner/repo.git": "",
+            OWN_ORIGIN: "",
             "git@github.com:Owner/repo.git": "",
             "git@github.com:owner/fork.git": "the origin remote is owner/fork",
             "https://github.com/someone/repo": "the origin remote is someone/repo",
@@ -491,12 +524,49 @@ class CommandTest(WorldTestCase):
         self.world.git(self.world.original, "remote", "add", "upstream", "https://github.com/someone/else.git")
         for origin, reason in cases.items():
             with self.subTest(origin=origin):
-                self.world.git(self.world.original, "remote", "set-url", "origin", origin)
+                self.point_origin_at(origin)
                 if reason:
                     self.assert_refused(RERUN_LINE, reason)
                     self.assertNotIn(HIDDEN_WORD, " ".join(self.judge_line(RERUN_LINE)[0].judgment.reasons))
                 else:
                     self.assert_allowed(RERUN_LINE)
+
+    def test_refuses_a_checkout_without_a_github_origin(self) -> None:
+        """gh may pick another remote's repository, past the deploy mark of this checkout, when origin names none on
+        GitHub (code review, 2026-12-22)."""
+        cases = {
+            str(self.world.remote): "is a local path",
+            f"file://{self.world.remote}": "is a local path",
+            "../elsewhere.git": "is a local path",
+        }
+
+        self.world.git(self.world.original, "remote", "add", "github", OWN_ORIGIN)
+        for origin, reason in cases.items():
+            with self.subTest(origin=origin):
+                self.point_origin_at(origin)
+                self.assert_refused(RERUN_LINE, reason)
+        self.world.git(self.world.original, "remote", "remove", "origin")
+        self.assert_refused(RERUN_LINE, "has no origin remote")
+
+    def test_refuses_another_owner_s_origin_before_reading_github(self) -> None:
+        self.point_origin_at("https://github.com/someone/repo.git")
+
+        self.assert_refused(RERUN_LINE, f"the origin remote is someone/repo, which {NOT_OWNED_BY_LOGIN}")
+        self.assertEqual([call for call in self.world.list_gh_calls() if call[:1] in (["api"], ["repo"])], [])
+
+    def test_refuses_where_gh_reads_its_settings_from_the_call_s_folder(self) -> None:
+        """A relative settings folder is read from the folder the line runs in, which the hook's own read may not share
+        (reviews of the code, 2026-12-17 and 2026-12-22)."""
+        for variable in ("GH_CONFIG_DIR", "XDG_CONFIG_HOME"):
+            with self.subTest(variable=variable):
+                self.assert_refused(RERUN_LINE, NOT_OWNED, {variable: "relative/gh"})
+
+    def test_refuses_a_path_that_looks_in_the_call_s_folder_before_gh(self) -> None:
+        for entry in ("relative-bin", ""):
+            path = os.pathsep.join([entry, os.environ["PATH"]])
+
+            with self.subTest(entry=entry), mock.patch.dict(os.environ, {"PATH": path}):
+                self.assert_refused(RERUN_LINE, OTHER_GH)
 
     def test_refuses_where_gh_s_repository_belongs_to_another_owner(self) -> None:
         self.world.update_state(repositoryUrl="https://github.com/someone/repo")

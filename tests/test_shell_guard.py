@@ -851,6 +851,8 @@ CASES = [
     GuardCase("combined", DEEP_NESTING, DENY),
     GuardCase("merge", "gh pr merge 3 --squash", DENY, "workflow"),
     GuardCase("merge", "gh pr merge --admin --squash", DENY, "workflow"),
+    GuardCase("merge", "gh pr merge 3 -Rowner/repo", DENY, "workflow"),
+    GuardCase("merge", "gh pr merge 3 --body -Rx", DENY, "workflow"),
     GuardCase("merge", "sh -c 'gh pr merge 3'", DENY, "workflow"),
     GuardCase("merge", "gh api -X PUT repos/o/r/pulls/3/merge", DENY, "workflow"),
     GuardCase("merge", "gh api --method=put /repos/o/r/pulls/3/merge", DENY, "workflow"),
@@ -1169,6 +1171,20 @@ CASES = [
     GuardCase("push route", "printf '[remote \"x\"]\\n' >> .git/config && git push", DENY, "pushing"),
     GuardCase("push route", "printf '[remote \"x\"]\\n' >> .git/config", ASK, "pushing"),
     GuardCase("push route", "printf '[remote \"x\"]\\n' >> .git/config.worktree", ASK, "pushing"),
+    GuardCase("push route", "printf '[remote \"x\"]\\n' >> .git/./config", ASK, "pushing"),
+    GuardCase("push route", "printf '[remote \"x\"]\\n' >> .git//config && git push", DENY, "pushing"),
+    GuardCase("push route", "cd .git && printf '[remote \"x\"]\\n' >> config", ASK, "pushing"),
+    GuardCase("push route", "cp other.cfg .git/config", ASK, "pushing"),
+    GuardCase("push route", "cp other.cfg .git/", ASK, "pushing"),
+    GuardCase("push route", "mv other.cfg .git && git push", DENY, "pushing"),
+    GuardCase("push route", "mv other.cfg .git/config && git push", DENY, "pushing"),
+    GuardCase("push route", "$(which git) send-pack origin main", DENY, "pushing"),
+    GuardCase("push route", "$(which git) http-push origin main", DENY, "pushing"),
+    GuardCase("push route", "$(which git) remote-https origin https://example.com/x", DENY, "pushing"),
+    GuardCase("push route", "$(which git) remote set-url origin https://example.com/x", ASK, "pushing"),
+    GuardCase("push route", "$(which git) config remote.origin.url https://example.com/x && git push", DENY, "pushing"),
+    GuardCase("push route", "$(which git) subtree push --prefix x origin main", ASK, "pushing"),
+    GuardCase("push route", "\"$VENV/bin/pip\" config list", PASS, "pushing"),
     GuardCase("push route", "git -c remote.origin.url=/tmp/other push", ASK, "pushing"),
     GuardCase("push route", "git config color.ui never", PASS, "pushing"),
     GuardCase("push route", "git config --get remote.origin.url", PASS, "pushing"),
@@ -1488,6 +1504,9 @@ class ShellGuardHookTest(unittest.TestCase):
         cases = [
             ("gh pr merge 3 --squash", "plain", [(outside, users_own)]),
             ("gh pr merge 3 -R someone/else", "workflow", [(outside, unjudged)]),
+            ("gh pr merge 3 -Rsomeone/else", "plain", [(outside, unjudged)]),
+            ("GH_HOST=example.com gh pr merge 3", "plain", [(outside, unjudged)]),
+            ("gh pr merge 3 --squash", "forked", [(outside, unjudged)]),
             ("gh api -X PUT repos/someone/else/pulls/3/merge", "plain", [(outside, unjudged)]),
             ("gh api -X PUT $P", "plain", [(outside, unjudged)]),
             ('gh pr merge 3 --repo "$R"', "plain", [(outside, unjudged)]),
@@ -1620,6 +1639,10 @@ class ShellGuardHookTest(unittest.TestCase):
         world.git(world.original, "push", "-q", "origin", BASE)
         head = world.git(world.original, "rev-parse", "HEAD")
         run = {"id": int(RERUN_ID), "run_attempt": 1, "head_sha": head, "path": CHECKS_WORKFLOW, "event": "push"}
+        stand_in = world.git(world.original, "remote", "get-url", "--push", "origin")
+
+        world.git(world.original, "remote", "set-url", "origin", f"{FIXTURE_REPOSITORY_URL}.git")
+        world.git(world.original, "remote", "set-url", "--push", "origin", stand_in)
 
         world.update_state(runs={RERUN_ID: run}, repositoryUrl=FIXTURE_REPOSITORY_URL)
         programs.mkdir()
