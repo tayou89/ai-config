@@ -63,6 +63,16 @@ PROSE_AFTER_LABELS = (
     "인증 코드 5분이면 끝난다",
     "비밀번호는 필수입니다",
     "토큰 150000으로 제한한다",
+    "비밀번호를 변경할까요?",
+    "비밀번호는 필수인가요?",
+    "비밀번호가 있는지 확인",
+    "비밀번호는 8자리였습니다",
+    "(토큰 150000까지)",
+    "토큰 150000으로.",
+    "pytotp 2.9.0",
+    "authotp 2.1",
+    "비밀번호 이름표",
+    "password question",
     "비밀번호 변경 화면",
     "비밀번호를 입력한다",
     "비밀번호 없음",
@@ -138,6 +148,10 @@ GLUED_PROSE = (
     "python-otp-1.2",
     "[[token-2026-12-21]]",
     "pyotp 2.9.0",
+    "[[비밀번호-2026-12-21]]",
+    'row["token값"][0]',
+    'dict["비밀번호 값"].strip()',
+    "tiktoken-0.7.0.",
 )
 SECOND_BRAIN_PROSE = (
     "토큰 사용량을 줄인다",
@@ -630,7 +644,8 @@ class MaskSecretsTest(unittest.TestCase):
                 self.assertEqual(self.question_log.mask_secrets(text), expected)
 
     def test_masks_a_value_glued_to_a_label(self) -> None:
-        """A value written right after its label, or after a quote, is masked when it holds a digit, as the earlier
+        """A value written right after its label, or after a quote, is masked: after a password's label any word but
+        an ending or a listed word, after a weaker label one that holds a digit or a secret's shape, as the earlier
         rule did, while words that only start with a label stay."""
         value = make_fake(10, 14)
         cases = {
@@ -660,7 +675,8 @@ class MaskSecretsTest(unittest.TestCase):
     def test_masks_what_the_installed_rule_hid(self) -> None:
         """Values the earlier rule hid stay hidden: before a Korean copula, after a qualified or compound token or
         one-time code label, after a quoted label, between quotes, inside a glued chunk with a second label, and in a
-        nested list (second Gemini review, 2026-12-22)."""
+        nested list (second Gemini review, 2026-12-22); after a joiner, a symbol, an unmatched wrapper, a spaced
+        particle, a past copula, a qualified token label, or a short label inside a word (third review)."""
         cases = {
             "OTP는 1234입니다": f"OTP는 {MASK}입니다",
             "pwd 9999입니다": f"pwd {MASK}입니다",
@@ -715,6 +731,41 @@ class MaskSecretsTest(unittest.TestCase):
             "비밀번호나비": f"비밀번호{MASK}",
             "password a": f"password {MASK}",
             "토큰 값hunter2": f"토큰 값{MASK}",
+            "password-correct-horse-2": f"password{MASK}",
+            "비밀번호-사과-1234": f"비밀번호{MASK}",
+            "password#!@#$": f"password{MASK}",
+            "password *manager": f"password {MASK}",
+            "비밀번호는 변경)": f"비밀번호는 {MASK}",
+            "암호화hunter2": f"암호{MASK}",
+            "암호화한강": f"암호{MASK}",
+            "passwordthis": f"password{MASK}",
+            '비밀번호는 " hunter2"': f'비밀번호는 " {MASK}"',
+            "비밀번호 는 hunter2": f"비밀번호 {MASK} {MASK}",
+            "password: hunter2Pwd=": f"password: {MASK}",
+            "Passwords:\n  password1: hunter2": f"Passwords:\n  password1: {MASK}",
+            'secrets:\n  "api_key": "abc12345"': f'secrets:\n  "api_key": "{MASK}"',
+            "OTP는 1234였어요": f"OTP는 {MASK}였어요",
+            "token-482913.": f"token{MASK}",
+            "OTP_123456로": f"OTP{MASK}로",
+            "secret_v2_9fj2k3l4m5": f"secret{MASK}",
+            "토큰은 482913이 맞다": f"토큰은 {MASK}이 맞다",
+            "MFA token 482913을 입력": f"MFA token {MASK}을 입력",
+            "보안 토큰은 482913을 썼다": f"보안 토큰은 {MASK}을 썼다",
+            "userpwd 123456": f"userpwd {MASK}",
+            "SMSOTP 482913": f"SMSOTP {MASK}",
+            "password: abc`123": f"password: {MASK}",
+            "password_abc.md": f"password{MASK}",
+            "token-hunter2로": f"token{MASK}로",
+            "토큰은 " + "가" * 130 + ";xotp는 hunter2": "토큰은 " + "가" * 130 + f";xotp는 {MASK}",
+            "auth.token 150000까지": f"auth.token {MASK}까지",
+            "세션 토큰 150000을": f"세션 토큰 {MASK}을",
+            "API token 482913을": f"API token {MASK}을",
+            'password " hunter2"': f'password " {MASK}"',
+            'token " abc123"': f'token " {MASK}"',
+            "password-1234.md": f"password{MASK}",
+            "토큰 값는this": f"토큰 값는{MASK}",
+            "passwordhunter2Pwd=": f"password{MASK}=",
+            "토큰은 " + "가" * 115 + ";비밀번호는hunter2;rootpath": "토큰은 " + "가" * 115 + f";비밀번호는{MASK}",
             "OTP는 1234입니다.": f"OTP는 {MASK}입니다.",
             "토큰은 482913입니다;": f"토큰은 {MASK}입니다;",
             "token-482913": f"token{MASK}",
@@ -819,6 +870,7 @@ class MaskSecretsTest(unittest.TestCase):
             "token." * 7000 + "1",
             "token." * 7000 + "= ",
             "비번" * 20000 + " :",
+            "password: " + "token" * 16000 + "!:",
         )
 
         for text in texts:
