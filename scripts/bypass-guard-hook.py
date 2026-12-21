@@ -74,6 +74,7 @@ try:
         join_folder,
         list_assigned_names,
         list_operands,
+        may_move_git_subcommand,
         may_trust_gh_help,
         moves_gh_repository,
         names_action,
@@ -125,6 +126,7 @@ try:
     from secret_text import mask_command_text
     from shell_command import (
         ENV_NAME,
+        GH_EXECUTABLES,
         GH_HELP_COMMAND,
         GLOB_PATTERN,
         ORIGIN_SEPARATOR,
@@ -3352,7 +3354,11 @@ def _find_git_risk(calls: Sequence[CommandCall]) -> list[Finding]:
     for call in calls:
         git_command = parse_git_command(call.argv, call.cwd)
 
-        if git_command is not None and (_is_risky_git(git_command, call) or _has_risky_git_settings(git_command, call)):
+        is_risky = git_command is not None and (
+            _is_risky_git(git_command, call) or _has_risky_git_settings(git_command, call)
+        )
+
+        if is_risky or may_move_git_subcommand(call):
             findings.append(Finding(Decision.ASK, _GIT_REASON.format(command=_describe(call))))
     return findings
 
@@ -3613,7 +3619,8 @@ def _find_gh_write(command: str, calls: Sequence[CommandCall]) -> list[Finding]:
 
     for call in calls:
         rerun = reruns.get(id(call))
-        words = _list_words(call.argv[1:], _GH_GLOBAL_VALUE_OPTIONS) if read_program(call) == _GH_PROGRAM else []
+        is_gh = read_program(call).casefold() in GH_EXECUTABLES
+        words = _list_words(call.argv[1:], _GH_GLOBAL_VALUE_OPTIONS) if is_gh else []
 
         if (
             words[:1] == [_GH_SKILL]
@@ -3622,7 +3629,7 @@ def _find_gh_write(command: str, calls: Sequence[CommandCall]) -> list[Finding]:
             and _has_pair(call.argv, _GH_USER_SCOPE)
         ):
             findings.append(Finding(Decision.DENY, _GH_SKILL_REASON.format(command=_describe(call))))
-        elif read_program(call) == _GH_PROGRAM and _is_asked_gh(call, calls, words, rerun, moves_repository):
+        elif is_gh and _is_asked_gh(call, calls, words, rerun, moves_repository):
             findings.append(Finding(Decision.ASK, _describe_gh_ask(call, rerun)))
     return findings
 
@@ -3637,7 +3644,8 @@ def _is_asked_gh(
     """Help passes, as do listed commands, a re-run the workflow judge allows, since the user decided a re-run that
     cannot deploy needs no question (2026-12-01), and listening to the user's own pull request where the line lets gh's
     settings be read first; a pull-request write that names another owner's repository asks (decision 2026-12-06:
-    `남의 저장소는 그대로 묻음`)."""
+    `남의 저장소는 그대로 묻음`), and so does one ssh runs on another machine, whose account and repository are unknown
+    (plan-guard-misreads-3, 2026-12-21)."""
     trusts_line = may_trust_gh_help(call, calls)
     is_passed = (
         (trusts_line and listens_to_own_repository(call, os.environ))
@@ -3646,7 +3654,7 @@ def _is_asked_gh(
     )
 
     return not is_gh_help_call(call, trusts_line) and (
-        writes_other_repository(call, os.environ, moves_repository) or not is_passed
+        writes_other_repository(call, os.environ, moves_repository or is_remote(call)) or not is_passed
     )
 
 

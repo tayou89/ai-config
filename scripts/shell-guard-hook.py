@@ -97,7 +97,9 @@ from command_calls import add_inner_calls
 from command_reading import (
     hands_codex_over,
     is_codex_run_start,
+    is_remote,
     is_variable_change,
+    may_move_git_subcommand,
     may_trust_gh_help,
     moves_gh_repository,
 )
@@ -157,6 +159,7 @@ from session_writes import (
 from shell_command import (
     GH_BUILTIN_COMMANDS,
     GH_CONFIG_VARIABLES,
+    GH_EXECUTABLES,
     GH_OPTION_VALUE_SEPARATOR,
     GH_REPOSITORY_OPTIONS,
     GH_SHORT_OPTION_LENGTH,
@@ -331,6 +334,10 @@ CONFIGURED_LINE_PUSH_REASON = (
 MOVED_CONFIG_SUBCOMMAND_REASON = (
     "This git command runs a subcommand Git does not have while the line moves or adds Git settings, so an alias "
     "the guard cannot read could commit or push: {command}{origin}. Write the Git command out."
+)
+MOVED_SUBCOMMAND_REASON = (
+    "A word before this git command's subcommand may stand for several words, which may come before the subcommand "
+    "written and replace it: {command}{origin}. Quote that word so it stays one word."
 )
 HIDDEN_SUBCOMMAND_REASON = (
     "This git command's subcommand, or an option before it, is known only when it runs, so it could commit or push "
@@ -701,12 +708,13 @@ def _judge_calls(command: str, calls: list[CommandCall], session_id: str | None)
     """Run each check on its own, so a check that fails gives its own answer and keeps the others' findings."""
     offers: list[IncludeOffer] = []
     git_commands = find_git_commands(calls)
-    merge_calls = [call for call in calls if is_pull_request_merge(call)]
+    merge_calls = [call for call in add_inner_calls(calls).calls if is_pull_request_merge(call) and not is_remote(call)]
     git_environment = find_git_environment_names(calls)
     checks = [
         make_git_check("commit", Decision.DENY, functools.partial(find_commit_reasons, git_commands)),
         make_git_check("hidden subcommand", Decision.DENY, functools.partial(find_hidden_subcommand_reasons, calls)),
         make_git_check("unread code", Decision.DENY, functools.partial(find_unread_code_reasons, calls)),
+        make_git_check("moved subcommand", Decision.ASK, functools.partial(find_moved_subcommand_reasons, calls)),
         make_git_check(
             "moved settings",
             Decision.DENY,
@@ -841,7 +849,9 @@ def has_hidden_git_subcommand(call: CommandCall) -> bool:
     """A subcommand known only when the line runs: a word the line does not set, words `xargs` or a wrapper adds
     after a git with no subcommand, or the first word after a program that is itself hidden. That last one counts only
     in the line itself and only when the program's own name is hidden too: a script on disk runs its own arguments,
-    which the hook does not read, and launchers such as Orca's and Paseo's run `"$APP" "$@"` on every call."""
+    which the hook does not read, and launchers such as Orca's and Paseo's run `"$APP" "$@"` on every call. A git with
+    no written subcommand after a word that may stand for several words hides it too, as `git -C "${(z)x}"`
+    does when the value holds `. commit` (check of the code, 2026-12-22)."""
     name = os.path.basename(call.argv[0]) if call.argv else ""
     git_command = parse_git_command(call.argv, call.cwd)
     hides_program = call.dynamic_name and not call.is_from_script_file and not has_written_name(call.argv[0])
@@ -849,8 +859,21 @@ def has_hidden_git_subcommand(call: CommandCall) -> bool:
     is_hidden = git_command is not None and call.is_dynamic_word(git_command.subcommand_index)
     is_appended = name in GIT_EXECUTABLES and git_command is None and call.unknown_arguments
     hides_both = hidden_program is not None and call.is_dynamic_word(hidden_program.subcommand_index)
+    hides_behind_folder = git_command is None and may_move_git_subcommand(call)
 
-    return is_hidden or is_appended or hides_both
+    return is_hidden or is_appended or hides_both or hides_behind_folder
+
+
+def find_moved_subcommand_reasons(calls: list[CommandCall]) -> list[str]:
+    """A git call with a word that may stand for several words before a written subcommand, as in `for r in …; do
+    git -C $r push; done` or `git -C "${(z)x}" status`: the words it brings may come before that subcommand and
+    replace it, so the call asks rather than being read by the subcommand written (check of the code, 2026-12-22).
+    One with no written subcommand is refused as hidden instead."""
+    return [
+        describe_call(MOVED_SUBCOMMAND_REASON, call)
+        for call in calls
+        if may_move_git_subcommand(call) and parse_git_command(call.argv, call.cwd) is not None
+    ]
 
 
 def has_written_name(program: str) -> bool:
@@ -976,14 +999,17 @@ def is_push_route_setting(name: str) -> bool:
 
 
 def find_github_write_reasons(command: str, calls: list[CommandCall]) -> list[str]:
-    """The gh writes of the line that ask, as `is_asked_github_write` judges each."""
-    moves_settings = moves_gh_settings(calls)
-    moves_repository = moves_gh_repository(calls)
+    """The gh writes of the line that ask, as `is_asked_github_write` judges each, the gh calls ssh runs on another
+    machine and a package runner starts included (plan-guard-misreads-3, 2026-12-21, after `ssh host 'gh repo delete
+    o/r --yes'` passed); a re-run is judged by this machine's workflow files, so only a local one may pass."""
+    inner_calls = add_inner_calls(calls).calls
+    moves_settings = moves_gh_settings(inner_calls)
+    moves_repository = moves_gh_repository(inner_calls)
     reruns = {id(item.call): item.judgment for item in judge_rerun_calls(command, calls, os.environ)}
     writing = [
         call
-        for call in calls
-        if is_asked_github_write(call, calls, moves_settings, moves_repository, reruns.get(id(call)))
+        for call in inner_calls
+        if is_asked_github_write(call, inner_calls, moves_settings, moves_repository, reruns.get(id(call)))
     ]
 
     return [describe_github_write(call, reruns.get(id(call))) for call in writing]
@@ -999,13 +1025,22 @@ def is_asked_github_write(
     """A gh write outside the pull-request flow, or one of its writes that names another owner's repository (decision
     2026-12-06: `남의 저장소는 그대로 묻음`). The merge check already refuses or asks before a merge, so a merge is not
     asked about twice; a re-run the workflow judge allows passes, since the user decided a re-run that cannot deploy
-    needs no question (2026-12-01)."""
-    trusts_line = may_trust_gh_help(call, calls) and not moves_settings
-    writes = is_github_write(call, moves_settings, trusts_line) or writes_other_repository(
-        call, os.environ, moves_repository
+    needs no question (2026-12-01). On another machine the account and the repository gh picks are unknown, so a
+    write the pull-request flow allows here asks there, and so does a merge, which the merge check reads only here
+    (plan-guard-misreads-3, 2026-12-21). gh's settings there, its aliases included, are that machine's, so a call
+    there is read as if the line had moved them (review of the code, 2026-12-21, after `ssh host 'gh pv'` passed on
+    this Mac's alias)."""
+    is_remote_call = is_remote(call)
+    has_unknown_settings = moves_settings or is_remote_call
+    trusts_line = not has_unknown_settings and may_trust_gh_help(call, calls)
+    is_merge = is_pull_request_merge(call)
+    writes = (
+        is_github_write(call, has_unknown_settings, trusts_line)
+        or writes_other_repository(call, os.environ, moves_repository or is_remote_call)
+        or (is_merge and is_remote_call)
     )
 
-    return writes and not is_pull_request_merge(call) and not is_allowed_rerun(judgment, moves_settings)
+    return writes and (is_remote_call or not is_merge) and not is_allowed_rerun(judgment, has_unknown_settings)
 
 
 def is_allowed_rerun(judgment: RerunJudgment | None, moves_settings: bool) -> bool:
@@ -1040,7 +1075,7 @@ def is_github_write(call: CommandCall, moves_settings: bool, trusts_line: bool) 
     """A gh call that changes a repository on GitHub directly, or may: see `reads_github_write`. Each way gh may
     read its command words counts; help counts as reading, an unknown word's too, and listening to the user's own pull
     request passes, where the line lets gh's lookup and settings be read first (`trusts_line`, `may_trust_gh_help`)."""
-    is_gh = bool(call.argv) and os.path.basename(call.argv[0]) == GH_PROGRAM
+    is_gh = bool(call.argv) and os.path.basename(call.argv[0]).casefold() in GH_EXECUTABLES
     is_help = is_gh_help_call(call, trusts_line)
     readings = list_gh_command_readings(call.argv) if is_gh and not is_help else []
 
@@ -1759,7 +1794,9 @@ def find_codex_start_reasons(command: str, calls: list[CommandCall]) -> list[str
     may start it, and a line read only part of the way refuses."""
     expanded = add_inner_calls(calls)
     starts = [describe_call(CODEX_START_REASON, call) for call in expanded.calls if is_codex_run_start(call)]
-    handed = [describe_call(CODEX_HANDED_REASON, call) for call in expanded.calls if hands_codex_over(call)]
+    handed = [
+        describe_call(CODEX_HANDED_REASON, call) for call in expanded.calls if hands_codex_over(call, expanded.calls)
+    ]
     nesting = [] if expanded.is_complete else [CODEX_NESTING_REASON.format(command=command)]
     variables = [
         describe_call(SESSION_VARIABLE_REASON, call, variable=CLI_SESSION_VARIABLE)
@@ -2038,8 +2075,8 @@ def is_branch_refspec(refspec: str, branch: str) -> bool:
 
 def is_pull_request_merge(call: CommandCall) -> bool:
     """`gh pr merge` in any way gh may read its command words, or a `gh api` request that merges or may."""
-    name = os.path.basename(call.argv[0]) if call.argv else ""
-    readings = list_gh_command_readings(call.argv) if name == GH_PROGRAM and not is_gh_help_call(call) else []
+    name = os.path.basename(call.argv[0]).casefold() if call.argv else ""
+    readings = list_gh_command_readings(call.argv) if name in GH_EXECUTABLES and not is_gh_help_call(call) else []
 
     return any(reads_pull_request_merge(call, reading) for reading in readings)
 

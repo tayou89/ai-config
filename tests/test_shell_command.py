@@ -708,6 +708,9 @@ FIELD_CASES: dict[str, tuple[str, list[str]]] = {
     "a quoted empty word stays": ('E=""; git "$E" status', ["git", "", "status"]),
     "literal text joins the first and last fields": ('C="a b"; echo x$C.y', ["echo", "xa", "b.y"]),
     "env takes words of the form name=value as assignments": ('C="A=1 B=2"; env $C node', ["node"]),
+    "zsh splits a value written $=name": ('C="commit -m x"; git $=C', ["git", "commit", "-m", "x"]),
+    "zsh splits $=name inside double quotes too": ('C="commit -m x"; git "$=C"', ["git", "commit", "-m", "x"]),
+    "zsh splits ${=name} as it splits $=name": ('C="commit -m x"; git "${=C}"', ["git", "commit", "-m", "x"]),
     "text after a glob's group stays in its word": ("echo q(x)y z", ["echo", "q${...}y", "z"]),
     "a word that starts with a glob group keeps the text joined to it": (
         "echo (a)b(c)d e",
@@ -739,6 +742,14 @@ DYNAMIC_WORD_CASES: dict[str, tuple[str, bool]] = {
         "c=commit; set -euo pipefail; eval 'c=status'; git $c",
         False,
     ),
+    "zsh splits a value written $=name that the line does not set": ("git $=UNSET_WORD", True),
+    "a doubled split mark is not read as one known split": ('C="commit -m x"; git $==C', True),
+    "zsh splits with its marks before the flags": ('x="a b"; echo "${~(s: :)x}"', True),
+    "zsh's Z flag splits as z does": ('x="a b"; echo "${(Z:n:)x}"', True),
+    "a split value with a modifier is not read whole": ('C="a/commit"; git "$=C:t"', True),
+    "a split value with a subscript is not read whole": ('C=(commit -m x); git $=C[1]', True),
+    "zsh reads $^name and $~name with their flags as well": ('C="a b"; echo $^C $~C', True),
+    "a dollar and an equals sign before no name stay text": ("echo $= x", False),
 }
 WRITE_PLACE_CASES: dict[str, tuple[str, list[str], str | None]] = {
     "pushd keeps PWD": ("pushd /tmp >/dev/null && echo x > $PWD/a", ["/tmp/a"], "/tmp"),
@@ -2192,6 +2203,24 @@ class DynamicWordTest(unittest.TestCase):
                 last = expand_shell_command(command, WORK_DIRECTORY, NO_CONFIG_DIRECTORY)[-1]
 
                 self.assertEqual(last.is_dynamic_word(1), expected)
+
+    def test_a_value_zsh_splits_in_double_quotes_is_uncounted(self) -> None:
+        """zsh makes several words of `"$=x"`, `"${=x}"`, `"$^x"`, and `"${(s: :)x}"`, so a check that counts words
+        cannot tell which word is which there (review of the code, 2026-12-21)."""
+        cases = {
+            'gh pr comment 1 -b "$=x"': True,
+            'gh pr comment 1 -b "${=x}"': True,
+            'gh pr comment 1 -b "$^x"': True,
+            'gh pr comment 1 -b "${(s: :)x}"': True,
+            'gh pr comment 1 -b "$x"': False,
+            'gh pr comment 1 -b "${(L)x}"': False,
+        }
+
+        for command, expected in cases.items():
+            with self.subTest(command=command):
+                last = expand_shell_command(command, WORK_DIRECTORY, NO_CONFIG_DIRECTORY)[-1]
+
+                self.assertEqual(5 in last.uncounted_words, expected)
 
 
 class GitOptionTest(unittest.TestCase):

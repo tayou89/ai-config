@@ -18,10 +18,11 @@ import itertools
 import json
 import os
 import re
+import stat
 import subprocess
 import sys
 import time
-from collections.abc import Iterable, Iterator
+from collections.abc import Callable, Iterable, Iterator
 from dataclasses import dataclass
 from pathlib import Path
 from typing import TextIO
@@ -34,7 +35,9 @@ _SCRIPTS = Path(__file__).resolve().parent.parent.parent / "scripts"
 if str(_SCRIPTS) not in sys.path:
     sys.path.insert(0, str(_SCRIPTS))
 
+from secret_files import ContentReader
 from secret_paths import (
+    SecretFinding,
     find_file_secret,
     judge_file_name,
     list_credential_stores,
@@ -178,6 +181,10 @@ class ReviewOutcome:
 
 class GeminiRefusal(Exception):
     """A reason the review does not start on Gemini, worded for the user, with the step to take instead."""
+
+
+class _UnreadableFileError(Exception):
+    """A file the secret scan could not read, which the review then refuses instead of reading it as clean."""
 
 
 def build_command(prompt: str, folders: Iterable[Path], settings: str, model: str = MODEL) -> list[str]:
@@ -828,11 +835,59 @@ def _find_secret_files(folder: Path, skipped: list[str]) -> list[str]:
 
 
 def _is_secret_file(path: str) -> bool:
-    return any(find_file_secret(form, functools.partial(read_file_bytes, form)) for form in _path_forms(path))
+    return _finds_secret(path, find_file_secret)
 
 
 def _has_secret_name(path: str) -> bool:
-    return any(judge_file_name(form, functools.partial(read_file_bytes, form)) for form in _path_forms(path))
+    return _finds_secret(path, judge_file_name)
+
+
+def _finds_secret(path: str, judge: Callable[[str, ContentReader], SecretFinding | None]) -> bool:
+    """Whether the judge finds a secret in either form of a path, a file whose content it needs but cannot read, or
+    whose content it needs but that is no plain file, such as a pipe or a socket, counting as one, so the reviewer is
+    refused what the scan could not check and a pipe cannot hold the scan (plan-guard-misreads-3, 2026-12-21, after
+    an unreadable file stopped a review with a message about its answer file). A form the judge did not need to read
+    counts too when it cannot be read or is no plain file, so a pipe named `work.pipe` cannot hold the reviewer
+    either (review of the code, 2026-12-21). Settings the judge cannot read still stop the review."""
+    forms = _path_forms(path)
+
+    try:
+        return any(judge(form, functools.partial(_read_scanned_file, form)) for form in forms) or any(
+            map(_is_unreadable_entry, forms)
+        )
+    except _UnreadableFileError:
+        return True
+
+
+def _is_unreadable_entry(path: str) -> bool:
+    """A file the scan cannot read, or a pipe, socket, or device, whose reads may hang or change; a folder, such as a
+    submodule in Git's file list, is none (checklist review, 2026-12-21)."""
+    try:
+        mode = os.stat(path).st_mode
+    except FileNotFoundError:
+        return False
+    except OSError:
+        return True
+    else:
+        return not stat.S_ISDIR(mode) and (not stat.S_ISREG(mode) or not os.access(path, os.R_OK))
+
+
+def _read_scanned_file(path: str) -> bytes | None:
+    """A file's bytes as `read_file_bytes` reads them, or None when nothing is there or it is a folder; one that is no
+    plain file raises before it is opened, and so does one that cannot be read."""
+    try:
+        mode = os.stat(path).st_mode
+
+        if stat.S_ISREG(mode):
+            return read_file_bytes(path)
+        elif stat.S_ISDIR(mode):
+            return None
+        else:
+            raise _UnreadableFileError(path)
+    except FileNotFoundError:
+        return None
+    except OSError as error:
+        raise _UnreadableFileError(path) from error
 
 
 def _list_candidate_files(folder: Path, skipped: list[str]) -> tuple[list[str], list[str]]:
