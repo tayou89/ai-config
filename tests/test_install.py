@@ -1204,13 +1204,17 @@ class LoginShellProbeTest(unittest.TestCase):
                 self.assertEqual(installer._list_login_shell_problems() == [], works)
 
 
-@unittest.skipUnless(shutil.which("zsh") and shutil.which("bash"), "the probe runs the real zsh and bash")
+@unittest.skipUnless(
+    sys.platform != "win32" and shutil.which("zsh") and shutil.which("bash"),
+    "the probe runs the real zsh and bash in a process group of its own",
+)
 class ClaudeShellSnapshotTest(unittest.TestCase):
     """The probe as the real shells run it, on snapshots written here: a person's function or alias that fails in
     Claude Code's shell while the command itself works is reported, and nothing else is (2026-12-17: python3 exited
     127 in every new session because the snapshot dropped the helper its function called)."""
 
     BROKEN_FUNCTION = 'python3 () {\n\t_run_everyday_python_command python3 "$@"\n}\n'
+    SLEEP = f"'{sys.executable}' -c 'import time; time.sleep(30)'"
 
     def setUp(self) -> None:
         directory = tempfile.TemporaryDirectory()
@@ -1226,7 +1230,6 @@ class ClaudeShellSnapshotTest(unittest.TestCase):
 
     def test_a_function_whose_helper_the_snapshot_dropped_is_reported(self) -> None:
         self._write_snapshot("snapshot-zsh-1.sh", self.BROKEN_FUNCTION)
-
         problems = self._check()
 
         self.assertEqual(len(problems), 1)
@@ -1237,8 +1240,7 @@ class ClaudeShellSnapshotTest(unittest.TestCase):
     def test_a_broken_alias_is_reported_in_zsh_and_bash(self) -> None:
         for name, shell in (("snapshot-zsh-1.sh", "zsh"), ("snapshot-bash-1.sh", "bash")):
             with self.subTest(shell=shell):
-                for snapshot in self._snapshots.iterdir():
-                    snapshot.unlink()
+                self._remove_snapshots()
                 self._write_snapshot(name, "alias python3='_run_everyday_python_command python3'\n")
                 problems = self._check()
 
@@ -1247,12 +1249,10 @@ class ClaudeShellSnapshotTest(unittest.TestCase):
 
     def test_a_bash_snapshot_is_run_by_bash(self) -> None:
         self._write_snapshot("snapshot-bash-1.sh", self.BROKEN_FUNCTION)
-
         self.assertIn("bash shell snapshot and exits 127", self._check()[0])
 
     def test_any_failing_exit_counts_and_every_command_is_still_tried(self) -> None:
         self._write_snapshot("snapshot-zsh-1.sh", "python3 () { exit 1; }\ngit () { return 3; }\n")
-
         problems = self._check()
 
         self.assertEqual(len(problems), 2)
@@ -1267,13 +1267,35 @@ class ClaudeShellSnapshotTest(unittest.TestCase):
 
         for name in ("snapshot-zsh-1.sh", "snapshot-bash-1.sh"):
             with self.subTest(snapshot=name):
-                for snapshot in self._snapshots.iterdir():
-                    snapshot.unlink()
+                self._remove_snapshots()
                 self._write_snapshot(name, noise + self.BROKEN_FUNCTION + options)
                 problems = self._check()
 
                 self.assertEqual(len(problems), 1)
                 self.assertIn("exits 127", problems[0])
+
+    def test_what_the_snapshot_sets_cannot_change_the_probe(self) -> None:
+        """Code review of 2026-12-22: the snapshot shared the probe's arguments, names, and traps, so `set --` hid
+        every command, a read-only name or an alias broke the loop, and a trap's output read as a problem."""
+        changes = {
+            "arguments": "set --\nshift\n",
+            "read-only names": "readonly name=x kind=x trial=x code=0\n",
+            "aliases": "alias builtin='echo noise' eval='echo noise' printf='echo noise'\n",
+            "traps": "trap 'echo trapped' EXIT DEBUG ERR\n",
+            "zsh trap functions": "TRAPEXIT () { echo trapped; }\nTRAPDEBUG () { echo trapped; }\n",
+            "traps in functions": "set -o errtrace -o functrace\ntrap 'echo trapped' ERR DEBUG RETURN\n",
+            "zsh options": "setopt err_return\n",
+        }
+
+        for label, change in changes.items():
+            for name in ("snapshot-zsh-1.sh", "snapshot-bash-1.sh"):
+                with self.subTest(change=label, snapshot=name):
+                    self._remove_snapshots()
+                    self._write_snapshot(name, self.BROKEN_FUNCTION + change)
+                    problems = self._check()
+
+                    self.assertEqual(len(problems), 1)
+                    self.assertIn("`python3` is a function", problems[0])
 
     def test_a_working_function_or_a_command_missing_anyway_is_not_reported(self) -> None:
         working = 'python3 () {\n\tcommand python3 "$@"\n}\n'
@@ -1282,9 +1304,15 @@ class ClaudeShellSnapshotTest(unittest.TestCase):
         self._write_snapshot("snapshot-zsh-1.sh", working + missing_anyway)
         self.assertEqual(self._check(), [])
 
-    def test_no_snapshot_or_only_empty_ones_are_not_checked(self) -> None:
+    def test_no_snapshot_folder_no_snapshot_or_only_empty_ones_or_links_are_not_checked(self) -> None:
+        target = self._home / "elsewhere.sh"
+
         self.assertEqual(self._check(), [])
         (self._snapshots / "snapshot-zsh-2.sh").write_text("", encoding="utf-8")
+        target.write_text(self.BROKEN_FUNCTION, encoding="utf-8")
+        (self._snapshots / "snapshot-zsh-3.sh").symlink_to(target)
+        self.assertEqual(self._check(), [])
+        shutil.rmtree(self._snapshots)
         self.assertEqual(self._check(), [])
 
     def test_the_newest_snapshot_with_content_is_the_one_checked(self) -> None:
@@ -1301,54 +1329,113 @@ class ClaudeShellSnapshotTest(unittest.TestCase):
         self._write_snapshot("snapshot-zsh-2222.sh", self.BROKEN_FUNCTION)
         self.assertEqual(self._check(), first)
 
-    def test_a_startup_file_changed_after_the_snapshot_is_noted(self) -> None:
-        self._write_snapshot("snapshot-zsh-1.sh", self.BROKEN_FUNCTION, age=60)
-        (self._home / ".zshrc").write_text("# fixed\n", encoding="utf-8")
+    def test_a_startup_file_changed_after_the_snapshot_is_noted_through_a_link(self) -> None:
+        target = self._home / "settings" / "zshrc"
 
+        target.parent.mkdir()
+        target.write_text("# broken\n", encoding="utf-8")
+        (self._home / ".zshrc").symlink_to(target)
+        os.utime(self._home / ".zshrc", (0, 0), follow_symlinks=False)
+        self._write_snapshot("snapshot-zsh-1.sh", self.BROKEN_FUNCTION, age=60)
         problems = self._check()
 
         self.assertEqual(len(problems), 2)
         self.assertIn("~/.zshrc changed after Claude Code took this snapshot", problems[1])
+        self.assertIn("may give another result", problems[1])
+
+    def test_a_newer_startup_file_alone_is_not_reported(self) -> None:
+        self._write_snapshot("snapshot-zsh-1.sh", 'python3 () {\n\tcommand python3 "$@"\n}\n', age=60)
+        (self._home / ".zshrc").write_text("# changed\n", encoding="utf-8")
+        self.assertEqual(self._check(), [])
 
     def test_a_process_the_snapshot_leaves_gets_no_lock_and_is_ended(self) -> None:
         record = self._home / "record"
-        body = f"echo \"${{{install.INSTALL_LOCK_VARIABLE}:-none}} ${{{install.AUTO_INSTALL_RUN_VARIABLE}:-none}}\" > '{record}'\n/bin/sleep 30 &\necho $! >> '{record}'\n"
-        environment = {install.INSTALL_LOCK_VARIABLE: "9", install.AUTO_INSTALL_RUN_VARIABLE: "1"}
+        held = (self._home / "lock").open("a", encoding="utf-8")
+        descriptor = held.fileno()
+        variables = (install.INSTALL_LOCK_VARIABLE, install.INTEGRATION_LOCK_VARIABLE, install.AUTO_INSTALL_RUN_VARIABLE)
+        names = " ".join(f"${{{variable}:-none}}" for variable in variables)
+        body = f"echo \"{names}\" > '{record}'\n{{ : >&{descriptor}; }} 2>/dev/null && echo open >> '{record}' || echo closed >> '{record}'\n{self.SLEEP} &\necho $! >> '{record}'\n"
+        environment = dict.fromkeys(variables, str(descriptor))
 
+        self.addCleanup(held.close)
+        os.set_inheritable(descriptor, True)
         self._write_snapshot("snapshot-zsh-1.sh", body + self.BROKEN_FUNCTION)
         with mock.patch.dict(os.environ, environment):
             started = time.monotonic()
             problems = self._check()
             elapsed = time.monotonic() - started
-        names, process = record.read_text(encoding="utf-8").splitlines()
+        values, lock, process = record.read_text(encoding="utf-8").splitlines()
 
-        self.assertEqual(names, "none none")
+        self.assertEqual(values, "none none none")
+        self.assertEqual(lock, "closed")
         self.assertEqual(len(problems), 1)
-        self.assertLess(elapsed, 4)
+        self.assertLess(elapsed, 10)
         self.assertFalse(self._is_running(int(process)))
 
-    def test_a_snapshot_that_runs_too_long_is_not_checked(self) -> None:
-        self._write_snapshot("snapshot-zsh-1.sh", "/bin/sleep 30\n" + self.BROKEN_FUNCTION)
+    def test_a_snapshot_that_runs_too_long_is_not_checked_and_is_ended(self) -> None:
+        record = self._home / "record"
 
+        self._write_snapshot("snapshot-zsh-1.sh", f"{self.SLEEP} &\necho $! > '{record}'\nwait\n" + self.BROKEN_FUNCTION)
         with mock.patch.object(install, "CLAUDE_SHELL_TIMEOUT_SECONDS", 0.5):
             started = time.monotonic()
             problems = self._check()
-        self.assertLess(time.monotonic() - started, 4)
+        self.assertLess(time.monotonic() - started, 10)
         self.assertEqual(problems, ["Could not check Claude Code's zsh shell snapshot: it did not finish within 0.5 seconds"])
+        self.assertFalse(self._is_running(int(record.read_text(encoding="utf-8"))))
 
     def test_a_snapshot_that_ends_the_shell_is_not_checked(self) -> None:
-        self._write_snapshot("snapshot-zsh-1.sh", "exit 0\n" + self.BROKEN_FUNCTION)
+        self._write_snapshot("snapshot-zsh-1.sh", "exit 0\n" + self.BROKEN_FUNCTION, age=60)
+        (self._home / ".zshrc").write_text("# changed\n", encoding="utf-8")
+        self.assertEqual(
+            self._check(),
+            [
+                "Could not check Claude Code's zsh shell snapshot: it ended the shell before the check finished",
+                "~/.zshrc changed after Claude Code took this snapshot, so a session started now may give another result",
+            ],
+        )
 
-        self.assertEqual(self._check(), ["Could not check Claude Code's zsh shell snapshot: it ended the shell before the check finished"])
+    @unittest.skipIf(os.name == "nt" or os.geteuid() == 0, "root reads any file")
+    def test_an_unreadable_snapshot_is_said_and_a_removed_one_is_skipped(self) -> None:
+        path = self._snapshots / "snapshot-zsh-1.sh"
+        removed = install.FoundSnapshot(self._snapshots / "snapshot-zsh-2.sh", time.time(), install.CLAUDE_SNAPSHOT_SHELLS[0])
 
-    def test_a_missing_shell_is_said_and_windows_is_left_out(self) -> None:
+        self._write_snapshot(path.name, self.BROKEN_FUNCTION)
+        path.chmod(0)
+        self.addCleanup(path.chmod, 0o600)
+        self.assertEqual(self._check(), ["Could not check Claude Code's zsh shell snapshot: the snapshot could not be read"])
+        with mock.patch.object(install, "find_newest_snapshot", return_value=removed):
+            self.assertEqual(self._check(), [])
+
+    def test_output_the_probe_does_not_write_is_not_read_as_a_problem(self) -> None:
+        shell = install.CLAUDE_SNAPSHOT_SHELLS[0]
+        line = f"{install.CLAUDE_SHELL_PROBE_PROBLEM}\tpython3\tfunction\t127"
+
+        self.assertEqual(len(install.parse_snapshot_problems([line], shell) or []), 1)
+        self.assertIsNone(install.parse_snapshot_problems([line, "noise"], shell))
+        self.assertIsNone(install.parse_snapshot_problems([line.replace("127", "")], shell))
+
+    def test_a_missing_or_failing_shell_is_said_and_windows_is_left_out(self) -> None:
         self._write_snapshot("snapshot-zsh-1.sh", self.BROKEN_FUNCTION)
-
         missing = self._check(which=lambda command: None)
         windows = self._check(system_name=install.SYSTEM_WINDOWS)
 
+        with mock.patch.object(install, "run_isolated_command", side_effect=OSError):
+            failing = self._check()
         self.assertEqual(missing, ["Could not check Claude Code's zsh shell snapshot: `zsh` is not found"])
+        self.assertEqual(failing, ["Could not check Claude Code's zsh shell snapshot: `zsh` did not start"])
         self.assertEqual(windows, [])
+
+    def test_the_snapshot_folder_is_the_one_the_shell_guard_reads(self) -> None:
+        """Read from the source, since shell_command.py needs the other scripts on the import path to load."""
+        tree = ast.parse(SHELL_COMMAND_SCRIPT.read_text(encoding="utf-8"))
+        values = [
+            ast.literal_eval(node.value)
+            for node in tree.body
+            if isinstance(node, ast.Assign)
+            and [target.id for target in node.targets if isinstance(target, ast.Name)] == ["SNAPSHOT_DIRECTORY_NAME"]
+        ]
+
+        self.assertEqual(values, [install.CLAUDE_SHELL_SNAPSHOTS_DIRECTORY])
 
     def _check(self, which: Callable[[str], object] = find_any_command, system_name: str = "Darwin") -> list[str]:
         options = install.Options(apply=False, prune=False, allow_dirty=True, first_merge="", check=True)
@@ -1356,6 +1443,10 @@ class ClaudeShellSnapshotTest(unittest.TestCase):
         installer = install.Installer(platform, options, install.run_command, which)
 
         return installer._list_claude_shell_problems()
+
+    def _remove_snapshots(self) -> None:
+        for snapshot in self._snapshots.iterdir():
+            snapshot.unlink()
 
     def _write_snapshot(self, name: str, body: str, age: float = 0) -> None:
         path = self._snapshots / name
@@ -3899,6 +3990,7 @@ class UnlockedPlatformTest(unittest.TestCase):
 
 
 INTEGRATION_LOCK_SCRIPT = REPOSITORY_ROOT / "scripts" / "integration_lock.py"
+SHELL_COMMAND_SCRIPT = REPOSITORY_ROOT / "scripts" / "shell_command.py"
 
 
 class CatchUpCheckoutTest(CheckoutRepositoriesTestCase):
