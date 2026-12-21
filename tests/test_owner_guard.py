@@ -52,6 +52,7 @@ from owner_world import (
     working_process,
     write_transcript,
 )
+from program_inputs import TEAMMATE_MESSAGE
 from ssh_fakes import OTHER_ALIAS, write_fake_ssh
 from workflow_world import BASE, ENCODING, SCRIPTS_DIRECTORY, load_script
 
@@ -160,9 +161,11 @@ def _read_parents() -> dict[int, int]:
     return {int(child): int(parent) for child, parent in (row.split() for row in rows.splitlines())}
 
 
-def append_prompt(config_directory: Path, session_id: str, text: str, source: str = "typed") -> None:
-    """A message that reached the conversation as a prompt: the user's typing, or another program's notice."""
-    entry = {"type": "user", "message": {"role": "user", "content": text}, "promptSource": source}
+def append_prompt(config_directory: Path, session_id: str, text: str, source: str | None = "typed") -> None:
+    """A message that reached the conversation as a prompt: the user's typing, or another program's notice; with no
+    source, as Claude Code 2.1.351 records a teammate's message."""
+    message = {"type": "user", "message": {"role": "user", "content": text}}
+    entry = message if source is None else {**message, "promptSource": source}
     path = config_directory / TRANSCRIPT_FOLDER / f"{session_id}.jsonl"
 
     with path.open("a", encoding=ENCODING) as stream:
@@ -647,11 +650,16 @@ class OwnerGuardTest(unittest.TestCase):
     def test_a_finished_child_the_user_wrote_in_or_with_mail_waiting_or_in_a_role_tab_is_asked_about(self) -> None:
         """The user approved closing a finished task tab without a question only when the user never wrote in it, no
         message waits for it, and it is no role tab (dialog survey, 2026-12-17, the question answered on
-        2026-12-18); a notice Orca typed in is not the user's words (review, 2026-12-21: these three passed)."""
+        2026-12-18); a notice Orca typed in is not the user's words (review, 2026-12-21: these three passed), nor is a
+        teammate's message (2026-12-22: the design tab's close asked because of one)."""
         child_terminal = self.terminal("child")
         command = f"orca terminal close --terminal {child_terminal}"
         notice = ORCA_NOTICE.format(handle=child_terminal)
-        cases = [([(notice, "queued")], PASS), ([(notice, "queued"), ("응 그렇게 해줘", "typed")], ASK)]
+        cases = [
+            ([(notice, "queued")], PASS),
+            ([(notice, "queued"), (TEAMMATE_MESSAGE, None)], PASS),
+            ([(notice, "queued"), ("응 그렇게 해줘", "typed")], ASK),
+        ]
 
         self.world.show_terminals([terminal_row(child_terminal, self.world.original, agent="claude")])
         with started_working_process(claude_with([SLEEP_GUARD_HELPER]), self.world.original, child_terminal) as child:

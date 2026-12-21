@@ -21,6 +21,11 @@ from typing import Any, NamedTuple, Optional
 from unittest import mock
 
 import question_log_installed_rule
+from program_inputs import (
+    ORCA_CHAT_MESSAGE,
+    PROGRAM_PROMPTS,
+    USER_WORDS_BESIDE_PROGRAM_PROMPTS,
+)
 from secret_fakes import make_fake
 
 REPOSITORY_ROOT = Path(__file__).resolve().parent.parent
@@ -49,6 +54,7 @@ PROGRAM_INPUTS = (
     "<pasted_content>\n[STARTED BY SESSION s-1]\n할 일\n</pasted_content>",
     '\n<pasted_content id="63be">\n[STARTED BY SESSION s-1]\n작업 탭 브리프\n</pasted_content id="63be">\n',
     '<pasted_content id="7f0a">\n[STARTED AS TOP-LEVEL BY SESSION s-1]\n새 마스터\n</pasted_content id="7f0a">',
+    *PROGRAM_PROMPTS,
 )
 MASK = "[masked]"
 PROSE_AFTER_LABELS = (
@@ -616,17 +622,21 @@ class QuestionLogTest(unittest.TestCase):
         self.assertEqual(entries[1]["text"], "응 지워 줘")
 
     def test_users_words_around_a_program_notice_stay_human(self) -> None:
-        for prompt in (
+        """A teammate's message or another program's text with the user's own words beside it, or the user quoting
+        part of one, is the user's (2026-12-22: teammate messages joined the program inputs)."""
+        prompts = (
             f"{USAGE_RESET_NOTICE} 왜 이게 떴지?",
             f"{ORCA_NOTICE} 이 알림은 뭐야?",
             '<pasted_content id="9c1d">\n[STARTED BY SESSION s-1]\n할 일\n</pasted_content id="9c1d">\n이거 봐 줘',
             '<pasted_content id="2b7e">\n로그 첫 줄\n[STARTED BY SESSION s-1]\n</pasted_content id="2b7e">',
             "<pasted_content>[STARTED BY SESSION s-1]</pasted_content> 이건 지워 <pasted_content>로그</pasted_content>",
-        ):
+            *USER_WORDS_BESIDE_PROGRAM_PROMPTS,
+        )
+
+        for prompt in prompts:
             self._show_box("이 파일을 지울까요?")
             self._submit(prompt)
-
-        self.assertEqual([entry["kind"] for entry in self._read_observations()], ["question", "input"] * 5)
+        self.assertEqual([entry["kind"] for entry in self._read_observations()], ["question", "input"] * len(prompts))
 
     def test_program_notice_gets_no_past_answers(self) -> None:
         self._add_decision(PROGRAM_NOTICE_TARGET, "해", "approve")
@@ -636,17 +646,31 @@ class QuestionLogTest(unittest.TestCase):
             self.assertEqual(self._submit(prompt), {}, prompt)
 
     def test_recorded_program_notice_is_not_offered_as_an_answer(self) -> None:
+        """Inputs recorded before the check knew a program's text stay out, also when the record cut them to their
+        first 400 characters inside the frame (review, 2026-12-22); the user's words seen after a frame stay in."""
+        input_limit = _load_question_log().INPUT_LIMIT
+        long_chat = ORCA_CHAT_MESSAGE.replace(
+            "Subject: 목표 확정\n", "Subject: 목표 확정\n" + "긴 본문 줄입니다.\n" * 40
+        )
+        long_brief = (
+            '<pasted_content id="63be">\n[STARTED BY SESSION s-1]\n' + "할 일 줄\n" * 80 + '</pasted_content id="63be">'
+        )
+        recorded = [prompt[:input_limit] for prompt in (*PROGRAM_INPUTS, long_chat, long_brief)]
+        user_words = (f"{ORCA_CHAT_MESSAGE}\n" + "작업 폴더는 다시 보자. " * 30)[:input_limit]
+
         self._show_box("작업 폴더를 정리할까요?")
         self._submit("작업 폴더는 그대로 둬")
         path = next(self.log.glob("observations-*.jsonl"))
         human = json.loads(path.read_text(encoding="utf-8").splitlines()[-1])
 
         with path.open("a", encoding="utf-8") as stream:
-            stream.write(json.dumps({**human, "text": ORCA_NOTICE}, ensure_ascii=False) + "\n")
-        found = self._run_answers("find", "작업", "폴더", "정리").stdout
+            for text in (*recorded, user_words):
+                stream.write(json.dumps({**human, "text": text}, ensure_ascii=False) + "\n")
+        found = self._run_answers("find", "작업", "폴더", "정리", "--limit", "50").stdout
 
         self.assertIn("그대로 둬", found)
-        self.assertNotIn("orchestration", found)
+        self.assertIn("다시 보자", found)
+        self.assertEqual(found.count("[observation]"), 2, found)
 
     def test_masks_secrets_before_writing(self) -> None:
         secrets = (

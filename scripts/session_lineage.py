@@ -288,9 +288,9 @@ def list_session_processes(session_id: str) -> list[int]:
 
 def has_user_words(transcript_path: str) -> bool:
     """Whether the user wrote in this conversation: a message typed, pasted, or picked from a suggestion, or a turn
-    they stopped, as opposed to a started brief, another program's notice, a summary, or a tool's result, told apart
-    as the question log tells the user's words (question_log.is_human_text, PR #179). Raises OSError when the
-    transcript cannot be read."""
+    they stopped, as opposed to a started brief, another program's notice, another session's or agent's message, a
+    summary, or a tool's result, told apart as the question log tells the user's words (question_log.is_human_text,
+    PR #179). Raises OSError when the transcript cannot be read."""
     with open(transcript_path, "rb") as stream:
         entries = (_read_json_line(line) for line in stream if _USER_MARK in line)
         prompts = (entry for entry in entries if _is_prompt_entry(entry) and not _is_summary_or_result(entry))

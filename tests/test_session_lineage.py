@@ -16,6 +16,14 @@ from typing import Any
 from unittest.mock import patch
 
 from owner_world import RUNNING_SESSIONS_FOLDER, UNKNOWN_ID_START
+from program_inputs import (
+    CROSS_SESSION_MESSAGES,
+    ORCA_CHAT_MESSAGE,
+    TEAMMATE_MESSAGE,
+    TEAMMATE_MESSAGES,
+    make_teammate_entry,
+    make_typed_entry,
+)
 from workflow_world import ENCODING, load_script
 
 integration_commands = load_script("integration_commands")
@@ -98,6 +106,33 @@ class CallOutcomesTest(unittest.TestCase):
         self.assertTrue(session_lineage.has_user_words(str(self.transcript)))
         with self.assertRaises(OSError):
             session_lineage.has_user_words(str(self.root / "missing.jsonl"))
+
+    def test_a_started_tab_with_only_teammate_messages_has_no_user_words(self) -> None:
+        """The design tab's finished child on 2026-12-22 held, after its brief, only Orca's notices, a task
+        notification, and five messages from its teammate, recorded as prompts with no origin and no meta mark; the
+        user's words came only from another tab, so the child had none of its own and its starter may close it
+        (session-management: a relayed answer is not the user's turn in the receiving session). A word the user typed
+        among them still counts."""
+        notice = "You have 1 orchestration message. Run `orca orchestration check --terminal term_a`."
+        listed = {"role": "user", "content": [{"type": "text", "text": TEAMMATE_MESSAGE}]}
+        entries = [
+            {"type": "user", "message": {"role": "user", "content": "[STARTED BY SESSION abc]\nbrief"}},
+            make_typed_entry(notice),
+            make_teammate_entry(),
+            {"type": "user", "message": {"role": "user", "content": "<task-notification>\n<task-id>t1</task-id>"}},
+            make_teammate_entry(TEAMMATE_MESSAGES),
+            {**make_teammate_entry(CROSS_SESSION_MESSAGES), "isMeta": True},
+            make_teammate_entry(CROSS_SESSION_MESSAGES),
+            make_teammate_entry(ORCA_CHAT_MESSAGE),
+            {**make_teammate_entry(), "message": listed},
+        ]
+
+        self.write(*entries)
+        self.assertFalse(session_lineage.has_user_words(str(self.transcript)))
+        self.write(*entries, make_typed_entry(f"{TEAMMATE_MESSAGE}\n이거 무슨 말이야?"))
+        self.assertTrue(session_lineage.has_user_words(str(self.transcript)))
+        self.write(*entries, make_typed_entry("응 그렇게 해줘"))
+        self.assertTrue(session_lineage.has_user_words(str(self.transcript)))
 
     def test_no_calls_read_nothing(self) -> None:
         self.assertEqual(session_lineage.read_call_outcomes(str(self.root / "missing.jsonl"), []), {})
