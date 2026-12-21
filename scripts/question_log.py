@@ -143,31 +143,51 @@ _LABEL_SPACE_PATTERN = re.compile(
 _LABEL_GLUED_PATTERN = re.compile(
     rf"(?P<{_LABEL_GROUP}>(?P<{_WORD_GROUP}>(?i:{_STRONG_WORDS}|{_LONG_WEAK_WORDS})"
     rf"|(?:(?<![A-Za-z])|(?<=[a-z0-9])(?=[A-Z]))(?i:{_SHORT_WORDS})|(?i:{_SHORT_WORDS})(?![A-Za-z]))"
-    rf"(?P<{_VALUE_WORD_GROUP}>값)?)(?!(?:{_KOREAN_PARTICLES}))"
+    rf"(?P<{_VALUE_WORD_GROUP}>[ \t]?값)?)(?!(?:{_KOREAN_PARTICLES}))"
     rf"(?P<{_VALUE_GROUP}>[^\s{_QUOTES},:=]+)(?![^\s{_QUOTES},:=])"
 )
 _ASSIGNMENT_AFTER = re.compile(r"[ \t]*[:=]")
-_ORDINARY_KOREAN_AFTER_STRONG = tuple(
-    "파일 관리 가리 가려 가림 가린 사용 읽 없 변경 저장 입력 넣 바꾸 바꿔 바꿀 바꿨 바뀌 "
-    "대화 든 감시 그대로 처리 직접 검사 보호 함께 단어 도움말 같 탭 필요 필수 묻 노출 "
-    "명령 아니 아닙 정하 정책 규칙 섞 출력 폴더 로그인 옮기 도구 생성 문구 쓰 인증 남 "
-    "자체 달라 문장 다음 기록 재설정 설정 확인 찾 분실 만료 길이 조건 형식 유출 화 틀리 "
-    "틀렸 맞 잊 모르 공유 전달 보내 받 요구 칸 창 화면 목록 등 대신 있 만들 복잡 강도 "
-    "힌트 초기화 나 라 란 랑 에 의 와 과 로 처럼 까지 부터 보다 오 온".split()
+_ORDINARY_KOREAN_NOUNS = (
+    "파일|관리자|관리|사용자|사용|변경|저장|입력|대화|감시|처리|직접|검사|보호|함께|단어|도움말|필요|필수|노출|"
+    "명령|정책|규칙|출력|폴더|로그인|도구|생성|문구|인증|자체|문장|다음|기록|재설정|설정|확인|분실|만료|길이|"
+    "조건|형식|유출|공유|전달|요구|화면|목록|대신|복잡도|강도|힌트|초기화|가리기|가림|읽기|넣기|찾기|바꾸기|"
+    "옮기기|만들기|정하기|보내기|받기|쓰기"
+)
+_ORDINARY_KOREAN_ENDINGS = (
+    "에서|에게|으로|까지|부터|처럼|보다|이나|이랑|하고|하다|한다|했다|하면|하는|하려면|하려고|해야|해서|하기|"
+    "하지|합니다|했습니다|해요|하세요|됩니다|됐다|되다|된다|되면|되는|이다|입니다|이에요|예요|이라|이고|이며|"
+    "인데|이면|이죠|은|는|이|가|을|를|도|만|의|에|로|와|과|나|랑|한|할|해|함|했|된|됨|될|돼"
+)
+_ORDINARY_KOREAN_FORM = re.compile(
+    rf"(?:{_ORDINARY_KOREAN_NOUNS})(?:(?:{_ORDINARY_KOREAN_ENDINGS})(?:은|는|도|만|을|를|이|가|요)?)?"
+)
+_LONE_KOREAN_ENDING = re.compile(rf"(?:{_ORDINARY_KOREAN_ENDINGS})(?:은|는|도|만|을|를|이|가|요)?")
+_ORDINARY_KOREAN_WORDS = frozenset(
+    "바꾸면 바꿨다 바꿀 바꿔 바꿔야 바꾼 바꾸고 바꾼다 바뀌면 바뀌었다 없음 없이 없는 없다 없으면 "
+    "없습니다 없어 없고 넣고 넣은 넣는 넣어 넣을 넣는다 맞지 맞는 맞으면 맞다 틀리면 틀렸다 틀린 틀려 "
+    "잊었다 잊으면 잊은 모르면 모른다 모르는 같은 같이 같다 있는 있으면 있다 있음 있고 오지 온다 "
+    "오면 받는 받으면 보낸다 쓰는 쓴다 묻는 남지 남는 남기지 섞일 섞인 달라질 다르면 가리지 "
+    "가린 가려 가린다 가려진 읽는 읽어 정한다 만든다 찾는 아닙니다 아니다 아니면 아닌 등 칸 창 탭 든 "
+    "그대로".split()
 )
 _ORDINARY_ENGLISH_AFTER_STRONG = frozenset(
-    "a an the is are was were be for to of in on at by as and or with from that this it not no must "
-    "should will can may s es less manager managers policy policies rule rules reset change changed "
+    "an the is are was were be for to of in on at by as and or with from that this it not no must "
+    "should will can may manager managers policy policies rule rules reset change changed "
     "changes field fields prompt prompts required protected protection hash hashes input login file files "
     "store stored storage auth authentication strength length expiry expired leak leaks leaked hint hints "
     "entry screen dialog".split()
 )
+_GLUED_ENGLISH_ENDINGS = frozenset({"s", "es", "less"})
+_ENCRYPTION_FORM = re.compile(
+    r"화(?:[하한해할했된되될돼][가-힣]*|(?:으로|을|를|은|는|이|가|도|만|의|에|로|와|과)|[^가-힣].*)?"
+)
+_PROSE_OPENERS = "(*"
+_PROSE_CLOSERS = ")*.,"
 _SEGMENT_GROUP = "segment"
 _MIXED_SEGMENT_MIN_LENGTH = 8
 _NAME_CONTINUATION = re.compile(rf"[sS]?[-_/.#\]]+(?P<{_SEGMENT_GROUP}>[^-_/.#\]]*)")
 _PLURAL_MARK = "s"
 _ENCRYPTION_LABEL = "암호"
-_ENCRYPTION_NEXT = "화"
 _POSSESSIVE_QUOTE = "'"
 _IDENTIFIER_JOINERS = "_-"
 _SECRET_WORD = re.compile(rf"(?i){_SECRET_WORDS}")
@@ -316,7 +336,9 @@ def _find_value_suffix(found: re.Match[str]) -> str | None:
     if _is_closing_label_quote(found) or _is_plural_possessive(found):
         return None
     elif _is_quoted_strong_value(found):
-        return _split_value(found.group(_VALUE_GROUP))[1]
+        return _find_strong_value_suffix(found.group(_VALUE_GROUP))
+    elif _is_strong_label(found):
+        return _find_strong_suffix(found, is_glued=False)
     else:
         return _find_secret_suffix(found, _is_secret_value)
 
@@ -330,11 +352,13 @@ def _find_glued_suffix(found: re.Match[str]) -> str | None:
     raw_value = found.group(_VALUE_GROUP)
     continuation = _NAME_CONTINUATION.match(raw_value)
     is_name = continuation is not None and not _is_secret_segment(found, continuation)
-    is_encryption = found.group(_WORD_GROUP) == _ENCRYPTION_LABEL and raw_value.startswith(_ENCRYPTION_NEXT)
+    is_encryption = found.group(_WORD_GROUP) == _ENCRYPTION_LABEL and _ENCRYPTION_FORM.fullmatch(raw_value) is not None
     is_assignment_name = _ASSIGNMENT_AFTER.match(found.string, found.end()) is not None
 
     if is_name or is_encryption or is_assignment_name:
         return None
+    elif _is_strong_label(found):
+        return _find_strong_suffix(found, is_glued=True)
     else:
         return _find_secret_suffix(found, _is_glued_secret)
 
@@ -355,23 +379,43 @@ def _is_secret_segment(found: re.Match[str], continuation: re.Match[str]) -> boo
     return (_is_strong_label(found) and has_digit) or is_long_number or is_long_mix
 
 
-def _find_secret_suffix(found: re.Match[str], is_secret: Callable[[str, bool], bool]) -> str | None:
+def _find_strong_suffix(found: re.Match[str], is_glued: bool) -> str | None:
+    """After a password's label every word is a value but a listed ordinary word, a Korean counter, or a link."""
+    raw_value = found.group(_VALUE_GROUP)
+    stem, _suffix, core = _split_value(raw_value)
+    word = raw_value.lstrip(_PROSE_OPENERS).rstrip(_PROSE_CLOSERS)
+
+    if _is_plain_mention(raw_value, stem, core) or _is_ordinary_after_strong(word, is_glued):
+        return None
+    else:
+        return _find_strong_value_suffix(raw_value)
+
+
+def _find_strong_value_suffix(raw_value: str) -> str:
+    """A value with a Latin letter or a digit keeps its ending (hunter2로 keeps 로); any other value is masked whole,
+    since its last syllable may be part of the secret (호랑이, 사과)."""
+    if _LATIN_LETTER.search(raw_value) is None and _DIGIT.search(raw_value) is None:
+        return ""
+    else:
+        return _split_value(raw_value)[1]
+
+
+def _find_secret_suffix(found: re.Match[str], is_secret: Callable[[str], bool]) -> str | None:
     """Mask the word after the label whole when it is a secret, keeping its ending (hunter2로 keeps 로, hunter2입니다
     keeps 입니다); otherwise mask only a Latin head or a long number before other Korean text (1234사과나무)."""
     raw_value = found.group(_VALUE_GROUP)
     stem, suffix, core = _split_value(raw_value)
-    is_strong = _is_strong_label(found)
 
     if _is_plain_mention(raw_value, stem, core) or _is_token_count(found, core, suffix):
         return None
-    elif is_secret(core, is_strong):
+    elif is_secret(core):
         return suffix
     else:
-        return _find_korean_tail_suffix(found, stem, suffix, is_secret, is_strong)
+        return _find_korean_tail_suffix(found, stem, suffix, is_secret)
 
 
 def _find_korean_tail_suffix(
-    found: re.Match[str], stem: str, suffix: str, is_secret: Callable[[str, bool], bool], is_strong: bool
+    found: re.Match[str], stem: str, suffix: str, is_secret: Callable[[str], bool]
 ) -> str | None:
     tail = _KOREAN_TAIL.search(stem)
 
@@ -382,7 +426,7 @@ def _find_korean_tail_suffix(
         is_secret_head = (
             any(character.isalnum() for character in head)
             and (_LATIN_LETTER.search(head) is not None or len(head) >= _BARE_NUMBER_SECRET_MIN_LENGTH)
-            and is_secret(head, is_strong)
+            and is_secret(head)
             and not _is_token_count(found, head, tail.group())
         )
         return tail.group() + suffix if is_secret_head else None
@@ -450,10 +494,8 @@ def _is_plain_mention(raw_value: str, stem: str, core: str) -> bool:
     )
 
 
-def _is_secret_value(core: str, is_strong: bool) -> bool:
-    if is_strong:
-        return not _is_ordinary_after_strong(core)
-    elif _KOREAN_TEXT.search(core) is not None:
+def _is_secret_value(core: str) -> bool:
+    if _KOREAN_TEXT.search(core) is not None:
         return False
     else:
         return any(character.isdigit() or not character.isalnum() for character in core) or (
@@ -461,28 +503,27 @@ def _is_secret_value(core: str, is_strong: bool) -> bool:
         )
 
 
-def _is_glued_secret(core: str, is_strong: bool) -> bool:
+def _is_glued_secret(core: str) -> bool:
     has_secret_mark = _DIGIT.search(core) is not None or any(
         pattern.search(core) for pattern in (*_SECRET_PATTERNS, *_LONG_SECRET_PATTERNS)
     )
 
-    if is_strong:
-        return not _is_ordinary_after_strong(core)
-    else:
-        return has_secret_mark and _KOREAN_TEXT.search(core) is None
+    return has_secret_mark and _KOREAN_TEXT.search(core) is None
 
 
-def _is_ordinary_after_strong(core: str) -> bool:
-    """A password's label hides any value after it except a word from a short closed list of what follows such a
-    label in prose, drawn from the question log and the notes (변경, 입력, 없음, 관리자, manager, reset): a Korean word
-    without a digit or a Latin letter that starts with one, a lone particle or ending, or an English word in it."""
-    if _KOREAN_TEXT.search(core) is not None:
-        is_plain_korean = _DIGIT.search(core) is None and _LATIN_LETTER.search(core) is None
-        return is_plain_korean and (
-            _VALUE_ENDING.fullmatch(core) is not None or core.startswith(_ORDINARY_KOREAN_AFTER_STRONG)
-        )
+def _is_ordinary_after_strong(word: str, is_glued: bool) -> bool:
+    """A password's label hides any value after it except a whole word from a short closed list of what follows such
+    a label in prose, drawn from the question log and the notes: a listed Korean word (없음, 바꾸면), a listed noun
+    with a known ending (변경을, 입력한다, 관리자에), a listed English word (manager, reset), and, glued to the label,
+    only an ending (비밀번호에서, passwords). Any symbol, digit, or other word reads as a secret."""
+    if any(not character.isalnum() for character in word):
+        return False
+    elif _KOREAN_TEXT.search(word) is not None:
+        is_lone_ending = is_glued and _LONE_KOREAN_ENDING.fullmatch(word) is not None
+        return word in _ORDINARY_KOREAN_WORDS or _ORDINARY_KOREAN_FORM.fullmatch(word) is not None or is_lone_ending
     else:
-        return core.lower() in _ORDINARY_ENGLISH_AFTER_STRONG
+        is_glued_ending = is_glued and word.lower() in _GLUED_ENGLISH_ENDINGS
+        return word.lower() in _ORDINARY_ENGLISH_AFTER_STRONG or is_glued_ending
 
 
 def _is_token_count(found: re.Match[str], core: str, ending: str) -> bool:
