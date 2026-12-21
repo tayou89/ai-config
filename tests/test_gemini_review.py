@@ -808,6 +808,20 @@ class UnreadableFileTest(unittest.TestCase):
                 self.assertEqual(gemini._is_secret_file(str(path)), is_secret)
                 self.assertEqual(gemini._has_secret_name(str(path)), has_secret_name)
 
+    def test_a_named_folder_holding_an_unreadable_program_is_refused_that_file_and_still_starts(self) -> None:
+        """A brief naming `/usr/bin/python3` made the scan of /usr/bin stop at the unreadable `sudo` (master, 2026-12-22)."""
+        program = self.base / "sudo"
+
+        program.write_text("binary", encoding="utf-8")
+        program.chmod(0o111)
+        self.addCleanup(program.chmod, 0o600)
+        (self.base / "python3").write_text("binary", encoding="utf-8")
+
+        denied = gemini.list_denied_paths([self.base])
+
+        self.assertIn(str(program), denied)
+        self.assertNotIn(str(self.base / "python3"), denied)
+
     def test_settings_the_guard_cannot_read_still_stop_the_review(self) -> None:
         refusal = ValueError("settings of the wrong shape")
 
