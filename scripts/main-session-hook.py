@@ -19,7 +19,7 @@ rule missing from its context (2026-11-13). This hook puts the facts back:
   its state there (user decision, 2026-11-25).
 - PreToolUse on file edits and long commands (Edit, Write, NotebookEdit,
   Monitor, a terminal-tab command, a Bash command run in the background): one
-  sentence that such work goes to a session of its own.
+  sentence that such work goes to a subagent or a session of its own.
 - SessionStart after a compaction (matcher `compact`): a main or role
   session is told that it was just compacted, since `session-management`
   has it reload that skill, read its state record, and check it against the
@@ -163,7 +163,7 @@ _OTHER_SUBJECT = "This session's"
 _ROLE_NOTICE = (
     f"{_NOTICE_TAG} This session started {{count}} other {{noun}} and is not under another session, so it is "
     f'a main session, which {_LEAD_SKILL} "Working alongside other sessions" limits to '
-    "conversation and managing sessions, apart from an exception its project's rules record with the user's "
+    "conversation and managing subagents and sessions, apart from an exception its project's rules record with the user's "
     "approval, which holds within its stated scope."
 )
 _SIZE_NOTICE = (
@@ -183,8 +183,8 @@ _SKILL_CHANGED_NOTICE = (
 )
 _SKILL_NOT_LOADED_NOTICE = f"This session has not loaded the {_LEAD_SKILL} skill with the Skill tool."
 _TOOL_NOTICE = (
-    f"{_NOTICE_TAG} This is a main session, where file changes and long commands go to a session of their own "
-    "unless the tool allows neither starting nor proposing one."
+    f"{_NOTICE_TAG} This is a main session, where file changes and long commands go to a subagent, or to a session "
+    "of their own when the user asks to watch or talk to that work or the tool offers no subagent."
 )
 _ROLE_NOTICE_TAG = "[ROLE SESSION]"
 _SMALL_JOB_TEXT = "small jobs, a few brief calls that create or modify no file or setting"
