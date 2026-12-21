@@ -10,11 +10,14 @@ import os
 import subprocess
 import sys
 import tempfile
+import time
 import unittest
 from pathlib import Path
 from types import ModuleType
 from typing import Any
 from unittest import mock
+
+from secret_fakes import make_fake
 
 REPOSITORY_ROOT = Path(__file__).resolve().parent.parent
 HOOK_SCRIPT = REPOSITORY_ROOT / "scripts" / "question-log-hook.py"
@@ -42,6 +45,57 @@ PROGRAM_INPUTS = (
     "<pasted_content>\n[STARTED BY SESSION s-1]\n할 일\n</pasted_content>",
     '\n<pasted_content id="63be">\n[STARTED BY SESSION s-1]\n작업 탭 브리프\n</pasted_content id="63be">\n',
     '<pasted_content id="7f0a">\n[STARTED AS TOP-LEVEL BY SESSION s-1]\n새 마스터\n</pasted_content id="7f0a">',
+)
+MASK = "[masked]"
+PROSE_AFTER_LABELS = (
+    "토큰 사용량을 줄인다",
+    "토큰을 아끼려면 요약을 먼저 읽는다",
+    "모든 토큰이 거둬집니다",
+    "토큰은 세션마다 따로 셉니다",
+    "비밀번호를 바꾸면 다시 로그인합니다",
+    "비밀번호 2단계 인증을 켠다",
+    "비밀번호를 2번 틀리면 잠긴다",
+    "비밀번호는 8자리 이상으로 정한다",
+    "인증 번호 6자리를 입력한다",
+    "인증 코드 5분 안에 넣는다",
+    "인증 코드가 오지 않으면 다시 보낸다",
+    "토큰 (사용량) 기준",
+    "토큰 (200k) 한도",
+    "토큰 **사용량**을 줄인다",
+    "토큰 `사용량`을 줄인다",
+    "토큰 - 사용량 요약",
+    "토큰 → 요약",
+    "토큰 / 세션",
+    "토큰 [문서](https://example.com) 참고",
+    "tokens are counted per session",
+    "tokens (budget)",
+    "token budget",
+    "secret santa list",
+    "pwd command in bash",
+    "OTP code login",
+    "토큰이 200k를 넘으면 요약한다",
+    "토큰이 150000을 넘으면 요약한다",
+    "tokens 1500",
+    "secretary는 Kim",
+    "hotpot 123",
+)
+SLOW_TEXT_SECONDS = 1.0
+SECOND_BRAIN_PROSE = (
+    "토큰 사용량을 줄인다",
+    "토큰을 아끼려면",
+    "0토큰 비서 줄",
+    "그 승인에 딸린 모든 토큰이 거둬집니다",
+    "크기 토큰이 없었습니다",
+    "'토큰은 표면만 바꾼다'",
+    "tokens are counted",
+    "Token expiration and revocation",
+    "token budget",
+    "hotpot recipe",
+    "options menu",
+    "토큰 한 줄 거두기",
+    "대조군에 필요한 토큰을 빠뜨리지",
+    "토큰은 Claude Code가 셉니다",
+    "토큰을 GitHub에서 만든다",
 )
 
 
@@ -422,6 +476,190 @@ class QuestionLogTest(unittest.TestCase):
 
         return [json.loads(line) for line in lines if line.strip()]
 
+
+class MaskSecretsTest(unittest.TestCase):
+    """The label rule masks the value after a secret's label, never the words, counters, or Markdown marks of a
+    sentence that only mentions one (second-brain weekly run and the Gemini review of the fix, 2026-12-21)."""
+
+    def setUp(self) -> None:
+        self.question_log = _load_question_log()
+
+    def test_keeps_sentences_that_only_mention_a_label(self) -> None:
+        for text in PROSE_AFTER_LABELS:
+            with self.subTest(text=text):
+                self.assertEqual(self.question_log.mask_secrets(text), text)
+
+    def test_masks_the_value_after_a_korean_particle(self) -> None:
+        value = make_fake(12, 5)
+        cases = {
+            f"비밀번호를 {value}로 바꿨다": f"비밀번호를 {MASK}로 바꿨다",
+            f"비밀번호는 {value} 입니다": f"비밀번호는 {MASK} 입니다",
+            f"'비밀번호'는 {value}": f"'비밀번호'는 {MASK}",
+            f"비밀번호를 `{value}`로 바꿨다": f"비밀번호를 `{MASK}`로 바꿨다",
+            "비밀번호는 a사과나무12": f"비밀번호는 {MASK}",
+            "비밀번호는 !사과나무12": f"비밀번호는 {MASK}",
+            "비밀번호는 1234사과나무": f"비밀번호는 {MASK}",
+            "비밀번호는 ㄱㄴㄷ1234": f"비밀번호는 {MASK}",
+            "비밀번호는사과나무12": f"비밀번호는{MASK}",
+            "비밀번호를 사과나무12로 바꿨다": f"비밀번호를 {MASK}로 바꿨다",
+            "비밀키는 사과나무12": f"비밀키는 {MASK}",
+            "접속키는 사과나무12": f"접속키는 {MASK}",
+            "인증 토큰은 482913": f"인증 토큰은 {MASK}",
+            "accessToken은 482913": f"accessToken은 {MASK}",
+            "refreshToken이 98765432": f"refreshToken이 {MASK}",
+            "토큰 값은 482913": f"토큰 값은 {MASK}",
+            "토큰은 482913": f"토큰은 {MASK}",
+            "토큰은 12345678901234567890": f"토큰은 {MASK}",
+            f"토큰은 비밀번호가 {value}": f"토큰은 비밀번호가 {MASK}",
+            f"토큰은 password가 {value}": f"토큰은 password가 {MASK}",
+            f"토큰 값은 {value}": f"토큰 값은 {MASK}",
+            f"토큰이 {value}": f"토큰이 {MASK}",
+            f"비번으로 '{value}'를 넣었다": f"비번으로 '{MASK}'를 넣었다",
+            f"accessToken은 {value}": f"accessToken은 {MASK}",
+            f"인증 번호가 {value}": f"인증 번호가 {MASK}",
+            f'"토큰"은 {value}': f'"토큰"은 {MASK}',
+        }
+
+        for text, expected in cases.items():
+            with self.subTest(text=text):
+                self.assertEqual(self.question_log.mask_secrets(text), expected)
+
+    def test_masks_a_secret_looking_value_after_a_space(self) -> None:
+        value = make_fake(10, 7)
+        cases = {
+            f"password {value}": f"password {MASK}",
+            f'"password" {value}': f'"password" {MASK}',
+            f"dbPassword {value}": f"dbPassword {MASK}",
+            f"accessToken {value}": f"accessToken {MASK}",
+            f"비밀번호 값 {value}": f"비밀번호 값 {MASK}",
+            f"token password {value}": f"token password {MASK}",
+            "token otp 482913": f"token otp {MASK}",
+            "MFA token 482913": f"MFA token {MASK}",
+            "인증 토큰 482913": f"인증 토큰 {MASK}",
+            "token 1234_5678_9012_3456": f"token {MASK}",
+            f"토큰 {value}": f"토큰 {MASK}",
+            "비밀번호 hunter": f"비밀번호 {MASK}",
+            "비밀번호 !사과나무12": f"비밀번호 {MASK}",
+            "otp 482913": f"otp {MASK}",
+            f"secret {value.lower()}{value.lower()}": f"secret {MASK}",
+            f"stripeApiKey sk_live_{value}": f"stripeApiKey {MASK}",
+        }
+
+        for text, expected in cases.items():
+            with self.subTest(text=text):
+                self.assertEqual(self.question_log.mask_secrets(text), expected)
+
+    def test_masks_the_value_after_a_colon_or_equals(self) -> None:
+        value = make_fake(14, 9)
+        cases = {
+            f"token={value}": f"token={MASK}",
+            f'"password": "{value}"': f'"password": "{MASK}"',
+            f"api_key: {value}": f"api_key: {MASK}",
+            f"DB_PASSWORD_PROD={value}": f"DB_PASSWORD_PROD={MASK}",
+            f"client-secret = {value}": f"client-secret = {MASK}",
+            f"password : {value}": f"password : {MASK}",
+            f"비밀번호: {value}": f"비밀번호: {MASK}",
+            f"토큰값={value}": f"토큰값={MASK}",
+            f"비밀번호값={value}": f"비밀번호값={MASK}",
+            f"토큰값:{value}": f"토큰값:{MASK}",
+            f"토큰 값: {value}": f"토큰 값: {MASK}",
+            f"token:    {value}": f"token:    {MASK}",
+        }
+
+        for text, expected in cases.items():
+            with self.subTest(text=text):
+                self.assertEqual(self.question_log.mask_secrets(text), expected)
+
+    def test_still_masks_every_secret_shape(self) -> None:
+        texts = (
+            "-----BEGIN RSA " + "PRIVATE KEY-----\n" + make_fake(64) + "\n-----END RSA " + "PRIVATE KEY-----",
+            "Bearer " + make_fake(24, 1),
+            "Basic " + make_fake(16, 2),
+            "https://user:" + make_fake(12, 3) + "@example.com",
+            "sk-" + make_fake(24, 4),
+            "sk_" + "test_" + make_fake(20, 10),
+            "ghp_" + make_fake(36, 5),
+            "glpat-" + make_fake(20, 6),
+            "AKIA" + make_fake(16, 7).upper(),
+            "ASIA" + make_fake(16, 13).upper(),
+            make_fake(44, 8),
+            "0123456789abcdef" * 3,
+        )
+
+        for text in texts:
+            with self.subTest(text=text[:12]):
+                masked = self.question_log.mask_secrets(f"값 {text} 끝")
+
+                self.assertNotIn(text, masked)
+                self.assertIn(MASK, masked)
+
+    def test_masks_the_second_brain_probe_cases(self) -> None:
+        """All 27 secret forms and 13 sentences of the second-brain probe (masking_probe.py, 2026-12-21) and the forms
+        its reviewer added, checked against exact masked outputs."""
+        fake = make_fake(10, 11)
+        cases = {
+            f"token={fake}": f"token={MASK}",
+            "ghp_" + make_fake(30, 12): MASK,
+            '"password": "Example-Only-42"': f'"password": "{MASK}"',
+            "비밀번호는 Example-Only-43 입니다": f"비밀번호는 {MASK} 입니다",
+            "Authorization: Bearer abc.def": f"Authorization: {MASK}",
+            "https://user:Example-Only-44@example.com": f"https{MASK}example.com",
+            "token=EXAMPLEONLY99": f"token={MASK}",
+            "비밀번호는 hunter2": f"비밀번호는 {MASK}",
+            "비밀번호 1234": f"비밀번호 {MASK}",
+            "토큰 abcdEFGH1234": f"토큰 {MASK}",
+            "API key: sk-live-xyz": f"API key: {MASK}",
+            f"password={fake}": f"password={MASK}",
+            'secret="hello"': f'secret="{MASK}"',
+            "토큰값은 abc123": f"토큰값은 {MASK}",
+            "비밀번호를 hunter2로 바꿨다": f"비밀번호를 {MASK}로 바꿨다",
+            "pwd: x": f"pwd: {MASK}",
+            "OTP 482913": f"OTP {MASK}",
+            "인증 번호 482913": f"인증 번호 {MASK}",
+            "비번은 qwerty": f"비번은 {MASK}",
+            f"accessToken={fake}": f"accessToken={MASK}",
+            "dbPassword: hunter2": f"dbPassword: {MASK}",
+            f"appSecret={fake}": f"appSecret={MASK}",
+            "SECRET_KEY=django-insecure-xyz": f"SECRET_KEY={MASK}",
+            "token2=abc": f"token2={MASK}",
+            "stripeApiKey: sk_live_abc": f"stripeApiKey: {MASK}",
+            f"refreshToken: {fake}": f"refreshToken: {MASK}",
+            "APITOKEN=xyz789": f"APITOKEN={MASK}",
+            f'"authToken": "{fake}"': f'"authToken": "{MASK}"',
+            f"SECRET_KEY_BASE={fake}": f"SECRET_KEY_BASE={MASK}",
+            f"tokenValue={fake}": f"tokenValue={MASK}",
+            "mytoken=abc": f"mytoken={MASK}",
+            f"secretKey: {fake}": f"secretKey: {MASK}",
+            "password1: hunter2": f"password1: {MASK}",
+            "passwordHash: $2b$10$abcdefgh": f"passwordHash: {MASK}",
+            "password sunshine": f"password {MASK}",
+            "비밀번호 사과나무12": f"비밀번호 {MASK}",
+            "비밀번호를 사과나무12로 바꿨다": f"비밀번호를 {MASK}로 바꿨다",
+        }
+
+        for text, expected in cases.items():
+            with self.subTest(text=text):
+                self.assertEqual(self.question_log.mask_secrets(text), expected)
+        for text in SECOND_BRAIN_PROSE:
+            with self.subTest(text=text):
+                self.assertEqual(self.question_log.mask_secrets(text), text)
+
+    def test_masks_a_long_label_line_quickly(self) -> None:
+        texts = (
+            "token:" + " " * 40000,
+            'token: "' + " " * 40000,
+            "token." * 7000,
+            "토큰은 " * 10000,
+            "token " * 8000,
+            "비밀번호 " + "가" * 40000,
+        )
+
+        for text in texts:
+            with self.subTest(text=text[:8]):
+                started = time.monotonic()
+
+                self.question_log.mask_secrets(text)
+                self.assertLess(time.monotonic() - started, SLOW_TEXT_SECONDS)
 
 
 def _load_question_log() -> ModuleType:
