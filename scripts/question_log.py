@@ -123,10 +123,10 @@ _VALUE_GROUP = "value"
 # holds another label (secret: (password: X), api_key: secret_key= X), or another label (토큰은 비밀번호가, token
 # password) is followed by the real value, which the installed rule left shown; the pattern takes that next word
 # along as a nested value, which is always masked. A next word that is a label or key with a value of its own
-# (dbPassword: X, access_token = X, 관리자비밀번호는 X, 비밀번호를 X로, password1: X, otp 1234) is left to the next
-# match, which masks that value as the installed rule and the later steps do; a word longer than any key is left
-# too, so no label inside it is swallowed. The lookaheads read at most that many characters of a word, then the run
-# of spaces after it once.
+# (dbPassword: X, access_token = X, 관리자비밀번호는 X, 비밀번호를 X로, password1: X, otp 1234), or the first word of
+# a label of two words (api key=X), is left to the next match, which masks that value as the installed rule and the
+# later steps do; a word longer than any key is left too, so no label inside it is swallowed. The lookaheads read at
+# most that many characters of a word, then the run of spaces after it once.
 _VALUE_CHARACTER = r"[^\s\"',]"
 _INNER_KEY_GROUP = "inner_key"
 _NESTED_GROUP = "nested"
@@ -142,7 +142,17 @@ _LABEL_WITH_OWN_VALUE = (
     rf"[\"']?(?=(?P<own_first_spaces>\s*))(?P=own_first_spaces)[\"']?(?=(?P<own_second_spaces>\s*))(?P=own_second_spaces)"
     rf"{_VALUE_CHARACTER}"
 )
-_NESTED_VALUE = rf"{_SHORT_WORD}(?!{_LABEL_WITH_OWN_VALUE})(?P<{_NESTED_GROUP}>{_VALUE_CHARACTER}+)"
+# The labels of two words with a space between them (api key, Client Secret, 인증 번호), which start in one word
+# and end in the next; the installed rule reads them whole, with their value however it is joined (api key=X).
+_SPACED_LABELS = "|".join(
+    word.replace("[_ -]?", " ").replace(r"\s?", r"\s")
+    for word in _SECRET_WORDS.split("|")
+    if "[_ -]?" in word or r"\s?" in word
+)
+_NESTED_VALUE = (
+    rf"{_SHORT_WORD}(?!{_LABEL_WITH_OWN_VALUE})(?!{_VALUE_CHARACTER}*?(?:{_SPACED_LABELS}))"
+    rf"(?P<{_NESTED_GROUP}>{_VALUE_CHARACTER}+)"
+)
 _LABEL_VALUE_PATTERN = re.compile(
     rf"(?i)(?P<{_WORD_GROUP}>{_SECRET_WORDS})"
     rf"(?P<{_CONNECTOR_GROUP}>[\"']?(?=(?P<first_spaces>\s*))(?P=first_spaces)(?:[:=]|은|는|이|가|으로|로)?"
