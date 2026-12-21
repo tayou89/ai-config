@@ -101,6 +101,10 @@ class StartedReservation(Protocol):
     worktree: str
 
 
+class RunFileError(OSError):
+    """The answer, log, or file list of a run could not be created or written."""
+
+
 CommandMaker = Callable[[StartedReservation], list[str]]
 REVIEW_SETTINGS = CodexSettings(MODEL, EFFORT, READ_ONLY)
 
@@ -173,9 +177,20 @@ def is_inside_repository(root: Path) -> bool:
 
 
 def open_new_file(folder_descriptor: int, name: str) -> TextIO:
-    """Create the file only if no file or link has that name, so no other file can be written through it."""
-    descriptor = os.open(name, NEW_FILE_FLAGS, NEW_FILE_MODE, dir_fd=folder_descriptor)
+    """Create the file only if no file or link has that name, so no other file can be written through it. Any other
+    failure raises `RunFileError`, so only a failure of the run's own files is reported as one (plan-guard-misreads-3,
+    2026-12-21)."""
+    try:
+        descriptor = os.open(name, NEW_FILE_FLAGS, NEW_FILE_MODE, dir_fd=folder_descriptor)
+    except FileExistsError:
+        raise
+    except OSError as error:
+        raise RunFileError(error.errno, error.strerror, name) from error
+    else:
+        return _open_text_file(descriptor)
 
+
+def _open_text_file(descriptor: int) -> TextIO:
     try:
         return os.fdopen(descriptor, "w", encoding=ENCODING)
     except Exception:
@@ -605,11 +620,15 @@ def main(argv: list[str]) -> int:
 
 def describe_failure(error: Exception, outcome: str) -> str:
     """Why a run did not start or finish, for a failure raised before or around Codex; `outcome` names what did not
-    happen, such as "the review did not run"."""
+    happen, such as "the review did not run". Only a failure to create the run's own files is reported as one; any
+    other names the file and the system's reason, since an unreadable file in the reviewed folder was once reported as
+    an answer file that could not be written (plan-guard-misreads-3, 2026-12-21)."""
     if isinstance(error, budget.RunRefusal):
         return f"Codex did not start: {error}."
     elif isinstance(error, gemini.GeminiRefusal):
         return f"Gemini did not start: {error}."
+    elif isinstance(error, RunFileError):
+        return f"the answer and log files could not be written ({error.strerror}: {error.filename}), so {outcome}."
     elif isinstance(error, FileExistsError):
         return f"{error.filename} already exists, so {outcome}; give it a new topic."
     elif isinstance(error, FileNotFoundError):
@@ -617,7 +636,7 @@ def describe_failure(error: Exception, outcome: str) -> str:
     elif isinstance(error, UnicodeDecodeError):
         return "the brief is not UTF-8 text, so it cannot be sent."
     elif isinstance(error, OSError):
-        return f"the answer and log files could not be written ({error.strerror}: {error.filename})."
+        return f"{error.filename or 'a file'} could not be read or written ({error.strerror or error}), so {outcome}."
     else:
         return str(error)
 

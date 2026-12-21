@@ -42,7 +42,10 @@ ORCA_TERMINAL_CREATE = ("terminal", "create")
 _ORCA_TERMINAL_STOPS = frozenset({("terminal", "close"), ("terminal", "stop")})
 _ORCA_TERMINAL_LIST = ("terminal", "list")
 _ORCA_WORKTREE_SHOW = ("worktree", "show")
-_ORCA_TERMINAL_OPTIONS = frozenset({"--terminal"})
+_ORCA_TERMINAL_OPTION = "--terminal"
+_ORCA_TERMINAL_OPTIONS = frozenset({_ORCA_TERMINAL_OPTION})
+_ORCA_MESSAGE_PEEK = ("orchestration", "check", "--peek")
+_ORCA_MESSAGES_KEY = "messages"
 _ORCA_WORKTREE_OPTION = "--worktree"
 _ORCA_WORKTREE_OPTIONS = frozenset({_ORCA_WORKTREE_OPTION})
 _ORCA_TAB_SWITCH = "--tab"
@@ -734,6 +737,19 @@ def list_terminal_holders(handles: Collection[str]) -> dict[str, set[int]]:
     holders = read_process_variable(ORCA_HANDLE_VARIABLE)
 
     return {handle: {pid for pid, value in holders.items() if value == handle} for handle in handles}
+
+
+def has_unread_messages(handle: str) -> bool:
+    """Whether Orca holds a message for the terminal that its agent has not read, as one sent in the seconds between
+    its turn's end and Orca typing the notice in, read without marking it read (`--peek`, Orca 1.4.283 help, read
+    2026-12-21). Raises OrcaLookupError when Orca cannot answer."""
+    result = _read_orca_result([*_ORCA_MESSAGE_PEEK, _ORCA_TERMINAL_OPTION, handle, _ORCA_JSON_SWITCH], None)
+    messages = result.get(_ORCA_MESSAGES_KEY)
+
+    if isinstance(messages, list):
+        return bool(messages)
+    else:
+        raise OrcaLookupError("Orca answered no list of messages")
 
 
 def list_stopped_terminals(call: CommandCall) -> list[OrcaTerminal]:

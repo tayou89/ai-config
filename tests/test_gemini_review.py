@@ -766,6 +766,71 @@ class DeniedPathsTest(unittest.TestCase):
         self.assertFalse([folder for folder in folders if "missing" in str(folder)])
 
 
+class UnreadableFileTest(unittest.TestCase):
+    """A file the secret scan cannot read, or one that is no plain file, is refused to the reviewer instead of
+    stopping the review or holding it (plan-guard-misreads-3, 2026-12-21)."""
+
+    def setUp(self) -> None:
+        folder = tempfile.TemporaryDirectory()
+
+        self.addCleanup(folder.cleanup)
+        self.base = Path(folder.name).resolve()
+
+    def test_an_unreadable_settings_file_and_a_pipe_count_as_secrets_where_their_content_is_read(self) -> None:
+        unreadable = self.base / "config.json"
+        pipe = self.base / "config.yaml"
+        named_pipe = self.base / "work.pipe"
+        unreadable_notes = self.base / "notes.txt"
+        plain = self.base / "app.json"
+
+        unreadable.write_text("{}", encoding="utf-8")
+        unreadable.chmod(0)
+        self.addCleanup(unreadable.chmod, 0o600)
+        os.mkfifo(pipe)
+        os.mkfifo(named_pipe)
+        unreadable_notes.write_text("notes", encoding="utf-8")
+        unreadable_notes.chmod(0)
+        self.addCleanup(unreadable_notes.chmod, 0o600)
+        plain.write_text("{}", encoding="utf-8")
+        (self.base / "module").mkdir()
+        cases = [
+            (unreadable, True, True),
+            (pipe, True, True),
+            (named_pipe, True, True),
+            (unreadable_notes, True, True),
+            (plain, False, False),
+            (self.base / "module", False, False),
+            (self.base / "gone.json", False, False),
+        ]
+
+        for path, is_secret, has_secret_name in cases:
+            with self.subTest(path=path.name):
+                self.assertEqual(gemini._is_secret_file(str(path)), is_secret)
+                self.assertEqual(gemini._has_secret_name(str(path)), has_secret_name)
+
+    def test_a_named_folder_holding_an_unreadable_program_is_refused_that_file_and_still_starts(self) -> None:
+        """A brief naming `/usr/bin/python3` made the scan of /usr/bin stop at the unreadable `sudo` (master, 2026-12-22)."""
+        program = self.base / "sudo"
+
+        program.write_text("binary", encoding="utf-8")
+        program.chmod(0o111)
+        self.addCleanup(program.chmod, 0o600)
+        (self.base / "python3").write_text("binary", encoding="utf-8")
+
+        denied = gemini.list_denied_paths([self.base])
+
+        self.assertIn(str(program), denied)
+        self.assertNotIn(str(self.base / "python3"), denied)
+
+    def test_settings_the_guard_cannot_read_still_stop_the_review(self) -> None:
+        refusal = ValueError("settings of the wrong shape")
+
+        reader = mock.Mock(side_effect=refusal)
+
+        with mock.patch.dict(gemini.find_file_secret.__globals__, {"_read_settings_stores": reader}):
+            self.assertRaises(ValueError, gemini._is_secret_file, str(self.base / "app.json"))
+
+
 class SlotTest(unittest.TestCase):
     def setUp(self) -> None:
         folder = tempfile.TemporaryDirectory()

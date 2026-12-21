@@ -76,6 +76,29 @@ class CallOutcomesTest(unittest.TestCase):
         with self.assertRaises(OSError):
             session_lineage.read_call_outcomes(str(self.root / "missing.jsonl"), [CALL_ID])
 
+    def test_the_users_words_are_told_from_briefs_notices_summaries_and_results(self) -> None:
+        """Only what the user typed, pasted, or picked counts, as the question log reads it (PR #179); a started brief,
+        Orca's message notice, a summary, a hook's message, and a tool's result do not (review, 2026-12-21)."""
+        def prompt(content: Any, **fields: Any) -> dict[str, Any]:
+            return {"type": "user", "message": {"role": "user", "content": content}, **fields}
+
+        notice = "You have 1 orchestration message. Run `orca orchestration check --terminal term_a`."
+        result = [{"type": "tool_result", "tool_use_id": CALL_ID, "content": "done"}]
+        others = [
+            prompt("[STARTED BY SESSION abc]\nbrief"),
+            prompt(notice),
+            prompt("summary", isCompactSummary=True),
+            prompt("hook", isMeta=True),
+            prompt(result),
+        ]
+
+        self.write(*others)
+        self.assertFalse(session_lineage.has_user_words(str(self.transcript)))
+        self.write(*others, prompt("응 진행해줘"))
+        self.assertTrue(session_lineage.has_user_words(str(self.transcript)))
+        with self.assertRaises(OSError):
+            session_lineage.has_user_words(str(self.root / "missing.jsonl"))
+
     def test_no_calls_read_nothing(self) -> None:
         self.assertEqual(session_lineage.read_call_outcomes(str(self.root / "missing.jsonl"), []), {})
 
@@ -281,10 +304,42 @@ class RunningSessionTest(unittest.TestCase):
         self.assertIsNone(session_lineage.find_running_session(SESSION_ID))
 
     def test_a_file_whose_process_runs_names_it_with_its_status(self) -> None:
-        expected = session_lineage.RunningSession(os.getpid(), "busy")
+        expected = session_lineage.RunningSession(os.getpid(), "busy", SESSION_ID)
 
         self.write(os.getpid(), status="busy")
         self.assertEqual(session_lineage.find_running_session(SESSION_ID), expected)
+
+    def test_a_process_names_the_conversation_its_file_records(self) -> None:
+        """A terminal's Claude Code process is found by its process id, the name of the file it keeps while it runs;
+        a process without a file, a file naming another process, and one left by an ended process name none."""
+        expected = session_lineage.RunningSession(os.getpid(), "busy", SESSION_ID)
+        ended = self.ended_pid()
+        other_process_record = {"pid": os.getpid(), "sessionId": SESSION_ID}
+
+        self.assertIsNone(session_lineage.find_process_session(os.getpid()))
+        self.write(os.getpid(), status="busy")
+        self.assertEqual(session_lineage.find_process_session(os.getpid()), expected)
+        self.write(ended)
+        self.assertIsNone(session_lineage.find_process_session(ended))
+        (self.folder / f"{ended}.json").write_text(json.dumps(other_process_record), encoding=ENCODING)
+        self.assertIsNone(session_lineage.find_process_session(ended))
+
+    def test_a_file_without_a_conversation_id_names_none(self) -> None:
+        """An empty id would look for a transcript named only by its suffix (review, 2026-12-21)."""
+        self.write(os.getpid(), sessionId="")
+
+        self.assertIsNone(session_lineage.find_process_session(os.getpid()))
+
+    def test_only_known_statuses_count_as_at_work(self) -> None:
+        """A status a later Claude Code may write is neither at work nor between turns (review, 2026-12-21)."""
+        cases = {"busy": True, "waiting": True, "shell": True, "idle": False, "ready": False, "": False}
+
+        for status, expected in cases.items():
+            with self.subTest(status=status):
+                session = session_lineage.RunningSession(os.getpid(), status, SESSION_ID)
+
+                self.assertEqual(session.is_working, expected)
+                self.assertEqual(session.is_idle, status == "idle")
 
     def test_a_file_whose_process_ended_names_none(self) -> None:
         self.write(self.ended_pid())
@@ -311,10 +366,10 @@ class RunningSessionTest(unittest.TestCase):
         self.assertEqual(start, session_lineage._read_process_start(os.getpid()))
 
     def test_a_status_between_turns_is_idle(self) -> None:
-        self.assertTrue(session_lineage.RunningSession(1, "idle").is_idle)
+        self.assertTrue(session_lineage.RunningSession(1, "idle", SESSION_ID).is_idle)
         for status in ("busy", "waiting", "shell", ""):
             with self.subTest(status=status):
-                self.assertFalse(session_lineage.RunningSession(1, status).is_idle)
+                self.assertFalse(session_lineage.RunningSession(1, status, SESSION_ID).is_idle)
 
     def test_a_file_written_where_process_ids_differ_raises(self) -> None:
         """Claude Code counts a session recorded in another process-id space, such as a container sharing the config
@@ -323,7 +378,8 @@ class RunningSessionTest(unittest.TestCase):
 
         self.write(os.getpid(), pidDomain=here, status="busy")
         self.assertEqual(
-            session_lineage.find_running_session(SESSION_ID), session_lineage.RunningSession(os.getpid(), "busy")
+            session_lineage.find_running_session(SESSION_ID),
+            session_lineage.RunningSession(os.getpid(), "busy", SESSION_ID),
         )
         self.write(self.ended_pid(), pidDomain=f"{here}-elsewhere")
         with self.assertRaises(OSError):

@@ -206,6 +206,7 @@ def merge_on_test_time(
         mock.patch.dict(os.environ, world.environment, clear=True),
         mock.patch.object(pr_merge, "time", clock),
         mock.patch.object(workflow_rerun, "time", clock),
+        world.answer_gh_in_process(),
         contextlib.redirect_stdout(stdout),
         contextlib.redirect_stderr(stderr),
     ):
@@ -1327,6 +1328,7 @@ class RerunTest(unittest.TestCase):
         with (
             mock.patch.dict(os.environ, self.world.environment),
             mock.patch.object(pr_merge, "RERUN_DELAY_SECONDS", SHORT_RERUN_PAUSES),
+            self.world.answer_gh_in_process(),
             contextlib.redirect_stdout(io.StringIO()),
         ):
             with integration_lock.hold_integration_lock(self.world.original / ".git", 1, lambda: None):

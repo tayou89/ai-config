@@ -1196,6 +1196,43 @@ class GitHubTest(GuardTestCase):
                 ("gh api graphql -F query=@query.graphql", ASK),
                 ("gh skill install owner/skill --scope user", DENY),
                 ("gh skill install owner/skill --scope=user", DENY),
+                ("ssh host gh pr comment 1 -b hi", ASK),
+                ("ssh host 'gh pr create --fill'", ASK),
+                ("ssh host gh pr view 1", PASS),
+            ]
+        )
+
+    def test_a_line_that_may_change_the_repository_gh_picks_asks(self) -> None:
+        """The guard reads the folder's remotes before the line runs, so a call that may make a repository there,
+        fill the folder, or change the settings Git reads remotes with first makes the repository unknown (check of
+        the code, 2026-12-22)."""
+        self.check_commands(
+            [
+                ("git submodule add https://github.com/someone/r.git sub && cd sub && gh pr create --fill", ASK),
+                ("cp -R /tmp/x/r /tmp/r && cd /tmp/r && gh pr create --fill", ASK),
+                ("tar -xf a.tar -C /tmp/r && cd /tmp/r && gh pr create --fill", ASK),
+                ("unzip a.zip -d /tmp/r && cd /tmp/r && gh pr create --fill", ASK),
+                ("ln -s /tmp/x/r /tmp/r && cd /tmp/r && gh pr create --fill", ASK),
+                ("mv /tmp/x/r /tmp/r && cd /tmp/r && gh pr create --fill", ASK),
+                ("cp /tmp/config .git/config && gh pr create --fill", ASK),
+                ("GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0=remote.upstream.url GIT_CONFIG_VALUE_0=x gh pr create --fill", ASK),
+                ("git config url.https://github.com/someone/.insteadOf https://github.com/o/ && gh pr create --fill", ASK),
+                ("cp a.txt b.txt && gh pr create --fill", PASS),
+                ("gh pr create --fill", PASS),
+            ]
+        )
+
+    def test_a_split_word_before_the_git_subcommand_asks(self) -> None:
+        """A word that may stand for several words as the value of `-C` moves the subcommand where the guard cannot
+        see it; one after the subcommand does not (check of the code, 2026-12-22)."""
+        self.check_commands(
+            [
+                ("x='. commit -m m'; git -C \"${~(s: :)x}\"", ASK),
+                ("x='. commit -m m'; git -C \"${(Z:n:)x}\"", ASK),
+                ("x='. commit -m m'; git -C \"${(z)x}\"", ASK),
+                ("x='. commit -m m'; git -C $^x", ASK),
+                ("git -C \"$=UNSET\" status", ASK),
+                ("for f in *.txt; do git add $f; done", PASS),
             ]
         )
 
@@ -1892,6 +1929,9 @@ class SecretTest(GuardTestCase):
 
             self.assertEqual(self.bash("echo $GITHUB_TOKEN"), ASK)
             self.assertEqual(self.bash("echo ${GITHUB_TOKEN:-none}"), ASK)
+            self.assertEqual(self.bash("echo $=GITHUB_TOKEN"), ASK)
+            self.assertEqual(self.bash('echo "${=GITHUB_TOKEN}"'), ASK)
+            self.assertEqual(self.bash('echo "${=(L)GITHUB_TOKEN}"'), ASK)
             self.assertEqual(self.bash("echo $HOME"), PASS)
         self.assertEqual(output[OUTPUT_KEY][DECISION_KEY], ASK)
         self.assertNotIn(token, output[OUTPUT_KEY][REASON_KEY])

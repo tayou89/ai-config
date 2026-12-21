@@ -314,6 +314,76 @@ class ComputerDenyRuleTest(unittest.TestCase):
                 self.assertTrue(self.list_reads(command))
         self.assertEqual(self.list_reads("ls app-server"), [])
 
+    def test_a_folder_above_a_denied_folder_counts_only_where_its_content_is_shown(self) -> None:
+        """Moving into, measuring, or naming in code a folder that only holds a denied folder deeper down, as the home
+        folder and the root do, shows nothing of it, while a search from there or code naming the denied folder, also
+        by its last name alone, still counts (user decision 2026-12-20, "2. 추천대로 해줘": 좁혀서 빼기)."""
+        other = Path(self.folder, "other")
+        python = "python3 -c"
+        cases = [
+            (f"cd {self.folder}", False),
+            (f"pushd {self.folder}", False),
+            ("popd", False),
+            ("pwd", False),
+            (f"df -h {self.folder}", False),
+            (f"{python} \"import os; print(os.path.join('{self.folder}', 'x'))\"", False),
+            (f"{python} \"print(open('{other}/a.txt').read())\"", False),
+            (f"{python} \"print('a/b'.split('/'))\"", False),
+            (f"grep -r word {self.folder}", True),
+            (f"cd {self.folder} && grep -r word .", True),
+            ("cd app-server && cat values.txt", True),
+            (f"{python} \"print(open('{self.folder}' + '/app-server/values.txt').read())\"", True),
+            (f"{python} \"import os; print(open(os.path.join('{self.folder}', 'app-server', 'v.txt')).read())\"", True),
+            (f"{python} \"print(open('{self.private}').read())\"", True),
+        ]
+
+        other.mkdir()
+        self.write_deny_rules([f"Read(/{self.private}/**)"])
+        for command, is_refused in cases:
+            with self.subTest(command=command):
+                self.assertEqual(bool(self.list_reads(command)), is_refused)
+
+    def test_code_strings_meet_file_rules_and_store_ends_without_naming_the_home_folder(self) -> None:
+        """A rule on files directly in a folder gives no folder name to match, so a home-folder rule does not refuse
+        every path holding the user's name; a string that ends as a store's path does, its leading `/` left out, also
+        under a folder rule written without `/**`; a rule on the root reads without failing (review of the code,
+        2026-12-21). An end written with `./` or `//`, a store folder named alone, the folder of a rule on some of its
+        files, and a file named as a home-folder rule names it count too, while the home folder alone does not (second
+        review of the code, 2026-12-22)."""
+        python = "python3 -c"
+        own_path = Path(self.folder, "work", "a.txt")
+        cases = [
+            ([f"Read(/{self.folder}/secret-*.key)"], f"{python} \"print(open('{own_path}').read())\"", False),
+            ([f"Read(/{self.folder}/secret-*.key)"], f"{python} \"print(open('/' + 'secret-1.key').read())\"", True),
+            ([f"Read(/{self.private})"], f"{python} \"print(open('/app-server/values.txt').read())\"", True),
+            ([f"Read(/{self.private})"], f"{python} \"import os; print(os.path.join('{self.folder}', 'x'))\"", False),
+            ([], f"{python} \"print(open('/.config/gh/hosts.yml').read())\"", True),
+            ([], f"{python} \"print(open('/.ssh/id_ed25519.pub').read())\"", False),
+            ([], f"{python} \"print(open('./.config/gh/hosts.yml').read())\"", True),
+            ([], f"{python} \"print(open('/.config//gh/hosts.yml').read())\"", True),
+            ([], f"{python} \"import os; print(os.listdir('/.gnupg'))\"", True),
+            (
+                [f"Read(/{self.private}/*.key)"],
+                f"{python} \"import os; print(os.path.join('x', '{self.private.name}', 'prod.key'))\"",
+                True,
+            ),
+        ]
+
+        for rules, command, is_refused in cases:
+            self.write_deny_rules(rules)
+            with self.subTest(rules=rules, command=command):
+                self.assertEqual(bool(self.list_reads(command)), is_refused)
+        self.write_deny_rules(["Read(~/secret-*.key)"])
+        with mock.patch.dict(os.environ, {"HOME": self.folder}):
+            home_file = f"{python} \"from pathlib import Path; print(Path.home() / 'secret-1.key')\""
+
+            self.assertTrue(self.list_reads(home_file))
+            self.assertFalse(self.list_reads(f"{python} \"import os; print(os.path.expanduser('~'))\""))
+        self.write_deny_rules(["Read(//*)"])
+        root_rule_command = f"{python} \"import os; print(os.path.join('{self.folder}', 'x'))\""
+
+        self.assertIsInstance(self.list_reads(root_rule_command), list)
+
     def test_rules_read_as_claude_code_reads_them(self) -> None:
         outside = Path(self.folder, "outside.txt")
         cases = [

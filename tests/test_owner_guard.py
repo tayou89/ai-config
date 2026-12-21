@@ -16,6 +16,7 @@ import shlex
 import shutil
 import subprocess
 import sys
+import time
 import unittest
 from pathlib import Path
 
@@ -38,6 +39,7 @@ from owner_world import (
     SESSION_WRITES_COMMAND,
     TERMINAL,
     THIRD,
+    TRANSCRIPT_FOLDER,
     WHOLE_ID_SESSION,
     WORKING_PROGRAM,
     OwnerWorld,
@@ -48,9 +50,10 @@ from owner_world import (
     started_working_process,
     terminal_row,
     working_process,
+    write_transcript,
 )
 from ssh_fakes import OTHER_ALIAS, write_fake_ssh
-from workflow_world import BASE, ENCODING, SCRIPTS_DIRECTORY
+from workflow_world import BASE, ENCODING, SCRIPTS_DIRECTORY, load_script
 
 NESTED_SHELLS = 14
 # A terminal whose only process is an idle shell is seen and closed without a question where the shell's environment
@@ -76,6 +79,29 @@ HELPER_PROGRAM_NAME = "gitstatusd"
 SLEEP_PROGRAM = Path("/bin/sleep")
 MACOS_PLATFORM = "darwin"
 AD_HOC_SIGNING_COMMAND = ["codesign", "--force", "--sign", "-"]
+# A stand-in for a Claude Code process between turns, with the helpers Claude Code 2.1.351 starts as its own children
+# (Mac, 2026-12-17): its sleep guard, a plugin's connection server as `npx` shows it, and a plugin's language server.
+# Each helper is `sleep` under the name it shows; the stand-in is not Apple-signed, so macOS shows its terminal handle.
+CLAUDE_STAND_IN = (
+    "import json, subprocess, sys, time\n"
+    "for argv, program in json.loads(sys.argv[1]):\n"
+    "    subprocess.Popen(argv, executable=program)\n"
+    "print('started', flush=True)\n"
+    "time.sleep(300)\n"
+)
+SLEEP_GUARD_HELPER = (["caffeinate -i -t", "300"], "/bin/sleep")
+CONNECTION_SERVER_HELPER = (["npm exec @example/fake-mcp", "300"], "/bin/sleep")
+LANGUAGE_SERVER_HELPER = (["/opt/fake/bin/fake-langserver", "300"], "/bin/sleep")
+UNREGISTERED_SERVER_HELPER = (["npm exec @example/other-mcp", "300"], "/bin/sleep")
+SHELL_TOOL_SERVER = (["bash", "-c", "sleep 300; npm exec @example/fake-mcp"], "/bin/bash")
+CLAUDE_HELPERS = [SLEEP_GUARD_HELPER, CONNECTION_SERVER_HELPER, LANGUAGE_SERVER_HELPER]
+TOP_LEVEL_LINE = "[STARTED AS TOP-LEVEL BY SESSION {session}]"
+RUNNER_STAND_IN = "import json, subprocess, sys\nsubprocess.run(json.loads(sys.argv[1]))\n"
+ROLE_TITLE = "Test role"
+ROLE_RULES = f"# Rules\n\n## Role sessions\n\n- `{ROLE_TITLE}`: a role the user works with.\n"
+ORCA_NOTICE = "You have 1 orchestration message. Run `orca orchestration check --terminal {handle}`."
+GRANDCHILD_WAIT_SECONDS = 10
+GRANDCHILD_POLL_SECONDS = 0.05
 
 
 def write_result_line(transcript: Path, call_id: str, decision: dict[str, str]) -> None:
@@ -104,6 +130,58 @@ def nest(command: str) -> str:
     for _ in range(NESTED_SHELLS):
         command = f"sh -c {shlex.quote(command)}"
     return command
+
+
+def claude_with(helpers: list[tuple[list[str], str]]) -> list[str]:
+    """A process that starts the helpers as its own children, says so once each runs, and waits, as Claude Code does
+    between turns."""
+    return [sys.executable, "-c", CLAUDE_STAND_IN, json.dumps(helpers)]
+
+
+def wait_for_grandchild(pid: int) -> int:
+    """Wait until a child of the process has a child of its own, as a shell does once its program starts, and give
+    that child's id; a test that never sees one fails rather than reading the terminal too early (review,
+    2026-12-21)."""
+    deadline = time.monotonic() + GRANDCHILD_WAIT_SECONDS
+
+    while time.monotonic() < deadline:
+        parents = _read_parents()
+        found = [child for child, parent in parents.items() if parent == pid and child in parents.values()]
+
+        if found:
+            return found[0]
+        time.sleep(GRANDCHILD_POLL_SECONDS)
+    raise AssertionError(f"process {pid} started no grandchild within {GRANDCHILD_WAIT_SECONDS} seconds")
+
+
+def _read_parents() -> dict[int, int]:
+    rows = subprocess.run(["ps", "-axo", "pid=,ppid="], capture_output=True, text=True, check=True).stdout
+
+    return {int(child): int(parent) for child, parent in (row.split() for row in rows.splitlines())}
+
+
+def append_prompt(config_directory: Path, session_id: str, text: str, source: str = "typed") -> None:
+    """A message that reached the conversation as a prompt: the user's typing, or another program's notice."""
+    entry = {"type": "user", "message": {"role": "user", "content": text}, "promptSource": source}
+    path = config_directory / TRANSCRIPT_FOLDER / f"{session_id}.jsonl"
+
+    with path.open("a", encoding=ENCODING) as stream:
+        stream.write(json.dumps(entry) + "\n")
+
+
+def register_plugin_servers(config_directory: Path, plugin: Path) -> None:
+    """An installed plugin with a connection server in its `.mcp.json` and a language server in its manifest, as the
+    Svelte and Pyright plugins register theirs."""
+    servers = {"mcpServers": {"fake": {"type": "stdio", "command": "npx", "args": ["-y", "@example/fake-mcp"]}}}
+    manifest = {"name": "fake", "lspServers": {"fake": {"command": "fake-langserver", "args": ["--stdio"]}}}
+    installed = {"version": 2, "plugins": {"fake@local": [{"scope": "user", "installPath": str(plugin)}]}}
+    records = config_directory / "plugins"
+
+    (plugin / ".claude-plugin").mkdir(parents=True)
+    (plugin / ".mcp.json").write_text(json.dumps(servers), encoding=ENCODING)
+    (plugin / ".claude-plugin" / "plugin.json").write_text(json.dumps(manifest), encoding=ENCODING)
+    records.mkdir(exist_ok=True)
+    (records / "installed_plugins.json").write_text(json.dumps(installed), encoding=ENCODING)
 
 
 def copy_helper_program(target: Path) -> None:
@@ -464,9 +542,10 @@ class OwnerGuardTest(unittest.TestCase):
 
     def test_a_parent_closes_its_childs_tab_without_asking_only_while_the_child_waits(self) -> None:
         """The session whose brief names the caller as its starter is the caller's to close while its Claude Code
-        process waits between turns and nothing it started still runs; in the middle of a turn, with a program it left
-        in the background, or when its state cannot be read, the caller asks, and so does another session (reviews,
-        2026-12-07: a child at work, and a waiting child's background program, were closed without a question)."""
+        process waits between turns and nothing it started still runs; with a program it left in the background, or
+        when its state cannot be read, the caller asks, and so does another session; in the middle of a turn the close
+        is refused (reviews, 2026-12-07: a child at work, and a waiting child's background program, were closed without
+        a question; 2026-12-17 11:44: a child at work was closed through the same dialog as finished ones)."""
         child_terminal = self.terminal("child")
         command = f"orca terminal close --terminal {child_terminal}"
 
@@ -478,12 +557,159 @@ class OwnerGuardTest(unittest.TestCase):
             self.assertEqual(self.world.bash(OTHER, command, self.world.root), PASS)
             self.assertEqual(self.world.bash(THIRD, command, self.world.root), ASK)
             self.world.write_running_session(OWNER.cli, "busy", child.pid)
-            self.assertEqual(self.world.bash(OTHER, command, self.world.root), ASK)
+            self.assertEqual(self.world.bash(OTHER, command, self.world.root), DENY)
             running.write_text("{not json", encoding=ENCODING)
             self.assertEqual(self.world.bash(OTHER, command, self.world.root), ASK)
         with working_process(BACKGROUND_PROGRAM, self.worktree, child_terminal) as child:
             self.world.write_running_session(OWNER.cli, "idle", child.pid)
             self.assertEqual(self.world.bash(OTHER, command, self.world.root), ASK)
+
+    def test_a_parent_closes_its_finished_childs_tab_beside_claude_codes_own_helpers(self) -> None:
+        """A child waiting between turns keeps Claude Code's sleep guard and its plugins' connection and language
+        servers as its own children; they hold no work of its, so its starter closes the tab without a question, in a
+        task worktree and in the original checkout, which has no owner record to find the child by (2026-12-17: 13 of 17
+        dialogs on the Mac were such closes). Another session, and a server no setting registers, still ask."""
+        child_terminal = self.terminal("child")
+        command = f"orca terminal close --terminal {child_terminal}"
+
+        register_plugin_servers(self.world.config_directory, self.world.root / "plugin")
+        self.world.write_brief(OWNER, OTHER)
+        for folder in (self.worktree, self.world.original):
+            with self.subTest(folder=folder):
+                self.world.show_terminals([terminal_row(child_terminal, folder, agent="claude")])
+                with started_working_process(claude_with(CLAUDE_HELPERS), folder, child_terminal) as child:
+                    self.world.write_running_session(OWNER.cli, "idle", child.pid)
+                    self.assertEqual(self.world.bash(OTHER, command, self.world.root), PASS)
+                    self.assertEqual(self.world.bash(THIRD, command, self.world.root), ASK)
+        unregistered = claude_with([*CLAUDE_HELPERS, UNREGISTERED_SERVER_HELPER])
+
+        with started_working_process(unregistered, self.worktree, child_terminal) as child:
+            self.world.write_running_session(OWNER.cli, "idle", child.pid)
+            self.assertEqual(self.world.bash(OTHER, command, self.world.root), ASK)
+
+    def test_a_program_a_finished_child_started_through_a_shell_is_asked_about(self) -> None:
+        """Claude Code's shell tool runs a command under a shell, so a program there is the child's work even when its
+        command line names a registered server, as a dev server or a test run left in the background would."""
+        child_terminal = self.terminal("child")
+        command = f"orca terminal close --terminal {child_terminal}"
+
+        register_plugin_servers(self.world.config_directory, self.world.root / "plugin")
+        self.world.write_brief(OWNER, OTHER)
+        self.world.show_terminals([terminal_row(child_terminal, self.world.original, agent="claude")])
+        stand_in = claude_with([*CLAUDE_HELPERS, SHELL_TOOL_SERVER])
+
+        with started_working_process(stand_in, self.world.original, child_terminal) as child:
+            wait_for_grandchild(child.pid)
+            self.world.write_running_session(OWNER.cli, "idle", child.pid)
+            self.assertEqual(self.world.bash(OTHER, command, self.world.root), ASK)
+
+    def test_a_tab_whose_claude_code_is_mid_turn_is_not_closed(self) -> None:
+        """A Claude Code session in a turn, waiting for a script's result, waiting at a dialog, or running a command the
+        user typed is at work whoever started it, in the caller's own task worktree too, so the close is refused rather
+        than asked with the same dialog as a finished tab's (2026-12-17 11:44: such a tab, holding a lock and unsaved
+        changes, was closed after the dialog was approved); a status nothing here knows is asked about (review,
+        2026-12-21)."""
+        child_terminal = self.terminal("child")
+        command = f"orca terminal close --terminal {child_terminal}"
+
+        self.world.write_brief(OWNER, OTHER)
+        self.world.show_terminals([terminal_row(child_terminal, self.world.original, agent="claude")])
+        with started_working_process(claude_with([SLEEP_GUARD_HELPER]), self.world.original, child_terminal) as child:
+            for status in ("busy", "waiting", "shell"):
+                with self.subTest(status=status):
+                    self.world.write_running_session(OWNER.cli, status, child.pid)
+                    self.assertEqual(self.world.bash(OTHER, command, self.world.root), DENY)
+                    self.assertEqual(self.world.bash(THIRD, command, self.world.root), DENY)
+            self.world.write_running_session(OWNER.cli, "ready", child.pid)
+            self.assertEqual(self.world.bash(OTHER, command, self.world.root), ASK)
+        self.world.show_terminals([terminal_row(child_terminal, self.worktree, agent="claude")])
+        with started_working_process(claude_with([SLEEP_GUARD_HELPER]), self.worktree, child_terminal) as child:
+            self.world.write_running_session(THIRD.cli, "busy", child.pid)
+            self.assertEqual(self.world.bash(OWNER, command, self.worktree), DENY)
+
+    def test_a_finished_tab_started_to_lead_on_its_own_is_asked_about(self) -> None:
+        """A session whose brief marks it as started to lead on its own, such as a new master, is not a task tab its
+        starter may close, nor is one whose brief names no starter, such as a tab the user opened."""
+        child_terminal = self.terminal("child")
+        command = f"orca terminal close --terminal {child_terminal}"
+        briefs = [f"{TOP_LEVEL_LINE.format(session=OTHER.cli)}\nbrief", "brief"]
+
+        self.world.show_terminals([terminal_row(child_terminal, self.world.original, agent="claude")])
+        for brief in briefs:
+            with self.subTest(brief=brief):
+                entry = {"type": "user", "message": {"role": "user", "content": brief}}
+
+                write_transcript(self.world.config_directory, OWNER.cli, json.dumps(entry) + "\n")
+                with working_process(WORKING_PROGRAM, self.world.original, child_terminal) as child:
+                    self.world.write_running_session(OWNER.cli, "idle", child.pid)
+                    self.assertEqual(self.world.bash(OTHER, command, self.world.root), ASK)
+
+    def test_a_finished_child_the_user_wrote_in_or_with_mail_waiting_or_in_a_role_tab_is_asked_about(self) -> None:
+        """The user approved closing a finished task tab without a question only when the user never wrote in it, no
+        message waits for it, and it is no role tab (dialog survey, 2026-12-17, the question answered on
+        2026-12-18); a notice Orca typed in is not the user's words (review, 2026-12-21: these three passed)."""
+        child_terminal = self.terminal("child")
+        command = f"orca terminal close --terminal {child_terminal}"
+        notice = ORCA_NOTICE.format(handle=child_terminal)
+        cases = [([(notice, "queued")], PASS), ([(notice, "queued"), ("응 그렇게 해줘", "typed")], ASK)]
+
+        self.world.show_terminals([terminal_row(child_terminal, self.world.original, agent="claude")])
+        with started_working_process(claude_with([SLEEP_GUARD_HELPER]), self.world.original, child_terminal) as child:
+            self.world.write_running_session(OWNER.cli, "idle", child.pid)
+            for prompts, expected in cases:
+                with self.subTest(prompts=prompts):
+                    self.world.write_brief(OWNER, OTHER)
+                    for text, source in prompts:
+                        append_prompt(self.world.config_directory, OWNER.cli, text, source)
+                    self.assertEqual(self.world.bash(OTHER, command, self.world.root), expected)
+            self.world.write_brief(OWNER, OTHER)
+            self.world.leave_unread_message(child_terminal)
+            self.assertEqual(self.world.bash(OTHER, command, self.world.root), ASK)
+            self.world.leave_unread_message("term_other")
+            (self.world.original / "AGENTS.md").write_text(ROLE_RULES, encoding=ENCODING)
+            role_row = terminal_row(child_terminal, self.world.original, agent="claude")
+
+            self.world.show_terminals([{**role_row, "title": ROLE_TITLE}])
+            self.assertEqual(self.world.bash(OTHER, command, self.world.root), ASK)
+
+    def test_a_finished_child_under_a_program_other_than_a_shell_is_asked_about(self) -> None:
+        """A program that started the child's Claude Code, such as a runner or an editor, ends with the terminal and is
+        not the child's to rest; only a shell with nothing but resting processes under it rests (review,
+        2026-12-21)."""
+        child_terminal = self.terminal("child")
+        command = f"orca terminal close --terminal {child_terminal}"
+        runner = [sys.executable, "-c", RUNNER_STAND_IN, json.dumps(claude_with([SLEEP_GUARD_HELPER]))]
+
+        self.world.write_brief(OWNER, OTHER)
+        self.world.show_terminals([terminal_row(child_terminal, self.world.original, agent="claude")])
+        with started_working_process(runner, self.world.original, child_terminal) as outer:
+            claude = wait_for_grandchild(outer.pid)
+
+            self.world.write_running_session(OWNER.cli, "idle", claude)
+            self.assertEqual(self.world.bash(OTHER, command, self.world.root), ASK)
+
+    def test_a_servers_words_name_its_program_and_operands_never_a_launcher_alone(self) -> None:
+        """A server is known by its program's name and its arguments other than options, an option's value included,
+        while a launcher such as `npx` or `node` names no server by itself; a file wraps its table under
+        `mcpServers` or `lspServers` (review, 2026-12-21: a bare `node` or an option's value matched other programs,
+        and a wrapped language server was missed)."""
+        hook = load_script("worktree-guard-hook")
+        root = self.world.root / "plugin"
+        cases = [
+            ({"command": "my-mcp", "args": ["--transport", "stdio"]}, ("my-mcp", "stdio")),
+            ({"command": "node", "args": ["--stdio"]}, None),
+            ({"command": "npx", "args": ["-y", "@example/fake-mcp"]}, ("@example/fake-mcp",)),
+            ({"command": "${CLAUDE_PLUGIN_ROOT}/bin/fake-server", "args": []}, ("fake-server",)),
+            ({"command": "uvx", "args": ["${SERVER}"]}, None),
+        ]
+        wrapped = root / ".lsp.json"
+
+        for server, expected in cases:
+            with self.subTest(server=server):
+                self.assertEqual(hook._find_server_words(server, root), expected)
+        root.mkdir()
+        wrapped.write_text(json.dumps({"lspServers": {"fake": {"command": "fake-langserver"}}}), encoding=ENCODING)
+        self.assertEqual(hook._list_server_words(hook._read_server_table(wrapped), root), [("fake-langserver",)])
 
     def test_closing_the_callers_own_terminal_passes(self) -> None:
         """Closing the caller's own terminal by its handle, or with no handle when it is the only one where the call
