@@ -140,6 +140,8 @@ GITHUB_HOST = "github.com"
 REPOSITORY_URL_COMMAND = ["repo", "view", "--json", "url", "--jq", ".url"]
 REPOSITORY_URL_KEY = "repositoryUrl"
 API_DELAY_KEY = "apiDelaySeconds"
+MERGE_DELAY_KEY = "mergeDelaySeconds"
+DELAY_KEYS = (API_DELAY_KEY, MERGE_DELAY_KEY)
 AFTER_UPDATE_CANCEL = "afterUpdateCancel"
 CHECKS_WORKFLOW = ".github/workflows/checks.yml"
 LOST_ANSWER = "connection reset before the answer"
@@ -258,7 +260,7 @@ def merge_pull_request(state: dict[str, Any], arguments: list[str]) -> int:
     expected_head = arguments[arguments.index("--match-head-commit") + 1]
     head = read_branch_tip(state, pull["head"])
 
-    time.sleep(float(state.get("mergeDelaySeconds", 0)))
+    time.sleep(float(state.get(MERGE_DELAY_KEY, 0)))
     if pull["state"] != "OPEN" or head != expected_head:
         print("Pull request head has changed or the pull request is not open", file=sys.stderr)
         return EXIT_FAILED
@@ -546,9 +548,9 @@ def take_rerun_jobs(state: dict[str, Any]) -> list[list[dict[str, Any]]]:
     queued = state.get("afterReruns") or []
 
     if queued:
-        return queued.pop(0)["jobs"]
+        return list(queued.pop(0)["jobs"])
     else:
-        return state["afterRerun"]["jobs"]
+        return list(state["afterRerun"]["jobs"])
 
 
 def print_contents(remote: str, path: str, ref: str) -> int:

@@ -12,15 +12,22 @@ session records.
 
 from __future__ import annotations
 
+import contextlib
 import importlib.util
+import io
 import json
 import os
+import shutil
 import subprocess
 import sys
 import tempfile
+from collections.abc import Iterator
 from pathlib import Path
 from types import ModuleType
 from typing import Any
+from unittest import mock
+
+import github_double
 
 REPOSITORY_ROOT = Path(__file__).resolve().parent.parent
 SCRIPTS_DIRECTORY = REPOSITORY_ROOT / "scripts"
@@ -33,6 +40,29 @@ SESSION_VARIABLES = ("CLAUDE_CODE_HOST_SESSION_ID", "CLAUDE_CODE_SESSION_ID", "O
 PULL_HEAD_REF = "refs/pull/{number}/head"
 APP_SUPPORT = Path("Library") / "Application Support" / "Claude"
 RECORDS_FOLDER = APP_SUPPORT / "claude-code-sessions" / "group" / "folder"
+GH_PROGRAM = "gh"
+BIN_FOLDER = "bin"
+EXECUTABLE_MODE = 0o755
+PATH_VARIABLE = "PATH"
+NULL_CHARACTER = "\x00"
+CAPTURE_OUTPUT_OPTION = "capture_output"
+CHECK_OPTION = "check"
+CWD_OPTION = "cwd"
+ENCODING_OPTION = "encoding"
+STDIN_OPTION = "stdin"
+TEXT_OPTION = "text"
+TIMEOUT_OPTION = "timeout"
+IN_PROCESS_OPTIONS = frozenset(
+    {
+        CAPTURE_OUTPUT_OPTION,
+        CHECK_OPTION,
+        CWD_OPTION,
+        ENCODING_OPTION,
+        STDIN_OPTION,
+        TEXT_OPTION,
+        TIMEOUT_OPTION,
+    }
+)
 
 
 def record_direct_workflow(checkout: Path) -> None:
@@ -57,15 +87,53 @@ def load_script(name: str) -> ModuleType:
     """Import a script whose file name has hyphens, with the scripts folder importable as the hooks have it."""
     if str(SCRIPTS_DIRECTORY) not in sys.path:
         sys.path.insert(0, str(SCRIPTS_DIRECTORY))
-    specification = importlib.util.spec_from_file_location(name.replace("-", "_"), SCRIPTS_DIRECTORY / f"{name}.py")
-    module = importlib.util.module_from_spec(specification)
+    path = SCRIPTS_DIRECTORY / f"{name}.py"
+    specification = importlib.util.spec_from_file_location(name.replace("-", "_"), path)
 
-    sys.modules[specification.name] = module
-    specification.loader.exec_module(module)
-    return module
+    if specification is not None and specification.loader is not None:
+        module = importlib.util.module_from_spec(specification)
+
+        sys.modules[specification.name] = module
+        specification.loader.exec_module(module)
+        return module
+    else:
+        raise ImportError(f"Python cannot load {path} as a module")
 
 
 class WorkflowWorld:
+    @staticmethod
+    def _normalize_newlines(text: str) -> str:
+        """Text mode of subprocess.run reads every line ending as a newline."""
+        return text.replace("\r\n", "\n").replace("\r", "\n")
+
+    @staticmethod
+    def _is_plain_gh_call(arguments: Any) -> bool:
+        return (
+            isinstance(arguments, (list, tuple))
+            and len(arguments) > 0
+            and all(isinstance(argument, str) and NULL_CHARACTER not in argument for argument in arguments)
+            and arguments[0] == GH_PROGRAM
+        )
+
+    @staticmethod
+    def _is_supported_call(options: dict[str, Any]) -> bool:
+        cwd = options.get(CWD_OPTION)
+        timeout = options.get(TIMEOUT_OPTION)
+
+        return (
+            options.keys() <= IN_PROCESS_OPTIONS
+            and options.get(CAPTURE_OUTPUT_OPTION) is True
+            and not options.get(CHECK_OPTION)
+            and options.get(STDIN_OPTION) in (None, subprocess.DEVNULL)
+            and options.get(ENCODING_OPTION) in (None, ENCODING)
+            and (cwd is None or isinstance(cwd, (str, os.PathLike)))
+            and (timeout is None or WorkflowWorld._is_positive_number(timeout))
+        )
+
+    @staticmethod
+    def _is_positive_number(value: Any) -> bool:
+        return isinstance(value, (int, float)) and not isinstance(value, bool) and value > 0
+
     def __init__(self, policy: dict[str, Any] | None):
         self._directory = tempfile.TemporaryDirectory()
         self.root = Path(self._directory.name).resolve()
@@ -73,6 +141,8 @@ class WorkflowWorld:
         self.original = self.root / "original"
         self.state_folder = self.root / "github"
         self.home = self.root / "home"
+        self._shim = self.root / BIN_FOLDER / GH_PROGRAM
+        self._shim_text = f'#!/bin/sh\nexec "{sys.executable}" "{DOUBLE_SCRIPT}" "$@"\n'
         self.environment = self._make_environment()
         self.state_folder.mkdir()
         self._write_shim()
@@ -142,7 +212,7 @@ class WorkflowWorld:
         self.save_state(state)
 
     def load_state(self) -> dict[str, Any]:
-        return json.loads((self.state_folder / "state.json").read_text(encoding=ENCODING))
+        return dict(json.loads((self.state_folder / "state.json").read_text(encoding=ENCODING)))
 
     def save_state(self, state: dict[str, Any]) -> None:
         (self.state_folder / "state.json").write_text(json.dumps(state, indent=2), encoding=ENCODING)
@@ -178,6 +248,35 @@ class WorkflowWorld:
             start_new_session=True,
         )
 
+    @contextlib.contextmanager
+    def answer_gh_in_process(self) -> Iterator[None]:
+        """Answer the gh commands of a tool running in this process with github_double in this process too.
+
+        The shim on PATH starts a Python process for every call, most of the merge tool tests' time (2,102 calls took
+        about 95 of their 162 seconds, measured 2026-12-21); github_double.main answers the same arguments from the
+        same state, folder, and environment. Only a call this can answer as the shim would is answered here: plain
+        text arguments, the subprocess.run options the tools use (captured output, no check, no input but none or
+        DEVNULL, UTF-8, a positive timeout, a folder), this world's unchanged shim first on PATH and its state folder
+        in the environment, and no answer delay that a timeout could cut short; every other call runs the shim as a
+        process. A crash of the double fails the test when the block ends, even when the code under test caught it.
+        It changes the working folder and standard output of the whole process during a call, so use it only where
+        one thread runs the tool.
+        """
+        real_run = subprocess.run
+        crashes: list[Exception] = []
+
+        def run(arguments: Any, *positional: Any, **options: Any) -> Any:
+            if self._is_answered_in_process(arguments, positional, options):
+                return self._answer_gh(list(arguments), options, crashes)
+            else:
+                return real_run(arguments, *positional, **options)
+
+        with mock.patch.object(subprocess, "run", run):
+            try:
+                yield
+            finally:
+                self._check_no_double_crash(crashes)
+
     def remote_tip(self) -> str:
         return self.git(self.remote, "rev-parse", f"refs/heads/{BASE}")
 
@@ -202,6 +301,53 @@ class WorkflowWorld:
         path.parent.mkdir(parents=True, exist_ok=True)
         path.write_text(text, encoding=ENCODING)
 
+    def _answer_gh(
+        self,
+        arguments: list[str],
+        options: dict[str, Any],
+        crashes: list[Exception],
+    ) -> subprocess.CompletedProcess[Any]:
+        """Text mode reads line endings as subprocess.run does; otherwise the answer is bytes, as from the shim."""
+        stdout = io.StringIO()
+        stderr = io.StringIO()
+        cwd = options.get(CWD_OPTION)
+        returncode = self._call_double(arguments[1:], os.getcwd() if cwd is None else cwd, stdout, stderr, crashes)
+        output = stdout.getvalue()
+        errors = stderr.getvalue()
+
+        if options.get(TEXT_OPTION) or options.get(ENCODING_OPTION) is not None:
+            return subprocess.CompletedProcess(
+                arguments,
+                returncode,
+                self._normalize_newlines(output),
+                self._normalize_newlines(errors),
+            )
+        else:
+            return subprocess.CompletedProcess(arguments, returncode, output.encode(ENCODING), errors.encode(ENCODING))
+
+    def _call_double(
+        self,
+        arguments: list[str],
+        folder: str | os.PathLike[str],
+        stdout: io.StringIO,
+        stderr: io.StringIO,
+        crashes: list[Exception],
+    ) -> int:
+        """A folder that does not exist raises FileNotFoundError as subprocess.run does, before the double runs. A crash
+        is recorded before it goes on, so code under test that catches it cannot turn a broken double into a passing
+        refusal."""
+        earlier_folder = os.getcwd()
+
+        os.chdir(folder)
+        try:
+            with contextlib.redirect_stdout(stdout), contextlib.redirect_stderr(stderr):
+                return github_double.main(arguments)
+        except Exception as error:
+            crashes.append(error)
+            raise
+        finally:
+            os.chdir(earlier_folder)
+
     def _make_environment(self) -> dict[str, str]:
         git_config = self.root / "gitconfig"
         environment = {
@@ -224,8 +370,43 @@ class WorkflowWorld:
         return environment
 
     def _write_shim(self) -> None:
-        shim = self.root / "bin" / "gh"
+        self._shim.parent.mkdir()
+        self._shim.write_text(self._shim_text, encoding=ENCODING)
+        self._shim.chmod(EXECUTABLE_MODE)
 
-        shim.parent.mkdir()
-        shim.write_text(f'#!/bin/sh\nexec "{sys.executable}" "{DOUBLE_SCRIPT}" "$@"\n', encoding=ENCODING)
-        shim.chmod(0o755)
+    def _has_answer_delay(self) -> bool:
+        """A state that cannot be read counts as delayed, so the call runs as a process and fails there."""
+        try:
+            state = self.load_state()
+
+            return any(state.get(key) for key in github_double.DELAY_KEYS)
+        except (OSError, ValueError):
+            return True
+
+    def _is_answered_in_process(self, arguments: Any, positional: tuple[Any, ...], options: dict[str, Any]) -> bool:
+        return (
+            not positional
+            and self._is_plain_gh_call(arguments)
+            and self._is_supported_call(options)
+            and self._is_world_double()
+        )
+
+    def _is_world_double(self) -> bool:
+        return (
+            os.environ.get(github_double.STATE_VARIABLE) == str(self.state_folder)
+            and shutil.which(GH_PROGRAM, path=os.environ.get(PATH_VARIABLE)) == str(self._shim)
+            and self._is_shim_unchanged()
+            and not self._has_answer_delay()
+        )
+
+    def _is_shim_unchanged(self) -> bool:
+        try:
+            return self._shim.read_bytes() == self._shim_text.encode(ENCODING)
+        except OSError:
+            return False
+
+    def _check_no_double_crash(self, crashes: list[Exception]) -> None:
+        if crashes:
+            first = crashes[0]
+
+            raise AssertionError(f"github_double crashed while answering in this process: {first!r}") from first
