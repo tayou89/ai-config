@@ -347,7 +347,9 @@ class ComputerDenyRuleTest(unittest.TestCase):
         """A rule on files directly in a folder gives no folder name to match, so a home-folder rule does not refuse
         every path holding the user's name; a string that ends as a store's path does, its leading `/` left out, also
         under a folder rule written without `/**`; a rule on the root reads without failing (review of the code,
-        2026-12-21)."""
+        2026-12-21). An end written with `./` or `//`, a store folder named alone, the folder of a rule on some of its
+        files, and a file named as a home-folder rule names it count too, while the home folder alone does not (second
+        review of the code, 2026-12-22)."""
         python = "python3 -c"
         own_path = Path(self.folder, "work", "a.txt")
         cases = [
@@ -357,12 +359,26 @@ class ComputerDenyRuleTest(unittest.TestCase):
             ([f"Read(/{self.private})"], f"{python} \"import os; print(os.path.join('{self.folder}', 'x'))\"", False),
             ([], f"{python} \"print(open('/.config/gh/hosts.yml').read())\"", True),
             ([], f"{python} \"print(open('/.ssh/id_ed25519.pub').read())\"", False),
+            ([], f"{python} \"print(open('./.config/gh/hosts.yml').read())\"", True),
+            ([], f"{python} \"print(open('/.config//gh/hosts.yml').read())\"", True),
+            ([], f"{python} \"import os; print(os.listdir('/.gnupg'))\"", True),
+            (
+                [f"Read(/{self.private}/*.key)"],
+                f"{python} \"import os; print(os.path.join('x', '{self.private.name}', 'prod.key'))\"",
+                True,
+            ),
         ]
 
         for rules, command, is_refused in cases:
             self.write_deny_rules(rules)
             with self.subTest(rules=rules, command=command):
                 self.assertEqual(bool(self.list_reads(command)), is_refused)
+        self.write_deny_rules(["Read(~/secret-*.key)"])
+        with mock.patch.dict(os.environ, {"HOME": self.folder}):
+            home_file = f"{python} \"from pathlib import Path; print(Path.home() / 'secret-1.key')\""
+
+            self.assertTrue(self.list_reads(home_file))
+            self.assertFalse(self.list_reads(f"{python} \"import os; print(os.path.expanduser('~'))\""))
         self.write_deny_rules(["Read(//*)"])
         root_rule_command = f"{python} \"import os; print(os.path.join('{self.folder}', 'x'))\""
 

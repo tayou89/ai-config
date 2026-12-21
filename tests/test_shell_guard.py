@@ -296,6 +296,9 @@ CASES = [
     GuardCase("commit", "x='commit -m x'; git \"$=x\"", DENY),
     GuardCase("commit", "x='. commit -m m'; git -C $=x", DENY),
     GuardCase("commit", "x='. commit -m m'; git -C \"$=x\" status", DENY),
+    GuardCase("commit", "x='. commit -m m'; git -C \"${=x}\"", DENY),
+    GuardCase("commit", "x='. commit -m m'; git -C \"${=x}\" status", DENY),
+    GuardCase("commit", "C='a/commit'; git \"$=C:t\" -m x", DENY),
     GuardCase("commit", "git -C \"$d\" status", PASS),
     GuardCase("commit", "sudo -u me git commit -m x", DENY),
     GuardCase("commit", "f() { git commit -m x; }; f", DENY),
@@ -417,6 +420,7 @@ CASES = [
     GuardCase("push", "sh -c 'git push'", PASS, "pushing"),
     GuardCase("push", "G=git; $G push", PASS, "pushing"),
     GuardCase("push", "x='push --force origin main'; git $=x", ASK, "pushing"),
+    GuardCase("push", "x='. push --force origin main'; git -C \"${=x}\"", ASK, "pushing"),
     GuardCase("push", "echo 'git push' | sh", PASS, "pushing"),
     GuardCase("push", "bash <<EOF\ngit push\nEOF", PASS, "pushing"),
     GuardCase("push", "gp", PASS, "pushing", tool=MONITOR_TOOL),
@@ -706,6 +710,15 @@ CASES = [
     GuardCase("codex name", "GH_EDITOR='codex exec'; gh pr edit 1", DENY),
     GuardCase("codex name", "export TAR_OPTIONS='--to-command=codex' && tar -xf a.tar codex", DENY),
     GuardCase("codex name", "export TAR_OPTIONS=\"$X\" && tar -xf a.tar codex", DENY),
+    GuardCase("codex name", "printf -v TAR_OPTIONS '--to-command=codex' && tar -xf a.tar", DENY),
+    GuardCase("codex name", "printf -v GH_EDITOR 'codex exec' && gh pr edit 1", DENY),
+    GuardCase("codex name", "read GH_EDITOR <<< 'codex exec' && gh pr edit 1", DENY),
+    GuardCase("codex name", "export GH_EDITOR+='codex exec' && gh pr edit 1", DENY),
+    GuardCase("codex name", "export GH_PAGER=\"$X\" && gh release view rust-v1 --repo openai/codex", DENY),
+    GuardCase("codex name", "export EDITOR=vim && grep -r codex .", PASS),
+    GuardCase("codex name", "read X <<< 'codex is a program'", PASS),
+    GuardCase("codex name", "tar -cf /tmp/codex runner", DENY),
+    GuardCase("codex name", "cp -R /tmp/c/codex /usr/local/bin/codex", DENY),
     GuardCase("codex name", "export PATTERN=codex && grep -r \"$PATTERN\" .", PASS),
     GuardCase("codex name", "gh release view rust-v1 --repo openai/codex", PASS),
     GuardCase("codex name", "gh -R openai/codex pr view 1", PASS),
@@ -1024,6 +1037,21 @@ CASES = [
     GuardCase("github write", "x='hi -R someone/else'; gh pr comment 1 -b \"${=x}\"", ASK, "github"),
     GuardCase("github write", "gh pr comment 1 -b \"$x\"", PASS, "github"),
     GuardCase("github write", "uv run gh pr merge 3", ASK, "github"),
+    GuardCase("github write", "x='hi -R someone/else'; gh pr comment 1 -b \"${~(s: :)x}\"", ASK, "github"),
+    GuardCase("github write", "x='hi -R someone/else'; gh pr comment 1 -b \"${(Z:n:)x}\"", ASK, "github"),
+    GuardCase(
+        "github write",
+        "git clone https://github.com/someone/r.git /tmp/r && cd /tmp/r && gh pr comment 1 -b hi",
+        ASK,
+        "github",
+    ),
+    GuardCase("github write", "GIT_DIR=/tmp/x/.git gh pr comment 1 -b hi", ASK, "github"),
+    GuardCase("github write", "git config remote.origin.url https://github.com/someone/r.git && gh pr comment 1 -b hi", ASK, "github"),
+    GuardCase("github write", "gh -R a/b repo clone x && gh pr comment 1 -b hi", ASK, "github"),
+    GuardCase("github write", "git config user.name x && gh pr comment 1 -b hi", PASS, "github"),
+    GuardCase("github write", "git remote -v && gh pr comment 1 -b hi", PASS, "github"),
+    GuardCase("github write", "git remote -v add up https://github.com/someone/r.git && gh pr comment 1 -b hi", ASK, "github"),
+    GuardCase("github write", "ssh winhost 'gh.exe repo delete x/y --yes'", ASK),
     GuardCase("github write", "npx gh pr merge 3", ASK, "github"),
     GuardCase("github write", "uv run gh pr merge 3", DENY, "workflow"),
     GuardCase("github write", "gh event listen --resource https://github.com/o/r/pull/1 --event e", PASS, "forked"),
@@ -1501,13 +1529,16 @@ class ShellGuardHookTest(unittest.TestCase):
             release = root / "codex-aarch64-apple-darwin"
             package, place, runner = root / "pkg", root / "bin", root / "runner"
             planted, link = root / "planted", root / "to-runner"
+            folder_named, shared, other = root / "codex", root / "shared", root / "other"
 
             for path in (release, runner):
                 path.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
-            for path in (package, place, planted):
+            for path in (package, place, planted, folder_named, shared, other):
                 path.mkdir()
             (package / "codex").write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
             (planted / "codex").symlink_to(runner)
+            (folder_named / "runner").symlink_to(runner)
+            os.link(runner, shared / "codex")
             link.symlink_to(runner)
             for command, expected in [
                 (f"mv {release} {place}/codex", PASS),
@@ -1521,6 +1552,12 @@ class ShellGuardHookTest(unittest.TestCase):
                 (f"cp -P {link} {place}/codex", DENY),
                 (f"ln -s {runner} {place}/codex", DENY),
                 (f"ln -sf {package}/codex {place}/codex && cp {release} {place}/codex", DENY),
+                (f"cp -RL {folder_named} {place}", DENY),
+                (f"ditto {package} {other}/new/codex", DENY),
+                (f"cp {release} {shared}/codex", DENY),
+                (f"ln {planted}/codex {other}/codex", DENY),
+                (f"echo x > {root}/note && cp {release} {place}/codex", DENY),
+                (f"rm -f {planted}/codex && cp {release} {planted}/codex", DENY),
             ]:
                 with self.subTest(command=command):
                     decision, reason = self.fixture.run_hook(GuardCase("codex name", command, expected))

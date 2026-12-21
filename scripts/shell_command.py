@@ -153,11 +153,11 @@ PROCESS_SUBSTITUTION_STARTS = ("<(", ">(")
 ZSH_PROCESS_SUBSTITUTION_START = "=("
 DOLLAR_GLOB_SUBST_PATTERN = re.compile(r"\$[\^=~]*~")
 DOLLAR_FLAGGED_NAME_PATTERN = re.compile(r"\$([\^=~]+(?:[A-Za-z_][A-Za-z0-9_]*|[1-9][0-9]*|[0@*#?$!-]))")
-ZSH_SPLITTING_PARAMETER_PATTERN = re.compile(r"(?:\(([^)]*)\))?([\^=~#+]*)")
-ZSH_SPLITTING_FLAG_LETTERS = frozenset("sfz0@")
+ZSH_SPLITTING_PARAMETER_PATTERN = re.compile(r"([\^=~#+]*)(?:\(([^)]*)\))?([\^=~#+]*)")
+ZSH_SPLITTING_FLAG_LETTERS = frozenset("sfzZ0@")
 ZSH_SPLITTING_MARKS = frozenset("=^")
 ZSH_SPLIT_FLAG = "="
-ZSH_SUBSCRIPT_OPEN = "["
+ZSH_PARAMETER_SUFFIX_STARTS = ("[", ":")
 PARAMETER_GLOB_SUBST_PATTERN = re.compile(r"(?:\([^)]*\))?[\^=~]*~")
 PARAMETER_FLAGS_PATTERN = re.compile(r"[\^=~#]*\([^)]*\)")
 GLOB_SUBST_OPTION = "globsubst"
@@ -4093,13 +4093,11 @@ class _Lexer:
         elif flagged_match:
             parameter = flagged_match.group(1)
             name = parameter.lstrip(ZSH_SPLIT_FLAG)
+            flags = parameter[: len(parameter) - len(name)]
+            is_whole_value = not self._text.startswith(ZSH_PARAMETER_SUFFIX_STARTS, flagged_match.end())
 
             self._index = flagged_match.end()
             self._read_zsh_subscript()
-            is_whole_value = not self._text.startswith(ZSH_SUBSCRIPT_OPEN, self._index)
-
-            flags = parameter[: len(parameter) - len(name)]
-
             if is_whole_value and flags == ZSH_SPLIT_FLAG and NAME_PATTERN.fullmatch(name):
                 return _mark_variable(name, False), False
             else:
@@ -4191,6 +4189,8 @@ class _Lexer:
         self._index = end + 1
         if NAME_PATTERN.fullmatch(inner) or POSITIONAL_NAME_PATTERN.fullmatch(inner):
             return _mark_variable(inner, inside_double_quotes)
+        elif inner.startswith(ZSH_SPLIT_FLAG) and NAME_PATTERN.fullmatch(inner[len(ZSH_SPLIT_FLAG) :]):
+            return _mark_variable(inner[len(ZSH_SPLIT_FLAG) :], False)
         elif FORWARD_ALL_PATTERN.fullmatch(inner):
             return _mark_variable(POSITIONAL_ALL, True)
         else:
@@ -9095,10 +9095,12 @@ def _changes_field_splitting(state: _ExpansionState) -> bool:
 def _splits_in_zsh(parameter: str) -> bool:
     """Whether zsh may make several words of a parameter even inside double quotes: `$=x` and `${=x}` split it,
     `$^x` joins each element to the text around it, and the flags `s`, `f`, `z`, `0`, and `@` split it or keep
-    an array's elements apart (zsh 5.9, checked 2026-12-21, after `gh pr comment 1 -b "$=x"` hid `-R` in x)."""
+    an array's elements apart (zsh 5.9, checked 2026-12-21, after `gh pr comment 1 -b "$=x"` hid `-R` in x), and
+    so does `Z`, which splits as `z` does; the marks may stand before the flags too, as in `${~(s: :)x}` (second
+    review of the code, 2026-12-22)."""
     match = ZSH_SPLITTING_PARAMETER_PATTERN.match(parameter)
-    flags = (match.group(1) or "") if match else ""
-    marks = match.group(2) if match else ""
+    flags = (match.group(2) or "") if match else ""
+    marks = (match.group(1) + match.group(3)) if match else ""
 
     return not ZSH_SPLITTING_FLAG_LETTERS.isdisjoint(flags) or not ZSH_SPLITTING_MARKS.isdisjoint(marks)
 

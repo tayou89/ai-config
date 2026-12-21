@@ -10,6 +10,7 @@ from __future__ import annotations
 import os
 import re
 import shutil
+import stat
 from collections.abc import Sequence
 from pathlib import Path
 
@@ -308,18 +309,30 @@ _PACKAGE_VERSION_MARK = "@"
 # Programs that remove a file or change its mode, owner, times, or attributes and never put it under another name, so
 # Codex's name among their words starts nothing (plan-guard-misreads-3, 2026-12-21).
 _NAME_KEEPING_PROGRAMS = frozenset({"rm", "mkdir", "rmdir", "chmod", "chown", "touch", "xattr", "codesign"})
-# The switches with which cp, mv, ln, and ditto only change how they copy, move, or link; a backup under another name
-# (`-b`, `-S`, `--suffix`) and a target folder (`-t`) are left out (macOS and GNU manuals, read 2026-12-21).
+# The switches with which cp, mv, ln, and ditto only change how they copy, move, or link one file; a backup under
+# another name (`-b`, `-S`, `--suffix`), a target folder (`-t`), and cp's copies of folders and of links as links
+# (`-R`, `-r`, `-a`, `-P`, `-H`, `-L`) are left out, since Codex is one plain file (macOS and GNU manuals, read
+# 2026-12-21; second review of the code, 2026-12-22).
 _NAME_COPYING_SWITCHES = {
     "mv": frozenset("finv"),
-    "cp": frozenset("finvpRraPHLXc"),
+    "cp": frozenset("finvpXc"),
     "ln": frozenset("sfFhinv"),
     "ditto": frozenset("vV"),
 }
-# cp switches that copy a link as a link rather than the file it leads to (macOS and GNU manuals, read 2026-12-21).
-_LINK_KEEPING_COPY_LETTERS = frozenset("RraP")
 _COPY_PROGRAM = "cp"
 _LINK_PROGRAM = "ln"
+_SYMBOLIC_LINK_LETTER = "s"
+_SINGLE_LINK_COUNT = 1
+# Programs that read the variables that make a program run another, such as GH_PAGER, when the line exports them.
+_VARIABLE_READING_PROGRAMS = frozenset({_GH_PROGRAM, "git"})
+# A remote's address set through `git config` or `git -c`, which changes the repository gh picks as `set-url` does.
+_REMOTE_ADDRESS_SETTING = re.compile(r"remote\.[^=]+\.(?:push)?url(?:=|$)", re.IGNORECASE)
+_GH_REPOSITORY_GROUP = "repo"
+_GH_REPOSITORY_MAKERS = frozenset({"clone", "fork", "create"})
+_GIT_REPOSITORY_MAKERS = frozenset({"clone", "init"})
+_GIT_REMOTE_SUBCOMMAND = "remote"
+_GIT_REMOTE_CHANGES = frozenset({"add", "set-url", "rename", "remove", "rm"})
+_GIT_FOLDER_VARIABLES = ("GIT_DIR", "GIT_WORK_TREE")
 _FOLDER_MERGING_PROGRAM = "ditto"
 _TAR_PROGRAM = "tar"
 _PROGRAM_SEARCH_VARIABLE = "PATH"
@@ -418,7 +431,8 @@ _CODE_STRING_PATTERN = re.compile(r"""(['"])([^'"\n]{1,4096})\1""")
 _MAX_CODEX_READING_DEPTH = 8
 _ASSIGNMENT_OPERATORS = frozenset({"=", "+=", ":="})
 _OPENING_BRACKETS = "[({"
-_ASSIGNMENT_WORD = re.compile(r"[A-Za-z_][A-Za-z0-9_]*=")
+_ASSIGNMENT_WORD = re.compile(r"[A-Za-z_][A-Za-z0-9_]*\+?=")
+_APPEND_MARK = "+"
 VALUE_SEPARATOR = "="
 _SHELL_EXPANSION_START = "$"
 RUN_TIME_FOLDER = os.path.join(os.sep, "folder-known-only-at-run-time")
@@ -876,10 +890,16 @@ def _hands_codex_over(call: CommandCall, depth: int, line: Sequence[CommandCall]
     for the gh after it, is read whatever its program (review of the code, 2026-12-21). `line` is None for a call
     read out of a word, whose line the guard does not have."""
     binds_runner = _binds_program_running_variable(call)
+    line_runs_program = read_program(call) in _VARIABLE_READING_PROGRAMS and any(
+        map(_is_program_running_variable, call.line_variables)
+    )
     is_other = (bool(call.argv) and not _is_codex_call(call)) or binds_runner
     words = _list_top_words(call) if depth == 0 else [word for word in call.argv[1:] if _may_hold_command(word)]
-    code_texts = [text.casefold() for text in list_code_strings(call) if _may_hold_command(text)]
-    is_passed = not binds_runner and (is_reading_call(call) or _keeps_codex_name_unrun(call, line))
+    bound_texts = call.stdin_texts if binds_runner else []
+    code_texts = [text.casefold() for text in [*list_code_strings(call), *bound_texts] if _may_hold_command(text)]
+    is_passed = not binds_runner and not line_runs_program and (
+        is_reading_call(call) or _keeps_codex_name_unrun(call, line)
+    )
 
     return is_other and not is_passed and any(_names_codex(word, depth) for word in [*words, *code_texts])
 
@@ -905,19 +925,26 @@ def _keeps_codex_name_unrun(call: CommandCall, line: Sequence[CommandCall] | Non
 
 
 def _leaves_files_named(call: CommandCall) -> bool:
-    """A call that cannot make a file or a link, so it cannot make the place a copy writes lead elsewhere."""
+    """A call that cannot make a file or a link, so it cannot make the place a copy writes lead elsewhere; a reader
+    that writes a redirection's file can (second review of the code, 2026-12-22)."""
     program = _read_program_name(call.argv[0]) if call.argv else ""
+    writes = call.writes_file or bool(call.dynamic_write_targets)
 
-    return is_reading_call(call) or (program in _NAME_KEEPING_PROGRAMS and not call.dynamic_name)
+    return not writes and (is_reading_call(call) or (program in _NAME_KEEPING_PROGRAMS and not call.dynamic_name))
 
 
 def _binds_program_running_variable(call: CommandCall) -> bool:
     """Whether a call sets a variable that makes a program run another: on itself, by a bare assignment, or through a
-    builtin such as `export`, `declare`, or `local`."""
-    bound = [word.partition(VALUE_SEPARATOR)[0] for word in call.argv[1:] if _ASSIGNMENT_WORD.match(word)]
+    builtin such as `export`, `declare`, `local`, `read`, or `printf -v`, in any of the forms that bind a name
+    (second review of the code, 2026-12-22, after `printf -v GH_EDITOR 'codex exec'` passed)."""
+    assigning = [word for word in call.argv[1:] if _ASSIGNMENT_WORD.match(word)]
+    bound = [word.partition(VALUE_SEPARATOR)[0].rstrip(_APPEND_MARK) for word in assigning]
     names = [name for name, _ in call.assignments] + (bound if read_program(call) in _NAME_BINDERS else [])
+    binds_listed = read_program(call) in _NAME_BINDERS and any(
+        is_variable_change(call, name) for name in _PROGRAM_RUNNING_VARIABLES
+    )
 
-    return any(map(_is_program_running_variable, names))
+    return binds_listed or any(map(_is_program_running_variable, names))
 
 
 def _keeps_name(call: CommandCall, program: str, arguments: list[str]) -> bool:
@@ -926,17 +953,17 @@ def _keeps_name(call: CommandCall, program: str, arguments: list[str]) -> bool:
     elif program in _NAME_COPYING_SWITCHES:
         return _copies_to_codex_name(call, program, arguments)
     elif program == _TAR_PROGRAM:
-        return _is_plain_tar(arguments)
+        return _is_plain_tar(arguments) and any(map(_is_codex_name, _list_tar_members(arguments)))
     else:
         return False
 
 
 def _copies_to_codex_name(call: CommandCall, program: str, arguments: list[str]) -> bool:
     """A copy, move, or link on this computer with only switches that leave the name as it is, whose every new file
-    is named Codex and is no link, so writing through it reaches no file of another name; a source must be on the
-    disk and no link, unless cp copies the file a link leads to, and a link must lead to a file named Codex, since
-    `ln -s /tmp/runner /tmp/codex` and a copy onto it then put Codex at `/tmp/runner` (review of the code,
-    2026-12-21)."""
+    is named Codex and is either not there yet or a plain file with no other name, so writing through it reaches no
+    file of another name; a source must be a plain file and no link, unless cp copies the file a link leads to, and a
+    symbolic link must lead to a file named Codex, since `ln -s /tmp/runner /tmp/codex` and a copy onto it then put
+    Codex at `/tmp/runner` (reviews of the code, 2026-12-21 and 2026-12-22)."""
     end = arguments.index(OPTION_END) if OPTION_END in arguments else len(arguments)
     options = [word for word in arguments[:end] if word.startswith(OPTION_PREFIX)]
     operands = [word for word in arguments[:end] if not word.startswith(OPTION_PREFIX)] + arguments[end + 1 :]
@@ -945,12 +972,12 @@ def _copies_to_codex_name(call: CommandCall, program: str, arguments: list[str])
     is_plain = all(is_short_option(option) for option in options) and letters <= switches
     places = [join_cwd(call, operand) for operand in operands]
     is_placed = len(operands) >= 2 and not is_remote(call) and not any(map(is_unplaced_path, places))
-    follows_links = program == _COPY_PROGRAM and letters.isdisjoint(_LINK_KEEPING_COPY_LETTERS)
+    follows_links = program == _COPY_PROGRAM
     new_files = _list_new_files(program, operands, places[-1]) if is_placed else None
 
     if not is_plain or new_files is None:
         return False
-    elif program == _LINK_PROGRAM:
+    elif program == _LINK_PROGRAM and _SYMBOLIC_LINK_LETTER in letters:
         return all(map(_is_codex_name, operands[:-1])) and all(map(_is_codex_place, new_files))
     else:
         sources_stay = all(_is_copy_source(source, follows_links) for source in places[:-1])
@@ -977,11 +1004,21 @@ def _is_codex_name(path: str) -> bool:
 
 
 def _is_codex_place(path: str) -> bool:
-    return _is_codex_name(path) and not os.path.islink(path)
+    """A new file named Codex that is not there yet, or a plain file with no other name, since writing into a file
+    another hard link shares changes that other name too (second review of the code, 2026-12-22)."""
+    return _is_codex_name(path) and (not os.path.lexists(path) or _is_single_plain_file(path))
 
 
 def _is_copy_source(path: str, follows_links: bool) -> bool:
-    return os.path.lexists(path) and (follows_links or not os.path.islink(path))
+    """A plain file, not a folder, whose link a move or a hard link would take as it is unless cp copies the file it
+    leads to (second review of the code, 2026-12-22, after `cp -RL` copied a folder's links as files)."""
+    return os.path.isfile(path) and (follows_links or not os.path.islink(path))
+
+
+def _is_single_plain_file(path: str) -> bool:
+    status = os.lstat(path)
+
+    return stat.S_ISREG(status.st_mode) and status.st_nlink == _SINGLE_LINK_COUNT
 
 
 def _is_plain_tar(arguments: list[str]) -> bool:
@@ -1020,6 +1057,23 @@ def _read_tar_word_size(arguments: list[str], index: int) -> int | None:
         return None
     else:
         return 1
+
+
+def _list_tar_members(arguments: list[str]) -> list[str]:
+    """The members a plain tar call names: its words that are no option and no option's value, so an archive file
+    named Codex counts as none (second review of the code, 2026-12-22, after `tar -cf /tmp/codex runner` passed)."""
+    members: list[str] = []
+    index = 0
+
+    while index < len(arguments):
+        word = arguments[index]
+        step = _read_tar_word_size(arguments, index) or 1
+        is_old_bundle = index == 0 and set(word) <= _TAR_SWITCHES | _TAR_VALUE_LETTERS
+
+        if not word.startswith(OPTION_PREFIX) and not is_old_bundle:
+            members.append(word)
+        index += step
+    return members
 
 
 def _read_tar_bundle_size(letters: str) -> int | None:
@@ -1375,13 +1429,37 @@ def may_trust_gh_help(call: CommandCall, calls: Sequence[CommandCall]) -> bool:
 
 def moves_gh_repository(calls: Sequence[CommandCall]) -> bool:
     """Whether a call of the line may change which repository gh picks for another: `GH_REPO` or `GH_HOST` set in any
-    way the parser records, or `gh repo set-default` (review of the code, 2026-12-17)."""
+    way the parser records, or `gh repo set-default` (review of the code, 2026-12-17), or a call that makes a
+    repository or changes its remotes, or Git's folder variables, since the guard reads the remotes from the disk
+    before the line runs, when `git clone … /tmp/r && cd /tmp/r` has not made them yet (second review of the code,
+    2026-12-22)."""
     return any(
         is_variable_change(call, GH_REPOSITORY_VARIABLE)
         or is_variable_change(call, GH_HOST_VARIABLE)
         or changes_gh_default_repository(call)
+        or _changes_repositories(call)
         for call in calls
     )
+
+
+def _changes_repositories(call: CommandCall) -> bool:
+    git_command = parse_git_command(call.argv, call.cwd)
+    remote_words = git_command.arguments if git_command is not None else []
+    remote_action = [word for word in remote_words if not word.startswith(OPTION_PREFIX)][:1]
+    is_gh = read_program(call).casefold() in GH_EXECUTABLES
+    makes_with_gh = is_gh and any(
+        word == _GH_REPOSITORY_GROUP and following in _GH_REPOSITORY_MAKERS
+        for word, following in zip(call.argv[1:], call.argv[2:])
+    )
+    sets_remote_address = any(map(_REMOTE_ADDRESS_SETTING.match, call.argv[1:]))
+    changes_with_git = git_command is not None and (
+        git_command.subcommand in _GIT_REPOSITORY_MAKERS
+        or (git_command.subcommand == _GIT_REMOTE_SUBCOMMAND and bool(set(remote_action) & _GIT_REMOTE_CHANGES))
+        or sets_remote_address
+    )
+    sets_folder = any(is_variable_change(call, name) for name in _GIT_FOLDER_VARIABLES)
+
+    return makes_with_gh or changes_with_git or sets_folder
 
 
 def _leaves_line_unchanged(call: CommandCall) -> bool:

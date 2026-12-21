@@ -710,6 +710,7 @@ FIELD_CASES: dict[str, tuple[str, list[str]]] = {
     "env takes words of the form name=value as assignments": ('C="A=1 B=2"; env $C node', ["node"]),
     "zsh splits a value written $=name": ('C="commit -m x"; git $=C', ["git", "commit", "-m", "x"]),
     "zsh splits $=name inside double quotes too": ('C="commit -m x"; git "$=C"', ["git", "commit", "-m", "x"]),
+    "zsh splits ${=name} as it splits $=name": ('C="commit -m x"; git "${=C}"', ["git", "commit", "-m", "x"]),
     "text after a glob's group stays in its word": ("echo q(x)y z", ["echo", "q${...}y", "z"]),
     "a word that starts with a glob group keeps the text joined to it": (
         "echo (a)b(c)d e",
@@ -743,6 +744,9 @@ DYNAMIC_WORD_CASES: dict[str, tuple[str, bool]] = {
     ),
     "zsh splits a value written $=name that the line does not set": ("git $=UNSET_WORD", True),
     "a doubled split mark is not read as one known split": ('C="commit -m x"; git $==C', True),
+    "zsh splits with its marks before the flags": ('x="a b"; echo "${~(s: :)x}"', True),
+    "zsh's Z flag splits as z does": ('x="a b"; echo "${(Z:n:)x}"', True),
+    "a split value with a modifier is not read whole": ('C="a/commit"; git "$=C:t"', True),
     "a split value with a subscript is not read whole": ('C=(commit -m x); git $=C[1]', True),
     "zsh reads $^name and $~name with their flags as well": ('C="a b"; echo $^C $~C', True),
     "a dollar and an equals sign before no name stay text": ("echo $= x", False),

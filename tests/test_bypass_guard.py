@@ -1897,6 +1897,7 @@ class SecretTest(GuardTestCase):
             self.assertEqual(self.bash("echo ${GITHUB_TOKEN:-none}"), ASK)
             self.assertEqual(self.bash("echo $=GITHUB_TOKEN"), ASK)
             self.assertEqual(self.bash('echo "${=GITHUB_TOKEN}"'), ASK)
+            self.assertEqual(self.bash('echo "${=(L)GITHUB_TOKEN}"'), ASK)
             self.assertEqual(self.bash("echo $HOME"), PASS)
         self.assertEqual(output[OUTPUT_KEY][DECISION_KEY], ASK)
         self.assertNotIn(token, output[OUTPUT_KEY][REASON_KEY])

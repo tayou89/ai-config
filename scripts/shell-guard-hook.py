@@ -158,6 +158,7 @@ from session_writes import (
 from shell_command import (
     GH_BUILTIN_COMMANDS,
     GH_CONFIG_VARIABLES,
+    GH_EXECUTABLES,
     GH_OPTION_VALUE_SEPARATOR,
     GH_REPOSITORY_OPTIONS,
     GH_SHORT_OPTION_LENGTH,
@@ -1053,7 +1054,7 @@ def is_github_write(call: CommandCall, moves_settings: bool, trusts_line: bool) 
     """A gh call that changes a repository on GitHub directly, or may: see `reads_github_write`. Each way gh may
     read its command words counts; help counts as reading, an unknown word's too, and listening to the user's own pull
     request passes, where the line lets gh's lookup and settings be read first (`trusts_line`, `may_trust_gh_help`)."""
-    is_gh = bool(call.argv) and os.path.basename(call.argv[0]) == GH_PROGRAM
+    is_gh = bool(call.argv) and os.path.basename(call.argv[0]).casefold() in GH_EXECUTABLES
     is_help = is_gh_help_call(call, trusts_line)
     readings = list_gh_command_readings(call.argv) if is_gh and not is_help else []
 
@@ -2053,8 +2054,8 @@ def is_branch_refspec(refspec: str, branch: str) -> bool:
 
 def is_pull_request_merge(call: CommandCall) -> bool:
     """`gh pr merge` in any way gh may read its command words, or a `gh api` request that merges or may."""
-    name = os.path.basename(call.argv[0]) if call.argv else ""
-    readings = list_gh_command_readings(call.argv) if name == GH_PROGRAM and not is_gh_help_call(call) else []
+    name = os.path.basename(call.argv[0]).casefold() if call.argv else ""
+    readings = list_gh_command_readings(call.argv) if name in GH_EXECUTABLES and not is_gh_help_call(call) else []
 
     return any(reads_pull_request_merge(call, reading) for reading in readings)
 

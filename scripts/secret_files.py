@@ -113,7 +113,7 @@ _READ_MODE: Final = "rb"
 # A folder on the way needs only search permission, not read (POSIX open): O_SEARCH on macOS, O_PATH on Linux.
 _FOLDER_FLAGS: int = getattr(os, "O_SEARCH", getattr(os, "O_PATH", os.O_RDONLY)) | os.O_DIRECTORY
 _VARIABLE_REFERENCE_PATTERN = re.compile(
-    r"\$\{(?:\([^)]*\))?[#!^=~+]*([A-Za-z_][A-Za-z0-9_]*)|\$[\^=~]*([A-Za-z_][A-Za-z0-9_]*)"
+    r"\$\{(?:[#!^=~+]*\([^)]*\))?[#!^=~+]*([A-Za-z_][A-Za-z0-9_]*)|\$[\^=~]*([A-Za-z_][A-Za-z0-9_]*)"
 )
 
 

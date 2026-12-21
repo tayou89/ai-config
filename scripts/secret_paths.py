@@ -66,6 +66,7 @@ _ROOT_RULE_PREFIX = "//"
 _RULE_WILDCARD_PATTERN = re.compile(r"(\*\*/|/\*\*$|\*\*|\*|\?)")
 _RULE_CONTENTS_EXPRESSION = "(?:/.*)?"
 WHOLE_FOLDER_SUFFIX = "/**"
+_WILDCARD_ONLY_NAMES = frozenset({"", "*", "**"})
 _RECURSIVE_RULE_MARK = "**"
 _RULE_WILDCARD_EXPRESSIONS = {
     "**/": "(?:.*/)?",
@@ -157,12 +158,32 @@ def names_denied_folder(text: str) -> bool:
     so code that builds the path from pieces still counts once the folders above stop counting (review of plan v2,
     2026-12-17). Only a rule that refuses a whole folder other than the home folder and the root gives a name, since
     the folder of `~/secret-*.key` is the home folder, whose name is the user's own and starts every path in it
-    (review of the code, 2026-12-21); such file rules count through the ends of the stores' paths instead."""
-    shared = {os.sep, os.path.expanduser("~").casefold()}
-    folders = [_read_whole_rule_folder(_expand_rule(rule)) for rule in _list_own_rules()]
-    names = {os.path.basename(folder).casefold() for folder in folders if folder and folder not in shared} - {""}
+    (review of the code, 2026-12-21). Any rule's folder counts, so `~/.config/ttogallae-server/*.key` gives
+    `ttogallae-server` too, and a text whose last name matches the last name of a rule in the home folder or the
+    root, as `secret-1.key` does for `~/secret-*.key`, counts wherever it is written (second review of the code,
+    2026-12-22); see `_names_rule_piece`."""
+    pieces = text.casefold().split(os.sep)
 
-    return not names.isdisjoint(text.casefold().split(os.sep))
+    return any(_names_rule_piece(pieces, _expand_rule(rule)) for rule in _list_own_rules())
+
+
+def _names_rule_piece(pieces: list[str], expanded: str) -> bool:
+    """Whether the pieces of a path name what a rule refuses: any folder of the path named as the folder a rule refuses
+    whole, the last piece named as the folder of a rule on some of its files, or a last piece matching the rule's file
+    name after that folder's name or, for a rule in the home folder or the root, anywhere."""
+    folder = _read_rule_folder(expanded)
+    folder_name = os.path.basename(folder)
+    file_name = os.path.basename(expanded)
+    is_shared = folder in {os.sep, os.path.expanduser("~").casefold()}
+    is_whole = _read_whole_rule_folder(expanded) is not None
+    names_file = file_name not in _WILDCARD_ONLY_NAMES and fnmatch.fnmatchcase(pieces[-1], file_name)
+
+    if is_shared:
+        return names_file
+    elif is_whole:
+        return folder_name in pieces
+    else:
+        return pieces[-1] == folder_name or (folder_name in pieces[:-1] and names_file)
 
 
 def _read_whole_rule_folder(expanded: str) -> str | None:
@@ -216,15 +237,13 @@ def _is_folder_above_rule(folder: str, expanded: str) -> bool:
 
 
 def _is_folder_within_rule(folder: str, expanded: str) -> bool:
-    """Whether a folder is a rule's folder, or lies inside it when the rule reaches into folders below (`**`, or a
-    rule on a whole folder); a folder below one whose rule names only files directly in it holds none of them."""
+    """Whether a folder is or lies inside a rule's folder when the rule reaches into folders below (`**`, or a rule
+    on a whole folder); the folder of a rule on some of its files is none, as the home folder is for `~/secret-*.key`,
+    whose files count by their names instead (second review of the code, 2026-12-22)."""
     rule_folder = _read_rule_folder(expanded)
     reaches_below = _RECURSIVE_RULE_MARK in expanded or _read_whole_rule_folder(expanded) is not None
 
-    if reaches_below:
-        return os.path.commonpath([folder, rule_folder]) == rule_folder
-    else:
-        return folder == rule_folder
+    return reaches_below and os.path.commonpath([folder, rule_folder]) == rule_folder
 
 
 def _read_rule_folder(expanded: str) -> str:

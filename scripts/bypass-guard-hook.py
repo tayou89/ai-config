@@ -125,6 +125,7 @@ try:
     from secret_text import mask_command_text
     from shell_command import (
         ENV_NAME,
+        GH_EXECUTABLES,
         GH_HELP_COMMAND,
         GLOB_PATTERN,
         ORIGIN_SEPARATOR,
@@ -3611,7 +3612,8 @@ def _find_gh_write(command: str, calls: Sequence[CommandCall]) -> list[Finding]:
 
     for call in calls:
         rerun = reruns.get(id(call))
-        words = _list_words(call.argv[1:], _GH_GLOBAL_VALUE_OPTIONS) if read_program(call) == _GH_PROGRAM else []
+        is_gh = read_program(call).casefold() in GH_EXECUTABLES
+        words = _list_words(call.argv[1:], _GH_GLOBAL_VALUE_OPTIONS) if is_gh else []
 
         if (
             words[:1] == [_GH_SKILL]
@@ -3620,7 +3622,7 @@ def _find_gh_write(command: str, calls: Sequence[CommandCall]) -> list[Finding]:
             and _has_pair(call.argv, _GH_USER_SCOPE)
         ):
             findings.append(Finding(Decision.DENY, _GH_SKILL_REASON.format(command=_describe(call))))
-        elif read_program(call) == _GH_PROGRAM and _is_asked_gh(call, calls, words, rerun, moves_repository):
+        elif is_gh and _is_asked_gh(call, calls, words, rerun, moves_repository):
             findings.append(Finding(Decision.ASK, _describe_gh_ask(call, rerun)))
     return findings
 

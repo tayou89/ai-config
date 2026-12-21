@@ -970,8 +970,9 @@ def _may_be_credential_store(path: str) -> bool:
     end = path.removeprefix(RUN_TIME_PREFIX).casefold()
     resolved = [resolve_path(store).casefold() for store in list_credential_stores()]
     folders = [f"{store}{WHOLE_FOLDER_SUFFIX}" for store in resolved if _is_store_folder(store)]
+    whole = [store.removesuffix(WHOLE_FOLDER_SUFFIX) for store in resolved if store.endswith(WHOLE_FOLDER_SUFFIX)]
 
-    return _compile_store_ends((*resolved, *folders)).match(end) is not None
+    return _compile_store_ends((*resolved, *folders, *whole)).match(end) is not None
 
 
 def _is_store_folder(store: str) -> bool:
@@ -1100,7 +1101,9 @@ def _list_code_secrets(call: CommandCall, is_local: bool) -> list[SecretFinding]
 
 
 def _ends_as_code_store(text: str) -> bool:
-    end = text.lstrip(_PATH_SEPARATOR)
+    """Whether a code string ends as a store's path does, read as the system reads it, so `./` and `//` hide no end
+    (second review of the code, 2026-12-22)."""
+    end = os.path.normpath(text).lstrip(_PATH_SEPARATOR) if text else ""
 
     return bool(end) and not end.lower().endswith(PUBLIC_KEY_SUFFIX) and _may_be_credential_store(end)
 
