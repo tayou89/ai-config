@@ -4,7 +4,9 @@
 A session is the main session once it has started another session while no
 other session started it, or after it was moved to the top level
 (`session-management` "Working alongside other sessions", user
-decisions, 2026-11-08 and 2026-11-13). The rule lives in a skill, and a long
+decisions, 2026-11-08 and 2026-11-13), or when its project's rules name it at
+the top level, as they do for a master that gives each stage to a subagent
+and may never start a session (decision 2026-12-20). The rule lives in a skill, and a long
 session can hold a copy loaded before the rule changed, since a compaction
 restores each skill as it was loaded; a main session that worked on its own
 and passed the replacement threshold without proposing it did so with that
@@ -26,23 +28,25 @@ rule missing from its context (2026-11-13). This hook puts the facts back:
   live session list before coordinating again (user decision, 2026-11-25).
 
 Hook input carries no session lineage, so the hook reads the desktop app's
-session records through `session_lineage`; when they or the app's session
-variable are missing, as in a terminal session, the hook gives no role
-sentence. A
-top-level session whose title its project's role list marks `(not main)`,
-read through `project_rules` from the hook input's folder, is not main, since
-the user set that role apart (user decision, 2026-11-16). A role session
-gets a role sentence of its own, the same size and skill sentences, and a
-tool sentence like a main session's: it is a session whose title is in that
-role list and that is either directly under a top-level session, as under a
-project master, or top-level and marked `(not main)`. A
-task session under a role session is two levels down, so it gets no role
-sentence even when its title matches, and so does a top-level session that
-has not started one yet, such as a new master. A role session under a master ran
-on a skill copy loaded hours before the rule changed when it prepared
-another session's estimate itself (`session-management` "Project master and
-role sessions", user decision, 2026-11-19); the notice keeps the role and the
-installed skill's state in view and blocks nothing.
+session records through `session_lineage`. A session outside the app, such as
+one in Orca, is placed by its brief's first line (`[STARTED BY SESSION <id>]`
+puts it under another session; none, or `[STARTED AS TOP-LEVEL BY SESSION
+<id>]`, at the top) and titled by the `/rename` title Claude Code last wrote
+to its transcript for this session, read from its last 8 MB only for a
+top-level session where the project lists roles; a session whose app
+variable is set but whose record is missing is not placed. A top-level session whose title its project's role list
+names is main unless the list marks it `(not main)`, read through
+`project_rules` from the hook input's folder, since the user set that role
+apart (user decision, 2026-11-16). A role session gets a role sentence of its
+own, the same size and skill sentences, and a tool sentence like a main
+session's: it is a session whose title is in that role list and that is
+either directly under a top-level session, as under a project master, or
+top-level and marked `(not main)`; outside the app only the second kind is
+found, since the starter's place is not read. A task session under a role
+session is two levels down, so it gets no role sentence even when its title
+matches. A role session still open takes no new work (`session-management`
+"Project master and role sessions", decision 2026-12-20); the notice keeps
+the role and the installed skill's state in view and blocks nothing.
 
 The context's size is the input tokens of the last request after the
 transcript's last compaction boundary, read from the transcript's end; it
@@ -83,9 +87,11 @@ from handed_decisions import describe_handed_failure, make_handed_notice
 from hook_failure import FailurePolicy, run_hook
 from project_rules import list_not_main_role_titles, list_role_titles
 from session_lineage import (
+    HOST_SESSION_VARIABLE,
     count_brief_started_sessions,
     count_started_sessions,
     is_under_another_session,
+    read_brief_mark,
     read_host_session_record,
     read_parent_record,
     read_session_title,
@@ -125,6 +131,11 @@ _COMPACT_BOUNDARY = "compact_boundary"
 _COMPACT_BOUNDARY_MARKER = f'"subtype":"{_COMPACT_BOUNDARY}"'.encode()
 _SUBTYPE_KEY = "subtype"
 _TAIL_START_BYTES = 1 << 20
+_TITLE_TAIL_LIMIT_BYTES = 8 << 20
+_TITLE_RECORD_TYPE = "custom-title"
+_TITLE_MARKER = f'"type":"{_TITLE_RECORD_TYPE}"'.encode()
+_CUSTOM_TITLE_KEY = "customTitle"
+_RECORD_SESSION_KEY = "sessionId"
 _SIDECHAIN_KEY = "isSidechain"
 _MODEL_KEY = "model"
 _MESSAGE_KEY = "message"
@@ -160,8 +171,10 @@ _PROJECT_SETTINGS_FILES = ("settings.local.json", _SETTINGS_FILE)
 _NOTICE_TAG = "[MAIN SESSION]"
 _LEAD_SUBJECT = "Its"
 _OTHER_SUBJECT = "This session's"
+_STARTED_REASON = "started {count} other {noun} and is not under another session"
+_LISTED_REASON = "is not under another session and its project's role list names it `{title}`"
 _ROLE_NOTICE = (
-    f"{_NOTICE_TAG} This session started {{count}} other {{noun}} and is not under another session, so it is "
+    f"{_NOTICE_TAG} This session {{reason}}, so it is "
     f'a main session, which {_LEAD_SKILL} "Working alongside other sessions" limits to '
     "conversation and managing subagents and sessions, apart from an exception its project's rules record with the user's "
     "approval, which holds within its stated scope."
@@ -188,8 +201,8 @@ _TOOL_NOTICE = (
 )
 _ROLE_NOTICE_TAG = "[ROLE SESSION]"
 _SMALL_JOB_TEXT = "small jobs, a few brief calls that create or modify no file or setting"
-_ROLE_SESSION_NOTICE = f"{_ROLE_NOTICE_TAG} Its project's role list and its place in the session tree mark this session `{{title}}` as a role session; under {_LEAD_SKILL}, it does itself only {_SMALL_JOB_TEXT}, while file or setting changes, research, longer checks, and preparing a new estimate, analysis, comparison, or review belong to a task session under it, other sessions' requests included."
-_ROLE_TOOL_NOTICE = f"{_ROLE_NOTICE_TAG} This is a role session, which does itself only {_SMALL_JOB_TEXT}; file or setting changes and long commands go to a task session under it unless the tool allows neither starting nor proposing one."
+_ROLE_SESSION_NOTICE = f"{_ROLE_NOTICE_TAG} Its project's role list and its place in the session tree mark this session `{{title}}` as a role session; under {_LEAD_SKILL}, it takes no new work: it finishes the step it is on and hands its open items to its master, doing itself only {_SMALL_JOB_TEXT}, while file or setting changes, research, longer checks, and preparing a new estimate, analysis, comparison, or review belong to that step's task session or, as new work, to the master, other sessions' requests included."
+_ROLE_TOOL_NOTICE = f"{_ROLE_NOTICE_TAG} This is a role session, which does itself only {_SMALL_JOB_TEXT}; file or setting changes and long commands go to the task session of the step it is finishing, or to its master as new work."
 
 
 @dataclass(frozen=True)
@@ -199,6 +212,15 @@ class _Lead:
     role_notice: str
     tool_notice: str
     is_main: bool
+
+
+@dataclass(frozen=True)
+class _Identity:
+    """What a session's own records say of it: its title, "" when unknown, and whether it is under another session,
+    None when unknown."""
+
+    title: str
+    is_under_another: bool | None
 
 
 @dataclass(frozen=True)
@@ -318,20 +340,18 @@ def _read_lead(hook_input: dict[str, Any]) -> _Lead | None:
     A title its project's rules mark `(not main)` is never main, and a main session is told only that role.
     """
     record = read_host_session_record()
-    title = read_session_title(record) if record is not None else ""
     folder = _get_session_folder(hook_input)
-    is_set_apart = bool(title) and title in list_not_main_role_titles(folder)
-    count = _count_led_sessions(record, hook_input) if not is_set_apart else 0
+    role_titles = list_role_titles(folder)
+    identity = _read_identity(record, hook_input, role_titles)
+    is_listed = bool(identity.title) and identity.title in role_titles
+    is_set_apart = is_listed and identity.title in list_not_main_role_titles(folder)
+    main_reason = _find_main_reason(record, identity, is_listed, hook_input) if not is_set_apart else None
 
-    if count:
+    if main_reason is not None:
+        return _Lead(role_notice=_ROLE_NOTICE.format(reason=main_reason), tool_notice=_TOOL_NOTICE, is_main=True)
+    elif _is_role_session(record, identity, is_listed, is_set_apart):
         return _Lead(
-            role_notice=_ROLE_NOTICE.format(count=count, noun="session" if count == 1 else "sessions"),
-            tool_notice=_TOOL_NOTICE,
-            is_main=True,
-        )
-    elif _is_role_session(record, title, folder, is_set_apart):
-        return _Lead(
-            role_notice=_ROLE_SESSION_NOTICE.format(title=title),
+            role_notice=_ROLE_SESSION_NOTICE.format(title=identity.title),
             tool_notice=_ROLE_TOOL_NOTICE,
             is_main=False,
         )
@@ -339,9 +359,56 @@ def _read_lead(hook_input: dict[str, Any]) -> _Lead | None:
         return None
 
 
+def _read_identity(record: dict[str, Any] | None, hook_input: dict[str, Any], role_titles: set[str]) -> _Identity:
+    """From the app's record, or for a session outside the app, such as one in Orca, from its brief's first line and
+    the title Claude Code last wrote to its transcript, read only for a top-level session with an id where the project
+    lists roles. A session the app names whose record is missing is not judged, since its brief line does not decide
+    its place."""
+    transcript_path = hook_input.get(_TRANSCRIPT_PATH_KEY)
+    session_id = hook_input.get(_SESSION_ID_KEY)
+
+    if record is not None:
+        return _Identity(read_session_title(record), is_under_another_session(record))
+    elif os.environ.get(HOST_SESSION_VARIABLE) or not isinstance(transcript_path, str) or not transcript_path:
+        return _Identity("", None)
+    else:
+        mark = read_brief_mark(transcript_path)
+        is_under_another = mark is not None and not mark.is_top_level
+        is_readable = not is_under_another and bool(role_titles)
+        title = (
+            _read_transcript_title(Path(transcript_path), session_id)
+            if is_readable and isinstance(session_id, str) and session_id
+            else ""
+        )
+
+        return _Identity(title, is_under_another)
+
+
+def _find_main_reason(
+    record: dict[str, Any] | None,
+    identity: _Identity,
+    is_listed: bool,
+    hook_input: dict[str, Any],
+) -> str | None:
+    """Why this session is a main session: it started another session, or its project's rules name it at the top
+    level, as they do for a master that gives its work to subagents and may never start a session (decision
+    2026-12-20). Only a session known to be at the top level is judged."""
+    if identity.is_under_another is False:
+        count = _count_led_sessions(record, hook_input)
+
+        if count:
+            return _STARTED_REASON.format(count=count, noun="session" if count == 1 else "sessions")
+        elif is_listed:
+            return _LISTED_REASON.format(title=identity.title)
+        else:
+            return None
+    else:
+        return None
+
+
 def _count_led_sessions(record: dict[str, Any] | None, hook_input: dict[str, Any]) -> int:
     """The sessions this one started, from the app's records, or for a session outside the app, such as one in Orca,
-    from the briefs whose first line names it; titles are not read there, so it is never judged a role session."""
+    from the briefs whose first line names it."""
     if record is not None:
         return count_started_sessions(record)
     else:
@@ -354,22 +421,81 @@ def _count_led_sessions(record: dict[str, Any] | None, hook_input: dict[str, Any
         )
 
 
-def _is_role_session(record: dict[str, Any] | None, title: str, folder: Path, is_set_apart: bool) -> bool:
-    return record is not None and title in list_role_titles(folder) and _is_placed_as_role(record, is_set_apart)
-
-
-def _is_placed_as_role(record: dict[str, Any], is_set_apart: bool) -> bool:
+def _is_role_session(
+    record: dict[str, Any] | None,
+    identity: _Identity,
+    is_listed: bool,
+    is_set_apart: bool,
+) -> bool:
     """Whether the session tree puts a listed title at a role session's place, not at a task session's.
 
     A role session is directly under a top-level session such as its project master, or top-level and marked
     `(not main)`; a task session is under a role session, and a session whose parent record is missing is not judged.
+    Outside the app the parent is not read, so only a top-level `(not main)` session is found there.
     """
-    parent = read_parent_record(record)
+    parent = read_parent_record(record) if is_listed and record is not None else None
 
     if parent is not None:
         return not is_under_another_session(parent)
     else:
-        return is_set_apart and not is_under_another_session(record)
+        return is_set_apart and identity.is_under_another is False
+
+
+def _read_transcript_title(path: Path, session_id: str) -> str:
+    """The title Claude Code last recorded for this session (`/rename`), "" when there is none, it was cleared, or the
+    file cannot be read.
+
+    Claude Code writes the title again with the session's details after each `last-prompt` record (seen 2026-12-23:
+    1,449 title records in a 104 MB transcript, at most 1.3 MB apart), so the read walks back from the end in
+    separate pieces, 1 MB first and 8 MB in all, and a session with no title there reads as untitled. A record from
+    another session, as a fork copies, does not count.
+    """
+    try:
+        return _scan_transcript_title(path, session_id)
+    except OSError:
+        return ""
+
+
+def _scan_transcript_title(path: Path, session_id: str) -> str:
+    """Each piece is read once; the cut line at its start is carried into the next, earlier piece."""
+    end = path.stat().st_size
+    earliest_offset = max(end - _TITLE_TAIL_LIMIT_BYTES, 0)
+    piece_size = _TAIL_START_BYTES
+    carried = b""
+    title: str | None = None
+
+    with path.open("rb") as transcript:
+        while title is None and end > earliest_offset:
+            start = max(end - piece_size, earliest_offset)
+
+            transcript.seek(start)
+            lines = (transcript.read(end - start) + carried).splitlines()
+            carried = lines[0] if start > 0 and lines else b""
+            title = _find_last_title(lines[1:] if start > 0 else lines, session_id)
+            end = start
+            piece_size *= 2
+    return title or ""
+
+
+def _find_last_title(lines: list[bytes], session_id: str) -> str | None:
+    """The last own title in these lines, None when they hold none; lines are picked by a byte marker and judged by
+    their parsed fields, since a message can quote the marker."""
+    candidates = (line for line in reversed(lines) if _TITLE_MARKER in line)
+    records = (record for record in map(_parse_record, candidates) if record is not None)
+    titles = (record.get(_CUSTOM_TITLE_KEY) for record in records if _is_own_title_record(record, session_id))
+
+    return next((title.strip() for title in titles if isinstance(title, str)), None)
+
+
+def _is_own_title_record(record: dict[str, Any], session_id: str) -> bool:
+    """Ids compare in any case, as Claude Code reads them."""
+    recorded = record.get(_RECORD_SESSION_KEY)
+
+    return (
+        record.get(_RECORD_TYPE_KEY) == _TITLE_RECORD_TYPE
+        and isinstance(recorded, str)
+        and recorded.casefold() == session_id.casefold()
+    )
 
 
 def _get_session_folder(hook_input: dict[str, Any]) -> Path:
