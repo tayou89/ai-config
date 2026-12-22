@@ -3654,7 +3654,7 @@ def _is_asked_gh(
     is_local_help = not is_remote(call) and is_gh_help_call(call, trusts_line)
     is_passed = (
         (trusts_line and listens_to_own_repository(call, os.environ))
-        or is_own_pull_request_write(call, os.environ, moves_target, line.changes_gh())
+        or is_own_pull_request_write(call, os.environ, moves_target, line.changes_gh(), line.trusts_literal_text)
         or (_is_passed_gh(words, call.argv[1:]) and all(map(_names_passed_gh_command, read_gh_commands(call))))
         or (rerun is not None and rerun.judgment.allowed)
     )

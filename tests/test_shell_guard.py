@@ -5310,6 +5310,19 @@ class GhCommandClassesTest(unittest.TestCase):
             with self.subTest(command=command):
                 self.assertEqual(self.judge(command), PASS)
 
+    def test_a_literal_comment_passes_after_cd_only_into_an_own_checkout_written_from_the_root(self) -> None:
+        """The two comments that asked after #196 pass in the user's own checkout; a `cd` the parser does not read as
+        the shell does, or into a missing folder or another owner's checkout, asks (review of the code, 2026-12-23)."""
+        own = str(self.fixture.locations["github"])
+        other = str(self.fixture.locations["forked"])
+
+        for command in gh_command_classes.list_literal_text_lines_after_cd(own):
+            with self.subTest(command=command):
+                self.assertEqual(self.judge(command), PASS)
+        for command in gh_command_classes.list_literal_text_cd_lines_that_ask(own, other):
+            with self.subTest(command=command):
+                self.assertEqual(self.judge(command), ASK)
+
     def test_an_alias_that_names_another_owners_repository_asks(self) -> None:
         self.assertEqual(self.judge("gh ready-else 5"), ASK)
         self.assertEqual(self.judge("gh pr ready 5"), PASS)
@@ -5339,6 +5352,8 @@ class GhCommandClassesTest(unittest.TestCase):
             ("gh pr ready 5 -R someone/else", tests.OUTSIDE.value),
             ("gh pr update-branch 5 --rebase -R someone/else", f"{hard} · {tests.OUTSIDE.value}"),
             ('gh pr close 5 -c "$(env)"', tests.UNJUDGED.value),
+            ("gh pr comment 5 --delete-last --yes -b \"$(cat <<'EOF'\nfix\nEOF\n)\"", hard),
+            ("./cat; gh pr comment 5 -b \"$(cat <<'EOF'\nfix\nEOF\n)\"", tests.UNJUDGED.value),
         ]
 
         for command, names in cases:

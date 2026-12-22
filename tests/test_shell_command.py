@@ -94,6 +94,52 @@ TOOL_RUN_SECONDS = 10
 DATE_FLAG_SAMPLES = ("", "-", "_", "0")
 SEQUENCE_SAMPLES = ("seq 5", "seq -w 1 99999 999999", "seq -5 2 5", "seq 999990 999999")
 PRINT_SAMPLES = ("printf '%d\\n' 5", "printf -- '%d' 5", "printf '%s' 5", "echo 5", "echo 5 6")
+LITERAL_TEXT_LINE = "gh pr comment 5 -b \"$(cat <<'EOF'\n{body}\nEOF\n)\""
+LITERAL_TEXT_PRINT = "printf '%s' \"$(cat <<'EOF'\n{body}\nEOF\n)\""
+LITERAL_TEXT_PLACE = 5
+RELATIVE_SEARCH_PATH = "bin:/usr/bin:/bin"
+SYSTEM_SEARCH_PATH = "/usr/bin:/bin"
+LITERAL_TEXT_SHELLS = (("/bin/bash", "-c"), ("/bin/zsh", "-fc"), ("/bin/sh", "-c"))
+LITERAL_TEXT_DELIMITER_LINE = 'gh pr comment 5 -b "$(cat <<{delimiter}\nfix\nEOF\n)"'
+LITERAL_TEXT_DELIMITER_PRINT = "printf '%s' \"$(cat <<{delimiter}\nfix\nEOF\n)\""
+LITERAL_TEXT_DELIMITER_BODY = "fix"
+# Delimiters every shell reads as `EOF` without expanding the text, and ones bash 3.2 and zsh read apart or expand
+# (review of the code, 2026-12-23).
+LITERAL_TEXT_DELIMITERS = {
+    "'EOF'": True,
+    '"EOF"': True,
+    "\\EOF": True,
+    "E'O'F": True,
+    "EOF": False,
+    "$'EOF'": False,
+    '$"EOF"': False,
+    "$'\\u0045OF'": False,
+}
+# Texts a quoted here-document may hold, and whether the parser takes the substitution for the line's own text: bash
+# 3.2 reads a quote, backtick, backslash, `$`, an unbalanced parenthesis, or a parenthesis after a `#` it reads as a
+# comment as code while it looks for the end of `$(…)` (reviews of the plan and the code, 2026-12-23).
+LITERAL_TEXT_SAMPLES = {
+    "fix the tests": True,
+    "검토 반영했습니다.": True,
+    "fix (a) and (b)": True,
+    "fix crash (case 1 in table)": True,
+    "": True,
+    "list:\n- one\n- two; three | four & five < six > seven": True,
+    "#2 done": True,
+    "PR (#31) merged": True,
+    "(a) #1": True,
+    "a #(\nb)": False,
+    "x #1 (a)": False,
+    "a ) b": False,
+    "foo )$(echo injected)": False,
+    "it's": False,
+    "use `x`": False,
+    'say "x"': False,
+    "cost $5": False,
+    "a \\ b": False,
+    "# (a)": False,
+    "(a": False,
+}
 
 SCRIPT_FILES = {
     "known.sh": b"echo safe\n",
@@ -2221,6 +2267,65 @@ class DynamicWordTest(unittest.TestCase):
                 last = expand_shell_command(command, WORK_DIRECTORY, NO_CONFIG_DIRECTORY)[-1]
 
                 self.assertEqual(5 in last.uncounted_words, expected)
+
+
+class LiteralTextTest(unittest.TestCase):
+    """A quoted here-document's text a lone `cat` prints in `$(…)` counts as the line's own only where both shells
+    print it as written (follow-up of 2026-12-22)."""
+
+    def test_the_text_counts_as_the_lines_own_only_where_every_shell_prints_it_as_written(self) -> None:
+        for body, expected in LITERAL_TEXT_SAMPLES.items():
+            with self.subTest(body=body):
+                line = LITERAL_TEXT_LINE.format(body=body)
+                last = expand_shell_command(line, WORK_DIRECTORY, NO_CONFIG_DIRECTORY)[-1]
+                is_literal = LITERAL_TEXT_PLACE in last.literal_words
+
+                self.assertEqual(is_literal, expected)
+                if is_literal:
+                    self.assert_shells_print(LITERAL_TEXT_PRINT.format(body=body), body)
+
+    def test_only_delimiters_every_shell_reads_alike_count(self) -> None:
+        for delimiter, expected in LITERAL_TEXT_DELIMITERS.items():
+            with self.subTest(delimiter=delimiter):
+                line = LITERAL_TEXT_DELIMITER_LINE.format(delimiter=delimiter)
+                last = expand_shell_command(line, WORK_DIRECTORY, NO_CONFIG_DIRECTORY)[-1]
+                is_literal = LITERAL_TEXT_PLACE in last.literal_words
+
+                self.assertEqual(is_literal, expected)
+                if is_literal:
+                    self.assert_shells_print(
+                        LITERAL_TEXT_DELIMITER_PRINT.format(delimiter=delimiter), LITERAL_TEXT_DELIMITER_BODY
+                    )
+
+    def test_a_search_path_with_a_relative_folder_keeps_the_text_unknown(self) -> None:
+        """The shell reads a relative folder of the search path from the folder the line is in, where a file named
+        `cat` may come first (review of the code, 2026-12-23)."""
+        line = LITERAL_TEXT_LINE.format(body="fix")
+
+        for search_path, expected in ((RELATIVE_SEARCH_PATH, False), (SYSTEM_SEARCH_PATH, True)):
+            with self.subTest(search_path=search_path), mock.patch.dict(os.environ, {"PATH": search_path}):
+                last = expand_shell_command(line, WORK_DIRECTORY, NO_CONFIG_DIRECTORY)[-1]
+
+                self.assertEqual(LITERAL_TEXT_PLACE in last.literal_words, expected)
+
+    def assert_shells_print(self, script: str, body: str) -> None:
+        for shell, option in LITERAL_TEXT_SHELLS:
+            with self.subTest(script=script, shell=shell):
+                if os.path.exists(shell):
+                    self.assert_shell_prints(shell, option, script, body)
+                else:
+                    self.skipTest(f"this computer has no {shell}")
+
+    def assert_shell_prints(self, shell: str, option: str, script: str, body: str) -> None:
+        result = subprocess.run(
+            [shell, option, script],
+            capture_output=True,
+            text=True,
+            timeout=TOOL_RUN_SECONDS,
+            check=False,
+        )
+
+        self.assertEqual((result.returncode, result.stdout, result.stderr), (0, body, ""))
 
 
 class GitOptionTest(unittest.TestCase):

@@ -3079,6 +3079,22 @@ class ReplayFixReviewTest(GuardTestCase):
             checkout,
         )
 
+    def test_a_literal_comment_passes_after_cd_only_into_an_own_checkout_written_from_the_root(self) -> None:
+        """The same lines as in the shell guard's test (review of the code, 2026-12-23)."""
+        checkout = self.make_own_checkout()
+        other = self.make_own_checkout("elsewhere", "https://github.com/someone/r.git")
+
+        self.check_commands(
+            [
+                *[(line, PASS) for line in gh_command_classes.list_literal_text_lines_after_cd(str(checkout))],
+                *[
+                    (line, ASK)
+                    for line in gh_command_classes.list_literal_text_cd_lines_that_ask(str(checkout), str(other))
+                ],
+            ],
+            checkout,
+        )
+
     def test_a_fork_or_a_default_another_owner_holds_asks(self) -> None:
         """gh may pick a fork's parent, or the repository `gh repo set-default` recorded, so a remote or a recorded
         default of another owner makes a write that names no repository ask (review of the code, 2026-12-22)."""
