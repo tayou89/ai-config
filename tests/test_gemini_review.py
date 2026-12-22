@@ -14,6 +14,7 @@ import signal
 import subprocess
 import sys
 import tempfile
+import threading
 import unittest
 from collections.abc import Callable
 from contextlib import redirect_stderr, redirect_stdout
@@ -40,6 +41,7 @@ FAKE_PID = 4242
 MISSING_FOLDER = "/nonexistent-outside-review-test-folder"
 INSTALL_SCRIPT = ROOT / "scripts" / "install.py"
 INSTALL_MODULE = "install_for_review_test"
+SHARED_DROP_FOLDER = "/tmp"
 
 
 def result_line(status: object, response: object, denied: list[object] | None = None) -> str:
@@ -80,11 +82,38 @@ def load_install() -> Any:
         raise ImportError(f"cannot load {INSTALL_SCRIPT}")
 
 
-def deny_without_stores(folders: list[Path]) -> list[str]:
+def deny_without_stores(folders: list[Path], used: list[str] | None = None) -> list[str]:
     with mock.patch.object(gemini, "list_credential_stores", return_value=()), mock.patch.multiple(
         gemini, EXTRA_DENIED=(), PERSONAL_FOLDERS=(), CLAUDE_HOME=MISSING_FOLDER
     ):
-        return gemini.list_denied_paths(folders)
+        return gemini.list_denied_paths(folders, used)
+
+
+def held_scan(release: threading.Event) -> Callable[[list[Path], list[str] | None, Any], list[str]]:
+    """A scan that names its first folder and then waits, as one held by a file that never answers."""
+
+    def hold(folders: list[Path], used: list[str] | None, progress: Any) -> list[str]:
+        progress.folder = str(folders[0])
+        release.wait(30)
+        return []
+
+    return hold
+
+
+def commit_all(folder: Path) -> None:
+    subprocess.run(["git", "-C", str(folder), "add", "-A"], check=True)
+    subprocess.run(
+        ["git", "-C", str(folder), "-c", "user.name=t", "-c", "user.email=t@t", "commit", "-qm", "y"],
+        check=True,
+    )
+
+
+def deny_beside_store(store: Path, folders: list[Path], used: list[str] | None = None) -> list[str]:
+    """The refusals with one folder refused whole, as the conversation records are, and no other store."""
+    with mock.patch.object(gemini, "list_credential_stores", return_value=()), mock.patch.multiple(
+        gemini, EXTRA_DENIED=(str(store),), PERSONAL_FOLDERS=(), CLAUDE_HOME=MISSING_FOLDER
+    ):
+        return gemini.list_denied_paths(folders, used)
 
 
 class LimitsTest(unittest.TestCase):
@@ -832,6 +861,420 @@ class UnreadableFileTest(unittest.TestCase):
             self.assertRaises(ValueError, gemini._is_secret_file, str(self.base / "app.json"))
 
 
+@unittest.skipIf(sys.platform == "win32" or os.getuid() == 0, "needs system folders the user does not own")
+class ScanScopeTest(unittest.TestCase):
+    """A named file's folder is scanned only when it can hold the user's own files, and the scan has a time limit
+    (2026-12-22: a brief naming the null device held a review slot for over an hour)."""
+
+    def setUp(self) -> None:
+        folder = tempfile.TemporaryDirectory()
+
+        self.addCleanup(folder.cleanup)
+        self.base = Path(folder.name).resolve()
+
+    def test_a_named_device_is_refused_alone_and_its_system_folder_is_not_scanned(self) -> None:
+        device = os.devnull
+        text = f"Run it with its input from {device}."
+
+        with mock.patch.object(gemini, "_find_secret_files", wraps=gemini._find_secret_files) as scan:
+            folders = gemini.list_brief_folders(text)
+            denied = deny_without_stores([self.base], [str(self.base), *gemini.list_brief_paths(text)])
+        scanned = [call.args[0] for call in scan.call_args_list]
+
+        self.assertEqual(folders, [])
+        self.assertIn(device, denied)
+        self.assertEqual(scanned, [self.base])
+
+    def test_a_named_system_program_is_checked_alone_and_stays_readable(self) -> None:
+        program = shutil.which("env") or ""
+        text = f"It runs {program} first."
+
+        with mock.patch.object(gemini, "_find_secret_files", wraps=gemini._find_secret_files) as scan:
+            folders = gemini.list_brief_folders(text)
+            denied = deny_without_stores([self.base], [str(self.base), program])
+        scanned = [call.args[0] for call in scan.call_args_list]
+
+        self.assertTrue(os.path.isabs(program))
+        self.assertEqual(folders, [])
+        self.assertNotIn(program, denied)
+        self.assertEqual(scanned, [self.base])
+
+    def test_a_named_file_in_the_users_folder_still_scans_the_files_beside_it(self) -> None:
+        work = self.base / "work"
+        read_only = self.base / "kept"
+
+        for folder in (work, read_only):
+            folder.mkdir()
+            (folder / "notes.md").write_text("x", encoding="utf-8")
+            (folder / ENV_NAME).write_text(SECRET_LINE, encoding="utf-8")
+        read_only.chmod(0o555)
+        self.addCleanup(read_only.chmod, 0o755)
+        text = f"Read {work}/notes.md and {read_only}/notes.md."
+        folders = gemini.list_brief_folders(text)
+        denied = deny_without_stores(folders, gemini.list_brief_paths(text))
+
+        self.assertEqual(folders, [work, read_only])
+        self.assertIn(str(work / ENV_NAME), denied)
+        self.assertIn(str(read_only / ENV_NAME), denied)
+
+    def test_system_and_shared_folders_are_not_the_users_and_the_users_own_folders_are(self) -> None:
+        shared = self.base / "shared"
+
+        shared.mkdir()
+        self.assertFalse(gemini._is_user_folder(os.path.dirname(os.devnull)))
+        self.assertFalse(gemini._is_user_folder(SHARED_DROP_FOLDER))
+        self.assertFalse(gemini._is_user_folder(str(self.base / "missing")))
+        self.assertTrue(gemini._is_user_folder(str(self.base)))
+        with mock.patch.object(os, "getuid", return_value=os.getuid() + 1):
+            self.assertTrue(gemini._is_user_folder(str(shared)))
+            shared.chmod(0o1777)
+            self.assertFalse(gemini._is_user_folder(str(shared)))
+
+    def test_a_system_folder_named_whole_or_cut_off_is_not_scanned(self) -> None:
+        devices = os.path.dirname(os.devnull)
+
+        self.assertEqual(gemini.list_brief_folders(f"The {devices} folder holds them."), [])
+        self.assertEqual(gemini.list_cut_path_folders(f"Read {devices}/<device> first."), [])
+
+    def test_a_named_file_the_folder_scans_miss_is_checked_alone(self) -> None:
+        closed = self.base / "closed"
+        tools = self.base / ".venv"
+
+        for folder in (closed, tools):
+            folder.mkdir()
+            (folder / ENV_NAME).write_text(SECRET_LINE, encoding="utf-8")
+        (closed / "open").mkdir()
+        (closed / "open" / ENV_NAME).write_text(SECRET_LINE, encoding="utf-8")
+        closed.chmod(0o311)
+        self.addCleanup(closed.chmod, 0o755)
+        named = [str(closed / ENV_NAME), str(tools / ENV_NAME), str(closed / "open" / ENV_NAME)]
+        denied = deny_without_stores([closed, self.base], named)
+
+        for path in named:
+            with self.subTest(path=path):
+                self.assertIn(path, denied)
+
+    def test_a_scan_past_its_time_limit_stops_the_start_and_names_the_folder(self) -> None:
+        release = threading.Event()
+        hold = held_scan(release)
+
+        self.addCleanup(release.set)
+        with mock.patch.object(gemini, "SCAN_TIMEOUT_SECONDS", 0.2), mock.patch.object(
+            gemini, "_list_denied_paths", side_effect=hold
+        ), self.assertRaises(gemini.GeminiRefusal) as refusal:
+            deny_without_stores([self.base], [str(self.base)])
+
+        self.assertIn(f"checking {self.base} for secrets took longer than", str(refusal.exception))
+
+    def test_a_scan_failure_reaches_the_caller_and_an_unexpected_one_refuses(self) -> None:
+        cases: list[tuple[BaseException, type[BaseException]]] = [
+            (PermissionError(13, "denied", str(self.base)), PermissionError),
+            (TypeError("a bug"), gemini.GeminiRefusal),
+        ]
+
+        for error, expected in cases:
+            with self.subTest(error=type(error).__name__), mock.patch.object(
+                gemini, "_find_secret_files", side_effect=error
+            ), mock.patch.object(threading, "excepthook"), self.assertRaises(expected):
+                deny_without_stores([self.base], [str(self.base)])
+
+
+class RefusedLinkTest(unittest.TestCase):
+    """Antigravity refuses a read whose written or resolved path a rule matches, so a link into what is refused, to
+    nothing yet, or to a folder no named path passes through is refused as written with what it leads to, and an open
+    link's folder is scanned where it lies (review of #200's code and a run of Antigravity, 2026-12-23)."""
+
+    def setUp(self) -> None:
+        folder = tempfile.TemporaryDirectory()
+
+        self.addCleanup(folder.cleanup)
+        self.base = Path(folder.name).resolve()
+        self.store = self.base / "records"
+        self.review = self.base / "review"
+        self.outside = self.base / "outside"
+        (self.store / "sessions").mkdir(parents=True)
+        (self.store / "sessions" / "a.jsonl").write_text("talk", encoding="utf-8")
+        for folder_path in (self.review / "inner", self.outside):
+            folder_path.mkdir(parents=True)
+            (folder_path / ENV_NAME).write_text(SECRET_LINE, encoding="utf-8")
+
+    def test_links_into_a_refused_folder_or_to_unnamed_folders_are_refused_as_written(self) -> None:
+        links = {
+            "to-records": self.store,
+            "to-session": self.store / "sessions" / "a.jsonl",
+            "to-outside": self.outside,
+            "to-inner": self.review / "inner",
+            "up": self.base,
+        }
+
+        for name, target in links.items():
+            (self.review / name).symlink_to(target)
+        denied = deny_beside_store(self.store, [self.review], [str(self.review)])
+
+        for name in links:
+            with self.subTest(link=name):
+                self.assertIn(str(self.review / name), denied)
+        self.assertIn(str(self.outside), denied)
+        self.assertNotIn(str(self.review / "inner"), denied)
+        self.assertNotIn(str(self.base), denied)
+        gemini.build_settings(denied, [self.review])
+
+    def test_the_folder_an_unnamed_link_leads_to_is_refused_whole_unless_the_review_reads_in_it(self) -> None:
+        chained = self.base / "chained"
+
+        chained.mkdir()
+        (chained / "deeper").symlink_to(self.outside)
+        (self.review / "chain").symlink_to(chained)
+        (self.review / "up").symlink_to(self.base)
+        (self.review / "near").symlink_to(self.review / "inner")
+        denied = deny_beside_store(self.store, [self.review], [str(self.review)])
+
+        self.assertIn(str(chained), denied)
+        self.assertNotIn(str(self.base), denied)
+        self.assertNotIn(str(self.review / "inner"), denied)
+        for name in ("chain", "up", "near"):
+            with self.subTest(link=name):
+                self.assertIn(str(self.review / name), denied)
+
+    def test_a_link_to_a_plain_file_elsewhere_is_judged_by_what_it_leads_to_and_a_dangling_one_is_refused(self) -> None:
+        (self.outside / "notes.md").write_text("x", encoding="utf-8")
+        (self.review / "notes.md").symlink_to(self.outside / "notes.md")
+        (self.review / "settings").symlink_to(self.outside / ENV_NAME)
+        (self.review / "gone").symlink_to(self.base / "later")
+        denied = deny_beside_store(self.store, [self.review], [str(self.review)])
+
+        self.assertNotIn(str(self.review / "notes.md"), denied)
+        self.assertIn(str(self.review / "gone"), denied)
+        self.assertIn(str(self.base / "later"), denied)
+        self.assertIn(str(self.review / "settings"), denied)
+        self.assertIn(str(self.outside / ENV_NAME), denied)
+
+    def test_links_git_lists_tracked_or_not_are_refused_as_written(self) -> None:
+        make_repository(self.review)
+        (self.outside / "config.json").write_text(json.dumps({"api_key": FAKE}), encoding="utf-8")
+        (self.review / "tracked").symlink_to(self.store / "sessions")
+        (self.review / "notes.txt").symlink_to(self.outside / "config.json")
+        subprocess.run(["git", "-C", str(self.review), "add", "tracked", "notes.txt"], check=True)
+        commit_all(self.review)
+        (self.review / "untracked").symlink_to(self.outside)
+        (self.review / "deep").mkdir()
+        (self.review / "deep" / "git-folder").symlink_to(self.review / ".git")
+        denied = deny_beside_store(self.store, [self.review], [str(self.review)])
+
+        for name in ("tracked", "untracked", "deep/git-folder", "notes.txt"):
+            with self.subTest(link=name):
+                self.assertIn(str(self.review / name), denied)
+
+    def test_a_nested_repositorys_git_folder_is_refused_whole_inside_a_repository_or_not(self) -> None:
+        plain = self.base / "plain"
+        nested = [self.review / "vendor" / "lib", plain / "tool"]
+
+        make_repository(self.review)
+        for folder in nested:
+            folder.mkdir(parents=True)
+            make_repository(folder)
+        denied = deny_beside_store(self.store, [self.review, plain], [str(self.review), str(plain)])
+
+        for folder in nested:
+            with self.subTest(folder=folder.name):
+                self.assertIn(str(folder / ".git"), denied)
+
+    def test_a_changed_file_in_a_named_subfolder_of_a_repository_is_read_for_secrets(self) -> None:
+        settings = self.review / "sub" / "config.json"
+
+        settings.parent.mkdir()
+        settings.write_text("{}", encoding="utf-8")
+        make_repository(self.review)
+        commit_all(self.review)
+        settings.write_text(json.dumps({"api_key": FAKE}), encoding="utf-8")
+        denied = deny_beside_store(self.store, [settings.parent], [str(settings.parent)])
+
+        self.assertIn(str(settings), denied)
+
+    def test_a_folder_link_a_named_path_passes_through_stays_open_and_is_scanned_where_it_leads(self) -> None:
+        (self.review / "inner" / "notes.md").write_text("x", encoding="utf-8")
+        (self.review / "to-inner").symlink_to(self.review / "inner")
+        named = str(self.review / "to-inner" / "notes.md")
+        denied = deny_beside_store(self.store, [self.review], [str(self.review), named])
+
+        self.assertNotIn(str(self.review / "to-inner"), denied)
+        self.assertNotIn(named, denied)
+        self.assertIn(str(self.review / "inner" / ENV_NAME), denied)
+
+    def test_a_link_named_under_another_name_or_whole_stays_open_and_its_folder_is_scanned(self) -> None:
+        alias = self.base / "alias"
+
+        (self.outside / "notes.md").write_text("x", encoding="utf-8")
+        (self.review / "to-outside").symlink_to(self.outside)
+        alias.symlink_to(self.review)
+        cases = {"another name": str(alias / "to-outside" / "notes.md"), "whole": str(self.review / "to-outside")}
+
+        for case, named in cases.items():
+            with self.subTest(case=case):
+                denied = deny_beside_store(self.store, [self.review], [str(self.review), named])
+
+                self.assertNotIn(str(self.review / "to-outside"), denied)
+                self.assertIn(str(self.outside / ENV_NAME), denied)
+
+    def test_a_link_inside_a_linked_root_is_refused_by_both_names(self) -> None:
+        linked = self.base / "linked"
+
+        linked.symlink_to(self.review)
+        (self.review / "to-records").symlink_to(self.store)
+        denied = deny_beside_store(self.store, [linked], [str(linked)])
+
+        self.assertIn(str(linked / "to-records"), denied)
+        self.assertIn(str(self.review / "to-records"), denied)
+
+    def test_a_linked_folder_in_the_claude_configuration_is_refused_unless_named(self) -> None:
+        claude = self.base / ".claude"
+        skill = claude / "skills" / "browser"
+
+        (claude / "skills").mkdir(parents=True)
+        (self.outside / "notes.md").write_text("x", encoding="utf-8")
+        skill.symlink_to(self.outside)
+        with mock.patch.object(gemini, "list_credential_stores", return_value=()), mock.patch.multiple(
+            gemini, EXTRA_DENIED=(), PERSONAL_FOLDERS=(), CLAUDE_HOME=str(claude)
+        ):
+            unnamed = gemini.list_denied_paths([self.review], [str(self.review)])
+            named = gemini.list_denied_paths([self.review], [str(self.review), str(skill / "notes.md")])
+
+        self.assertIn(str(skill), unnamed)
+        self.assertNotIn(str(skill), named)
+        self.assertIn(str(self.outside / ENV_NAME), named)
+
+    def test_a_linked_installed_entry_of_the_claude_folder_stays_open_and_is_scanned_where_it_leads(self) -> None:
+        claude = self.base / ".claude"
+        skills = claude / "skills"
+        real = self.outside / "skills"
+
+        claude.mkdir()
+        real.mkdir()
+        (real / ENV_NAME).write_text(SECRET_LINE, encoding="utf-8")
+        skills.symlink_to(real)
+        (self.review / "old").symlink_to(self.outside)
+        with mock.patch.object(gemini, "list_credential_stores", return_value=()), mock.patch.multiple(
+            gemini, EXTRA_DENIED=(), PERSONAL_FOLDERS=(), CLAUDE_HOME=str(claude)
+        ):
+            denied = gemini.list_denied_paths([self.review], [str(self.review)])
+
+        self.assertNotIn(str(skills), denied)
+        self.assertNotIn(str(self.outside), denied)
+        self.assertIn(str(self.review / "old"), denied)
+        self.assertIn(str(real / ENV_NAME), denied)
+
+    def test_a_linked_installed_file_keeps_where_it_leads_from_a_refusal_whole(self) -> None:
+        claude = self.base / ".claude"
+        dotfiles = self.base / "dotfiles"
+
+        claude.mkdir()
+        dotfiles.mkdir()
+        (dotfiles / "CLAUDE.md").write_text("x", encoding="utf-8")
+        (claude / "CLAUDE.md").symlink_to(dotfiles / "CLAUDE.md")
+        (self.review / "old").symlink_to(dotfiles)
+        with mock.patch.object(gemini, "list_credential_stores", return_value=()), mock.patch.multiple(
+            gemini, EXTRA_DENIED=(), PERSONAL_FOLDERS=(), CLAUDE_HOME=str(claude)
+        ):
+            denied = gemini.list_denied_paths([self.review], [str(self.review)])
+
+        self.assertIn(str(self.review / "old"), denied)
+        self.assertNotIn(str(dotfiles), denied)
+
+    def test_a_named_path_behind_a_link_into_a_skipped_folder_is_scanned_where_it_lies(self) -> None:
+        package = self.review / "node_modules" / "pkg"
+
+        package.mkdir(parents=True)
+        (package / ENV_NAME).write_text(SECRET_LINE, encoding="utf-8")
+        (self.review / "to-package").symlink_to(package)
+        named = str(self.review / "to-package" / ENV_NAME)
+        denied = deny_beside_store(self.store, [self.review], [str(self.review), named])
+
+        self.assertIn(str(package / ENV_NAME), denied)
+
+    def test_a_link_to_nothing_yet_inside_an_open_links_folder_is_refused_where_it_leads(self) -> None:
+        (self.outside / "notes.md").write_text("x", encoding="utf-8")
+        (self.outside / "gone").symlink_to(self.outside / "not-yet")
+        (self.review / "to-outside").symlink_to(self.outside)
+        named = str(self.review / "to-outside" / "notes.md")
+        denied = deny_beside_store(self.store, [self.review], [str(self.review), named])
+
+        self.assertIn(str(self.outside / "not-yet"), denied)
+        self.assertNotIn(str(self.outside), denied)
+
+    def test_an_open_link_above_the_review_is_not_scanned_whole(self) -> None:
+        real = self.base / "real"
+        linked = self.base / "linked"
+        project = real / "project"
+
+        project.mkdir(parents=True)
+        (real / "beside").mkdir()
+        (real / "beside" / ENV_NAME).write_text(SECRET_LINE, encoding="utf-8")
+        linked.symlink_to(real)
+        (project / "volume").symlink_to(real)
+        with mock.patch.object(gemini, "_scan_folder", wraps=gemini._scan_folder) as scan:
+            deny_beside_store(self.store, [linked / "project"], [str(linked / "project")])
+
+        self.assertNotIn(str(real), [str(call.args[0]) for call in scan.call_args_list])
+
+    def test_a_folder_outside_git_asks_git_once(self) -> None:
+        with mock.patch.object(gemini, "_read_git_names", return_value=None) as read:
+            gemini._list_candidate_files(self.outside, [])
+
+        self.assertEqual(read.call_count, 1)
+
+    def test_an_unread_target_with_unpaired_parentheses_is_refused_through_a_paired_folder_or_left(self) -> None:
+        draft = self.base / "draft)1" / "notes"
+
+        draft.mkdir(parents=True)
+        (self.review / "old").symlink_to(draft)
+        denied = deny_beside_store(self.store, [self.review], [str(self.review)])
+
+        self.assertIn(str(self.review / "old"), denied)
+        self.assertFalse(any("draft)1" in path for path in denied if path != str(self.review / "old")))
+        gemini.build_settings(denied, [self.review])
+
+    def test_a_named_dangling_link_outside_the_scans_is_refused(self) -> None:
+        later = self.base / "elsewhere" / "later.md"
+
+        later.parent.mkdir()
+        later.symlink_to(self.base / "not-yet")
+        denied = deny_beside_store(self.store, [self.review], [str(self.review), str(later)])
+
+        self.assertIn(str(later), denied)
+
+    def test_a_committed_nested_repository_is_walked_and_its_git_folder_refused(self) -> None:
+        library = self.review / "vendor" / "lib"
+
+        make_repository(self.review)
+        library.mkdir(parents=True)
+        make_repository(library)
+        (library / "README.md").write_text("x", encoding="utf-8")
+        commit_all(library)
+        commit_all(self.review)
+        (library / ENV_NAME).write_text(SECRET_LINE, encoding="utf-8")
+        denied = deny_beside_store(self.store, [self.review], [str(self.review)])
+
+        self.assertIn(str(library / ".git"), denied)
+        self.assertIn(str(library / ENV_NAME), denied)
+
+    def test_a_git_list_that_fails_after_the_first_walks_the_folder(self) -> None:
+        settings = self.review / "config.json"
+
+        settings.write_text("{}", encoding="utf-8")
+        make_repository(self.review)
+        commit_all(self.review)
+        settings.write_text(json.dumps({"api_key": FAKE}), encoding="utf-8")
+        real_read = gemini._read_git_names
+
+        def fail_diff(folder: Path, arguments: list[str]) -> list[str] | None:
+            return None if arguments[0] == "diff" else real_read(folder, arguments)
+
+        with mock.patch.object(gemini, "_read_git_names", side_effect=fail_diff):
+            denied = deny_beside_store(self.store, [self.review], [str(self.review)])
+
+        self.assertIn(str(settings), denied)
+
+
 class SlotTest(unittest.TestCase):
     def setUp(self) -> None:
         folder = tempfile.TemporaryDirectory()
@@ -1236,6 +1679,20 @@ class GeminiRunTest(unittest.TestCase):
                 self.assertEqual(returncode, runner.REFUSED_EXIT)
                 self.assertIn("Gemini did not start", errors)
                 self.assertEqual(sorted(path.name for path in self.notes.iterdir()), [self.brief.name])
+
+    def test_a_scan_past_its_time_limit_writes_nothing_and_frees_the_slot(self) -> None:
+        release = threading.Event()
+
+        self.addCleanup(release.set)
+        with mock.patch.object(gemini, "SCAN_TIMEOUT_SECONDS", 0.2), mock.patch.object(
+            gemini, "_list_denied_paths", side_effect=held_scan(release)
+        ):
+            returncode, errors = self.run_main()
+
+        self.assertEqual(returncode, runner.REFUSED_EXIT)
+        self.assertIn("for secrets took longer than", errors)
+        self.assertEqual(sorted(path.name for path in self.notes.iterdir()), [self.brief.name])
+        self.assertEqual(gemini.list_running_reviews(self.home), [])
 
     def test_a_start_that_fails_removes_the_files_it_made_and_keeps_others(self) -> None:
         self.agy_error = FileNotFoundError(2, "No such file", gemini.PROGRAM)
