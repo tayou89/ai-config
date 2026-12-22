@@ -146,11 +146,9 @@ from session_lineage import (
     BriefLinks,
     RunningSession,
     SessionRecordError,
-    find_only_session_transcript,
     find_process_session,
     find_running_session,
     has_user_words,
-    is_current_session_top_level,
     list_session_processes,
 )
 from shell_command import (
@@ -839,10 +837,10 @@ def _judge_running_conversation(
 class _TerminalWork:
     """What runs where, read once for the terminals a call would close: those judged, outside the caller's own task
     worktree, the processes in each terminal, the Claude Code sessions among them, and the processes that do not count,
-    those of the finished task tabs below the caller. Closing a terminal ends only the processes under its shell, since Orca's
-    terminal host lists the shell's descendants from the process table, signals them, and then kills the shell (orcad
-    0.1.0 `tl`, `Pu`, and `ai`, read 2026-12-14), and the hangup of its closed pty reaches only programs attached to
-    that terminal, so a program another terminal or no terminal runs in its folder keeps running and does not count
+    those of the finished task tabs below the caller. Closing a terminal ends only the processes under its shell, since
+    Orca's terminal host lists the shell's descendants from the process table, signals them, and then kills the shell
+    (orcad 0.1.0 `tl`, `Pu`, and `ai`, read 2026-12-14), and the hangup of its closed pty reaches only programs attached
+    to that terminal, so a program another terminal or no terminal runs in its folder keeps running and does not count
     (2026-12-14: closing tabs whose session had ended asked twice, and each dialog stopped a master for two hours,
     because the folder's dev server and four other sessions worked in that folder)."""
 
@@ -857,7 +855,8 @@ class _TerminalWork:
         """A terminal on another computer, one in no known folder, and one Orca holds a process for while no process
         but a resident helper holds its handle, as when Orca gave the terminal a new handle or macOS hides its shell's,
         cannot be seen, so they count as busy. A shell above a finished task tab's session rests only when everything
-        under it rests, so a program such as an editor or a runner that started that session still counts (review, 2026-12-21)."""
+        under it rests, so a program such as an editor or a runner that started that session still counts (review,
+        2026-12-21)."""
         inside = self.in_terminals.get(terminal.handle, set())
         is_hidden = terminal.is_connected and not self.processes.has_non_helper(inside)
         is_unseen = terminal.is_remote or terminal.folder is None or is_hidden
@@ -914,25 +913,20 @@ def _find_terminal_sessions(pids: set[int]) -> dict[int, RunningSession]:
 
 @dataclass(frozen=True)
 class _Callers:
-    """The ids the calling session goes by, and the session, whose place in its chain of starters is read only when a
-    tab below one it started needs it, since that reads every desktop-app record."""
+    """The ids the calling session goes by, and the session itself."""
 
     ids: set[str]
     current: SessionIdentity
 
-    @functools.cached_property
-    def is_top(self) -> bool:
-        return _is_top_caller(self.current)
 
-
-def _is_top_caller(current: SessionIdentity) -> bool:
+def _is_top_caller(current: SessionIdentity, links: BriefLinks) -> bool:
     """Only the session at the top of a chain, the one no recorded starter is above, such as a project master or a
     main session, closes the finished tabs below the tabs it started (master's reading of the user's words, 2026-12-22
     01:39: "그리고 또갈래의 경우 마스터가 상위 세션인대 닫아도 되는거 안니가?"); one whose standing cannot be read is
     not."""
     try:
-        transcript = find_only_session_transcript(current.cli_session) if current.cli_session else None
-        is_top = is_current_session_top_level(current.cli_session, transcript)
+        transcript = links.find_transcript(current.cli_session) if current.cli_session else None
+        is_top = links.is_top_level(current.cli_session, transcript)
     except (OSError, SessionRecordError):
         return False
     else:
@@ -992,7 +986,12 @@ def _is_closable_descendant(session: RunningSession, callers: _Callers, links: B
     transcript = links.find_transcript(session.session_id)
     chain = links.find_chain(session.session_id, callers.ids)
     is_own_task = chain == []
-    is_task_below = chain is not None and len(chain) > 0 and callers.is_top and all(map(links.is_closed, chain))
+    is_task_below = (
+        chain is not None
+        and len(chain) > 0
+        and _is_top_caller(callers.current, links)
+        and all(map(links.is_closed, chain))
+    )
 
     return (is_own_task or is_task_below) and transcript is not None and not has_user_words(transcript)
 

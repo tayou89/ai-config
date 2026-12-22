@@ -10,7 +10,6 @@ it holds uncommitted changes.
 from __future__ import annotations
 
 import functools
-import itertools
 import json
 import os
 import shlex
@@ -657,10 +656,10 @@ class OwnerGuardTest(unittest.TestCase):
         known = {session.cli: session for session in (OWNER, OTHER, THIRD, FOURTH)}
         app_ids = {session.cli: session.app for session in known.values()}
 
-        for session, starter in itertools.pairwise(sessions):
+        for session, starter in zip(sessions, sessions[1:]):
             write_transcript(self.world.config_directory, session, brief_entry(STARTER_LINE.format(session=starter)))
         write_transcript(self.world.config_directory, sessions[-1], brief_entry(""))
-        for index, (name, starter) in enumerate(itertools.pairwise(sessions)):
+        for index, (name, starter) in enumerate(zip(sessions, sessions[1:])):
             if name in known:
                 parent = {"sessionId": app_ids.get(starter, starter)}
 
@@ -684,7 +683,8 @@ class OwnerGuardTest(unittest.TestCase):
         session under another one, also when resumed outside the app, and one whose brief cannot be read."""
         resumed_app = Session(None, FOURTH.cli, "")
         owner_record = self.world.home / RECORDS_PATH / "group" / "folder" / f"{OWNER.app}.json"
-        unreadable = json.dumps({"type": "user", "message": {"role": "user", "content": "x" * PAST_HEAD_READ_LENGTH}}) + "\n"
+        long_prompt = {"type": "user", "message": {"role": "user", "content": "x" * PAST_HEAD_READ_LENGTH}}
+        unreadable = json.dumps(long_prompt) + "\n"
 
         for chain in [(OWNER.cli, OTHER.cli, TERMINAL.cli), (OWNER.cli, OTHER.cli, THIRD.cli, TERMINAL.cli)]:
             with self.subTest(depth=len(chain) - 1):

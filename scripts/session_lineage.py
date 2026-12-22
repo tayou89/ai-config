@@ -279,6 +279,28 @@ class BriefLinks:
         CommandError when a running session or the processes cannot be read, and SessionRecordError for a record."""
         return _remember(self._closed, session_id, self._read_closed)
 
+    def is_top_level(self, cli_session: str | None, transcript_path: str | None) -> bool:
+        """Whether no recorded starter is above the session this process runs in, as for a project master or a main
+        session: its desktop-app records, found by the app's id and by its Claude Code id, as for an app session
+        resumed in a terminal, decide when there is one, and each must put it under no session; otherwise its
+        transcript's first prompt names no starter or marks it started to lead on its own. A desktop session whose
+        record cannot be found, and a transcript that cannot be read up to its first prompt, count as under another
+        session, so a close asks rather than passes. The records are the ones this judgment reads anyway (master's
+        check, 2026-12-22: reading them again made a two-level decision take 0.65 s). Raises SessionRecordError when a
+        desktop-app record or a folder of them cannot be read, or several name the session (review, 2026-12-22)."""
+        host_session = _get_host_session()
+        records = self._list_app_records() if host_session or cli_session else []
+        host_record = _find_app_record(host_session, records) if host_session else None
+        cli_record = _find_app_record(cli_session, records) if cli_session else None
+        found = [record for record in (host_record, cli_record) if record is not None]
+
+        if host_session and host_record is None:
+            return False
+        elif found:
+            return not any(is_under_another_session(record) for record in found)
+        else:
+            return _is_top_level_brief(transcript_path)
+
     def _read_mark(self, session_id: str) -> BriefMark | None:
         return _remember(self._marks, session_id, lambda name: read_brief_mark(self.find_transcript(name)))
 
@@ -323,28 +345,6 @@ def _remember(cache: dict[str, _Value], session_id: str, read: Callable[[str], _
     if key not in cache:
         cache[key] = read(session_id)
     return cache[key]
-
-
-def is_current_session_top_level(cli_session: str | None, transcript_path: str | None) -> bool:
-    """Whether no recorded starter is above the session this process runs in, as for a project master or a main
-    session: its desktop-app records, found by the app's id and by its Claude Code id, as for an app session resumed in
-    a terminal, decide when there is one, and each must put it under no session; otherwise its transcript's first
-    prompt names no starter or marks it started to lead on its own. A desktop session whose record cannot be found,
-    and a transcript that cannot be read up to its first prompt, count as under another session, so a close asks
-    rather than passes. Raises SessionRecordError when a desktop-app record or a folder of them cannot be read, or
-    several name the session (review, 2026-12-22)."""
-    host_session = _get_host_session()
-    records = _read_app_records() if host_session or cli_session else []
-    host_record = _find_app_record(host_session, records) if host_session else None
-    cli_record = _find_app_record(cli_session, records) if cli_session else None
-    found = [record for record in (host_record, cli_record) if record is not None]
-
-    if host_session and host_record is None:
-        return False
-    elif found:
-        return not any(is_under_another_session(record) for record in found)
-    else:
-        return _is_top_level_brief(transcript_path)
 
 
 def _is_top_level_brief(transcript_path: str | None) -> bool:
