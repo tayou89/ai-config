@@ -658,6 +658,7 @@ class OwnerGuardTest(unittest.TestCase):
             ([queued_notice], PASS),
             ([queued_notice, make_teammate_entry()], PASS),
             ([queued_notice, make_queued_entry(notice)], PASS),
+            ([queued_notice, make_queued_entry(f"{notice}\n/rename 작업 이름")], PASS),
             ([queued_notice, make_typed_entry("응 그렇게 해줘")], ASK),
             ([queued_notice, make_queued_entry("메모리별로 몇 개까지 돌릴 수 있는지도 알려줘")], ASK),
         ]

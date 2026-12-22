@@ -112,6 +112,8 @@ _PROMPT_KEY = "prompt"
 _QUEUED_COMMAND_TYPE = "queued_command"
 _COMMAND_MODE_KEY = "commandMode"
 _PROMPT_MODE = "prompt"
+_LINE_BREAK = "\n"
+_SLASH_COMMAND = re.compile(r"/[A-Za-z][\w:-]*(?:[ \t][^\n]*)?")
 _PROC_STAT_PATH = "/proc/{pid}/stat"
 _PROC_STAT_END = ")"
 _PROC_STAT_START_FIELD = 19
@@ -296,37 +298,58 @@ def has_user_words(transcript_path: str) -> bool:
     """Whether the user wrote in this conversation: a message typed, pasted, picked from a suggestion, or queued
     during a turn, or a turn they stopped, as opposed to a started brief, another program's notice, another session's
     or agent's message, a summary, or a tool's own result, told apart as the question log tells the user's words
-    (question_log.is_human_text, PR #179). Raises OSError when the transcript cannot be read."""
+    (question_log.is_human_text, PR #179). A line that is cut off or holds no entry is skipped. Raises OSError when the
+    transcript cannot be read."""
     with open(transcript_path, "rb") as stream:
         entries = (_read_json_line(line) for line in stream if any(mark in line for mark in _USER_WORDS_MARKS))
 
-        return any(is_human_text(text) for entry in entries for text in _list_user_texts(entry))
+        return any(_holds_user_words(entry) for entry in entries)
 
 
-def _list_user_texts(entry: Any) -> list[str]:
-    """The texts that may hold the user's words, each part apart, since the desktop app puts a reminder part of its
-    own before the user's message: a prompt's text parts, also those beside a tool's result, where Claude Code 2.1.332
-    puts what the user typed into a permission dialog, but no summary; and a message the user typed during a turn,
-    which Claude Code 2.1.333 records only as a queued command attachment (master's check, 2026-12-22)."""
+def _holds_user_words(entry: Any) -> bool:
+    """Whether an entry holds the user's words, each text part judged apart, since the desktop app puts a reminder part
+    of its own before the user's message: a prompt's text parts, also those beside a tool's result, where Claude Code
+    2.1.332 puts what the user typed into a permission dialog, but no summary; and a message the user typed during a
+    turn, which Claude Code 2.1.333 records only as a queued command attachment (master's check, 2026-12-22)."""
     if _is_prompt_entry(entry) and entry.get(_COMPACT_SUMMARY_KEY) is not True:
         message = entry.get(_MESSAGE_KEY)
+        texts = _list_texts(message.get(_CONTENT_KEY) if isinstance(message, dict) else None)
 
-        return _list_texts(message.get(_CONTENT_KEY) if isinstance(message, dict) else None)
+        return any(is_human_text(text) for text in texts)
     elif _is_queued_prompt(entry):
-        return _list_texts(entry[_ATTACHMENT_KEY].get(_PROMPT_KEY))
+        return any(_is_queued_human_text(text) for text in _list_texts(entry[_ATTACHMENT_KEY].get(_PROMPT_KEY)))
     else:
-        return []
+        return False
 
 
 def _is_queued_prompt(entry: Any) -> bool:
     attachment = entry.get(_ATTACHMENT_KEY) if isinstance(entry, dict) else None
 
     return (
-        entry.get(_ENTRY_TYPE_KEY) == _ATTACHMENT_TYPE
-        and isinstance(attachment, dict)
+        isinstance(attachment, dict)
+        and entry.get(_ENTRY_TYPE_KEY) == _ATTACHMENT_TYPE
         and attachment.get(_ENTRY_TYPE_KEY) == _QUEUED_COMMAND_TYPE
         and attachment.get(_COMMAND_MODE_KEY) == _PROMPT_MODE
     )
+
+
+def _is_queued_human_text(text: str) -> bool:
+    """Whether a message queued during a turn holds the user's words. Claude Code joins the inputs queued before it
+    delivers them with line breaks, so a session's `/rename` typed into its own tab after Orca's notice arrived as one
+    message (master's check, 2026-12-22: two started tabs read as written in); the message is the user's unless its
+    lines split into runs that are each program input or a slash command, which a transcript records as a command
+    rather than the user's words when it opens a turn."""
+    lines = text.split(_LINE_BREAK)
+    program_ends = [0]
+
+    for end in range(1, len(lines) + 1):
+        if any(_is_program_part(_LINE_BREAK.join(lines[start:end])) for start in program_ends):
+            program_ends.append(end)
+    return program_ends[-1] != len(lines)
+
+
+def _is_program_part(text: str) -> bool:
+    return not is_human_text(text) or bool(_SLASH_COMMAND.fullmatch(text.strip()))
 
 
 def find_session_transcript(session_id: str) -> str | None:
