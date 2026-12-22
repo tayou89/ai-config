@@ -33,8 +33,9 @@ from pathlib import Path
 from typing import Any
 from unittest import mock
 
+import gh_command_classes
 from steady_clock import SteadyClock
-from workflow_world import BASE, WorkflowWorld, record_direct_workflow
+from workflow_world import BASE, WorkflowWorld, load_script, record_direct_workflow
 
 
 REPOSITORY_ROOT = Path(__file__).resolve().parent.parent
@@ -284,7 +285,7 @@ def make_record_payload(
 GITHUB_REMOTE_URL = "git@github.com:o/r.git"
 GITHUB_UPSTREAM_URL = "https://github.com/someone/r.git"
 GH_HOSTS_TEXT = "github.com:\n    git_protocol: ssh\n    user: o\n"
-GH_CONFIG_TEXT = "aliases:\n    repo review-probe: '!printf RUN'\n"
+GH_CONFIG_TEXT = "aliases:\n    repo review-probe: '!printf RUN'\n    ready-else: pr ready -R someone/else\n"
 
 
 @dataclass
@@ -991,6 +992,48 @@ CASES = [
     GuardCase("github write", "gh pr comment 1 --repo=O/R -b hi", PASS, "github"),
     GuardCase("github write", "gh pr edit https://github.com/o/r/pull/1 --title t", PASS, "github"),
     GuardCase("github write", "gh pr comment 1 -b hi", PASS, "github"),
+    GuardCase("github write", "gh pr ready 253 -R o/r", PASS, "github"),
+    GuardCase("github write", "gh pr ready 5", PASS, "github"),
+    GuardCase("github write", "gh pr ready 5 --undo", PASS, "github"),
+    GuardCase("github write", "gh pr close 5", PASS, "github"),
+    GuardCase("github write", "gh pr close 5 -c done", PASS, "github"),
+    GuardCase("github write", "gh pr close 5 -d -R o/r", PASS, "github"),
+    GuardCase("github write", "gh pr close -R o/r --delete-branch 5", PASS, "github"),
+    GuardCase("github write", "gh pr reopen 5 -c again", PASS, "github"),
+    GuardCase("github write", "gh pr revert 5 -t x", PASS, "github"),
+    GuardCase("github write", "gh pr update-branch 5", PASS, "github"),
+    GuardCase("github write", 'gh pr comment 5 --body "$(cat f)"', ASK, "github"),
+    GuardCase("github write", "gh pr comment 5 --body-file f", PASS, "github"),
+    GuardCase("github write", 'gh pr close 5 -c "$(env)"', ASK, "github"),
+    GuardCase("github write", "sudo -u other gh pr ready 5", ASK, "github"),
+    GuardCase("github write", "GH_EDITOR=vim gh pr comment 5 -e", ASK, "github"),
+    GuardCase("github write", 'gh pr create -t t --body "$(cat f)"', PASS, "github"),
+    GuardCase("github write", "gh pr ready 5", ASK, "forked"),
+    GuardCase("github write", "gh pr ready 5 -R someone/else", ASK, "github"),
+    GuardCase("github help", "gh pr ready 5 -R someone/else --help", PASS, "github"),
+    GuardCase("github help", "cd {plain}/gone && gh pr ready --help", PASS, "github"),
+    GuardCase("github write", "gh pr ready https://github.com/someone/else/pull/5", ASK, "github"),
+    GuardCase("github write", 'gh pr ready 5 -R "$r"', ASK, "github"),
+    GuardCase("github write", "gh pr ready 5 $flags", ASK, "github"),
+    GuardCase("github write", "gh pr ready 5 --frobnicate", ASK, "github"),
+    GuardCase("github write", "ssh host gh pr ready 5", ASK, "github"),
+    GuardCase("github write", "GH_CONFIG_DIR=/tmp/elsewhere gh pr ready 5", ASK, "github"),
+    GuardCase("github write", "export GH_HOST=x; gh pr ready 5", ASK, "github"),
+    GuardCase("github write", "gh pr close 5 -d", ASK, "github"),
+    GuardCase("github write", "gh pr close 5 --delete-branch=true", ASK, "github"),
+    GuardCase("github write", "gh pr close 5 --delete-branch=false", ASK, "github"),
+    GuardCase("github write", "gh pr close 5 -dc x", ASK, "github"),
+    GuardCase("github write", "GH_REPO=o/r gh pr close 5 -d", ASK, "github"),
+    GuardCase("github write", "gh pr close 5 -- -d", ASK, "github"),
+    GuardCase("github write", "gh pr update-branch 5 --rebase", ASK, "github"),
+    GuardCase("github write", "gh pr update-branch 5 --rebase=false", ASK, "github"),
+    GuardCase("github write", "gh pr comment 5 --delete-last --yes", ASK, "github"),
+    GuardCase("github write", "gh pr review 5 --approve", ASK, "github"),
+    GuardCase("github write", "gh pr lock 5", ASK, "github"),
+    GuardCase("github write", "gh pr unlock 5", ASK, "github"),
+    GuardCase("github write", "gh run cancel 5", ASK, "github"),
+    GuardCase("github write", "gh label create x", ASK, "github"),
+    GuardCase("github write", "gh api -X PATCH repos/o/r/pulls/5 -f title=x", ASK, "github"),
     GuardCase("github read", "gh pr view 1 -R someone/else", PASS, "github"),
     GuardCase("github help", "gh --version | head -1; gh frobnicate --help", PASS),
     GuardCase("github help", "gh version; gh frobnicate --help", PASS),
@@ -4509,6 +4552,8 @@ class SessionWritesTest(unittest.TestCase):
 
 
 shell_command = importlib.import_module("shell_command")
+shell_guard_module = load_script("shell-guard-hook")
+secret_guard_module = load_script("secret-read-guard-hook")
 FILE_WRITING_COMMANDS = (
     "echo a > f",
     "echo a >> f",
@@ -5175,6 +5220,133 @@ class GhHelpSettingsTest(unittest.TestCase):
 
         with mock.patch.dict(os.environ, {"GH_CONFIG_DIR": "relative"}):
             self.assertFalse(shell_command.is_gh_help_call(call, True))
+
+
+class GhCommandClassesTest(unittest.TestCase):
+    """Every gh 2.107.0 command, judged as Claude Code judges it, by the shell guard's GitHub check and the secret read
+    guard together, in a folder whose only remote is the signed-in account's own repository (gh_command_classes)."""
+
+    fixture: GuardFixture
+
+    @classmethod
+    def setUpClass(cls) -> None:
+        cls.fixture = GuardFixture()
+        cls.fixture.create()
+
+    @classmethod
+    def tearDownClass(cls) -> None:
+        cls.fixture.directory.cleanup()
+
+    def setUp(self) -> None:
+        environment = mock.patch.dict(os.environ, self.fixture.environment(), clear=True)
+
+        environment.start()
+        self.addCleanup(environment.stop)
+
+    def judge(self, command: str, location: str = "github") -> str:
+        """The answer Claude Code gets from both hooks: the secret read guard refuses a credential print, and the
+        shell guard asks before a GitHub write."""
+        folder = str(self.fixture.locations[location])
+        calls = shell_guard_module.expand_command(command, folder)
+        writes = shell_guard_module.find_github_write_reasons(command, calls)
+        reads = secret_guard_module._list_secret_reads(BASH_TOOL, {"command": command}, folder)
+
+        if reads:
+            return DENY
+        else:
+            return ASK if writes else PASS
+
+    def list_questions(self, command: str) -> list[str]:
+        folder = str(self.fixture.locations["github"])
+
+        return shell_guard_module.find_github_write_reasons(command, shell_guard_module.expand_command(command, folder))
+
+    def test_every_gh_command_gets_the_answer_both_guards_share(self) -> None:
+        """A command that should ask may be refused instead, as a credential print is."""
+        commands = gh_command_classes.list_gh_commands(shell_command.GH_SUBCOMMANDS, shell_command.GH_BUILTIN_COMMANDS)
+
+        for command in commands:
+            expected = gh_command_classes.expect_answer(command)
+            answer = self.judge(gh_command_classes.write_line(command)) if expected is not None else None
+
+            with self.subTest(command=command):
+                self.assertIn(answer, {None: [None], PASS: [PASS], ASK: [ASK, DENY]}[expected])
+
+    def test_the_shared_table_lists_gh_option_tables_for_each_write(self) -> None:
+        """A listed write without its option tables would read as naming no other repository."""
+        listed = set(shell_command.GH_OWN_PULL_REQUEST_WRITES)
+
+        self.assertEqual(listed, gh_command_classes.OWN_PULL_REQUEST_WRITES)
+        self.assertLessEqual(listed, set(shell_command.GH_REPOSITORY_WRITE_SWITCHES))
+        self.assertLessEqual(listed, set(shell_command.GH_REPOSITORY_WRITE_VALUE_OPTIONS))
+
+    def test_credential_prints_are_refused_and_the_rest_of_auth_status_passes(self) -> None:
+        for command in gh_command_classes.CREDENTIAL_PRINTING_LINES:
+            with self.subTest(command=command):
+                self.assertEqual(self.judge(command), DENY)
+        for command in gh_command_classes.CREDENTIAL_SAFE_LINES:
+            with self.subTest(command=command):
+                self.assertEqual(self.judge(command), PASS)
+
+    def test_disguised_writes_and_runner_lines_ask(self) -> None:
+        lines = [
+            *gh_command_classes.DISGUISED_WRITE_LINES,
+            "uv run gh pr ready 5",
+            "uv run --env-file vars.txt gh pr ready 5",
+            f"GH_TOKEN={CREDENTIAL_VALUE} uv run gh pr ready 5",
+            "GH_CONFIG_DIR=/tmp/elsewhere uv run gh pr ready 5",
+            "ssh host 'gh pr ready --help'",
+        ]
+
+        for command in lines:
+            with self.subTest(command=command):
+                self.assertNotEqual(self.judge(command), PASS)
+
+    def test_routine_writes_ask_as_another_user_after_a_program_variable_or_with_command_output(self) -> None:
+        for command in gh_command_classes.ROUTINE_WRITES_THAT_ASK:
+            with self.subTest(command=command):
+                self.assertEqual(self.judge(command), ASK)
+        for command in gh_command_classes.ROUTINE_WRITES_THAT_PASS:
+            with self.subTest(command=command):
+                self.assertEqual(self.judge(command), PASS)
+
+    def test_an_alias_that_names_another_owners_repository_asks(self) -> None:
+        self.assertEqual(self.judge("gh ready-else 5"), ASK)
+        self.assertEqual(self.judge("gh pr ready 5"), PASS)
+
+    def test_a_repository_gh_set_as_default_counts_among_the_remotes(self) -> None:
+        """`gh repo set-default` records the repository gh picks in `remote.<name>.gh-resolved`, a fork's parent
+        included, without a remote holding it (review of the code, 2026-12-22)."""
+        folder = self.fixture.locations["github"]
+
+        self.fixture.run_git(folder, "config", "remote.origin.gh-resolved", "someone/r")
+        self.addCleanup(self.fixture.run_git, folder, "config", "--unset", "remote.origin.gh-resolved")
+        self.assertEqual(self.judge("gh pr ready 5"), ASK)
+        self.assertEqual(self.judge("gh pr ready 5 -R o/r"), PASS)
+        self.fixture.run_git(folder, "config", "remote.origin.gh-resolved", "base")
+        self.assertEqual(self.judge("gh pr ready 5"), PASS)
+
+    def test_questions_name_the_ask_tests_of_what_still_asks(self) -> None:
+        """Deleting a comment or rewriting the branch is hard to undo, deleting the checked-out branch also interrupts
+        what is in use, and words the option table cannot read leave the guard unable to judge (decision 2026-12-20)."""
+        tests = shell_guard_module.AskTest
+        hard = tests.HARD_TO_UNDO.value
+        cases = [
+            ("gh pr comment 5 --delete-last --yes", hard),
+            ("gh pr update-branch 5 --rebase", hard),
+            ("gh pr close 5 -d", f"{hard} · {tests.INTERRUPTS.value}"),
+            ("gh pr ready 5 --frobnicate", tests.UNJUDGED.value),
+            ("gh pr ready 5 -R someone/else", tests.OUTSIDE.value),
+            ("gh pr update-branch 5 --rebase -R someone/else", f"{hard} · {tests.OUTSIDE.value}"),
+            ('gh pr close 5 -c "$(env)"', tests.UNJUDGED.value),
+        ]
+
+        for command, names in cases:
+            with self.subTest(command=command):
+                questions = self.list_questions(command)
+
+                self.assertEqual(len(questions), 1)
+                self.assertTrue(questions[0].startswith(ASK_TEST_LINE_START.format(tests=names)), questions[0])
 
 
 if __name__ == "__main__":

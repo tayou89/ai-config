@@ -80,6 +80,7 @@ from shell_command import (
     find_script_index,
     is_gh_help_call,
     parse_git_command,
+    prints_gh_credential,
     split_ssh_command,
 )
 from skill_gate_records import get_config_directory
@@ -159,7 +160,6 @@ _FIND_PATTERN_TESTS = frozenset(
 _FIND_NEGATIONS = frozenset({"-not", "!"})
 _FIND_PRUNE = "-prune"
 _SECRET_PRINTING_ACTIONS = (
-    ("gh", "auth", "token"),
     ("op", "read"),
     ("op", "item", "get"),
     ("aws", "configure", "get"),
@@ -169,8 +169,6 @@ _SECRET_PRINTING_ACTIONS = (
     ("git", "credential", "fill"),
     ("npm", "token"),
 )
-_GH_AUTH_STATUS = ("gh", "auth", "status")
-_GH_TOKEN_OPTIONS = frozenset({"--show-token", "-t"})
 KEYCHAIN_PROGRAM = "security"
 _KEYCHAIN_DUMP = "dump-keychain"
 _KEYCHAIN_LOOKUPS = frozenset({"find-generic-password", "find-internet-password"})
@@ -1019,8 +1017,7 @@ def _prints_stored_secrets(call: CommandCall) -> bool:
         )
     else:
         return not is_gh_help_call(call) and (
-            any(names_action(call, action) for action in _SECRET_PRINTING_ACTIONS)
-            or (names_action(call, _GH_AUTH_STATUS) and bool(_GH_TOKEN_OPTIONS.intersection(call.argv)))
+            any(names_action(call, action) for action in _SECRET_PRINTING_ACTIONS) or prints_gh_credential(call)
         )
 
 

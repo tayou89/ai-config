@@ -102,6 +102,7 @@ from typing import Any
 
 from command_calls import add_inner_calls
 from command_reading import (
+    GhLine,
     hands_codex_over,
     is_codex_run_start,
     is_remote,
@@ -109,6 +110,7 @@ from command_reading import (
     may_move_git_subcommand,
     may_trust_gh_help,
     moves_gh_repository,
+    read_gh_line,
 )
 from commit_arguments import CommitArguments, CommitArgumentsError, parse_commit_arguments
 from folder_owner import find_linked_worktree
@@ -181,15 +183,19 @@ from shell_command import (
     UNKNOWN_TEXT_START,
     CommandCall,
     GitCommand,
+    PullRequestWriteRisk,
     SecretCodeError,
     count_option_mentions,
     find_option_values,
     find_script_index,
     has_only_own_remotes,
     is_gh_help_call,
+    is_gh_settings_file,
+    is_own_pull_request_write,
     join_directory,
     list_gh_command_readings,
     list_git_config_changes,
+    list_pull_request_write_risks,
     listens_to_own_repository,
     parse_git_command,
     read_gh_alias,
@@ -227,6 +233,12 @@ class PushRisk:
         return PushRisk(self.text.format(**values), self.test)
 
 
+_PULL_REQUEST_RISK_TESTS = {
+    PullRequestWriteRisk.REWRITES: (AskTest.HARD_TO_UNDO,),
+    PullRequestWriteRisk.DELETES_HERE: (AskTest.HARD_TO_UNDO, AskTest.INTERRUPTS),
+    PullRequestWriteRisk.UNREAD: (AskTest.UNJUDGED,),
+    PullRequestWriteRisk.COMMAND_OUTPUT: (AskTest.UNJUDGED,),
+}
 ASK_TEST_LINE = "여쭙는 까닭: {tests}.\n"
 ASK_TEST_SEPARATOR = " · "
 UNJUDGED_LINE = ASK_TEST_LINE.format(tests=AskTest.UNJUDGED.value)
@@ -410,7 +422,7 @@ GH_ALLOWED_SUBCOMMANDS = {
     "issue": frozenset({"list", "status", "view"}),
     "label": frozenset({"list"}),
     "org": frozenset({"list"}),
-    "pr": frozenset({"checkout", "checks", "comment", "create", "diff", "edit", "list", "merge", "status", "view"}),
+    "pr": frozenset({"checkout", "checks", "diff", "list", "merge", "status", "view"}),
     "project": frozenset({"field-list", "item-list", "list", "view"}),
     "release": frozenset({"download", "list", "view"}),
     "repo": frozenset({"clone", "list", "set-default", "view"}),
@@ -459,8 +471,6 @@ GRAPHQL_BRANCH_CHANGES = (
 )
 GRAPHQL_QUERY_FIELD = "query"
 GRAPHQL_FILE_MARK = "@"
-GH_CONFIG_FILE_NAMES = frozenset({"config.yml", "hosts.yml"})
-GH_CONFIG_FOLDER_NAME = "gh"
 RISK_SEPARATOR = "; "
 MAX_SHOWN_COMMAND_LENGTH = 160
 COMMIT_WRAPPER_NAME = "claude-commit.py"
@@ -1130,10 +1140,6 @@ def gives_config_environment(git_command: GitCommand) -> bool:
     return any(option == CONFIG_ENV_OPTION or option.startswith(attached) for option in git_command.global_options)
 
 
-def list_line_writes(calls: list[CommandCall]) -> list[str]:
-    return [path for call in calls for path in call.list_written_files()]
-
-
 def is_push_route_change(git_command: GitCommand) -> bool:
     """`git remote add` and `rename` count too, since renaming a remote away and adding one under its name sends
     later pushes elsewhere. A `git config` call counts when it writes a remote, a branch's remote or upstream, a push,
@@ -1160,29 +1166,33 @@ def find_github_write_reasons(command: str, calls: list[CommandCall]) -> list[st
     o/r --yes'` passed); a re-run is judged by this machine's workflow files, so only a local one may pass."""
     inner_calls = add_inner_calls(calls).calls
     moves_settings = moves_gh_settings(inner_calls)
-    moves_repository = moves_gh_repository(inner_calls)
+    line = read_gh_line(inner_calls)
     reruns = {id(item.call): item.judgment for item in judge_rerun_calls(command, calls, os.environ)}
     writing = [
         call
         for call in inner_calls
-        if is_asked_github_write(call, inner_calls, moves_settings, moves_repository, reruns.get(id(call)))
+        if is_asked_github_write(call, inner_calls, moves_settings, line, reruns.get(id(call)))
     ]
 
-    return [describe_github_write(call, reruns.get(id(call))) for call in writing]
+    return [describe_github_write(call, line, reruns.get(id(call))) for call in writing]
 
 
 def is_asked_github_write(
     call: CommandCall,
     calls: list[CommandCall],
     moves_settings: bool,
-    moves_repository: bool,
+    line: GhLine,
     judgment: RerunJudgment | None,
 ) -> bool:
     """A gh write outside the pull-request flow, or one of its writes that names another owner's repository (decision
-    2026-12-06: `남의 저장소는 그대로 묻음`). The merge check already refuses or asks before a merge, so a merge is not
-    asked about twice; a re-run the workflow judge allows passes, since the user decided a re-run that cannot deploy
-    needs no question (2026-12-01). On another machine the account and the repository gh picks are unknown, so a
-    write the pull-request flow allows here asks there, and so does a merge, which the merge check reads only here
+    2026-12-06: `남의 저장소는 그대로 묻음`). The pull-request writes of `GH_OWN_PULL_REQUEST_WRITES` pass in the user's
+    own repository as `is_own_pull_request_write` reads them, on a line that leaves gh's settings as the hook reads
+    them (decision 2026-12-22: `깃허브 관련해서도 필요한건 진행할수 았도록`). Help on this computer writes nothing, so it does
+    not ask whatever repository it names, as in the bypass guard (30-day replay, 2026-12-22, after `gh pr ready --help`
+    asked where the folder was gone). The merge check already refuses or asks before a merge, so a merge is not asked
+    about twice; a re-run the workflow judge allows passes, since the user decided a re-run that cannot deploy needs
+    no question (2026-12-01). On another machine the account and the repository gh picks are unknown, so a write the
+    pull-request flow allows here asks there, and so does a merge, which the merge check reads only here
     (plan-guard-misreads-3, 2026-12-21). gh's settings there, its aliases included, are that machine's, so a call
     there is read as if the line had moved them (review of the code, 2026-12-21, after `ssh host 'gh pv'` passed on
     this Mac's alias)."""
@@ -1190,9 +1200,14 @@ def is_asked_github_write(
     has_unknown_settings = moves_settings or is_remote_call
     trusts_line = not has_unknown_settings and may_trust_gh_help(call, calls)
     is_merge = is_pull_request_merge(call)
+    is_own_write = not has_unknown_settings and is_own_pull_request_write(
+        call, os.environ, line.moves_repository, line.changes_gh()
+    )
+    is_local_help = not is_remote_call and is_gh_help_call(call, trusts_line)
+    moves_target = line.moves_repository or is_remote_call
     writes = (
-        is_github_write(call, has_unknown_settings, trusts_line)
-        or writes_other_repository(call, os.environ, moves_repository or is_remote_call)
+        (is_github_write(call, has_unknown_settings, trusts_line) and not is_own_write)
+        or (not is_local_help and writes_other_repository(call, os.environ, moves_target))
         or (is_merge and is_remote_call)
     )
 
@@ -1203,8 +1218,9 @@ def is_allowed_rerun(judgment: RerunJudgment | None, moves_settings: bool) -> bo
     return judgment is not None and judgment.allowed and not moves_settings
 
 
-def describe_github_write(call: CommandCall, judgment: RerunJudgment | None) -> str:
-    reason = label_ask([AskTest.OUTSIDE], describe_call(GITHUB_WRITE_REASON, call))
+def describe_github_write(call: CommandCall, line: GhLine, judgment: RerunJudgment | None) -> str:
+    reaches_other = writes_other_repository(call, os.environ, line.moves_repository or is_remote(call))
+    reason = label_ask(list_github_write_tests(call, reaches_other), describe_call(GITHUB_WRITE_REASON, call))
 
     if judgment is None or judgment.allowed:
         return reason
@@ -1212,19 +1228,25 @@ def describe_github_write(call: CommandCall, judgment: RerunJudgment | None) -> 
         return f"{reason}\n{describe_refusal(judgment)}"
 
 
+def list_github_write_tests(call: CommandCall, reaches_other: bool) -> list[AskTest]:
+    """The ask tests a gh write's question names: a pull-request write that deletes a comment, rewrites the branch, or
+    deletes the checked-out branch is hard to undo, the last also interrupting the checkout in use, and one whose
+    options cannot be read is unjudged, whatever repository its unread words may name; a write to another owner's
+    repository, and any other gh write, reaches outside (decision 2026-12-20, review of the code 2026-12-22)."""
+    risks = list_pull_request_write_risks(call)
+    tests = [test for risk in PullRequestWriteRisk if risk in risks for test in _PULL_REQUEST_RISK_TESTS[risk]]
+    is_unread = PullRequestWriteRisk.UNREAD in risks
+
+    return [*tests, AskTest.OUTSIDE] if (reaches_other and not is_unread) or not tests else tests
+
+
 def moves_gh_settings(calls: list[CommandCall]) -> bool:
-    """Whether the line points gh at other settings or writes its settings file, so the aliases the expansion read
-    may not be the ones that run."""
+    """Whether the line points gh at other settings or writes, copies, or moves its settings file, so the aliases the
+    expansion read may not be the ones that run."""
     names = {name for call in calls for name, _ in list_call_assignments(call)}
-    writes_settings = any(is_gh_settings_file(path) for path in list_line_writes(calls))
+    writes_settings = any(is_gh_settings_file(path) for call in calls for path in call.list_changed_files())
 
     return bool(names & set(GH_CONFIG_VARIABLES)) or writes_settings
-
-
-def is_gh_settings_file(path: str) -> bool:
-    folder, name = os.path.split(path)
-
-    return name in GH_CONFIG_FILE_NAMES and os.path.basename(folder) == GH_CONFIG_FOLDER_NAME
 
 
 def is_github_write(call: CommandCall, moves_settings: bool, trusts_line: bool) -> bool:

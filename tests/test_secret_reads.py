@@ -13,6 +13,7 @@ from collections.abc import Callable
 from pathlib import Path
 from unittest import mock
 
+import gh_command_classes
 from secret_fakes import FAKE, FAKE_SHORT, make_fake
 from workflow_world import SCRIPTS_DIRECTORY, load_script
 
@@ -1030,6 +1031,17 @@ class ShellReadTest(unittest.TestCase):
         self.assertEqual(self.list_reads("gh auth token"), ["`gh auth token` prints stored credentials"])
         self.assertTrue(self.list_reads("security find-generic-password -s service -w"))
         self.assertEqual(self.list_reads("gh auth token --help"), [])
+
+    def test_every_form_of_a_gh_credential_print_counts(self) -> None:
+        """`--show-token` with a value, a bundle such as `-at`, `config get oauth_token`, a key known only when the
+        line runs, and the hidden `auth git-credential` print the token too (follow-up of 2026-12-22, after they
+        passed); `-ht` gives `-h` the value `t`, so it shows none."""
+        for command in gh_command_classes.CREDENTIAL_PRINTING_LINES:
+            with self.subTest(command=command):
+                self.assertTrue(self.list_reads(command))
+        for command in gh_command_classes.CREDENTIAL_SAFE_LINES:
+            with self.subTest(command=command):
+                self.assertEqual(self.list_reads(command), [])
 
     def test_the_bypass_guard_shares_the_masked_reader_exception(self) -> None:
         with mock.patch.dict(os.environ, {CONFIG_VARIABLE: str(self.config)}):
