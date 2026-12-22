@@ -123,8 +123,9 @@ DOUBLE_QUOTE = '"'
 SINGLE_QUOTE = "'"
 TAG_MARK = "!"
 PLAIN_FLOW_SEQUENCE = re.compile(r"^\[[^\[\]{}&*'\"!]*\]$")
-QUOTED_KEY = re.compile(r"^(-\s+)?[\"'][^\"']*[\"']\s*:")
-KEY_LINE = re.compile(r"^(-\s+)?([A-Za-z0-9_.-]+)\s*:(?:\s+(.*))?$")
+QUOTED_KEY = re.compile(r"^(-\s+)*[\"'][^\"']*[\"']\s*:")
+KEY_LINE = re.compile(r"^((?:-\s+)*)([A-Za-z0-9_.-]+)\s*:(?:\s+(.*))?$")
+LIST_ITEM_MARKS = re.compile(r"^(?:-\s+)+")
 ALIAS_OR_ANCHOR = re.compile(r"(^|[\s:\[,-])[&*][A-Za-z0-9_-]")
 BLOCK_SCALAR = re.compile(r"^[|>][+-]?\d*$")
 DOCUMENT_MARKERS = ("---", "...")
@@ -910,7 +911,7 @@ def _list_syntax_problems(lines: list[_Line]) -> list[str]:
 def _describe_syntax_problem(line: _Line) -> str:
     text = line.text
     match = KEY_LINE.match(text)
-    value = (match.group(3) or "") if match else text.removeprefix(LIST_ITEM).strip()
+    value = (match.group(3) or "") if match else LIST_ITEM_MARKS.sub("", text).strip()
 
     if TAB in line.raw:
         return "a tab"
@@ -930,7 +931,7 @@ def _describe_syntax_problem(line: _Line) -> str:
         return "a flow mapping"
     elif value.startswith("[") and not PLAIN_FLOW_SEQUENCE.match(value):
         return "a flow sequence with more than plain words"
-    elif BLOCK_SCALAR.match(value) and not (match and match.group(2) == RUN_KEY):
+    elif BLOCK_SCALAR.match(value) and not (match and match.group(2) == RUN_KEY and match.group(1).count("-") <= 1):
         return "a multi-line value outside run"
     elif match is None and not text.startswith(LIST_ITEM):
         return "a line that is not a key or a list item"
