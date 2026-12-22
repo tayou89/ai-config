@@ -143,13 +143,15 @@ from remote_hosts import SSH_PROGRAM, is_other_computer
 from session_lineage import (
     CLI_SESSION_VARIABLE,
     HOST_SESSION_VARIABLE,
+    BriefLinks,
     RunningSession,
+    SessionRecordError,
+    find_only_session_transcript,
     find_process_session,
     find_running_session,
-    find_session_transcript,
     has_user_words,
+    is_current_session_top_level,
     list_session_processes,
-    read_brief_mark,
 )
 from shell_command import (
     DESTINATION_WRITERS,
@@ -837,7 +839,7 @@ def _judge_running_conversation(
 class _TerminalWork:
     """What runs where, read once for the terminals a call would close: those judged, outside the caller's own task
     worktree, the processes in each terminal, the Claude Code sessions among them, and the processes that do not count,
-    those of the caller's finished children. Closing a terminal ends only the processes under its shell, since Orca's
+    those of the finished task tabs below the caller. Closing a terminal ends only the processes under its shell, since Orca's
     terminal host lists the shell's descendants from the process table, signals them, and then kills the shell (orcad
     0.1.0 `tl`, `Pu`, and `ai`, read 2026-12-14), and the hangup of its closed pty reaches only programs attached to
     that terminal, so a program another terminal or no terminal runs in its folder keeps running and does not count
@@ -854,8 +856,8 @@ class _TerminalWork:
     def is_busy(self, terminal: OrcaTerminal) -> bool:
         """A terminal on another computer, one in no known folder, and one Orca holds a process for while no process
         but a resident helper holds its handle, as when Orca gave the terminal a new handle or macOS hides its shell's,
-        cannot be seen, so they count as busy. A shell above a finished child rests only when everything under it
-        rests, so a program such as an editor or a runner that started the child still counts (review, 2026-12-21)."""
+        cannot be seen, so they count as busy. A shell above a finished task tab's session rests only when everything
+        under it rests, so a program such as an editor or a runner that started that session still counts (review, 2026-12-21)."""
         inside = self.in_terminals.get(terminal.handle, set())
         is_hidden = terminal.is_connected and not self.processes.has_non_helper(inside)
         is_unseen = terminal.is_remote or terminal.folder is None or is_hidden
@@ -887,10 +889,10 @@ def _read_terminal_work(call: CommandCall, identity: _IdentityReader) -> _Termin
     processes = read_process_table()
     in_terminals = {handle: processes.list_tree(found) for handle, found in holders.items()}
     sessions = _find_terminal_sessions({pid for inside in in_terminals.values() for pid in inside})
-    callers = {name for name in (current.cli_session, current.app_session) if name}
-    children = _list_finished_children(judged, in_terminals, sessions, callers)
-    servers = _read_registered_servers() if children else ()
-    waiting = {pid for child in children for pid in _list_waiting_processes(child.pid, processes, servers)}
+    callers = _Callers({name for name in (current.cli_session, current.app_session) if name}, current)
+    finished = _list_finished_descendants(judged, in_terminals, sessions, callers)
+    servers = _read_registered_servers() if finished else ()
+    waiting = {pid for session in finished for pid in _list_waiting_processes(session.pid, processes, servers)}
 
     return _TerminalWork(terminals, judged, processes, in_terminals, sessions, waiting)
 
@@ -910,16 +912,43 @@ def _find_terminal_sessions(pids: set[int]) -> dict[int, RunningSession]:
     return {pid: session for pid, session in found.items() if session is not None}
 
 
-def _list_finished_children(
+@dataclass(frozen=True)
+class _Callers:
+    """The ids the calling session goes by, and the session, whose place in its chain of starters is read only when a
+    tab below one it started needs it, since that reads every desktop-app record."""
+
+    ids: set[str]
+    current: SessionIdentity
+
+    @functools.cached_property
+    def is_top(self) -> bool:
+        return _is_top_caller(self.current)
+
+
+def _is_top_caller(current: SessionIdentity) -> bool:
+    """Only the session at the top of a chain, the one no recorded starter is above, such as a project master or a
+    main session, closes the finished tabs below the tabs it started (master's reading of the user's words, 2026-12-22
+    01:39: "그리고 또갈래의 경우 마스터가 상위 세션인대 닫아도 되는거 안니가?"); one whose standing cannot be read is
+    not."""
+    try:
+        transcript = find_only_session_transcript(current.cli_session) if current.cli_session else None
+        is_top = is_current_session_top_level(current.cli_session, transcript)
+    except (OSError, SessionRecordError):
+        return False
+    else:
+        return is_top
+
+
+def _list_finished_descendants(
     terminals: list[OrcaTerminal],
     in_terminals: dict[str, set[int]],
     sessions: dict[int, RunningSession],
-    callers: set[str],
+    callers: _Callers,
 ) -> list[RunningSession]:
-    """The caller's task tabs whose Claude Code session has finished its turn and has no message waiting for it, outside
-    the project's role tabs, which the user works with directly: the conditions the user approved (dialog survey,
-    2026-12-17, "사용자께 여쭐 문장": "그 뒤 새 메시지나 기다리는 일이 없습니다", "역할 탭과 마스터 탭 … 은 지금처럼
-    여쭙니다"). Raises OrcaLookupError when Orca cannot tell whether a message waits."""
+    """The task tabs below the caller whose Claude Code session has finished its turn and has no message waiting for
+    it, outside the project's role tabs, which the user works with directly: the conditions the user approved (dialog
+    survey, 2026-12-17, "사용자께 여쭐 문장": "그 뒤 새 메시지나 기다리는 일이 없습니다", "역할 탭과 마스터 탭 … 은
+    지금처럼 여쭙니다")."""
     found = [
         (terminal, sessions[pid])
         for terminal in terminals
@@ -927,9 +956,22 @@ def _list_finished_children(
         for pid in sorted(in_terminals.get(terminal.handle, set()))
         if pid in sessions and sessions[pid].is_idle
     ]
-    children = [(terminal, session) for terminal, session in found if _is_closable_child(session, callers)]
+    links = BriefLinks()
 
-    return [session for terminal, session in children if not has_unread_messages(terminal.handle)]
+    return [session for terminal, session in found if _is_finished_descendant(terminal, session, callers, links)]
+
+
+def _is_finished_descendant(
+    terminal: OrcaTerminal, session: RunningSession, callers: _Callers, links: BriefLinks
+) -> bool:
+    """A lookup that fails leaves this tab asked about rather than the whole call, so a tab in the middle of a turn in
+    the same call is still refused (review, 2026-12-22: an unreadable record turned that refusal into a question)."""
+    try:
+        is_finished = _is_closable_descendant(session, callers, links) and not has_unread_messages(terminal.handle)
+    except (OSError, OrcaLookupError, CommandError, SessionRecordError):
+        return False
+    else:
+        return is_finished
 
 
 def _is_role_tab(terminal: OrcaTerminal) -> bool:
@@ -938,17 +980,21 @@ def _is_role_tab(terminal: OrcaTerminal) -> bool:
     return terminal.title.strip() in titles
 
 
-def _is_closable_child(session: RunningSession, callers: set[str]) -> bool:
-    """A session whose brief's first line names the caller as its starter, other than one started to lead on its own,
-    such as a new master, and in which the user never wrote, is the caller's to close (user decision, 2026-12-18:
-    "예 해주고 어떤 작업을 마쳤는지는 간략하게라도 마스터가 알고 있든지 기록해뒀으면 좋겠는데 가능한가?", to the
-    question that listed "사용자가 그 탭에 직접 말을 건 적이 없습니다"). Raises OSError when the conversation cannot be
-    read."""
-    transcript = find_session_transcript(session.session_id)
-    mark = read_brief_mark(transcript)
-    is_started_task = mark is not None and not mark.is_top_level and mark.starter_id in callers
+def _is_closable_descendant(session: RunningSession, callers: _Callers, links: BriefLinks) -> bool:
+    """A session in which the user never wrote is the caller's to close when its brief's first line names the caller
+    as its starter, other than one that leads on its own, such as a new master (user decision, 2026-12-18: "예 해주고
+    어떤 작업을 마쳤는지는 간략하게라도 마스터가 알고 있든지 기록해뒀으면 좋겠는데 가능한가?", to the question that
+    listed "사용자가 그 탭에 직접 말을 건 적이 없습니다"), or, for a caller at the top of its chain, when it names a
+    session the caller started that way, at any depth, and every session between has closed, since an open one closes
+    its own tab (user words, 2026-12-22 01:39: "아니면 그 연 상위 새션이 직접 닫도록 하면되잖아"). A conversation that
+    cannot be read or found once makes the tab not closable; a running session, the processes, or a record that cannot
+    be read raises OSError, CommandError, or SessionRecordError."""
+    transcript = links.find_transcript(session.session_id)
+    chain = links.find_chain(session.session_id, callers.ids)
+    is_own_task = chain == []
+    is_task_below = chain is not None and len(chain) > 0 and callers.is_top and all(map(links.is_closed, chain))
 
-    return is_started_task and transcript is not None and not has_user_words(transcript)
+    return (is_own_task or is_task_below) and transcript is not None and not has_user_words(transcript)
 
 
 def _list_waiting_processes(pid: int, processes: ProcessTable, servers: tuple[tuple[str, ...], ...]) -> set[int]:

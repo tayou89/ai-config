@@ -33,11 +33,11 @@ import re
 import string
 import subprocess
 import sys
-from collections.abc import Collection
-from dataclasses import dataclass
+from collections.abc import Callable, Collection
+from dataclasses import dataclass, field
 from enum import Enum
 from pathlib import Path
-from typing import Any
+from typing import Any, TypeVar
 
 from integration_commands import is_linux, list_processes_naming
 from question_log import is_human_text
@@ -66,6 +66,8 @@ _MARK_FORMAT = "[{words} {session_id}]"
 _MARK_PATTERN = re.compile(rf"\[({_STARTED_WORDS}|{_TOP_LEVEL_WORDS}) ([0-9A-Za-z][0-9A-Za-z-]*)\]")
 _WRAPPER_PATTERN = re.compile(r"<pasted_content\b[^>]*>")
 _BRIEF_HEAD_LENGTH = 4_000
+_MAX_BRIEF_LINKS = 6
+_Value = TypeVar("_Value")
 _TRANSCRIPT_HEAD_BYTES = 1 << 18
 _CONFIG_DIRECTORY_VARIABLE = "CLAUDE_CONFIG_DIR"
 _DEFAULT_CONFIG_DIRECTORY = "~/.claude"
@@ -223,6 +225,145 @@ def read_brief_mark(transcript_path: str | None) -> BriefMark | None:
     return find_brief_mark(prompt) if prompt else None
 
 
+@dataclass
+class BriefLinks:
+    """The transcripts, brief marks, desktop-app records, and open state of the sessions one judgment meets, each read
+    once, since the finished tabs one close lists often share the sessions above them (review, 2026-12-22). A lookup
+    that raises is not kept, so it fails again for the next tab that needs it; one that finds nothing is."""
+
+    _transcripts: dict[str, str | None] = field(default_factory=dict, init=False)
+    _marks: dict[str, BriefMark | None] = field(default_factory=dict, init=False)
+    _records: dict[str, dict[str, Any] | None] = field(default_factory=dict, init=False)
+    _closed: dict[str, bool] = field(default_factory=dict, init=False)
+    _app_records: list[dict[str, Any]] | None = field(default=None, init=False)
+
+    def find_transcript(self, session_id: str) -> str | None:
+        return _remember(self._transcripts, session_id, find_only_session_transcript)
+
+    def find_chain(self, session_id: str, ancestors: Collection[str]) -> list[str] | None:
+        """The sessions between this one and the first of these ancestors that started it through task briefs, the
+        nearest first and none when an ancestor started it itself, or None when the brief marks lead to no ancestor: a
+        link whose transcript is gone, found in more than one folder, or holds no mark, a session that leads on its own,
+        this one included, by a brief mark that says so or by a desktop-app record that puts it under no session, such
+        as another project's master, a loop, this session named as its own starter, or more than _MAX_BRIEF_LINKS
+        sessions between, and a session whose desktop-app record puts it under a session other than the one its brief
+        names. Ids compare in any case, as Claude Code reads them. Raises SessionRecordError when a desktop-app record
+        or a folder of them cannot be read (review, 2026-12-22)."""
+        wanted = {ancestor.casefold() for ancestor in ancestors}
+        seen = {session_id.casefold()}
+        chain: list[str] = []
+        current = session_id
+        mark = None if self._leads_on_its_own(session_id) else self._read_mark(session_id)
+
+        while (
+            mark is not None
+            and not mark.is_top_level
+            and mark.starter_id.casefold() not in seen
+            and self._is_app_starter(current, mark.starter_id)
+        ):
+            if mark.starter_id.casefold() in wanted:
+                return chain
+            elif len(chain) < _MAX_BRIEF_LINKS and not self._leads_on_its_own(mark.starter_id):
+                current = mark.starter_id
+                chain.append(current)
+                seen.add(current.casefold())
+                mark = self._read_mark(current)
+            else:
+                return None
+        return None
+
+    def is_closed(self, session_id: str) -> bool:
+        """No Claude Code process runs the conversation, by a running-session file or by a command line that names it,
+        as one resuming it without such a file does (#158), and the desktop app, when it keeps a record of it, has
+        archived it, since an app session stays open until then (folder_owner.read_owner_state). Raises OSError or
+        CommandError when a running session or the processes cannot be read, and SessionRecordError for a record."""
+        return _remember(self._closed, session_id, self._read_closed)
+
+    def _read_mark(self, session_id: str) -> BriefMark | None:
+        return _remember(self._marks, session_id, lambda name: read_brief_mark(self.find_transcript(name)))
+
+    def _find_record(self, session_id: str) -> dict[str, Any] | None:
+        return _remember(self._records, session_id, lambda name: _find_app_record(name, self._list_app_records()))
+
+    def _list_app_records(self) -> list[dict[str, Any]]:
+        if self._app_records is None:
+            self._app_records = _read_app_records()
+        return self._app_records
+
+    def _read_closed(self, session_id: str) -> bool:
+        record = self._find_record(session_id)
+        is_app_open = record is not None and not is_archived(record)
+
+        return not is_app_open and find_running_session(session_id) is None and not list_session_processes(session_id)
+
+    def _leads_on_its_own(self, session_id: str) -> bool:
+        """A session the desktop app keeps a record of and does not put under another one, such as one detached from
+        its starter in the app; a session started in a terminal has no record."""
+        record = self._find_record(session_id)
+
+        return record is not None and not is_under_another_session(record)
+
+    def _is_app_starter(self, session_id: str, starter_id: str) -> bool:
+        """A session the desktop app keeps a record of is judged by that record alone, so the session it puts this one
+        under must be the one the brief names (review, 2026-12-22); a session started in a terminal has no record."""
+        record = self._find_record(session_id)
+        spawned_from = record.get(_SPAWNED_FROM_KEY) if record is not None else None
+        parent_id = spawned_from.get(_SESSION_ID_KEY) if isinstance(spawned_from, dict) else None
+        starter = self._find_record(starter_id) if record is not None else None
+        names = (starter_id, *((starter.get(_SESSION_ID_KEY), starter.get(_CLI_SESSION_ID_KEY)) if starter else ()))
+        is_named = isinstance(parent_id, str) and any(_is_same_session(name, parent_id) for name in names)
+
+        return record is None or is_named
+
+
+def _remember(cache: dict[str, _Value], session_id: str, read: Callable[[str], _Value]) -> _Value:
+    """Ids compare in any case, as Claude Code reads them."""
+    key = session_id.casefold()
+
+    if key not in cache:
+        cache[key] = read(session_id)
+    return cache[key]
+
+
+def is_current_session_top_level(cli_session: str | None, transcript_path: str | None) -> bool:
+    """Whether no recorded starter is above the session this process runs in, as for a project master or a main
+    session: its desktop-app records, found by the app's id and by its Claude Code id, as for an app session resumed in
+    a terminal, decide when there is one, and each must put it under no session; otherwise its transcript's first
+    prompt names no starter or marks it started to lead on its own. A desktop session whose record cannot be found,
+    and a transcript that cannot be read up to its first prompt, count as under another session, so a close asks
+    rather than passes. Raises SessionRecordError when a desktop-app record or a folder of them cannot be read, or
+    several name the session (review, 2026-12-22)."""
+    host_session = _get_host_session()
+    records = _read_app_records() if host_session or cli_session else []
+    host_record = _find_app_record(host_session, records) if host_session else None
+    cli_record = _find_app_record(cli_session, records) if cli_session else None
+    found = [record for record in (host_record, cli_record) if record is not None]
+
+    if host_session and host_record is None:
+        return False
+    elif found:
+        return not any(is_under_another_session(record) for record in found)
+    else:
+        return _is_top_level_brief(transcript_path)
+
+
+def _is_top_level_brief(transcript_path: str | None) -> bool:
+    """Every line up to the first prompt must read, since a line that does not could be the brief that names a
+    starter (review, 2026-12-22: a first line over the read limit was taken as no brief)."""
+    head = _read_transcript_head(Path(transcript_path)) if transcript_path else None
+    entries = [_read_json_line(line) for line in head.splitlines()] if head is not None else []
+    prompts = [index for index, entry in enumerate(entries) if _is_prompt_entry(entry)]
+    first = prompts[0] if prompts else None
+
+    if first is not None and None not in entries[:first]:
+        text = _read_message_text(entries[first])
+        mark = find_brief_mark(text) if text else None
+
+        return mark is None or mark.is_top_level
+    else:
+        return False
+
+
 def read_call_outcomes(transcript_path: str, call_ids: Collection[str]) -> dict[str, CallOutcome]:
     """What the transcript records of each call, read in one pass, since a transcript can hold hundreds of megabytes
     (review, 2026-12-07: 0.7–0.9 s for one of 181 MB). A call was turned down when its permission step said no before
@@ -358,6 +499,26 @@ def find_session_transcript(session_id: str) -> str | None:
     found = sorted(_get_config_directory().glob(pattern))
 
     return str(found[0]) if found else None
+
+
+def find_only_session_transcript(session_id: str) -> str | None:
+    """The transcript of the session with this id, or None when no project folder holds one, more than one does, or a
+    folder cannot be listed, since a copy made under the same id, in any letter case, could then stand in for the real
+    one, and a glob skips a folder it cannot read without a word (review, 2026-12-22)."""
+    wanted = f"{session_id.casefold()}{_TRANSCRIPT_SUFFIX}"
+
+    try:
+        folders = _list_transcript_folder(_get_config_directory() / _PROJECTS_FOLDER)
+        found = [
+            entry
+            for folder in folders
+            for entry in _list_transcript_folder(folder)
+            if entry.name.casefold() == wanted and entry.is_file()
+        ]
+    except (SessionIdError, OSError):
+        return None
+    else:
+        return str(found[0]) if len(found) == 1 else None
 
 
 def complete_session_id(text: str) -> str:
@@ -542,6 +703,58 @@ def find_session_record(session_id: str) -> dict[str, Any] | None:
         return record if isinstance(record, dict) else None
     else:
         return None
+
+
+def _find_app_record(session_id: str, records: Collection[dict[str, Any]]) -> dict[str, Any] | None:
+    """The one app record among these that names this Claude Code or app id in any case, or None when none does.
+    Raises SessionRecordError when several name it, since either could put the session under another one or none."""
+    found = [record for record in records if _names_session(record, session_id)]
+
+    if len(found) <= 1:
+        return found[0] if found else None
+    else:
+        raise SessionRecordError(f"{len(found)} app records name the session {session_id}")
+
+
+def _read_app_records() -> list[dict[str, Any]]:
+    """Every app record, each parsed whole, since a half-written one, even one not naming the id yet, or a folder that
+    cannot be listed could be the record that decides a session (review, 2026-12-22: a byte search skipped such a
+    record, and a glob an unreadable folder). Raises SessionRecordError when one cannot be listed or read."""
+    return [_read_strict_record(path) for path in _list_record_files()]
+
+
+def _list_record_files() -> list[Path]:
+    records = _get_records_directory()
+
+    try:
+        groups = sorted(records.iterdir()) if records.is_dir() else []
+        folders = [folder for group in groups if group.is_dir() for folder in sorted(group.iterdir())]
+        entries = [entry for folder in folders if folder.is_dir() for entry in sorted(folder.iterdir())]
+        paths = [entry for entry in entries if _is_record_name(entry.name) and entry.is_file()]
+    except OSError as error:
+        raise SessionRecordError(f"the app session records cannot all be listed ({error})") from error
+    else:
+        return paths
+
+
+def _read_strict_record(path: Path) -> dict[str, Any]:
+    try:
+        record: dict[str, Any] = json.loads(path.read_bytes())
+    except (OSError, ValueError, RecursionError) as error:
+        raise SessionRecordError(f"the app session record {path} cannot be read ({error})") from error
+    else:
+        _check_record_object(path, record)
+        return record
+
+
+def _names_session(record: dict[str, Any], session_id: str) -> bool:
+    names = (record.get(_CLI_SESSION_ID_KEY), record.get(_SESSION_ID_KEY))
+
+    return any(_is_same_session(name, session_id) for name in names)
+
+
+def _is_record_name(name: str) -> bool:
+    return name.startswith(APP_SESSION_PREFIX) and name.endswith(_SESSION_RECORD_SUFFIX)
 
 
 def read_cli_session_id(record: dict[str, Any]) -> str | None:
