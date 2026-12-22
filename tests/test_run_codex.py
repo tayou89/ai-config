@@ -11,7 +11,14 @@ from pathlib import Path
 from typing import Any
 from unittest import mock
 
-from test_outside_review_run import NOT_A_REPOSITORY, add_reservation, load_module, read_state, use_ledger
+from test_outside_review_run import (
+    NOT_A_REPOSITORY,
+    FakeProcess,
+    add_reservation,
+    load_module,
+    read_state,
+    use_ledger,
+)
 
 REPOSITORY_ROOT = Path(__file__).resolve().parent.parent
 RUN_SCRIPT = REPOSITORY_ROOT / "skills" / "agent-usage" / "run-codex.py"
@@ -44,18 +51,18 @@ class RunCodexTest(unittest.TestCase):
     def run_main(self, arguments: list[str]) -> tuple[int, list[list[str]], str]:
         calls: list[list[str]] = []
 
-        def run(command: list[str], **options: Any) -> subprocess.CompletedProcess[str]:
+        def start(command: list[str], **options: Any) -> subprocess.CompletedProcess[str] | FakeProcess:
             if command[0] == "git":
                 return NOT_A_REPOSITORY
             else:
                 calls.append(command)
-                options["stdout"].write("done")
-                return subprocess.CompletedProcess(command, 0)
+                return FakeProcess("done")
 
         errors = io.StringIO()
-        patched_run = mock.patch.object(review.subprocess, "run", side_effect=run)
+        patched_run = mock.patch.object(review.subprocess, "run", side_effect=start)
+        patched_start = mock.patch.object(review.subprocess, "Popen", side_effect=start)
 
-        with patched_run, redirect_stdout(io.StringIO()), redirect_stderr(errors):
+        with patched_run, patched_start, redirect_stdout(io.StringIO()), redirect_stderr(errors):
             returncode = runner.main(["--brief", str(self.brief), *arguments])
         return returncode, calls, errors.getvalue()
 

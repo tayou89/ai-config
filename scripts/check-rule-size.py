@@ -87,7 +87,7 @@ SKILL_CEILINGS = {
     "skills/emil-design-eng/SKILL.md": 27_415,
     "skills/git-commit/SKILL.md": 26_472,
     "skills/apple-design/SKILL.md": 22_880,
-    "skills/outside-review/SKILL.md": 22_678,
+    "skills/outside-review/SKILL.md": 22_641,
     "skills/code-plan/SKILL.md": 21_548,
     "codex/skills/session-management/SKILL.md": 38_296,
     "codex/skills/decisions-and-collaboration/SKILL.md": 28_573,

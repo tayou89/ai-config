@@ -8,13 +8,22 @@ import json
 import os
 import sys
 import tempfile
+import time
 import unittest
 from collections.abc import Callable
 from pathlib import Path
 from unittest import mock
 
 import gh_command_classes
-from secret_fakes import FAKE, FAKE_SHORT, make_fake
+from secret_fakes import (
+    CAPTURE_ADDRESS,
+    CAPTURE_ID,
+    CAPTURE_PATH,
+    DESIGN_LINK,
+    FAKE,
+    FAKE_SHORT,
+    make_fake,
+)
 from workflow_world import SCRIPTS_DIRECTORY, load_script
 
 secret_paths = load_script("secret_paths")
@@ -137,6 +146,112 @@ class MaskSecretsTest(unittest.TestCase):
     def test_hash_prefix_only_from_twenty_characters(self) -> None:
         self.assertNotIn("sha256", secret_text.make_mask(FAKE_SHORT))
         self.assertIn("sha256", secret_text.make_mask(FAKE))
+
+
+class RecordTextTest(unittest.TestCase):
+    """Texts kept in records, such as a review's conversation text and log, also hide design-tool capture addresses."""
+
+    def mask(self, text: str, known: frozenset[str] = frozenset()) -> str:
+        return secret_text.mask_record_text(text, known)
+
+    def test_masks_capture_addresses_in_each_form(self) -> None:
+        cases = [
+            f"saved {CAPTURE_ADDRESS} to a file",
+            f"curl -sS '{CAPTURE_ADDRESS}' -o board.png",
+            f"see www.{CAPTURE_PATH}.png, then",
+            f"cut off: {CAPTURE_PATH[:-29]}",
+            f"[image]({CAPTURE_ADDRESS})",
+        ]
+
+        for text in cases:
+            with self.subTest(text=text[:24]):
+                masked = self.mask(text)
+
+                self.assertNotIn(CAPTURE_ID[:7], masked)
+                self.assertIn(MASK_START, masked)
+
+    def test_keeps_design_links_and_plain_text(self) -> None:
+        cases = [
+            f"board: {DESIGN_LINK}",
+            "the rule names figma.com/api/mcp/asset/ addresses as secrets",
+            "plain review text with no address",
+        ]
+
+        for text in cases:
+            with self.subTest(text=text[:24]):
+                self.assertEqual(self.mask(text), text)
+
+    def test_masks_other_secrets_and_known_values_too(self) -> None:
+        token = f"ghp_{make_fake(36, 5)}"
+        masked = self.mask(f"pushed with {token}, the hook said {FAKE}", frozenset({FAKE}))
+
+        self.assertNotIn(token, masked)
+        self.assertNotIn(FAKE, masked)
+
+    def test_masking_twice_changes_nothing_more(self) -> None:
+        once = self.mask(f"saved {CAPTURE_ADDRESS} and Authorization: Bearer {FAKE}")
+
+        self.assertEqual(self.mask(once), once)
+
+    def test_text_right_after_an_address_stays_outside_the_mask(self) -> None:
+        cases = {
+            f"saved {CAPTURE_ADDRESS}에서 받음": "에서 받음",
+            f"| {CAPTURE_ADDRESS}|next |": "|next |",
+            f"see {CAPTURE_ADDRESS}.": ".",
+            f"see {CAPTURE_ADDRESS}/{CAPTURE_ID[:16]}.png, then": ", then",
+            f"see {CAPTURE_ADDRESS}?token={CAPTURE_ID[:8]}&expires=1== now": " now",
+            f"{{{CAPTURE_ADDRESS}}}": "}",
+        }
+
+        for text, tail in cases.items():
+            with self.subTest(tail=tail):
+                masked = self.mask(text)
+
+                self.assertNotIn(CAPTURE_ID[:7], masked)
+                self.assertTrue(masked.endswith(tail))
+
+    def test_a_mask_hashes_half_a_character_pair_as_it_is(self) -> None:
+        self.assertIn("sha256", secret_text.make_mask(FAKE + "\ud83d"))
+
+    def test_upper_case_hosts_count_too(self) -> None:
+        self.assertNotIn(CAPTURE_ID[:7], self.mask(f"see HTTPS://WWW.FIGMA.COM/api/mcp/asset/{CAPTURE_ID}"))
+
+    def test_a_long_line_masks_quickly(self) -> None:
+        """An unanchored pattern took seconds on 20 KB and timed out at 80 KB (review of the plan, 2026-12-07)."""
+        started = time.monotonic()
+
+        secret_text.mask_capture_addresses("a." * 100_000 + CAPTURE_ADDRESS)
+        self.assertLess(time.monotonic() - started, 1.0)
+
+    def test_the_raw_record_copy_masks_only_addresses_and_stays_valid_json(self) -> None:
+        line = json.dumps({"text": f"saved {CAPTURE_ADDRESS}\nnext", "note": f"Authorization: Bearer {FAKE}"})
+        masked = secret_text.mask_capture_addresses(line)
+
+        self.assertNotIn(CAPTURE_ID[:7], masked)
+        self.assertIn(FAKE, masked)
+        self.assertTrue(json.loads(masked)["text"].endswith("\nnext"))
+        self.assertTrue(secret_text.has_capture_address(line))
+        self.assertFalse(secret_text.has_capture_address(masked))
+
+    def test_a_record_line_masks_every_secret_and_stays_one_json_entry(self) -> None:
+        entry = {"type": "user", "message": {"content": [{"type": "text", "text": f"Bearer {FAKE} {CAPTURE_ADDRESS}"}]}}
+        masked = secret_text.mask_record_line(json.dumps(entry) + "\n", frozenset())
+
+        self.assertTrue(masked.endswith("}\n"))
+        self.assertEqual(masked.count("\n"), 1)
+        self.assertNotIn(FAKE, masked)
+        self.assertNotIn(CAPTURE_ID[:7], masked)
+        self.assertEqual(json.loads(masked)["type"], "user")
+
+    def test_a_record_line_that_is_not_json_is_masked_as_text(self) -> None:
+        masked = secret_text.mask_record_line(f"cut {{ {CAPTURE_ADDRESS}", frozenset())
+
+        self.assertNotIn(CAPTURE_ID[:7], masked)
+
+    def test_tool_results_keep_the_address_the_session_downloads_from(self) -> None:
+        response = {"content": [{"type": "text", "text": f"Image: {CAPTURE_ADDRESS}"}]}
+
+        self.assertEqual(secret_text.mask_tool_response(response, frozenset(), False), response)
 
 
 class ToolResponseTest(unittest.TestCase):
