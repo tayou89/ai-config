@@ -70,6 +70,11 @@ GitHub's note and run for a job of the head update-branch makes that was
 cancelled before a runner took it. Jobs are listed across attempts only with
 filter=all, as GitHub lists only the latest attempt's otherwise.
 Contents are read from the bare repository at the ref asked for.
+An API path may name the repository repositoryUrl stands for, in any case, as
+the command guards do, or gh's {owner}/{repo} placeholder, as the merge tool
+does; another repository's path is not answered. `gh config get -h github.com
+user` answers the user hosts.yml in gh's settings folder names, as gh reads it
+without a network call.
 The response shapes follow gh 2.103.3 (`gh pr view --json`, the REST compare,
 ref, and update-branch endpoints) as read on 2026-11-13 and 2026-11-17, and
 the REST workflow-run listing, run-job listing, job, annotation, run, and
@@ -82,6 +87,7 @@ from __future__ import annotations
 
 import base64
 import fcntl
+import itertools
 import json
 import os
 import re
@@ -90,7 +96,7 @@ import sys
 import tempfile
 import time
 from collections.abc import Sequence
-from urllib.parse import parse_qs, unquote
+from urllib.parse import parse_qs, unquote, urlparse
 from pathlib import Path
 from typing import Any
 
@@ -139,6 +145,14 @@ HOSTNAME_OPTION = "--hostname"
 GITHUB_HOST = "github.com"
 REPOSITORY_URL_COMMAND = ["repo", "view", "--json", "url", "--jq", ".url"]
 REPOSITORY_URL_KEY = "repositoryUrl"
+LOGIN_COMMAND = ["config", "get", "-h", GITHUB_HOST, "user"]
+HOSTS_FILE = "hosts.yml"
+HOST_LINE = f"{GITHUB_HOST}:"
+USER_LINE = re.compile(r"^\s+user:\s*(\S+)\s*$")
+GH_FOLDER = "gh"
+GH_SETTINGS_VARIABLE = "GH_CONFIG_DIR"
+USER_SETTINGS_VARIABLE = "XDG_CONFIG_HOME"
+USER_SETTINGS_FOLDER = ".config"
 API_DELAY_KEY = "apiDelaySeconds"
 MERGE_DELAY_KEY = "mergeDelaySeconds"
 DELAY_KEYS = (API_DELAY_KEY, MERGE_DELAY_KEY)
@@ -174,18 +188,79 @@ def dispatch(state: dict[str, Any], arguments: list[str]) -> int:
         return list_pull_requests(state, arguments[2:])
     elif arguments[:2] == ["pr", "merge"]:
         return merge_pull_request(state, arguments[2:])
-    elif arguments[:1] == ["api"] and arguments[2:4] == [HOSTNAME_OPTION, GITHUB_HOST]:
-        return answer_api(state, arguments[1], arguments[4:])
+    elif arguments[:1] == ["api"] and HOSTNAME_OPTION in arguments[2:]:
+        return answer_named_host_api(state, arguments[1], arguments[2:])
     elif arguments[:1] == ["api"]:
-        return answer_api(state, arguments[1], arguments[2:])
+        return answer_api(state, read_api_path(state, arguments[1]), arguments[2:])
     elif arguments == REPOSITORY_URL_COMMAND:
-        print(state.get(REPOSITORY_URL_KEY, f"https://{GITHUB_HOST}/owner/repo"))
+        print(read_repository_url(state))
         return EXIT_SUCCESS
+    elif arguments == LOGIN_COMMAND:
+        return print_login()
     elif arguments[:2] == ["alias", "list"]:
         return EXIT_SUCCESS
     else:
         print(f"github_double: unsupported command {arguments}", file=sys.stderr)
         return EXIT_FAILED
+
+
+def read_repository_url(state: dict[str, Any]) -> str:
+    return state.get(REPOSITORY_URL_KEY, f"https://{GITHUB_HOST}/owner/repo")
+
+
+def answer_named_host_api(state: dict[str, Any], path: str, options: list[str]) -> int:
+    """A read naming its server, as the command guards send: it is answered only on the server the repository is on and
+    only when its path names the repository, so a read that kept gh's placeholder fails here (code review,
+    2026-12-22)."""
+    host = urlparse(read_repository_url(state)).hostname or ""
+    is_placeholder = path == REPOSITORY_PATH or path.startswith(f"{REPOSITORY_PATH}/")
+
+    if options[:2] == [HOSTNAME_OPTION, host] and not is_placeholder:
+        return answer_api(state, read_api_path(state, path), options[2:])
+    else:
+        print(f"github_double: no answer for {path} with {' '.join(options[:2])}", file=sys.stderr)
+        return EXIT_FAILED
+
+
+def read_api_path(state: dict[str, Any], path: str) -> str:
+    """The path with the repository this double stands for written as gh's placeholder, which the answers below read."""
+    named = f"repos/{urlparse(read_repository_url(state)).path.strip('/')}"
+    is_named = path.lower() == named.lower() or path.lower().startswith(f"{named.lower()}/")
+
+    return REPOSITORY_PATH + path[len(named) :] if is_named else path
+
+
+def print_login() -> int:
+    login = read_hosts_login(find_gh_folder() / HOSTS_FILE)
+
+    if login:
+        print(login)
+        return EXIT_SUCCESS
+    else:
+        print(f"could not find key \"user\" for {GITHUB_HOST}", file=sys.stderr)
+        return EXIT_FAILED
+
+
+def find_gh_folder() -> Path:
+    """gh's settings folder as gh finds it: GH_CONFIG_DIR, then XDG_CONFIG_HOME/gh, then ~/.config/gh."""
+    gh_settings = os.environ.get(GH_SETTINGS_VARIABLE)
+    user_settings = os.environ.get(USER_SETTINGS_VARIABLE)
+
+    if gh_settings:
+        return Path(gh_settings)
+    elif user_settings:
+        return Path(user_settings) / GH_FOLDER
+    else:
+        return Path.home() / USER_SETTINGS_FOLDER / GH_FOLDER
+
+
+def read_hosts_login(path: Path) -> str | None:
+    lines = path.read_text(encoding=ENCODING).splitlines() if path.is_file() else []
+    start = lines.index(HOST_LINE) + 1 if HOST_LINE in lines else len(lines)
+    block = itertools.takewhile(lambda line: not line or line[0].isspace(), lines[start:])
+    matches = [match.group(1) for match in (USER_LINE.match(line) for line in block) if match]
+
+    return matches[0] if matches else None
 
 
 def view_pull_request(state: dict[str, Any], arguments: list[str]) -> int:

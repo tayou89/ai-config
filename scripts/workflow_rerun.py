@@ -20,17 +20,26 @@ and refuses everything else:
 
 - block-style YAML only: no flow mappings, no flow sequences holding anything but
   plain words, no anchors, aliases, merge keys, quoted keys, document markers,
-  duplicate keys, tabs, or backslashes (which a double-quoted value would read as
-  escapes), and multi-line values only under `run`;
+  duplicate keys, tabs, or tags, no double-quoted value with a backslash (which it
+  reads as an escape) or not closed on its own line, no single-quoted value left
+  open, and multi-line values only under `run`;
 - triggers only pull_request, push, workflow_dispatch, and merge_group;
 - a top-level `permissions`, and every permission read, none, or read-all;
 - none of the words secrets, vars, inputs, credentials, or environment anywhere in
   the file, comments included, since those are how a workflow gets a key other
-  than the read-only token;
+  than the read-only token, except a line that is only `persist-credentials:
+  false` directly under a `with:` key, which keeps checkout from saving the token;
 - every `runs-on` one of GitHub's standard hosted runner labels, in a repository
   owned by a user account with no runners of its own registered, since a
   self-hosted runner may carry any label;
 - no job that calls another workflow with `uses`.
+
+The command guards judge `gh run rerun` only in the folder's own repository: the
+line may name it with -R or --repo and call gh by the path PATH finds it at, but
+gh's repository, the origin remote, and the name must be the same repository of
+the account gh is signed in to, whose owner is checked before GitHub is read, and
+every read names that repository (decisions 2026-12-06, 2026-12-22). pr-merge.py
+reads the repository gh finds from the folder.
 
 Such a run gets a read-only token and no other key, so it cannot change the
 repository or reach anything that needs one. It can still send a request to a
@@ -45,7 +54,9 @@ from __future__ import annotations
 import base64
 import binascii
 import json
+import os
 import re
+import shutil
 import subprocess
 import time
 from collections.abc import Mapping, Sequence
@@ -54,17 +65,18 @@ from pathlib import Path
 from typing import Any
 from urllib.parse import quote, urlparse
 
-from shell_command import CommandCall
+from shell_command import CommandCall, is_disk_remote, is_own_github_owner
 
-RUN_PATH = "repos/{{owner}}/{{repo}}/actions/runs/{run}"
-JOB_PATH = "repos/{{owner}}/{{repo}}/actions/jobs/{job}"
-REPOSITORY_PATH = "repos/{owner}/{repo}"
-RUNNERS_PATH = "repos/{owner}/{repo}/actions/runners?per_page=1"
-BRANCH_PATH = "repos/{{owner}}/{{repo}}/git/ref/heads/{branch}"
-CONTENTS_PATH = "repos/{{owner}}/{{repo}}/contents/{path}?ref={ref}"
-FILE_COMMITS_PATH = "repos/{{owner}}/{{repo}}/commits?sha={branch}&path={path}&per_page=1"
-COMPARE_PATH = "repos/{{owner}}/{{repo}}/compare/{base}...{head}"
-HEAD_PULLS_PATH = "repos/{{owner}}/{{repo}}/commits/{head}/pulls"
+RUN_PATH = "repos/{repository}/actions/runs/{run}"
+JOB_PATH = "repos/{repository}/actions/jobs/{job}"
+REPOSITORY_PATH = "repos/{repository}"
+RUNNERS_PATH = "repos/{repository}/actions/runners?per_page=1"
+BRANCH_PATH = "repos/{repository}/git/ref/heads/{branch}"
+CONTENTS_PATH = "repos/{repository}/contents/{path}?ref={ref}"
+FILE_COMMITS_PATH = "repos/{repository}/commits?sha={branch}&path={path}&per_page=1"
+COMPARE_PATH = "repos/{repository}/compare/{base}...{head}"
+HEAD_PULLS_PATH = "repos/{repository}/commits/{head}/pulls"
+FOLDER_REPOSITORY = "{owner}/{repo}"
 WORKFLOWS_FOLDER = ".github/workflows"
 WORKFLOW_SUFFIXES = (".yml", ".yaml")
 FILE_TYPE = "file"
@@ -103,9 +115,17 @@ HOSTED_RUNNERS = frozenset(
     }
 )
 FORBIDDEN_WORDS = re.compile(r"secrets|vars|inputs|credentials|environment", re.IGNORECASE)
-PLAIN_FLOW_SEQUENCE = re.compile(r"^\[[^\[\]{}&*'\"]*\]$")
-QUOTED_KEY = re.compile(r"^(-\s+)?[\"'][^\"']*[\"']\s*:")
-KEY_LINE = re.compile(r"^(-\s+)?([A-Za-z0-9_.-]+)\s*:(?:\s+(.*))?$")
+KEPT_CREDENTIALS_LINE = re.compile(r"^ +persist-credentials: false *$")
+WITH_KEY_LINES = frozenset({"with:", "- with:"})
+CLOSED_DOUBLE_QUOTED = re.compile(r'^"[^"\\]*"$')
+CLOSED_SINGLE_QUOTED = re.compile(r"^'(?:[^']|'')*'$")
+DOUBLE_QUOTE = '"'
+SINGLE_QUOTE = "'"
+TAG_MARK = "!"
+PLAIN_FLOW_SEQUENCE = re.compile(r"^\[[^\[\]{}&*'\"!]*\]$")
+QUOTED_KEY = re.compile(r"^(-\s+)*[\"'][^\"']*[\"']\s*:")
+KEY_LINE = re.compile(r"^((?:-\s+)*)([A-Za-z0-9_.-]+)\s*:(?:\s+(.*))?$")
+LIST_ITEM_MARKS = re.compile(r"^(?:-\s+)+")
 ALIAS_OR_ANCHOR = re.compile(r"(^|[\s:\[,-])[&*][A-Za-z0-9_-]")
 BLOCK_SCALAR = re.compile(r"^[|>][+-]?\d*$")
 DOCUMENT_MARKERS = ("---", "...")
@@ -113,7 +133,6 @@ MERGE_KEY = "<<"
 LIST_ITEM = "- "
 RUN_KEY = "run"
 TAB = "\t"
-BACKSLASH = "\\"
 ENCODING = "utf-8"
 BASE64_ENCODING = "base64"
 COMMENT_MARK = "#"
@@ -128,6 +147,23 @@ API_COMMAND = "api"
 REPOSITORY_URL_COMMAND = ("repo", "view", "--json", "url", "--jq", ".url")
 HOSTNAME_OPTION = "--hostname"
 GITHUB_HOST = "github.com"
+REPOSITORY_OPTIONS = frozenset({"-R", "--repo"})
+LONG_REPOSITORY_OPTION = "--repo="
+REPOSITORY_NAME = re.compile(r"(?:github\.com/)?([A-Za-z0-9_.-]+)/([A-Za-z0-9_.-]+)")
+DOT_NAMES = frozenset({".", ".."})
+GIT_SUFFIX = ".git"
+GITHUB_REMOTE = re.compile(
+    r"(?:https://(?:[^@/]+@)?github\.com/|ssh://git@github\.com/|git@github\.com:)([A-Za-z0-9_.-]+?)/([A-Za-z0-9_.-]+?)(?:\.git)?/?",
+    re.IGNORECASE,
+)
+URL_MARK = "://"
+ERROR_TEXT_LIMIT = 200
+NOT_OWNED_TEXT = "the account gh is signed in to does not own"
+REMOTE_SEPARATOR = ":"
+ORIGIN_REMOTE = "origin"
+NO_SUCH_REMOTE_EXIT = 2
+PATH_VARIABLE = "PATH"
+PARENT_FOLDER = ".."
 MIN_CALL_SECONDS = 0.5
 # The guards' own limit is 30 seconds (settings.json); a judgment of this repository took 5 to 6 seconds (2026-12-01).
 GUARD_SECONDS = 8
@@ -138,7 +174,7 @@ DEBUG_SWITCHES = frozenset({DEBUG_SWITCH, "-d"})
 FAILED_SWITCH = "--failed"
 OPTION_PREFIX = "-"
 ID_PATTERN = re.compile(r"[1-9][0-9]*")
-PLAIN_RERUN_LINE = re.compile(r"[ \t]*gh[ \t]+run[ \t]+rerun(?:[ \t]+[A-Za-z0-9-]+)*[ \t]*")
+PLAIN_RERUN_LINE = re.compile(r"[ \t]*(?:gh|/[A-Za-z0-9_./-]+)[ \t]+run[ \t]+rerun(?:[ \t]+[A-Za-z0-9_./=-]+)*[ \t]*")
 GITHUB_TARGET_VARIABLES = ("GH_REPO", "GH_HOST")
 ASK_BEFORE_PUSH_KEY = "shellGuard.askBeforePush"
 GIT_CONFIG_UNSET_EXIT = 1
@@ -170,17 +206,23 @@ class RerunCallJudgment:
 
 @dataclass(frozen=True)
 class _RerunTarget:
+    """`repository` is the OWNER/REPO the line names with -R or --repo, None when it names none."""
+
     number: str
     is_job: bool
+    repository: str | None
 
 
 @dataclass(frozen=True)
 class _GitHub:
-    """`host_options` is empty where the caller reads from gh's default server."""
+    """`host_options` is empty where the caller reads from gh's default server; `repository` is the OWNER/REPO every
+    read names, or gh's placeholder for the folder's repository; `program` is the gh that reads."""
 
     cwd: Path
     deadline: float
     host_options: tuple[str, ...]
+    repository: str
+    program: str
 
 
 class _ReadError(Exception):
@@ -211,7 +253,10 @@ def judge_rerun_calls(
 
 
 def is_rerun_call(call: CommandCall) -> bool:
-    return tuple(call.argv[: len(RERUN_COMMAND)]) == RERUN_COMMAND
+    """`gh run rerun`, with gh called by name or by a path, which judge_rerun_call checks."""
+    words = call.argv[: len(RERUN_COMMAND)]
+
+    return bool(words) and os.path.basename(words[0]) == GH_PROGRAM and tuple(words[1:]) == RERUN_COMMAND[1:]
 
 
 def describe_refusal(judgment: RerunJudgment) -> str:
@@ -230,20 +275,21 @@ def _judge_line_rerun(
     if problems:
         return _make_refusal(problems)
     else:
-        return judge_rerun_call(call, deadline)
+        return judge_rerun_call(call, environment, deadline)
 
 
-def judge_rerun_call(call: CommandCall, deadline: float) -> RerunJudgment:
-    """Judged on the run it names in the repository gh finds from its folder; never raises."""
+def judge_rerun_call(call: CommandCall, environment: Mapping[str, str], deadline: float) -> RerunJudgment:
+    """Judged on the run it names in the repository gh finds from its folder, which a name the line gives must be;
+    a named repository of another owner is refused before anything is read (decision 2026-12-06: `남의 저장소는 그대로
+    묻음`). Never raises."""
     try:
         target = _read_rerun_target(call.argv[len(RERUN_COMMAND) :])
+        program = _find_gh_program(call.argv[0], environment)
 
         if call.cwd is None:
             return _make_refusal(["the folder it runs in is not known"])
-        elif _is_asked_before_push(call.cwd, deadline):
-            return _make_refusal([f"the repository asks before each push ({ASK_BEFORE_PUSH_KEY})"])
         else:
-            return _judge_target(target, Path(call.cwd), deadline)
+            return _judge_checkout(target, call.cwd, deadline, program, environment)
     except _CommandError as error:
         return _make_refusal([str(error)])
     except _ReadError as error:
@@ -269,28 +315,106 @@ def _list_line_problems(command: str, calls: Sequence[CommandCall], environment:
 
 def _read_rerun_target(arguments: Sequence[str]) -> _RerunTarget:
     """The run or job the words name, in the forms `<run>`, `--job <job>` or `-j <job>` (which gh prefers to a run),
-    with `--failed` and `--debug` at most once each; any other word or a repeat is not read."""
+    with `--failed` and `--debug` at most once each and the repository `-R`, `--repo`, or `--repo=` names; any other
+    word or a repeat is not read."""
     positionals: list[str] = []
     jobs: list[str] = []
+    repositories: list[str] = []
     switches: list[str] = []
     takes_job = False
+    takes_repository = False
 
     for argument in arguments:
         if takes_job:
             jobs.append(argument)
             takes_job = False
+        elif takes_repository:
+            repositories.append(argument)
+            takes_repository = False
         elif argument in JOB_OPTIONS:
             takes_job = True
+        elif argument in REPOSITORY_OPTIONS:
+            takes_repository = True
+        elif argument.startswith(LONG_REPOSITORY_OPTION):
+            repositories.append(argument[len(LONG_REPOSITORY_OPTION) :])
         elif argument == FAILED_SWITCH or argument in DEBUG_SWITCHES:
             switches.append(FAILED_SWITCH if argument == FAILED_SWITCH else DEBUG_SWITCH)
         elif argument.startswith(OPTION_PREFIX):
             raise _CommandError(f"it has an option this check does not read: {argument}")
         else:
             positionals.append(argument)
-    return _make_rerun_target(positionals, jobs, switches, takes_job)
+    if takes_repository:
+        raise _CommandError("its repository option has no value")
+    else:
+        return _make_rerun_target(positionals, jobs, switches, takes_job, _read_named_repository(repositories))
 
 
-def _make_rerun_target(positionals: list[str], jobs: list[str], switches: list[str], takes_job: bool) -> _RerunTarget:
+def _read_named_repository(repositories: list[str]) -> str | None:
+    """The OWNER/REPO a -R or --repo value names, written as OWNER/REPO or github.com/OWNER/REPO; another host, an
+    address, a .git name, a dot name, or a second value is not read."""
+    if not repositories:
+        return None
+    elif len(repositories) > 1:
+        raise _CommandError("it names the repository more than once")
+    else:
+        return _read_repository_name(repositories[0])
+
+
+def _read_repository_name(value: str) -> str:
+    match = REPOSITORY_NAME.fullmatch(value)
+
+    if match is None or _is_unread_repository_name(match.group(1), match.group(2)):
+        raise _CommandError(f"it names a repository this check does not read as OWNER/REPO on {GITHUB_HOST}: {value}")
+    else:
+        return f"{match.group(1)}/{match.group(2)}"
+
+
+def _is_unread_repository_name(owner: str, name: str) -> bool:
+    return owner in DOT_NAMES or name in DOT_NAMES or name.lower().endswith(GIT_SUFFIX)
+
+
+def _is_own_repository_name(repository: str, environment: Mapping[str, str]) -> bool:
+    owner, _, _ = repository.partition("/")
+
+    return is_own_github_owner(owner, environment)
+
+
+def _find_gh_program(program: str, environment: Mapping[str, str]) -> str:
+    """The gh the call runs: `gh` itself, or the path PATH finds gh at or the file that path links to. A gh elsewhere
+    could be swapped while the judge reads GitHub, so it is not judged, and the judge reads GitHub with the gh found."""
+    found = shutil.which(GH_PROGRAM)
+    line_path = environment.get(PATH_VARIABLE)
+    found_for_line = shutil.which(GH_PROGRAM, path=line_path) if line_path is not None else None
+
+    if found is None or found != found_for_line or not _is_found_through_absolute_entries(found, line_path or ""):
+        raise _CommandError("the gh the line would run is not the one this check finds on PATH")
+    elif program == GH_PROGRAM or _is_found_gh(program, found):
+        return found
+    else:
+        raise _CommandError(f"gh is called by a path other than the one PATH finds it at: {program}")
+
+
+def _is_found_through_absolute_entries(found: str, search_path: str) -> bool:
+    """Whether every PATH entry up to the one that finds gh is absolute: a relative or empty entry is looked up from the
+    folder the line runs in, which this check's own lookup does not share (code review, 2026-12-22)."""
+    folder = os.path.normpath(os.path.dirname(found))
+    entries = [os.path.normpath(entry) if entry else entry for entry in search_path.split(os.pathsep)]
+    searched = entries[: entries.index(folder) + 1] if folder in entries else []
+
+    return bool(searched) and all(entry and os.path.isabs(entry) for entry in searched)
+
+
+def _is_found_gh(program: str, found: str) -> bool:
+    return program in (found, str(Path(found).resolve())) and PARENT_FOLDER not in Path(program).parts
+
+
+def _make_rerun_target(
+    positionals: list[str],
+    jobs: list[str],
+    switches: list[str],
+    takes_job: bool,
+    repository: str | None,
+) -> _RerunTarget:
     ids = [*positionals, *jobs]
 
     if takes_job:
@@ -302,21 +426,55 @@ def _make_rerun_target(positionals: list[str], jobs: list[str], switches: list[s
     elif not all(ID_PATTERN.fullmatch(value) for value in ids):
         raise _CommandError(f"a run or job is not a number: {' '.join(ids)}")
     elif jobs:
-        return _RerunTarget(number=jobs[0], is_job=True)
+        return _RerunTarget(number=jobs[0], is_job=True, repository=repository)
     else:
-        return _RerunTarget(number=positionals[0], is_job=False)
+        return _RerunTarget(number=positionals[0], is_job=False, repository=repository)
 
 
 def _is_asked_before_push(folder: str, deadline: float) -> bool:
     """Whether the checkout sets `shellGuard.askBeforePush`, which marks a repository whose pushes deploy."""
+    result = _run_git(folder, ["config", "--bool", "--get", ASK_BEFORE_PUSH_KEY], deadline)
+
+    if result.returncode == 0:
+        return result.stdout.strip() == GIT_TRUE
+    elif result.returncode == GIT_CONFIG_UNSET_EXIT:
+        return False
+    else:
+        raise _ReadError(f"git config {ASK_BEFORE_PUSH_KEY} failed: {result.stderr.strip()[:ERROR_TEXT_LIMIT]}")
+
+
+def _read_origin_address(folder: str, deadline: float) -> str:
+    """The address the origin remote fetches from, URL rewrites applied as gh sees them; "" when there is none."""
+    result = _run_git(folder, ["remote", "get-url", ORIGIN_REMOTE], deadline)
+
+    if result.returncode == 0:
+        return result.stdout.strip()
+    elif result.returncode == NO_SUCH_REMOTE_EXIT:
+        return ""
+    else:
+        raise _ReadError(f"git remote get-url {ORIGIN_REMOTE} failed: {result.stderr.strip()[:ERROR_TEXT_LIMIT]}")
+
+
+def _run_git(folder: str, arguments: list[str], deadline: float) -> subprocess.CompletedProcess[str]:
+    return _run_program([GIT_PROGRAM, "-C", folder, *arguments], None, deadline, "the checkout")
+
+
+def _run_program(
+    command: list[str],
+    cwd: Path | None,
+    deadline: float,
+    source: str,
+) -> subprocess.CompletedProcess[str]:
+    """One read of `source` within the time left; a start failure or a timeout is a read error."""
     seconds = deadline - time.monotonic()
 
     if seconds < MIN_CALL_SECONDS:
-        raise _ReadError("the time for reading the checkout ran out")
+        raise _ReadError(f"the time for reading {source} ran out")
     else:
         try:
-            result = subprocess.run(
-                [GIT_PROGRAM, "-C", folder, "config", "--bool", "--get", ASK_BEFORE_PUSH_KEY],
+            return subprocess.run(
+                command,
+                cwd=cwd,
                 stdin=subprocess.DEVNULL,
                 capture_output=True,
                 text=True,
@@ -325,36 +483,131 @@ def _is_asked_before_push(folder: str, deadline: float) -> bool:
                 check=False,
             )
         except (OSError, subprocess.TimeoutExpired) as error:
-            raise _ReadError(f"git config {ASK_BEFORE_PUSH_KEY}: {error}") from error
-        if result.returncode == 0:
-            return result.stdout.strip() == GIT_TRUE
-        elif result.returncode == GIT_CONFIG_UNSET_EXIT:
-            return False
-        else:
-            raise _ReadError(f"git config {ASK_BEFORE_PUSH_KEY} failed: {result.stderr.strip()[:200]}")
+            raise _ReadError(f"{' '.join([os.path.basename(command[0]), *command[1:]])}: {error}") from error
 
 
-def _judge_target(target: _RerunTarget, cwd: Path, deadline: float) -> RerunJudgment:
+def _judge_checkout(
+    target: _RerunTarget,
+    folder: str,
+    deadline: float,
+    program: str,
+    environment: Mapping[str, str],
+) -> RerunJudgment:
+    """The checkout's origin must be a github.com repository of the signed-in account and the one a name on the line
+    gives, both read on this computer, so another owner's repository is refused before GitHub is read, and gh cannot
+    pick another remote's repository past this checkout's deploy mark (decision 2026-12-06; code review, 2026-12-22)."""
+    origin = _read_origin_remote_repository(folder, deadline)
+    problems = _list_named_problems(target, origin, environment)
+
+    if problems:
+        return _make_refusal(problems)
+    elif _is_asked_before_push(folder, deadline):
+        return _make_refusal([f"the repository asks before each push ({ASK_BEFORE_PUSH_KEY})"])
+    else:
+        return _judge_target(target, origin, Path(folder), deadline, program, environment)
+
+
+def _list_named_problems(target: _RerunTarget, origin: str, environment: Mapping[str, str]) -> list[str]:
+    named = target.repository
+    problems = [
+        (
+            named is not None and not _is_own_repository_name(named, environment),
+            f"it names {named}, which {NOT_OWNED_TEXT}",
+        ),
+        (not _is_own_repository_name(origin, environment), f"the origin remote is {origin}, which {NOT_OWNED_TEXT}"),
+        (named is not None and named.lower() != origin.lower(), f"it names {named}, but the origin remote is {origin}"),
+    ]
+
+    return [text for applies, text in problems if applies]
+
+
+def _judge_target(
+    target: _RerunTarget,
+    origin: str,
+    cwd: Path,
+    deadline: float,
+    program: str,
+    environment: Mapping[str, str],
+) -> RerunJudgment:
     """`gh api` reads from the server gh is signed in to by default while `gh run rerun` goes to the repository's own
-    server (gh 2.103.3, outside review, 2026-12-01), so every read names the repository's server."""
-    host = _read_repository_host(_GitHub(cwd=cwd, deadline=deadline, host_options=()))
+    server (gh 2.103.3, outside review, 2026-12-01), so every read names the repository's server. `gh repo view` may
+    pick another repository than the checkout's (`gh repo set-default`, an upstream remote) while the deploy mark is
+    read from the checkout, so the repository gh picks must be the origin remote's and the one the line names, and every
+    read names it (review of the plan, 2026-12-22)."""
+    host, repository = _read_viewed_repository(_GitHub(cwd, deadline, (), FOLDER_REPOSITORY, program))
 
     if host == GITHUB_HOST:
-        github = _GitHub(cwd=cwd, deadline=deadline, host_options=(HOSTNAME_OPTION, host))
-
-        return _judge_run(_read_target_run(target, github), github)
+        return _judge_repository(target, origin, repository, cwd, deadline, program, environment)
     else:
         return _make_refusal([f"the repository is on {host}, not {GITHUB_HOST}"])
 
 
-def _read_repository_host(github: _GitHub) -> str:
-    url = _run_gh(REPOSITORY_URL_COMMAND, github).strip()
-    host = urlparse(url).hostname
+def _judge_repository(
+    target: _RerunTarget,
+    origin: str,
+    repository: str,
+    cwd: Path,
+    deadline: float,
+    program: str,
+    environment: Mapping[str, str],
+) -> RerunJudgment:
+    problems = _list_repository_problems(origin, repository, environment)
 
-    if host:
-        return host
+    if problems:
+        return _make_refusal(problems)
     else:
-        raise _ReadError(f"gh named no server for the repository: {url[:200]}")
+        github = _GitHub(cwd, deadline, (HOSTNAME_OPTION, GITHUB_HOST), repository, program)
+
+        return _judge_run(_read_target_run(target, github), github)
+
+
+def _list_repository_problems(origin: str, repository: str, environment: Mapping[str, str]) -> list[str]:
+    problems = [
+        (not _is_own_repository_name(repository, environment), f"gh picks {repository}, which {NOT_OWNED_TEXT}"),
+        (
+            origin.lower() != repository.lower(),
+            f"the origin remote is {origin}, but gh picks {repository} in this folder",
+        ),
+    ]
+
+    return [text for applies, text in problems if applies]
+
+
+def _read_origin_remote_repository(folder: str, deadline: float) -> str:
+    """The OWNER/REPO of the checkout's github.com origin; a missing, local, or other origin is refused, since gh may
+    then pick another remote's repository, whose deploy mark this checkout does not hold (code review, 2026-12-22)."""
+    address = _read_origin_address(folder, deadline)
+    match = GITHUB_REMOTE.fullmatch(address)
+
+    if match and not _is_unread_repository_name(match.group(1), match.group(2)):
+        return f"{match.group(1)}/{match.group(2)}"
+    elif not address:
+        raise _CommandError(f"the checkout has no {ORIGIN_REMOTE} remote")
+    elif is_disk_remote(address):
+        raise _CommandError(f"the origin remote is not a {GITHUB_HOST} repository: it is a local path")
+    else:
+        host = _read_address_host(address)
+
+        raise _CommandError(f"the origin remote is not a {GITHUB_HOST} repository: it is on {host}")
+
+
+def _read_address_host(address: str) -> str:
+    """The server of a remote address without its user part, which may hold a key."""
+    host = urlparse(address).hostname if URL_MARK in address else address.partition(REMOTE_SEPARATOR)[0]
+
+    return (host or "").rpartition("@")[2][:ERROR_TEXT_LIMIT]
+
+
+def _read_viewed_repository(github: _GitHub) -> tuple[str, str]:
+    """The server and OWNER/REPO of the repository gh picks in the folder."""
+    url = _run_gh(REPOSITORY_URL_COMMAND, github).strip()
+    parsed = urlparse(url)
+    parts = [part for part in parsed.path.split("/") if part]
+
+    if parsed.hostname and len(parts) == 2:
+        return parsed.hostname, "/".join(parts)
+    else:
+        raise _ReadError(f"gh named no repository: {url[:ERROR_TEXT_LIMIT]}")
 
 
 def _read_target_run(target: _RerunTarget, github: _GitHub) -> str:
@@ -365,7 +618,7 @@ def _read_target_run(target: _RerunTarget, github: _GitHub) -> str:
 
 
 def _read_job_run(job_id: str, github: _GitHub) -> str:
-    run_id = _read_object(JOB_PATH.format(job=job_id), github).get(RUN_ID_FIELD)
+    run_id = _read_object(_make_path(JOB_PATH, github, job=job_id), github).get(RUN_ID_FIELD)
 
     if isinstance(run_id, int) and not isinstance(run_id, bool):
         return str(run_id)
@@ -380,7 +633,7 @@ def _make_refusal(reasons: Sequence[str]) -> RerunJudgment:
 def judge_rerun(run_id: str, cwd: Path, deadline: float) -> RerunJudgment:
     """Whether re-running this run of the repository gh finds at `cwd` cannot deploy, read from gh's default server as
     pr-merge's own re-run request is sent; never raises."""
-    return _judge_run(run_id, _GitHub(cwd=cwd, deadline=deadline, host_options=()))
+    return _judge_run(run_id, _GitHub(cwd, deadline, (), FOLDER_REPOSITORY, GH_PROGRAM))
 
 
 def _judge_run(run_id: str, github: _GitHub) -> RerunJudgment:
@@ -407,12 +660,13 @@ def find_shape_problems(text: str) -> list[str]:
 
 
 def _list_rerun_problems(run_id: str, github: _GitHub) -> list[str]:
-    run = _read_object(RUN_PATH.format(run=run_id), github)
+    run = _read_object(_make_path(RUN_PATH, github, run=run_id), github)
     workflow_path = _read_text_field(run, PATH_FIELD)
     head = _read_text_field(run, HEAD_FIELD)
-    repository = _read_object(REPOSITORY_PATH, github)
+    repository = _read_object(_make_path(REPOSITORY_PATH, github), github)
     branch = _read_text_field(repository, "default_branch")
-    tip = _read_text_field(_read_object(BRANCH_PATH.format(branch=branch), github).get("object"), SHA_FIELD)
+    branch_ref = _read_object(_make_path(BRANCH_PATH, github, branch=branch), github)
+    tip = _read_text_field(branch_ref.get("object"), SHA_FIELD)
     files = _read_workflow_files(tip, github)
     shape_problems = [
         f"{path}: {problem}" for path, text in sorted(files.items()) for problem in find_shape_problems(text)
@@ -438,7 +692,7 @@ def _list_runner_problems(repository: dict[str, Any], github: _GitHub) -> list[s
     if not isinstance(owner, dict) or owner.get("type") != USER_OWNER:
         return ["an organization owns the repository, and its own runners are not listed here"]
     else:
-        count = _read_object(RUNNERS_PATH, github).get("total_count")
+        count = _read_object(_make_path(RUNNERS_PATH, github), github).get("total_count")
 
         if count == 0:
             return []
@@ -467,10 +721,11 @@ def _list_merge_problems(
     elif _read_pull_request_bases(head, github) != {branch}:
         return [f"the run's pull request does not target only {branch}"]
     else:
-        commits_path = FILE_COMMITS_PATH.format(branch=quote(branch, safe=""), path=quote(workflow_path))
+        commits_path = _make_path(FILE_COMMITS_PATH, github, branch=quote(branch, safe=""), path=quote(workflow_path))
         commits = _read_api(commits_path, github)
         change = _read_text_field(_read_only_entry(commits), SHA_FIELD)
-        status = _read_text_field(_read_object(COMPARE_PATH.format(base=change, head=head), github), "status")
+        comparison = _read_object(_make_path(COMPARE_PATH, github, base=change, head=head), github)
+        status = _read_text_field(comparison, "status")
 
         if status in ANCESTOR_STATUSES:
             return []
@@ -479,7 +734,7 @@ def _list_merge_problems(
 
 
 def _read_pull_request_bases(head: str, github: _GitHub) -> set[str]:
-    pulls = _read_api(HEAD_PULLS_PATH.format(head=head), github)
+    pulls = _read_api(_make_path(HEAD_PULLS_PATH, github, head=head), github)
 
     if isinstance(pulls, list) and pulls:
         return {_read_text_field(_read_dict(pull).get("base"), "ref") for pull in pulls}
@@ -495,7 +750,7 @@ def _read_only_entry(data: Any) -> Any:
 
 
 def _read_workflow_files(ref: str, github: _GitHub) -> dict[str, str]:
-    listing = _read_api(CONTENTS_PATH.format(path=WORKFLOWS_FOLDER, ref=ref), github)
+    listing = _read_api(_make_path(CONTENTS_PATH, github, path=WORKFLOWS_FOLDER, ref=ref), github)
 
     if not isinstance(listing, list):
         raise _ReadError(f"the {WORKFLOWS_FOLDER} listing is not a list")
@@ -522,7 +777,7 @@ def _read_workflow_path(entry: Any) -> str:
 
 
 def _read_file(path: str, ref: str, github: _GitHub) -> str:
-    answer = _read_object(CONTENTS_PATH.format(path=path, ref=ref), github)
+    answer = _read_object(_make_path(CONTENTS_PATH, github, path=path, ref=ref), github)
 
     if answer.get("encoding") != BASE64_ENCODING:
         raise _ReadError(f"{path} did not come as base64")
@@ -553,34 +808,21 @@ def _read_text_field(data: Any, field: str) -> str:
         raise _ReadError(f"the answer has no {field}")
 
 
+def _make_path(template: str, github: _GitHub, **values: str) -> str:
+    return template.format(repository=github.repository, **values)
+
+
 def _read_api(path: str, github: _GitHub) -> Any:
     return _parse_json(path, _run_gh([API_COMMAND, path, *github.host_options], github))
 
 
 def _run_gh(arguments: Sequence[str], github: _GitHub) -> str:
-    seconds = github.deadline - time.monotonic()
-    command = " ".join([GH_PROGRAM, *arguments])
+    result = _run_program([github.program, *arguments], github.cwd, github.deadline, "GitHub")
 
-    if seconds < MIN_CALL_SECONDS:
-        raise _ReadError("the time for reading GitHub ran out")
+    if result.returncode == 0:
+        return result.stdout
     else:
-        try:
-            result = subprocess.run(
-                [GH_PROGRAM, *arguments],
-                cwd=github.cwd,
-                stdin=subprocess.DEVNULL,
-                capture_output=True,
-                text=True,
-                encoding=ENCODING,
-                timeout=seconds,
-                check=False,
-            )
-        except (OSError, subprocess.TimeoutExpired) as error:
-            raise _ReadError(f"{command}: {error}") from error
-        if result.returncode == 0:
-            return result.stdout
-        else:
-            raise _ReadError(f"{command} failed: {result.stderr.strip()[:200]}")
+        raise _ReadError(f"{' '.join([GH_PROGRAM, *arguments])} failed: {result.stderr.strip()[:ERROR_TEXT_LIMIT]}")
 
 
 def _parse_json(path: str, text: str) -> Any:
@@ -633,9 +875,31 @@ def _drop_comment(text: str) -> str:
 
 
 def _list_word_problems(text: str) -> list[str]:
-    words = sorted({match.group(0).lower() for match in FORBIDDEN_WORDS.finditer(text)})
+    raw_lines = text.splitlines()
+    searched = [line for index, line in enumerate(raw_lines) if not _keeps_credentials_out(raw_lines, index)]
+    words = sorted({match.group(0).lower() for line in searched for match in FORBIDDEN_WORDS.finditer(line)})
 
     return [f"it mentions {word}" for word in words]
+
+
+def _keeps_credentials_out(raw_lines: list[str], index: int) -> bool:
+    """A line that is only `persist-credentials: false` directly under a `with:` key, as checkout's option that keeps
+    the token out of the checkout; no comment, quote, or other value."""
+    line = raw_lines[index]
+
+    return bool(KEPT_CREDENTIALS_LINE.match(line)) and _read_parent_text(raw_lines, index) in WITH_KEY_LINES
+
+
+def _read_parent_text(raw_lines: list[str], index: int) -> str:
+    """The nearest line above that holds YAML and is indented less, stripped; "" when there is none."""
+    indent = len(raw_lines[index]) - len(raw_lines[index].lstrip(" "))
+    parents = [
+        line.strip()
+        for line in reversed(raw_lines[:index])
+        if line.strip() and not line.strip().startswith(COMMENT_MARK) and len(line) - len(line.lstrip(" ")) < indent
+    ]
+
+    return parents[0] if parents else ""
 
 
 def _list_syntax_problems(lines: list[_Line]) -> list[str]:
@@ -647,12 +911,16 @@ def _list_syntax_problems(lines: list[_Line]) -> list[str]:
 def _describe_syntax_problem(line: _Line) -> str:
     text = line.text
     match = KEY_LINE.match(text)
-    value = (match.group(3) or "") if match else text.removeprefix(LIST_ITEM).strip()
+    value = (match.group(3) or "") if match else LIST_ITEM_MARKS.sub("", text).strip()
 
     if TAB in line.raw:
         return "a tab"
-    elif BACKSLASH in text:
-        return "a backslash, which a double-quoted value reads as an escape"
+    elif value.startswith(TAG_MARK):
+        return "a tag, which may read the value another way"
+    elif value.startswith(DOUBLE_QUOTE) and not CLOSED_DOUBLE_QUOTED.match(value):
+        return "a double-quoted value with a backslash, which it reads as an escape, or not closed on its line"
+    elif value.startswith(SINGLE_QUOTE) and not CLOSED_SINGLE_QUOTED.match(value):
+        return "a single-quoted value not closed on its line"
     elif text in DOCUMENT_MARKERS:
         return "a document marker"
     elif QUOTED_KEY.match(text) or text.startswith(MERGE_KEY):
@@ -663,7 +931,7 @@ def _describe_syntax_problem(line: _Line) -> str:
         return "a flow mapping"
     elif value.startswith("[") and not PLAIN_FLOW_SEQUENCE.match(value):
         return "a flow sequence with more than plain words"
-    elif BLOCK_SCALAR.match(value) and not (match and match.group(2) == RUN_KEY):
+    elif BLOCK_SCALAR.match(value) and not (match and match.group(2) == RUN_KEY and match.group(1).count("-") <= 1):
         return "a multi-line value outside run"
     elif match is None and not text.startswith(LIST_ITEM):
         return "a line that is not a key or a list item"

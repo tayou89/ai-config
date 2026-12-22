@@ -60,11 +60,11 @@ _NEGATION_PATTERN = re.compile(
 )
 _USER_ONLY_ALTERNATIVES = (
     r"비밀\s?값|비밀번호|암호|인증\s?번호|본인\s?확인|(?:열쇠|키|토큰|값)(?:을|를|은|는)?\s?[^.!?\n]{0,40}?넣|(?:열쇠|키|토큰)\s?값",
-    r"(?:확인|승인|허락|권한)\s?창|대화\s?상자|묻는\s?창|상자에서|\d\.\s?(?:Yes|No)\b|\d번|\d\s?\((?:허락|거절)\)",
+    r"(?:확인|승인|허락|권한|동의)\s?창|대화\s?상자|묻는\s?창|상자에서|\d\.\s?(?:Yes|No)\b|\d번|\d\s?\((?:허락|거절)\)",
     r"결제|카드|구입|구매|가입|계정을?\s?만들|약관|도메인|주소\s?사기|2단계\s?인증",
     r"안전장치가?\s?막|규칙(?:이|상|으로)\s?(?:막|금지)|금지돼|막아\s?두",
-    r"휴대폰|핸드폰",
-    r"\bpassword|\bpasscode|\bsecret|\bdialog\b|\bguard\b|\bphone\b",
+    r"휴대폰|핸드폰|블루투스",
+    r"\bpassword|\bpasscode|\bsecret|\bdialog\b|\bguard\b|\bphone\b|\bbluetooth\b",
 )
 _USER_ONLY_PATTERN = re.compile("|".join(_USER_ONLY_ALTERNATIVES), re.IGNORECASE)
 _CODE_PATTERN = re.compile(r"```.*?```|`[^`\n]*`", re.DOTALL)

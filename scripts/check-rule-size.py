@@ -83,14 +83,14 @@ SKILL_CHARACTER_LIMIT = 20_000
 # Skill files over the limit when the check began (2026-12-17), each held at its size until it is split.
 SKILL_CEILINGS = {
     "skills/session-management/SKILL.md": 38_461,
-    "skills/decisions-and-collaboration/SKILL.md": 28_606,
+    "skills/decisions-and-collaboration/SKILL.md": 28_598,
     "skills/emil-design-eng/SKILL.md": 27_415,
     "skills/git-commit/SKILL.md": 26_472,
     "skills/apple-design/SKILL.md": 22_880,
-    "skills/outside-review/SKILL.md": 22_682,
+    "skills/outside-review/SKILL.md": 22_678,
     "skills/code-plan/SKILL.md": 21_548,
     "codex/skills/session-management/SKILL.md": 38_439,
-    "codex/skills/decisions-and-collaboration/SKILL.md": 28_584,
+    "codex/skills/decisions-and-collaboration/SKILL.md": 28_576,
     "codex/skills/emil-design-eng/SKILL.md": 27_415,
     "codex/skills/code-style/SKILL.md": 24_911,
     "codex/skills/code-plan/SKILL.md": 23_365,

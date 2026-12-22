@@ -14,6 +14,10 @@ sh -c, eval, scripts, cd and git -C) and applies these checks:
         (neither applies in a task worktree, where the commit wrapper
         reads the folder's owner and worktree-guard-hook.py asks before a
         takeover; user decision, 2026-11-18)
+  deny  a git push it cannot read (its program, arguments, or folder
+        known only when it runs), a push that skips git push, and a line
+        that changes Git settings or a remote's address and also pushes;
+        each reason says how to write it so the push check reads it
   ask   a git push that is not routine: force, deletion, mirror, tags,
         all branches, another remote or ref, unknown options, or a
         repository that sets shellGuard.askBeforePush
@@ -32,6 +36,8 @@ sh -c, eval, scripts, cd and git -C) and applies these checks:
 
 Routine commits and pushes need no approval (user decision, 2026-11-09):
 a push of the current branch to its own remote passes without a prompt.
+Each question's first line names the ask tests that make it the user's,
+or says the guard could not judge it (decision 2026-12-20).
 
 Prints nothing when no check matches, so the normal permission flow
 decides. A command the hook cannot finish judging is refused, since not
@@ -88,8 +94,9 @@ import os
 import re
 import subprocess
 import sys
-from collections.abc import Callable, Sequence
+from collections.abc import Callable, Iterable, Sequence
 from dataclasses import dataclass
+from enum import Enum
 from pathlib import Path
 from typing import Any
 
@@ -157,14 +164,18 @@ from session_writes import (
     store_include_contents,
 )
 from shell_command import (
+    GH_ADDRESS_SCHEME_PATTERN,
     GH_BUILTIN_COMMANDS,
     GH_CONFIG_VARIABLES,
     GH_EXECUTABLES,
+    GH_HOST_VARIABLE,
     GH_OPTION_VALUE_SEPARATOR,
     GH_REPOSITORY_OPTIONS,
+    GH_REPOSITORY_VARIABLE,
     GH_SHORT_OPTION_LENGTH,
     GH_STANDARD_INPUT,
     GIT_BUILTIN_COMMANDS,
+    GIT_CONFIG_FILE_SUFFIXES,
     GIT_CONFIG_SUBCOMMAND,
     GIT_EXECUTABLES,
     UNKNOWN_TEXT_START,
@@ -174,6 +185,7 @@ from shell_command import (
     count_option_mentions,
     find_option_values,
     find_script_index,
+    has_only_own_remotes,
     is_gh_help_call,
     join_directory,
     list_gh_command_readings,
@@ -195,16 +207,40 @@ from workflow_policy import (
 )
 from workflow_rerun import RerunJudgment, describe_refusal, judge_rerun_calls
 
+
+class AskTest(str, Enum):
+    """Why a question reaches the user: one of the four ask tests (decision 2026-12-20), or an unjudged check."""
+
+    HARD_TO_UNDO = "되돌리기 어려운 일"
+    OUTSIDE = "돈·바깥·권한에 닿는 일"
+    INTERRUPTS = "지금 쓰는 것을 끊는 일"
+    USERS_OWN = "사용자 몫으로 남긴 일"
+    UNJUDGED = "감시가 판단하지 못한 일"
+
+
+@dataclass(frozen=True)
+class PushRisk:
+    text: str
+    test: AskTest
+
+    def fill(self, **values: str) -> PushRisk:
+        return PushRisk(self.text.format(**values), self.test)
+
+
+ASK_TEST_LINE = "여쭙는 까닭: {tests}.\n"
+ASK_TEST_SEPARATOR = " · "
+UNJUDGED_LINE = ASK_TEST_LINE.format(tests=AskTest.UNJUDGED.value)
+GIT_CONFIG_FILE_WRITE_TESTS = (AskTest.OUTSIDE, AskTest.UNJUDGED)
 FAILURE_POLICY = FailurePolicy.blocking(
     "shell-guard-hook",
     Decision.DENY,
     "The shell guard could not analyze this command ({error}), so it refuses it rather than let a commit, a push, a merge, or a production run through unchecked. Retry it or split it; if every command is refused, tell the user, since the README's Hooks section (failure handling) says how to repair the guard from a terminal.",
 )
 GIT_CHECK_FAILURE_REASON = "The shell guard could not finish its {check} check ({{error}}), so it refuses this command rather than let it through unchecked. Retry it; if it keeps failing, tell the user."
-SESSION_START_CHECK_FAILURE_REASON = "셸 감시가 세션 시작 검사를 끝내지 못했습니다({error}). 이 명령이 Orca에서 Claude 세션을 시작하지 않거나, --prompt 첫 줄에 이 세션이 시작했다고 적혀 있을 때만 승인해 주세요."
-SURFACE_CHECK_FAILURE_REASON = "셸 감시가 Orca 탭 종류 검사를 끝내지 못했습니다({error}). 이 명령이 Orca에서 Claude 세션을 시작하지 않거나, --surface terminal로 시작할 때만 승인해 주세요."
+SESSION_START_CHECK_FAILURE_REASON = UNJUDGED_LINE + "셸 감시가 세션 시작 검사를 끝내지 못했습니다({error}). 이 명령이 Orca에서 Claude 세션을 시작하지 않거나, --prompt 첫 줄에 이 세션이 시작했다고 적혀 있을 때만 승인해 주세요."
+SURFACE_CHECK_FAILURE_REASON = UNJUDGED_LINE + "셸 감시가 Orca 탭 종류 검사를 끝내지 못했습니다({error}). 이 명령이 Orca에서 Claude 세션을 시작하지 않거나, --surface terminal로 시작할 때만 승인해 주세요."
 CODEX_START_CHECK_FAILURE_REASON = "The shell guard could not finish its Codex start check ({error}), so it refuses this command rather than let Codex start without its reservation checked. Retry it; if it keeps failing, tell the user."
-PRODUCTION_CHECK_FAILURE_REASON = "셸 감시가 운영 모드 검사를 끝내지 못했습니다({error}). 이 명령이 운영 환경이나 배포 전 시험 환경에서 애플리케이션을 띄우지 않을 때만 승인해 주세요."
+PRODUCTION_CHECK_FAILURE_REASON = UNJUDGED_LINE + "셸 감시가 운영 모드 검사를 끝내지 못했습니다({error}). 이 명령이 운영 환경이나 배포 전 시험 환경에서 애플리케이션을 띄우지 않을 때만 승인해 주세요."
 SESSION_KEY = "session_id"
 MAX_SHOWN_INCLUDE_LINES = 8
 MAX_SHOWN_LINE_LENGTH = 160
@@ -309,28 +345,29 @@ ADOPTION_REASON = (
 )
 ADOPTION_OPEN_STATE = "아직 닫히지 않았습니다"
 ADOPTION_UNKNOWN_STATE = "앱 기록에 없어 닫혔는지 알 수 없습니다"
-FORCE_PUSH_RISK = "원격 저장소의 기록을 고쳐 씀(force push)"
-DELETE_PUSH_RISK = "원격 저장소의 브랜치나 태그를 지움"
-MIRROR_PUSH_RISK = "원격 저장소를 이 컴퓨터의 모든 브랜치·태그와 똑같이 맞춤(mirror)"
-ALL_BRANCHES_PUSH_RISK = "모든 브랜치를 올림"
-TAG_PUSH_RISK = "태그를 원격 저장소에 올림"
-OTHER_OPTION_PUSH_RISK = "평소 올리기에 쓰지 않는 옵션을 씀({options})"
-DYNAMIC_PUSH_RISK = "명령 이름이나 폴더, 인자를 실행할 때만 알 수 있음"
-GIT_ENVIRONMENT_PUSH_RISK = "올리는 내용을 바꾸는 Git 환경 변수를 정함({names})"
-FOLLOW_TAGS_PUSH_RISK = "push.followTags 설정 때문에 태그도 원격 저장소에 올림"
-UNKNOWN_FOLDER_PUSH_RISK = "감시가 볼 수 없는 폴더에서 실행함"
-DETACHED_PUSH_RISK = "현재 브랜치 없이 실행함"
-OTHER_REMOTE_PUSH_RISK = "브랜치의 원격 {expected} 대신 {remote}로 올림"
-OTHER_REF_PUSH_RISK = "현재 브랜치 말고 다른 브랜치나 태그를 올림({refs})"
-OTHER_UPSTREAM_PUSH_RISK = "현재 브랜치와 이름이 다른 원격 브랜치 {merge}로 올림"
-PUSH_DEFAULT_RISK = "감시가 평범한 올리기로 확인하지 않은 설정을 씀(push.default={value})"
-CONFIGURED_REFSPEC_PUSH_RISK = "remote.{remote}.push 설정에 정한 브랜치·태그를 올림"
-REPOSITORY_ASKS_PUSH_RISK = "올릴 때마다 묻도록 정한 저장소임(shellGuard.askBeforePush)"
-BASE_BRANCH_PUSH_RISK = "합치기 요청으로만 바뀌는 기본 브랜치에 바로 올림"
-REMOTE_ADDRESS_PUSH_RISK = "-c로 올리는 곳을 바꿈({names})"
-CONFIGURED_LINE_PUSH_REASON = (
-    "이 줄은 Git 설정을 바꾸면서 올리기도 합니다. 올리기 검사는 줄이 실행되기 전의 설정만 읽어서, 실제 올리기는 바뀐 설정을 따를 수 있습니다. 실행해도 되면 승인해 주세요.\n명령: {command}{korean_origin}"
-)
+FORCE_PUSH_RISK = PushRisk("원격 저장소의 기록을 고쳐 씀(force push)", AskTest.HARD_TO_UNDO)
+DELETE_PUSH_RISK = PushRisk("원격 저장소의 브랜치나 태그를 지움", AskTest.HARD_TO_UNDO)
+MIRROR_PUSH_RISK = PushRisk("원격 저장소를 이 컴퓨터의 모든 브랜치·태그와 똑같이 맞춤(mirror)", AskTest.HARD_TO_UNDO)
+ALL_BRANCHES_PUSH_RISK = PushRisk("모든 브랜치를 올림", AskTest.OUTSIDE)
+TAG_PUSH_RISK = PushRisk("태그를 원격 저장소에 올림", AskTest.OUTSIDE)
+OTHER_OPTION_PUSH_RISK = PushRisk("평소 올리기에 쓰지 않는 옵션을 씀({options})", AskTest.UNJUDGED)
+GIT_ENVIRONMENT_PUSH_RISK = PushRisk("올리는 내용을 바꾸는 Git 환경 변수를 정함({names})", AskTest.UNJUDGED)
+FOLLOW_TAGS_PUSH_RISK = PushRisk("push.followTags 설정 때문에 태그도 원격 저장소에 올림", AskTest.OUTSIDE)
+DETACHED_PUSH_RISK = PushRisk("현재 브랜치 없이 실행함", AskTest.UNJUDGED)
+OTHER_REMOTE_PUSH_RISK = PushRisk("브랜치의 원격 {expected} 대신 {remote}로 올림", AskTest.OUTSIDE)
+OTHER_REF_PUSH_RISK = PushRisk("현재 브랜치 말고 다른 브랜치나 태그를 올림({refs})", AskTest.OUTSIDE)
+OTHER_UPSTREAM_PUSH_RISK = PushRisk("현재 브랜치와 이름이 다른 원격 브랜치 {merge}로 올림", AskTest.OUTSIDE)
+PUSH_DEFAULT_RISK = PushRisk("감시가 평범한 올리기로 확인하지 않은 설정을 씀(push.default={value})", AskTest.UNJUDGED)
+MATCHING_PUSH_DEFAULT_RISK = PushRisk("이름이 같은 모든 브랜치를 올리는 설정을 씀(push.default=matching)", AskTest.OUTSIDE)
+CONFIGURED_REFSPEC_PUSH_RISK = PushRisk("remote.{remote}.push 설정에 정한 브랜치·태그를 올림", AskTest.OUTSIDE)
+REPOSITORY_ASKS_PUSH_RISK = PushRisk("올릴 때마다 묻도록 정한 저장소임(shellGuard.askBeforePush)", AskTest.USERS_OWN)
+BASE_BRANCH_PUSH_RISK = PushRisk("합치기 요청으로만 바뀌는 기본 브랜치에 바로 올림", AskTest.USERS_OWN)
+REMOTE_ADDRESS_PUSH_RISK = PushRisk("-c로 올리는 곳을 바꿈({names})", AskTest.OUTSIDE)
+UNREAD_PUSH_REASON = "The guard cannot tell what this push sends or where, since its program, arguments, or folder are known only when it runs: {command}{origin}. Write git push out with a literal remote and branch, quote any * in it, and cd to the folder's absolute path first; the rewritten push is checked again."
+BYPASSING_PUSH_REASON = "This command sends commits without git push, so the push check cannot read it: {command}{origin}. Use git push, which the check reads."
+SETTINGS_LINE_PUSH_REASON = "This line changes Git settings or a remote's address and also pushes, but the push check reads the settings before the line runs: {command}{origin}. Run the settings change and the push as two separate calls."
+FOREIGN_PUSH_REASON = "이 명령은 git push로 바꿔 쓸 수 없는 다른 시스템 올리기라 올리기 검사를 거치지 않습니다. 보내도 되면 승인해 주세요.\n명령: {command}{korean_origin}"
+GIT_CONFIG_FILE_WRITE_REASON = "이 명령은 Git 설정 파일을 직접 고칩니다. 원격 주소나 올리기 설정이 바뀌어도 뒤의 올리기 명령에는 드러나지 않습니다. 고쳐도 되면 승인해 주세요.\n명령: {command}{korean_origin}"
 MOVED_CONFIG_SUBCOMMAND_REASON = (
     "This git command runs a subcommand Git does not have while the line moves or adds Git settings, so an alias "
     "the guard cannot read could commit or push: {command}{origin}. Write the Git command out."
@@ -352,9 +389,6 @@ UNREAD_MATH_REASON = (
     "show the value is a number, so it could commit or push past the checks: {command}{origin}. Cut it back to the "
     "digits it starts with, as in n=${{n%%[!0123456789]*}}, or take the number from $(( )) or from wc reading its "
     "input."
-)
-LOW_LEVEL_PUSH_REASON = (
-    "이 명령은 git push가 아닌 Git 명령으로 커밋을 원격 저장소에 보낼 수 있어서 올리기 검사를 거치지 않습니다. git push로 하면 검사를 거칩니다. 실행해도 되면 승인해 주세요.\n명령: {command}{korean_origin}"
 )
 REMOTE_ADDRESS_REASON = (
     "이 명령은 원격으로 올리는 곳을 바꿉니다. 그 원격에 나중에 올릴 때는 바뀐 곳이 명령에 드러나지 않습니다. 바꿔도 되면 승인해 주세요.\n명령: {command}{korean_origin}"
@@ -455,11 +489,13 @@ CONFIG_OPTION = "-c"
 CONFIG_INCLUDE_KEY_PATTERN = re.compile(r"^include(?:if)?\.", re.IGNORECASE)
 GIT_CONFIG_LOCATION_VARIABLES = frozenset({"HOME", "XDG_CONFIG_HOME"})
 GIT_CONFIG_VARIABLE_PREFIX = "GIT_CONFIG"
-GIT_CONFIG_FILE_SUFFIXES = ("/.gitconfig", "/.git/config", "/git/config")
 COMMIT_SUBCOMMAND = "commit"
 PUSH_SUBCOMMAND = "push"
 STAGE_SUBCOMMANDS = frozenset({"add", "stage"})
 RISKY_GIT_SUBCOMMANDS = frozenset({COMMIT_SUBCOMMAND, PUSH_SUBCOMMAND}) | STAGE_SUBCOMMANDS
+PUSH_ROUTE_SUBCOMMANDS = (
+    frozenset({REMOTE_SUBCOMMAND, GIT_CONFIG_SUBCOMMAND}) | LOW_LEVEL_PUSH_SUBCOMMANDS | frozenset(FOREIGN_PUSH_ACTIONS)
+)
 ADD_ALL_FLAGS = frozenset({"-A", "--all", "--no-ignore-removal"})
 ADD_UPDATE_FLAGS = frozenset({"-u", "--update"})
 ADD_FORCE_FLAGS = frozenset({"-f", "--force"})
@@ -470,6 +506,9 @@ ADD_OPTIONS_WITH_ARGUMENT = frozenset({PATHSPEC_FILE_OPTION})
 WHOLE_TREE_PATHSPEC = ":/"
 PATHSPEC_MAGIC_PREFIX = ":"
 OPTION_END = "--"
+ATTACHED_REPOSITORY_PREFIX = "-R"
+GIT_FOLDER_SUFFIX = "/.git"
+GH_TARGET_VARIABLES = frozenset({GH_REPOSITORY_VARIABLE, GH_HOST_VARIABLE})
 STATUS_TIMEOUT_SECONDS = 10
 NO_FILE_MONITOR_OPTIONS = ("-c", "core.fsmonitor=false")
 GIT_LOCATION_OPTIONS = ("--git-dir", "--work-tree")
@@ -496,6 +535,7 @@ ROUTINE_PUSH_FLAGS = frozenset({
     "--no-progress",
 })
 ROUTINE_PUSH_DEFAULTS = frozenset({"", "simple", "current", "upstream"})
+MATCHING_PUSH_DEFAULT = "matching"
 UPSTREAM_PUSH_DEFAULT = "upstream"
 PUSH_DEFAULT_KEY = "push.default"
 PUSH_FOLLOW_TAGS_KEY = "push.followtags"
@@ -708,7 +748,8 @@ def _judge_calls(command: str, calls: list[CommandCall], session_id: str | None)
     """Run each check on its own, so a check that fails gives its own answer and keeps the others' findings."""
     offers: list[IncludeOffer] = []
     git_commands = find_git_commands(calls)
-    merge_calls = [call for call in add_inner_calls(calls).calls if is_pull_request_merge(call) and not is_remote(call)]
+    inner_calls = add_inner_calls(calls).calls
+    merge_calls = [call for call in inner_calls if is_pull_request_merge(call) and not is_remote(call)]
     git_environment = find_git_environment_names(calls)
     checks = [
         make_git_check("commit", Decision.DENY, functools.partial(find_commit_reasons, git_commands)),
@@ -722,7 +763,17 @@ def _judge_calls(command: str, calls: list[CommandCall], session_id: str | None)
         ),
         make_git_check("commit file list", Decision.DENY, functools.partial(find_dynamic_file_reasons, calls)),
         make_git_check("credential", Decision.DENY, functools.partial(find_credential_reasons, calls, git_commands)),
-        Check(functools.partial(find_merge_findings, merge_calls), Decision.DENY, make_git_failure_reason("merge")),
+        Check(
+            functools.partial(find_merge_findings, merge_calls, inner_calls),
+            Decision.DENY,
+            make_git_failure_reason("merge"),
+        ),
+        make_git_check("unread push", Decision.DENY, functools.partial(find_unread_push_reasons, git_commands)),
+        make_git_check(
+            "bypassing push",
+            Decision.DENY,
+            functools.partial(find_bypassing_push_reasons, calls, git_commands),
+        ),
         make_git_check("push", Decision.ASK, functools.partial(find_push_reasons, git_commands, git_environment)),
         make_git_check("push route", Decision.ASK, functools.partial(find_push_route_reasons, calls, git_commands)),
         make_git_check("GitHub write", Decision.ASK, functools.partial(find_github_write_reasons, command, calls)),
@@ -778,16 +829,55 @@ def make_findings(decision: Decision, find_reasons: Callable[[], list[str]]) -> 
     return [Finding(decision, reason) for reason in find_reasons()]
 
 
-def find_merge_findings(merge_calls: list[CommandCall]) -> list[Finding]:
+def find_merge_findings(merge_calls: list[CommandCall], calls: list[CommandCall]) -> list[Finding]:
     """Refuse a pull request merge where the repository records the pull-request workflow, and ask before any other."""
-    return [make_merge_finding(call) for call in merge_calls]
+    moves_repository = moves_gh_repository(calls)
+
+    return [make_merge_finding(call, moves_repository) for call in merge_calls]
 
 
-def make_merge_finding(call: CommandCall) -> Finding:
+def make_merge_finding(call: CommandCall, moves_repository: bool) -> Finding:
     if is_guarded_merge(call):
         return Finding(Decision.DENY, describe_call(MERGE_TOOL_REASON, call))
     else:
-        return Finding(Decision.ASK, describe_call(MERGE_APPROVAL_REASON, call))
+        reason = describe_call(MERGE_APPROVAL_REASON, call)
+
+        return Finding(Decision.ASK, label_ask(list_merge_tests(call, moves_repository), reason))
+
+
+def list_merge_tests(call: CommandCall, moves_repository: bool) -> list[AskTest]:
+    """Every merge reaches GitHub. The guard reads no remote repository's workflow record, so a merge it cannot read,
+    one that names its repository or server, and one in a folder it cannot place or whose remotes include another
+    owner's are unjudged; one in the user's own checkout asks because its recorded workflow is not pull requests, which
+    the user decides (code review, 2026-12-22)."""
+    is_own_checkout = has_only_own_remotes(call.cwd, os.environ)
+
+    if call.knows_every_word() and is_own_checkout and not names_merge_repository(call, moves_repository):
+        return [AskTest.OUTSIDE, AskTest.USERS_OWN]
+    else:
+        return [AskTest.OUTSIDE, AskTest.UNJUDGED]
+
+
+def names_merge_repository(call: CommandCall, moves_repository: bool) -> bool:
+    """Whether a merge names its repository or server: -R/--repo, a pull request address, GH_REPO or GH_HOST, or a gh
+    api request, whose path or GraphQL query names one."""
+    readings = list_gh_command_readings(call.argv)
+    names_address = any(GH_ADDRESS_SCHEME_PATTERN.match(word) for word in call.argv[1:])
+    assigned = {name for name, _ in list_call_assignments(call)}
+    names_variable = bool((assigned | set(os.environ)) & GH_TARGET_VARIABLES)
+    is_api = any(call.argv[reading[0]] == GH_API_COMMAND for reading in readings if reading)
+
+    return has_gh_repository_option(call.argv[1:]) or names_address or names_variable or is_api or moves_repository
+
+
+def has_gh_repository_option(arguments: list[str]) -> bool:
+    """-R or --repo with its value apart or after `=`, and any word that may be -R with its value attached, which gh's
+    option reader takes too; it labels questions only, since the pull-request merge refusal must not become a question
+    (code review, 2026-12-22)."""
+    options = arguments[: arguments.index(OPTION_END)] if OPTION_END in arguments else arguments
+    has_attached = any(word.startswith(ATTACHED_REPOSITORY_PREFIX) for word in options)
+
+    return bool(find_option_values(arguments, GH_REPOSITORY_OPTIONS)) or has_attached
 
 
 def find_git_commands(calls: list[CommandCall]) -> list[tuple[CommandCall, GitCommand]]:
@@ -815,12 +905,23 @@ def parse_dashed_git_command(call: CommandCall) -> GitCommand | None:
 
 
 def parse_dynamic_git_command(call: CommandCall) -> GitCommand | None:
+    """A git whose program is hidden, as `$(which git) push` is. A subcommand that pushes around git push, changes
+    where pushes go, or changes Git's settings counts only where the line itself hides the program's name, as
+    has_hidden_git_subcommand reads it, since launchers and scripts on disk pass such words to other programs (code
+    review, 2026-12-22)."""
     git_command = parse_git_command(["git", *call.argv[1:]], call.cwd) if call.dynamic_name else None
+    hides_program = call.dynamic_name and not call.is_from_script_file and not has_written_name(call.argv[0])
+    is_risky = git_command is not None and git_command.subcommand in RISKY_GIT_SUBCOMMANDS
+    is_route = git_command is not None and hides_program and is_push_route_subcommand(git_command.subcommand)
 
-    if git_command and git_command.subcommand in RISKY_GIT_SUBCOMMANDS:
+    if is_risky or is_route:
         return git_command
     else:
         return None
+
+
+def is_push_route_subcommand(subcommand: str) -> bool:
+    return subcommand in PUSH_ROUTE_SUBCOMMANDS or subcommand.startswith(REMOTE_HELPER_PREFIX)
 
 
 def find_commit_reasons(git_commands: list[tuple[CommandCall, GitCommand]]) -> list[str]:
@@ -870,7 +971,7 @@ def find_moved_subcommand_reasons(calls: list[CommandCall]) -> list[str]:
     replace it, so the call asks rather than being read by the subcommand written (check of the code, 2026-12-22).
     One with no written subcommand is refused as hidden instead."""
     return [
-        describe_call(MOVED_SUBCOMMAND_REASON, call)
+        label_ask([AskTest.UNJUDGED], describe_call(MOVED_SUBCOMMAND_REASON, call))
         for call in calls
         if may_move_git_subcommand(call) and parse_git_command(call.argv, call.cwd) is not None
     ]
@@ -884,30 +985,71 @@ def has_written_name(program: str) -> bool:
 
 
 def find_push_route_reasons(calls: list[CommandCall], git_commands: list[tuple[CommandCall, GitCommand]]) -> list[str]:
-    """Ask before a low-level or foreign push, a change to where a remote's pushes go, and any settings change in a
-    line that also pushes, since the push check knows remotes by name and reads the settings before the line runs; it
-    reads them with the push's own `-c` options, so those count only in the push check."""
-    low_level = [call for call, git_command in git_commands if is_low_level_push(git_command)]
-    rerouting = [call for call, git_command in git_commands if is_push_route_change(git_command)]
-    pushes = [call for call, git_command in git_commands if is_listed_push(git_command)]
-    has_push = bool(low_level) or bool(pushes)
-    configuring = [call for call in list_configuring_calls(calls, git_commands) if call not in [*rerouting, *pushes]]
+    """Ask before a push to another system, and before a change to where a remote's pushes go or a shell write to a Git
+    settings file on a line that does not push, since a later push names the remote alone; a line that also pushes is
+    refused by find_bypassing_push_reasons."""
+    has_push = has_line_push(git_commands)
+    foreign = [call for call, git_command in git_commands if is_foreign_push(git_command)]
+    rerouting = [] if has_push else [call for call, git_command in git_commands if is_push_route_change(git_command)]
+    editing = [] if has_push else [call for call in list_git_config_file_writes(calls) if call not in rerouting]
+    file_write_reasons = [describe_call(GIT_CONFIG_FILE_WRITE_REASON, call) for call in editing]
 
     return [
-        *(describe_call(LOW_LEVEL_PUSH_REASON, call) for call in low_level),
-        *(describe_call(REMOTE_ADDRESS_REASON, call) for call in rerouting),
-        *(describe_call(CONFIGURED_LINE_PUSH_REASON, call) for call in (configuring if has_push else [])),
+        *(label_ask([AskTest.OUTSIDE], describe_call(FOREIGN_PUSH_REASON, call)) for call in foreign),
+        *(label_ask([AskTest.OUTSIDE], describe_call(REMOTE_ADDRESS_REASON, call)) for call in rerouting),
+        *(label_ask(GIT_CONFIG_FILE_WRITE_TESTS, reason) for reason in file_write_reasons),
     ]
 
 
-def is_low_level_push(git_command: GitCommand) -> bool:
-    """A push that skips `git push`: the plumbing commands, a remote helper run by hand, and the bridges that send
-    commits to another system."""
-    subcommand = git_command.subcommand
-    foreign_action = FOREIGN_PUSH_ACTIONS.get(subcommand)
-    is_foreign_push = foreign_action is not None and foreign_action in git_command.arguments
+def find_bypassing_push_reasons(
+    calls: list[CommandCall],
+    git_commands: list[tuple[CommandCall, GitCommand]],
+) -> list[str]:
+    """Refuse a push that skips git push, and a settings or remote change on a line that pushes, since the push check
+    reads the settings before the line runs; it reads a git push's own -c options, so those count only there."""
+    bypassing = [call for call, git_command in git_commands if is_bypassing_push(git_command)]
+    listed_pushes = [call for call, git_command in git_commands if is_listed_push(git_command)]
+    rerouting = [call for call, git_command in git_commands if is_push_route_change(git_command)]
+    configuring = [call for call in list_configuring_calls(calls, git_commands) if call not in listed_pushes]
+    changes = [*configuring, *(call for call in rerouting if call not in configuring)]
+    changing = changes if has_line_push(git_commands) else []
 
-    return subcommand in LOW_LEVEL_PUSH_SUBCOMMANDS or subcommand.startswith(REMOTE_HELPER_PREFIX) or is_foreign_push
+    return [
+        *(describe_call(BYPASSING_PUSH_REASON, call) for call in bypassing),
+        *(describe_call(SETTINGS_LINE_PUSH_REASON, call) for call in changing),
+    ]
+
+
+def find_unread_push_reasons(git_commands: list[tuple[CommandCall, GitCommand]]) -> list[str]:
+    """Refuse a push the guard cannot read and say how to write it out, since the ask tests judge only what is known
+    (decision 2026-12-20); the rewritten push is judged again."""
+    return [
+        describe_call(UNREAD_PUSH_REASON, call)
+        for call, git_command in git_commands
+        if is_listed_push(git_command) and not (git_command.work_dir and call.knows_every_word())
+    ]
+
+
+def is_bypassing_push(git_command: GitCommand) -> bool:
+    """A push that skips `git push`: the plumbing commands and a remote helper run by hand."""
+    subcommand = git_command.subcommand
+
+    return subcommand in LOW_LEVEL_PUSH_SUBCOMMANDS or subcommand.startswith(REMOTE_HELPER_PREFIX)
+
+
+def is_foreign_push(git_command: GitCommand) -> bool:
+    """A bridge that sends commits to another system, which git push cannot replace."""
+    foreign_action = FOREIGN_PUSH_ACTIONS.get(git_command.subcommand)
+
+    return foreign_action is not None and foreign_action in git_command.arguments
+
+
+def is_line_push(git_command: GitCommand) -> bool:
+    return is_listed_push(git_command) or is_bypassing_push(git_command) or is_foreign_push(git_command)
+
+
+def has_line_push(git_commands: list[tuple[CommandCall, GitCommand]]) -> bool:
+    return any(is_line_push(git_command) for _, git_command in git_commands)
 
 
 def is_listed_push(git_command: GitCommand) -> bool:
@@ -921,9 +1063,17 @@ def list_configuring_calls(
     """Calls that change Git settings: a `git config` write, a setting given with `-c` or `--config-env`, or a
     shell write to a Git settings file. Settings given through variables count in the push check itself."""
     writing = [call for call, git_command in git_commands if changes_git_settings(git_command)]
-    editing = [call for call in calls if any(is_git_config_file(path) for path in call.list_written_files())]
+    editing = list_git_config_file_writes(calls)
 
     return [*writing, *(call for call in editing if not any(call is other for other in writing))]
+
+
+def list_git_config_file_writes(calls: list[CommandCall]) -> list[CommandCall]:
+    """Calls that write or replace a Git settings file, copies and moves included, read from the folder each runs in
+    (code review, 2026-12-22)."""
+    return [
+        call for call in calls if any(is_git_config_file(path, call.cwd) for path in call.list_changed_files())
+    ]
 
 
 def changes_git_settings(git_command: GitCommand) -> bool:
@@ -935,8 +1085,14 @@ def changes_git_settings(git_command: GitCommand) -> bool:
     return is_config_write or gives_settings
 
 
-def is_git_config_file(path: str) -> bool:
-    return f"/{path}".endswith(GIT_CONFIG_FILE_SUFFIXES)
+def is_git_config_file(path: str, folder: str | None) -> bool:
+    """A Git settings file, or a `.git` folder a copy or move may put one into, as `cp x .git/` does (code review,
+    2026-12-22)."""
+    expanded = os.path.expanduser(path)
+    placed = os.path.join(folder, expanded) if folder else expanded
+    normalized = f"/{os.path.normpath(placed).casefold()}"
+
+    return normalized.endswith(GIT_CONFIG_FILE_SUFFIXES) or normalized.endswith(GIT_FOLDER_SUFFIX)
 
 
 def find_moved_config_reasons(
@@ -946,7 +1102,7 @@ def find_moved_config_reasons(
     """Refuse a subcommand Git does not have, which runs an alias, when the line moves Git's settings or writes them by
     hand, since the alias the expansion read may not be the one that runs; a plain `git config alias.x` write is
     followed by the expansion itself."""
-    moves_settings = moves_git_settings(calls) or any(is_git_config_file(path) for path in list_line_writes(calls))
+    moves_settings = moves_git_settings(calls) or bool(list_git_config_file_writes(calls))
     unknown = [
         call
         for call, git_command in git_commands
@@ -1048,7 +1204,7 @@ def is_allowed_rerun(judgment: RerunJudgment | None, moves_settings: bool) -> bo
 
 
 def describe_github_write(call: CommandCall, judgment: RerunJudgment | None) -> str:
-    reason = describe_call(GITHUB_WRITE_REASON, call)
+    reason = label_ask([AskTest.OUTSIDE], describe_call(GITHUB_WRITE_REASON, call))
 
     if judgment is None or judgment.allowed:
         return reason
@@ -1452,7 +1608,13 @@ def make_offer(root: str, paths: list[str], from_index: bool, index_file: str | 
 def make_include_reason(call: CommandCall, paths: Sequence[str], offer: IncludeOffer, session_id: str) -> str:
     listing = "\n".join(describe_unproven_lines(offer, index, path, session_id) for index, path in enumerate(paths))
 
-    return INCLUDE_UNRECORDED_REASON.format(lines=listing, command=show_command(call), korean_origin=show_korean_origin(call))
+    reason = INCLUDE_UNRECORDED_REASON.format(
+        lines=listing,
+        command=show_command(call),
+        korean_origin=show_korean_origin(call),
+    )
+
+    return label_ask([AskTest.INTERRUPTS], reason)
 
 
 def describe_unproven_lines(offer: IncludeOffer, index: int, path: str, session_id: str) -> str:
@@ -1521,13 +1683,15 @@ def make_adoption_reason(call: CommandCall, sender: str, files: list[str], recor
     shown = f"{title}, {sender}" if title else sender
     state = ADOPTION_OPEN_STATE if record is not None else ADOPTION_UNKNOWN_STATE
 
-    return ADOPTION_REASON.format(
+    reason = ADOPTION_REASON.format(
         sender=shown,
         files=", ".join(files),
         state=state,
         command=show_command(call),
         korean_origin=show_korean_origin(call),
     )
+
+    return label_ask([AskTest.INTERRUPTS], reason)
 
 
 def find_commit_wrapper_files(argv: list[str]) -> list[str]:
@@ -1598,23 +1762,22 @@ def find_push_risks(
     git_command: GitCommand,
     flags: set[str],
     environment_names: list[str],
-) -> list[str]:
+) -> list[PushRisk]:
+    """A push the guard cannot read is refused by find_unread_push_reasons, so only its option risks count here."""
     positionals = list_positionals(git_command.arguments, PUSH_OPTIONS_WITH_ARGUMENT)
     names = ", ".join(environment_names)
     overrides = sorted(key for key in git_command.config_values if REMOTE_ADDRESS_KEY_PATTERN.match(key))
     risks = [
         *find_push_option_risks(flags, positionals[1:]),
-        *([GIT_ENVIRONMENT_PUSH_RISK.format(names=names)] if environment_names else []),
-        *([REMOTE_ADDRESS_PUSH_RISK.format(names=", ".join(overrides))] if overrides else []),
+        *([GIT_ENVIRONMENT_PUSH_RISK.fill(names=names)] if environment_names else []),
+        *([REMOTE_ADDRESS_PUSH_RISK.fill(names=", ".join(overrides))] if overrides else []),
     ]
-    is_dynamic = call.dynamic_name or call.unknown_arguments or bool(call.dynamic_words)
+    work_dir = git_command.work_dir
 
-    if is_dynamic:
-        return [*risks, DYNAMIC_PUSH_RISK]
-    elif git_command.work_dir:
-        return [*risks, *find_target_push_risks(git_command, git_command.work_dir, positionals)]
+    if work_dir and call.knows_every_word():
+        return [*risks, *find_target_push_risks(git_command, work_dir, positionals)]
     else:
-        return [*risks, UNKNOWN_FOLDER_PUSH_RISK]
+        return risks
 
 
 def list_push_flags(arguments: list[str]) -> list[str]:
@@ -1631,7 +1794,7 @@ def list_push_flags(arguments: list[str]) -> list[str]:
     return flags
 
 
-def find_push_option_risks(flags: set[str], refspecs: list[str]) -> list[str]:
+def find_push_option_risks(flags: set[str], refspecs: list[str]) -> list[PushRisk]:
     names = {flag.split("=", 1)[0] for flag in flags}
     forces = bool(names & PUSH_FORCE_FLAGS) or any(refspec.startswith(FORCE_REFSPEC_PREFIX) for refspec in refspecs)
     deletes = bool(names & PUSH_DELETE_FLAGS) or any(refspec.startswith(DELETE_REFSPEC_PREFIX) for refspec in refspecs)
@@ -1642,13 +1805,13 @@ def find_push_option_risks(flags: set[str], refspecs: list[str]) -> list[str]:
         (PUSH_MIRROR_FLAG in names, MIRROR_PUSH_RISK),
         (bool(names & PUSH_ALL_BRANCH_FLAGS), ALL_BRANCHES_PUSH_RISK),
         (bool(names & PUSH_TAG_FLAGS), TAG_PUSH_RISK),
-        (bool(other_options), OTHER_OPTION_PUSH_RISK.format(options=", ".join(other_options))),
+        (bool(other_options), OTHER_OPTION_PUSH_RISK.fill(options=", ".join(other_options))),
     ]
 
     return [risk for applies, risk in risks if applies]
 
 
-def find_target_push_risks(git_command: GitCommand, work_dir: str, positionals: list[str]) -> list[str]:
+def find_target_push_risks(git_command: GitCommand, work_dir: str, positionals: list[str]) -> list[PushRisk]:
     """Git answers 1 for a detached HEAD, which is no branch rather than a failure."""
     branch = read_git_output(git_command, work_dir, CURRENT_BRANCH_ARGUMENTS, NO_CURRENT_BRANCH_EXIT_CODES).strip()
 
@@ -1658,7 +1821,12 @@ def find_target_push_risks(git_command: GitCommand, work_dir: str, positionals: 
         return [DETACHED_PUSH_RISK]
 
 
-def find_branch_push_risks(git_command: GitCommand, work_dir: str, branch: str, positionals: list[str]) -> list[str]:
+def find_branch_push_risks(
+    git_command: GitCommand,
+    work_dir: str,
+    branch: str,
+    positionals: list[str],
+) -> list[PushRisk]:
     config = read_git_config(git_command, work_dir)
     remote = find_push_remote(config, branch)
     target = positionals[0] if positionals else remote
@@ -1672,12 +1840,17 @@ def find_branch_push_risks(git_command: GitCommand, work_dir: str, branch: str, 
         and merge != f"{BRANCH_REF_PREFIX}{branch}"
     )
     configured_refspecs = config.get(REMOTE_PUSH_REFSPEC_KEY.format(remote=target))
+    push_default_risk = (
+        MATCHING_PUSH_DEFAULT_RISK
+        if push_default == MATCHING_PUSH_DEFAULT
+        else PUSH_DEFAULT_RISK.fill(value=push_default)
+    )
     risks = [
-        (target != remote, OTHER_REMOTE_PUSH_RISK.format(remote=target, expected=remote)),
-        (bool(other_refspecs), OTHER_REF_PUSH_RISK.format(refs=", ".join(other_refspecs))),
-        (not refspecs and push_default not in ROUTINE_PUSH_DEFAULTS, PUSH_DEFAULT_RISK.format(value=push_default)),
-        (not refspecs and pushes_other_upstream, OTHER_UPSTREAM_PUSH_RISK.format(merge=merge)),
-        (bool(configured_refspecs), CONFIGURED_REFSPEC_PUSH_RISK.format(remote=target)),
+        (target != remote, OTHER_REMOTE_PUSH_RISK.fill(remote=target, expected=remote)),
+        (bool(other_refspecs), OTHER_REF_PUSH_RISK.fill(refs=", ".join(other_refspecs))),
+        (not refspecs and push_default not in ROUTINE_PUSH_DEFAULTS, push_default_risk),
+        (not refspecs and pushes_other_upstream, OTHER_UPSTREAM_PUSH_RISK.fill(merge=merge)),
+        (bool(configured_refspecs), CONFIGURED_REFSPEC_PUSH_RISK.fill(remote=target)),
         (is_config_true(read_config_value(config, REMOTE_MIRROR_KEY.format(remote=target))), MIRROR_PUSH_RISK),
         (is_config_true(read_config_value(config, PUSH_FOLLOW_TAGS_KEY)), FOLLOW_TAGS_PUSH_RISK),
         (is_config_true(read_config_value(config, ASK_BEFORE_PUSH_KEY)), REPOSITORY_ASKS_PUSH_RISK),
@@ -1725,10 +1898,21 @@ def read_git_output(
     return run_git_output([*make_git_base(git_command, work_dir), *arguments], empty_exit_codes)
 
 
-def describe_push(call: CommandCall, risks: list[str]) -> str:
-    unique_risks = RISK_SEPARATOR.join(dict.fromkeys(risks))
+def describe_push(call: CommandCall, risks: list[PushRisk]) -> str:
+    unique_risks = RISK_SEPARATOR.join(dict.fromkeys(risk.text for risk in risks))
+    reason = PUSH_REASON.format(risks=unique_risks, command=show_command(call), korean_origin=show_korean_origin(call))
 
-    return PUSH_REASON.format(risks=unique_risks, command=show_command(call), korean_origin=show_korean_origin(call))
+    return label_ask([risk.test for risk in risks], reason)
+
+
+def label_ask(tests: Iterable[AskTest], reason: str) -> str:
+    """Each question's first line names the tests that make it the user's (decision 2026-12-20)."""
+    names = ASK_TEST_SEPARATOR.join(dict.fromkeys(test.value for test in tests))
+
+    if names:
+        return ASK_TEST_LINE.format(tests=names) + reason
+    else:
+        raise ValueError("a question must name at least one ask test")
 
 
 def find_production_reasons(calls: list[CommandCall]) -> list[str]:
@@ -1743,7 +1927,7 @@ def find_production_reasons(calls: list[CommandCall]) -> list[str]:
                 command=show_command(call),
                 korean_origin=show_korean_origin(call),
             )
-            reasons.append(reason)
+            reasons.append(label_ask([AskTest.OUTSIDE], reason))
     return reasons
 
 
