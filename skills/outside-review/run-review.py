@@ -13,7 +13,9 @@ after `--` for Codex and as the prompt option's value for Gemini, so its text ne
 option, and the answer, log, and Gemini's file list are new files the script creates beside the
 brief, refusing a name that already exists or is a link, so the command cannot overwrite any
 other file. Codex's own command rules and connected tools (such as its browser tool) still apply
-inside the run, as in any review.
+inside the run, as in any review. The script refuses a brief that holds a design-tool capture address, and writes the
+answer and log a line at a time through the shared masking for records, which the reviewer's own reads and quotes
+would otherwise copy into the synced notes folder (2026-12-07).
 
 Codex starts only after the budget tool marks the reservation on the brief's first line running:
 it must be this session's own unused review reservation (`agent-usage/codex-budget.py`, decision
@@ -25,22 +27,30 @@ The answer goes to <folder>/review-<topic>.md and the reviewer's progress to <fo
 """
 
 import argparse
+import codecs
 import contextlib
 import importlib.util
+import math
 import os
 import re
+import selectors
 import signal
 import subprocess
 import sys
-from collections.abc import Callable
+import threading
+import time
+from collections.abc import Callable, Iterator
 from dataclasses import dataclass
 from pathlib import Path
 from types import ModuleType
 from typing import Protocol, TextIO
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
+sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "scripts"))
 
 import gemini_review as gemini
+from secret_reads import list_known_values
+from secret_text import has_capture_address, mask_record_text
 
 CODEX_PROGRAM = "codex"
 MODEL = "gpt-6-astra"
@@ -71,6 +81,15 @@ STOPPED_OUTPUT_WAIT_SECONDS = 30
 GEMINI_REVIEWER = "gemini"
 CODEX_REVIEWER = "codex"
 FAILED_REVIEW_EXIT = 1
+OUTPUT_INCOMPLETE_EXIT = 4
+DRAIN_SECONDS = 30
+WAIT_SECONDS = 1.0
+READ_SIZE = 65536
+# Windows has no SIGHUP.
+STOP_SIGNALS = tuple(getattr(signal, name) for name in ("SIGTERM", "SIGHUP") if hasattr(signal, name))
+OUTPUT_LEFT_OPEN = f"a program Codex started still held its output open {DRAIN_SECONDS} seconds after Codex ended"
+OUTPUT_INCOMPLETE = "Codex exited {returncode}, but its answer or log is incomplete: {reason}."
+MASKING_FAILURE_LINE = "[a line was left out: masking failed ({kind})]\n"
 _BUDGET_SCRIPT = Path(__file__).resolve().parent.parent / "agent-usage" / "codex-budget.py"
 _BUDGET_MODULE = "codex_budget"
 
@@ -91,6 +110,28 @@ class CodexSettings:
     effort: str
     sandbox: str
     searches: bool = False
+
+
+class ReviewerStart:
+    """Whether the reviewer's process started: an error after it, closing the run's files included, keeps the files
+    and a Codex reservation and is reported as incomplete output, while one before it removes what the run created
+    (review of the code, 2026-12-23)."""
+
+    def __init__(self) -> None:
+        self.is_started = False
+
+    def mark_started(self) -> None:
+        self.is_started = True
+
+
+class IncompleteOutputError(Exception):
+    """An error after the reviewer started: the files it was writing and a Codex reservation's running state are
+    kept, and the run is reported as failed with incomplete output, never as a run that did not start (review of the
+    plan, 2026-12-23)."""
+
+    def describe(self) -> str:
+        """Names the error's kind only, since its message could quote what was being masked."""
+        return type(self.__cause__ or self).__name__
 
 
 class StartedReservation(Protocol):
@@ -211,8 +252,20 @@ def check_brief_is_plain_file(brief: Path) -> None:
 
 
 def check_brief_text(brief_text: str) -> None:
+    check_brief_not_empty(brief_text)
+    check_brief_has_no_capture_address(brief_text)
+
+
+def check_brief_not_empty(brief_text: str) -> None:
     if brief_text.strip() in ("", STDIN_MARKER):
         raise ValueError("The brief is empty, so there is nothing to review.")
+
+
+def check_brief_has_no_capture_address(brief_text: str) -> None:
+    """The brief goes to another vendor and stays in the notes folder, and the design rules keep capture addresses out
+    of both (user decision, 2026-11-18)."""
+    if has_capture_address(brief_text):
+        raise ValueError("The brief holds a design-tool capture address; name the saved capture file instead.")
 
 
 def check_root(root: Path) -> None:
@@ -250,17 +303,169 @@ def parse_arguments(argv: list[str]) -> argparse.Namespace:
         return arguments
 
 
-def run_codex(command: list[str], answer: TextIO, log: TextIO) -> int:
-    finished = subprocess.run(command, stdin=subprocess.DEVNULL, stdout=answer, stderr=log, check=False)
+class MaskedLines:
+    """Writes one of Codex's outputs to its file a line at a time through the shared masking for records, so a secret
+    or a design-tool capture address the reviewer read or quoted never reaches the notes folder, which syncs to the
+    other computer while a review runs (2026-12-07). After a failed write it keeps taking output without writing, so
+    Codex never blocks on a full pipe. A private key's body lines are judged one line at a time, so only its first
+    line is sure to be masked."""
 
-    return finished.returncode
+    def __init__(self, target: TextIO, known_values: frozenset[str]) -> None:
+        self._target = target
+        self._known_values = known_values
+        self._decoder = codecs.getincrementaldecoder(ENCODING)(errors="replace")
+        self._pending: list[str] = []
+        self.errors: list[Exception] = []
+
+    def add(self, data: bytes) -> None:
+        """The start of an unfinished line is kept in pieces and joined once its end arrives, so a long line costs
+        no more than its length (review of the plan, 2026-12-23)."""
+        text = self._decoder.decode(data)
+
+        if "\n" in text:
+            *lines, rest = "".join([*self._pending, text]).split("\n")
+            self._pending = [rest]
+            for line in lines:
+                self._write(line + "\n")
+        else:
+            self._pending.append(text)
+
+    def finish(self) -> None:
+        rest = "".join([*self._pending, self._decoder.decode(b"", final=True)])
+
+        self._pending = []
+        if rest:
+            self._write(rest)
+
+    def _write(self, line: str) -> None:
+        if not self.errors:
+            try:
+                self._target.write(mask_line(line, self._known_values))
+                self._target.flush()
+            except (OSError, ValueError) as error:
+                self.errors.append(error)
+
+
+def mask_line(line: str, known_values: frozenset[str]) -> str:
+    """A line the masking cannot judge, such as one holding a value it cannot hash or nested too deep, is left out
+    rather than written as it is, since any line written unmasked would stay in the synced notes folder; any other
+    error stops the run as incomplete before the line is written."""
+    try:
+        return mask_record_text(line, known_values)
+    except (ValueError, RecursionError) as error:
+        return MASKING_FAILURE_LINE.format(kind=type(error).__name__)
+
+
+def run_codex(command: list[str], answer: TextIO, log: TextIO, start: ReviewerStart) -> int:
+    """A stop before Codex ends (Ctrl-C, SIGTERM, SIGHUP) stops Codex too, as subprocess.run does, keeping what the
+    answer and log hold so far."""
+    known_values = list_known_values()
+
+    with contextlib.ExitStack() as resources:
+        resources.enter_context(stop_on_signals())
+        process = resources.enter_context(start_codex(command))
+
+        start.mark_started()
+        try:
+            return copy_outputs(process, answer, log, known_values)
+        except BaseException:
+            process.kill()
+            raise
+
+
+def start_codex(command: list[str]) -> subprocess.Popen[bytes]:
+    return subprocess.Popen(command, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+
+
+def copy_outputs(process: subprocess.Popen[bytes], answer: TextIO, log: TextIO, known_values: frozenset[str]) -> int:
+    """A run whose answer or log is incomplete fails with its own exit code, naming Codex's, and keeps both files and
+    its reservation's running state, since Codex did run."""
+    streams = ((process.stdout, answer), (process.stderr, log))
+    copies = {stream.fileno(): MaskedLines(target, known_values) for stream, target in streams if stream}
+    reason = find_incomplete_reason(process, copies)
+    returncode = process.wait()
+
+    if reason:
+        print(OUTPUT_INCOMPLETE.format(returncode=returncode, reason=reason), file=sys.stderr)
+        return OUTPUT_INCOMPLETE_EXIT
+    else:
+        return returncode
+
+
+def find_incomplete_reason(process: subprocess.Popen[bytes], copies: dict[int, MaskedLines]) -> str:
+    """Why the answer or log is incomplete, or an empty text when both are whole; a read error stops Codex, whose
+    output can no longer be taken."""
+    try:
+        is_left_open = read_outputs(process, copies)
+    except OSError as error:
+        process.kill()
+        return f"its output could not be read ({type(error).__name__})"
+    else:
+        errors = [error for copy in copies.values() for error in copy.errors]
+
+        if errors:
+            return f"the file could not be written ({type(errors[0]).__name__})"
+        elif is_left_open:
+            return OUTPUT_LEFT_OPEN
+        else:
+            return ""
+
+
+def read_outputs(process: subprocess.Popen[bytes], copies: dict[int, MaskedLines]) -> bool:
+    """Reads both outputs in this thread, which a stop signal reaches at once, until each ends or DRAIN_SECONDS after
+    Codex ends, since a program Codex started may hold an output open; says whether one was still open then."""
+    deadline = math.inf
+
+    with selectors.DefaultSelector() as selector:
+        for descriptor in copies:
+            selector.register(descriptor, selectors.EVENT_READ)
+        while selector.get_map() and time.monotonic() < deadline:
+            if deadline == math.inf and process.poll() is not None:
+                deadline = time.monotonic() + DRAIN_SECONDS
+            for key, _ in selector.select(WAIT_SECONDS):
+                read_once(selector, key.fd, copies[key.fd])
+        is_left_open = bool(selector.get_map())
+    for copy in copies.values():
+        copy.finish()
+    return is_left_open
+
+
+def read_once(selector: selectors.BaseSelector, descriptor: int, copy: MaskedLines) -> None:
+    data = os.read(descriptor, READ_SIZE)
+
+    if data:
+        copy.add(data)
+    else:
+        selector.unregister(descriptor)
+
+
+@contextlib.contextmanager
+def stop_on_signals() -> Iterator[None]:
+    """SIGTERM and SIGHUP stop the run as Ctrl-C does, so Codex stops with it rather than writing on into closed
+    pipes; only the main thread may set them."""
+    if threading.current_thread() is threading.main_thread():
+        previous = {number: signal.signal(number, _stop_on_termination) for number in STOP_SIGNALS}
+
+        try:
+            yield
+        finally:
+            for number, handler in previous.items():
+                signal.signal(number, handler)
+    else:
+        yield
 
 
 def report_result(returncode: int, files: RunFiles) -> int:
     answer_path = files.folder / files.answer
     log_path = files.folder / files.log
 
-    if returncode != 0:
+    if returncode == OUTPUT_INCOMPLETE_EXIT:
+        print(
+            f"{files.label} failed with exit {returncode} (incomplete output, or Codex's own exit); see {log_path}",
+            file=sys.stderr,
+        )
+        return returncode
+    elif returncode != 0:
         print(f"{files.label} failed: Codex exited {returncode}; see {log_path}", file=sys.stderr)
         return returncode
     elif answer_path.stat().st_size == 0:
@@ -274,17 +479,27 @@ def report_result(returncode: int, files: RunFiles) -> int:
 def run_in_new_files(folder_descriptor: int, answer_file: str, log_file: str, command: list[str]) -> int:
     """Remove the files this run created when Codex never started, so a failed start leaves no empty answer."""
     created: list[str] = []
+    start = ReviewerStart()
 
     try:
         with open_new_file(folder_descriptor, answer_file) as answer:
             created.append(answer_file)
             with open_new_file(folder_descriptor, log_file) as log:
                 created.append(log_file)
-                return run_codex(command, answer, log)
-    except Exception:
-        for name in created:
+                return run_codex(command, answer, log, start)
+    except Exception as error:
+        if start.is_started:
+            raise IncompleteOutputError(error) from error
+        else:
+            remove_created_files(folder_descriptor, created)
+            raise
+
+
+def remove_created_files(folder_descriptor: int, created: list[str]) -> None:
+    """A file already gone or not removable leaves the error that stopped the run as the one reported."""
+    for name in created:
+        with contextlib.suppress(OSError):
             os.unlink(name, dir_fd=folder_descriptor)
-        raise
 
 
 def run_on_reservation(brief_text: str, kind: str, files: RunFiles, make_command: CommandMaker) -> int:
@@ -293,6 +508,12 @@ def run_on_reservation(brief_text: str, kind: str, files: RunFiles, make_command
 
     try:
         returncode = _run_started(brief_text, kind, folder_descriptor, files, make_command)
+    except IncompleteOutputError as error:
+        print(
+            f"{files.label} stopped after Codex started ({error.describe()}); see {files.folder / files.log}",
+            file=sys.stderr,
+        )
+        returncode = OUTPUT_INCOMPLETE_EXIT
     finally:
         os.close(folder_descriptor)
     return report_result(returncode, files)
@@ -310,6 +531,8 @@ def _run_started(
 
     try:
         return run_in_new_files(folder_descriptor, files.answer, files.log, make_command(reservation))
+    except IncompleteOutputError:
+        raise
     except Exception:
         give_up(reservation.identifier)
         raise
@@ -381,6 +604,13 @@ def _run_gemini_review_in_slot(brief: Path, brief_text: str, root: Path, slot: g
             root,
             slot.list_inherited_descriptors(),
         )
+    except IncompleteOutputError as error:
+        print(
+            f"{files.label} failed with exit {OUTPUT_INCOMPLETE_EXIT}: Gemini ran, but its answer or log could not be "
+            f"written whole ({error.describe()}); see {files.folder / files.log}",
+            file=sys.stderr,
+        )
+        return OUTPUT_INCOMPLETE_EXIT
     finally:
         os.close(folder_descriptor)
     return _report_gemini_outcome(outcome, files)
@@ -396,6 +626,7 @@ def _run_gemini_in_new_files(
 ) -> gemini.ReviewOutcome:
     """Remove the files this run created when Gemini never ran, so a failed start leaves no empty answer."""
     created: list[str] = []
+    start = ReviewerStart()
 
     try:
         with open_new_file(folder_descriptor, file_list) as listing:
@@ -405,11 +636,16 @@ def _run_gemini_in_new_files(
             created.append(files.answer)
             with open_new_file(folder_descriptor, files.log) as log:
                 created.append(files.log)
-                return _run_gemini(command, root, answer, log, inherited)
+                return _run_gemini(command, root, answer, log, inherited, start)
+    except Exception as error:
+        if start.is_started:
+            raise IncompleteOutputError(error) from error
+        else:
+            remove_created_files(folder_descriptor, created)
+            raise
     except BaseException:
-        for name in created:
-            with contextlib.suppress(OSError):
-                os.unlink(name, dir_fd=folder_descriptor)
+        if not start.is_started:
+            remove_created_files(folder_descriptor, created)
         raise
 
 
@@ -419,6 +655,7 @@ def _run_gemini(
     answer: TextIO,
     log: TextIO,
     inherited: tuple[int, ...],
+    start: ReviewerStart,
 ) -> gemini.ReviewOutcome:
     """agy runs in a process group of its own, stopped whole when it outlives its own print timeout or this script is
     interrupted, so a hung or abandoned run cannot keep spending the share; it also holds the review slot's lock, so a
@@ -435,6 +672,7 @@ def _run_gemini(
         start_new_session=sys.platform != gemini.WINDOWS,
         pass_fds=inherited,
     ) as process:
+        start.mark_started()
         try:
             output, errors = process.communicate(timeout=gemini.OUTER_TIMEOUT_SECONDS)
             is_timed_out = False
@@ -446,11 +684,19 @@ def _run_gemini(
             _stop_run(process)
             raise
     outcome = gemini.read_outcome(output.splitlines(), process.returncode, is_timed_out)
+    known_values = list_known_values()
 
-    log.write(output)
-    log.write(errors)
-    answer.write(outcome.answer)
+    write_masked(log, output, known_values)
+    write_masked(log, errors, known_values)
+    write_masked(answer, outcome.answer, known_values)
     return outcome
+
+
+def write_masked(target: TextIO, text: str, known_values: frozenset[str]) -> None:
+    """Gemini's answer and event stream reach this script whole, so they are masked a line at a time as Codex's are,
+    before any of it is written to the synced notes folder (2026-12-23)."""
+    target.writelines(mask_line(line, known_values) for line in text.splitlines(keepends=True))
+    target.flush()
 
 
 def _stop_run(process: subprocess.Popen[str]) -> tuple[str, str]:
@@ -607,12 +853,12 @@ def _find_local_path(named: str) -> str:
 def main(argv: list[str]) -> int:
     arguments = parse_arguments(argv)
 
-    signal.signal(signal.SIGTERM, _stop_on_termination)
     try:
         check_arguments(arguments.brief, arguments.root)
         gemini_model = gemini.CARBON_MODEL if arguments.carbon else gemini.MODEL
 
-        return run_review(arguments.brief, arguments.root, arguments.reviewer, gemini_model)
+        with stop_on_signals():
+            return run_review(arguments.brief, arguments.root, arguments.reviewer, gemini_model)
     except (budget.RunRefusal, gemini.GeminiRefusal, OSError, ValueError) as error:
         print(f"run-review: {describe_failure(error, REVIEW_OUTCOME)}", file=sys.stderr)
         return REFUSED_EXIT

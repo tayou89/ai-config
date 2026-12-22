@@ -2,22 +2,35 @@
 
 from __future__ import annotations
 
+import errno
 import importlib.util
 import io
 import os
+import signal
 import subprocess
+import sys
 import tempfile
+import threading
+import time
 import unittest
 import uuid
+from collections.abc import Callable
 from contextlib import redirect_stderr, redirect_stdout
 from pathlib import Path
 from types import ModuleType
-from typing import Any, Callable
+from typing import TYPE_CHECKING, Any, BinaryIO, TextIO
 from unittest import mock
+
+from secret_fakes import CAPTURE_ADDRESS, CAPTURE_ID, FAKE
+
+if TYPE_CHECKING:
+    from typing import Self
 
 REPOSITORY_ROOT = Path(__file__).resolve().parent.parent
 RUN_SCRIPT = REPOSITORY_ROOT / "skills" / "outside-review" / "run-review.py"
 NOT_A_REPOSITORY = subprocess.CompletedProcess([], 128, stdout="", stderr="")
+LINE_COUNT = 1500
+FINISH_SECONDS = 60
 
 
 def load_module(path: Path, name: str) -> ModuleType:
@@ -33,6 +46,25 @@ def load_module(path: Path, name: str) -> ModuleType:
 
 
 runner = load_module(RUN_SCRIPT, "outside_review_run")
+
+
+class FullDisk(io.RawIOBase):
+    """A file on a full disk: every write fails, so a buffered writer keeps its bytes until close fails too."""
+
+    def writable(self) -> bool:
+        return True
+
+    def write(self, data: object) -> int:
+        raise OSError(errno.ENOSPC, "No space left on device")
+
+
+def open_on_full_disk(descriptor: int) -> TextIO:
+    os.close(descriptor)
+    return io.TextIOWrapper(io.BufferedWriter(FullDisk()), encoding="utf-8")
+
+
+# The masking module the runner imported from the shared scripts folder it put on the import path.
+masking = sys.modules["secret_text"]
 SESSION = "session"
 KIND_REVIEW: str = runner.budget.KIND_REVIEW
 
@@ -67,20 +99,54 @@ def read_state(budget: ModuleType, identifier: str) -> str:
     return str(budget._read_reservation_strictly(identifier).state)
 
 
+def make_filled_pipe(text: str) -> BinaryIO:
+    """A real pipe already holding the text and closed for writing, as Codex's output is once it ends."""
+    reader, writer = os.pipe()
+
+    os.write(writer, text.encode("utf-8"))
+    os.close(writer)
+    return open(reader, "rb")
+
+
+class FakeProcess:
+    """Codex as `subprocess.Popen` starts it: its answer and progress come through the pipes the runner reads."""
+
+    def __init__(self, answer_text: str, returncode: int = 0, progress_text: str = "progress\n") -> None:
+        self.stdout = make_filled_pipe(answer_text)
+        self.stderr = make_filled_pipe(progress_text)
+        self.killed = False
+        self._returncode = returncode
+
+    def __enter__(self) -> Self:
+        return self
+
+    def __exit__(self, *details: object) -> None:
+        self.stdout.close()
+        self.stderr.close()
+
+    def poll(self) -> int:
+        return self._returncode
+
+    def wait(self) -> int:
+        return self._returncode
+
+    def kill(self) -> None:
+        self.killed = True
+
+
 def fake_codex(answer_text: str, returncode: int = 0) -> tuple[Callable[..., Any], list[Any]]:
-    """The runner calls `subprocess.run` for the repository check too, so the fake answers `git` apart."""
+    """The runner calls `subprocess.run` for the repository check and `subprocess.Popen` for Codex; the fake stands
+    in for both and answers `git` apart."""
     calls: list[Any] = []
 
-    def run(command: list[str], **options: Any) -> subprocess.CompletedProcess[str]:
+    def start(command: list[str], **options: Any) -> subprocess.CompletedProcess[str] | FakeProcess:
         calls.append((command, options))
         if command[0] == "git":
             return NOT_A_REPOSITORY
         else:
-            options["stdout"].write(answer_text)
-            options["stderr"].write("progress\n")
-            return subprocess.CompletedProcess(command, returncode)
+            return FakeProcess(answer_text, returncode)
 
-    return run, calls
+    return start, calls
 
 
 class CommandTest(unittest.TestCase):
@@ -211,8 +277,9 @@ class RunTest(unittest.TestCase):
         output = io.StringIO()
         errors = io.StringIO()
         patched_run = mock.patch.object(runner.subprocess, "run", side_effect=run)
+        patched_start = mock.patch.object(runner.subprocess, "Popen", side_effect=run)
 
-        with patched_run, redirect_stdout(output), redirect_stderr(errors):
+        with patched_run, patched_start, redirect_stdout(output), redirect_stderr(errors):
             returncode = runner.main(self.arguments)
         return returncode, output.getvalue(), errors.getvalue()
 
@@ -397,6 +464,234 @@ class RunTest(unittest.TestCase):
             runner.main(["--brief", str(self.brief), "--root", str(self.folder), "--reviewer", "codex", "--carbon"])
         self.assertEqual(exited.exception.code, runner.REFUSED_EXIT)
         self.assertIn("cannot go with --reviewer codex", errors.getvalue())
+
+
+class FailingFile(io.StringIO):
+    def write(self, text: str) -> int:
+        raise OSError(28, "No space left on device")
+
+
+class MaskedOutputTest(unittest.TestCase):
+    """A real process on real pipes: each stream holds far more than a pipe's buffer, so a runner that read one
+    stream at a time would hang."""
+
+    def setUp(self) -> None:
+        folder = tempfile.TemporaryDirectory()
+
+        self.addCleanup(folder.cleanup)
+        self.folder = Path(folder.name)
+
+    def make_program(self, returncode: int = 0) -> list[str]:
+        program = (
+            "import sys\n"
+            f"for index in range({LINE_COUNT}):\n"
+            f"    print('answer', index, {CAPTURE_ADDRESS!r})\n"
+            f"    print('progress', index, {CAPTURE_ADDRESS!r}, file=sys.stderr)\n"
+            f"sys.exit({returncode})\n"
+        )
+
+        return [sys.executable, "-c", program]
+
+    def run_within_limit(self, command: list[str], answer: io.TextIOBase, log: io.TextIOBase) -> int:
+        results: list[int] = []
+        worker = threading.Thread(
+            target=lambda: results.append(runner.run_codex(command, answer, log, runner.ReviewerStart())), daemon=True
+        )
+
+        worker.start()
+        worker.join(FINISH_SECONDS)
+        self.assertFalse(worker.is_alive(), "the runner hung on a full pipe")
+        return results[0]
+
+    def run_to_files(self, command: list[str]) -> tuple[int, str, str]:
+        answer_path = self.folder / "answer.md"
+        log_path = self.folder / "progress.log"
+
+        with open(answer_path, "w", encoding="utf-8") as answer, open(log_path, "w", encoding="utf-8") as log:
+            returncode = self.run_within_limit(command, answer, log)
+        return returncode, answer_path.read_text(encoding="utf-8"), log_path.read_text(encoding="utf-8")
+
+    def track_processes(self) -> list[subprocess.Popen[bytes]]:
+        processes: list[subprocess.Popen[bytes]] = []
+        real_start = subprocess.Popen
+
+        def start(*arguments: Any, **options: Any) -> subprocess.Popen[bytes]:
+            processes.append(real_start(*arguments, **options))
+            return processes[-1]
+
+        patcher = mock.patch.object(runner.subprocess, "Popen", side_effect=start)
+
+        patcher.start()
+        self.addCleanup(patcher.stop)
+        return processes
+
+    def test_capture_addresses_never_reach_the_answer_or_the_log(self) -> None:
+        returncode, answer, log = self.run_to_files(self.make_program(3))
+
+        self.assertEqual(returncode, 3)
+        self.assertNotIn(CAPTURE_ID[:7], answer + log)
+        self.assertEqual(answer.count("\n"), LINE_COUNT)
+        self.assertEqual(log.count(masking.MASK_PREFIX), LINE_COUNT)
+
+    def test_a_line_the_masking_cannot_judge_is_left_out(self) -> None:
+        with mock.patch.object(runner, "mask_record_text", side_effect=ValueError):
+            returncode, answer, log = self.run_to_files(self.make_program())
+
+        self.assertEqual(returncode, 0)
+        self.assertNotIn(CAPTURE_ID[:7], answer + log)
+        self.assertEqual(answer.count("masking failed (ValueError)"), LINE_COUNT)
+
+    def test_a_failed_write_still_lets_codex_finish_and_fails_the_run(self) -> None:
+        errors = io.StringIO()
+
+        with redirect_stderr(errors):
+            returncode = self.run_within_limit(self.make_program(), FailingFile(), io.StringIO())
+        self.assertEqual(returncode, runner.OUTPUT_INCOMPLETE_EXIT)
+        self.assertIn("Codex exited 0, but its answer or log is incomplete", errors.getvalue())
+
+    def test_a_program_holding_the_output_open_fails_the_run_after_the_wait(self) -> None:
+        """Codex ends, but a program it started keeps the answer's pipe open; the runner waits DRAIN_SECONDS only."""
+        program = (
+            "import subprocess, sys\n"
+            "held = subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(120)'])\n"
+            "print(held.pid, file=sys.stderr)\n"
+            "print('answer')\n"
+        )
+        errors = io.StringIO()
+        started = time.monotonic()
+
+        with mock.patch.object(runner, "DRAIN_SECONDS", 1), redirect_stderr(errors):
+            returncode, answer, log = self.run_to_files([sys.executable, "-c", program])
+        os.kill(int(log.split()[0]), signal.SIGKILL)
+        self.assertLess(time.monotonic() - started, FINISH_SECONDS / 2)
+        self.assertEqual(returncode, runner.OUTPUT_INCOMPLETE_EXIT)
+        self.assertEqual(answer, "answer\n")
+        self.assertIn("still held its output open", errors.getvalue())
+
+    def test_a_read_error_stops_codex_and_fails_the_run_keeping_its_files(self) -> None:
+        processes = self.track_processes()
+        failing = mock.patch.object(runner, "read_once", side_effect=OSError(5, "Input/output error"))
+        errors = io.StringIO()
+
+        with failing, redirect_stderr(errors):
+            returncode = runner.run_codex(self.make_program(), io.StringIO(), io.StringIO(), runner.ReviewerStart())
+        self.assertEqual(returncode, runner.OUTPUT_INCOMPLETE_EXIT)
+        self.assertIn("could not be read (OSError)", errors.getvalue())
+        self.assertEqual(processes[0].wait(FINISH_SECONDS), -signal.SIGKILL)
+
+    def test_a_stop_while_codex_runs_stops_codex(self) -> None:
+        processes = self.track_processes()
+        stopped = mock.patch.object(runner, "copy_outputs", side_effect=KeyboardInterrupt)
+
+        with stopped, self.assertRaises(KeyboardInterrupt):
+            runner.run_codex(
+                [sys.executable, "-c", "import time\ntime.sleep(120)"],
+                io.StringIO(),
+                io.StringIO(),
+                runner.ReviewerStart(),
+            )
+        self.assertEqual(processes[0].wait(FINISH_SECONDS), -signal.SIGKILL)
+
+    def test_a_terminate_signal_during_the_run_stops_codex(self) -> None:
+        """Codex itself sends the runner SIGTERM, so the signal arrives while the runner waits for output."""
+        processes = self.track_processes()
+        program = "import os, signal, time\nos.kill(os.getppid(), signal.SIGTERM)\ntime.sleep(120)"
+
+        with self.assertRaises(KeyboardInterrupt):
+            runner.run_codex([sys.executable, "-c", program], io.StringIO(), io.StringIO(), runner.ReviewerStart())
+        self.assertEqual(processes[0].wait(FINISH_SECONDS), -signal.SIGKILL)
+
+    def test_a_terminate_signal_stops_the_run_like_ctrl_c(self) -> None:
+        handlers = {number: signal.getsignal(number) for number in runner.STOP_SIGNALS}
+
+        with self.assertRaises(KeyboardInterrupt), runner.stop_on_signals():
+            os.kill(os.getpid(), signal.SIGTERM)
+            time.sleep(FINISH_SECONDS)
+        self.assertEqual({number: signal.getsignal(number) for number in runner.STOP_SIGNALS}, handlers)
+
+    def test_a_brief_holding_a_capture_address_is_refused(self) -> None:
+        with self.assertRaises(ValueError):
+            runner.check_brief_text(f"Budget reservation: x\nsee {CAPTURE_ADDRESS}")
+        runner.check_brief_text("Budget reservation: x\nsee the saved capture file")
+
+    def test_a_codex_brief_holding_a_capture_address_takes_no_reservation_and_writes_nothing(self) -> None:
+        with tempfile.TemporaryDirectory() as folder:
+            brief = Path(folder) / "review-brief-x.md"
+            brief.write_text(f"Budget reservation: x\nsee {CAPTURE_ADDRESS}", encoding="utf-8")
+            with mock.patch.object(runner.budget, "start_run") as start, self.assertRaises(ValueError):
+                runner.run_review(brief, Path(folder), runner.CODEX_REVIEWER)
+
+            start.assert_not_called()
+            self.assertEqual([path.name for path in Path(folder).iterdir()], [brief.name])
+
+    def test_a_disk_that_fills_after_codex_started_keeps_the_files_and_the_reservation(self) -> None:
+        """A buffered write fails again when its file is closed, outside run_codex (review of the code, 2026-12-23)."""
+        with tempfile.TemporaryDirectory() as folder:
+            files = runner.RunFiles(Path(folder), "review-x.md", "review-x.log", "review")
+            program = [sys.executable, "-c", "print('the review')"]
+            with (
+                mock.patch.object(runner.budget, "start_run", return_value=mock.Mock(identifier="r1")),
+                mock.patch.object(runner.budget, "abandon_run") as abandon,
+                mock.patch.object(runner, "_open_text_file", side_effect=open_on_full_disk),
+                redirect_stdout(io.StringIO()),
+                redirect_stderr(io.StringIO()) as errors,
+            ):
+                returncode = runner.run_on_reservation("brief", "review", files, lambda _: program)
+
+            abandon.assert_not_called()
+            self.assertEqual(returncode, runner.OUTPUT_INCOMPLETE_EXIT)
+            self.assertIn("review-x.log", errors.getvalue())
+            self.assertEqual(sorted(path.name for path in Path(folder).iterdir()), ["review-x.log", "review-x.md"])
+
+    def test_a_long_line_arriving_in_pieces_is_kept_in_linear_time(self) -> None:
+        """Joining the pending start again at every read took seconds for a 16 MB line (review of the plan,
+        2026-12-23); the masking itself is timed in the shared masking's tests."""
+        target = io.StringIO()
+        lines = runner.MaskedLines(target, frozenset())
+        piece = b"x" * 16_384
+        started = time.monotonic()
+
+        with mock.patch.object(runner, "mask_line", side_effect=lambda line, known: line):
+            for _ in range(1024):
+                lines.add(piece)
+            lines.add(b"\nnext")
+            lines.finish()
+
+        self.assertLess(time.monotonic() - started, 2.0)
+        self.assertEqual(target.getvalue(), "x" * 16_384 * 1024 + "\nnext")
+
+    def test_an_address_split_across_reads_is_masked_whole(self) -> None:
+        target = io.StringIO()
+        lines = runner.MaskedLines(target, frozenset())
+        data = f"see {CAPTURE_ADDRESS}\n".encode()
+
+        for start in range(0, len(data), 7):
+            lines.add(data[start : start + 7])
+        lines.finish()
+
+        self.assertNotIn(CAPTURE_ID, target.getvalue())
+        self.assertTrue(target.getvalue().startswith("see "))
+
+    def test_an_unexpected_error_after_codex_started_keeps_the_files_and_the_reservation(self) -> None:
+        with tempfile.TemporaryDirectory() as folder:
+            files = runner.RunFiles(Path(folder), "review-x.md", "review-x.log", "review")
+            reservation = mock.Mock(identifier="r1")
+            program = [sys.executable, "-c", f"print('key {FAKE}')"]
+            with (
+                mock.patch.object(runner.budget, "start_run", return_value=reservation),
+                mock.patch.object(runner.budget, "abandon_run") as abandon,
+                mock.patch.object(runner, "mask_record_text", side_effect=TypeError("unexpected")),
+                redirect_stdout(io.StringIO()),
+                redirect_stderr(io.StringIO()) as errors,
+            ):
+                returncode = runner.run_on_reservation("brief", "review", files, lambda _: program)
+            written = (Path(folder) / "review-x.md").read_text(encoding="utf-8")
+
+            abandon.assert_not_called()
+            self.assertEqual(returncode, runner.OUTPUT_INCOMPLETE_EXIT)
+            self.assertIn("stopped after Codex started (TypeError)", errors.getvalue())
+            self.assertNotIn(FAKE, written)
+            self.assertTrue((Path(folder) / "review-x.log").exists())
 
 
 if __name__ == "__main__":

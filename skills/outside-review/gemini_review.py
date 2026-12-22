@@ -95,7 +95,9 @@ GIT_NULL_SEPARATED = "-z"
 NULL_SEPARATOR = "\0"
 SKIPPED_FOLDERS = frozenset({GIT_FOLDER, "node_modules", ".venv", "__pycache__", ".mypy_cache", ".ruff_cache", ".pytest_cache"})
 MAXIMUM_SCANNED_FILES = 50_000
-EXTRA_DENIED = ("~/.gemini", "~/.codex")
+# Conversation records hold capture addresses and any secret a tool returned; reviewers get the masked text and copy
+# the transcript text tool writes (2026-12-23).
+EXTRA_DENIED = ("~/.gemini", "~/.codex", "~/.claude/projects")
 PERSONAL_FOLDERS = ("~/Desktop", "~/Documents", "~/Downloads", "~/Movies", "~/Music", "~/Pictures")
 CLAUDE_HOME = "~/.claude"
 # What install.py puts in the Claude folder that a review checks the work against, but its settings, which keep each

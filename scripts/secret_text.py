@@ -23,6 +23,8 @@ _FINGERPRINT_MIN_LENGTH = 20
 _TEXT_VALUE_MIN_LENGTH = 4
 _TYPED_VALUE_MIN_LENGTH = 6
 _TEXT_ENCODING = "utf-8"
+# A value read from JSON or kept from bytes that are not UTF-8 can hold half of a character pair, which hashes as is.
+_UNPAIRED_SURROGATES = "surrogatepass"
 _JSON_STARTS = ("{", "[")
 _IMAGE_TYPE = "image"
 _TYPE_KEY = "type"
@@ -265,6 +267,13 @@ _TOKEN_PATTERNS = (
 _AUTH_SCHEME_KIND = "authorization header"
 _AUTH_SCHEME_PATTERN = re.compile(r"\b(?:Bearer|Basic|Token|Bot)\s+(?P<value>[A-Za-z0-9._~+/=:-]{8,})")
 _URL_PASSWORD_KIND = "password in an address"
+CAPTURE_ADDRESS_KIND = "Figma capture address"
+# The identifier and any path, query, or padding after it are ASCII and end at the first character an address cannot
+# hold, so a particle written after it in another script, a table's bar, or a sentence's last dot stays outside the
+# mask (reviews of the plan and the code, 2026-12-23).
+_CAPTURE_ADDRESS_PATTERN = re.compile(
+    r"figma\.com/api/mcp/asset/[A-Za-z0-9_~%-]+(?:[./:?&+=]+[A-Za-z0-9_~%-]+)*=*", re.IGNORECASE
+)
 _URL_PASSWORD_PATTERN = re.compile(r"\b[a-z][a-z0-9+.-]*://[^\s:/@'\"]*:(?P<value>[^\s@/'\"]+)@")
 _KEY_VALUE_PATTERN = re.compile(
     r"""(?P<key>[A-Za-z_][A-Za-z0-9_.-]{0,60})(?P<close>["']?)(?P<separator>[ \t]*(?::|=>|\+?=)[ \t]*)(?:(?P<quote>["'])(?P<quoted>(?:\\.|(?!(?P=quote))[^\\\n])+)(?P=quote)|(?P<bare>[^\s,;}\]\)]+))"""
@@ -363,6 +372,51 @@ def mask_command_text(text: str) -> str:
     return _mask_spans(text, _merge_spans([*_find_spans(text, repeated, False), *typed])).text
 
 
+def mask_record_text(text: str, known_values: frozenset[str]) -> str:
+    """A text kept in a record another reader or vendor gets, such as a review's conversation text, answer, or log:
+    secrets masked as in a tool's result, and also design-tool capture addresses, which the design rules treat as
+    short-lived secrets (user decision, 2026-11-18). A tool's own result keeps the address, since the session must
+    download the capture from it at once."""
+    spans = [*_find_spans(text, known_values, False), *_list_capture_spans(text)]
+
+    return _mask_spans(text, _merge_spans(spans)).text
+
+
+def mask_record_line(line: str, known_values: frozenset[str]) -> str:
+    """One JSON line of a conversation record masked as mask_record_text masks text, its strings judged as a tool's
+    result is, and kept one valid JSON line, so a reviewer opening a line a conversation text names finds the same
+    entry without its secrets (review of the code, 2026-12-07). A line that is not JSON is masked as text. Half of a
+    character pair in the line stays in the result as is, so a caller writes it with an error handler such as
+    backslashreplace, which keeps the line valid JSON."""
+    try:
+        entry = json.loads(line)
+    except ValueError:
+        return mask_record_text(line, known_values)
+    else:
+        masked = json.dumps(_mask_structure(entry, known_values, False, 0), ensure_ascii=False)
+
+        return mask_capture_addresses(masked) + line[len(line.rstrip("\r\n")) :]
+
+
+def mask_capture_addresses(text: str) -> str:
+    """Only the capture addresses, which keeps a JSON line valid, for records kept apart from what reviewers read, such
+    as Codex's own session records."""
+    return _mask_spans(text, list(_list_capture_spans(text))).text
+
+
+def has_capture_address(text: str) -> bool:
+    return _CAPTURE_ADDRESS_PATTERN.search(text) is not None
+
+
+def count_capture_addresses(text: str) -> int:
+    return sum(1 for _ in _CAPTURE_ADDRESS_PATTERN.finditer(text))
+
+
+def _list_capture_spans(text: str) -> Iterator[_Span]:
+    for found in _CAPTURE_ADDRESS_PATTERN.finditer(text):
+        yield _Span(found.start(), found.end(), CAPTURE_ADDRESS_KIND)
+
+
 def _mask_spans(text: str, spans: list[_Span]) -> MaskResult:
     pieces = [
         piece
@@ -445,7 +499,7 @@ def describe_value(value: str) -> str:
     """A value's length and, from 20 characters, a hash prefix to tell a rotated key apart; shorter values get no
     hash, since a short password can be guessed from one."""
     fingerprint = (
-        f", sha256 {hashlib.sha256(value.encode(_TEXT_ENCODING)).hexdigest()[:8]}"
+        f", sha256 {hashlib.sha256(value.encode(_TEXT_ENCODING, _UNPAIRED_SURROGATES)).hexdigest()[:8]}"
         if len(value) >= _FINGERPRINT_MIN_LENGTH
         else ""
     )
