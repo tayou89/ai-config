@@ -18,14 +18,15 @@ import unittest
 from collections.abc import Callable
 from contextlib import redirect_stderr, redirect_stdout
 from pathlib import Path
-from typing import Any
+from typing import Any, TextIO
 from unittest import mock
 
 ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT / "skills" / "outside-review"))
 
 import gemini_review as gemini
-from test_outside_review_run import runner
+from secret_fakes import CAPTURE_ADDRESS, CAPTURE_ID, FAKE
+from test_outside_review_run import open_on_full_disk, runner
 
 AGENT_SOURCE = ROOT / "gemini" / "config" / "agents" / f"{gemini.AGENT}.md"
 USAGE = (
@@ -979,6 +980,7 @@ class GeminiRunTest(unittest.TestCase):
         self.agy_timed_out = False
         self.agy_interrupted = False
         self.agy_stuck = False
+        self.agy_errors = "err\n"
         self.timeouts: list[float | None] = []
 
         self.addCleanup(folder.cleanup)
@@ -1040,7 +1042,7 @@ class GeminiRunTest(unittest.TestCase):
                 elif (test.agy_timed_out or test.agy_stuck) and self.waits == 1:
                     raise subprocess.TimeoutExpired(self.command, timeout or 0)
                 else:
-                    return "\n".join(test.stream), "err\n"
+                    return "\n".join(test.stream), test.agy_errors
 
         def popen(command: list[str], **options: Any) -> Any:
             if command[0] != gemini.PROGRAM:
@@ -1067,6 +1069,79 @@ class GeminiRunTest(unittest.TestCase):
         self.assertIn(f"read_file({self.root / ENV_NAME})", settings["permissions"]["deny"])
         self.assertEqual(options["cwd"], self.root)
         self.assertEqual(options["stdin"], subprocess.DEVNULL)
+
+    def test_the_answer_and_the_log_reach_the_notes_folder_masked(self) -> None:
+        self.stream = [
+            refused_read_line(f"read {CAPTURE_ADDRESS}"),
+            result_line("SUCCESS", f"see {CAPTURE_ADDRESS} and {FAKE}"),
+        ]
+        self.agy_errors = f"warning {FAKE}\n"
+        with mock.patch.object(runner, "list_known_values", return_value=frozenset({FAKE})):
+            returncode, _ = self.run_main()
+        written = self.answer.read_text(encoding="utf-8") + self.log.read_text(encoding="utf-8")
+
+        self.assertEqual(returncode, 0)
+        self.assertNotIn(CAPTURE_ID, written)
+        self.assertNotIn(FAKE, written)
+        self.assertTrue(self.answer.read_text(encoding="utf-8").startswith("see https://www."))
+
+    def test_a_write_that_fails_after_gemini_ran_keeps_the_files_and_says_so(self) -> None:
+        with mock.patch.object(runner, "write_masked", side_effect=OSError(28, "No space left on device")):
+            returncode, errors = self.run_main()
+
+        self.assertEqual(returncode, runner.OUTPUT_INCOMPLETE_EXIT)
+        self.assertIn("Gemini ran", errors)
+        self.assertTrue(self.answer.exists() and self.log.exists())
+
+    def test_a_disk_that_fills_after_gemini_ran_keeps_the_files_and_says_so(self) -> None:
+        """A buffered write fails again when its file is closed, outside the run itself (review of the code,
+        2026-12-23)."""
+        real_open = runner._open_text_file
+        opened: list[int] = []
+
+        def open_after_the_list(descriptor: int) -> TextIO:
+            opened.append(descriptor)
+            return real_open(descriptor) if len(opened) == 1 else open_on_full_disk(descriptor)
+
+        with mock.patch.object(runner, "_open_text_file", side_effect=open_after_the_list):
+            returncode, errors = self.run_main()
+
+        self.assertEqual(returncode, runner.OUTPUT_INCOMPLETE_EXIT)
+        self.assertIn("Gemini ran", errors)
+        self.assertTrue(self.answer.exists() and self.log.exists() and self.file_list.exists())
+
+    @unittest.skipUnless(hasattr(signal, "SIGHUP"), "only POSIX systems have SIGHUP")
+    def test_a_hangup_stops_the_run_as_a_termination_does(self) -> None:
+        self.assertIn(signal.SIGHUP, runner.STOP_SIGNALS)
+        with mock.patch.object(signal, "signal") as registered:
+            self.run_main()
+
+        self.assertIn(mock.call(signal.SIGHUP, runner._stop_on_termination), registered.call_args_list)
+
+    def test_a_brief_holding_a_capture_address_starts_nothing(self) -> None:
+        self.brief.write_text(f"Review {self.root}/app.py and {CAPTURE_ADDRESS}", encoding="utf-8")
+        returncode, errors = self.run_main()
+
+        self.assertEqual(returncode, runner.REFUSED_EXIT)
+        self.assertIn("capture address", errors)
+        self.assertEqual(self.calls, [])
+        self.assertEqual(sorted(path.name for path in self.notes.iterdir()), [self.brief.name])
+
+    def test_a_conversation_record_stays_refused_even_when_the_brief_names_it(self) -> None:
+        record = self.home / ".claude" / "projects" / "-x" / "abc.jsonl"
+        record.parent.mkdir(parents=True)
+        record.write_text("{}\n", encoding="utf-8")
+        self.brief.write_text(f"Review {self.root}/app.py with {record}", encoding="utf-8")
+        with mock.patch.object(gemini, "EXTRA_DENIED", (str(record.parent.parent),)):
+            returncode, _ = self.run_main()
+        command = self.calls[-1][0]
+        settings = json.loads(command[command.index("--settings") + 1])
+
+        self.assertEqual(returncode, 0)
+        self.assertIn(f"read_file({record.parent.parent})", settings["permissions"]["deny"])
+
+    def test_conversation_records_are_refused_with_the_other_tool_stores(self) -> None:
+        self.assertIn("~/.claude/projects", gemini.EXTRA_DENIED)
 
     def test_an_interrupted_run_stops_its_process_group_before_the_slot_frees(self) -> None:
         self.agy_interrupted = True

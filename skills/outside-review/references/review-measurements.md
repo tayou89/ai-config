@@ -1,0 +1,5 @@
+# Measured review runs
+
+What outside reviews took, for the expected finish and share in the review package (`SKILL.md` section 2).
+
+A review on Gemini 4 Carbon took 11 to 16 minutes and 7% to 15% of the five-hour share on 2026-12-07, the larger for a 104 KB change; twelve on 2026-12-11 averaged about 2.5% of the week each (estimated from the fall of the weekly share), as they read 25 to 64 files in 68 to 204 reads and each read sends again all read before, while a plan review whose brief kept its first part narrow took 7 reads, 7 minutes, and 1% of the five-hour share. On 2026-12-14, Neon at xhigh, rerun on the files of five earlier Carbon reviews, took 7 to 12 minutes and 1% to 2% of the five-hour share each, where the two Carbon reruns whose share could be estimated through overlapping runs took about 5% and 10% to 12%.
