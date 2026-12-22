@@ -237,6 +237,7 @@ RUNTIME_SCRIPTS = (
     "skill_gate_records.py",
     "secret_files.py",
     "secret_text.py",
+    "secret_prose.py",
     "secret_paths.py",
     "remote_hosts.py",
     "shell_command.py",
