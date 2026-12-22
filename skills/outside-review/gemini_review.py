@@ -21,6 +21,7 @@ import re
 import stat
 import subprocess
 import sys
+import threading
 import time
 from collections.abc import Callable, Iterable, Iterator
 from dataclasses import dataclass
@@ -95,6 +96,15 @@ GIT_NULL_SEPARATED = "-z"
 NULL_SEPARATOR = "\0"
 SKIPPED_FOLDERS = frozenset({GIT_FOLDER, "node_modules", ".venv", "__pycache__", ".mypy_cache", ".ruff_cache", ".pytest_cache"})
 MAXIMUM_SCANNED_FILES = 50_000
+# The whole scan took 1.7 to 2.8 seconds for the last four briefs and one folder at most 26.5 seconds over 670 past
+# briefs (2026-12-23), while a device that never answered held a review slot for over an hour (2026-12-22).
+SCAN_TIMEOUT_SECONDS = 300
+GIT_TIMEOUT_SECONDS = 60
+GIT_LISTS = (
+    ["ls-files", "--others"],
+    ["diff", "--name-only", "--no-renames", "--relative", "HEAD"],
+    ["ls-files"],
+)
 # Conversation records hold capture addresses and any secret a tool returned; reviewers get the masked text and copy
 # the transcript text tool writes (2026-12-23).
 EXTRA_DENIED = ("~/.gemini", "~/.codex", "~/.claude/projects")
@@ -185,6 +195,27 @@ class GeminiRefusal(Exception):
     """A reason the review does not start on Gemini, worded for the user, with the step to take instead."""
 
 
+@dataclass
+class _ScanProgress:
+    """What a scan in its own thread reached and found, so the caller can stop waiting at the time limit and name the
+    folder that held it."""
+
+    folder: str = ""
+    paths: list[str] | None = None
+    error: GeminiRefusal | OSError | ValueError | None = None
+
+
+@dataclass
+class _FolderFindings:
+    """One folder's scan: what to refuse where it lies, the links to refuse as written, and the folder links left
+    open, whose targets are scanned next."""
+
+    folder: Path
+    secrets: list[str]
+    links: list[str]
+    ways: list[str]
+
+
 class _UnreadableFileError(Exception):
     """A file the secret scan could not read, which the review then refuses instead of reading it as clean."""
 
@@ -244,11 +275,12 @@ def list_brief_paths(brief_text: str) -> list[str]:
 
 
 def list_brief_folders(brief_text: str) -> list[Path]:
-    """The folders the brief sends the reviewer to read, which a rule must never hide: each named folder and each named
-    file's folder, but a wide folder, which would take too long to scan; a file at the top of one is checked alone."""
-    folders = [_find_folder(path) for path in list_brief_paths(brief_text)]
+    """The folders the brief sends the reviewer to read, which a rule must never hide: each named folder, and each
+    named file's folder that can hold the user's own files, but a wide folder, which would take too long to scan; a
+    file at the top of a wide folder, or in a folder of the system's, is checked alone."""
+    folders = [_find_scanned_folder(path) for path in list_brief_paths(brief_text)]
 
-    return _list_narrow_folders(folders)
+    return _list_narrow_folders([folder for folder in folders if folder is not None])
 
 
 def list_cut_path_folders(brief_text: str) -> list[Path]:
@@ -257,12 +289,41 @@ def list_cut_path_folders(brief_text: str) -> list[Path]:
     neither opened nor kept from rules, since what the brief meant is unknown."""
     whole, cut = _read_brief_paths(brief_text)
     unsure = [*cut, *(path for path in whole if not os.path.lexists(path))]
+    folders = [_find_scanned_folder(path) for path in unsure]
 
-    return _list_narrow_folders([folder for folder in map(_find_folder, unsure) if os.path.isdir(folder)])
+    return _list_narrow_folders([folder for folder in folders if folder is not None and os.path.isdir(folder)])
 
 
 def _find_folder(path: str) -> str:
     return path if os.path.isdir(path) else os.path.dirname(path)
+
+
+def _find_scanned_folder(path: str) -> str | None:
+    """A named folder, or a named file's folder, when it can hold the user's own files; a file elsewhere is checked
+    alone, and a folder elsewhere, such as a system folder a brief names in passing, is not scanned (review of the
+    plan, 2026-12-23: a cut path under the device folder still named the whole folder)."""
+    folder = _find_folder(path)
+
+    if _is_user_folder(folder):
+        return folder
+    else:
+        return None
+
+
+def _is_user_folder(folder: str) -> bool:
+    """Whether a folder can hold the user's own files: one the user owns, or may write in unless it is a shared drop
+    folder whose sticky bit keeps each user's files their own. The others hold what the system or other users put
+    there, so a file named in one is checked alone rather than with every entry beside it (2026-12-22: a brief naming
+    the null device had the whole device folder scanned, holding a review slot for over an hour, and over 670 past
+    briefs such scans refused only files every Mac ships, 2026-12-23)."""
+    try:
+        status = os.stat(folder)
+    except OSError:
+        return False
+    else:
+        is_shared = bool(status.st_mode & stat.S_ISVTX)
+
+        return sys.platform == WINDOWS or status.st_uid == os.getuid() or (os.access(folder, os.W_OK) and not is_shared)
 
 
 def _list_narrow_folders(folders: list[str]) -> list[Path]:
@@ -319,23 +380,207 @@ def list_denied_paths(folders: Iterable[Path], used_paths: Iterable[str] | None 
     """Every credential store, the Antigravity and Codex folders, the personal folders the review does not use, the
     Claude folder's private entries, each Git folder, and each secret-looking file inside the folders the review gets
     and the Claude configuration it can read, as written and as resolved. The existing used paths (the given folders
-    when none are given) are what the review reads: the way to each stays open, and a used file outside the scanned
-    folders, such as one at the top of a personal folder, is checked alone. A scan passes over what is refused whole."""
+    when none are given) are what the review reads: the way to each stays open, and a used path outside the scanned
+    folders, such as a file at the top of a personal folder or a device, is checked alone. A scan passes over what is
+    refused whole. A link into what is refused, to nothing yet, or to a folder no used path passes through is refused
+    as written, with the folder or path it leads to when the review reads nothing there, and an open folder link's
+    target is scanned by its resolved path, since Antigravity refuses a read whose written or resolved path a rule
+    matches (review of #200's code and a run of Antigravity, 2026-12-23). The scan runs in a thread given
+    `SCAN_TIMEOUT_SECONDS`, since a file that never answered held a review slot for over an hour (2026-12-22), and its
+    thread ends with the runner."""
+    progress = _ScanProgress()
+    used = None if used_paths is None else list(used_paths)
+    scan = threading.Thread(target=_run_scan, args=(progress, list(folders), used), daemon=True)
+
+    scan.start()
+    scan.join(SCAN_TIMEOUT_SECONDS)
+    if scan.is_alive():
+        raise GeminiRefusal(
+            f"checking {progress.folder or 'the review folders'} for secrets took longer than "
+            f"{SCAN_TIMEOUT_SECONDS // 60} minutes; name narrower folders or files in the brief, or {FALLBACK_STEP}"
+        )
+    elif progress.error is not None:
+        raise progress.error
+    elif progress.paths is None:
+        raise GeminiRefusal(f"the secret scan stopped without a list of refused paths; {FALLBACK_STEP}")
+    else:
+        return progress.paths
+
+
+def _run_scan(progress: _ScanProgress, folders: list[Path], used_paths: list[str] | None) -> None:
+    """The failures the runner reports are handed to the caller; any other ends the thread without a list, which the
+    caller refuses rather than start the review with no refusals."""
+    try:
+        progress.paths = _list_denied_paths(folders, used_paths, progress)
+    except (GeminiRefusal, OSError, ValueError) as error:
+        progress.error = error
+
+
+def _list_denied_paths(folders: list[Path], used_paths: list[str] | None, progress: _ScanProgress) -> list[str]:
+    progress.folder = "the credential stores, the personal folders, and the Claude folder"
     stores = _list_stores()
     claude_home = Path(_find_claude_home())
     given = [Path(os.path.abspath(folder)) for folder in folders if not _is_denied_folder(folder, stores)]
     claude = [claude_home] if claude_home.is_dir() and not _is_denied_folder(claude_home, stores) else []
     scanned = list(dict.fromkeys([*given, *claude]))
-    named = [str(folder) for folder in given] if used_paths is None else list(used_paths)
+    named = [str(folder) for folder in given] if used_paths is None else used_paths
     readable = [path for path in named if os.path.lexists(path) and not _is_denied_folder(Path(path), stores)]
     used = _list_way_ends(readable)
     refused = [*stores, *_list_unused_personal_folders(used), *_list_unused_claude_entries(used)]
     skipped = _list_skipped_paths(refused)
-    found = [path for folder in scanned for path in (*_find_git_folders(folder), *_find_secret_files(folder, skipped))]
-    alone = [path for path in readable if os.path.isfile(path) and not _is_inside_any(path, scanned)]
-    paths = {*refused, *found, *(path for path in alone if _is_secret_file(path))}
+    through = [*readable, *map(str, _list_linked_claude_entries(claude))]
+    findings = _scan_folders(scanned, skipped, through, progress)
 
-    return sorted({form for path in paths for form in _refusal_forms(path)})
+    progress.folder = "the files the brief names"
+    reached = [str(finding.folder) for finding in findings]
+    alone = [path for path in readable if not os.path.isdir(path) and not _is_reached(path, reached)]
+    found = {path for finding in findings for path in finding.secrets}
+    links = [*(path for finding in findings for path in finding.links), *filter(_is_dangling_link, alone)]
+    kept = [*reached, *through]
+    targets = _list_unread_link_targets(links, kept)
+    paths = {*refused, *found, *targets, *(path for path in alone if _is_secret_file(path))}
+    link_forms = {form for path in links for form in _link_forms(path)}
+
+    return sorted({form for path in paths for form in _refusal_forms(path)} | link_forms)
+
+
+def _scan_folders(
+    folders: list[Path],
+    skipped: list[str],
+    named: list[str],
+    progress: _ScanProgress,
+) -> list[_FolderFindings]:
+    """The given folders, then each folder an open link in them leads to, by its resolved path: Antigravity refuses a
+    read whose resolved path a rule matches (2026-12-23), so a secret refused where it lies stays refused under every
+    name that reaches it (review of the code, 2026-12-23: a link reached under another name kept its secrets open)."""
+    queue = list(dict.fromkeys(folders))
+    findings: list[_FolderFindings] = []
+
+    for folder in queue:
+        finding = _scan_folder(folder, skipped, named, progress)
+        reached = [str(queued) for queued in queue]
+
+        findings.append(finding)
+        queue.extend(Path(target) for target in _list_read_link_targets(finding.ways, skipped, reached))
+    return findings
+
+
+def _scan_folder(folder: Path, skipped: list[str], named: list[str], progress: _ScanProgress) -> _FolderFindings:
+    """The Git folders and secret files in a folder, and apart from them the links in it refused as written and the
+    folder links left open."""
+    progress.folder = str(folder)
+    secrets, links, ways = _find_secret_files(folder, skipped, named)
+
+    return _FolderFindings(folder, [*_find_git_folders(folder), *secrets], links, ways)
+
+
+def _list_read_link_targets(ways: list[str], skipped: list[str], reached: list[str]) -> list[str]:
+    """Where each open folder link leads, when no scan reaches it yet, it holds no scanned folder, and it can hold the
+    user's own files; a target elsewhere is read as the system or other users left it, as a folder the brief names
+    there is, and a target above a scanned folder would scan the folders beside the review (review of the change,
+    2026-12-23)."""
+    targets = dict.fromkeys(os.path.realpath(path) for path in ways)
+    real_reached = [os.path.realpath(folder) for folder in reached]
+
+    return [
+        target
+        for target in targets
+        if not _is_reached(target, reached)
+        and not any(_is_within(folder, target) for folder in real_reached)
+        and not _is_skipped(target, skipped)
+        and not _is_wide_folder(target)
+        and _is_user_folder(target)
+    ]
+
+
+def _list_unread_link_targets(links: list[str], kept: list[str]) -> list[str]:
+    """The folder each refused link leads to, refused whole too when it holds nothing the review reads and lies inside
+    nothing it reads, so a chain of links the scan never followed cannot reach it either (review of the plan,
+    2026-12-23); a target whose parentheses do not pair is refused through the nearest folder whose names pair, as
+    the rules are, and only when that folder too holds nothing the review reads. Where a link to nothing yet leads is
+    refused too, inside a folder the review reads or not, so a file made there during the review is refused under every
+    name (review of the change, 2026-12-23); it holds nothing to hide yet."""
+    real_kept = [os.path.realpath(path) for path in kept]
+    targets = dict.fromkeys(_find_paired_folder(os.path.realpath(path)) for path in links if _is_folder_link(path))
+    later = dict.fromkeys(os.path.realpath(path) for path in links if _is_dangling_link(path))
+    unread = [target for target in targets if not any(_is_within(target, path) for path in real_kept)]
+    gone = [target for target in later if _has_paired_parentheses(target)]
+
+    return [target for target in [*unread, *gone] if not any(_is_within(path, target) for path in real_kept)]
+
+
+def _find_paired_folder(path: str) -> str:
+    return path if _has_paired_parentheses(path) else _find_paired_folder(os.path.dirname(path))
+
+
+def _is_dangling_link(path: str) -> bool:
+    return os.path.islink(path) and not os.path.exists(path)
+
+
+def _list_linked_claude_entries(claude: list[Path]) -> list[Path]:
+    """The installed configuration entries of the Claude folder that are links, left open, their folders scanned where
+    they lead, and where they lead kept from a refusal whole, since every review may read them."""
+    return [
+        folder / name
+        for folder in claude
+        for name in sorted(REVIEWABLE_CLAUDE_ENTRIES)
+        if os.path.islink(folder / name) and os.path.exists(folder / name)
+    ]
+
+
+def _is_reached(path: str, folders: list[str]) -> bool:
+    """Whether a folder walk reaches a path by its resolved path, as the walks follow no link: inside a scanned folder,
+    under no folder they pass over, and below folders they can list (reviews of 2026-12-23: a named file behind a link,
+    in a skipped folder, or below a folder that cannot be listed went unchecked)."""
+    real = os.path.realpath(path)
+
+    return any(_is_walked_to(real, os.path.realpath(folder)) for folder in folders)
+
+
+def _is_walked_to(path: str, folder: str) -> bool:
+    return (
+        _is_within(path, folder)
+        and not SKIPPED_FOLDERS.intersection(Path(os.path.relpath(path, folder)).parts)
+        and all(os.access(parent, os.R_OK) for parent in Path(path).parents if _is_within(str(parent), folder))
+    )
+
+
+def _is_refused_link(path: str, skipped: list[str], named: list[str]) -> bool:
+    """Whether a link is refused by its own name: one to a folder no named path passes through, whose files no scan
+    checked, a dangling one, whose target may appear during the review, or one into what the rules refuse whole. A run
+    of Antigravity refused reads through a link when its written or its resolved path matched a rule (2026-12-23), so
+    only the first two leave anything open; the last stays refused by name too, as one version was tested."""
+    return os.path.islink(path) and (
+        _is_dangling_link(path)
+        or _is_refused_target(os.path.realpath(path), skipped)
+        or (os.path.isdir(path) and not _is_named_through(path, named))
+    )
+
+
+def _is_refused_target(path: str, skipped: list[str]) -> bool:
+    return _is_skipped(path, skipped) or GIT_FOLDER in Path(path).parts
+
+
+def _is_named_through(link: str, named: list[str]) -> bool:
+    """Whether a named path passes through a link to the same folder, under any name of either: a link reached through
+    a linked folder is written differently in the brief and in the scan (review of the code, 2026-12-23)."""
+    target = os.path.realpath(link)
+
+    return any(
+        os.path.islink(way) and os.path.realpath(way) == target
+        for path in named
+        for way in map(str, [Path(os.path.abspath(path)), *Path(os.path.abspath(path)).parents])
+    )
+
+
+def _is_folder_link(path: str) -> bool:
+    return os.path.islink(path) and os.path.isdir(path)
+
+
+def _link_forms(path: str) -> set[str]:
+    """A link as written and through its resolved folder, as a scan from a linked folder finds it, but never where it
+    leads, which may be the review's own folder."""
+    return {os.path.abspath(path), os.path.join(os.path.realpath(os.path.dirname(path)), os.path.basename(path))}
 
 
 def check_argument_size(text: str, label: str) -> None:
@@ -643,10 +888,8 @@ def _find_rule_target(path: str, review_folders: list[str]) -> str:
     and compares it as a plain path, with no pattern (read from the program on 2026-12-21), so every parenthesis in a
     target stays in it; as no run has shown it, a name whose parentheses do not pair is still refused through the
     nearest folder above it whose names pair."""
-    target = path
+    target = _find_paired_folder(path)
 
-    while not _has_paired_parentheses(target):
-        target = os.path.dirname(target)
     _check_rule_target(path, target, review_folders)
     return target
 
@@ -754,10 +997,6 @@ def _list_entries_off_the_way(folder: str, used: list[str], kept: frozenset[str]
     return refused
 
 
-def _is_inside_any(path: str, folders: list[Path]) -> bool:
-    return any(_is_on_the_way(str(folder), path) for folder in folders)
-
-
 def _is_on_any_way(entry: str, used: list[str]) -> bool:
     return any(_is_on_the_way(entry, path) for path in used)
 
@@ -824,16 +1063,27 @@ def _find_git_folders(folder: Path) -> list[str]:
     return found
 
 
-def _find_secret_files(folder: Path, skipped: list[str]) -> list[str]:
+def _find_secret_files(folder: Path, skipped: list[str], named: list[str]) -> tuple[list[str], list[str], list[str]]:
     """Inside a repository, untracked and changed files by name and content, tracked files by name; elsewhere every
-    file by name and content. A link is judged by its own name and by the file it leads to."""
+    file by name and content. A link to a file is judged by its own name and by the file it leads to, the links
+    refused as written come apart, unjudged, and a nested repository's Git folder is refused whole, as the scanned
+    folder's own is (review of the plan, 2026-12-23: a nested repository's Git folder stayed readable)."""
     full_check, name_check = _list_candidate_files(folder, skipped)
 
     if len(full_check) + len(name_check) > MAXIMUM_SCANNED_FILES:
         raise GeminiRefusal(
             f"{folder} holds more than {MAXIMUM_SCANNED_FILES} files to check for secrets; give a narrower folder"
         )
-    return [path for path in full_check if _is_secret_file(path)] + [path for path in name_check if _has_secret_name(path)]
+    else:
+        links = {path for path in (*full_check, *name_check) if _is_refused_link(path, skipped, named)}
+        ways = [path for path in (*full_check, *name_check) if path not in links and _is_folder_link(path)]
+        git_folders = [path for path in full_check if os.path.basename(path) == GIT_FOLDER and path not in links]
+        judged = {*links, *ways}
+        files = [path for path in full_check if path not in {*judged, *git_folders}]
+        names = [path for path in name_check if path not in judged]
+        secrets = [*git_folders, *filter(_is_secret_file, files), *filter(_has_secret_name, names)]
+
+        return secrets, sorted(links), ways
 
 
 def _is_secret_file(path: str) -> bool:
@@ -893,35 +1143,56 @@ def _read_scanned_file(path: str) -> bytes | None:
 
 
 def _list_candidate_files(folder: Path, skipped: list[str]) -> tuple[list[str], list[str]]:
-    untracked = _read_git_names(folder, ["ls-files", "--others"])
+    """Git's lists when all three answer, and otherwise every file walked, so a Git command that fails or outlives its
+    limit never leaves a changed file checked by name alone (review of the code, 2026-12-23)."""
+    lists = _read_git_lists(folder)
 
-    if untracked is None:
+    if lists is None:
         return list(_walk_files(folder, skipped)), []
     else:
-        changed = set(_read_git_names(folder, ["diff", "--name-only", "--no-renames", "HEAD"]) or [])
-        tracked = _read_git_names(folder, ["ls-files"]) or []
-        full_check = [path for name in [*untracked, *changed] for path in _expand_entry(folder, name, skipped)]
-        name_check = [str(folder / name) for name in tracked if name not in changed]
+        untracked, changed, tracked = lists
+        walked = {name for name in tracked if os.path.islink(folder / name) or os.path.isdir(folder / name)}
+        full_names = {*changed, *walked}
+        full_check = [path for name in [*untracked, *full_names] for path in _expand_entry(folder, name, skipped)]
+        name_check = [str(folder / name) for name in tracked if name not in full_names]
 
         return full_check, [path for path in name_check if not _is_passed_over(path, skipped)]
 
 
+def _read_git_lists(folder: Path) -> tuple[list[str], list[str], list[str]] | None:
+    """The untracked, changed, and tracked names, or None at the first list Git cannot give, so a folder outside Git
+    or a Git that hangs costs one command's limit, not three (review of the change, 2026-12-23)."""
+    lists: list[list[str]] = []
+
+    for arguments in GIT_LISTS:
+        names = _read_git_names(folder, arguments)
+
+        if names is None:
+            return None
+        else:
+            lists.append(names)
+    return lists[0], lists[1], lists[2]
+
+
 def _expand_entry(folder: Path, name: str, skipped: list[str]) -> list[str]:
-    """Git lists a nested repository or a linked folder as one entry, so the folder is walked instead."""
+    """Git lists a nested repository or a linked folder as one entry: a nested repository is walked, and a linked
+    folder is judged as a link, but one leading out of a folder refused whole, which is walked where it leads."""
     path = folder / name
 
     if SKIPPED_FOLDERS.intersection(Path(name).parts) or _is_passed_over(str(path), skipped):
         return []
-    elif path.is_dir():
+    elif os.path.islink(path) and not _is_skipped(str(path), skipped):
+        return [str(path)]
+    elif os.path.isdir(path):
         return list(_walk_files(Path(os.path.realpath(path)) if _is_skipped(str(path), skipped) else path, skipped))
     else:
         return [str(path)]
 
 
 def _walk_files(folder: Path, skipped: list[str]) -> Iterator[str]:
-    """Every file but those refused whole; a folder refused whole is still looked through, for the links that lead out
-    of it, by its entries' types alone, so its other files cost no check (the Claude folder, scanned on every start,
-    held 36,071 files on 2026-12-21)."""
+    """Every file, linked folder, and nested Git folder but those refused whole; a folder refused whole is still looked
+    through, for the links that lead out of it, by its entries' types alone, so its other files cost no check (the
+    Claude folder, scanned on every start, held 36,071 files on 2026-12-21)."""
     if _is_skipped(str(folder), skipped):
         yield from _find_links_out(str(folder), skipped)
     else:
@@ -929,9 +1200,11 @@ def _walk_files(folder: Path, skipped: list[str]) -> Iterator[str]:
             children = [(name, os.path.join(current, name)) for name in folders if name not in SKIPPED_FOLDERS]
             refused = [path for _, path in children if _is_skipped(path, skipped) and not os.path.islink(path)]
             paths = [os.path.join(current, name) for name in files]
+            linked = [path for _, path in children if os.path.islink(path)]
+            nested = [os.path.join(current, GIT_FOLDER)] if GIT_FOLDER in folders else []
 
             folders[:] = [name for name, path in children if not _is_skipped(path, skipped)]
-            yield from (path for path in paths if not _is_passed_over(path, skipped))
+            yield from (path for path in [*paths, *linked, *nested] if not _is_passed_over(path, skipped))
             for path in refused:
                 yield from _find_links_out(path, skipped)
 
@@ -940,7 +1213,7 @@ def _find_links_out(folder: str, skipped: list[str]) -> Iterator[str]:
     for entry in _read_entries(folder):
         if entry.is_dir(follow_symlinks=False) and entry.name not in SKIPPED_FOLDERS:
             yield from _find_links_out(entry.path, skipped)
-        elif entry.is_symlink() and not entry.is_dir() and _is_link_out(entry.path, skipped):
+        elif entry.is_symlink() and not os.path.isdir(entry.path) and _is_link_out(entry.path, skipped):
             yield entry.path
 
 
@@ -967,12 +1240,17 @@ def _read_git_lines(folder: Path, arguments: list[str]) -> list[str] | None:
 
 
 def _run_git(folder: Path, arguments: list[str]) -> str | None:
-    """Git's answer, or None outside a repository or when Git fails."""
-    finished = subprocess.run(
-        ["git", "-C", str(folder), *arguments],
-        stdin=subprocess.DEVNULL,
-        capture_output=True,
-        check=False,
-    )
-
-    return finished.stdout.decode(ENCODING, errors="surrogateescape") if finished.returncode == 0 else None
+    """Git's answer, or None outside a repository or when Git fails or outlives its limit, so the folder is walked
+    instead and no Git process outlives the scan by long (review of the plan, 2026-12-23)."""
+    try:
+        finished = subprocess.run(
+            ["git", "-C", str(folder), *arguments],
+            stdin=subprocess.DEVNULL,
+            capture_output=True,
+            check=False,
+            timeout=GIT_TIMEOUT_SECONDS,
+        )
+    except subprocess.TimeoutExpired:
+        return None
+    else:
+        return finished.stdout.decode(ENCODING, errors="surrogateescape") if finished.returncode == 0 else None

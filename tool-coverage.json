@@ -109,7 +109,7 @@
       "tools": [
         "agy"
       ],
-      "summary": "Reviews started through skills/outside-review/run-review.py run Gemini as the outside-reviewer agent, whose only tool reads files, with rules refusing writes, web, and MCP, and refusing reads of the credential stores, the Antigravity and Codex folders, Git folders, unused personal folders, everything in the Claude folder but the installed configuration other than its settings and the way to the review's paths, and the secret-looking files in the folders the review is given and in that configuration; it refuses to start when that agent is missing or widened, or when a rule would hide the review's folders or files inside them.",
+      "summary": "Reviews started through skills/outside-review/run-review.py run Gemini as the outside-reviewer agent, whose only tool reads files, with rules refusing writes, web, and MCP, and refusing reads of the credential stores, the Antigravity and Codex folders, Git folders, unused personal folders, everything in the Claude folder but the installed configuration other than its settings and the way to the review's paths, the secret-looking files in the folders the review is given, in the folders the brief names, names a file in, or an open link leads to that the user owns or may write in and that are not shared, and in that configuration, and links into what is refused, to folders no named path passes through, or to nothing, the folders such links lead to when the review reads nothing there, and nested repositories' Git folders; it refuses to start when the secret scan outlasts its time limit, when that agent is missing or widened, or when a rule would hide the review's folders or files inside them.",
       "limits": "file changes, commands, web access, and reading the listed secrets during those reviews",
       "remains": "reading any other file, such as a secret the scan does not recognize, one created after the run starts, or one in a folder the brief does not name; and everything an Antigravity session started by hand does, since the decision that Gemini runs only reviews (2026-12-07) is a rule Claude sessions follow, not a limit inside Antigravity",
       "check": {
@@ -135,7 +135,16 @@
           "tests/test_gemini_review.py::DeniedPathsTest.test_a_secret_file_named_at_the_top_of_a_personal_folder_is_checked_alone",
           "tests/test_gemini_review.py::DeniedPathsTest.test_a_folder_refused_whole_is_looked_through_without_checking_its_files",
           "tests/test_gemini_review.py::DeniedPathsTest.test_a_link_back_above_a_personal_folder_opens_nothing",
-          "tests/test_gemini_review.py::AgentTest.test_a_missing_linked_or_widened_agent_refuses"
+          "tests/test_gemini_review.py::AgentTest.test_a_missing_linked_or_widened_agent_refuses",
+          "tests/test_gemini_review.py::ScanScopeTest.test_a_named_device_is_refused_alone_and_its_system_folder_is_not_scanned",
+          "tests/test_gemini_review.py::ScanScopeTest.test_a_named_file_the_folder_scans_miss_is_checked_alone",
+          "tests/test_gemini_review.py::ScanScopeTest.test_a_scan_past_its_time_limit_stops_the_start_and_names_the_folder",
+          "tests/test_gemini_review.py::RefusedLinkTest.test_links_into_a_refused_folder_or_to_unnamed_folders_are_refused_as_written",
+          "tests/test_gemini_review.py::RefusedLinkTest.test_a_link_to_a_plain_file_elsewhere_is_judged_by_what_it_leads_to_and_a_dangling_one_is_refused",
+          "tests/test_gemini_review.py::RefusedLinkTest.test_links_git_lists_tracked_or_not_are_refused_as_written",
+          "tests/test_gemini_review.py::RefusedLinkTest.test_a_changed_file_in_a_named_subfolder_of_a_repository_is_read_for_secrets",
+          "tests/test_gemini_review.py::RefusedLinkTest.test_the_folder_an_unnamed_link_leads_to_is_refused_whole_unless_the_review_reads_in_it",
+          "tests/test_gemini_review.py::RefusedLinkTest.test_a_nested_repositorys_git_folder_is_refused_whole_inside_a_repository_or_not"
         ]
       }
     }
