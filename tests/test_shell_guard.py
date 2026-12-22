@@ -18,6 +18,7 @@ import io
 import json
 import os
 import random
+import re
 import shlex
 import shutil
 import subprocess
@@ -39,12 +40,37 @@ from workflow_world import BASE, WorkflowWorld, record_direct_workflow
 REPOSITORY_ROOT = Path(__file__).resolve().parent.parent
 SCRIPTS_DIRECTORY = REPOSITORY_ROOT / "scripts"
 HOOK_SCRIPT = SCRIPTS_DIRECTORY / "shell-guard-hook.py"
+QUESTIONS_MARK = "guard questions: "
+QUESTION_RECORDER = f"""
+import json, runpy, sys
+sys.path.insert(0, sys.argv[1])
+import hook_failure
+make_decision = hook_failure.make_decision
+def record_decision(decision, reasons):
+    if decision == hook_failure.Decision.ASK:
+        print({QUESTIONS_MARK!r} + json.dumps(list(reasons)), file=sys.stderr)
+    return make_decision(decision, reasons)
+hook_failure.make_decision = record_decision
+sys.argv = sys.argv[2:]
+runpy.run_path(sys.argv[0], run_name="__main__")
+"""
+ASK_TEST_NAMES = (
+    "되돌리기 어려운 일",
+    "돈·바깥·권한에 닿는 일",
+    "지금 쓰는 것을 끊는 일",
+    "사용자 몫으로 남긴 일",
+    "감시가 판단하지 못한 일",
+)
+ASK_TEST_NAME_PATTERN = "|".join(ASK_TEST_NAMES)
+ASK_TEST_LINE_PATTERN = re.compile(rf"^여쭙는 까닭: (?:{ASK_TEST_NAME_PATTERN})(?: · (?:{ASK_TEST_NAME_PATTERN}))*\.\n")
+ASK_TEST_LINE_START = "여쭙는 까닭: {tests}.\n"
 COMMIT_WRAPPER = SCRIPTS_DIRECTORY / "claude-commit.py"
 TABLE_FLAG = "--table"
 CHECKS_WORKFLOW = ".github/workflows/checks.yml"
 RERUN_ID = "100"
 RERUN_LINE = f"gh run rerun {RERUN_ID}"
 RERUN_LOCATION = "rerun"
+FIXTURE_REPOSITORY_URL = "https://github.com/o/r"
 CREDENTIAL_LOCATION = "credential values"
 CREDENTIAL_VALUE = "placeholder-credential-value"
 RESUME_ID = "0f9a5c2e-1b3d-4e5f-8a7b-9c0d1e2f3a4b"
@@ -444,7 +470,7 @@ CASES = [
     GuardCase("push", 'echo "git push"', PASS, "pushing"),
     GuardCase("push", "git status", PASS, "pushing"),
     GuardCase("push", "gpf", ASK, "pushing"),
-    GuardCase("push", "ggp", ASK, "pushing"),
+    GuardCase("push", "ggp", DENY, "pushing"),
     GuardCase("push", "git push --force origin main", ASK, "pushing"),
     GuardCase("push", "[[ -n a # '\n]]\ngit push --force origin main\n# ' ]]", ASK, "pushing"),
     GuardCase("push", "[[ -n x ]]&&git push --force origin main", ASK, "pushing"),
@@ -476,9 +502,11 @@ CASES = [
     GuardCase("push", "git push", ASK, "matching"),
     GuardCase("push", "git push", ASK, "guarded"),
     GuardCase("push", "git push origin HEAD", ASK, "detached"),
-    GuardCase("push", "$(which git) push", ASK, "pushing"),
-    GuardCase("push", "for r in a b; do git -C $r push; done", ASK, "pushing"),
-    GuardCase("push", "git push", ASK, "pushing", tool=TERMINAL_TOOL, tab_id="1"),
+    GuardCase("push", "$(which git) push", DENY, "pushing"),
+    GuardCase("push", "for r in a b; do git -C $r push; done", DENY, "pushing"),
+    GuardCase("push", "git push", DENY, "pushing", tool=TERMINAL_TOOL, tab_id="1"),
+    GuardCase("push", "cd {pushing} && git push origin main", PASS, "pushing", tool=TERMINAL_TOOL, tab_id="1"),
+    GuardCase("push", "git push $REMOTE main", DENY, "pushing"),
     GuardCase("push", "git push -fu origin main", ASK, "pushing"),
     GuardCase("push", "git push --force-with-lease=main:abc", ASK, "pushing"),
     GuardCase("push", "git push --repo=other", ASK, "pushing"),
@@ -497,7 +525,8 @@ CASES = [
     GuardCase("push", "git -c branch.main.pushRemote=upstream push upstream main", PASS, "pushing"),
     GuardCase("push", "git -c remote.pushDefault=upstream push origin main", ASK, "pushing"),
     GuardCase("push", "git -c remote.origin.mirror=true push", ASK, "pushing"),
-    GuardCase("push", "git -c remote.origin.push=refs/heads/*:refs/heads/* push", ASK, "pushing"),
+    GuardCase("push", "git -c remote.origin.push=refs/heads/*:refs/heads/* push", DENY, "pushing"),
+    GuardCase("push", "git -c 'remote.origin.push=refs/heads/*:refs/heads/*' push", ASK, "pushing"),
     GuardCase("push", "git push -- origin main", PASS, "pushing"),
     GuardCase("production", "NODE_ENV=production node server.js", ASK),
     GuardCase("production", "export NODE_ENV=production && npm start", ASK),
@@ -822,6 +851,8 @@ CASES = [
     GuardCase("combined", DEEP_NESTING, DENY),
     GuardCase("merge", "gh pr merge 3 --squash", DENY, "workflow"),
     GuardCase("merge", "gh pr merge --admin --squash", DENY, "workflow"),
+    GuardCase("merge", "gh pr merge 3 -Rowner/repo", DENY, "workflow"),
+    GuardCase("merge", "gh pr merge 3 --body -Rx", DENY, "workflow"),
     GuardCase("merge", "sh -c 'gh pr merge 3'", DENY, "workflow"),
     GuardCase("merge", "gh api -X PUT repos/o/r/pulls/3/merge", DENY, "workflow"),
     GuardCase("merge", "gh api --method=put /repos/o/r/pulls/3/merge", DENY, "workflow"),
@@ -1116,16 +1147,17 @@ CASES = [
     GuardCase("merge", "sh -c 'gh pr -sb merge --help 3'", DENY, "workflow"),
     GuardCase("merge", "f() { gh -sb pr merge --help; }; f", DENY, "workflow"),
     GuardCase("merge", "gh pr merge --help && gh pr merge 3", DENY, "workflow"),
-    GuardCase("push route", "git send-pack origin main", ASK, "pushing"),
-    GuardCase("push route", "git http-push origin main", ASK, "pushing"),
+    GuardCase("push route", "git send-pack origin main", DENY, "pushing"),
+    GuardCase("push route", "git http-push origin main", DENY, "pushing"),
     GuardCase("push route", "git subtree push --prefix x origin main", ASK, "pushing"),
-    GuardCase("push route", "printf 'push x' | git remote-https origin https://example.com/x", ASK, "pushing"),
+    GuardCase("push route", "printf 'push x' | git remote-https origin https://example.com/x", DENY, "pushing"),
     GuardCase("push route", "git p4 submit", ASK, "pushing"),
     GuardCase("push route", "git svn dcommit", ASK, "pushing"),
     GuardCase("push route", "git remote set-url origin https://example.com/x", ASK, "pushing"),
     GuardCase("push route", "git config remote.origin.pushurl https://example.com/x", ASK, "pushing"),
     GuardCase("push route", "git config url.https://example.com/.pushInsteadOf origin", ASK, "pushing"),
-    GuardCase("push route", "git config remote.origin.push HEAD:refs/heads/other && git push origin", ASK, "pushing"),
+    GuardCase("push route", "git config remote.origin.push HEAD:refs/heads/other && git push origin", DENY, "pushing"),
+    GuardCase("push route", "git config remote.origin.push HEAD:refs/heads/other", ASK, "pushing"),
     GuardCase("push route", "git config remote.pushDefault other", ASK, "pushing"),
     GuardCase("push route", "git config branch.main.merge refs/heads/other", ASK, "pushing"),
     GuardCase("push route", "git config push.default upstream", ASK, "pushing"),
@@ -1134,9 +1166,25 @@ CASES = [
     GuardCase("push route", "git config --remove-section remote", ASK, "pushing"),
     GuardCase("push route", "git config alias.zz commit", ASK, "pushing"),
     GuardCase("push route", "git config include.path /tmp/other.gitconfig", ASK, "pushing"),
-    GuardCase("push route", "git config color.ui never && git push", ASK, "pushing"),
-    GuardCase("push route", "git -c http.version=HTTP/1.1 fetch && git push", ASK, "pushing"),
-    GuardCase("push route", "printf '[remote \"x\"]\\n' >> .git/config && git push", ASK, "pushing"),
+    GuardCase("push route", "git config color.ui never && git push", DENY, "pushing"),
+    GuardCase("push route", "git -c http.version=HTTP/1.1 fetch && git push", DENY, "pushing"),
+    GuardCase("push route", "printf '[remote \"x\"]\\n' >> .git/config && git push", DENY, "pushing"),
+    GuardCase("push route", "printf '[remote \"x\"]\\n' >> .git/config", ASK, "pushing"),
+    GuardCase("push route", "printf '[remote \"x\"]\\n' >> .git/config.worktree", ASK, "pushing"),
+    GuardCase("push route", "printf '[remote \"x\"]\\n' >> .git/./config", ASK, "pushing"),
+    GuardCase("push route", "printf '[remote \"x\"]\\n' >> .git//config && git push", DENY, "pushing"),
+    GuardCase("push route", "cd .git && printf '[remote \"x\"]\\n' >> config", ASK, "pushing"),
+    GuardCase("push route", "cp other.cfg .git/config", ASK, "pushing"),
+    GuardCase("push route", "cp other.cfg .git/", ASK, "pushing"),
+    GuardCase("push route", "mv other.cfg .git && git push", DENY, "pushing"),
+    GuardCase("push route", "mv other.cfg .git/config && git push", DENY, "pushing"),
+    GuardCase("push route", "$(which git) send-pack origin main", DENY, "pushing"),
+    GuardCase("push route", "$(which git) http-push origin main", DENY, "pushing"),
+    GuardCase("push route", "$(which git) remote-https origin https://example.com/x", DENY, "pushing"),
+    GuardCase("push route", "$(which git) remote set-url origin https://example.com/x", ASK, "pushing"),
+    GuardCase("push route", "$(which git) config remote.origin.url https://example.com/x && git push", DENY, "pushing"),
+    GuardCase("push route", "$(which git) subtree push --prefix x origin main", ASK, "pushing"),
+    GuardCase("push route", "\"$VENV/bin/pip\" config list", PASS, "pushing"),
     GuardCase("push route", "git -c remote.origin.url=/tmp/other push", ASK, "pushing"),
     GuardCase("push route", "git config color.ui never", PASS, "pushing"),
     GuardCase("push route", "git config --get remote.origin.url", PASS, "pushing"),
@@ -1325,6 +1373,13 @@ class GuardFixture:
 
     def run_hook(self, case: GuardCase, program_folder: Path | None = None) -> tuple[str, str]:
         """Run the hook on a case; `program_folder` goes first on PATH, to stand in for a program such as gh."""
+        decision, reason, _ = self.run_hook_questions(case, program_folder)
+
+        return decision, reason
+
+    def run_hook_questions(self, case: GuardCase, program_folder: Path | None = None) -> tuple[str, str, list[str]]:
+        """Run the hook on a case, with each question an asking answer joins, as hook_failure.make_decision receives
+        them, so a check on every question does not depend on how the answer joins them."""
         cwd = str(self.locations[case.location])
         command = case.command
 
@@ -1356,7 +1411,9 @@ class GuardFixture:
             "cwd": cwd,
         }
 
-        return self._run_hook_script(CODEX_TOOL_ARGUMENTS, payload, self.environment(), cwd)
+        decision, reason, _ = self._run_hook_script(CODEX_TOOL_ARGUMENTS, payload, self.environment(), cwd)
+
+        return decision, reason
 
     def _run_hook_script(
         self,
@@ -1364,9 +1421,10 @@ class GuardFixture:
         payload: dict[str, Any],
         environment: dict[str, str],
         cwd: str,
-    ) -> tuple[str, str]:
+    ) -> tuple[str, str, list[str]]:
+        recorder = [sys.executable, "-c", QUESTION_RECORDER, str(SCRIPTS_DIRECTORY), str(HOOK_SCRIPT), *arguments]
         result = subprocess.run(
-            [sys.executable, str(HOOK_SCRIPT), *arguments],
+            recorder,
             input=json.dumps(payload),
             env=environment,
             cwd=cwd,
@@ -1374,14 +1432,16 @@ class GuardFixture:
             text=True,
             check=False,
         )
+        recorded = [line for line in result.stderr.splitlines() if line.startswith(QUESTIONS_MARK)]
+        questions = [question for line in recorded for question in json.loads(line[len(QUESTIONS_MARK) :])]
 
         if result.returncode != 0:
-            return f"error {result.returncode}", result.stderr.strip()
+            return f"error {result.returncode}", result.stderr.strip(), questions
         elif result.stdout.strip():
             output = json.loads(result.stdout)["hookSpecificOutput"]
-            return output["permissionDecision"], output["permissionDecisionReason"]
+            return output["permissionDecision"], output["permissionDecisionReason"], questions
         else:
-            return PASS, ""
+            return PASS, "", questions
 
     def run_wrapper(self, location: Path, *arguments: str) -> subprocess.CompletedProcess:
         return subprocess.run(
@@ -1407,10 +1467,68 @@ class ShellGuardHookTest(unittest.TestCase):
         cls.fixture.directory.cleanup()
 
     def test_cases(self) -> None:
+        """Each question an asking answer holds starts with the ask tests that make it the user's, or says the guard
+        could not judge it (decision 2026-12-20), so a new question without them fails here."""
         for case in CASES:
             with self.subTest(group=case.group, command=case.command, tool=case.tool):
-                decision, reason = self.fixture.run_hook(case)
+                decision, reason, questions = self.fixture.run_hook_questions(case)
+
                 self.assertEqual(decision, case.expected, reason)
+                self.assertEqual(bool(questions), decision == ASK, questions)
+                for question in questions:
+                    self.assertRegex(question, ASK_TEST_LINE_PATTERN)
+
+    def test_unread_and_bypassing_pushes_are_refused_with_how_to_write_them(self) -> None:
+        cases = [
+            (GuardCase("push", "ggp", DENY, "pushing"), "Write git push out with a literal remote and branch"),
+            (GuardCase("push", "git send-pack origin main", DENY, "pushing"), "Use git push, which the check reads"),
+            (
+                GuardCase("push", "git config color.ui never && git push", DENY, "pushing"),
+                "Run the settings change and the push as two separate calls",
+            ),
+        ]
+
+        for case, rewrite in cases:
+            with self.subTest(command=case.command):
+                decision, reason = self.fixture.run_hook(case)
+
+                self.assertEqual(decision, DENY, reason)
+                self.assertIn(rewrite, reason)
+
+    def test_questions_name_the_tests_that_make_them_the_users(self) -> None:
+        """Merges the guard cannot read, or that name their repository, are unjudged, since it reads no remote
+        repository's owner or workflow record; two asking checks on one line each name their own tests."""
+        outside = ASK_TEST_NAMES[1]
+        unjudged = ASK_TEST_NAMES[4]
+        users_own = ASK_TEST_NAMES[3]
+        cases = [
+            ("gh pr merge 3 --squash", "plain", [(outside, users_own)]),
+            ("gh pr merge 3 -R someone/else", "workflow", [(outside, unjudged)]),
+            ("gh pr merge 3 -Rsomeone/else", "plain", [(outside, unjudged)]),
+            ("GH_HOST=example.com gh pr merge 3", "plain", [(outside, unjudged)]),
+            ("gh pr merge 3 --squash", "forked", [(outside, unjudged)]),
+            ("gh api -X PUT repos/someone/else/pulls/3/merge", "plain", [(outside, unjudged)]),
+            ("gh api -X PUT $P", "plain", [(outside, unjudged)]),
+            ('gh pr merge 3 --repo "$R"', "plain", [(outside, unjudged)]),
+            ("gh api graphql --input q.graphql", "plain", [(outside, unjudged)]),
+            ("git push --force origin main", "pushing", [(ASK_TEST_NAMES[0],)]),
+            ("printf 'x' >> .git/config", "pushing", [(outside, unjudged)]),
+            (
+                "git config remote.origin.pushurl https://example.com/x && NODE_ENV=production node server.js",
+                "pushing",
+                [(outside,), (outside,)],
+            ),
+        ]
+
+        for command, location, expected in cases:
+            with self.subTest(command=command):
+                case = GuardCase("labels", command, ASK, location)
+                decision, reason, questions = self.fixture.run_hook_questions(case)
+                starts = [ASK_TEST_LINE_START.format(tests=" · ".join(tests)) for tests in expected]
+
+                self.assertEqual(decision, ASK, reason)
+                self.assertEqual([question[: len(start)] for question, start in zip(questions, starts)], starts)
+                self.assertEqual(len(questions), len(expected), questions)
 
     def test_a_line_that_runs_a_credential_file_is_refused_without_its_value(self) -> None:
         """Sourcing a credential file, also through a link or a shell the line starts, is refused with a reason that
@@ -1521,8 +1639,12 @@ class ShellGuardHookTest(unittest.TestCase):
         world.git(world.original, "push", "-q", "origin", BASE)
         head = world.git(world.original, "rev-parse", "HEAD")
         run = {"id": int(RERUN_ID), "run_attempt": 1, "head_sha": head, "path": CHECKS_WORKFLOW, "event": "push"}
+        stand_in = world.git(world.original, "remote", "get-url", "--push", "origin")
 
-        world.update_state(runs={RERUN_ID: run})
+        world.git(world.original, "remote", "set-url", "origin", f"{FIXTURE_REPOSITORY_URL}.git")
+        world.git(world.original, "remote", "set-url", "--push", "origin", stand_in)
+
+        world.update_state(runs={RERUN_ID: run}, repositoryUrl=FIXTURE_REPOSITORY_URL)
         programs.mkdir()
         (programs / "gh").write_text(gh_shim, encoding="utf-8")
         (programs / "gh").chmod(0o755)
@@ -1534,6 +1656,7 @@ class ShellGuardHookTest(unittest.TestCase):
             (f"while true; do {RERUN_LINE}; done", ASK),
             (f"export PATH=/tmp/elsewhere:$PATH; {RERUN_LINE}", ASK),
             (f"gh repo set-default someone/else && {RERUN_LINE}", ASK),
+            (f"{RERUN_LINE} -R o/r", PASS),
             (f"{RERUN_LINE} -R someone/else", ASK),
             (f"gh run cancel {RERUN_ID}", ASK),
         ]:
@@ -1542,11 +1665,20 @@ class ShellGuardHookTest(unittest.TestCase):
                 decision, reason = self.fixture.run_hook(case, programs)
 
                 self.assertEqual(decision, expected, reason)
-        world.git(world.original, "config", "shellGuard.askBeforePush", "true")
-        decision, reason = self.fixture.run_hook(GuardCase("github write", RERUN_LINE, ASK, RERUN_LOCATION), programs)
+        refused = GuardCase("github write", f"{RERUN_LINE} -R someone/else", ASK, RERUN_LOCATION)
+        _, reason = self.fixture.run_hook(refused, programs)
 
-        self.assertEqual(decision, ASK, reason)
-        self.assertIn("asks before each push", reason)
+        self.assertTrue(reason.startswith(ASK_TEST_LINE_START.format(tests=ASK_TEST_NAMES[1])), reason)
+        self.assertIn("does not own", reason)
+        world.git(world.original, "config", "shellGuard.askBeforePush", "true")
+        for command in (RERUN_LINE, f"{RERUN_LINE} -R o/r"):
+            with self.subTest(command=command, marked=True):
+                case = GuardCase("github write", command, ASK, RERUN_LOCATION)
+                decision, reason = self.fixture.run_hook(case, programs)
+
+                self.assertEqual(decision, ASK, reason)
+                self.assertTrue(reason.startswith(ASK_TEST_LINE_START.format(tests=ASK_TEST_NAMES[1])), reason)
+                self.assertIn("asks before each push", reason)
 
     def test_a_copy_passes_only_when_every_new_file_is_codex_and_no_link(self) -> None:
         """A copy, move, or link keeps Codex's name only when its source is on the disk and no link that the program
