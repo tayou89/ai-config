@@ -19,6 +19,7 @@ import sys
 import time
 import unittest
 from pathlib import Path
+from typing import Any
 
 from owner_world import (
     ASK,
@@ -52,6 +53,7 @@ from owner_world import (
     working_process,
     write_transcript,
 )
+from program_inputs import make_queued_entry, make_teammate_entry, make_typed_entry
 from ssh_fakes import OTHER_ALIAS, write_fake_ssh
 from workflow_world import BASE, ENCODING, SCRIPTS_DIRECTORY, load_script
 
@@ -160,9 +162,7 @@ def _read_parents() -> dict[int, int]:
     return {int(child): int(parent) for child, parent in (row.split() for row in rows.splitlines())}
 
 
-def append_prompt(config_directory: Path, session_id: str, text: str, source: str = "typed") -> None:
-    """A message that reached the conversation as a prompt: the user's typing, or another program's notice."""
-    entry = {"type": "user", "message": {"role": "user", "content": text}, "promptSource": source}
+def append_entry(config_directory: Path, session_id: str, entry: dict[str, Any]) -> None:
     path = config_directory / TRANSCRIPT_FOLDER / f"{session_id}.jsonl"
 
     with path.open("a", encoding=ENCODING) as stream:
@@ -647,20 +647,30 @@ class OwnerGuardTest(unittest.TestCase):
     def test_a_finished_child_the_user_wrote_in_or_with_mail_waiting_or_in_a_role_tab_is_asked_about(self) -> None:
         """The user approved closing a finished task tab without a question only when the user never wrote in it, no
         message waits for it, and it is no role tab (dialog survey, 2026-12-17, the question answered on
-        2026-12-18); a notice Orca typed in is not the user's words (review, 2026-12-21: these three passed)."""
+        2026-12-18); a notice Orca typed in is not the user's words (review, 2026-12-21: these three passed), nor is a
+        teammate's message (2026-12-22: the design tab's close asked because of one); words the user typed during a turn
+        are the user's though Claude Code records them only as a queued command (master's check, 2026-12-22)."""
         child_terminal = self.terminal("child")
         command = f"orca terminal close --terminal {child_terminal}"
         notice = ORCA_NOTICE.format(handle=child_terminal)
-        cases = [([(notice, "queued")], PASS), ([(notice, "queued"), ("응 그렇게 해줘", "typed")], ASK)]
+        queued_notice = {**make_typed_entry(notice), "promptSource": "queued"}
+        cases = [
+            ([queued_notice], PASS),
+            ([queued_notice, make_teammate_entry()], PASS),
+            ([queued_notice, make_queued_entry(notice)], PASS),
+            ([queued_notice, make_queued_entry(f"{notice}\n/rename 작업 이름")], PASS),
+            ([queued_notice, make_typed_entry("응 그렇게 해줘")], ASK),
+            ([queued_notice, make_queued_entry("메모리별로 몇 개까지 돌릴 수 있는지도 알려줘")], ASK),
+        ]
 
         self.world.show_terminals([terminal_row(child_terminal, self.world.original, agent="claude")])
         with started_working_process(claude_with([SLEEP_GUARD_HELPER]), self.world.original, child_terminal) as child:
             self.world.write_running_session(OWNER.cli, "idle", child.pid)
-            for prompts, expected in cases:
-                with self.subTest(prompts=prompts):
+            for number, (entries, expected) in enumerate(cases):
+                with self.subTest(case=number):
                     self.world.write_brief(OWNER, OTHER)
-                    for text, source in prompts:
-                        append_prompt(self.world.config_directory, OWNER.cli, text, source)
+                    for entry in entries:
+                        append_entry(self.world.config_directory, OWNER.cli, entry)
                     self.assertEqual(self.world.bash(OTHER, command, self.world.root), expected)
             self.world.write_brief(OWNER, OTHER)
             self.world.leave_unread_message(child_terminal)

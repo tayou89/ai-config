@@ -18,6 +18,7 @@ HOOK_SCRIPT = REPOSITORY_ROOT / "scripts" / "plain-words-hook.py"
 sys.path.insert(0, str(REPOSITORY_ROOT / "scripts"))
 
 import plain_words  # noqa: E402
+from program_inputs import PEER_HEADER, PEER_NOTE
 
 WRAP_UP_TOOL = "mcp__ccd_turn__wrap_up"
 QUESTION_TOOL = "AskUserQuestion"
@@ -250,6 +251,7 @@ class PlainWordsHookTest(unittest.TestCase):
                 searched,
                 _user("<task-notification>done</task-notification>"),
                 _user("Stop hook feedback:\n[PLAIN WORDS] 비밀 읽기 장치"),
+                _user("Task (from the session that started this one):\n비밀 읽기 장치를 고쳐"),
             ]
         )
         summarized = self._write_transcript(
@@ -286,9 +288,12 @@ class PlainWordsHookTest(unittest.TestCase):
                 )
             ]
         )
+        teammate_block = '<teammate-message teammate_id="r">\n비밀 읽기 장치를 고쳐\n</teammate-message>'
+        relayed = self._write_transcript([_user(f"{PEER_HEADER}{teammate_block}\n\n{PEER_NOTE}")])
 
         self.assertEqual(self._run_stop(FAILED_CLOSING, notified)["decision"], "block")
         self.assertIn("비밀 읽기 장치", self._run_stop(FAILED_CLOSING, briefed)["reason"])
+        self.assertIn("비밀 읽기 장치", self._run_stop(FAILED_CLOSING, relayed)["reason"])
 
     def test_masks_secrets_in_names(self) -> None:
         fake_token = "ghp" + "_" + "A" * 24
