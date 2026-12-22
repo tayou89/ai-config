@@ -3,7 +3,7 @@ name: agent-usage
 description: Coordinate subagents only when the user explicitly authorizes delegation; define review scope and verify their evidence.
 ---
 
-<!-- Adapted from skills/agent-usage/SKILL.md at 13b1a74b29363d70128a795e57331201082dc6fc, skills/agent-usage/references/codex-implementation.md at 98984aae27b5dcacc67957c8f4a5b8603c9ddbcf -->
+<!-- Adapted from skills/agent-usage/SKILL.md at d6fd1ef6f2abbf6b3e85f71c88d8ec2ed34ab4fb, skills/agent-usage/references/codex-implementation.md at 98984aae27b5dcacc67957c8f4a5b8603c9ddbcf -->
 <!-- Left out or changed on purpose (audited 2026-11-24):
 - The copy is a short rewrite, not a section-by-section port: Claude's Agent and team-agent tools, slash commands, and model names do not exist in Codex (codex/MIGRATION.md, "Claude Skill/Agent tools and slash commands").
 - Sections 1 to 6 are joined into the opening paragraph; section 6's team agents are left out, since Codex has no team-agent tool.
@@ -21,6 +21,8 @@ description: Coordinate subagents only when the user explicitly authorizes deleg
 Follow the current user request, applicable project instructions, and Codex permissions. Existing explicit authorization remains valid; do not ask again for the same approved action. These are personal working conventions, not universal language requirements.
 
 Do not spawn subagents merely because this skill is loaded. Delegate only as part of a plan or step that Core Work Principles item 2 lets go on after its independent review, with the count, roles, and cost in that plan (decision 2026-12-05). A stage subagent that a main session or project master starts under the session-management skill's "Stages and subagents" needs no earlier plan, since its prompt holds that stage's scope, model, and effort, but in Codex it still needs the user's explicit authorization of delegation; writing agents then follow that section's file-overlap, one-at-a-time merge, and test rules (decision 2026-12-20). Propose splitting when accuracy drops on repetitive review or the scope grows past what one pass checks well, and parallel agents for long audits and analyses, with count, independent roles, expected benefit, and material cost. Estimate the token cost from the files and their complexity and give the rationale for the count; do not invent token budgets or model capabilities. A skill the user invokes whose instructions start agents covers the agents it describes. An agent that only stands in for a tool the session lacks, such as a web-fetch agent reading a page, is a tool call and needs no approval. Ask before running any agent at max effort, which the work-type table in the decisions-and-collaboration skill keeps for the user's approval. A reviewer a rule requires, such as the checklist reviewer of a large commit or a checkpoint reviewer, needs no separate authorization; record that it ran in its packet or the pull request (user decision, 2026-11-09).
+
+Carry the user's question into each agent prompt and session brief as they asked it, without reframing the task or adding sub-questions, options, or comparisons that change its direction, such as whether to do what they chose or posit; keep any risk check subordinate to their question (corrected 2026-12-22).
 
 Use Codex's available collaboration tools for subtasks, not new user-owned chats. Create or message another chat only when the user explicitly requests it. Follow actual tool availability and permission limits.
 
