@@ -26,6 +26,7 @@ from shell_command import (
     GIT_EXECUTABLES,
     INSTALLED_PROGRAM_FOLDERS,
     LAST_ARGUMENT_NAME,
+    LITERAL_TEXT_PROGRAM,
     NAME_REFERENCE_KEY,
     OPTION_END,
     OPTION_PREFIX,
@@ -33,6 +34,7 @@ from shell_command import (
     SECURE_COPY_PROGRAM,
     SET_NAME,
     SET_OPTION_NAME_LETTER,
+    SYSTEM_PROGRAM_FOLDERS,
     CommandCall,
     ExpansionLimitError,
     changes_gh_default_repository,
@@ -331,6 +333,10 @@ _SYMBOLIC_LINK_LETTER = "s"
 _SINGLE_LINK_COUNT = 1
 # Programs that read the variables that make a program run another, such as GH_PAGER, when the line exports them.
 _VARIABLE_READING_PROGRAMS = frozenset({_GH_PROGRAM, "git"})
+# Programs that change only the folder or read another program's output, which may share a line with a literal
+# `$(cat <<'EOF' … EOF)` (30-day replay, 2026-12-23).
+_GH_OUTPUT_READERS = frozenset({"head", "tail"})
+_FOLDER_CHANGE_PROGRAM = "cd"
 # A remote's address set through `git config` or `git -c`, which changes the repository gh picks as `set-url` does.
 _REMOTE_ADDRESS_SETTING = re.compile(r"remote\.[^=]+\.(?:push)?url(?:=|$)", re.IGNORECASE)
 _GH_REPOSITORY_GROUP = "repo"
@@ -1469,11 +1475,13 @@ def may_trust_gh_help(call: CommandCall, calls: Sequence[CommandCall]) -> bool:
 class GhLine:
     """What a line does to the gh calls in it, for both guards: may change the repository gh picks
     (`moves_gh_repository`), the account, token, or settings gh uses (`moves_gh_account`), or a program gh or the
-    Git it starts may run (`sets_gh_program`)."""
+    Git it starts may run (`sets_gh_program`), and whether every call leaves a quoted here-document's
+    text a lone `cat` prints as the line's own (`trusts_literal_text`, `_keeps_literal_text`)."""
 
     moves_repository: bool
     moves_account: bool
     sets_program: bool
+    trusts_literal_text: bool
 
     def changes_gh(self) -> bool:
         """Whether gh may run as another account or run another program, so an own-repository write asks."""
@@ -1481,7 +1489,44 @@ class GhLine:
 
 
 def read_gh_line(calls: Sequence[CommandCall]) -> GhLine:
-    return GhLine(moves_gh_repository(calls), moves_gh_account(calls), any(map(sets_gh_program, calls)))
+    return GhLine(
+        moves_gh_repository(calls),
+        moves_gh_account(calls),
+        any(map(sets_gh_program, calls)),
+        all(map(_keeps_literal_text, calls)),
+    )
+
+
+def _keeps_literal_text(call: CommandCall) -> bool:
+    """Whether a call leaves what a `$(cat <<'EOF' … EOF)` runs as the parser reads it: gh, a `cat` of the search
+    path or a system folder with no other word, assignment, file redirection, hidden input, or code the parser cannot
+    read, `head` or `tail` with words the line writes, which read gh's output, or `cd` to one folder that exists,
+    written from `/`, as in `cd <folder> && gh pr comment 5 -b "$(cat <<'EOF' … EOF)" | tail -1`, the form of both
+    comments that asked after #196 (30-day replay, 2026-12-23). The parser reads no other `cd` as the shell does
+    (zsh's two words, `--`, `~-`, `CDPATH`), and a `cd` that fails leaves gh in the folder the line started in,
+    so the own-repository check would read another folder (review of the code, 2026-12-23). Any other call may
+    redefine `cat` or change where it is found before the substitution runs, in forms the parser does not read as
+    such, as zsh's `path[1]=…`, so a quoted here-document's text counts as the line's own only on a line of these
+    calls (review of the plan, 2026-12-23)."""
+    program = read_program(call)
+    is_plain = not (
+        call.dynamic_name or call.assignments or call.write_targets or call.input_files or call.runs_unread_code
+    )
+    is_lone_cat = (
+        call.argv == [program] or (len(call.argv) == 1 and os.path.dirname(call.argv[0]) in SYSTEM_PROGRAM_FOLDERS)
+    ) and (program == LITERAL_TEXT_PROGRAM and not call.hides_stdin)
+    is_written_plainly = call.argv[:1] == [program] and not call.dynamic_words
+    is_reader = is_written_plainly and program in _GH_OUTPUT_READERS
+    is_folder_change = (
+        is_written_plainly and program == _FOLDER_CHANGE_PROGRAM and _names_existing_folder(call.argv[1:])
+    )
+
+    return is_plain and (program.casefold() in GH_EXECUTABLES or is_lone_cat or is_reader or is_folder_change)
+
+
+def _names_existing_folder(operands: list[str]) -> bool:
+    """One folder written from `/`, which `cd` takes as it stands, as no `CDPATH` or folder stack applies."""
+    return len(operands) == 1 and os.path.isabs(operands[0]) and os.path.isdir(operands[0])
 
 
 def sets_gh_program(call: CommandCall) -> bool:

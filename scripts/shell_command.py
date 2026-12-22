@@ -172,6 +172,19 @@ OPERATORS = (";;&", ";;", ";&", "&&", "||", "|&", "|", "&", ";")
 PIPE_OPERATORS = frozenset({"|", "|&"})
 REDIRECTION_PATTERN = re.compile(r"&>>|&>|\d*(?:<<<|<<-|<<|<>|<&|>&|>>|>\||<|>)")
 HEREDOC_OPERATORS = frozenset({"<<", "<<-"})
+# A here-document delimiter the lexer reads as the shells do, which expand nothing in it (review of the plan,
+# 2026-12-23, after `<<"$?"` hid a command from the lexer).
+_PLAIN_DELIMITER_PATTERN = re.compile(r"[A-Za-z_][A-Za-z0-9_]*")
+# How such a delimiter may be written: quotes and backslashes every shell reads alike, never `$'…'` or `$"…"`, which
+# bash 3.2 and zsh read differently (review of the code, 2026-12-23).
+_PLAIN_DELIMITER_SOURCE_PATTERN = re.compile(r"['\"\\A-Za-z0-9_]+")
+# The characters of a here-document's text bash 3.2 reads while it looks for the end of `$(…)` (2026-12-23).
+_BASH_SCANNED_CHARACTERS = frozenset("'\"`\\$")
+# A `#` bash 3.2 takes for a comment while it looks for the end of `$(…)`: one that starts the text or a line or follows
+# a blank, `)`, or another operator, to the end of its line (checked 2026-12-23; `(` before it keeps it text).
+_BASH_COMMENT_PATTERN = re.compile(r"(?:^|(?<=[ \t);&|<>]))#[^\n]*", re.MULTILINE)
+# The program `$(cat <<'EOF' … EOF)` runs, which prints the here-document's text (follow-up of 2026-12-22).
+LITERAL_TEXT_PROGRAM = "cat"
 FILE_OVERWRITE_OPERATOR = ">"
 FILE_APPEND_OPERATOR = ">>"
 FILE_CLOBBER_OPERATOR = ">|"
@@ -246,6 +259,7 @@ HEADER_NAME_LENGTH = 2
 ESAC_WORD = "esac"
 GROUP_OPEN = "{"
 GROUP_CLOSE = "}"
+GROUP_OPEN_WORDS = frozenset({GROUP_OPEN})
 BASH_CASE_CLOSERS = {IN_WORD: ESAC_WORD}
 ZSH_CASE_CLOSERS = {**BASH_CASE_CLOSERS, GROUP_OPEN: GROUP_CLOSE}
 CONDITIONAL_OPEN = "[["
@@ -1463,6 +1477,8 @@ USER_ORIGIN_PREFIX = "user "
 _GH_WRITES_NEEDING_KNOWN_WORDS = frozenset(
     {("pr", "close"), ("pr", "comment"), ("pr", "ready"), ("pr", "reopen"), ("pr", "revert"), ("pr", "update-branch")}
 )
+# The options of those writes whose value gh publishes as written, unlike a file name it reads (gh 2.107.0 help).
+_GH_TEXT_OPTIONS = frozenset({"-b", "--body", "-c", "--comment", "-t", "--title"})
 _GH_CONFIG_FILE_NAMES = frozenset({"config.yml", "hosts.yml"})
 _GH_CONFIG_FOLDER_NAME = "gh"
 GH_ACCOUNT_VARIABLES = (*GH_CONFIG_VARIABLES, *_GH_TOKEN_VARIABLES)
@@ -1752,13 +1768,15 @@ class _DeferredPart:
 
     commands: tuple[SimpleCommand, ...] = ()
     parameter: str = ""
+    from_backticks: bool = False
 
 
 @dataclass
 class Word:
     """`open_count`: the word may become any number of words when the line runs, as an unquoted `$(...)`, glob, or
     brace expansion may, or a `"$@"` joined to other text. `deferred_parts` holds, in order, the parts its text
-    marks for the expander to tell whether each is a number, and `source` the word as the line writes it."""
+    marks for the expander to tell whether each is a number, and `source` the word as the line writes it.
+    `unterminated`: a here-document's text that the line ended before its delimiter line."""
 
     text: str
     quoted: bool
@@ -1766,6 +1784,7 @@ class Word:
     open_count: bool = False
     deferred_parts: tuple[_DeferredPart, ...] = field(default=(), compare=False, repr=False)
     source: str = field(default="", compare=False, repr=False)
+    unterminated: bool = field(default=False, compare=False, repr=False)
 
 
 @dataclass
@@ -1873,6 +1892,10 @@ class CommandCall:
     runs, such as the ssh settings, a program's file, or rsync's popt
     settings, so none of its names counts as another computer's (review of
     the code, 2026-12-17).
+    `literal_words` holds the positions of words whose every part known only
+    when the line runs is a quoted here-document's text a lone `cat` prints,
+    as `"$(cat <<'EOF' … EOF)"`, which the line itself writes (follow-up of
+    2026-12-22).
     """
 
     argv: list[str]
@@ -1898,6 +1921,7 @@ class CommandCall:
     line_variables: frozenset[str] = frozenset()
     line_changes_lookup: bool = False
     process_lineage: tuple[int, ...] = ()
+    literal_words: frozenset[int] = frozenset()
 
     @property
     def writes_file(self) -> bool:
@@ -2650,7 +2674,9 @@ class _Argument:
     part only the run knows, or one of `reread_texts`, so reading it again as math runs nothing the hook does not see
     (plan-parser-gaps, 2026-12-02). `whole_number`: a number math gave, which zsh may write with letters, as `16#FF`,
     `Inf`, or `1e+20`, so it reads back as the same number only whole, not cut or joined to other text (review of
-    the code, 2026-12-03)."""
+    the code, 2026-12-03). `literal_text`: every part only the run knows is the text of a quoted here-document a lone
+    `cat` prints in `$(…)`, which the line itself writes (`CommandExpander._is_literal_text_word`, follow-up of
+    2026-12-22)."""
 
     text: str
     quoted: bool
@@ -2666,6 +2692,7 @@ class _Argument:
     approximate: bool = False
     texts_known: bool = False
     whole_number: bool = False
+    literal_text: bool = False
 
 
 @dataclass
@@ -3794,9 +3821,9 @@ class _Lexer:
     def _is_at_function_header(self, current: SimpleCommand) -> bool:
         """`name()` before a body that is not a `{ }` group, as `name() ( body )`, which this reading does not keep
         as a definition."""
-        name = _find_function_name(current.words)
+        names = _list_function_names(current.words)
 
-        return name is not None and bool(FUNCTION_HEADER_PATTERN.match(self._text, self._index))
+        return bool(names) and bool(FUNCTION_HEADER_PATTERN.match(self._text, self._index))
 
     def _is_at_glob_group(self) -> bool:
         """A `(` right where the reading stands that holds something, as an empty `()` ends the name of a function."""
@@ -3997,19 +4024,21 @@ class _Lexer:
         """The shell expands a here-document before its command runs, so the values its body reads again are read
         with the command's own, ahead of what the command changes."""
         for pending in self._pending_heredocs:
-            body = self._read_heredoc_body(pending)
+            body, is_terminated = self._read_heredoc_body(pending)
 
-            pending.owner.heredocs.append(Word(body, not pending.expands, ""))
+            pending.owner.heredocs.append(Word(body, not pending.expands, "", unterminated=not is_terminated))
             if pending.expands:
                 commands = self._make_inner_lexer(body).scan_substitutions()
 
                 self._add_subshell_commands(_move_value_reads(commands, pending.owner))
         self._pending_heredocs = []
 
-    def _read_heredoc_body(self, pending: _PendingHeredoc) -> str:
+    def _read_heredoc_body(self, pending: _PendingHeredoc) -> tuple[str, bool]:
+        """The here-document's text, and whether a delimiter line ended it before the line did."""
         lines: list[str] = []
+        is_terminated = False
 
-        while self._index < len(self._text):
+        while self._index < len(self._text) and not is_terminated:
             end = self._text.find("\n", self._index)
             line_end = end if end >= 0 else len(self._text)
             line = self._text[self._index:line_end]
@@ -4017,10 +4046,10 @@ class _Lexer:
 
             self._index = line_end + 1
             if compared == pending.delimiter:
-                break
+                is_terminated = True
             else:
                 lines.append(line)
-        return "\n".join(lines)
+        return "\n".join(lines), is_terminated
 
     def _read_word(self) -> Word:
         """Read one word, keeping whether it may become any number of words; a substitution inside it reads words of
@@ -4340,7 +4369,7 @@ class _Lexer:
 
         self._index = end + 1
         self._add_subshell_commands(commands)
-        return self._defer_part(_DeferredPart(commands=tuple(commands)))
+        return self._defer_part(_DeferredPart(commands=tuple(commands), from_backticks=True))
 
     def _mark_command_substitution(self, body: str, start: int) -> str:
         """`mktemp` without a template of its own makes its file in the temporary folder, so that part of a word is
@@ -4615,6 +4644,7 @@ class CommandExpander:
         self._git_settings_files: dict[str, Sequence[str] | None] = {}
         self._syntax_checks = 0
         self._grammar_changed = False
+        self._unread_function_names: set[str] = set()
         self._initial_functions: dict[str, tuple[_FunctionDefinition, ...]] = {}
         self._marks_functions = False
         self._assigns_by_parameter = False
@@ -4702,6 +4732,7 @@ class CommandExpander:
         self._git_settings_files = {}
         self._syntax_checks = 0
         self._grammar_changed = False
+        self._unread_function_names = set()
         self._initial_functions = dict(state.functions)
         self._marks_functions = False
         self._assigns_by_parameter = False
@@ -5116,10 +5147,45 @@ class CommandExpander:
         there and after it is known only when the line runs; none of the 23,627 commands of the week before 2026-12-02
         wrote one (review of the code, 2026-12-02)."""
         arguments = [self._resolve_word(word, state) for word in command.words]
+        names = [argument for argument in arguments if not self._is_reserved(argument, FUNCTION_KEYWORDS)]
 
+        self._add_unread_function_names(names)
         state.positional.forget()
         state.mark_last_word_unsure()
         return self._make_unread_call(arguments, state)
+
+    def _expand_unread_function_keyword(
+        self,
+        arguments: list[_Argument],
+        assignments: list[tuple[str, str]],
+        stdin_texts: list[_Argument],
+        state: _ExpansionState,
+    ) -> list[CommandCall]:
+        """`function` with a name the lexer does not read as a definition, as zsh's `function 'cat' { … }` or
+        `function /bin/cat { … }` in both shells, still defines a function of each word before its `{`, zsh's
+        `function a 'cat' { … }` defining both, so those names are code the hook cannot read; the body is read where
+        it stands, as for `name() ( body )` (reviews of the code, 2026-12-23, after such a `cat` passed a
+        pull-request comment)."""
+        body_start = next(
+            (index for index, argument in enumerate(arguments) if self._is_reserved(argument, GROUP_OPEN_WORDS)),
+            len(arguments),
+        )
+
+        self._add_unread_function_names(arguments[1:body_start])
+        state.positional.forget()
+        state.mark_last_word_unsure()
+        return [
+            *self._make_unread_call(arguments[:body_start], state),
+            *self._expand_arguments(arguments[body_start:], assignments, stdin_texts, state),
+        ]
+
+    def _add_unread_function_names(self, names: list[_Argument]) -> None:
+        """Keep the names of functions the hook cannot read, so a program of that name counts as redefined
+        (`_is_redefined_program`), a path's file name too, as callers that ask about `tee` or `cat` pass the name
+        without its folder; a name known only when the line runs may be any."""
+        texts = [DYNAMIC_PLACEHOLDER if name.dynamic else name.text for name in names]
+
+        self._unread_function_names.update(texts, map(os.path.basename, texts))
 
     def _expand_hidden_code(self, command: SimpleCommand, state: _ExpansionState) -> list[CommandCall]:
         """Code the hook cannot read ahead: what a glob's `e` or `+` qualifier, or one a substitution gives, runs for
@@ -5505,7 +5571,7 @@ class CommandExpander:
         if self._is_reserved(name, RESERVED_LEADING_WORDS) or self._is_reserved(name, RESERVED_CLOSING_WORDS):
             return self._expand_arguments(arguments[1:], assignments, stdin_texts, state)
         elif self._is_reserved(name, FUNCTION_KEYWORDS):
-            return self._expand_arguments(arguments[2:], assignments, stdin_texts, state)
+            return self._expand_unread_function_keyword(arguments, assignments, stdin_texts, state)
         elif self._is_expandable_name(name, state.aliases, state):
             return self._expand_alias(arguments, assignments, stdin_texts, state)
         else:
@@ -5713,6 +5779,7 @@ class CommandExpander:
         commands = parsed if parsed and parsed[-1].function_definition is None else [*parsed, SimpleCommand()]
         calls: list[CommandCall] = []
         last = commands[-1]
+        rest = arguments[1:] if len(commands) == 1 else [_forget_literal_text(argument) for argument in arguments[1:]]
 
         for command in commands[:-1]:
             calls.extend(self._expand_command(command, child))
@@ -5723,7 +5790,7 @@ class CommandExpander:
 
         calls.extend(self._expand_value_reads(last, child))
         with child.keep_command_input(command_input):
-            calls.extend(self._expand_arguments([*last_words, *arguments[1:]], assignments, last_stdin, child))
+            calls.extend(self._expand_arguments([*last_words, *rest], assignments, last_stdin, child))
         return calls
 
     def _expand_function(
@@ -7166,9 +7233,42 @@ class CommandExpander:
             if word.open_count or OPEN_COUNT_MARK in substituted:
                 return [_mark_count_unknown(argument) for argument in arguments] or [_make_open_argument()]
             elif arguments or not word.quoted or _is_empty_list(substituted):
-                return arguments
+                return self._mark_literal_text(word, arguments, state)
             else:
                 return [_make_resolved_argument("", True, "")]
+
+    def _mark_literal_text(self, word: Word, arguments: list[_Argument], state: _ExpansionState) -> list[_Argument]:
+        if len(arguments) == 1 and arguments[0].dynamic and self._is_literal_text_word(word, state):
+            return [dataclasses.replace(arguments[0], literal_text=True)]
+        else:
+            return arguments
+
+    def _is_literal_text_word(self, word: Word, state: _ExpansionState) -> bool:
+        """Whether every part of a word known only when the line runs is the text of a quoted here-document a lone
+        `cat` prints in `$(…)` (`_prints_literal_text`), with no variable or other substitution beside them, so its
+        text is the line's own. The verdict reads the word's parts, never a mark in its text, which an ANSI-C quote
+        could forge (review of the plan, 2026-12-23)."""
+        pieces = word.text.split(DEFERRED_PART)
+        counts_match = len(pieces) == len(word.deferred_parts) + 1
+        is_plain_rest = MARK_CHARACTER_PATTERN.search("".join(pieces)) is None
+
+        return (
+            bool(word.deferred_parts)
+            and counts_match
+            and is_plain_rest
+            and not word.open_count
+            and all(self._prints_literal_text(part, state) for part in word.deferred_parts)
+        )
+
+    def _prints_literal_text(self, part: _DeferredPart, state: _ExpansionState) -> bool:
+        """Whether a substitution prints only text the line writes: `$(…)`, not backticks, running a lone `cat` the
+        line and the user's settings leave as the program on disk, whose only input and redirection is one
+        here-document (`_feeds_literal_heredoc`)."""
+        is_readable = not (part.from_backticks or self._grammar_changed or _has_relative_search_folder(state))
+        pipe = _read_one_pipe(part.commands) if is_readable else []
+        program = self._read_part_program(pipe[0], state) if len(pipe) == 1 else None
+
+        return program == (LITERAL_TEXT_PROGRAM, []) and _feeds_literal_heredoc(pipe[0])
 
     def _settle_deferred_parts(self, word: Word, state: _ExpansionState) -> str:
         """The word's text with each part the lexer left to the expander marked a number when it is one and unknown
@@ -7197,12 +7297,8 @@ class CommandExpander:
         such as `head`, `cut`, `tr`, `sed`, or `awk`, never counts, since each reads its options and operands its own
         way on each computer; leaving them out refused no more lines of a week's commands (outside review, 2026-12-05;
         plan-parser-math-values, 2026-12-06)."""
-        parts = [command for command in commands if command.has_content()]
-        pipe = _list_pipe(parts[-1]) if parts else []
-        defines_function = any(command.function_definition is not None for command in commands)
-        same_parts = all(first is second for first, second in zip(pipe, parts))
-        is_one_pipe = bool(pipe) and len(pipe) == len(parts) and same_parts
-        program = self._read_part_program(pipe[-1], state) if is_one_pipe and not defines_function else None
+        pipe = _read_one_pipe(commands)
+        program = self._read_part_program(pipe[-1], state) if pipe else None
 
         return program is not None and _prints_numbers_alone(*program)
 
@@ -7290,6 +7386,7 @@ class CommandExpander:
             dynamic_words=dynamic_words,
             uncounted_words=frozenset(index for index, argument in enumerate(arguments) if not argument.count_known),
             forwarded_words=frozenset(index for index, argument in enumerate(arguments) if argument.forwarded),
+            literal_words=frozenset(index for index, argument in enumerate(arguments) if argument.literal_text),
             cwd_candidates=state.cwd_candidates if state.cwd is None else (),
             cwd_guesses=() if _list_folders(state) else state.cwd_guesses,
             line_variables=frozenset(state.variables),
@@ -7330,8 +7427,9 @@ class CommandExpander:
         is_lookup = PATH_SEPARATOR not in name and name not in SHELL_BUILTIN_NAMES
         is_moved = is_lookup and (_changes_search_path(state) or is_hashed)
         is_handled = is_lookup and not MISSING_PROGRAM_HANDLERS.isdisjoint(state.functions)
+        is_unread_function = name in self._unread_function_names or DYNAMIC_PLACEHOLDER in self._unread_function_names
 
-        return is_alias or is_function or is_moved or is_handled
+        return is_alias or is_function or is_moved or is_handled or is_unread_function
 
     def _find_moved_program(self, name: _Argument, state: _ExpansionState) -> _Argument | None:
         """The file the shell runs for a program name when the line chose it: one `hash` gave the name, or the first
@@ -7870,7 +7968,7 @@ def _names_other_repository(
     command = _name_gh_command([call.argv[index] for index in reading])
     values = GH_REPOSITORY_WRITE_VALUE_OPTIONS.get(command)
     switches = GH_REPOSITORY_WRITE_SWITCHES.get(command, frozenset())
-    positions = [index for index in range(1, len(call.argv)) if index not in reading]
+    positions = _list_option_positions(call, reading)
     options = _read_gh_options([call.argv[index] for index in positions], switches, values) if values else None
     targets = _list_gh_targets(call, positions, options, environment) if options else None
 
@@ -7889,6 +7987,7 @@ def is_own_pull_request_write(
     environment: Mapping[str, str],
     line_moves_repository: bool,
     line_changes_gh: bool,
+    trusts_literal_text: bool,
 ) -> bool:
     """A pull-request write of `GH_OWN_PULL_REQUEST_WRITES` in a repository the signed-in github.com account owns, which
     both guards let through (decisions 2026-12-06 and 2026-12-22). Every way gh may read the command words must name a
@@ -7909,7 +8008,7 @@ def is_own_pull_request_write(
             part.startswith((RUNNER_ORIGIN_PREFIX, USER_ORIGIN_PREFIX)) for part in call.origin.split(ORIGIN_SEPARATOR)
         )
         and _reads_gh_settings_here(environment)
-        and not list_pull_request_write_risks(call)
+        and not list_pull_request_write_risks(call, trusts_literal_text)
         and not writes_other_repository(call, environment, line_moves_repository)
     )
 
@@ -7923,26 +8022,34 @@ class PullRequestWriteRisk(str, Enum):
     COMMAND_OUTPUT = "command output"
 
 
-def list_pull_request_write_risks(call: CommandCall) -> frozenset[PullRequestWriteRisk]:
+def list_pull_request_write_risks(call: CommandCall, trusts_literal_text: bool) -> frozenset[PullRequestWriteRisk]:
     """The risks of a gh call's listed pull-request writes, read in every way gh may read its command words: an asking
     switch in any form (`--delete-last` deletes a comment for good, `--rebase` rewrites the branch), a switch that
     deletes the local branch without `-R`/`--repo`, words the command's option table cannot read, and, for
-    `_GH_WRITES_NEEDING_KNOWN_WORDS`, words that hold a command's output."""
-    return frozenset(risk for reading in _list_gh_readings(call) for risk in _list_reading_risks(call, reading))
+    `_GH_WRITES_NEEDING_KNOWN_WORDS`, words that hold a command's output; `trusts_literal_text` says no call of the line
+    may change what such a `cat` runs (`GhLine.trusts_literal_text`), so a quoted here-document's text is the line's
+    own."""
+    return frozenset(
+        risk for reading in _list_gh_readings(call) for risk in _list_reading_risks(call, reading, trusts_literal_text)
+    )
 
 
-def _list_reading_risks(call: CommandCall, reading: list[int]) -> list[PullRequestWriteRisk]:
+def _list_reading_risks(call: CommandCall, reading: list[int], trusts_literal_text: bool) -> list[PullRequestWriteRisk]:
     command = _name_reading(call, reading)
     asking_switches = GH_OWN_PULL_REQUEST_WRITES.get(command)
 
     if asking_switches is not None:
-        return _list_listed_write_risks(call, reading, command, asking_switches)
+        return _list_listed_write_risks(call, reading, command, asking_switches, trusts_literal_text)
     else:
         return []
 
 
 def _list_listed_write_risks(
-    call: CommandCall, reading: list[int], command: tuple[str, ...], asking_switches: frozenset[str]
+    call: CommandCall,
+    reading: list[int],
+    command: tuple[str, ...],
+    asking_switches: frozenset[str],
+    trusts_literal_text: bool,
 ) -> list[PullRequestWriteRisk]:
     switches = GH_REPOSITORY_WRITE_SWITCHES.get(command, frozenset())
     values = GH_REPOSITORY_WRITE_VALUE_OPTIONS.get(command, frozenset())
@@ -7955,19 +8062,37 @@ def _list_listed_write_risks(
     if options is None:
         return [PullRequestWriteRisk.UNREAD]
     else:
+        holds_output = _holds_command_output(call, reading, command, options, trusts_literal_text)
+
         return [
             *([PullRequestWriteRisk.REWRITES] if set_switches & asking_switches else []),
             *([PullRequestWriteRisk.DELETES_HERE] if deletes_here else []),
-            *([PullRequestWriteRisk.COMMAND_OUTPUT] if _holds_command_output(call, reading, command) else []),
+            *([PullRequestWriteRisk.COMMAND_OUTPUT] if holds_output else []),
         ]
 
 
-def _holds_command_output(call: CommandCall, reading: list[int], command: tuple[str, ...]) -> bool:
+def _holds_command_output(
+    call: CommandCall,
+    reading: list[int],
+    command: tuple[str, ...],
+    options: _GhOptionWords,
+    trusts_literal_text: bool,
+) -> bool:
     """Whether a write of `_GH_WRITES_NEEDING_KNOWN_WORDS` has a word holding a command's output: command substitution
     (`$(…)` or backticks), process substitution, or a variable the line set from one, which the parser writes as
     `DYNAMIC_PLACEHOLDER`. A variable the session holds passes where an option such as `--body` takes it, as
-    decided on 2026-12-17."""
-    holds_output = any(DYNAMIC_PLACEHOLDER in word for word in _list_option_words(call, reading))
+    decided on 2026-12-17. A quoted here-document's text a lone `cat` prints (`CommandCall.literal_words`) passes as
+    the value of a text option (`_GH_TEXT_OPTIONS`) on a line that runs only gh and such `cat` calls, but not as a
+    file name, which gh would read and publish, nor attached to a short option, where an empty text leaves the option
+    to take the next word (follow-up of 2026-12-22; review of the plan, 2026-12-23)."""
+    positions = _list_option_positions(call, reading)
+    text_places = {
+        positions[found.place]
+        for found in options.values
+        if found.name in _GH_TEXT_OPTIONS and not _may_be_empty_bare_value(found)
+    }
+    literal_places = text_places & call.literal_words if trusts_literal_text else set()
+    holds_output = any(DYNAMIC_PLACEHOLDER in call.argv[place] for place in positions if place not in literal_places)
 
     return command in _GH_WRITES_NEEDING_KNOWN_WORDS and holds_output
 
@@ -7994,7 +8119,11 @@ def _name_reading(call: CommandCall, reading: list[int]) -> tuple[str, ...]:
 
 def _list_option_words(call: CommandCall, reading: list[int]) -> list[str]:
     """The words after the program that one reading does not take for command words."""
-    return [call.argv[index] for index in range(1, len(call.argv)) if index not in reading]
+    return [call.argv[index] for index in _list_option_positions(call, reading)]
+
+
+def _list_option_positions(call: CommandCall, reading: list[int]) -> list[int]:
+    return [index for index in range(1, len(call.argv)) if index not in reading]
 
 
 def _list_gh_switches(words: list[str], switches: frozenset[str], value_options: frozenset[str]) -> frozenset[str]:
@@ -8035,7 +8164,7 @@ def prints_gh_credential(call: CommandCall) -> bool:
 
 def _reads_gh_credential(call: CommandCall, reading: list[int]) -> bool:
     command = _name_reading(call, reading)
-    positions = [index for index in range(1, len(call.argv)) if index not in reading]
+    positions = _list_option_positions(call, reading)
     words = _list_option_words(call, reading)
     hides_words = call.unknown_arguments or bool(call.uncounted_words) or any(map(call.is_dynamic_word, positions))
 
@@ -9186,10 +9315,18 @@ def _read_xargs_replacement(options: list[_Argument]) -> str:
     return replacement
 
 
+def _forget_literal_text(argument: _Argument) -> _Argument:
+    """The words after an alias of several commands were read before them, while the shell runs those commands first,
+    so a function they define may change what a `$(cat …)` in those words runs (review of the code, 2026-12-23)."""
+    return dataclasses.replace(argument, literal_text=False)
+
+
 def _mark_replaced_words(arguments: list[_Argument], replacement: str) -> list[_Argument]:
     """The words `find` or `xargs` put a file name or an input into are known only when the line runs."""
     return [
-        dataclasses.replace(argument, dynamic=True) if replacement and replacement in argument.text else argument
+        dataclasses.replace(argument, dynamic=True, literal_text=False)
+        if replacement and replacement in argument.text
+        else argument
         for argument in arguments
     ]
 
@@ -9503,13 +9640,14 @@ def _merge_definitions(
     return (*first, *(definition for definition in second if definition not in first))
 
 
-def _find_function_name(words: list[Word]) -> Word | None:
-    """The name `name()` or `function name()` defines, after any reserved words, or None for words that are not
-    such a header."""
+def _list_function_names(words: list[Word]) -> list[Word]:
+    """The names `name()` or `function name()` defines, after any reserved words, or none for words that are not
+    such a header. A quoted name counts, `'function'` too, and so do several, as zsh defines `'cat'() { … }` and
+    each of `tail cat() { … }`, which bash refuses (reviews of the code, 2026-12-23)."""
     rest = words[_count_reserved_words(words) :]
-    names = [word for word in rest if word.text not in FUNCTION_KEYWORDS]
+    names = [word for word in rest if word.quoted or word.text not in FUNCTION_KEYWORDS]
 
-    return names[0] if len(names) == 1 and not names[0].quoted and "=" not in names[0].text else None
+    return [] if any("=" in name.text for name in names) else names
 
 
 def _count_reserved_words(words: list[Word]) -> int:
@@ -9842,6 +9980,59 @@ def _list_pipe(last: SimpleCommand) -> list[SimpleCommand]:
     while parts[0].piped_from is not None:
         parts.insert(0, parts[0].piped_from)
     return parts
+
+
+def _read_one_pipe(commands: Sequence[SimpleCommand]) -> list[SimpleCommand]:
+    """The parts of a substitution's commands when they are one pipe and define no function; empty otherwise."""
+    parts = [command for command in commands if command.has_content()]
+    pipe = _list_pipe(parts[-1]) if parts else []
+    defines_function = any(command.function_definition is not None for command in commands)
+    same_parts = all(first is second for first, second in zip(pipe, parts))
+    is_one_pipe = bool(pipe) and len(pipe) == len(parts) and same_parts
+
+    return pipe if is_one_pipe and not defines_function else []
+
+
+def _feeds_literal_heredoc(part: SimpleCommand) -> bool:
+    """Whether a part's only input and redirection is one here-document whose text is the line's own in every shell:
+    its delimiter a plain name with a quote in it, so no shell expands the text (POSIX Shell Command Language 2.7.4),
+    which the lexer reads as the shells do only for such a name (review of the plan, 2026-12-23, after `<<"$?"`), a
+    delimiter line ending the text, and a text bash 3.2 reads the same way (`_is_bash_safe_text`)."""
+    heredoc = part.heredocs[0] if len(part.heredocs) == 1 else None
+    redirection = part.redirections[0] if len(part.redirections) == 1 else None
+    is_input = (
+        redirection is not None
+        and redirection.operator in HEREDOC_OPERATORS
+        and redirection.descriptor in STANDARD_INPUT_DESCRIPTORS
+        and _PLAIN_DELIMITER_PATTERN.fullmatch(redirection.target.text) is not None
+        and _PLAIN_DELIMITER_SOURCE_PATTERN.fullmatch(redirection.target.source) is not None
+    )
+
+    return (
+        heredoc is not None
+        and is_input
+        and heredoc.quoted
+        and not heredoc.unterminated
+        and not part.here_strings
+        and _is_bash_safe_text(heredoc.text)
+    )
+
+
+def _is_bash_safe_text(text: str) -> bool:
+    """Whether bash 3.2, the Mac's /bin/bash and /bin/sh, ends a `$(…)` holding a here-document of this text where
+    zsh and the lexer do: it finds the end by matching parentheses and quotes before reading the here-document, so a
+    quote, backtick, backslash, or `$` in the text, an unbalanced parenthesis, or a parenthesis after a `#` it takes
+    for a comment, which hides the rest of that line, may end the substitution elsewhere and run the rest as code
+    (checked in bash 3.2 and zsh 5.9, 2026-12-23: the text `foo )$(echo x)` ran `echo x` in bash and stayed text in
+    zsh; `(#31)` stays text, while `a #(` on a line ended the substitution early)."""
+    steps = [GROUP_DEPTH_CHANGES[character] for character in text if character in GROUP_DEPTH_CHANGES]
+    depths = list(itertools.accumulate(steps))
+    is_balanced = all(depth >= 0 for depth in depths) and (not depths or depths[-1] == 0)
+    hides_parenthesis = any(
+        not GROUP_DEPTH_CHANGES.keys().isdisjoint(comment) for comment in _BASH_COMMENT_PATTERN.findall(text)
+    )
+
+    return _BASH_SCANNED_CHARACTERS.isdisjoint(text) and is_balanced and not hides_parenthesis
 
 
 def _changes_output(part: SimpleCommand) -> bool:
@@ -11390,6 +11581,15 @@ def _list_print_letters(words: list[str], values: list[_OptionValue], start: int
     }
 
     return flags | {value.letter for value in values}
+
+
+def _has_relative_search_folder(state: _ExpansionState) -> bool:
+    """Whether the search path the line starts with holds an empty or relative folder, which the shell reads from
+    the folder the line is in, so a `cd` may put a file of a program's name first (review of the code,
+    2026-12-23)."""
+    folders = state.environment.get(SEARCH_PATH_VARIABLE, "").split(os.pathsep)
+
+    return not all(map(os.path.isabs, folders))
 
 
 def _changes_search_path(state: _ExpansionState) -> bool:

@@ -1201,7 +1201,7 @@ def is_asked_github_write(
     trusts_line = not has_unknown_settings and may_trust_gh_help(call, calls)
     is_merge = is_pull_request_merge(call)
     is_own_write = not has_unknown_settings and is_own_pull_request_write(
-        call, os.environ, line.moves_repository, line.changes_gh()
+        call, os.environ, line.moves_repository, line.changes_gh(), line.trusts_literal_text
     )
     is_local_help = not is_remote_call and is_gh_help_call(call, trusts_line)
     moves_target = line.moves_repository or is_remote_call
@@ -1220,7 +1220,8 @@ def is_allowed_rerun(judgment: RerunJudgment | None, moves_settings: bool) -> bo
 
 def describe_github_write(call: CommandCall, line: GhLine, judgment: RerunJudgment | None) -> str:
     reaches_other = writes_other_repository(call, os.environ, line.moves_repository or is_remote(call))
-    reason = label_ask(list_github_write_tests(call, reaches_other), describe_call(GITHUB_WRITE_REASON, call))
+    tests = list_github_write_tests(call, reaches_other, line.trusts_literal_text)
+    reason = label_ask(tests, describe_call(GITHUB_WRITE_REASON, call))
 
     if judgment is None or judgment.allowed:
         return reason
@@ -1228,12 +1229,12 @@ def describe_github_write(call: CommandCall, line: GhLine, judgment: RerunJudgme
         return f"{reason}\n{describe_refusal(judgment)}"
 
 
-def list_github_write_tests(call: CommandCall, reaches_other: bool) -> list[AskTest]:
+def list_github_write_tests(call: CommandCall, reaches_other: bool, trusts_literal_text: bool) -> list[AskTest]:
     """The ask tests a gh write's question names: a pull-request write that deletes a comment, rewrites the branch, or
     deletes the checked-out branch is hard to undo, the last also interrupting the checkout in use, and one whose
     options cannot be read is unjudged, whatever repository its unread words may name; a write to another owner's
     repository, and any other gh write, reaches outside (decision 2026-12-20, review of the code 2026-12-22)."""
-    risks = list_pull_request_write_risks(call)
+    risks = list_pull_request_write_risks(call, trusts_literal_text)
     tests = [test for risk in PullRequestWriteRisk if risk in risks for test in _PULL_REQUEST_RISK_TESTS[risk]]
     is_unread = PullRequestWriteRisk.UNREAD in risks
 
