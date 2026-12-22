@@ -3,7 +3,7 @@ name: agent-usage
 description: Coordinate subagents only when the user explicitly authorizes delegation; define review scope and verify their evidence.
 ---
 
-<!-- Adapted from skills/agent-usage/SKILL.md at d6fd1ef6f2abbf6b3e85f71c88d8ec2ed34ab4fb, skills/agent-usage/references/codex-implementation.md at 98984aae27b5dcacc67957c8f4a5b8603c9ddbcf -->
+<!-- Adapted from skills/agent-usage/SKILL.md at b303e9e3b57b6375a1ca32182de313112ce3d1e0, skills/agent-usage/references/codex-implementation.md at 98984aae27b5dcacc67957c8f4a5b8603c9ddbcf -->
 <!-- Left out or changed on purpose (audited 2026-11-24):
 - The copy is a short rewrite, not a section-by-section port: Claude's Agent and team-agent tools, slash commands, and model names do not exist in Codex (codex/MIGRATION.md, "Claude Skill/Agent tools and slash commands").
 - Sections 1 to 6 are joined into the opening paragraph; section 6's team agents are left out, since Codex has no team-agent tool.
@@ -11,6 +11,7 @@ description: Coordinate subagents only when the user explicitly authorizes deleg
 - Section 12's model override and Section 13's Claude model names, session tools, Agent and fork options, and its desktop-app and Orca start lines, the Orca surface and self-change steps included, become "choose from the work-type table with Codex's own options", since Codex starts neither Claude sessions nor Orca launches and is not a Claude Code terminal session (re-audited 2026-12-01).
 - Section 13's Gemini line, the `/outside-review` fallback and subscription note in section 13's Codex line, and section 14's Gemini-then-Codex clause are left out too: Claude chooses and starts the `outside-review` runs, and Codex starts neither (2026-12-07, 2026-12-11).
 - Section 14 and the codex-implementation reference are left out: they are Claude's procedure for handing work to Codex, which Codex does not do (the 2026-11-17 plan that added them left the copy's content as it was for this reason; Codex has run only reviews since 2026-11-23).
+- Section 7's sentence on a stage subagent spawning its own same-family reviewer keeps only its hand-back clause, since Claude Code's nesting depth, `Agent` tool, and spawner's model are Claude's (2026-12-23).
 - Codex adds that it uses its own collaboration tools for subtasks and opens or messages another chat only when the user asks.
 - Sections 2 to 4 narrow optional delegation proposals in Claude because Anthropic's migration guidance says Claude Opus 5 and later spawn subagents readily (prompt audit of 2026-11-24, item M1); the copy keeps its splitting and parallel-audit proposal, since that guidance is about Claude models and the copy already starts no subagent without the user's explicit authorization.
 - The stage-subagent lines of sections 1 to 4 (decision 2026-12-20) become one sentence that keeps the user's explicit authorization of delegation, which Codex requires, and point to session-management, whose "Stages and subagents" opens a tab instead when the tool offers no subagent.
@@ -26,7 +27,7 @@ Carry the user's question into each agent prompt and session brief as they asked
 
 Use Codex's available collaboration tools for subtasks, not new user-owned chats. Create or message another chat only when the user explicitly requests it. Follow actual tool availability and permission limits.
 
-For independent review, follow the decisions-and-collaboration skill: one reviewer for each piece of work, at the checkpoint before anything relies on it and reused at later checkpoints for the same piece, preferring another model family, covering the full change rather than a file range. Only the small edits that skill exempts need self-review alone.
+For independent review, follow the decisions-and-collaboration skill: one reviewer for each piece of work, at the checkpoint before anything relies on it and reused at later checkpoints for the same piece, preferring another model family, covering the full change rather than a file range. Only the small edits that skill exempts need self-review alone. A stage subagent that needs a reviewer it cannot start, under the tool's limits or the user's authorization, returns the review brief to its starter, which runs the review as a stage of its own.
 
 Give each agent bounded ownership and shared contracts. Avoid concurrent edits to the same files. Reviewers check the changed code, document, or screen against each applicable rule one by one, reading its actual text in AGENTS.md and the skills, never from memory or general impression; an independent reviewer reads in the order decisions-and-collaboration "Independent review" sets; they trace runtime behavior, type resolution, and test evidence rather than checking only for code presence.
 
