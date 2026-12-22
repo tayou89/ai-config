@@ -47,9 +47,14 @@ OTHER_SESSION = "local_other"
 ROLE_NOTICE_TAG = "[ROLE SESSION]"
 SMALL_JOB_TEXT = "small jobs, a few brief calls that create or modify no file or setting"
 ROLE_TOOL_NOTICE_TEXT = (
-    f"which does itself only {SMALL_JOB_TEXT}; file or setting changes and long commands go to a task session under it"
+    f"which does itself only {SMALL_JOB_TEXT}; file or setting changes and long commands go to the task session of the "
+    "step it is finishing"
 )
-ROLE_TOOL_NOTICE = f"{ROLE_NOTICE_TAG} This is a role session, {ROLE_TOOL_NOTICE_TEXT} unless the tool allows neither starting nor proposing one."
+ROLE_TOOL_NOTICE = f"{ROLE_NOTICE_TAG} This is a role session, {ROLE_TOOL_NOTICE_TEXT}, or to its master as new work."
+LISTED_TEXT = "is not under another session and its project's role list names it"
+TITLE_TAIL_LIMIT_BYTES = 8 << 20
+TITLE_PIECE_BYTES = 1 << 20
+FILLER_LINE_BYTES = 1_000
 SKILL_CHANGED_TEXT = "skill file was modified after this session last called the Skill tool for it"
 MANAGEMENT_ROLE = "웹사이트 관리"
 DESIGN_ROLE = "웹사이트 디자인"
@@ -126,6 +131,14 @@ def make_prompt_record(text: str) -> dict[str, Any]:
 
 def make_starter_brief(session_id: str) -> str:
     return f"[STARTED BY SESSION {session_id}]\n\n# 작업\n조사합니다."
+
+
+def make_top_level_brief(session_id: str) -> str:
+    return f"[STARTED AS TOP-LEVEL BY SESSION {session_id}]\n마스터를 엽니다."
+
+
+def make_title_record(title: str, session_id: str = TERMINAL_MAIN_SESSION) -> dict[str, Any]:
+    return {"type": "custom-title", "customTitle": title, "sessionId": session_id}
 
 
 class MainSessionHookTest(unittest.TestCase):
@@ -520,9 +533,15 @@ class MainSessionHookTest(unittest.TestCase):
         context = self._read_context(CHILD_SESSION, USER_PROMPT_SUBMIT)
 
         self.assertTrue(context.startswith(ROLE_NOTICE_TAG))
-        self.assertIn(f"it does itself only {SMALL_JOB_TEXT}", context)
+        self.assertIn(
+            "it takes no new work: it finishes the step it is on and hands its open items to its master", context
+        )
+        self.assertIn(f"doing itself only {SMALL_JOB_TEXT}", context)
         self.assertIn("file or setting changes, research, longer checks", context)
-        self.assertIn("belong to a task session under it, other sessions' requests included", context)
+        self.assertIn(
+            "belong to that step's task session or, as new work, to the master, other sessions' requests included",
+            context,
+        )
         self.assertIn("about 812k, 84% of the 967k automatic compaction point its settings give, below", context)
         self.assertIn(SKILL_CHANGED_TEXT, context)
 
@@ -565,11 +584,205 @@ class MainSessionHookTest(unittest.TestCase):
             with self.subTest(event=hook_input[EVENT_KEY]):
                 self.assertEqual(self._run_hook(GRANDCHILD_SESSION, hook_input), "")
 
-    def test_master_before_its_first_session_gets_nothing(self) -> None:
+    def test_listed_master_before_its_first_session_is_main(self) -> None:
         self._write_record(MAIN_SESSION, title=MANAGEMENT_ROLE)
         self._write_rules(AGENTS_FILE, ROLE_LIST)
+        turn_context = self._read_turn_context()
+        tool_context = self._read_context(MAIN_SESSION, PRE_TOOL_USE, tool_name="Edit", tool_input={})
+        compact_context = self._read_context(MAIN_SESSION, SESSION_START, source="compact")
+
+        self.assertTrue(turn_context.startswith(NOTICE_TAG))
+        self.assertIn(f"{LISTED_TEXT} `{MANAGEMENT_ROLE}`, so it is a main session", turn_context)
+        self.assertIn(TOOL_NOTICE_TEXT, tool_context)
+        self.assertTrue(compact_context.startswith(NOTICE_TAG))
+        self.assertIn(COMPACTED_TEXT, compact_context)
+
+    def test_listed_master_moved_to_the_top_level_is_main(self) -> None:
+        self._write_record(MAIN_SESSION, spawned_from=OTHER_SESSION, detached=True, title=MANAGEMENT_ROLE)
+        self._write_rules(AGENTS_FILE, ROLE_LIST)
+
+        self.assertIn(LISTED_TEXT, self._read_turn_context())
+
+    def test_set_apart_role_before_its_first_session_is_a_role_session(self) -> None:
+        self._write_record(MAIN_SESSION, title=DESIGN_ROLE)
+        self._write_rules(AGENTS_FILE, ROLE_LIST)
+
+        self.assertTrue(self._read_turn_context().startswith(ROLE_NOTICE_TAG))
+
+    def test_listed_master_title_outside_the_role_list_is_not_main(self) -> None:
+        self._write_record(MAIN_SESSION, title=DESIGN_ROLE)
+        self._write_rules(AGENTS_FILE, MISPLACED_ROLE_LIST)
 
         self.assertEqual(self._run_hook(MAIN_SESSION, {EVENT_KEY: USER_PROMPT_SUBMIT}), "")
+
+    def test_terminal_master_named_by_its_title_is_main(self) -> None:
+        self._write_rules(AGENTS_FILE, ROLE_LIST)
+        briefs = {"started as top-level": make_top_level_brief(TERMINAL_OTHER_SESSION), "opened by the user": "안녕"}
+
+        for name, brief in briefs.items():
+            with self.subTest(brief=name):
+                self._write_transcript(make_prompt_record(brief), make_title_record(MANAGEMENT_ROLE))
+                context = self._read_terminal_turn_context()
+
+                self.assertTrue(context.startswith(NOTICE_TAG))
+                self.assertIn(f"{LISTED_TEXT} `{MANAGEMENT_ROLE}`", context)
+
+    def test_terminal_master_gets_the_tool_notice(self) -> None:
+        self._write_rules(AGENTS_FILE, ROLE_LIST)
+        self._write_transcript(
+            make_prompt_record(make_top_level_brief(TERMINAL_OTHER_SESSION)),
+            make_title_record(MANAGEMENT_ROLE),
+        )
+        hook_input = {
+            EVENT_KEY: PRE_TOOL_USE,
+            TOOL_NAME_KEY: "Write",
+            TOOL_INPUT_KEY: {},
+            "session_id": TERMINAL_MAIN_SESSION,
+        }
+        output = self._run_hook(None, hook_input)
+
+        self.assertIn(TOOL_NOTICE_TEXT, json.loads(output)["hookSpecificOutput"]["additionalContext"])
+
+    def test_terminal_sessions_that_are_not_a_listed_top_level_title_are_not_main(self) -> None:
+        self._write_rules(AGENTS_FILE, ROLE_LIST)
+        cases = {
+            "started under another": [
+                make_prompt_record(make_starter_brief(TERMINAL_OTHER_SESSION)),
+                make_title_record(MANAGEMENT_ROLE),
+            ],
+            "unlisted title": [
+                make_prompt_record(make_top_level_brief(TERMINAL_OTHER_SESSION)),
+                make_title_record("결제"),
+            ],
+            "no title": [make_prompt_record(make_top_level_brief(TERMINAL_OTHER_SESSION))],
+            "another session's title": [
+                make_prompt_record(make_top_level_brief(TERMINAL_OTHER_SESSION)),
+                make_title_record(MANAGEMENT_ROLE, TERMINAL_OTHER_SESSION),
+            ],
+            "renamed since": [
+                make_prompt_record("안녕"),
+                make_title_record(MANAGEMENT_ROLE),
+                make_title_record("결제"),
+            ],
+            "quoted title record": [
+                make_prompt_record(json.dumps(make_title_record(MANAGEMENT_ROLE), separators=(",", ":"))),
+            ],
+            "title record nested in a message": [
+                {**make_prompt_record("안녕"), "nested": make_title_record(MANAGEMENT_ROLE)},
+            ],
+            "title cleared since": [
+                make_prompt_record("안녕"),
+                make_title_record(MANAGEMENT_ROLE),
+                make_title_record(""),
+            ],
+        }
+
+        for name, records in cases.items():
+            with self.subTest(case=name):
+                self._write_transcript(*records)
+
+                self.assertEqual(self._run_terminal_turn(), "")
+
+    def test_terminal_title_is_this_sessions_latest_in_any_case(self) -> None:
+        self._write_rules(AGENTS_FILE, ROLE_LIST)
+        self._write_transcript(
+            make_prompt_record("안녕"),
+            make_title_record("결제"),
+            make_title_record(MANAGEMENT_ROLE, TERMINAL_MAIN_SESSION.upper()),
+        )
+
+        self.assertIn(f"{LISTED_TEXT} `{MANAGEMENT_ROLE}`", self._read_terminal_turn_context())
+
+    def test_terminal_title_is_not_read_without_a_session_id(self) -> None:
+        self._write_rules(AGENTS_FILE, ROLE_LIST)
+        self._write_transcript(
+            make_prompt_record("안녕"),
+            make_title_record(MANAGEMENT_ROLE, TERMINAL_OTHER_SESSION),
+            make_title_record(MANAGEMENT_ROLE),
+        )
+
+        for session_id in (None, 7, ""):
+            with self.subTest(session_id=session_id):
+                hook_input = {EVENT_KEY: USER_PROMPT_SUBMIT, "session_id": session_id}
+
+                self.assertEqual(self._run_hook(None, hook_input), "")
+
+    def test_terminal_title_is_found_behind_a_long_tail_and_across_a_piece_edge(self) -> None:
+        self._write_rules(AGENTS_FILE, ROLE_LIST)
+        tails = {"one and a half megabytes": 1_500_000, "cut by the first piece": TITLE_PIECE_BYTES - 40}
+
+        for name, tail_size in tails.items():
+            with self.subTest(tail=name):
+                self._write_transcript(make_prompt_record("안녕"), make_title_record(MANAGEMENT_ROLE))
+                self._append_filler(tail_size)
+
+                self.assertIn(LISTED_TEXT, self._read_terminal_turn_context())
+
+    def test_terminal_master_is_told_after_a_compaction_and_of_handed_rows(self) -> None:
+        self._write_rules(AGENTS_FILE, ROLE_LIST)
+        self._write_transcript(make_prompt_record("안녕"), make_title_record(MANAGEMENT_ROLE))
+        self._write_overdue_notes_index()
+        compact_input = {EVENT_KEY: SESSION_START, "source": "compact", "session_id": TERMINAL_MAIN_SESSION}
+        compact_output = self._run_hook(None, compact_input)
+
+        self.assertIn(COMPACTED_TEXT, json.loads(compact_output)["hookSpecificOutput"]["additionalContext"])
+        self.assertIn(HANDED_TEXT, self._read_handed_turn_context(None, TERMINAL_MAIN_SESSION))
+
+    def test_terminal_title_past_the_read_limit_is_not_read(self) -> None:
+        self._write_rules(AGENTS_FILE, ROLE_LIST)
+        self._write_transcript(make_prompt_record("안녕"), make_title_record(MANAGEMENT_ROLE))
+        self._append_filler(TITLE_TAIL_LIMIT_BYTES)
+
+        self.assertEqual(self._run_terminal_turn(), "")
+
+    def test_terminal_title_is_not_read_without_a_role_list(self) -> None:
+        self._write_transcript(make_prompt_record("안녕"), make_title_record(MANAGEMENT_ROLE))
+
+        self.assertEqual(self._run_terminal_turn(), "")
+
+    def test_terminal_set_apart_role_is_a_role_session(self) -> None:
+        self._write_rules(AGENTS_FILE, ROLE_LIST)
+        self._write_transcript(
+            make_prompt_record(make_top_level_brief(TERMINAL_OTHER_SESSION)),
+            make_title_record(DESIGN_ROLE),
+        )
+
+        self.assertTrue(self._read_terminal_turn_context().startswith(ROLE_NOTICE_TAG))
+        self._write_briefed_transcript("child", make_starter_brief(TERMINAL_MAIN_SESSION))
+        self.assertTrue(self._read_terminal_turn_context().startswith(ROLE_NOTICE_TAG))
+
+    def test_terminal_set_apart_role_under_another_session_gets_nothing(self) -> None:
+        self._write_rules(AGENTS_FILE, ROLE_LIST)
+        self._write_transcript(
+            make_prompt_record(make_starter_brief(TERMINAL_OTHER_SESSION)),
+            make_title_record(DESIGN_ROLE),
+        )
+
+        self.assertEqual(self._run_terminal_turn(), "")
+
+    def test_app_session_whose_record_is_missing_is_not_judged_from_briefs(self) -> None:
+        self._write_rules(AGENTS_FILE, ROLE_LIST)
+        self._write_transcript(
+            make_prompt_record(make_top_level_brief(TERMINAL_OTHER_SESSION)),
+            make_title_record(MANAGEMENT_ROLE),
+        )
+        self._write_briefed_transcript("child", make_starter_brief(TERMINAL_MAIN_SESSION))
+        output = self._run_hook(MAIN_SESSION, {EVENT_KEY: USER_PROMPT_SUBMIT, "session_id": TERMINAL_MAIN_SESSION})
+
+        self.assertEqual(output, "")
+
+    def test_terminal_session_with_an_unusable_transcript_path_gets_nothing(self) -> None:
+        self._write_rules(AGENTS_FILE, ROLE_LIST)
+
+        for transcript_path in (None, 7, str(self._root / "missing.jsonl")):
+            with self.subTest(transcript_path=transcript_path):
+                hook_input = {
+                    EVENT_KEY: USER_PROMPT_SUBMIT,
+                    "session_id": TERMINAL_MAIN_SESSION,
+                    "transcript_path": transcript_path,
+                }
+
+                self.assertEqual(self._run_hook(None, hook_input), "")
 
     def test_listed_session_whose_parent_record_is_missing_gets_nothing(self) -> None:
         self._write_record(CHILD_SESSION, spawned_from=MAIN_SESSION, title=DEVELOPMENT_ROLE)
@@ -765,7 +978,15 @@ class MainSessionHookTest(unittest.TestCase):
         self.assertTrue(context.startswith(ROLE_NOTICE_TAG))
         self.assertNotIn(HANDED_TEXT, context)
 
-    def test_new_master_that_started_none_yet_gets_no_handed_rows(self) -> None:
+    def test_listed_master_that_started_none_is_told_of_handed_rows(self) -> None:
+        self._write_record(MAIN_SESSION, title=MANAGEMENT_ROLE)
+        self._write_rules(AGENTS_FILE, ROLE_LIST)
+        self._write_transcript(make_usage_record(FIRST_REQUEST_TOKENS))
+        self._write_overdue_notes_index()
+
+        self.assertIn(HANDED_TEXT, self._read_handed_turn_context(MAIN_SESSION, MAIN_SESSION))
+
+    def test_unlisted_top_level_session_that_started_none_gets_no_handed_rows(self) -> None:
         self._write_record(MAIN_SESSION)
         self._write_transcript(make_usage_record(FIRST_REQUEST_TOKENS))
         self._write_overdue_notes_index()
@@ -783,6 +1004,12 @@ class MainSessionHookTest(unittest.TestCase):
         self.assertIn("started 1 other session and", context)
         self.assertIn(SIZE_TEXT, context)
         self.assertIn(HANDED_FAILURE_TEXT, context)
+
+    def _run_terminal_turn(self) -> str:
+        return self._run_hook(None, {EVENT_KEY: USER_PROMPT_SUBMIT, "session_id": TERMINAL_MAIN_SESSION})
+
+    def _read_terminal_turn_context(self) -> str:
+        return str(json.loads(self._run_terminal_turn())["hookSpecificOutput"]["additionalContext"])
 
     def _read_handed_turn_context(self, host_session: str | None, session_id: str) -> str:
         output = self._run_hook(host_session, {EVENT_KEY: USER_PROMPT_SUBMIT, "session_id": session_id})
@@ -843,6 +1070,12 @@ class MainSessionHookTest(unittest.TestCase):
         lines = [json.dumps(record, separators=(",", ":")) for record in records]
 
         self._transcript.write_text("\n".join(lines) + "\n", encoding=ENCODING)
+
+    def _append_filler(self, size: int) -> None:
+        line_count, rest = divmod(size, FILLER_LINE_BYTES)
+
+        with self._transcript.open("a", encoding=ENCODING) as transcript:
+            transcript.write(("x" * (FILLER_LINE_BYTES - 1) + "\n") * line_count + "y" * (rest - 1) + "\n")
 
     def _write_skill(self, modified_at: float) -> None:
         skill = self._claude_home / SKILL_PATH

@@ -88,7 +88,7 @@ from shell_command import (
     find_script_index,
     parse_git_command,
 )
-from workflow_policy import GitReadError, has_git_location_variable, list_filter_drivers
+from workflow_policy import GitReadError, has_git_entry, has_git_location_variable, list_filter_drivers
 from workflow_policy import find_repository_root as find_marked_repository
 
 _CONFIG_DIRECTORY_VARIABLE = "CLAUDE_CONFIG_DIR"
@@ -645,7 +645,8 @@ def _is_change_stored(before: RepositorySnapshot, after: RepositorySnapshot, pat
 
 def _find_possible_roots(session_id: str, command: str, cwd: str | None) -> list[str]:
     """Repositories any command may write: its folder, folders it names, and ones this session wrote before, apart
-    from those the record does not cover (find_covered_root).
+    from those the record does not cover (find_covered_root) and those that are no repository any more
+    (_is_recorded_root_covered).
 
     A repository this session wrote whose folder is gone is left out: there is
     nothing in it to snapshot, and a call that brings it back creates it as far
@@ -654,12 +655,30 @@ def _find_possible_roots(session_id: str, command: str, cwd: str | None) -> list
     named = [os.path.expanduser(match) for match in _ABSOLUTE_PATH_PATTERN.findall(command)]
     candidates = [*([cwd] if cwd else []), *named]
     roots = {root for root in map(find_covered_root, candidates) if root}
-    recorded = {root for root in _read_recorded_roots(session_id) if os.path.isdir(root) and not _is_inside_trash(root)}
+    recorded = {root for root in _read_recorded_roots(session_id) if _is_recorded_root_covered(root)}
 
     return sorted(roots | recorded)
 
 
+def _is_recorded_root_covered(root: str) -> bool:
+    """A repository this session wrote stays covered while its folder holds its own Git entry outside a trash folder;
+    a folder whose Git folder alone was removed is no repository any more (_is_repository_top)."""
+    return os.path.isdir(root) and not _is_inside_trash(root) and _is_repository_top(root)
+
+
+def _is_repository_top(root: str) -> bool:
+    """Git runs a working tree at a folder only through the folder's own `.git` entry or the location variables.
+    Without them a snapshot of the folder failed on every later command, adding an unknown write each time, or, inside
+    another repository, copied that one under this folder's name (2026-12-23). An entry that cannot be examined keeps
+    the folder, so a damaged repository still records its calls as unknown writes (b69b1f5, 2026-11-12)."""
+    try:
+        return has_git_location_variable() or has_git_entry(Path(root))
+    except GitReadError:
+        return True
+
+
 def take_snapshot(scope: SnapshotScope) -> RepositorySnapshot:
+    _check_repository_top(scope.root)
     if scope.path is None:
         return _take_repository_snapshot(scope.root)
     else:
@@ -673,6 +692,13 @@ def _try_snapshot(scope: SnapshotScope) -> RepositorySnapshot | None:
         return None
     else:
         return snapshot
+
+
+def _check_repository_top(root: str) -> None:
+    """A command that removes a nested repository's Git folder must not have its after snapshot taken of the
+    repository around it, which Git would find from there; the call is then an unknown write (_try_snapshot)."""
+    if not _is_repository_top(root):
+        raise SessionWritesError(f"{root} no longer holds its own Git entry")
 
 
 def store_text(root: str, text: str) -> str:

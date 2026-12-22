@@ -998,6 +998,7 @@ class CheckJsonTest(unittest.TestCase):
         install.LOCAL_ONLY_SECTION: ["/home/x/.claude/settings.json: env.X"],
         install.MISSING_COMMANDS_SECTION: ["Command `codex` is missing"],
         install.CLAUDE_SHELL_SECTION: ["`python3` is a function in the snapshot"],
+        install.TRASH_GIT_SECTION: ["/home/x/.Trash/.git: a Git folder sits at the top of the Trash"],
     }
     CHECKOUT = [install.Difference(install.DifferenceKind.UNPULLED, "1 commits on the remote are not pulled into /r")]
 
@@ -1017,6 +1018,7 @@ class CheckJsonTest(unittest.TestCase):
                     {"kind": "local-only", "text": "/home/x/.claude/settings.json: env.X"},
                     {"kind": "missing-commands", "text": "Command `codex` is missing"},
                     {"kind": "claude-shell", "text": "`python3` is a function in the snapshot"},
+                    {"kind": "trash-git", "text": "/home/x/.Trash/.git: a Git folder sits at the top of the Trash"},
                 ],
             },
         )
@@ -1041,6 +1043,7 @@ class CheckJsonTest(unittest.TestCase):
                 install.LOCAL_ONLY_SECTION,
                 install.MISSING_COMMANDS_SECTION,
                 install.CLAUDE_SHELL_SECTION,
+                install.TRASH_GIT_SECTION,
             ],
         )
 
@@ -1057,6 +1060,7 @@ class CheckJsonTest(unittest.TestCase):
                 "local-only",
                 "missing-commands",
                 "claude-shell",
+                "trash-git",
             },
         )
 
@@ -1184,6 +1188,107 @@ class WriteTextTest(unittest.TestCase):
             self.assertFalse(install.write_text_if_unchanged(path, "ours\n", "read\n"))
             self.assertEqual(path.read_text(encoding="utf-8"), "changed\n")
             self.assertEqual([entry.name for entry in Path(directory).iterdir()], ["hooks.json"])
+
+
+class TrashGitTest(unittest.TestCase):
+    """A Git folder moved under its own name to the top of a trash makes the whole trash one Git working tree
+    (2026-12-06); --check names it without failing, on real folders in a home made here."""
+
+    def setUp(self) -> None:
+        directory = tempfile.TemporaryDirectory()
+
+        self.addCleanup(directory.cleanup)
+        self._home = Path(directory.name)
+        self._trash = self._home / install.MACOS_TRASH_NAME
+        self._trash.mkdir()
+
+    def test_trash_folders_follow_each_system(self) -> None:
+        home = Path("/home/x")
+        linux_default = home / ".local" / "share" / "Trash"
+        cases = {
+            "macOS": (install.SYSTEM_MACOS, {"HOME": str(home)}, (home / ".Trash",)),
+            "Linux": (install.SYSTEM_LINUX, {"HOME": str(home)}, (linux_default, linux_default / "files")),
+            "Linux data home": (
+                install.SYSTEM_LINUX,
+                {"HOME": str(home), "XDG_DATA_HOME": "/data"},
+                (Path("/data/Trash"), Path("/data/Trash/files")),
+            ),
+            "Linux relative data home": (
+                install.SYSTEM_LINUX,
+                {"HOME": str(home), "XDG_DATA_HOME": "data"},
+                (linux_default, linux_default / "files"),
+            ),
+            "Windows": (install.SYSTEM_WINDOWS, {"USERPROFILE": str(home)}, ()),
+        }
+
+        for name, (system_name, environment, folders) in cases.items():
+            with self.subTest(case=name):
+                self.assertEqual(install.detect_platform(environment, system_name).trash_folders, folders)
+
+    def test_check_lists_both_linux_trash_tops_apart_from_this_computer_data_home(self) -> None:
+        """--check reads the folders the platform names, not this computer's own `XDG_DATA_HOME`."""
+        host_data = self._home / "host-data"
+        trash = self._home / ".local" / "share" / install.FREEDESKTOP_TRASH_NAME
+        entries = [
+            trash / install.GIT_DIRECTORY_NAME,
+            trash / install.FREEDESKTOP_TRASH_ITEMS / install.GIT_DIRECTORY_NAME,
+        ]
+        platform = install.detect_platform({"HOME": str(self._home)}, install.SYSTEM_LINUX)
+
+        (host_data / install.FREEDESKTOP_TRASH_NAME / install.GIT_DIRECTORY_NAME).mkdir(parents=True)
+        for entry in entries:
+            entry.mkdir(parents=True)
+        with mock.patch.dict(os.environ, {install.XDG_DATA_HOME_VARIABLE: str(host_data)}):
+            sections = list_check_sections(platform, StubCommands(platform.codex_home / "config.toml"))
+        self.assertEqual(
+            sections[install.TRASH_GIT_SECTION], [install.TRASH_GIT_LINE.format(path=entry) for entry in entries]
+        )
+
+    def test_git_folder_file_and_broken_link_at_the_top_are_named(self) -> None:
+        git_entry = self._trash / install.GIT_DIRECTORY_NAME
+        makers = {
+            "folder": git_entry.mkdir,
+            "file": lambda: git_entry.write_text("gitdir: /nonexistent/worktrees/old\n", encoding="utf-8"),
+            "broken link": lambda: git_entry.symlink_to(self._home / "missing"),
+        }
+
+        for name, make in makers.items():
+            with self.subTest(entry=name):
+                make()
+                self.assertEqual(self._list_entries(), [install.TRASH_GIT_LINE.format(path=git_entry)])
+                remove_path(git_entry)
+
+    def test_trashed_repository_and_empty_trash_are_not_named(self) -> None:
+        (self._trash / "old-project" / install.GIT_DIRECTORY_NAME).mkdir(parents=True)
+        self.assertEqual(self._list_entries(), [])
+
+    @unittest.skipIf(os.name == "nt" or os.geteuid() == 0, "root reads any folder, and Windows ignores the mode")
+    def test_trash_this_run_may_not_read_finds_nothing(self) -> None:
+        (self._trash / install.GIT_DIRECTORY_NAME).mkdir()
+        self._trash.chmod(0)
+        self.addCleanup(self._trash.chmod, 0o700)
+        self.assertEqual(self._list_entries(), [])
+
+    def test_kind_never_fails_a_check(self) -> None:
+        step = install.StepResult(exit_code=install.EXIT_DIFFERENCES_FOUND, timed_out=False, output="")
+        entries = [(install.DifferenceKind.TRASH_GIT.value, "a line")]
+
+        self.assertNotIn(install.DifferenceKind.TRASH_GIT.value, install.FAILING_KINDS)
+        self.assertEqual(install.judge_check(step, entries), install.CheckVerdict.PASSED)
+
+    def _list_entries(self) -> list[str]:
+        options = install.Options(apply=False, prune=False, allow_dirty=True, first_merge="")
+        platform = dataclasses.replace(make_test_platform(self._home), trash_folders=(self._trash,))
+        installer = install.Installer(platform, options, install.run_command, find_any_command)
+
+        return installer._list_trash_git_entries()
+
+
+def remove_path(path: Path) -> None:
+    if path.is_dir() and not path.is_symlink():
+        path.rmdir()
+    else:
+        path.unlink()
 
 
 class LoginShellProbeTest(unittest.TestCase):
@@ -1766,6 +1871,7 @@ class InstallerTest(unittest.TestCase):
                 install.LOCAL_ONLY_SECTION: [],
                 install.MISSING_COMMANDS_SECTION: [],
                 install.CLAUDE_SHELL_SECTION: [],
+                install.TRASH_GIT_SECTION: [],
             },
         )
 
@@ -1835,6 +1941,7 @@ class InstallerTest(unittest.TestCase):
                 install.LOCAL_ONLY_SECTION: [],
                 install.MISSING_COMMANDS_SECTION: [],
                 install.CLAUDE_SHELL_SECTION: [],
+                install.TRASH_GIT_SECTION: [],
             },
         )
 
@@ -1936,6 +2043,7 @@ class InstallerTest(unittest.TestCase):
                 ],
                 install.MISSING_COMMANDS_SECTION: [],
                 install.CLAUDE_SHELL_SECTION: [],
+                install.TRASH_GIT_SECTION: [],
             },
         )
 
@@ -1968,6 +2076,7 @@ class InstallerTest(unittest.TestCase):
                 install.LOCAL_ONLY_SECTION: [],
                 install.MISSING_COMMANDS_SECTION: [],
                 install.CLAUDE_SHELL_SECTION: [],
+                install.TRASH_GIT_SECTION: [],
             },
         )
 
@@ -2037,6 +2146,7 @@ class InstallerTest(unittest.TestCase):
                 install.LOCAL_ONLY_SECTION: [],
                 install.MISSING_COMMANDS_SECTION: [],
                 install.CLAUDE_SHELL_SECTION: [],
+                install.TRASH_GIT_SECTION: [],
             },
         )
 
@@ -2214,6 +2324,7 @@ class InstallerTest(unittest.TestCase):
                 install.LOCAL_ONLY_SECTION: [],
                 install.MISSING_COMMANDS_SECTION: [],
                 install.CLAUDE_SHELL_SECTION: [],
+                install.TRASH_GIT_SECTION: [],
             },
         )
 

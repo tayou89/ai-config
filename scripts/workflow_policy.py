@@ -176,7 +176,7 @@ def find_repository_root(path: Path) -> Path | None:
     existing = next((folder for folder in [path, *path.parents] if os.path.exists(folder)), None)
     folders = [existing, *existing.parents] if existing else []
 
-    return next((folder for folder in folders if _has_git_entry(folder)), None)
+    return next((folder for folder in folders if has_git_entry(folder)), None)
 
 
 def has_git_location_variable() -> bool:
@@ -184,7 +184,9 @@ def has_git_location_variable() -> bool:
     return any(name in os.environ for name in GIT_LOCATION_VARIABLES)
 
 
-def _has_git_entry(folder: Path) -> bool:
+def has_git_entry(folder: Path) -> bool:
+    """Whether the folder itself holds a `.git` entry, read without following it, so a broken link counts; an entry
+    the system cannot examine raises GitReadError."""
     try:
         os.lstat(folder / GIT_DIRECTORY_NAME)
     except (FileNotFoundError, NotADirectoryError):
