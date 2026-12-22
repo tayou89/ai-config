@@ -62,11 +62,28 @@ def make_use(call_id: str, command: str, cwd: str = "/work") -> dict[str, Any]:
     return {"type": "assistant", "cwd": cwd, "message": {"role": "assistant", "content": [part]}}
 
 
+def write_brief(folder: Path, session_id: str, first_line: str) -> str:
+    """A transcript whose first prompt is a brief starting with this line."""
+    entry = {"type": "user", "message": {"role": "user", "content": f"{first_line}\nbrief"}}
+    path = folder / f"{session_id}.jsonl"
+
+    folder.mkdir(parents=True, exist_ok=True)
+    path.write_text(json.dumps(entry) + "\n", encoding=ENCODING)
+    return str(path)
+
+
 def write_empty_transcript(folder: Path, session_id: str) -> Path:
     path = folder / f"{session_id}.jsonl"
 
     path.write_text("", encoding=ENCODING)
     return path
+
+
+def is_top_level(cli_session: str, transcript_path: str | None) -> bool:
+    """A judgment of its own for each call, so each reads the app records as they are then."""
+    is_top: bool = session_lineage.BriefLinks().is_top_level(cli_session, transcript_path)
+
+    return is_top
 
 
 class CallOutcomesTest(unittest.TestCase):
@@ -262,6 +279,187 @@ class CallOutcomesTest(unittest.TestCase):
             self.assertEqual(session_lineage.find_session_transcript(SESSION_ID), str(found))
             self.assertIsNone(session_lineage.find_session_transcript("*"))
             self.assertIsNone(session_lineage.find_session_transcript("local_missing"))
+
+    def test_brief_links_lead_through_task_briefs_to_the_first_ancestor_only(self) -> None:
+        """Each link is a brief that names its starter; ids compare in any case; a session that leads on its own by its
+        brief or by a desktop-app record, the first one included, one the app puts under another session than its brief
+        names, a missing, unmarked, or twice-recorded conversation,
+        a loop, a session naming itself, and more than six sessions between lead to no ancestor (review, 2026-12-22)."""
+        project = self.root / PROJECT_FOLDER
+        names = [f"chain-{number}" for number in range(9)]
+        top_level = {"sessionId": "local_x"}
+        first_under = {"sessionId": "local_0", "spawnedFrom": {"sessionId": "local_1"}}
+        second_under = {"sessionId": "local_1", "spawnedFrom": {"sessionId": names[2]}}
+        elsewhere = {"sessionId": "local_0", "spawnedFrom": {"sessionId": "local_9"}}
+
+        def chain(ancestors: set[str], records: dict[str, dict[str, Any]] | None = None) -> list[str] | None:
+            found = records or {}
+
+            with (
+                patch.object(session_lineage, "_read_app_records", return_value=[]),
+                patch.object(session_lineage, "_find_app_record", side_effect=lambda name, _: found.get(name)),
+            ):
+                links: list[str] | None = session_lineage.BriefLinks().find_chain(names[0], ancestors)
+            return links
+
+        for session, starter in zip(names, names[1:]):
+            write_brief(project, session, session_lineage.make_starter_line(starter))
+        with patch.dict(os.environ, {CONFIG_VARIABLE: str(self.root)}):
+            self.assertEqual(chain({names[1]}), [])
+            self.assertEqual(chain({names[3].upper()}), names[1:3])
+            self.assertEqual(chain({names[3], names[2]}), [names[1]])
+            self.assertEqual(chain({names[7]}), names[1:7])
+            self.assertIsNone(chain({names[8]}))
+            self.assertIsNone(chain({"elsewhere"}))
+            self.assertIsNone(chain({names[1]}, {names[0]: top_level}))
+            self.assertIsNone(chain({names[2]}, {names[1]: top_level}))
+            self.assertEqual(chain({names[3]}, {names[0]: first_under, names[1]: second_under}), names[1:3])
+            self.assertIsNone(chain({names[2]}, {names[0]: elsewhere}))
+            self.assertIsNone(chain({names[3]}, {names[1]: elsewhere}))
+            write_brief(project, names[2], session_lineage.make_top_level_line(names[3]))
+            self.assertIsNone(chain({names[3]}))
+            self.assertEqual(chain({names[2]}), [names[1]])
+            for first in (session_lineage.make_starter_line(names[1]), session_lineage.make_starter_line(names[2])):
+                with self.subTest(first=first):
+                    write_brief(project, names[2], first)
+                    self.assertIsNone(chain({names[3]}))
+            write_brief(project, names[0], session_lineage.make_starter_line(names[0]))
+            self.assertIsNone(chain({names[0]}))
+            write_brief(project, names[0], session_lineage.make_starter_line(names[1]))
+            write_brief(project, names[2], "no mark")
+            self.assertIsNone(chain({names[3]}))
+            write_brief(self.root / OTHER_PROJECT_FOLDER, names[1], session_lineage.make_starter_line(names[3]))
+            self.assertIsNone(chain({names[3]}))
+            (project / f"{names[1]}.jsonl").unlink()
+            self.assertEqual(chain({names[3]}), [names[1]])
+
+    def test_only_a_transcript_one_searchable_folder_holds_names_a_session(self) -> None:
+        """A copy under the same id in a second folder could stand in for the real one, and a folder that cannot be
+        searched could hold one, also under the id in other letters, which a file system that tells case apart keeps
+        apart from it, even in the same folder (review, 2026-12-22); an id in capitals finds the transcript named in
+        lower case."""
+        only = session_lineage.find_only_session_transcript
+        closed = self.root / "projects" / "zzz"
+        other = self.root / OTHER_PROJECT_FOLDER
+
+        (self.root / PROJECT_FOLDER).mkdir(parents=True)
+        found = write_empty_transcript(self.root / PROJECT_FOLDER, SESSION_ID)
+        with patch.dict(os.environ, {CONFIG_VARIABLE: str(self.root)}):
+            self.assertEqual(only(SESSION_ID), str(found))
+            self.assertIsNotNone(only(SESSION_ID.upper()))
+            self.assertIsNone(only("missing"))
+            closed.mkdir()
+            closed.chmod(0)
+            self.addCleanup(closed.chmod, 0o700)
+            self.assertIsNone(only(SESSION_ID))
+            closed.chmod(0o700)
+            other.mkdir(parents=True)
+            for copy_id in (SESSION_ID, SESSION_ID.upper()):
+                with self.subTest(copy_id=copy_id):
+                    copy = write_empty_transcript(other, copy_id)
+
+                    self.assertIsNone(only(SESSION_ID))
+                    copy.unlink()
+            twin = write_empty_transcript(self.root / PROJECT_FOLDER, SESSION_ID.upper())
+            self.assertEqual(only(SESSION_ID) is None, not twin.samefile(found))
+
+    def test_brief_links_read_again_a_lookup_that_failed(self) -> None:
+        """A lookup that raises is not kept, so the next tab that needs it fails again rather than finding nothing
+        (review, 2026-12-22), while the records one judgment has read serve its top-level check too (master's check,
+        2026-12-22)."""
+        links = session_lineage.BriefLinks()
+        failure = session_lineage.SessionRecordError("a record cannot be read")
+
+        with (
+            patch.dict(os.environ, {CONFIG_VARIABLE: str(self.root), session_lineage.HOST_SESSION_VARIABLE: ""}),
+            patch.object(session_lineage, "_read_app_records", side_effect=[failure, []]) as read,
+        ):
+            self.assertRaises(session_lineage.SessionRecordError, links.find_chain, SESSION_ID, {"x"})
+            self.assertIsNone(links.find_chain(SESSION_ID, {"x"}))
+            self.assertFalse(links.is_top_level(SESSION_ID, None))
+            self.assertEqual(read.call_count, 2)
+
+    def test_an_app_record_that_cannot_be_read_leaves_the_session_unknown(self) -> None:
+        """Any record, a half-written one that does not name the session yet included, or a folder of them that cannot
+        be read could be the one that names the session, so reading them fails rather than reading as no record, and two
+        records naming it leave it unknown (review, 2026-12-22); ids match in any case."""
+        records = self.root / "records"
+        path = records / "group" / "folder" / "local_self.json"
+        other = records / "group" / "older" / "local_old.json"
+        own = {"sessionId": "local_self", "cliSessionId": SESSION_ID}
+        read = session_lineage._read_app_records
+        broken = ["", '{"sessionId": "local_old"', f'{{"cliSessionId": "{SESSION_ID}"', "[]", "null"]
+
+        path.parent.mkdir(parents=True)
+        other.parent.mkdir(parents=True)
+        with patch.object(session_lineage, "_get_records_directory", return_value=records):
+            self.assertEqual(read(), [])
+            path.write_text(json.dumps(own), encoding=ENCODING)
+            self.assertEqual(session_lineage._find_app_record(SESSION_ID.upper(), read()), own)
+            self.assertIsNone(session_lineage._find_app_record("missing", read()))
+            for text in broken:
+                with self.subTest(text=text):
+                    other.write_text(text, encoding=ENCODING)
+                    self.assertRaises(session_lineage.SessionRecordError, read)
+            other.write_text(json.dumps({**own, "sessionId": "local_old"}), encoding=ENCODING)
+            self.assertRaises(session_lineage.SessionRecordError, session_lineage._find_app_record, SESSION_ID, read())
+            other.unlink()
+            for locked in (path, path.parent, records / "group"):
+                with self.subTest(locked=locked.name):
+                    locked.chmod(0)
+                    self.addCleanup(locked.chmod, 0o700)
+                    self.assertRaises(session_lineage.SessionRecordError, read)
+                    locked.chmod(0o700)
+
+    def test_the_current_session_is_top_level_only_when_no_starter_is_recorded_above_it(self) -> None:
+        """The desktop app's record decides when there is one, found by the app's id or, for an app session resumed in
+        a terminal, by the Claude Code id, and each record found must put it under no session; a desktop session whose
+        record cannot be found is not top level, and two records naming it or one that cannot be read leave it unknown;
+        otherwise the brief decides: none or a top-level mark is, a starter line, a transcript that cannot be read, and
+        a line before the first prompt that does not read are not."""
+        project = self.root / PROJECT_FOLDER
+        records = self.root / "records"
+        record_path = records / "group" / "folder" / "local_self.json"
+        started = session_lineage.make_starter_line("x")
+        briefs = [("brief", True), (session_lineage.make_top_level_line("x"), True), (started, False)]
+        own_record = {"sessionId": "local_self", "cliSessionId": SESSION_ID}
+        under = {**own_record, "spawnedFrom": {"sessionId": "local_up"}}
+        old_path = records / "group" / "older" / "local_old.json"
+        corrupt = project / "corrupt.jsonl"
+
+        record_path.parent.mkdir(parents=True)
+        old_path.parent.mkdir(parents=True)
+        with patch.object(session_lineage, "_get_records_directory", return_value=records):
+            with patch.dict(os.environ, {session_lineage.HOST_SESSION_VARIABLE: ""}):
+                for first, expected in briefs:
+                    with self.subTest(first=first):
+                        self.assertEqual(is_top_level(SESSION_ID, write_brief(project, SESSION_ID, first)), expected)
+                self.assertFalse(is_top_level(SESSION_ID, str(project / "missing.jsonl")))
+                self.assertFalse(is_top_level(SESSION_ID, None))
+                plain = Path(write_brief(project, "plain", "brief")).read_text(encoding=ENCODING)
+
+                corrupt.write_text("{not json\n" + plain, encoding=ENCODING)
+                self.assertFalse(is_top_level(SESSION_ID, str(corrupt)))
+                record_path.write_text(json.dumps(under), encoding=ENCODING)
+                self.assertFalse(is_top_level(SESSION_ID, write_brief(project, SESSION_ID, "brief")))
+                record_path.write_text(json.dumps(own_record), encoding=ENCODING)
+                self.assertTrue(is_top_level(SESSION_ID, write_brief(project, SESSION_ID, started)))
+            with patch.dict(os.environ, {session_lineage.HOST_SESSION_VARIABLE: "local_self"}):
+                transcript = write_brief(project, SESSION_ID, started)
+
+                self.assertTrue(is_top_level(SESSION_ID, transcript))
+                record_path.write_text(json.dumps(under), encoding=ENCODING)
+                self.assertFalse(is_top_level(SESSION_ID, transcript))
+                record_path.write_text(json.dumps({"sessionId": "local_self"}), encoding=ENCODING)
+                old_path.write_text(json.dumps({**under, "sessionId": "local_old"}), encoding=ENCODING)
+                self.assertFalse(is_top_level(SESSION_ID, transcript))
+                old_path.write_text(json.dumps({"sessionId": "local_self"}), encoding=ENCODING)
+                self.assertRaises(session_lineage.SessionRecordError, is_top_level, SESSION_ID, transcript)
+                old_path.write_text('{"sessionId": "local_o', encoding=ENCODING)
+                self.assertRaises(session_lineage.SessionRecordError, is_top_level, SESSION_ID, transcript)
+                old_path.unlink()
+                record_path.unlink()
+                self.assertFalse(is_top_level(SESSION_ID, write_brief(project, SESSION_ID, "brief")))
 
     def test_the_start_of_an_id_names_the_one_session_whose_id_it_starts(self) -> None:
         """As Git takes a unique start of a commit id and refuses an ambiguous one (2026-12-14)."""
