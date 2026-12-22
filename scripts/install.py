@@ -339,6 +339,14 @@ GIT_LOOKUP_REPOSITORY = "repository"
 GIT_CONFIG_UNSET_EXIT = 1
 GIT_NOT_IGNORED_EXIT = 1
 XDG_CONFIG_HOME_VARIABLE = "XDG_CONFIG_HOME"
+XDG_DATA_HOME_VARIABLE = "XDG_DATA_HOME"
+DEFAULT_DATA_HOME = Path(".local") / "share"
+# A Git folder moved under its own name to the top of these makes the whole trash one Git working tree. macOS keeps
+# the Trash in ~/.Trash; the freedesktop.org Trash specification keeps $XDG_DATA_HOME/Trash with the items in files/,
+# where a file manager puts them and where `mv` into Trash/ does not. The Windows Recycle Bin renames what it holds.
+MACOS_TRASH_NAME = ".Trash"
+FREEDESKTOP_TRASH_NAME = "Trash"
+FREEDESKTOP_TRASH_ITEMS = "files"
 HOME_VARIABLE = "HOME"
 HOME_DRIVE_VARIABLE = "HOMEDRIVE"
 HOME_PATH_VARIABLE = "HOMEPATH"
@@ -671,6 +679,8 @@ CODEX_HOOKS_SECTION = "Codex check lines that do not run as tested until you act
 LOCAL_ONLY_SECTION = "Only on this computer (bring into the repository, or list as per-computer in install.py)"
 MISSING_COMMANDS_SECTION = "Commands the setup needs that this computer does not find"
 CLAUDE_SHELL_SECTION = "Commands that Claude Code's shell snapshot breaks"
+TRASH_GIT_SECTION = "Git folders at the top of the Trash"
+TRASH_GIT_LINE = "{path}: a Git folder or .git file sits at the top of the Trash, so the whole Trash reads as one Git project; rename it there to say what it held, such as `<project>-git-<date>`, or move it to an archive folder."
 IN_SYNC_MESSAGE = "This computer matches the repository."
 CHECK_TEXT = "text"
 CHECK_JSON = "json"
@@ -759,6 +769,7 @@ class Platform:
     links_ego_skill: bool
     git_ignore_default: Path
     login_shell: str = DEFAULT_SHELL
+    trash_folders: tuple[Path, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -820,6 +831,7 @@ class DifferenceKind(str, Enum):
     LOCAL_ONLY = "local-only"
     MISSING_COMMANDS = "missing-commands"
     CLAUDE_SHELL = "claude-shell"
+    TRASH_GIT = "trash-git"
 
 
 @dataclass(frozen=True)
@@ -838,6 +850,7 @@ KIND_HEADINGS: Dict[DifferenceKind, str] = {
     DifferenceKind.LOCAL_ONLY: LOCAL_ONLY_SECTION,
     DifferenceKind.MISSING_COMMANDS: MISSING_COMMANDS_SECTION,
     DifferenceKind.CLAUDE_SHELL: CLAUDE_SHELL_SECTION,
+    DifferenceKind.TRASH_GIT: TRASH_GIT_SECTION,
 }
 INSTALLER_KINDS = (
     DifferenceKind.NOT_INSTALLED,
@@ -845,10 +858,13 @@ INSTALLER_KINDS = (
     DifferenceKind.LOCAL_ONLY,
     DifferenceKind.MISSING_COMMANDS,
     DifferenceKind.CLAUDE_SHELL,
+    DifferenceKind.TRASH_GIT,
 )
 # The kinds that mean the setup here is not the commit checked, which an unattended run judges by; codex-hooks waits on
-# the user's trust in Codex, local-only is this computer's own, and claude-shell comes from the user's own shell
-# startup file, so none of them fails a check.
+# the user's trust in Codex, local-only is this computer's own, claude-shell comes from the user's own shell startup
+# file, and trash-git from what the user's Trash holds, so none of them fails a check. A commit that stops reporting a
+# kind keeps its name in DifferenceKind, and so in KNOWN_KINDS, while an installed commit may still report it, or that
+# commit's unattended install stops at unknown-kind on its check of the commit installed before it.
 FAILING_KINDS = frozenset({DifferenceKind.NOT_INSTALLED.value, DifferenceKind.MISSING_COMMANDS.value})
 KNOWN_KINDS = frozenset(kind.value for kind in DifferenceKind)
 
@@ -1261,7 +1277,23 @@ def make_platform(
         links_ego_skill=links_ego_skill,
         git_ignore_default=find_default_git_ignore(environment, system_name, home),
         login_shell=environment.get(SHELL_VARIABLE) or DEFAULT_SHELL,
+        trash_folders=find_trash_folders(environment, system_name, home),
     )
+
+
+def find_trash_folders(environment: Mapping[str, str], system_name: str, home: Path) -> tuple[Path, ...]:
+    """The home trash folders whose top a Git folder must not reach; a relative `XDG_DATA_HOME` is ignored, as the XDG
+    Base Directory Specification asks."""
+    if system_name == SYSTEM_MACOS:
+        return (home / MACOS_TRASH_NAME,)
+    elif system_name == SYSTEM_LINUX:
+        configured = environment.get(XDG_DATA_HOME_VARIABLE, "")
+        data_home = Path(configured) if Path(configured).is_absolute() else home / DEFAULT_DATA_HOME
+        trash = data_home / FREEDESKTOP_TRASH_NAME
+
+        return (trash, trash / FREEDESKTOP_TRASH_ITEMS)
+    else:
+        return ()
 
 
 def find_default_git_ignore(environment: Mapping[str, str], system_name: str, home: Path) -> Path:
@@ -3481,6 +3513,7 @@ class Installer:
             LOCAL_ONLY_SECTION: self._local_only,
             MISSING_COMMANDS_SECTION: self._list_missing_commands(),
             CLAUDE_SHELL_SECTION: self._list_claude_shell_problems(),
+            TRASH_GIT_SECTION: self._list_trash_git_entries(),
         }
 
     def remove_codex_hooks(self) -> None:
@@ -3799,6 +3832,14 @@ class Installer:
 
     def _list_needed_commands(self) -> list[str]:
         return list(dict.fromkeys((*REQUIRED_COMMANDS, *self._platform.hook_commands)))
+
+    def _list_trash_git_entries(self) -> list[str]:
+        """A Git folder, or a worktree's `.git` file, moved into a trash under its own name makes the whole trash one
+        Git working tree (2026-12-06, which left 322 GB of partly written Git files there by 12-16). A place the system
+        refuses this run reads as empty, so a run without access to the Trash finds nothing rather than failing."""
+        entries = [folder / GIT_DIRECTORY_NAME for folder in self._platform.trash_folders]
+
+        return [TRASH_GIT_LINE.format(path=entry) for entry in entries if read_link_status(entry) is not None]
 
     def _list_claude_shell_problems(self) -> list[str]:
         """Claude Code keeps the functions and aliases of the user's shell setup in its snapshot but drops functions
