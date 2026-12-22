@@ -104,8 +104,14 @@ class TranscriptTextTest(unittest.TestCase):
         text = self.target.read_text(encoding=ENCODING)
 
         self.assertEqual(len(copy_lines), 3)
-        self.assertEqual([json.loads(line)["type"] for line in copy_lines], ["left-out", "left-out", "assistant"])
-        self.assertIn(transcript_text.MASKING_FAILURE_TEXT, text)
+        # A text inside an entry that reads as JSON too deep to check is masked whole by the deep mark, which keeps
+        # the entry; a line that is itself too deep to parse is left out (2026-12-23).
+        self.assertEqual([json.loads(line)["type"] for line in copy_lines], ["user", "left-out", "assistant"])
+        self.assertIn("nested too deep to check", copy_lines[0])
+        self.assertIn("nested too deep to check", copy_lines[1])
+        self.assertNotIn("[[[", copy_lines[0])
+        self.assertIn("nested too deep to check", text)
+        self.assertNotIn("[[[", text)
         self.assertNotIn(self.token, text)
 
     def test_an_output_that_would_overwrite_the_transcript_is_refused(self) -> None:

@@ -234,6 +234,11 @@ class HideTest(unittest.TestCase):
             "경로:/Users/tayou/private 옮김",
             "폴더는~/Documents/resume에 둠",
             "카드 1234567890123456",
+            "비밀번호를 hunter2로 바꿨다",
+            "비밀번호는 사과나무12 입니다",
+            # A name a password could follow: the question log has masked it since 2026-12-21, and the mail now uses
+            # the same masking (plan-mask-merge, 2026-12-23).
+            "secret_sha256_property_name 이름",
         ]
 
         for title in titles:
@@ -255,7 +260,8 @@ class HideTest(unittest.TestCase):
             "decision-mail-2026-12-11 보고서 반영",
             "structure-trial-eval-2026-12-03 반영",
             "claude-sonnet-4-20250514 모델로 바꿈",
-            "secret_sha256_property_name 이름",
+            "토큰 사용량을 줄이는 규칙",
+            "비밀번호 규칙 정리",
         ]
 
         for title in titles:

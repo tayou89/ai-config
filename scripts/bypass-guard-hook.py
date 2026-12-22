@@ -1639,6 +1639,7 @@ _SAFETY_SCRIPTS = frozenset(
         "scheduled-jobs",
         "secret_files",
         "secret_paths",
+        "secret_prose",
         "secret_text",
         "secret-read-guard-hook",
         "secret_reads",
