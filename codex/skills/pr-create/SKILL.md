@@ -3,7 +3,7 @@ name: pr-create
 description: Create or update GitHub PRs whose body opens with what changed and whether the user must act, in plain words, keeps checks, risks, and undo, and ends with the developer record; honor authorization and repository conventions.
 ---
 
-<!-- Adapted from skills/pr-create/SKILL.md at 9f0260071e16e04fa2e73d35be03268d15525935 -->
+<!-- Adapted from skills/pr-create/SKILL.md at cc52bda082d6d8025e958b0bac9857d45c2b0070 -->
 <!-- Left out or changed on purpose (audited 2026-11-24):
 - The opening authorization line, and section 4 reuses an existing authorization outside guarded repositories instead of always showing the body first: Codex permissions (codex/MIGRATION.md, "Repeated plan/build/commit approvals").
 - The opening and section 5 work through the GitHub connector, CLI, or browser and pass the body as a file, not a heredoc: Codex reaches GitHub through whichever of these is connected, and a file keeps the body's newlines out of shell quoting.
@@ -84,7 +84,7 @@ models, cases not handled.>
 
 ## 4. Show Body Before Creating
 
-Prepare the complete title, body, base/head branches, and verification result before publication. In a repository whose recorded workflow is the guarded pull request, create and update the task's pull request without a separate body approval and merge it as the git-commit skill's Repository Workflow describes (user decision, 2026-11-13). Elsewhere, reuse explicit authorization to create or update this PR, ask only when the intended publication or a material decision is not authorized, and do not merge.
+Prepare the complete title, body, base/head branches, and verification result before publication. In a repository whose recorded workflow is the guarded pull request, create and update the task's pull request without a separate body approval and merge it as the git-commit skill's Repository Workflow describes (user decision, 2026-11-13). The shell guard and the bypass guard let the task's routine pull-request commands in the user's own repository run without a question (`gh pr create`, `edit`, `comment`, `ready`, `close`, `reopen`, `revert`, `update-branch`; decision 2026-12-22); they still ask when the command names another owner's repository or the folder's remotes include one, deletes a comment (`--delete-last`), deletes the local branch (`close -d` without `-R`), rebases (`update-branch --rebase`), runs on another computer or through a package runner, or follows a change of gh's settings or token in the same line, and when they cannot read its options. Elsewhere, reuse explicit authorization to create or update this PR, ask only when the intended publication or a material decision is not authorized, and do not merge.
 
 ## 5. Run gh pr create
 

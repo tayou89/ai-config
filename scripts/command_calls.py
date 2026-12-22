@@ -32,6 +32,7 @@ from shell_command import (
     OPTION_END,
     OPTION_PREFIX,
     ORIGIN_SEPARATOR,
+    RUNNER_ORIGIN_PREFIX,
     CommandCall,
     expand_bare_command,
     expand_shell_command,
@@ -42,7 +43,6 @@ from tool_calls import SHELL_TOOLS, read_command
 
 _WINDOWS_PROGRAM_SUFFIX = ".exe"
 INNER_DEPTH = 3
-RUNNER_ORIGIN_PREFIX = "runner "
 _UV_RUN_VALUE_OPTIONS = frozenset(
     {
         "--allow-insecure-host",

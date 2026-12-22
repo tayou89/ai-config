@@ -62,6 +62,7 @@ try:
         RUN_TIME_FOLDER,
         RUN_TIME_PREFIX,
         URL_SCHEME_PATTERN,
+        GhLine,
         is_distinctive_end,
         is_git_clean_dry_run,
         is_hidden,
@@ -76,9 +77,9 @@ try:
         list_operands,
         may_move_git_subcommand,
         may_trust_gh_help,
-        moves_gh_repository,
         names_action,
         normalize_interpreter,
+        read_gh_line,
         read_inline_code,
         read_interpreter,
         read_program,
@@ -128,6 +129,7 @@ try:
         ENV_NAME,
         GH_EXECUTABLES,
         GH_HELP_COMMAND,
+        GH_SUBCOMMANDS,
         GLOB_PATTERN,
         ORIGIN_SEPARATOR,
         SECURE_COPY_VALUE_LETTERS,
@@ -140,9 +142,11 @@ try:
         find_script_index,
         is_gh_help_call,
         is_known_app_launcher,
+        is_own_pull_request_write,
         listens_to_own_repository,
         parse_git_command,
         read_embedded_tool,
+        read_gh_commands,
         split_ssh_command,
         split_ssh_words,
         writes_other_repository,
@@ -436,9 +440,7 @@ _GIT_RISKY_CONFIG_KEY = re.compile(
 )
 _GH_GLOBAL_VALUE_OPTIONS = frozenset({"-R", "--repo", "--hostname"})
 _GH_READ_ACTIONS = frozenset({"view", "list", "status", "diff", "checks", "search", "watch", "download", "browse"})
-_GH_PASSED_COMMANDS = frozenset(
-    {("pr", "create"), ("pr", "edit"), ("auth", "status"), ("alias", "list"), ("config", "get"), ("config", "list")}
-)
+_GH_PASSED_COMMANDS = frozenset({("auth", "status"), ("alias", "list"), ("config", "get"), ("config", "list")})
 _GH_PASSED_GROUPS = frozenset({"ruleset", "search", "status"})
 _GH_API = "api"
 _GH_VERSION_COMMAND = "version"
@@ -1715,7 +1717,7 @@ _WINDOWS_REASON = "Windows에서 파일 지우기, 디스크 지우기, 서비�
 _APP_CONTROL_REASON = "다른 앱을 움직이는 스크립트(AppleScript, 단축어, Automator)는 이 장치 몰래 메시지를 보내거나 키를 누르거나 파일을 바꿀 수 있어 여쭙니다: {command}"
 _SECURITY_SETTING_REASON = "이 컴퓨터의 보안·개인정보·계정·네트워크·공유 설정을 바꾸는 일이라 여쭙니다: {command}"
 _GIT_REASON = "작업을 버리거나, 이미 올린 기록을 고쳐 쓰거나(대신 기본 가지를 합쳐 주세요), Git이 돌리는 프로그램을 바꾸는 Git 명령이라 여쭙니다: {command}"
-_GH_REASON = "읽기와 변경 요청(PR) 만들기·고치기(`pr create`, `pr edit`) 말고 GitHub에서 무언가를 하는 명령이라 여쭙니다: {command}"
+_GH_REASON = "읽기와, 내 저장소에서 변경 요청(PR)을 만들기·고치기·댓글 달기·검토 준비로 바꾸기·닫기·다시 열기·되돌리기·최신으로 맞추기 말고 GitHub에서 무언가를 하는 명령이라 여쭙니다: {command}"
 _GH_SKILL_REASON = "설치된 설정에 스킬을 넣는 일은 설정 저장소를 거쳐야 해서 `gh skill`은 막았습니다: {command}"
 _AGENT_REASON = "다른 설정으로, 또는 확인 장치나 권한 확인 없이 에이전트를 띄우는 일이라 여쭙니다: {command}"
 _APP_REASON = "확인 없는 모드에서는 앱이 이것을 묻지 않아 이 장치가 대신 여쭙니다: {tool}"
@@ -3614,7 +3616,7 @@ def _run_git(folder: str | None, arguments: list[str], environment: dict[str, st
 def _find_gh_write(command: str, calls: Sequence[CommandCall]) -> list[Finding]:
     """A `gh skill` write to the user scope is refused; other gh calls ask as `_is_asked_gh` judges them."""
     reruns = {id(item.call): item for item in judge_rerun_calls(command, calls, os.environ)}
-    moves_repository = moves_gh_repository(calls)
+    line = read_gh_line(calls)
     findings = []
 
     for call in calls:
@@ -3629,7 +3631,7 @@ def _find_gh_write(command: str, calls: Sequence[CommandCall]) -> list[Finding]:
             and _has_pair(call.argv, _GH_USER_SCOPE)
         ):
             findings.append(Finding(Decision.DENY, _GH_SKILL_REASON.format(command=_describe(call))))
-        elif is_gh and _is_asked_gh(call, calls, words, rerun, moves_repository):
+        elif is_gh and _is_asked_gh(call, calls, words, rerun, line):
             findings.append(Finding(Decision.ASK, _describe_gh_ask(call, rerun)))
     return findings
 
@@ -3639,23 +3641,44 @@ def _is_asked_gh(
     calls: Sequence[CommandCall],
     words: list[str],
     rerun: RerunCallJudgment | None,
-    moves_repository: bool,
+    line: GhLine,
 ) -> bool:
-    """Help passes, as do listed commands, a re-run the workflow judge allows, since the user decided a re-run that
-    cannot deploy needs no question (2026-12-01), and listening to the user's own pull request where the line lets gh's
-    settings be read first; a pull-request write that names another owner's repository asks (decision 2026-12-06:
-    `남의 저장소는 그대로 묻음`), and so does one ssh runs on another machine, whose account and repository are unknown
-    (plan-guard-misreads-3, 2026-12-21)."""
+    """Help on this computer passes, as do listed commands, a re-run the workflow judge allows, since the user decided
+    a re-run that cannot deploy needs no question (2026-12-01), listening to the user's own pull request where the line
+    lets gh's settings be read first, and the pull-request writes both guards pass in the user's own repository
+    (`is_own_pull_request_write`, decision 2026-12-22); a pull-request write that names another owner's repository
+    asks (decision 2026-12-06: `남의 저장소는 그대로 묻음`), and so does one ssh runs on another machine, whose account
+    and repository are unknown (plan-guard-misreads-3, 2026-12-21)."""
     trusts_line = may_trust_gh_help(call, calls)
+    moves_target = line.moves_repository or is_remote(call)
+    is_local_help = not is_remote(call) and is_gh_help_call(call, trusts_line)
     is_passed = (
         (trusts_line and listens_to_own_repository(call, os.environ))
-        or _is_passed_gh(words, call.argv[1:])
+        or is_own_pull_request_write(call, os.environ, moves_target, line.moves_account)
+        or (_is_passed_gh(words, call.argv[1:]) and all(map(_names_passed_gh_command, read_gh_commands(call))))
         or (rerun is not None and rerun.judgment.allowed)
     )
 
-    return not is_gh_help_call(call, trusts_line) and (
-        writes_other_repository(call, os.environ, moves_repository or is_remote(call)) or not is_passed
-    )
+    return not is_local_help and (writes_other_repository(call, os.environ, moves_target) or not is_passed)
+
+
+def _names_passed_gh_command(command: tuple[str, ...]) -> bool:
+    """Whether one way gh may read the command words names a command the read list passes, a read action gh 2.107.0
+    has in that group, so an option whose value gh may take or leave, as in `-c view delete`, or a command that hands
+    its words on, such as `copilot` or an extension, does not pass as a read (review of the code, 2026-12-22, after
+    `gh copilot view` and `gh codespace -c view delete` passed)."""
+    subcommands = GH_SUBCOMMANDS.get(command[:1])
+
+    if not command or command[0] in (_GH_API, _GH_VERSION_COMMAND):
+        return True
+    elif subcommands is None:
+        return command[0] in _GH_PASSED_GROUPS
+    elif command[0] in _GH_PASSED_GROUPS:
+        return len(command) == 1 or command[1] in subcommands
+    else:
+        is_read = len(command) > 1 and (command[1] in _GH_READ_ACTIONS or command[:2] in _GH_PASSED_COMMANDS)
+
+        return is_read and command[1] in subcommands
 
 
 def _describe_gh_ask(call: CommandCall, rerun: RerunCallJudgment | None) -> str:

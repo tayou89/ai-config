@@ -12,12 +12,14 @@ import re
 import shutil
 import stat
 from collections.abc import Sequence
+from dataclasses import dataclass
 from pathlib import Path
 
 from orca_calls import ORCA_ROUTING_VARIABLES, is_orca_call, is_routing_assigned, writes_no_folder
 from remote_hosts import SSH_PROGRAM
 from shell_command import (
     ANY_SHELL_BUILTIN_NAMES,
+    GH_ACCOUNT_VARIABLES,
     GH_EXECUTABLES,
     GH_HOST_VARIABLE,
     GH_REPOSITORY_VARIABLE,
@@ -36,6 +38,7 @@ from shell_command import (
     expand_bare_command,
     find_script_index,
     is_gh_help_call,
+    is_gh_settings_file,
     list_array_value_texts,
     list_gh_command_readings,
     list_git_config_changes,
@@ -1444,6 +1447,32 @@ def may_trust_gh_help(call: CommandCall, calls: Sequence[CommandCall]) -> bool:
         and not is_remote(call)
         and all(_leaves_line_unchanged(item) for item in calls)
         and all(is_reading_call(other) for other in others)
+    )
+
+
+@dataclass(frozen=True)
+class GhLine:
+    """What a line does to the gh calls in it, for both guards: may change the repository gh picks
+    (`moves_gh_repository`), or the account, token, or settings gh uses (`moves_gh_account`)."""
+
+    moves_repository: bool
+    moves_account: bool
+
+
+def read_gh_line(calls: Sequence[CommandCall]) -> GhLine:
+    return GhLine(moves_gh_repository(calls), moves_gh_account(calls))
+
+
+def moves_gh_account(calls: Sequence[CommandCall]) -> bool:
+    """Whether a call of the line may change the account, token, or settings gh uses: `GH_CONFIG_DIR`,
+    `XDG_CONFIG_HOME`, `HOME`, or a GitHub token variable set in any way the parser records, a package runner's
+    outer assignment included, or a write, copy, or move of gh's `config.yml` or `hosts.yml`. The guards read the
+    signed-in account from their own settings, so such a line's own-repository writes ask (review of the code,
+    2026-12-22, after `GH_TOKEN=… uv run gh pr ready 5` passed)."""
+    return any(
+        any(is_variable_change(call, name) for name in GH_ACCOUNT_VARIABLES)
+        or any(is_gh_settings_file(path) for path in call.list_changed_files())
+        for call in calls
     )
 
 

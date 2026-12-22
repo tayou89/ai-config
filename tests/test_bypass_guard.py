@@ -21,6 +21,7 @@ from pathlib import Path
 from typing import Any
 from unittest import mock
 
+import gh_command_classes
 from workflow_world import SCRIPTS_DIRECTORY, load_script
 
 guard = load_script("bypass-guard-hook")
@@ -2997,6 +2998,97 @@ class ReplayFixReviewTest(GuardTestCase):
             ],
             self.world.other,
         )
+
+    def make_own_checkout(self, name: str = "own", url: str = "https://github.com/o/r.git") -> Path:
+        """A checkout whose origin is on github.com, signed in as `o`, so the own-repository check reads its remote."""
+        hosts = self.world.home / ".config" / "gh" / "hosts.yml"
+        checkout = self.world.make_repository(name, {"README.md": "x\n"})
+
+        hosts.parent.mkdir(parents=True, exist_ok=True)
+        hosts.write_text("github.com:\n    user: o\n", encoding=ENCODING)
+        self.world.git(checkout, "remote", "set-url", "origin", url)
+        return checkout
+
+    def test_every_gh_command_gets_the_answer_both_guards_share(self) -> None:
+        """The pull-request writes of the shared table pass in the user's own repository, and every command that is no
+        read, no merge or re-run, and, here, no change of this computer alone asks, as in the shell guard
+        (gh_command_classes, decision 2026-12-22)."""
+        checkout = self.make_own_checkout()
+        commands = gh_command_classes.list_gh_commands(shell_command.GH_SUBCOMMANDS, shell_command.GH_BUILTIN_COMMANDS)
+
+        for command in commands:
+            expected = gh_command_classes.expect_bypass_answer(command)
+
+            if expected is not None:
+                with self.subTest(command=command):
+                    self.assertEqual(self.bash(gh_command_classes.write_line(command), checkout), expected)
+
+    def test_own_pull_request_writes_pass_while_deletions_rewrites_and_other_repositories_ask(self) -> None:
+        """`gh pr ready`, `close`, `reopen`, `revert`, and `update-branch` pass in the user's own repository as
+        `create`, `edit`, and `comment` do; deleting the local branch without `-R`, rebasing, deleting a comment,
+        another owner's repository, and a line that changes the account or repository gh uses ask (decision
+        2026-12-22)."""
+        checkout = self.make_own_checkout()
+        self.check_commands(
+            [
+                ("gh pr ready 253 -R o/r", PASS),
+                ("gh pr ready 5", PASS),
+                ("gh pr ready 5 --undo", PASS),
+                ("gh pr close 5 -c done", PASS),
+                ("gh pr close 5 -d -R o/r", PASS),
+                ("gh pr reopen 5", PASS),
+                ("gh pr revert 5 -t x", PASS),
+                ("gh pr update-branch 5", PASS),
+                ("gh pr comment 5 -b hi", PASS),
+                ('gh pr comment 5 --body "$(cat f)"', PASS),
+                ("gh pr ready --help", PASS),
+                ("gh pr ready 5 -R someone/else", ASK),
+                ("gh pr ready https://github.com/someone/else/pull/5", ASK),
+                ('gh pr ready 5 -R "$r"', ASK),
+                ("gh pr ready 5 --frobnicate", ASK),
+                ("ssh host gh pr ready 5", ASK),
+                ("ssh host 'gh pr ready --help'", ASK),
+                ("GH_CONFIG_DIR=/tmp/elsewhere gh pr ready 5", ASK),
+                ("GH_CONFIG_DIR=/tmp/elsewhere uv run gh pr ready 5", ASK),
+                ("GH_TOKEN=placeholder-token uv run gh pr ready 5", ASK),
+                ("uv run --env-file vars.txt gh pr ready 5", ASK),
+                ("cp h ~/.config/gh/hosts.yml && gh pr ready 5", ASK),
+                ("export GH_REPO=o/r; gh pr close 5 -d", ASK),
+                ("gh pr close 5 -d", ASK),
+                ("gh pr close 5 --delete-branch=false", ASK),
+                ("gh pr close 5 -dc x", ASK),
+                ("gh pr update-branch 5 --rebase", ASK),
+                ("gh pr update-branch 5 --rebase=false", ASK),
+                ("gh pr comment 5 --delete-last --yes", ASK),
+                ("gh pr review 5 --approve", ASK),
+                ("gh api -X PATCH repos/o/r/pulls/5 -f title=x", ASK),
+                *[(line, ASK) for line in gh_command_classes.DISGUISED_WRITE_LINES],
+            ],
+            checkout,
+        )
+
+    def test_a_fork_or_a_default_another_owner_holds_asks(self) -> None:
+        """gh may pick a fork's parent, or the repository `gh repo set-default` recorded, so a remote or a recorded
+        default of another owner makes a write that names no repository ask (review of the code, 2026-12-22)."""
+        checkout = self.make_own_checkout()
+
+        self.world.git(checkout, "config", "remote.origin.gh-resolved", "someone/r")
+        self.check_commands([("gh pr ready 5", ASK), ("gh pr ready 5 -R o/r", PASS)], checkout)
+        self.world.git(checkout, "config", "remote.origin.gh-resolved", "base")
+        self.check_commands([("gh pr ready 5", PASS)], checkout)
+        self.world.git(checkout, "remote", "add", "upstream", "https://github.com/someone/r.git")
+        self.check_commands([("gh pr ready 5", ASK), ("gh pr ready 5 -R o/r", PASS)], checkout)
+
+    def test_lines_that_print_a_stored_credential_ask(self) -> None:
+        """The bypass guard asks where the secret read guard refuses, since it only watches (decision 2026-11-26)."""
+        checkout = self.make_own_checkout()
+
+        for command in gh_command_classes.CREDENTIAL_PRINTING_LINES:
+            with self.subTest(command=command):
+                self.assertEqual(self.bash(command, checkout), ASK)
+        for command in gh_command_classes.CREDENTIAL_SAFE_LINES:
+            with self.subTest(command=command):
+                self.assertEqual(self.bash(command, checkout), PASS)
 
     def test_inline_delete_calls_count_whatever_their_spacing_or_object(self) -> None:
         self.check_commands(

@@ -1362,6 +1362,11 @@ GH_REPOSITORY_WRITE_SWITCHES: dict[tuple[str, ...], frozenset[str]] = {
         }
     ),
     ("pr", "edit"): frozenset({"--remove-milestone", *GH_HELP_SWITCHES}),
+    ("pr", "close"): frozenset({"-d", "--delete-branch", *GH_HELP_SWITCHES}),
+    ("pr", "ready"): frozenset({"--undo", *GH_HELP_SWITCHES}),
+    ("pr", "reopen"): GH_HELP_SWITCHES,
+    ("pr", "revert"): frozenset({"-d", "--draft", *GH_HELP_SWITCHES}),
+    ("pr", "update-branch"): frozenset({"--rebase", *GH_HELP_SWITCHES}),
 }
 GH_REPOSITORY_WRITE_VALUE_OPTIONS: dict[tuple[str, ...], frozenset[str]] = {
     ("pr", "comment"): frozenset({"-b", "--body", "-F", "--body-file", "--attach", *GH_REPOSITORY_OPTIONS}),
@@ -1418,7 +1423,48 @@ GH_REPOSITORY_WRITE_VALUE_OPTIONS: dict[tuple[str, ...], frozenset[str]] = {
             *GH_REPOSITORY_OPTIONS,
         }
     ),
+    ("pr", "close"): frozenset({"-c", "--comment", *GH_REPOSITORY_OPTIONS}),
+    ("pr", "ready"): GH_REPOSITORY_OPTIONS,
+    ("pr", "reopen"): frozenset({"-c", "--comment", *GH_REPOSITORY_OPTIONS}),
+    ("pr", "revert"): frozenset({"-t", "--title", "-b", "--body", "-F", "--body-file", *GH_REPOSITORY_OPTIONS}),
+    ("pr", "update-branch"): GH_REPOSITORY_OPTIONS,
 }
+# The pull-request writes that pass in the user's own repository, each with the switches that still ask in any form,
+# `=false` included: `--delete-last` deletes a comment for good and `--rebase` rewrites the branch's history (decision
+# 2026-12-06: `본인 저장소에서 되돌릴 수 있고 권한을 넓히지 않는 gh 쓰기는 묻지 않음`; 2026-12-22: `깃허브 관련해서도 필요한건
+# 진행할수 았도록`). Both guards read this table; gh 2.107.0's other commands stay as each guard lists them.
+GH_OWN_PULL_REQUEST_WRITES: dict[tuple[str, ...], frozenset[str]] = {
+    ("pr", "close"): frozenset(),
+    ("pr", "comment"): frozenset({"--delete-last"}),
+    ("pr", "create"): frozenset(),
+    ("pr", "edit"): frozenset(),
+    ("pr", "ready"): frozenset(),
+    ("pr", "reopen"): frozenset(),
+    ("pr", "revert"): frozenset(),
+    ("pr", "update-branch"): frozenset({"--rebase"}),
+}
+# `gh pr close -d` deletes the local branch with force and may switch the checkout, unless `-R` is written, when gh
+# leaves this computer alone (gh 2.107.0 pkg/cmd/pr/close/close.go: `DeleteLocalBranch = !cmd.Flags().Changed("repo")`).
+_GH_LOCAL_DELETING_SWITCHES: dict[tuple[str, ...], frozenset[str]] = {
+    ("pr", "close"): frozenset({"-d", "--delete-branch"}),
+}
+_GH_TOKEN_VARIABLES = ("GH_TOKEN", "GITHUB_TOKEN", "GH_ENTERPRISE_TOKEN", "GITHUB_ENTERPRISE_TOKEN")
+# The origin command_calls gives a call a package runner such as `uv run` or `npx` starts.
+RUNNER_ORIGIN_PREFIX = "runner "
+_GH_CONFIG_FILE_NAMES = frozenset({"config.yml", "hosts.yml"})
+_GH_CONFIG_FOLDER_NAME = "gh"
+GH_ACCOUNT_VARIABLES = (*GH_CONFIG_VARIABLES, *_GH_TOKEN_VARIABLES)
+_GH_AUTH_STATUS_SWITCHES = frozenset({"-a", "--active", "--no-refresh", "-t", "--show-token", GH_HELP_OPTION})
+_GH_AUTH_STATUS_VALUE_OPTIONS = frozenset({"-h", "--hostname", "--jq", "--json", "--template"})
+_GH_TOKEN_SWITCHES = frozenset({"-t", "--show-token"})
+_GH_CONFIG_GET_SWITCHES = frozenset({GH_HELP_OPTION})
+_GH_CONFIG_GET_VALUE_OPTIONS = frozenset({"-h", "--host"})
+_GH_TOKEN_KEY = "oauth_token"
+_GH_AUTH_STATUS = ("auth", "status")
+_GH_CONFIG_GET = ("config", "get")
+# Commands that print a stored GitHub credential whatever their options: `auth token`, and the hidden `auth
+# git-credential`, which hands Git a `password=` line (gh 2.107.0 pkg/cmd/auth/gitcredential, read 2026-12-22).
+_GH_CREDENTIAL_COMMANDS = frozenset({("auth", "token"), ("auth", "git-credential")})
 GH_REPOSITORY_VARIABLE = "GH_REPO"
 GH_OWNER_NAME_PARTS = 2
 GH_HOST_OWNER_NAME_PARTS = 3
@@ -1430,6 +1476,10 @@ GIT_REMOTE_SCP_PATTERN = re.compile(r"(?:[^@/:\s]+@)?([^/:\s]+):/?([^/\s]+)/[^/\
 WINDOWS_DRIVE_PATTERN = re.compile(r"[A-Za-z]:[/\\]")
 GIT_FILE_SCHEME = "file"
 GIT_REMOTE_LIST = ("remote", "-v")
+_GIT_CONFIG_LIST = ("config", "--list")
+_GIT_CONFIG_LIST_SEPARATOR = "="
+_GH_RESOLVED_KEY_PATTERN = re.compile(r"remote\..+\.gh-resolved", re.IGNORECASE)
+_GH_RESOLVED_BASE = "base"
 GIT_REMOTE_FIELD_SEPARATOR = "\t"
 GIT_REMOTE_KIND_SEPARATOR = " ("
 GH_REPOSITORY_ADDRESS_PATTERN = re.compile(
@@ -7786,8 +7836,8 @@ def listens_to_own_repository(call: CommandCall, environment: Mapping[str, str])
 
 
 def writes_other_repository(call: CommandCall, environment: Mapping[str, str], line_moves_repository: bool) -> bool:
-    """A gh write the guards let through in the user's own repository (`pr comment`, `pr create`, `pr edit`) that
-    names a repository the signed-in GitHub account does not own, on github.com or any other host: through
+    """A gh write the guards let through in the user's own repository (`GH_OWN_PULL_REQUEST_WRITES`) that names a
+    repository the signed-in GitHub account does not own, on github.com or any other host: through
     `-R`/`--repo`, `GH_REPO`, or a pull request address. The decision of 2026-12-06 kept other people's repositories
     asking (`… 남의 저장소는 그대로 묻음`), while these passed with any `-R` (found 2026-12-17). A call whose options gh
     reads otherwise than the guard can, or whose repository a word known only when the line runs may name, counts as
@@ -7821,17 +7871,190 @@ def _names_other_repository(
         return picked is None or not all(_is_own_repository(target, environment) for target in picked)
 
 
+def is_own_pull_request_write(
+    call: CommandCall,
+    environment: Mapping[str, str],
+    line_moves_repository: bool,
+    line_moves_account: bool,
+) -> bool:
+    """A pull-request write of `GH_OWN_PULL_REQUEST_WRITES` in a repository the signed-in github.com account owns, which
+    both guards let through (decisions 2026-12-06 and 2026-12-22). Every way gh may read the command words must name a
+    listed command, the words must read against its option table with none of its asking switches, a switch that
+    deletes a local branch needs `-R`/`--repo`, and the repository gh writes to, named or picked from the folder's
+    remotes, must be the account's own (`writes_other_repository`). A line that may change the account, token, or
+    settings gh uses (`line_moves_account`, `moves_gh_account`), a settings folder gh reads elsewhere, and a gh a
+    package runner starts, which may load variables from a file the guard does not read (`uv run --env-file`), ask,
+    since the hook reads the account from its own settings (review of the code, 2026-12-22)."""
+    commands = [_name_reading(call, reading) for reading in _list_gh_readings(call)] if _is_gh_call(call) else []
+    is_listed = bool(commands) and all(command in GH_OWN_PULL_REQUEST_WRITES for command in commands)
+
+    return (
+        is_listed
+        and not line_moves_account
+        and not any(part.startswith(RUNNER_ORIGIN_PREFIX) for part in call.origin.split(ORIGIN_SEPARATOR))
+        and _reads_gh_settings_here(environment)
+        and not list_pull_request_write_risks(call)
+        and not writes_other_repository(call, environment, line_moves_repository)
+    )
+
+
+class PullRequestWriteRisk(str, Enum):
+    """Why a listed pull-request write still asks in the user's own repository, for the ask tests its question names."""
+
+    REWRITES = "rewrites"
+    DELETES_HERE = "deletes here"
+    UNREAD = "unread"
+
+
+def list_pull_request_write_risks(call: CommandCall) -> frozenset[PullRequestWriteRisk]:
+    """The risks of a gh call's listed pull-request writes, read in every way gh may read its command words: an asking
+    switch in any form (`--delete-last` deletes a comment for good, `--rebase` rewrites the branch), a switch that
+    deletes the local branch without `-R`/`--repo`, and words the command's option table cannot read."""
+    return frozenset(risk for reading in _list_gh_readings(call) for risk in _list_reading_risks(call, reading))
+
+
+def _list_reading_risks(call: CommandCall, reading: list[int]) -> list[PullRequestWriteRisk]:
+    command = _name_reading(call, reading)
+    asking_switches = GH_OWN_PULL_REQUEST_WRITES.get(command)
+
+    if asking_switches is not None:
+        return _list_listed_write_risks(call, reading, command, asking_switches)
+    else:
+        return []
+
+
+def _list_listed_write_risks(
+    call: CommandCall, reading: list[int], command: tuple[str, ...], asking_switches: frozenset[str]
+) -> list[PullRequestWriteRisk]:
+    switches = GH_REPOSITORY_WRITE_SWITCHES.get(command, frozenset())
+    values = GH_REPOSITORY_WRITE_VALUE_OPTIONS.get(command, frozenset())
+    words = _list_option_words(call, reading)
+    options = _read_gh_options(words, switches, values)
+    set_switches = _list_gh_switches(words, switches, values)
+    names_repository = options is not None and any(found.name in GH_REPOSITORY_OPTIONS for found in options.values)
+    deletes_here = bool(set_switches & _GH_LOCAL_DELETING_SWITCHES.get(command, frozenset())) and not names_repository
+
+    if options is None:
+        return [PullRequestWriteRisk.UNREAD]
+    else:
+        return [
+            *([PullRequestWriteRisk.REWRITES] if set_switches & asking_switches else []),
+            *([PullRequestWriteRisk.DELETES_HERE] if deletes_here else []),
+        ]
+
+
+def is_gh_settings_file(path: str) -> bool:
+    folder, name = os.path.split(path)
+
+    return name in _GH_CONFIG_FILE_NAMES and os.path.basename(folder) == _GH_CONFIG_FOLDER_NAME
+
+
+def read_gh_commands(call: CommandCall) -> list[tuple[str, ...]]:
+    """The command path of each way gh may read a call's command words, a top-level alias such as `cs` replaced."""
+    return [_name_reading(call, reading) for reading in _list_gh_readings(call)]
+
+
+def _list_gh_readings(call: CommandCall) -> list[list[int]]:
+    """The positions of the command words in each way gh may read them, for a program named gh in any letter case."""
+    return list_gh_command_readings(call.argv) if _names_gh_program(call) else []
+
+
+def _name_reading(call: CommandCall, reading: list[int]) -> tuple[str, ...]:
+    return _name_gh_command([call.argv[index] for index in reading])
+
+
+def _list_option_words(call: CommandCall, reading: list[int]) -> list[str]:
+    """The words after the program that one reading does not take for command words."""
+    return [call.argv[index] for index in range(1, len(call.argv)) if index not in reading]
+
+
+def _list_gh_switches(words: list[str], switches: frozenset[str], value_options: frozenset[str]) -> frozenset[str]:
+    """The switches gh's words set, as pflag reads them: `--name` and `--name=value`, and each letter of a short bundle
+    before the first that takes a value, which reads the rest of the word or the next word (pflag parseSingleShortArg);
+    for words `_read_gh_options` reads."""
+    found: set[str] = set()
+    index = 0
+
+    while index < len(words) and words[index] != OPTION_END:
+        word = words[index]
+        name, separator, _ = word.partition(GH_OPTION_VALUE_SEPARATOR)
+        takes_next = False
+
+        if word.startswith(LONG_OPTION_PREFIX):
+            found.update({name} & switches)
+            takes_next = name in value_options and not separator
+        elif _is_option(word):
+            letters = word[1:]
+            stop = next(
+                (place for place, letter in enumerate(letters) if f"{OPTION_PREFIX}{letter}" not in switches),
+                len(letters),
+            )
+            found.update(f"{OPTION_PREFIX}{letter}" for letter in letters[:stop])
+            takes_next = stop == len(letters) - 1 and f"{OPTION_PREFIX}{letters[stop]}" in value_options
+        index += 2 if takes_next else 1
+    return frozenset(found)
+
+
+def prints_gh_credential(call: CommandCall) -> bool:
+    """Whether a gh call may print a stored GitHub credential: `auth token`, the hidden `auth git-credential`, `auth
+    status` with `-t`/`--show-token` in any form, `=false` and bundles such as `-at` included, and `config get` of
+    `oauth_token`, which gh reads from its keyring (gh 2.107.0, read 2026-12-22); a word known only when the line runs,
+    or one the option table cannot read, counts as printing (follow-up of 2026-12-22, after `--show-token=true` and
+    `config get oauth_token` passed the secret check)."""
+    return any(_reads_gh_credential(call, reading) for reading in _list_gh_readings(call))
+
+
+def _reads_gh_credential(call: CommandCall, reading: list[int]) -> bool:
+    command = _name_reading(call, reading)
+    positions = [index for index in range(1, len(call.argv)) if index not in reading]
+    words = _list_option_words(call, reading)
+    hides_words = call.unknown_arguments or bool(call.uncounted_words) or any(map(call.is_dynamic_word, positions))
+
+    if command in _GH_CREDENTIAL_COMMANDS:
+        return True
+    elif command == _GH_AUTH_STATUS:
+        options = _read_gh_options(words, _GH_AUTH_STATUS_SWITCHES, _GH_AUTH_STATUS_VALUE_OPTIONS)
+        set_switches = _list_gh_switches(words, _GH_AUTH_STATUS_SWITCHES, _GH_AUTH_STATUS_VALUE_OPTIONS)
+
+        return hides_words or options is None or bool(set_switches & _GH_TOKEN_SWITCHES)
+    elif command == _GH_CONFIG_GET:
+        options = _read_gh_options(words, _GH_CONFIG_GET_SWITCHES, _GH_CONFIG_GET_VALUE_OPTIONS)
+        keys = [words[place] for place in options.operands] if options is not None else []
+
+        return hides_words or options is None or _GH_TOKEN_KEY in keys
+    else:
+        return False
+
+
 def _list_remote_repositories(folder: str | None) -> list[tuple[str, str]] | None:
     """The hosts and owners of the network remotes of a folder's repository, among which gh picks the repository a
     call names none of: a fork's upstream may be the one it picks, so a folder with another owner's remote asks
     (decision of the shared-configuration master, 2026-12-17). None when the folder is known only when the line runs;
-    a folder outside any repository has none, since gh then finds no repository to write to."""
+    a folder outside any repository has none, since gh then finds no repository to write to. The repository `gh repo
+    set-default` recorded for a remote counts too, since gh picks it over the remote's own address even when no remote
+    holds it, as a fork's parent (review of the code, 2026-12-22)."""
     if folder is None:
         return None
     elif _read_git_folder(folder, GIT_FOLDER_OPTION) is None:
         return []
     else:
-        return _read_remote_owners(_read_git_output(["git", "-C", folder, *GIT_REMOTE_LIST]))
+        owners = _read_remote_owners(_read_git_output(["git", "-C", folder, *GIT_REMOTE_LIST]))
+        resolved = _read_resolved_owners(_read_git_output(["git", "-C", folder, *_GIT_CONFIG_LIST]))
+
+        return None if owners is None or resolved is None else [*owners, *resolved]
+
+
+def _read_resolved_owners(listing: str | None) -> list[tuple[str, str]] | None:
+    """The owners of the repositories gh recorded for the remotes in `remote.<name>.gh-resolved`: `base` means the
+    remote's own address, and any other value names `[HOST/]OWNER/REPO` (gh 2.107.0 git/client.go, context/remote.go,
+    read 2026-12-22); None when Git could not list its settings or a value cannot be read."""
+    settings = [line.partition(_GIT_CONFIG_LIST_SEPARATOR) for line in (listing or "").splitlines()]
+    values = [
+        value for key, _, value in settings if _GH_RESOLVED_KEY_PATTERN.fullmatch(key) and value != _GH_RESOLVED_BASE
+    ]
+    owners = [_read_repository_name(value, GITHUB_HOST) for value in values]
+
+    return None if listing is None or not all(owners) else [owner for owner in owners if owner]
 
 
 def _read_remote_owners(listing: str | None) -> list[tuple[str, str]] | None:
@@ -7993,7 +8216,14 @@ def changes_gh_default_repository(call: CommandCall) -> bool:
 
 
 def _is_gh_call(call: CommandCall) -> bool:
-    return bool(call.argv) and os.path.basename(call.argv[0]) in GH_EXECUTABLES and not call.dynamic_name
+    return _names_gh_program(call) and not call.dynamic_name
+
+
+def _names_gh_program(call: CommandCall) -> bool:
+    """Whether the program's name ends in gh's, whatever its case, which macOS's file system ignores, and whatever
+    folder a word known only when the line runs names (review of the code, 2026-12-22, after `GH auth token` passed);
+    for checks that ask, not for those that let a call pass."""
+    return bool(call.argv) and os.path.basename(call.argv[0]).casefold() in GH_EXECUTABLES
 
 
 @dataclass(frozen=True)
