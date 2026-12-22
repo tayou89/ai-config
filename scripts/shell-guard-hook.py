@@ -237,6 +237,7 @@ _PULL_REQUEST_RISK_TESTS = {
     PullRequestWriteRisk.REWRITES: (AskTest.HARD_TO_UNDO,),
     PullRequestWriteRisk.DELETES_HERE: (AskTest.HARD_TO_UNDO, AskTest.INTERRUPTS),
     PullRequestWriteRisk.UNREAD: (AskTest.UNJUDGED,),
+    PullRequestWriteRisk.COMMAND_OUTPUT: (AskTest.UNJUDGED,),
 }
 ASK_TEST_LINE = "여쭙는 까닭: {tests}.\n"
 ASK_TEST_SEPARATOR = " · "
@@ -1200,7 +1201,7 @@ def is_asked_github_write(
     trusts_line = not has_unknown_settings and may_trust_gh_help(call, calls)
     is_merge = is_pull_request_merge(call)
     is_own_write = not has_unknown_settings and is_own_pull_request_write(
-        call, os.environ, line.moves_repository, line.moves_account
+        call, os.environ, line.moves_repository, line.changes_gh()
     )
     is_local_help = not is_remote_call and is_gh_help_call(call, trusts_line)
     moves_target = line.moves_repository or is_remote_call

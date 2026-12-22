@@ -1002,7 +1002,12 @@ CASES = [
     GuardCase("github write", "gh pr reopen 5 -c again", PASS, "github"),
     GuardCase("github write", "gh pr revert 5 -t x", PASS, "github"),
     GuardCase("github write", "gh pr update-branch 5", PASS, "github"),
-    GuardCase("github write", 'gh pr comment 5 --body "$(cat f)"', PASS, "github"),
+    GuardCase("github write", 'gh pr comment 5 --body "$(cat f)"', ASK, "github"),
+    GuardCase("github write", "gh pr comment 5 --body-file f", PASS, "github"),
+    GuardCase("github write", 'gh pr close 5 -c "$(env)"', ASK, "github"),
+    GuardCase("github write", "sudo -u other gh pr ready 5", ASK, "github"),
+    GuardCase("github write", "GH_EDITOR=vim gh pr comment 5 -e", ASK, "github"),
+    GuardCase("github write", 'gh pr create -t t --body "$(cat f)"', PASS, "github"),
     GuardCase("github write", "gh pr ready 5", ASK, "forked"),
     GuardCase("github write", "gh pr ready 5 -R someone/else", ASK, "github"),
     GuardCase("github help", "gh pr ready 5 -R someone/else --help", PASS, "github"),
@@ -5297,6 +5302,14 @@ class GhCommandClassesTest(unittest.TestCase):
             with self.subTest(command=command):
                 self.assertNotEqual(self.judge(command), PASS)
 
+    def test_routine_writes_ask_as_another_user_after_a_program_variable_or_with_command_output(self) -> None:
+        for command in gh_command_classes.ROUTINE_WRITES_THAT_ASK:
+            with self.subTest(command=command):
+                self.assertEqual(self.judge(command), ASK)
+        for command in gh_command_classes.ROUTINE_WRITES_THAT_PASS:
+            with self.subTest(command=command):
+                self.assertEqual(self.judge(command), PASS)
+
     def test_an_alias_that_names_another_owners_repository_asks(self) -> None:
         self.assertEqual(self.judge("gh ready-else 5"), ASK)
         self.assertEqual(self.judge("gh pr ready 5"), PASS)
@@ -5325,6 +5338,7 @@ class GhCommandClassesTest(unittest.TestCase):
             ("gh pr ready 5 --frobnicate", tests.UNJUDGED.value),
             ("gh pr ready 5 -R someone/else", tests.OUTSIDE.value),
             ("gh pr update-branch 5 --rebase -R someone/else", f"{hard} · {tests.OUTSIDE.value}"),
+            ('gh pr close 5 -c "$(env)"', tests.UNJUDGED.value),
         ]
 
         for command, names in cases:

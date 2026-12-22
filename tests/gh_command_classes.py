@@ -184,6 +184,39 @@ DISGUISED_WRITE_LINES = (
     "gh cs -c view delete --force",
     "gh aw status",
 )
+# Pull-request writes in the user's own repository that keep asking: run as another user, after a variable that names a
+# program gh may run, or with a word holding a command's output, which gh would publish (check of the pull request,
+# 2026-12-22), each beside the plain forms that pass.
+ROUTINE_WRITES_THAT_ASK = (
+    "sudo -u other gh pr ready 5",
+    "sudo -E gh pr ready 5",
+    "sudo -H gh pr close 5 -c done",
+    "doas gh pr reopen 5",
+    "GH_EDITOR=vim gh pr comment 5 -e",
+    "export EDITOR=vim; gh pr comment 5 -e",
+    "VISUAL=vim gh pr comment 5 -e",
+    "GH_BROWSER=open gh pr ready 5",
+    "GH_PAGER=less gh pr ready 5",
+    "PATH=/elsewhere:$PATH gh pr ready 5",
+    "DYLD_INSERT_LIBRARIES=x.dylib gh pr ready 5",
+    "printf -v GH_BROWSER open; gh pr ready 5",
+    "GIT_SSH_COMMAND=ssh gh pr create -t t -b b",
+    'gh pr close 5 -c "$(env)"',
+    "gh pr close 5 -c `env`",
+    "gh pr comment 5 -F <(env)",
+    'gh pr comment 5 --body "$(cat f)"',
+    'm=$(env); gh pr close 5 -c "$m"',
+    'gh pr revert 5 -b "$(env)"',
+)
+ROUTINE_WRITES_THAT_PASS = (
+    "gh pr ready 5",
+    "gh pr close 5 -c done",
+    "gh pr comment 5 --body-file f",
+    'gh pr comment 5 -b "$x"',
+    "NO_COLOR=1 gh pr ready 5",
+    'gh pr create -t t --body "$(cat f)"',
+    'gh pr edit 5 --body "$(cat f)"',
+)
 # Commands that change only this computer, which the shell guard passes and the bypass guard asks about.
 _LOCAL_CHANGES = frozenset(
     {

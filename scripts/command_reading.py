@@ -26,6 +26,7 @@ from shell_command import (
     GIT_EXECUTABLES,
     INSTALLED_PROGRAM_FOLDERS,
     LAST_ARGUMENT_NAME,
+    NAME_REFERENCE_KEY,
     OPTION_END,
     OPTION_PREFIX,
     ORIGIN_SEPARATOR,
@@ -359,6 +360,20 @@ _UNPLACED_WRITERS = frozenset({"tar", "bsdtar", "gtar", "unzip", "ditto", "cpio"
 _FOLDER_MERGING_PROGRAM = "ditto"
 _TAR_PROGRAM = "tar"
 _PROGRAM_SEARCH_VARIABLE = "PATH"
+_GH_PROGRAM_VARIABLES = frozenset(
+    {
+        _PROGRAM_SEARCH_VARIABLE,
+        "GH_PATH",
+        "GIT_EXEC_PATH",
+        "LD_PRELOAD",
+        "LD_LIBRARY_PATH",
+        "DYLD_INSERT_LIBRARIES",
+        "DYLD_LIBRARY_PATH",
+        "DYLD_FALLBACK_LIBRARY_PATH",
+        "DYLD_FRAMEWORK_PATH",
+        NAME_REFERENCE_KEY,
+    },
+)
 _TAR_SWITCHES = frozenset("xctzjJvp")
 _TAR_VALUE_LETTERS = frozenset("fC")
 _TAR_STRIP_OPTION = "--strip-components="
@@ -1453,14 +1468,31 @@ def may_trust_gh_help(call: CommandCall, calls: Sequence[CommandCall]) -> bool:
 @dataclass(frozen=True)
 class GhLine:
     """What a line does to the gh calls in it, for both guards: may change the repository gh picks
-    (`moves_gh_repository`), or the account, token, or settings gh uses (`moves_gh_account`)."""
+    (`moves_gh_repository`), the account, token, or settings gh uses (`moves_gh_account`), or a program gh or the
+    Git it starts may run (`sets_gh_program`)."""
 
     moves_repository: bool
     moves_account: bool
+    sets_program: bool
+
+    def changes_gh(self) -> bool:
+        """Whether gh may run as another account or run another program, so an own-repository write asks."""
+        return self.moves_account or self.sets_program
 
 
 def read_gh_line(calls: Sequence[CommandCall]) -> GhLine:
-    return GhLine(moves_gh_repository(calls), moves_gh_account(calls))
+    return GhLine(moves_gh_repository(calls), moves_gh_account(calls), any(map(sets_gh_program, calls)))
+
+
+def sets_gh_program(call: CommandCall) -> bool:
+    """Whether a call sets, on itself or earlier in the line, a variable that names a program gh may run (its editor,
+    browser, or pager, gh 2.107.0 `gh help environment`) or that changes which program runs or what it loads: `PATH`,
+    `GH_PATH`, Git's program variables for the Git gh starts, and the loader's library variables (check of the pull
+    request, 2026-12-22, after `GH_EDITOR=… gh pr comment 5 -e` passed)."""
+    set_names = {*(name for name, _ in call.assignments), *call.line_variables}
+    names_program = any(map(_is_program_running_variable, set_names))
+
+    return names_program or not set_names.isdisjoint(_GH_PROGRAM_VARIABLES) or _binds_program_running_variable(call)
 
 
 def moves_gh_account(calls: Sequence[CommandCall]) -> bool:

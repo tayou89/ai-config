@@ -1451,6 +1451,18 @@ _GH_LOCAL_DELETING_SWITCHES: dict[tuple[str, ...], frozenset[str]] = {
 _GH_TOKEN_VARIABLES = ("GH_TOKEN", "GITHUB_TOKEN", "GH_ENTERPRISE_TOKEN", "GITHUB_ENTERPRISE_TOKEN")
 # The origin command_calls gives a call a package runner such as `uv run` or `npx` starts.
 RUNNER_ORIGIN_PREFIX = "runner "
+# The origin the parser gives a call a wrapper runs as another user, such as `sudo -u other` or `doas`, whose account,
+# settings, and variables gh then reads (check of the pull request, 2026-12-22, after `sudo -u other gh pr ready 5`
+# passed).
+USER_SWITCHING_WRAPPERS = frozenset({"sudo", "doas"})
+USER_ORIGIN_PREFIX = "user "
+# The pull-request writes that asked in a guard before 2026-12-22; one of them keeps asking when a word holds a
+# command's output (`-c "$(env)"`), since gh publishes it, while `create` and `edit` passed with such words before,
+# as the pull-request skill writes their body through a here-document (check of the pull request, 2026-12-22). A body
+# file (`--body-file`) passes.
+_GH_WRITES_NEEDING_KNOWN_WORDS = frozenset(
+    {("pr", "close"), ("pr", "comment"), ("pr", "ready"), ("pr", "reopen"), ("pr", "revert"), ("pr", "update-branch")}
+)
 _GH_CONFIG_FILE_NAMES = frozenset({"config.yml", "hosts.yml"})
 _GH_CONFIG_FOLDER_NAME = "gh"
 GH_ACCOUNT_VARIABLES = (*GH_CONFIG_VARIABLES, *_GH_TOKEN_VARIABLES)
@@ -5903,7 +5915,8 @@ class CommandExpander:
             return []
         else:
             guesses = () if work_dir else state.guess_folders(work_dir_text)
-            child = dataclasses.replace(state, cwd=work_dir, cwd_guesses=guesses)
+            origin = _add_user_origin(state.origin, name)
+            child = dataclasses.replace(state, cwd=work_dir, cwd_guesses=guesses, origin=origin)
             finds_functions = name in FUNCTION_WRAPPERS
             calls = self._expand_arguments(rest, [*assignments, *program_names], stdin_texts, child, finds_functions)
 
@@ -7875,23 +7888,26 @@ def is_own_pull_request_write(
     call: CommandCall,
     environment: Mapping[str, str],
     line_moves_repository: bool,
-    line_moves_account: bool,
+    line_changes_gh: bool,
 ) -> bool:
     """A pull-request write of `GH_OWN_PULL_REQUEST_WRITES` in a repository the signed-in github.com account owns, which
     both guards let through (decisions 2026-12-06 and 2026-12-22). Every way gh may read the command words must name a
     listed command, the words must read against its option table with none of its asking switches, a switch that
     deletes a local branch needs `-R`/`--repo`, and the repository gh writes to, named or picked from the folder's
     remotes, must be the account's own (`writes_other_repository`). A line that may change the account, token, or
-    settings gh uses (`line_moves_account`, `moves_gh_account`), a settings folder gh reads elsewhere, and a gh a
-    package runner starts, which may load variables from a file the guard does not read (`uv run --env-file`), ask,
-    since the hook reads the account from its own settings (review of the code, 2026-12-22)."""
+    settings gh uses or a program it runs (`line_changes_gh`, `GhLine.changes_gh`), a settings folder gh reads
+    elsewhere, a gh a package runner starts, which may load variables from a file the guard does not read (`uv run
+    --env-file`), and one a wrapper runs as another user (`sudo`, `doas`) ask, since the hook reads the account from
+    its own settings (review of the code and check of the pull request, 2026-12-22)."""
     commands = [_name_reading(call, reading) for reading in _list_gh_readings(call)] if _is_gh_call(call) else []
     is_listed = bool(commands) and all(command in GH_OWN_PULL_REQUEST_WRITES for command in commands)
 
     return (
         is_listed
-        and not line_moves_account
-        and not any(part.startswith(RUNNER_ORIGIN_PREFIX) for part in call.origin.split(ORIGIN_SEPARATOR))
+        and not line_changes_gh
+        and not any(
+            part.startswith((RUNNER_ORIGIN_PREFIX, USER_ORIGIN_PREFIX)) for part in call.origin.split(ORIGIN_SEPARATOR)
+        )
         and _reads_gh_settings_here(environment)
         and not list_pull_request_write_risks(call)
         and not writes_other_repository(call, environment, line_moves_repository)
@@ -7904,12 +7920,14 @@ class PullRequestWriteRisk(str, Enum):
     REWRITES = "rewrites"
     DELETES_HERE = "deletes here"
     UNREAD = "unread"
+    COMMAND_OUTPUT = "command output"
 
 
 def list_pull_request_write_risks(call: CommandCall) -> frozenset[PullRequestWriteRisk]:
     """The risks of a gh call's listed pull-request writes, read in every way gh may read its command words: an asking
     switch in any form (`--delete-last` deletes a comment for good, `--rebase` rewrites the branch), a switch that
-    deletes the local branch without `-R`/`--repo`, and words the command's option table cannot read."""
+    deletes the local branch without `-R`/`--repo`, words the command's option table cannot read, and, for
+    `_GH_WRITES_NEEDING_KNOWN_WORDS`, words that hold a command's output."""
     return frozenset(risk for reading in _list_gh_readings(call) for risk in _list_reading_risks(call, reading))
 
 
@@ -7940,7 +7958,18 @@ def _list_listed_write_risks(
         return [
             *([PullRequestWriteRisk.REWRITES] if set_switches & asking_switches else []),
             *([PullRequestWriteRisk.DELETES_HERE] if deletes_here else []),
+            *([PullRequestWriteRisk.COMMAND_OUTPUT] if _holds_command_output(call, reading, command) else []),
         ]
+
+
+def _holds_command_output(call: CommandCall, reading: list[int], command: tuple[str, ...]) -> bool:
+    """Whether a write of `_GH_WRITES_NEEDING_KNOWN_WORDS` has a word holding a command's output: command substitution
+    (`$(…)` or backticks), process substitution, or a variable the line set from one, which the parser writes as
+    `DYNAMIC_PLACEHOLDER`. A variable the session holds passes where an option such as `--body` takes it, as
+    decided on 2026-12-17."""
+    holds_output = any(DYNAMIC_PLACEHOLDER in word for word in _list_option_words(call, reading))
+
+    return command in _GH_WRITES_NEEDING_KNOWN_WORDS and holds_output
 
 
 def is_gh_settings_file(path: str) -> bool:
@@ -8763,6 +8792,18 @@ def _add_input_files(call: CommandCall, sources: list[_Argument], cwd: str | Non
     texts = [_join_write_target(cwd, source.text) if call.cwd != cwd else source.text for source in sources]
 
     return dataclasses.replace(call, input_files=[*call.input_files, *texts]) if texts else call
+
+
+def _add_user_origin(origin: str, wrapper: str) -> str:
+    """The origin of the calls a wrapper runs: a wrapper that runs them as another user adds its own part."""
+    part = f"{USER_ORIGIN_PREFIX}{wrapper}"
+
+    if wrapper not in USER_SWITCHING_WRAPPERS:
+        return origin
+    elif origin:
+        return f"{origin}{ORIGIN_SEPARATOR}{part}"
+    else:
+        return part
 
 
 def _join_write_target(cwd: str | None, target: str) -> str:

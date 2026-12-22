@@ -3040,7 +3040,8 @@ class ReplayFixReviewTest(GuardTestCase):
                 ("gh pr revert 5 -t x", PASS),
                 ("gh pr update-branch 5", PASS),
                 ("gh pr comment 5 -b hi", PASS),
-                ('gh pr comment 5 --body "$(cat f)"', PASS),
+                ('gh pr comment 5 --body "$(cat f)"', ASK),
+                ("gh pr comment 5 --body-file f", PASS),
                 ("gh pr ready --help", PASS),
                 ("gh pr ready 5 -R someone/else", ASK),
                 ("gh pr ready https://github.com/someone/else/pull/5", ASK),
@@ -3063,6 +3064,17 @@ class ReplayFixReviewTest(GuardTestCase):
                 ("gh pr review 5 --approve", ASK),
                 ("gh api -X PATCH repos/o/r/pulls/5 -f title=x", ASK),
                 *[(line, ASK) for line in gh_command_classes.DISGUISED_WRITE_LINES],
+            ],
+            checkout,
+        )
+
+    def test_routine_writes_ask_as_another_user_after_a_program_variable_or_with_command_output(self) -> None:
+        """The same lines as in the shell guard's test (gh_command_classes, check of the pull request, 2026-12-22)."""
+        checkout = self.make_own_checkout()
+        self.check_commands(
+            [
+                *[(line, ASK) for line in gh_command_classes.ROUTINE_WRITES_THAT_ASK],
+                *[(line, PASS) for line in gh_command_classes.ROUTINE_WRITES_THAT_PASS],
             ],
             checkout,
         )
