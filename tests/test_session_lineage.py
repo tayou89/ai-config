@@ -16,6 +16,16 @@ from typing import Any
 from unittest.mock import patch
 
 from owner_world import RUNNING_SESSIONS_FOLDER, UNKNOWN_ID_START
+from program_inputs import (
+    CROSS_SESSION_MESSAGES,
+    ORCA_CHAT_MESSAGE,
+    TEAMMATE_MESSAGE,
+    TEAMMATE_MESSAGES,
+    make_desktop_entry,
+    make_queued_entry,
+    make_teammate_entry,
+    make_typed_entry,
+)
 from workflow_world import ENCODING, load_script
 
 integration_commands = load_script("integration_commands")
@@ -79,6 +89,7 @@ class CallOutcomesTest(unittest.TestCase):
     def test_the_users_words_are_told_from_briefs_notices_summaries_and_results(self) -> None:
         """Only what the user typed, pasted, or picked counts, as the question log reads it (PR #179); a started brief,
         Orca's message notice, a summary, a hook's message, and a tool's result do not (review, 2026-12-21)."""
+
         def prompt(content: Any, **fields: Any) -> dict[str, Any]:
             return {"type": "user", "message": {"role": "user", "content": content}, **fields}
 
@@ -98,6 +109,83 @@ class CallOutcomesTest(unittest.TestCase):
         self.assertTrue(session_lineage.has_user_words(str(self.transcript)))
         with self.assertRaises(OSError):
             session_lineage.has_user_words(str(self.root / "missing.jsonl"))
+
+    def test_a_started_tab_with_only_teammate_messages_has_no_user_words(self) -> None:
+        """The design tab's finished child on 2026-12-22 held, after its brief, only Orca's notices, a task
+        notification, and five messages from its teammate, recorded as prompts with no origin and no meta mark; the
+        user's words came only from another tab, so the child had none of its own and its starter may close it
+        (session-management: a relayed answer is not the user's turn in the receiving session). A word the user typed
+        among them still counts."""
+        notice = "You have 1 orchestration message. Run `orca orchestration check --terminal term_a`."
+        listed = {"role": "user", "content": [{"type": "text", "text": TEAMMATE_MESSAGE}]}
+        entries = [
+            {"type": "user", "message": {"role": "user", "content": "[STARTED BY SESSION abc]\nbrief"}},
+            make_typed_entry(notice),
+            make_teammate_entry(),
+            {"type": "user", "message": {"role": "user", "content": "<task-notification>\n<task-id>t1</task-id>"}},
+            make_teammate_entry(TEAMMATE_MESSAGES),
+            {**make_teammate_entry(CROSS_SESSION_MESSAGES), "isMeta": True},
+            make_teammate_entry(CROSS_SESSION_MESSAGES),
+            make_teammate_entry(ORCA_CHAT_MESSAGE),
+            {**make_teammate_entry(), "message": listed},
+        ]
+
+        self.write(*entries)
+        self.assertFalse(session_lineage.has_user_words(str(self.transcript)))
+        self.write(*entries, make_typed_entry(f"{TEAMMATE_MESSAGE}\n이거 무슨 말이야?"))
+        self.assertTrue(session_lineage.has_user_words(str(self.transcript)))
+        self.write(*entries, make_typed_entry("응 그렇게 해줘"))
+        self.assertTrue(session_lineage.has_user_words(str(self.transcript)))
+
+    def test_words_typed_during_a_turn_into_a_dialog_or_after_the_apps_reminder_are_the_users(self) -> None:
+        """Claude Code records what the user types while a turn runs only as a queued command, and what they type into
+        a permission dialog as a text part beside the tool's result, and the desktop app puts a reminder part of its
+        own before what the user types; started child tabs on 2026-12-01 held the user's words only the first two ways,
+        so they read as tabs the user never wrote in (master's check, 2026-12-22). Orca's notices, task notifications,
+        and agents' messages queued the same way, a result alone, and the reminder alone stay program input."""
+        notice = "You have 1 orchestration message. Run `orca orchestration check --terminal term_a`."
+        result = {"type": "tool_result", "tool_use_id": CALL_ID, "content": ""}
+        dialog_words = {"type": "text", "text": "이건 왜 허락을 받아야 하는 거지?"}
+        entries = [
+            {"type": "user", "message": {"role": "user", "content": [result]}},
+            {"type": "user", "message": {"role": "user", "content": "[STARTED BY SESSION abc]\nbrief"}},
+            make_queued_entry(notice),
+            make_queued_entry("<task-notification>\n<task-id>t1</task-id>", "task-notification", "task-notification"),
+            make_queued_entry(TEAMMATE_MESSAGE, origin="peer"),
+            make_desktop_entry(notice),
+        ]
+
+        self.write(*entries)
+        self.assertFalse(session_lineage.has_user_words(str(self.transcript)))
+        self.write(*entries, make_queued_entry("메모리별로 몇 개까지 돌릴 수 있는지 알려줘"))
+        self.assertTrue(session_lineage.has_user_words(str(self.transcript)))
+        self.write(*entries, make_desktop_entry("네, 맞아요"))
+        self.assertTrue(session_lineage.has_user_words(str(self.transcript)))
+        self.write(*entries, {"type": "user", "message": {"role": "user", "content": [result, dialog_words]}})
+        self.assertTrue(session_lineage.has_user_words(str(self.transcript)))
+
+    def test_a_queued_message_of_notices_and_commands_alone_or_a_broken_line_holds_no_user_words(self) -> None:
+        """Claude Code joins inputs queued during a turn with line breaks, so a session's `/rename` typed into its own
+        tab after Orca's notice arrives as one message, which made two started tabs read as written in; and a line cut
+        off or holding no entry is skipped, as before the queued reading, rather than stopping the check (master's
+        check, 2026-12-22)."""
+        notice = "You have 1 orchestration message. Run `orca orchestration check --terminal term_a`."
+        renamed = f"{notice}\n/rename 작업 이름"
+        broken_lines = ['{"type":"user","message":{"content":"hel', '["queued_command", "user"]', '"user"']
+
+        self.write(make_queued_entry(renamed), make_queued_entry("/rename 작업 이름"))
+        self.assertFalse(session_lineage.has_user_words(str(self.transcript)))
+        for words in [f"{renamed}\n이것도 봐줘", f"{notice}\n\n이거 봐줘", "이거 봐줘\n/rename 작업 이름"]:
+            with self.subTest(words=words):
+                self.write(make_queued_entry(words))
+                self.assertTrue(session_lineage.has_user_words(str(self.transcript)))
+        self.transcript.write_text(
+            "".join(line + "\n" for line in broken_lines[1:] + broken_lines[:1]), encoding=ENCODING
+        )
+        self.assertFalse(session_lineage.has_user_words(str(self.transcript)))
+        with self.transcript.open("a", encoding=ENCODING) as stream:
+            stream.write("\n" + json.dumps(make_typed_entry("응 그렇게 해줘")) + "\n")
+        self.assertTrue(session_lineage.has_user_words(str(self.transcript)))
 
     def test_no_calls_read_nothing(self) -> None:
         self.assertEqual(session_lineage.read_call_outcomes(str(self.root / "missing.jsonl"), []), {})
