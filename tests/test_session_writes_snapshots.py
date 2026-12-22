@@ -18,6 +18,7 @@ from unittest import mock
 
 from test_shell_guard import (
     ASK,
+    CONFIG_DIRECTORY_VARIABLE,
     CREATE_TYPE,
     FOREIGN_LINES_EXIT,
     HEAD_COMMIT_MESSAGE,
@@ -46,6 +47,9 @@ DATA_HOME_VARIABLE = "XDG_DATA_HOME"
 HOME_VARIABLE = "HOME"
 BROKEN_GIT_LINK = "gitdir: /nonexistent/worktrees/old-project\n"
 TRASH_FILE = "deleted.txt"
+UNKNOWN_KIND = "unknown"
+GIT_DIRECTORY_VARIABLE = "GIT_DIR"
+WORK_TREE_VARIABLE = "GIT_WORK_TREE"
 SCRATCH_FILE = "scratch.txt"
 CAPTURE_FILE = "capture.bin"
 CAPTURE_COMMAND = "python3 make-capture.py"
@@ -391,6 +395,123 @@ class PendingFileTest(unittest.TestCase):
 
         self.assertEqual((0, ""), (finished.returncode, finished.stderr))
         self.assertEqual([LOG_FILE], [entry["path"] for entry in read_record(self.fixture)])
+
+
+class RecordedRootTest(unittest.TestCase):
+    """A repository the session wrote stays a snapshot root only while its folder holds its own Git entry: a folder
+    whose Git folder alone was removed failed on every later command, or, inside another repository, was snapshotted
+    as that repository under its own name (2026-12-23)."""
+
+    fixture: SessionWritesFixture
+
+    def setUp(self) -> None:
+        self.fixture = SessionWritesFixture()
+        self.fixture.create()
+        self.addCleanup(self.fixture.close)
+
+    def test_folder_whose_git_folder_was_removed_is_left_out(self) -> None:
+        alone = self.make_folder(self.fixture.root / "alone")
+        inside = self.make_folder(self.fixture.create_side_repository("outer") / "inner")
+
+        for folder in (alone, inside):
+            with self.subTest(folder=folder.name):
+                self.assertNotIn(str(folder), self.find_roots_after_recording(folder))
+
+    def test_repositories_stay_covered(self) -> None:
+        """A repository named through a link, and ones whose Git entry is a broken link or a link file that leads
+        nowhere, stay covered, so a damaged repository still records its calls as unknown writes."""
+        side = self.fixture.create_side_repository("side")
+        linked = self.fixture.root / "linked-side"
+        broken_file = self.make_folder(self.fixture.root / "broken-file")
+        broken_link = self.make_folder(self.fixture.root / "broken-link")
+
+        linked.symlink_to(side)
+        (broken_file / ".git").write_text(BROKEN_GIT_LINK)
+        (broken_link / ".git").symlink_to(self.fixture.root / "missing-git-folder")
+        for folder in (side, linked, broken_file, broken_link):
+            with self.subTest(folder=folder.name):
+                self.assertIn(str(folder), self.find_roots_after_recording(folder))
+
+    @unittest.skipIf(os.name == "nt" or os.geteuid() == 0, "root reads any folder, and Windows ignores the mode")
+    def test_git_entry_that_cannot_be_examined_stays_covered(self) -> None:
+        folder = self.make_folder(self.fixture.root / "closed")
+
+        folder.chmod(0)
+        self.addCleanup(folder.chmod, 0o700)
+        self.assertIn(str(folder), self.find_roots_after_recording(folder))
+
+    def test_git_location_variables_keep_it_covered(self) -> None:
+        folder = self.make_folder(self.fixture.root / "placed")
+        locations = {
+            GIT_DIRECTORY_VARIABLE: self.fixture.repository / ".git",
+            WORK_TREE_VARIABLE: self.fixture.repository,
+        }
+
+        for variable, location in locations.items():
+            with self.subTest(variable=variable), mock.patch.dict(os.environ, {variable: str(location)}):
+                self.assertIn(str(folder), self.find_roots_after_recording(folder))
+
+    def test_next_command_leaves_no_failure_line(self) -> None:
+        folder = self.make_folder(self.fixture.root / "alone")
+
+        write_unknown_entry(self.fixture, folder)
+        self.fixture.write(OWN_SESSION, LOG_FILE, OWN_LINE)
+        self.assertEqual(1, [entry["root"] for entry in read_record(self.fixture)].count(str(folder)))
+
+    def test_removing_a_nested_git_folder_does_not_snapshot_the_repository_around_it(self) -> None:
+        """The call's after snapshot is of a folder that is no repository any more, so the call is an unknown write
+        there rather than a copy of the repository around it, which no snapshot of the call covers, under the nested
+        folder's name."""
+        outer = self.fixture.create_side_repository("outer")
+        nested = outer / "nested"
+        command = {"command": f"cd {nested} && rm -rf .git"}
+
+        nested.mkdir()
+        subprocess.run(["git", "init", "-q", str(nested)], env=self.fixture.environment(None), check=True)
+        (nested / NOTE_FILE).write_text("nested\n")
+        (outer / SCRATCH_FILE).write_text(SCRATCH_TEXT)
+        objects = list_object_files(outer)
+
+        self.fixture.run_record_hook(OWN_SESSION, PRE_TOOL_USE, "call-nested", command)
+        shutil.rmtree(nested / ".git")
+        self.fixture.run_record_hook(OWN_SESSION, POST_TOOL_USE, "call-nested", command, {})
+        nested_entries = [entry for entry in read_record(self.fixture) if entry["root"] == str(nested)]
+
+        self.assertEqual(objects, list_object_files(outer))
+        self.assertEqual([(UNKNOWN_KIND, None)], [(entry.get("kind"), entry["path"]) for entry in nested_entries])
+
+    def find_roots_after_recording(self, folder: Path) -> list[str]:
+        """The roots of a later command run in the fixture's repository, once the record names the folder."""
+        write_unknown_entry(self.fixture, folder)
+        with mock.patch.dict(os.environ, {CONFIG_DIRECTORY_VARIABLE: str(self.fixture.config_directory)}):
+            roots: list[str] = session_writes.find_command_roots(
+                OWN_SESSION, f"python3 write.py {LOG_FILE}", str(self.fixture.repository)
+            )
+
+        return roots
+
+    def make_folder(self, folder: Path) -> Path:
+        folder.mkdir(parents=True)
+        (folder / NOTE_FILE).write_text("kept\n")
+        return folder
+
+
+def write_unknown_entry(fixture: SessionWritesFixture, root: Path) -> None:
+    """A record line naming the root, as an earlier call of this session wrote it."""
+    entry = {
+        "kind": UNKNOWN_KIND,
+        "root": str(root),
+        "path": None,
+        "start": 1.0,
+        "end": 2.0,
+        "tool": "Bash",
+        "record_format": RECORD_FORMAT,
+    }
+    record = fixture.config_directory / RECORD_DIRECTORY_NAME / f"{OWN_SESSION}.jsonl"
+
+    record.parent.mkdir(parents=True, exist_ok=True)
+    with record.open("a") as file:
+        file.write(json.dumps(entry) + "\n")
 
 
 def read_record(fixture: SessionWritesFixture) -> list[dict[str, Any]]:
