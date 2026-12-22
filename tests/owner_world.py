@@ -234,6 +234,13 @@ TRANSCRIPT_FOLDER = Path("projects") / "world"
 UNKNOWN_ID_START = "0f0f0f0f"
 
 
+def brief_entry(first_line: str) -> str:
+    """A transcript line holding a brief whose first line is this one, or a brief without a starter line."""
+    text = f"{first_line}\nbrief" if first_line else "brief"
+
+    return json.dumps({"type": "user", "message": {"role": "user", "content": text}}) + "\n"
+
+
 def write_transcript(config_directory: Path, session_id: str, text: str = "") -> None:
     """A transcript holding `text`, empty by default, as Claude Code keeps one for each conversation on this computer."""
     path = config_directory / TRANSCRIPT_FOLDER / f"{session_id}.jsonl"
@@ -377,11 +384,11 @@ class OwnerWorld:
         (self.root / STOPPED_ORCA_FILE_NAME).touch()
 
     def write_brief(self, session: Session, starter: Session) -> None:
-        """A transcript whose first prompt is a brief that names the session that started this one."""
-        text = f"{STARTER_LINE.format(session=starter.cli)}\nbrief"
-        entry = {"type": "user", "message": {"role": "user", "content": text}}
-
-        write_transcript(self.config_directory, session.cli, json.dumps(entry) + "\n")
+        """A transcript whose first prompt is a brief that names the session that started this one, and, for a session
+        the desktop app keeps, a record that puts it under that one, since an app record that puts it under none says
+        it leads on its own."""
+        write_transcript(self.config_directory, session.cli, brief_entry(STARTER_LINE.format(session=starter.cli)))
+        self.write_app_record(session, spawnedFrom={"sessionId": starter.app or starter.cli})
 
     def write_transcript(self, session_id: str) -> None:
         write_transcript(self.config_directory, session_id)

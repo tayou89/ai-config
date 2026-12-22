@@ -36,8 +36,10 @@ from owner_world import (
     OWNER,
     PASS,
     POST_TOOL_USE,
+    RECORDS_PATH,
     SESSION_START,
     SESSION_WRITES_COMMAND,
+    STARTER_LINE,
     TERMINAL,
     THIRD,
     TRANSCRIPT_FOLDER,
@@ -45,6 +47,7 @@ from owner_world import (
     WORKING_PROGRAM,
     OwnerWorld,
     Session,
+    brief_entry,
     ended_process_start,
     make_twin_session_id,
     shows_shell_handles,
@@ -104,6 +107,8 @@ ROLE_RULES = f"# Rules\n\n## Role sessions\n\n- `{ROLE_TITLE}`: a role the user 
 ORCA_NOTICE = "You have 1 orchestration message. Run `orca orchestration check --terminal {handle}`."
 GRANDCHILD_WAIT_SECONDS = 10
 GRANDCHILD_POLL_SECONDS = 0.05
+# Longer than the 256 KiB session_lineage reads of a transcript's head, so the first prompt cannot be read.
+PAST_HEAD_READ_LENGTH = 300_000
 
 
 def write_result_line(transcript: Path, call_id: str, decision: dict[str, str]) -> None:
@@ -643,6 +648,225 @@ class OwnerGuardTest(unittest.TestCase):
                 with working_process(WORKING_PROGRAM, self.world.original, child_terminal) as child:
                     self.world.write_running_session(OWNER.cli, "idle", child.pid)
                     self.assertEqual(self.world.bash(OTHER, command, self.world.root), ASK)
+
+    def write_chain(self, *sessions: str) -> None:
+        """Briefs in which each session names the next one as its starter, the last one at the top with a brief that
+        names none, as a master's role tab starts task tabs. A session below the top that the desktop app keeps a
+        record of is under the session its brief names there, and one between has closed, so the app has archived it."""
+        known = {session.cli: session for session in (OWNER, OTHER, THIRD, FOURTH)}
+        app_ids = {session.cli: session.app for session in known.values()}
+
+        for session, starter in zip(sessions, sessions[1:]):
+            write_transcript(self.world.config_directory, session, brief_entry(STARTER_LINE.format(session=starter)))
+        write_transcript(self.world.config_directory, sessions[-1], brief_entry(""))
+        for index, (name, starter) in enumerate(zip(sessions, sessions[1:])):
+            if name in known:
+                parent = {"sessionId": app_ids.get(starter, starter)}
+
+                self.world.write_app_record(known[name], spawnedFrom=parent, isArchived=index > 0)
+
+    def close_finished_tab(self, caller: Session) -> str:
+        """Close a tab whose Claude Code, the owner's conversation, has finished its turn with only its helpers left."""
+        handle = self.terminal("child")
+
+        self.world.show_terminals([terminal_row(handle, self.world.original, agent="claude")])
+        with started_working_process(claude_with([SLEEP_GUARD_HELPER]), self.world.original, handle) as child:
+            self.world.write_running_session(OWNER.cli, "idle", child.pid)
+            return self.world.bash(caller, f"orca terminal close --terminal {handle}", self.world.root)
+
+    def test_the_top_session_closes_a_finished_tab_below_a_closed_tab_it_started(self) -> None:
+        """The session at the top of a chain, such as a project master, closes a finished task tab that a tab it started
+        opened, two or three levels down, once the tabs between have closed (master's reading of the user's words,
+        2026-12-22 01:39: "그리고 또갈래의 경우 마스터가 상위 세션인대 닫아도 되는거 안니가?"), also one started in a
+        terminal, which the desktop app keeps no record of; a session outside
+        the chain still asks, and so does one below the top: a terminal session whose brief names a starter, an app
+        session under another one, also when resumed outside the app, and one whose brief cannot be read."""
+        resumed_app = Session(None, FOURTH.cli, "")
+        owner_record = self.world.home / RECORDS_PATH / "group" / "folder" / f"{OWNER.app}.json"
+        long_prompt = {"type": "user", "message": {"role": "user", "content": "x" * PAST_HEAD_READ_LENGTH}}
+        unreadable = json.dumps(long_prompt) + "\n"
+
+        for chain in [(OWNER.cli, OTHER.cli, TERMINAL.cli), (OWNER.cli, OTHER.cli, THIRD.cli, TERMINAL.cli)]:
+            with self.subTest(depth=len(chain) - 1):
+                self.write_chain(*chain)
+                self.assertEqual(self.close_finished_tab(TERMINAL), PASS)
+                self.assertEqual(self.close_finished_tab(FOURTH), ASK)
+        owner_record.unlink()
+        self.assertEqual(self.close_finished_tab(TERMINAL), PASS)
+        self.write_chain(OWNER.cli, OTHER.cli, TERMINAL.cli, FOURTH.cli)
+        self.assertEqual(self.close_finished_tab(TERMINAL), ASK)
+        self.write_chain(OWNER.cli, OTHER.cli, FOURTH.cli)
+        self.world.write_app_record(FOURTH)
+        self.assertEqual(self.close_finished_tab(FOURTH), PASS)
+        self.assertEqual(self.close_finished_tab(resumed_app), PASS)
+        self.world.write_app_record(FOURTH, spawnedFrom={"sessionId": THIRD.app})
+        self.assertEqual(self.close_finished_tab(FOURTH), ASK)
+        self.assertEqual(self.close_finished_tab(resumed_app), ASK)
+        self.write_chain(OWNER.cli, OTHER.cli, TERMINAL.cli)
+        for first in ("{not json\n", unreadable):
+            with self.subTest(first=first[:10]):
+                write_transcript(self.world.config_directory, TERMINAL.cli, first + brief_entry(""))
+                self.assertEqual(self.close_finished_tab(TERMINAL), ASK)
+
+    def test_a_tab_below_a_session_that_still_runs_is_asked_about(self) -> None:
+        """A session between that is still open, between turns or not, closes its own tab (user words, 2026-12-22 01:39:
+        "아니면 그 연 상위 새션이 직접 닫도록 하면되잖아"): one with a running-session file, one that keeps no such file
+        but whose conversation a process resumes, an app session the app has not archived, and one whose state or
+        record cannot be read; at depth three one open session is enough."""
+        resumed = [sys.executable, "-c", "import time; time.sleep(300)", "--resume", OTHER.cli]
+        record = self.world.home / RECORDS_PATH / "group" / "folder" / f"{OTHER.app}.json"
+
+        self.write_chain(OWNER.cli, OTHER.cli, TERMINAL.cli)
+        for status in ("idle", "busy", "ready"):
+            with self.subTest(status=status):
+                self.world.write_running_session(OTHER.cli, status)
+                self.assertEqual(self.close_finished_tab(TERMINAL), ASK)
+        broken = self.world.write_running_session(OTHER.cli, "idle")
+        broken.write_text("{not json", encoding=ENCODING)
+        self.assertEqual(self.close_finished_tab(TERMINAL), ASK)
+        broken.unlink()
+        with working_process(resumed, self.world.original):
+            self.assertEqual(self.close_finished_tab(TERMINAL), ASK)
+        self.assertEqual(self.close_finished_tab(TERMINAL), PASS)
+        self.world.write_app_record(OTHER, spawnedFrom={"sessionId": TERMINAL.cli})
+        self.assertEqual(self.close_finished_tab(TERMINAL), ASK)
+        self.world.archive(OTHER)
+        record.chmod(0)
+        self.addCleanup(record.chmod, 0o600)
+        self.assertEqual(self.close_finished_tab(TERMINAL), ASK)
+        record.chmod(0o600)
+        self.write_chain(OWNER.cli, OTHER.cli, THIRD.cli, TERMINAL.cli)
+        self.assertEqual(self.close_finished_tab(TERMINAL), PASS)
+        self.world.write_running_session(THIRD.cli, "idle")
+        self.assertEqual(self.close_finished_tab(TERMINAL), ASK)
+
+    def test_each_closing_condition_holds_below_the_top_sessions_tabs(self) -> None:
+        """The conditions the user approved for a tab the caller started hold the same two and three levels down: the
+        user's words, typed during a turn included, while another program's notice or a teammate's message is not, a
+        waiting message, a role tab, an unknown state, a program other than a shell above Claude, an
+        unregistered server, a registered server's name run through the shell tool, and a program left in the
+        background ask, and a tab in the middle of a turn is refused."""
+        handle = self.terminal("child")
+        command = f"orca terminal close --terminal {handle}"
+        queued_notice = {**make_typed_entry(ORCA_NOTICE.format(handle=handle)), "promptSource": "queued"}
+        row = terminal_row(handle, self.world.original, agent="claude")
+        stand_in = claude_with([SLEEP_GUARD_HELPER])
+        runner = [sys.executable, "-c", RUNNER_STAND_IN, json.dumps(stand_in)]
+        unregistered = claude_with([SLEEP_GUARD_HELPER, UNREGISTERED_SERVER_HELPER])
+        shell_server = claude_with([*CLAUDE_HELPERS, SHELL_TOOL_SERVER])
+
+        register_plugin_servers(self.world.config_directory, self.world.root / "plugin")
+        for chain in [(OWNER.cli, OTHER.cli, TERMINAL.cli), (OWNER.cli, OTHER.cli, THIRD.cli, TERMINAL.cli)]:
+            with self.subTest(depth=len(chain) - 1):
+                self.world.show_terminals([row])
+                self.write_chain(*chain)
+                with started_working_process(stand_in, self.world.original, handle) as child:
+                    self.world.write_running_session(OWNER.cli, "idle", child.pid)
+                    append_entry(self.world.config_directory, OWNER.cli, queued_notice)
+                    append_entry(self.world.config_directory, OWNER.cli, make_teammate_entry())
+                    self.assertEqual(self.world.bash(TERMINAL, command, self.world.root), PASS)
+                    append_entry(self.world.config_directory, OWNER.cli, make_queued_entry("응 그렇게 해줘"))
+                    self.assertEqual(self.world.bash(TERMINAL, command, self.world.root), ASK)
+                    self.write_chain(*chain)
+                    self.world.leave_unread_message(handle)
+                    self.assertEqual(self.world.bash(TERMINAL, command, self.world.root), ASK)
+                    self.world.leave_unread_message("term_other")
+                    for status, expected in (("busy", DENY), ("waiting", DENY), ("shell", DENY), ("ready", ASK)):
+                        self.world.write_running_session(OWNER.cli, status, child.pid)
+                        self.assertEqual(self.world.bash(TERMINAL, command, self.world.root), expected)
+                    self.world.write_running_session(OWNER.cli, "idle", child.pid)
+                    (self.world.original / "AGENTS.md").write_text(ROLE_RULES, encoding=ENCODING)
+                    self.world.show_terminals([{**row, "title": ROLE_TITLE}])
+                    self.assertEqual(self.world.bash(TERMINAL, command, self.world.root), ASK)
+                    (self.world.original / "AGENTS.md").unlink()
+                    self.world.show_terminals([row])
+                for program in (runner, unregistered, shell_server):
+                    with started_working_process(program, self.world.original, handle) as outer:
+                        below = wait_for_grandchild(outer.pid) if program is not unregistered else outer.pid
+
+                        self.world.write_running_session(OWNER.cli, "idle", below if program is runner else outer.pid)
+                        self.assertEqual(self.world.bash(TERMINAL, command, self.world.root), ASK)
+                with working_process(BACKGROUND_PROGRAM, self.world.original, handle) as child:
+                    self.world.write_running_session(OWNER.cli, "idle", child.pid)
+                    self.assertEqual(self.world.bash(TERMINAL, command, self.world.root), ASK)
+
+    def test_a_chain_that_breaks_loops_runs_long_or_passes_another_master_is_asked_about(self) -> None:
+        """A link whose conversation is gone, names no starter, or is recorded in two folders, a folder of transcripts
+        that cannot be searched, a loop, a tab named as its own starter, a session that leads on its own by its brief or
+        by a desktop-app record, the tab itself included, such as another project's master or a session detached from
+        its starter in the app, a session the app puts under a session other than the one its brief names, also one
+        level down, and more than six sessions between leave the tab asked about; an id in other letter
+        case is the same session."""
+        between = [f"cli-between-{number}" for number in range(7)]
+        top_level = brief_entry(TOP_LEVEL_LINE.format(session=TERMINAL.cli))
+        copy_folder = self.world.config_directory / "projects" / "aaa"
+        closed_folder = self.world.config_directory / "projects" / "zzz"
+        upper_starter = brief_entry(STARTER_LINE.format(session=TERMINAL.cli.upper()))
+        detached = {"spawnedFrom": {"sessionId": TERMINAL.cli}, "lineageDetached": True}
+
+        self.write_chain(OWNER.cli, OTHER.cli, TERMINAL.cli)
+        (self.world.config_directory / TRANSCRIPT_FOLDER / f"{OTHER.cli}.jsonl").unlink()
+        self.assertEqual(self.close_finished_tab(TERMINAL), ASK)
+        write_transcript(self.world.config_directory, OTHER.cli, brief_entry(""))
+        self.assertEqual(self.close_finished_tab(TERMINAL), ASK)
+        self.write_chain(OWNER.cli, OTHER.cli, THIRD.cli, OTHER.cli)
+        self.assertEqual(self.close_finished_tab(TERMINAL), ASK)
+        self.write_chain(OWNER.cli, OWNER.cli)
+        self.assertEqual(self.close_finished_tab(OWNER), ASK)
+        self.write_chain(OWNER.cli, OTHER.cli, THIRD.cli, TERMINAL.cli)
+        write_transcript(self.world.config_directory, THIRD.cli, top_level)
+        self.assertEqual(self.close_finished_tab(TERMINAL), ASK)
+        self.write_chain(OWNER.cli, OTHER.cli, TERMINAL.cli)
+        self.world.write_app_record(OTHER, **detached, isArchived=True)
+        self.assertEqual(self.close_finished_tab(TERMINAL), ASK)
+        self.write_chain(OWNER.cli, OTHER.cli, TERMINAL.cli)
+        self.world.write_app_record(OTHER, spawnedFrom={"sessionId": THIRD.app}, isArchived=True)
+        self.assertEqual(self.close_finished_tab(TERMINAL), ASK)
+        self.write_chain(OWNER.cli, OTHER.cli)
+        self.world.write_app_record(OWNER, spawnedFrom={"sessionId": THIRD.app})
+        self.assertEqual(self.close_finished_tab(OTHER), ASK)
+        self.write_chain(OWNER.cli, OTHER.cli, TERMINAL.cli)
+        self.world.write_app_record(OWNER, spawnedFrom={"sessionId": OTHER.app}, lineageDetached=True)
+        self.assertEqual(self.close_finished_tab(TERMINAL), ASK)
+        self.assertEqual(self.close_finished_tab(OTHER), ASK)
+        self.write_chain(OWNER.cli, OTHER.cli, TERMINAL.cli)
+        closed_folder.mkdir(parents=True)
+        closed_folder.chmod(0)
+        self.addCleanup(closed_folder.chmod, 0o700)
+        self.assertEqual(self.close_finished_tab(TERMINAL), ASK)
+        closed_folder.chmod(0o700)
+        self.write_chain(OWNER.cli, OTHER.cli, TERMINAL.cli)
+        copy_folder.mkdir(parents=True)
+        (copy_folder / f"{OTHER.cli}.jsonl").write_text(brief_entry(""), encoding=ENCODING)
+        self.assertEqual(self.close_finished_tab(TERMINAL), ASK)
+        (copy_folder / f"{OTHER.cli}.jsonl").unlink()
+        self.write_chain(OWNER.cli, OTHER.cli, TERMINAL.cli)
+        write_transcript(self.world.config_directory, OTHER.cli, upper_starter)
+        self.assertEqual(self.close_finished_tab(TERMINAL), PASS)
+        self.write_chain(OWNER.cli, *between[:6], TERMINAL.cli)
+        self.assertEqual(self.close_finished_tab(TERMINAL), PASS)
+        self.write_chain(OWNER.cli, *between, TERMINAL.cli)
+        self.assertEqual(self.close_finished_tab(TERMINAL), ASK)
+
+    def test_a_link_that_cannot_be_read_never_weakens_a_refusal(self) -> None:
+        """A close of two tabs, one in the middle of a turn and one below a session whose state cannot be read, is
+        refused, rather than asked about as a whole (review, 2026-12-22)."""
+        busy = self.terminal("busy")
+        below = self.terminal("below")
+        stand_in = claude_with([SLEEP_GUARD_HELPER])
+        rows = [terminal_row(handle, self.world.original, agent="claude") for handle in (busy, below)]
+        command = f"orca terminal close --worktree 'path:{self.world.original}' --all"
+
+        self.world.show_terminals(rows)
+        self.write_chain(OTHER.cli, THIRD.cli, TERMINAL.cli)
+        with (
+            started_working_process(stand_in, self.world.original, busy) as first,
+            started_working_process(stand_in, self.world.original, below) as second,
+        ):
+            self.world.write_running_session(OWNER.cli, "busy", first.pid)
+            self.world.write_running_session(OTHER.cli, "idle", second.pid)
+            self.world.write_running_session(THIRD.cli, "idle").write_text("{not json", encoding=ENCODING)
+            self.assertEqual(self.world.bash(TERMINAL, command, self.world.root), DENY)
 
     def test_a_finished_child_the_user_wrote_in_or_with_mail_waiting_or_in_a_role_tab_is_asked_about(self) -> None:
         """The user approved closing a finished task tab without a question only when the user never wrote in it, no
