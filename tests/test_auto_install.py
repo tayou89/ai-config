@@ -723,7 +723,7 @@ class LoginPathTest(unittest.TestCase):
 
         def run(arguments, **options):
             seen.update(arguments=arguments, environment=options["env"])
-            return subprocess.CompletedProcess(arguments, 0, "/usr/bin:/bin", "")
+            return subprocess.CompletedProcess(arguments, 0, f"\n{auto_install.LOGIN_PATH_MARKER}/usr/bin:/bin\n", "")
 
         with (
             mock.patch.dict(os.environ, {"ZDOTDIR": "/tmp/elsewhere"}),
@@ -733,6 +733,25 @@ class LoginPathTest(unittest.TestCase):
         self.assertEqual(seen["arguments"][0], "/bin/zsh")
         self.assertEqual(set(seen["environment"]), {"HOME", "SHELL", "USER", "LOGNAME", "PATH"})
         self.assertEqual(seen["environment"]["HOME"], str(self._home))
+
+    @unittest.skipUnless(Path("/bin/sh").exists(), "runs the login command in /bin/sh")
+    def test_text_the_login_files_print_around_the_path_is_left_out(self):
+        shell = self._home / "shell"
+
+        shell.write_text('#!/bin/sh\nprintf "Welcome"\n/bin/sh -c "$3"\necho "logged out"\n', encoding="utf-8")
+        shell.chmod(0o755)
+        search_path = auto_install.read_login_path(make_account(self._home, str(shell)))
+
+        self.assertEqual(search_path, auto_install.LOGIN_START_PATH)
+
+    @unittest.skipUnless(Path("/bin/sh").exists(), "starts /bin/sh as the login shell")
+    def test_a_login_shell_that_prints_no_marked_path_fails(self):
+        shell = self._home / "shell"
+
+        shell.write_text('#!/bin/sh\necho "/usr/bin:/bin"\n', encoding="utf-8")
+        shell.chmod(0o755)
+        with self.assertRaises(auto_install.JobError):
+            auto_install.read_login_path(make_account(self._home, str(shell)))
 
 
 class HiddenProcessTest(unittest.TestCase):

@@ -19,7 +19,7 @@ The review and comment commands leave out reviewer and commenter names.
 
 Exit codes:
     0  printed the result
-    1  ego-browser failed or returned no result
+    1  ego-browser failed, or research.py found no result in its output (a fault to report, not to work around)
     2  the site asks for a human check; stop and do not solve it
 """
 
@@ -35,7 +35,6 @@ import urllib.parse
 from dataclasses import dataclass
 from pathlib import Path
 
-
 EXTRACTOR_DIR = Path(__file__).resolve().parent / "extractors"
 TASK_SPACE_PREFIX = "research-access"
 SESSION_ID_VARIABLE = "CLAUDE_CODE_SESSION_ID"
@@ -44,6 +43,15 @@ SESSION_TAG_LENGTH = 8
 CALL_TAG_BYTES = 3
 NAVIGATION_TIMEOUT_MS = 30000
 NOTICE_PREFIX = "[ego-browser:"
+# ego-browser writes lines of its own beside the script's output, such as "[572 "<space>" closed]" after finish()
+# (seen with ego lite 0.6.5 from 2026-12-16), so the result is the line carrying this mark, wherever it stands.
+RESULT_MARKER = "[research-result] "
+OUTPUT_TAIL_CHARS = 800
+MISSING_RESULT_MESSAGE = (
+    "ego-browser ended normally, but research.py found no single marked result line in its output. "
+    "This is a fault in research.py, not in the browser or the site: report it to the shared configuration's master "
+    "instead of working around it."
+)
 DEFAULT_LIMIT = 5
 DEFAULT_MAX_CHARS = 6000
 EXIT_TOOL_FAILURE = 1
@@ -57,7 +65,7 @@ try {{
   await page.goto({url}, {{ timeout: {timeout} }});
   await page.waitForTimeout({wait});
   const result = await page.evaluate(extract, {options});
-  console.log(JSON.stringify(result));
+  console.log({marker} + JSON.stringify(result));
 }} finally {{
   await task.finish({{ keep: [] }});
 }}
@@ -108,6 +116,7 @@ def make_script(command_name: str, target: str, options: dict[str, int]) -> str:
 
     return SCRIPT_TEMPLATE.format(
         space=json.dumps(make_space_name()),
+        marker=json.dumps(RESULT_MARKER),
         extractor=extractor,
         url=json.dumps(make_url(command_name, target)),
         timeout=NAVIGATION_TIMEOUT_MS,
@@ -117,10 +126,14 @@ def make_script(command_name: str, target: str, options: dict[str, int]) -> str:
 
 
 def parse_result(lines: list[str]) -> object | None:
-    content = [line for line in lines if line.strip() and not line.startswith(NOTICE_PREFIX)]
+    """The one marked line's JSON, or None when there is none or more than one: the browser script prints one, so
+    several mean something else printed the mark, and no line is trusted then."""
+    marked = [line.removeprefix(RESULT_MARKER) for line in lines if line.startswith(RESULT_MARKER)]
 
-    if content:
-        return json.loads(content[-1])
+    if len(marked) == 1:
+        result: object = json.loads(marked[0])
+
+        return result
     else:
         return None
 
@@ -131,8 +144,11 @@ def run(command_name: str, target: str, options: dict[str, int]) -> int:
         input=make_script(command_name, target, options),
         capture_output=True,
         text=True,
+        check=False,
     )
-    lines = (completed.stdout + "\n" + completed.stderr).splitlines()
+    # ego-browser prints console.log on stderr, so both streams are read. Lines are split at "\n" alone: JSON.stringify
+    # escapes it but keeps U+2028, U+2029 and U+0085, at which str.splitlines() would also break the result line.
+    lines = (completed.stdout + "\n" + completed.stderr).split("\n")
     notices = [line for line in lines if line.startswith(NOTICE_PREFIX)]
 
     for notice in notices:
@@ -141,8 +157,12 @@ def run(command_name: str, target: str, options: dict[str, int]) -> int:
         result = parse_result(lines)
     except json.JSONDecodeError:
         result = None
-    if completed.returncode != 0 or result is None:
-        print("\n".join(lines).strip()[-800:], file=sys.stderr)
+    if completed.returncode != 0:
+        print_output_tail(lines)
+        return EXIT_TOOL_FAILURE
+    elif result is None:
+        print(MISSING_RESULT_MESSAGE, file=sys.stderr)
+        print_output_tail(lines)
         return EXIT_TOOL_FAILURE
     elif isinstance(result, dict) and result.get("humanCheck"):
         print("The site asks for a human check. Stop here and do not solve it.", file=sys.stderr)
@@ -150,6 +170,10 @@ def run(command_name: str, target: str, options: dict[str, int]) -> int:
     else:
         print(json.dumps(result, ensure_ascii=False, indent=1))
         return 0
+
+
+def print_output_tail(lines: list[str]) -> None:
+    print("\n".join(lines).strip()[-OUTPUT_TAIL_CHARS:], file=sys.stderr)
 
 
 def main() -> int:
