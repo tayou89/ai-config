@@ -70,7 +70,9 @@ RECORD_TOOL_USE = "call-remask"
 # 2026-12-23)
 HISTORY_WRITE_COUNT = 40
 HISTORY_COMMIT_EVERY = 4
-HISTORY_SECONDS = 10.0
+# The judgment and listing take 1.3 seconds on Python 3.9 on the Mac they were measured on, and the pull-request check's
+# runner took 2.8 times as long as that Mac (2026-12-23)
+HISTORY_SECONDS = 6.0
 # A commit in the same second as the write that follows it reads as made after the write, since commit times count
 # whole seconds; the seed commit is dated well before
 EARLIER_COMMIT_DATE = "2026-01-01T00:00:00+0000"

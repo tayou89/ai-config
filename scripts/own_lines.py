@@ -208,10 +208,20 @@ def build_own_content(base: str, history: FileHistory) -> OwnCommitContent:
 
 
 def _find_base_versions(base: list[str], versions: list[list[_LineRecord]]) -> list[list[_LineRecord]]:
-    """The recorded versions with the text of base, oldest first, or the version before the first write if none."""
-    matching = [version for version in versions if [record.text for record in version] == base]
+    """The recorded versions with the text of base, oldest first, or the version before the first write if none.
 
-    return matching or versions[:1]
+    A version that holds the same records as an earlier one reads the same
+    way, so it is left out: each commit point adds what it committed by
+    every reading of its parent, and without this a history committing
+    every few writes read the same versions again and again (2026-12-23:
+    11 readings of one version after 10 commits).
+    """
+    distinct: dict[tuple[int, ...], list[_LineRecord]] = {}
+
+    for version in versions:
+        if _is_version_text(version, base):
+            distinct.setdefault(tuple(map(id, version)), version)
+    return list(distinct.values()) or versions[:1]
 
 
 def _find_hidden_removals(weave: list[_LineRecord], linked: set[int]) -> list[ContestedLine]:
@@ -650,6 +660,7 @@ def _render_records(
     Every line base kept keeps base text; a base line that is no record
     stays, with None, ahead of the new own lines next to it.
     """
+    own_positions = [index for index, record in enumerate(weave) if _is_live_own(record)]
     rendered: list[tuple[str, _LineRecord | None]] = []
     cursor = 0
 
@@ -659,16 +670,26 @@ def _render_records(
         if link is None:
             rendered.append((line, None))
         else:
-            rendered.extend((record.text, record) for record in _list_new_own_records(weave[cursor:link]))
+            rendered.extend(_list_new_own_records(weave, own_positions, cursor, link))
             if weave[link].deleted_by != LineOrigin.OWN:
                 rendered.append((line, weave[link]))
             cursor = link + 1
-    rendered.extend((record.text, record) for record in _list_new_own_records(weave[cursor:]))
+    rendered.extend(_list_new_own_records(weave, own_positions, cursor, len(weave)))
     return rendered
 
 
-def _list_new_own_records(records: list[_LineRecord]) -> list[_LineRecord]:
-    return [record for record in records if _is_live_own(record)]
+def _list_new_own_records(
+    weave: list[_LineRecord],
+    own_positions: list[int],
+    start: int,
+    end: int,
+) -> list[tuple[str, _LineRecord | None]]:
+    """The live own records from start up to end, found among own_positions rather than by reading every record
+    between them, since a render asks once per base line (2026-12-23: 2.9 million reads for 40 writes)."""
+    first = bisect.bisect_left(own_positions, start)
+    last = bisect.bisect_left(own_positions, end)
+
+    return [(weave[index].text, weave[index]) for index in own_positions[first:last]]
 
 
 def _find_entangled(weave: list[_LineRecord], committed: set[int], unsure: set[int]) -> list[str]:
