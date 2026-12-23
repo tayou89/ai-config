@@ -9,7 +9,7 @@ sessions' commands at the same moment, which stopped the check's records in the 
 2026-12-07). The vault hook writes the run's start and end entries; this runner adds entries for what the hook cannot
 see: a run held off before it started, a run that ended with an error or without an end entry, work it could not bring
 in, push, or remove, and a run cut off before it finished. Work not yet in the checkout stays in the worktree under
-the lock until the vault's main session settles it and runs "vault-weekly.py finish".
+the lock until second-brain master settles it and runs "vault-weekly.py finish".
 
 It ran as a bash script under a systemd timer on the Linux laptop until 2026-12-17 and keeps that script's behavior,
 with three changes the Mac needs (plan-new-mac-schedules.md v2): a kernel lock tells a run still going from one cut off,

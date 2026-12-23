@@ -9,7 +9,6 @@ This repository makes the user's rules and automatic checks apply the same way i
 ## Role sessions
 
 - `ai-config master`: the project master. It gives each stage of work in both fields to a subagent, settles decisions between the fields with the user, and keeps the table of open sessions and what waits on the user.
-- `설정 관리 마스터`: this master's title until its tab is renamed to `ai-config master` (decision 2026-12-23); remove this line once `orca terminal list` shows the new title.
 
 The role sessions for the AI and Git fields are no longer listed, since they take no new work (decision 2026-12-20). The master uses this repository's original checkout as its folder, changing no file there, since the session hooks look for this list in the rules of the session's own repository; its subagents make the changes in their own worktrees.
 
