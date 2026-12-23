@@ -21,7 +21,12 @@ the names this conversation used that the user never wrote as clues, and a
 closing message that asks a decision in a turn with neither that search nor a
 box or dialog is continued once with the search's result and the notice. The
 continued reply follows the one already shown, so the notice before asking is
-the main path and the continuation the fallback. Telling a question and its
+the main path and the continuation the fallback. Both quote the user's last
+inputs, masked before they are cut, and say that a choice those words already
+make goes ahead with its undo unless an ask test still holds, since on
+2026-12-23 a session asked twice about a choice the user had just made in a
+hedged sentence, and a continuation that offered only restating the question
+kept it asked. Telling a question and its
 names apart is in `plain_words.py`, which reads plain text so other tools'
 hooks can use it.
 """
@@ -39,6 +44,7 @@ import plain_words
 import question_log
 import tool_calls
 from hook_failure import FailurePolicy, run_hook
+from secret_prose import MASKED_ANSWER, asks_for_secret
 
 FAILURE_POLICY = FailurePolicy.notice("plain-words-hook")
 _PRE_TOOL_USE = "PreToolUse"
@@ -82,9 +88,20 @@ _USER_TYPE = "user"
 _ASSISTANT_TYPE = "assistant"
 _RECENT_MESSAGES = 5
 _ITEM_SENTENCE = "Each item the user decides reads on its own when it says what the thing is in words about their work, why it is asked now (the request it came from), and what a yes and a no change"
-_SEARCH_NOTICE = f"{_NOTICE_PREFIX} A question to the user usually follows this search. {_ITEM_SENTENCE}; names this conversation used that the user never wrote: {{names}}."
-_CLOSING_REASON = f"{_NOTICE_PREFIX} This closing message asks the user to decide, in a turn that ran no past-answers search and showed no next-step box or question dialog. Past answers that share its words:\n{{answers}}\n{_ITEM_SENTENCE}; names this conversation used that the user never wrote: {{names}}. A short follow-up can restate only the question in everyday words, or say in one line that it stands as written ({_RULE_NAME})."
+_SETTLED_RULE = '`decisions-and-collaboration` "Handling decision status"'
+_SETTLED_CASE = 'a choice that the user\'s own statements or a confirmed past answer for the same target and conditions already make, even against an earlier decision of theirs, unless test (1), (2), or (3) of `collaboration-core` "Tools and permissions" holds for a step, it changes those tests, or it departs from a recorded goal those words do not explicitly change'
+_RECENT_INPUTS = 3
+_INPUT_QUOTE_LIMIT = 200
+_SEARCH_NOTICE = f"{_NOTICE_PREFIX} The user's last inputs, oldest first: {{inputs}}. A question to the user may follow this search; none is needed for {_SETTLED_CASE}, which goes ahead with its undo reported ({_SETTLED_RULE}). {_ITEM_SENTENCE}; names this conversation used that the user never wrote: {{names}}."
+_CLOSING_REASON = f"{_NOTICE_PREFIX} This closing message asks the user to decide, in a turn that ran no past-answers search and showed no next-step box or question dialog. Past answers that share its words:\n{{answers}}\nThe user's last inputs, oldest first: {{inputs}}.\n{_ITEM_SENTENCE}; names this conversation used that the user never wrote: {{names}}. A short follow-up can restate only the question in everyday words, say in one line that it stands as written, or, for {_SETTLED_CASE}, withdraw the question and go ahead in this turn, reporting its undo ({_RULE_NAME}; {_SETTLED_RULE})."
 _NO_NAMES = "none found"
+_NO_INPUTS = "none typed in this session"
+_UNKNOWN_TIME = "time unknown"
+_UTC_SUFFIX = "Z"
+_DATE_END = 10
+_MINUTE_START = 11
+_MINUTE_END = 16
+_CUT_MARK = "…"
 _NO_ANSWERS = "- none found"
 _DECISION_NOTICE = f"{_NOTICE_PREFIX} The closing message comes next and asks the user to decide. Describe each choice by what it does, in words the user has used or everyday ones: a developer word (main, branch, pull request, hook), a label from a brief or another session's message, and a name coined earlier in this conversation, Korean renamings included, each need a plain sentence in its place ({_RULE_NAME})."
 
@@ -93,7 +110,9 @@ _DECISION_NOTICE = f"{_NOTICE_PREFIX} The closing message comes next and asks th
 class _Conversation:
     entry_count: int = 0
     user_texts: list[str] = field(default_factory=list)
+    user_quotes: list[str] = field(default_factory=list)
     assistant_texts: list[str] = field(default_factory=list)
+    last_question: str = ""
     turn_calls: list[tuple[str, dict[str, Any]]] = field(default_factory=list)
 
     def is_checked_before_asking(self) -> bool:
@@ -126,22 +145,48 @@ def _make_output(hook_input: dict[str, Any]) -> dict[str, Any] | None:
 def _make_search_notice(conversation: _Conversation) -> dict[str, Any]:
     recent = [question_log.mask_secrets(text) for text in conversation.assistant_texts[-_RECENT_MESSAGES:]]
     names = plain_words.list_unshared_names(recent, conversation.user_texts, _MAXIMUM_LISTED)
-    notice = _SEARCH_NOTICE.format(names=", ".join(names) or _NO_NAMES)
+    notice = _SEARCH_NOTICE.format(inputs=_join_recent_inputs(conversation), names=", ".join(names) or _NO_NAMES)
 
     return {
         _HOOK_OUTPUT_KEY: {_HOOK_EVENT_KEY: _POST_TOOL_USE, _ADDITIONAL_CONTEXT_KEY: question_log.mask_secrets(notice)}
     }
 
 
+def _join_recent_inputs(conversation: _Conversation) -> str:
+    return "; ".join(conversation.user_quotes[-_RECENT_INPUTS:]) or _NO_INPUTS
+
+
+def _quote_user_input(text: str, timestamp: str, last_question: str) -> str:
+    """Masks before cutting, since a cut can split a secret from the label that lets the masker find it."""
+    masked = MASKED_ANSWER if asks_for_secret(last_question) else question_log.mask_secrets(text)
+    words = " ".join(masked.split())
+    mark = _CUT_MARK if len(words) > _INPUT_QUOTE_LIMIT else ""
+
+    return f'{_format_time(timestamp)} "{mark}{words[-_INPUT_QUOTE_LIMIT:]}"'
+
+
+def _format_time(timestamp: str) -> str:
+    zone = " UTC" if timestamp.endswith(_UTC_SUFFIX) else ""
+
+    if len(timestamp) >= _MINUTE_END:
+        return f"{timestamp[:_DATE_END]} {timestamp[_MINUTE_START:_MINUTE_END]}{zone}"
+    else:
+        return _UNKNOWN_TIME
+
+
 def _make_closing_decision(message: str, transcript: str) -> dict[str, Any] | None:
     conversation = _read_conversation(transcript) if plain_words.asks_decision(message) else _Conversation()
 
     if conversation.entry_count and not conversation.is_checked_before_asking():
-        question = question_log.mask_secrets(message[-plain_words.CLOSING_TAIL_LIMIT :])
+        question = question_log.mask_secrets(message)[-plain_words.CLOSING_TAIL_LIMIT :]
         search = question_log.find_matches(question, question_log.CONTEXT_MINIMUM_SCORE, question_log.CONTEXT_LIMIT)
         answers = question_log.format_matches(search.matches, search.failures, question_log.CONTEXT_TEXT_LIMIT)
         names = plain_words.list_unshared_names([question], conversation.user_texts, _MAXIMUM_LISTED)
-        reason = _CLOSING_REASON.format(answers=answers or _NO_ANSWERS, names=", ".join(names) or _NO_NAMES)
+        reason = _CLOSING_REASON.format(
+            answers=answers or _NO_ANSWERS,
+            inputs=_join_recent_inputs(conversation),
+            names=", ".join(names) or _NO_NAMES,
+        )
 
         return {"decision": "block", "reason": question_log.mask_secrets(reason)}
     else:
@@ -193,7 +238,10 @@ def _add_entry(conversation: _Conversation, entry: dict[str, Any]) -> None:
     if is_main_chain and opens_turn:
         conversation.turn_calls = []
         if question_log.is_human_text(text):
+            quote = _quote_user_input(text, _to_text(entry.get("timestamp")), conversation.last_question)
+
             conversation.user_texts.append(text)
+            conversation.user_quotes.append(quote)
     elif is_main_chain and entry.get(_TYPE_KEY) == _ASSISTANT_TYPE:
         _add_assistant_blocks(conversation, blocks)
 
@@ -204,8 +252,11 @@ def _add_assistant_blocks(conversation: _Conversation, blocks: list[dict[str, An
 
         if block.get(_TYPE_KEY) == _TEXT_KEY:
             conversation.assistant_texts.append(_to_text(block.get(_TEXT_KEY)))
+            conversation.last_question = conversation.assistant_texts[-1][-plain_words.CLOSING_TAIL_LIMIT :]
         elif block.get(_TYPE_KEY) == "tool_use":
             conversation.turn_calls.append((_to_text(block.get("name")), _to_input(tool_input)))
+            if _to_text(block.get("name")) in _QUESTION_TOOLS:
+                conversation.last_question = _read_box_question(_to_input(tool_input))
 
 
 def _join_texts(blocks: list[dict[str, Any]]) -> str:
@@ -277,6 +328,12 @@ def _read_box_fields(tool_name: str, tool_input: dict[str, Any]) -> list[str]:
             for option in question.get("options") or []:
                 fields.extend([_to_text(option.get(_LABEL_FIELD)), _to_text(option.get("description"))])
         return fields
+
+
+def _read_box_question(tool_input: dict[str, Any]) -> str:
+    questions = [_to_text(question.get("question")) for question in tool_input.get("questions") or []]
+
+    return "\n".join([_to_text(tool_input.get(_ASK_FIELD)), *questions]).strip()
 
 
 def _asks_decision(tool_name: str, tool_input: dict[str, Any]) -> bool:

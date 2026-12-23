@@ -31,6 +31,7 @@ _EXPORT_COMMAND = "export"
 _REMASK_COMMAND = "remask"
 _FIND_MINIMUM_SCORE = 2
 _EXIT_INCOMPLETE = 3
+_READING_NOTE = "a reading holds only what the answer leaves open; a matter the answer settles, the target's or another, gets its own add and is not asked again"
 
 
 def main(arguments: list[str]) -> int:
@@ -53,7 +54,7 @@ def main(arguments: list[str]) -> int:
             parsed.reading,
         )
 
-        return _report_added(failure)
+        return _report_added(failure, bool(parsed.reading.strip()))
 
 
 def _export() -> int:
@@ -83,12 +84,15 @@ def _remask(files: list[str], apply: bool) -> int:
     return _EXIT_INCOMPLETE if any(result.note for result in results) else 0
 
 
-def _report_added(failure: str | None) -> int:
-    """The decision is kept either way, so the exit stays 0 and a caller never adds it twice by retrying."""
+def _report_added(failure: str | None, has_reading: bool) -> int:
+    """The decision is kept either way, so the exit stays 0 and a caller never adds it twice by retrying. A reading
+    gets a note because on 2026-12-23 one turned the user's hedged choice into a question to ask again."""
     if failure is None:
         print("recorded")
     else:
         print(f"recorded here, but the notes copy failed ({failure}); run past-answers.py export once it is fixed")
+    if has_reading:
+        print(_READING_NOTE)
     return 0
 
 

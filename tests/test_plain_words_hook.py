@@ -47,6 +47,10 @@ def _tool_use(name: str, tool_input: dict[str, Any]) -> dict[str, Any]:
     return {"type": "tool_use", "id": "toolu_1", "name": name, "input": tool_input}
 
 
+def _listed_names(notice: str) -> str:
+    return notice.split("never wrote: ", 1)[1].split(". ", 1)[0]
+
+
 class PlainWordsHookTest(unittest.TestCase):
     def setUp(self) -> None:
         self._home = tempfile.TemporaryDirectory()
@@ -152,13 +156,116 @@ class PlainWordsHookTest(unittest.TestCase):
         self.assertIn("가려 읽기 도구", context)
         self.assertIn("비밀 읽기 장치", context)
 
+    def test_notices_quote_the_users_last_inputs_and_the_settled_route(self) -> None:
+        lean = "응 목표 문장 넓혀줘 그리고 취업용과 대학원용은 별도로 만드는게 나을것 같기도 하고"
+        transcript = self._write_transcript(
+            [
+                _user("첫 요청"),
+                _user("이력서 정리해 줘"),
+                _user(lean),
+                _user("<task-notification>끝남</task-notification>"),
+                _user("Stop hook feedback: 이어서 써 주세요"),
+                _user("이름은 영어로 해 줘"),
+                _assistant("확인했습니다.", [_tool_use("Bash", {"command": "git status"})]),
+            ]
+        )
+        search = self._run_post({"command": "python3 scripts/past-answers.py find 이력서"}, transcript)
+        context = search[HOOK_OUTPUT_KEY]["additionalContext"]
+        reason = self._run_stop(FAILED_CLOSING, transcript)["reason"]
+        quotes = f'time unknown "이력서 정리해 줘"; time unknown "{lean}"; time unknown "이름은 영어로 해 줘"'
+
+        for text in (context, reason):
+            self.assertIn(f"The user's last inputs, oldest first: {quotes}", text)
+            self.assertNotIn("첫 요청", text)
+            self.assertNotIn("task-notification", text)
+            self.assertNotIn("Stop hook feedback", text)
+            self.assertIn("a confirmed past answer for the same target and conditions", text)
+            self.assertIn("even against an earlier decision of theirs, unless test (1), (2), or (3) of", text)
+            self.assertIn("it changes those tests", text)
+            self.assertIn("departs from a recorded goal those words do not explicitly change", text)
+        self.assertIn("none is needed for a choice", context)
+        self.assertIn("restate only the question in everyday words", reason)
+        self.assertIn("stands as written", reason)
+        self.assertIn("withdraw the question and go ahead in this turn, reporting its undo", reason)
+
+    def test_input_quotes_carry_their_time(self) -> None:
+        entry = {**_user("따로 만드는 게 나을 것 같기도"), "timestamp": "2026-12-23T09:37:23.123Z"}
+        transcript = self._write_transcript([entry])
+        search = self._run_post({"command": "python3 scripts/past-answers.py find 이력서"}, transcript)
+
+        self.assertIn(
+            '2026-12-23 09:37 UTC "따로 만드는 게 나을 것 같기도"', search[HOOK_OUTPUT_KEY]["additionalContext"]
+        )
+
+    def test_input_time_without_utc_mark_has_no_zone(self) -> None:
+        entry = {**_user("따로 만드는 게 나을 것 같기도"), "timestamp": "2026-12-23T18:37:23+09:00"}
+        transcript = self._write_transcript([entry])
+        search = self._run_post({"command": "python3 scripts/past-answers.py find 이력서"}, transcript)
+
+        self.assertIn('2026-12-23 18:37 "따로 만드는 게 나을 것 같기도"', search[HOOK_OUTPUT_KEY]["additionalContext"])
+
+    def test_long_inputs_keep_their_end(self) -> None:
+        text = "이력서를 조금 더 다듬어 주세요. " * 30 + "따로 만드는 게 나을 것 같기도"
+        transcript = self._write_transcript([_user(text)])
+        search = self._run_post({"command": "python3 scripts/past-answers.py find 이력서"}, transcript)
+        context = search[HOOK_OUTPUT_KEY]["additionalContext"]
+
+        self.assertIn('"…', context)
+        self.assertIn('따로 만드는 게 나을 것 같기도"', context)
+        self.assertNotIn(text.strip(), context)
+
+    def test_inputs_are_masked_before_they_are_cut(self) -> None:
+        secret = "hunter2abc"
+        tail = f"{secret}로 바꿨어요 "
+        text = "앞의 말 " * 40 + "비밀번호를 " + tail + "가" * (200 - len(tail))
+        transcript = self._write_transcript([_user(text)])
+        search = self._run_post({"command": "python3 scripts/past-answers.py find 비밀번호"}, transcript)
+
+        self.assertNotIn(secret, search[HOOK_OUTPUT_KEY]["additionalContext"])
+
+    def test_answer_to_a_secret_question_is_masked_whole(self) -> None:
+        transcript = self._write_transcript([_assistant("새 비밀번호를 알려 주세요."), _user("hunter2abc")])
+        search = self._run_post({"command": "python3 scripts/past-answers.py find 비밀번호"}, transcript)
+        context = search[HOOK_OUTPUT_KEY]["additionalContext"]
+
+        self.assertNotIn("hunter2abc", context)
+        self.assertIn("[masked: answer to a question about a secret]", context)
+
+    def test_answer_to_a_secret_asked_in_a_box_is_masked_whole(self) -> None:
+        box = _tool_use(WRAP_UP_TOOL, {"recap": "설정을 바꿨습니다.", "ask": "새 비밀번호를 알려 주세요."})
+        transcript = self._write_transcript([_assistant("", [box]), _user("hunter2abc")])
+        search = self._run_post({"command": "python3 scripts/past-answers.py find 비밀번호"}, transcript)
+        context = search[HOOK_OUTPUT_KEY]["additionalContext"]
+
+        self.assertNotIn("hunter2abc", context)
+        self.assertIn("[masked: answer to a question about a secret]", context)
+
+    def test_secret_words_early_in_a_long_message_leave_the_answer_quoted(self) -> None:
+        message = (
+            "어제는 비밀번호를 알려 주세요라고 적었습니다. "
+            + "진행 상황을 정리했습니다. " * 120
+            + "다음 단계로 갈까요?"
+        )
+        transcript = self._write_transcript([_assistant(message), _user("따로 만드는 게 나을 것 같기도")])
+        search = self._run_post({"command": "python3 scripts/past-answers.py find 이력서"}, transcript)
+
+        self.assertIn('"따로 만드는 게 나을 것 같기도"', search[HOOK_OUTPUT_KEY]["additionalContext"])
+
+    def test_inputs_say_none_without_user_words(self) -> None:
+        transcript = self._write_transcript([_assistant("시작합니다.", [_tool_use("Bash", {"command": "git status"})])])
+        search = self._run_post({"command": "python3 scripts/past-answers.py find 이력서"}, transcript)
+        reason = self._run_stop(FAILED_CLOSING, transcript)["reason"]
+
+        for text in (search[HOOK_OUTPUT_KEY]["additionalContext"], reason):
+            self.assertIn("The user's last inputs, oldest first: none typed in this session", text)
+
     def test_names_the_user_wrote_are_not_listed(self) -> None:
         transcript = self._write_transcript(
             [_user("가려 읽기 도구로 바꿔 줘"), _assistant("가려 읽기 도구를 고쳤습니다.")]
         )
         output = self._run_post({"command": "python3 scripts/past-answers.py find 도구"}, transcript)
 
-        self.assertNotIn("가려 읽기 도구", output[HOOK_OUTPUT_KEY]["additionalContext"])
+        self.assertNotIn("가려 읽기 도구", _listed_names(output[HOOK_OUTPUT_KEY]["additionalContext"]))
 
     def test_other_commands_get_no_notice(self) -> None:
         transcript = self._write_transcript([_user("상태 알려 줘")])
@@ -270,7 +377,7 @@ class PlainWordsHookTest(unittest.TestCase):
     def test_pasted_text_counts_as_the_users_words(self) -> None:
         transcript = self._write_transcript([_user("<pasted_content id=1>비밀 읽기 장치를 고쳐</pasted_content>")])
 
-        self.assertNotIn("비밀 읽기 장치", self._run_stop(FAILED_CLOSING, transcript)["reason"])
+        self.assertNotIn("비밀 읽기 장치", _listed_names(self._run_stop(FAILED_CLOSING, transcript)["reason"]))
 
     def test_program_notice_opens_a_turn_but_is_not_the_users_words(self) -> None:
         searched = _assistant("", [_tool_use("Bash", {"command": "python3 scripts/past-answers.py find 규칙"})])
