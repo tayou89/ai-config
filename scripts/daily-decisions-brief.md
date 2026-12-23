@@ -62,10 +62,10 @@ Write `~/.claude/daily-decisions/runs/<run name>.mail.json` with the Write tool,
 
 ## 7. Tell each master
 
-Read `masters.json` in the report folder: a list of entries with `project` (the notes folder), `master` (the master tab's title), `environment` (the saved Orca environment of the computer its tab runs on, or null for this computer), `notes_root` (the notes root's absolute path on that computer), and `whole_note` (true for the master told about the whole note). For each project in the note with an entry, find the tab whose title is exactly the master's in `orca terminal list --json`, adding `--environment <environment>` for another computer. When no tab or more than one has that title, send nothing to it and write "전달 못 함: <master> (탭 <count>개)". Otherwise send one message, giving the body on standard input so no file is left behind:
+Run `python3 ~/.claude/scripts/daily-decisions.py masters`. It reads `masters.json` in the report folder and prints one entry per master with `project` (the notes folder), `master` (the master tab's title), `environment` (the saved Orca environment of the computer its tab runs on, or null for this computer), `notes_root` (the notes root's absolute path on that computer), `whole_note` (true for the master told about the whole note), and the tab it found: `handle` and `tab_title`, or, when it found none, `miss` with `tab_count` and `error`. It finds the tab by the master's title, and while a master's title is changing also by the earlier titles its entry keeps, so do not look tabs up yourself. When it exits 2, the master list could not be read: send no message, and write "전달 못 함: 마스터 목록을 읽지 못함 (<its message's last words>)" in the appendix and the index row. For each project in the note with an entry, send nothing to a master whose `handle` is null and write "전달 못 함: <master> (탭 <tab_count>개)" for `miss` `no_tab` or `several_tabs`, or "전달 못 함: <master> (Orca 탭 목록을 읽지 못함)" for `listing_failed`, with `error` in the appendix. Otherwise send one message to that handle, giving the body on standard input so no file is left behind:
 
 ```
-orca orchestration send [--on <environment>] --to <terminal handle> --type status --subject "아침 결정 보고 <note date>" --body-file - <<'BODY'
+orca orchestration send [--on <environment>] --to <handle> --type status --subject "아침 결정 보고 <note date>" --body-file - <<'BODY'
 <body>
 BODY
 ```

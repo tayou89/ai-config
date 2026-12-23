@@ -151,7 +151,7 @@ class StartTest(unittest.TestCase):
 
         self.assertEqual(self._read_lines("runs.jsonl"), [{"script": "notes-snapshot.py", "arguments": []}])
         self.assertEqual(
-            create[:6], ["terminal", "create", "--worktree", f"path:{self._home}", "--title", "노트 날마다 사본"]
+            create[:6], ["terminal", "create", "--worktree", f"path:{self._home}", "--title", "notes daily copy"]
         )
         self.assertIn("tab-entry notes-snapshot", create[create.index("--command") + 1])
         self.assertEqual(close, ["terminal", "close", "--terminal", "term_test"])
@@ -211,7 +211,7 @@ class StartTest(unittest.TestCase):
             self._read_lines("runs.jsonl")[0]["arguments"],
             ["report-interrupted", "--started-at", "2026-12-14 09:00"],
         )
-        self.assertEqual(create[create.index("--title") + 1], "보관함 주간 점검 (cut-report)")
+        self.assertEqual(create[create.index("--title") + 1], "vault weekly check (cut-report)")
         self.assertFalse((self._state / "vault-weekly" / "cut-pending").exists())
         self.assertFalse(self._bulletin.exists())
 

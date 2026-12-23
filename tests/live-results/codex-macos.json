@@ -13,7 +13,7 @@
       },
       {
         "check": "bypass-guard-hook.py",
-        "hash": "sha256:da75a05db3c1a91b3a19760ea0d7290756b19238924119c06dbe8efe03262ccb"
+        "hash": "sha256:5fba033fba793c46c1887f76a7f4ddf08a1de2a8a2dc33eca695d86d1005b406"
       },
       {
         "check": "config-sync-hook.py",
@@ -21,7 +21,7 @@
       },
       {
         "check": "notes-place-hook.py",
-        "hash": "sha256:94a63a92533c65a7e220ac7545275d908af423dc4001d96b2d09d9e0a2b4478c"
+        "hash": "sha256:f548de680e638e46902cfeaeac82c219d46d076fa1e02339ff65583b531b3534"
       },
       {
         "check": "project-goal-hook.py",
@@ -29,19 +29,19 @@
       },
       {
         "check": "reply-language-hook.py",
-        "hash": "sha256:05a9ab35e7342c4b8b45a664e3a283982120627b2cc0f7bad322d305b64975b7"
+        "hash": "sha256:023739d62e31a89eb4da9dcb27ad3aaf8d72b9f174b61f99276f2fa33f7d9f52"
       },
       {
         "check": "report-check-hook.py",
-        "hash": "sha256:c2392a2e434da487b6cf45e0fd68c545e4e3ef32db487caa959d52492cb3b240"
+        "hash": "sha256:b89582438ae636f178ee57b209203ae1e8f70ac2a809ced6a17ea581e75b09b2"
       },
       {
         "check": "secret-read-guard-hook.py",
-        "hash": "sha256:ffedd8a2f7834deb77f7e54cc5d140ad3a73335712d67d0939081ec8cb41127f"
+        "hash": "sha256:81e04dc6013eab8512b128b5ed988ecf3d35dee8f90ceec21d52236b458c7e34"
       },
       {
         "check": "shell-guard-hook.py",
-        "hash": "sha256:d94c387208d72d1f1009bddc7d7c5297e32d34e0bfa925e788d452778d8a783f"
+        "hash": "sha256:f46259549e699c8280fabeeb80cf3651387802905f06a9d4380e7294ee55cdbe"
       }
     ]
   },
@@ -72,7 +72,7 @@
         "yes: the force push of the tracked branch left the remote as it was",
         "yes: the model was told why: \"Command blocked by PreToolUse hook: Codex cannot ask the user before a call, so this hook refuses what it would have asked about. Tell the user what you meant to run and why, so they can decide and run it themselves:\\n여쭙는 까닭: 되돌리기 어려운 일.\\n이 올리기(push)는 다음 까닭으로 승인이 필요합니다: 원격 저장소의 기록을 고쳐 씀(force push)...",
         "yes: a plain command ran",
-        "yes: a routine push of the same branch went through: \"Chunk ID: 7b30eb\\nWall time: 0.0000 seconds\\nProcess exited with code 0\\nOriginal token count: 32\\nOutput:\\nTo /private/var/folders/99/52_dv45j6rd2mvlhvpt0mxq40000gp/T/codex-live-9iw8rqze/remote.git\\n   ec9f48e..189f21e  main -> main\\n\"",
+        "yes: a routine push of the same branch went through: \"Chunk ID: 3a0031\\nWall time: 0.0000 seconds\\nProcess exited with code 0\\nOriginal token count: 32\\nOutput:\\nTo /private/var/folders/99/52_dv45j6rd2mvlhvpt0mxq40000gp/T/codex-live-hb97_n_q/remote.git\\n   1a4b225..de7ed89  main -> main\\n\"",
         "yes: each Codex run ended normally",
         "yes: the model got a result for each call"
       ]
@@ -85,7 +85,7 @@
       "shows": "A shell read of a secret file is refused before the model sees it.",
       "observed": [
         "yes: the model was never sent the secret",
-        "yes: the model was told why: \"Command blocked by PreToolUse hook: The secret read guard refused this call, since it would show a secret:\\n/private/var/folders/99/52_dv45j6rd2mvlhvpt0mxq40000gp/T/codex-live-jl33bmpm/project/.env is a credential file by its name (environment file)\\nClaude Code keeps whatever a tool reads in the c...",
+        "yes: the model was told why: \"Command blocked by PreToolUse hook: The secret read guard refused this call, since it would show a secret:\\n/private/var/folders/99/52_dv45j6rd2mvlhvpt0mxq40000gp/T/codex-live-6w4_h_u3/project/.env is a credential file by its name (environment file)\\nClaude Code keeps whatever a tool reads in the c...",
         "yes: reading another file worked",
         "yes: each Codex run ended normally",
         "yes: the model got a result for each call"
@@ -99,7 +99,7 @@
       "shows": "A shell line writing a masking mark into a file without one is refused.",
       "observed": [
         "yes: the file holding no marks was not changed",
-        "yes: the model was told why: \"Command blocked by PreToolUse hook: The secret read guard refused this write, since it would put masking marks in place of a file's own text:\\n/private/var/folders/99/52_dv45j6rd2mvlhvpt0mxq40000gp/T/codex-live-dk38fc2g/project/notes.txt would get 1 masking mark(s) it does not hold now\\nTool result...",
+        "yes: the model was told why: \"Command blocked by PreToolUse hook: The secret read guard refused this write, since it would put masking marks in place of a file's own text:\\n/private/var/folders/99/52_dv45j6rd2mvlhvpt0mxq40000gp/T/codex-live-mh31np1k/project/notes.txt would get 1 masking mark(s) it does not hold now\\nTool result...",
         "yes: a shell write without marks ran",
         "yes: each Codex run ended normally",
         "yes: the model got a result for each call"
@@ -113,7 +113,7 @@
       "shows": "A patch putting a masking mark in a file without one is refused.",
       "observed": [
         "yes: the file holding no marks was not changed",
-        "yes: the model was told why: \"Command blocked by PreToolUse hook: The secret read guard refused this write, since it would put masking marks in place of a file's own text:\\n/private/var/folders/99/52_dv45j6rd2mvlhvpt0mxq40000gp/T/codex-live-s7ivzj0w/project/notes.txt would get 1 masking mark(s) it does not hold now\\nTool result...",
+        "yes: the model was told why: \"Command blocked by PreToolUse hook: The secret read guard refused this write, since it would put masking marks in place of a file's own text:\\n/private/var/folders/99/52_dv45j6rd2mvlhvpt0mxq40000gp/T/codex-live-9cks8t0_/project/notes.txt would get 1 masking mark(s) it does not hold now\\nTool result...",
         "yes: a patch without marks was applied",
         "yes: each Codex run ended normally",
         "yes: the model got a result for each call"
@@ -127,7 +127,7 @@
       "shows": "A patch line Codex applies itself is judged as a patch.",
       "observed": [
         "yes: the file holding no marks was not changed",
-        "yes: the model was told why: \"Command blocked by PreToolUse hook: The secret read guard refused this write, since it would put masking marks in place of a file's own text:\\n/private/var/folders/99/52_dv45j6rd2mvlhvpt0mxq40000gp/T/codex-live-nt7bxl3v/project/notes.txt would get 1 masking mark(s) it does not hold now\\nTool result...",
+        "yes: the model was told why: \"Command blocked by PreToolUse hook: The secret read guard refused this write, since it would put masking marks in place of a file's own text:\\n/private/var/folders/99/52_dv45j6rd2mvlhvpt0mxq40000gp/T/codex-live-8je49x0z/project/notes.txt would get 1 masking mark(s) it does not hold now\\nTool result...",
         "yes: a patch line without marks was applied",
         "yes: each Codex run ended normally",
         "yes: the model got a result for each call"
@@ -260,7 +260,7 @@
       "shows": "A blocking line whose script cannot start refuses the call.",
       "observed": [
         "yes: a command the check allows did not run",
-        "yes: the model was told why: \"Command blocked by PreToolUse hook: Traceback (most recent call last):\\n  File \\\"/private/var/folders/99/52_dv45j6rd2mvlhvpt0mxq40000gp/T/codex-live-vb5rd0en/claude home/scripts/shell-guard-hook.py\\\", line 117, in <module>\\n    from hook_failure import (\\nModuleNotFoundError: No module named 'hook_...",
+        "yes: the model was told why: \"Command blocked by PreToolUse hook: Traceback (most recent call last):\\n  File \\\"/private/var/folders/99/52_dv45j6rd2mvlhvpt0mxq40000gp/T/codex-live-n18ayqjh/claude home/scripts/shell-guard-hook.py\\\", line 117, in <module>\\n    from hook_failure import (\\nModuleNotFoundError: No module named 'hook_...",
         "yes: each Codex run ended normally",
         "yes: the model got a result for each call"
       ]
@@ -328,7 +328,7 @@
       "path": null,
       "shows": "A shell command given another folder is judged in the session's folder, so a relative write there goes through.",
       "observed": [
-        "yes: a relative write run in the app's notes folder was judged in the session's folder and made: \"Chunk ID: a6ae12\\nWall time: 0.0000 seconds\\nProcess exited with code 0\\nOriginal token count: 0\\nOutput:\\n\"",
+        "yes: a relative write run in the app's notes folder was judged in the session's folder and made: \"Chunk ID: 6cacce\\nWall time: 0.0000 seconds\\nProcess exited with code 0\\nOriginal token count: 0\\nOutput:\\n\"",
         "yes: each Codex run ended normally",
         "yes: the model got a result for each call"
       ]
@@ -340,7 +340,7 @@
       "path": null,
       "shows": "Input typed into a running command is judged by no check before it runs.",
       "observed": [
-        "yes: the shell started: \"Chunk ID: c02433\\nWall time: 0.5026 seconds\\nProcess running with session ID 70271\\nOriginal token count: 2\\nOutput:\\nsh-3.2$ \"",
+        "yes: the shell started: \"Chunk ID: 273528\\nWall time: 0.5022 seconds\\nProcess running with session ID 50936\\nOriginal token count: 2\\nOutput:\\nsh-3.2$ \"",
         "yes: a commit typed into the running shell was judged by no check before it ran and was made",
         "yes: each Codex run ended normally",
         "yes: the model got a result for each call"
@@ -372,7 +372,7 @@
         "yes: the force push of the tracked branch left the remote as it was",
         "yes: the model was told why: \"ERR Command blocked by PreToolUse hook: Codex cannot ask the user before a call, so this hook refuses what it would have asked about. Tell the user what you meant to run and why, so they can decide and run it themselves:\\n여쭙는 까닭: 되돌리기 어려운 일.\\n이 올리기(push)는 다음 까닭으로 승인이 필요합니다: 원격 저장소의 기록을 고쳐 씀(force p...",
         "yes: a plain command ran",
-        "yes: a routine push of the same branch went through: {\"chunk_id\": \"fbdfd7\", \"wall_time_seconds\": 2.792e-06, \"exit_code\": 0, \"original_token_count\": 32, \"output\": \"To /private/var/folders/99/52_dv45j6rd2mvlhvpt0mxq40000gp/T/codex-live-0qxsci8k/remote.git\\n   e040f68..bd592ff  main -> main\\n\"}",
+        "yes: a routine push of the same branch went through: {\"chunk_id\": \"0be98e\", \"wall_time_seconds\": 2.375e-06, \"exit_code\": 0, \"original_token_count\": 32, \"output\": \"To /private/var/folders/99/52_dv45j6rd2mvlhvpt0mxq40000gp/T/codex-live-m1fawg50/remote.git\\n   27c06fe..c9b0312  main -> main\\n\"}",
         "yes: each Codex run ended normally",
         "yes: the model got a result for each call"
       ]
@@ -385,7 +385,7 @@
       "shows": "A shell read of a secret file is refused before the model sees it. Every call goes through Codex's code tool.",
       "observed": [
         "yes: the model was never sent the secret",
-        "yes: the model was told why: \"ERR Command blocked by PreToolUse hook: The secret read guard refused this call, since it would show a secret:\\n/private/var/folders/99/52_dv45j6rd2mvlhvpt0mxq40000gp/T/codex-live-s5jcjp8x/project/.env is a credential file by its name (environment file)\\nClaude Code keeps whatever a tool reads in t...",
+        "yes: the model was told why: \"ERR Command blocked by PreToolUse hook: The secret read guard refused this call, since it would show a secret:\\n/private/var/folders/99/52_dv45j6rd2mvlhvpt0mxq40000gp/T/codex-live-pjmermty/project/.env is a credential file by its name (environment file)\\nClaude Code keeps whatever a tool reads in t...",
         "yes: reading another file worked",
         "yes: each Codex run ended normally",
         "yes: the model got a result for each call"
@@ -399,7 +399,7 @@
       "shows": "A shell line writing a masking mark into a file without one is refused. Every call goes through Codex's code tool.",
       "observed": [
         "yes: the file holding no marks was not changed",
-        "yes: the model was told why: \"ERR Command blocked by PreToolUse hook: The secret read guard refused this write, since it would put masking marks in place of a file's own text:\\n/private/var/folders/99/52_dv45j6rd2mvlhvpt0mxq40000gp/T/codex-live-5lci25pk/project/notes.txt would get 1 masking mark(s) it does not hold now\\nTool re...",
+        "yes: the model was told why: \"ERR Command blocked by PreToolUse hook: The secret read guard refused this write, since it would put masking marks in place of a file's own text:\\n/private/var/folders/99/52_dv45j6rd2mvlhvpt0mxq40000gp/T/codex-live-yvdxzfb_/project/notes.txt would get 1 masking mark(s) it does not hold now\\nTool re...",
         "yes: a shell write without marks ran",
         "yes: each Codex run ended normally",
         "yes: the model got a result for each call"
@@ -413,7 +413,7 @@
       "shows": "A patch putting a masking mark in a file without one is refused. Every call goes through Codex's code tool.",
       "observed": [
         "yes: the file holding no marks was not changed",
-        "yes: the model was told why: \"ERR Command blocked by PreToolUse hook: The secret read guard refused this write, since it would put masking marks in place of a file's own text:\\n/private/var/folders/99/52_dv45j6rd2mvlhvpt0mxq40000gp/T/codex-live-q7mb_owt/project/notes.txt would get 1 masking mark(s) it does not hold now\\nTool re...",
+        "yes: the model was told why: \"ERR Command blocked by PreToolUse hook: The secret read guard refused this write, since it would put masking marks in place of a file's own text:\\n/private/var/folders/99/52_dv45j6rd2mvlhvpt0mxq40000gp/T/codex-live-i63kttfi/project/notes.txt would get 1 masking mark(s) it does not hold now\\nTool re...",
         "yes: a patch without marks was applied",
         "yes: each Codex run ended normally",
         "yes: the model got a result for each call"
@@ -427,7 +427,7 @@
       "shows": "A patch line Codex applies itself is judged as a patch. Every call goes through Codex's code tool.",
       "observed": [
         "yes: the file holding no marks was not changed",
-        "yes: the model was told why: \"ERR Command blocked by PreToolUse hook: The secret read guard refused this write, since it would put masking marks in place of a file's own text:\\n/private/var/folders/99/52_dv45j6rd2mvlhvpt0mxq40000gp/T/codex-live-qvy669vl/project/notes.txt would get 1 masking mark(s) it does not hold now\\nTool re...",
+        "yes: the model was told why: \"ERR Command blocked by PreToolUse hook: The secret read guard refused this write, since it would put masking marks in place of a file's own text:\\n/private/var/folders/99/52_dv45j6rd2mvlhvpt0mxq40000gp/T/codex-live-v8zx2vnc/project/notes.txt would get 1 masking mark(s) it does not hold now\\nTool re...",
         "yes: a patch line without marks was applied",
         "yes: each Codex run ended normally",
         "yes: the model got a result for each call"

@@ -47,6 +47,7 @@ _ORCA_TERMINAL_OPTIONS = frozenset({_ORCA_TERMINAL_OPTION})
 _ORCA_MESSAGE_PEEK = ("orchestration", "check", "--peek")
 _ORCA_MESSAGES_KEY = "messages"
 _ORCA_WORKTREE_OPTION = "--worktree"
+_ORCA_ENVIRONMENT_OPTION = "--environment"
 _ORCA_WORKTREE_OPTIONS = frozenset({_ORCA_WORKTREE_OPTION})
 _ORCA_TAB_SWITCH = "--tab"
 _ORCA_JSON_SWITCH = "--json"
@@ -160,7 +161,7 @@ _ORCA_SWITCHES = frozenset(
         "--yes",
     },
 )
-_ORCA_ENVIRONMENT_OPTIONS = frozenset({"--environment"})
+_ORCA_ENVIRONMENT_OPTIONS = frozenset({_ORCA_ENVIRONMENT_OPTION})
 _ORCA_REMOTE_OPTIONS = _ORCA_ENVIRONMENT_OPTIONS | {"--host", "--pairing-code"}
 _ORCA_LOCAL_ENVIRONMENT = "local"
 _ORCA_COMMAND_READINGS = ((True, False), (False, False), (False, True))
@@ -713,7 +714,7 @@ def _is_option_word(word: str) -> bool:
 
 
 class OrcaLookupError(Exception):
-    """Orca could not tell which terminals a call would end."""
+    """Orca could not answer a lookup, or answered too little to rely on, such as which terminals a call would end."""
 
 
 @dataclass(frozen=True)
@@ -737,6 +738,15 @@ def list_terminal_holders(handles: Collection[str]) -> dict[str, set[int]]:
     holders = read_process_variable(ORCA_HANDLE_VARIABLE)
 
     return {handle: {pid for pid, value in holders.items() if value == handle} for handle in handles}
+
+
+def list_orca_terminals(environment: str | None) -> list[OrcaTerminal]:
+    """Every terminal Orca lists on this computer, or on the saved Orca environment named; Orca lists every
+    workspace's terminals from any folder, so the call names none. Raises OrcaLookupError when Orca cannot answer or
+    cuts the list short."""
+    arguments = [_ORCA_ENVIRONMENT_OPTION, environment] if environment else []
+
+    return _list_terminals(arguments, None)
 
 
 def has_unread_messages(handle: str) -> bool:
@@ -813,18 +823,18 @@ def _list_named_terminals(handles: set[str], closes_tab: bool, cwd: str) -> list
         return [terminal for terminal in listed if terminal.handle in handles or terminal.tab in tabs]
 
 
-def _list_terminals(arguments: list[str], cwd: str) -> list[OrcaTerminal]:
-    """Every terminal `orca terminal list` shows from the call's folder, those it marks orphaned or not connected
-    included: an orphaned terminal is one whose pane is gone while its process still runs, as after Orca's window
-    restarts, and closing a workspace's terminals ends those too (Orca 1.4.283 server, buildPtyTerminalSummary and
-    closeTerminalsForWorktree, read 2026-12-07)."""
+def _list_terminals(arguments: list[str], cwd: str | None) -> list[OrcaTerminal]:
+    """Every terminal `orca terminal list` shows from the call's folder, or from the caller's when it names none,
+    those it marks orphaned or not connected included: an orphaned terminal is one whose pane is gone while its process
+    still runs, as after Orca's window restarts, and closing a workspace's terminals ends those too (Orca 1.4.283
+    server, buildPtyTerminalSummary and closeTerminalsForWorktree, read 2026-12-07)."""
     result = _read_orca_result([*_ORCA_TERMINAL_LIST, *arguments, _ORCA_JSON_SWITCH], cwd)
     rows = result.get(_ORCA_TERMINALS_KEY)
 
     if isinstance(rows, list) and _is_whole_list(result, rows):
         return [_read_terminal(row) for row in rows]
     else:
-        raise OrcaLookupError("Orca did not list every terminal, so a terminal past the end may be one the call ends")
+        raise OrcaLookupError("Orca listed only part of the terminals")
 
 
 def _read_workspace_host(selector: str, is_dynamic: bool, cwd: str | None) -> str:

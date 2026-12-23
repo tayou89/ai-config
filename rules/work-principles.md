@@ -16,7 +16,7 @@
 
 ## Language
 
-- Write rules, skills, instruction files, and memory files in English, since Korean takes about 2.4 times the tokens. Write everything the user reads in polite Korean (존댓말), never 반말 (informal speech), unless the user asks for another language: replies, progress lines, plans, reports, and every field a tool shows the user, even when the brief, rules, tool output, or a label before it is English (decision 2026-11-09). Only subagent prompts are English; commit messages are English unless the project's rules choose another language (decision 2026-11-12); quoted code, commands, identifiers, and English rule text under review stay as they are.
+- Write rules, skills, instruction files, and memory files in English, since Korean takes about 2.4 times the tokens. Write everything the user reads in polite Korean (존댓말), never 반말 (informal speech), unless the user asks for another language: replies, progress lines, plans, reports, and every field a tool shows the user, even when the brief, rules, tool output, or a label before it is English (decision 2026-11-09). Only subagent prompts are English; commit messages are English unless the project's rules choose another language (decision 2026-11-12); quoted code, commands, identifiers, names, and English rule text under review stay as is.
 
 ## Proposals and options
 

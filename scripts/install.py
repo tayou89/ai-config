@@ -268,6 +268,7 @@ RUNTIME_SCRIPTS = (
     "auto-install.py",
     "handed_decisions.py",
     "decision_mail.py",
+    "master_tabs.py",
     "daily-decisions.py",
     "daily-decisions-brief.md",
     "decision-mail.gs",

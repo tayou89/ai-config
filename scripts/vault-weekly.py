@@ -95,7 +95,7 @@ _MINUTE_FORMAT = "%Y-%m-%d %H:%M"
 _STAMP_FORMAT = "%Y%m%d%H%M%S"
 _DETAIL_REFERENCE = "자세히: python3 ~/.claude/scripts/scheduled-jobs.py status vault-weekly"
 _TODO_NOTE = (
-    "할 일: 보관함 마스터가 잠금·작업 사본·안 올린 저장을 확인해 마무리하고"
+    "할 일: second-brain master가 잠금·작업 사본·안 올린 저장을 확인해 마무리하고"
     "(python3 ~/.claude/scripts/vault-weekly.py finish) 이번 주 점검을 다시 돌릴 것"
 )
 _RUNNER_NAME = "주간 점검 실행기"

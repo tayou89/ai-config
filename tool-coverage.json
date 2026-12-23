@@ -1708,7 +1708,7 @@
       "id": "reply-language.fields",
       "entry": "reply-language-hook.py",
       "action": "block",
-      "summary": "Refuses app fields the user reads (task list, next-step box, question dialog, caption, session title) in another language.",
+      "summary": "Refuses app fields the user reads (task list, next-step box, question dialog, caption) in another language; session titles are names in English and are not checked.",
       "rows": [
         {
           "environment": "claude-code",
@@ -1719,7 +1719,7 @@
             "tests": [
               "tests/test_reply_language.py::ReplyLanguageHookTest.test_denies_english_task_list_item",
               "tests/test_reply_language.py::ReplyLanguageHookTest.test_denies_english_question_option",
-              "tests/test_reply_language.py::ReplyLanguageHookTest.test_denies_english_caption_and_title"
+              "tests/test_reply_language.py::ReplyLanguageHookTest.test_denies_english_caption_and_passes_titles"
             ]
           }
         },
@@ -1727,7 +1727,7 @@
           "environment": "codex-macos",
           "path": "*",
           "status": "not-applicable",
-          "reason": "The task list, next-step box, question dialog, file caption, and session title tools exist only in the Claude desktop app."
+          "reason": "The task list, next-step box, question dialog, and file caption tools exist only in the Claude desktop app."
         }
       ],
       "restrictions": {
