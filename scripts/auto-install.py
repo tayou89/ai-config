@@ -82,6 +82,10 @@ GIT_LOCK_SUFFIX = ".lock"
 BROKEN_CLONE_SUFFIX = ".broken"
 # The PATH a fresh login starts from, before its shell's profile adds to it, as su --login sets it.
 LOGIN_START_PATH = "/usr/bin:/bin"
+# A login shell runs the account's own startup and logout files, which may print before or after the PATH, even
+# without a closing newline, so the PATH is the one line carrying this mark rather than the last line.
+LOGIN_PATH_MARKER = "ai-config-login-path="
+LOGIN_PATH_COMMAND = f'printf "\\n{LOGIN_PATH_MARKER}%s\\n" "$PATH"'
 SYSTEM_FOLDERS = ("/usr/bin", "/bin", "/usr/sbin", "/sbin")
 LOCAL_BIN = Path(".local") / "bin"
 DEFAULT_SHELL = "/bin/sh"
@@ -1297,7 +1301,7 @@ def read_login_path(account: pwd.struct_passwd) -> str:
 
     try:
         result = subprocess.run(
-            [shell, "-l", "-c", 'printf %s "$PATH"'],
+            [shell, "-l", "-c", LOGIN_PATH_COMMAND],
             env=login_environment,
             capture_output=True,
             text=True,
@@ -1309,10 +1313,14 @@ def read_login_path(account: pwd.struct_passwd) -> str:
         )
     except (OSError, subprocess.TimeoutExpired) as error:
         raise JobError(f"the login shell {shell} could not give its PATH ({error})") from error
-    if result.returncode != 0 or not result.stdout.strip():
-        raise JobError(f"the login shell {shell} gave no PATH (exit code {result.returncode})")
+    marked = [
+        line.removeprefix(LOGIN_PATH_MARKER) for line in result.stdout.split("\n") if line.startswith(LOGIN_PATH_MARKER)
+    ]
+
+    if result.returncode == 0 and len(marked) == 1 and marked[0]:
+        return marked[0]
     else:
-        return result.stdout.strip().splitlines()[-1]
+        raise JobError(f"the login shell {shell} gave no PATH (exit code {result.returncode})")
 
 
 def read_checkout_remote(claude_home: Path) -> str:
