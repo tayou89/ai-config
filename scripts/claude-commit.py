@@ -176,7 +176,7 @@ from folder_owner import (
 from harmless_calls import settle_old_gaps
 from integration_commands import announce_wait, is_ancestor
 from integration_lock import DEFAULT_WAIT_SECONDS, LockTimeoutError, hold_integration_lock
-from own_lines import ContestedLine, OwnCommitContent, build_own_content, list_foreign_lines
+from own_lines import ContestedLine, OwnCommitContent, build_own_content, list_foreign_lines, make_base_content
 from secret_files import STAGED_DIFF_ARGUMENTS, find_added_secret_tokens, get_credential_reason
 from session_commits import add_session_commit, is_session_commit
 from session_writes import (
@@ -1581,7 +1581,7 @@ def describe_foreign_lines(session_id: str, root: str, path: str, expected_head:
     else:
         base = read_base_text(expected_head, path)
         own = read_own_content(session_id, root, path, base)
-        foreign = list_foreign_lines(base, decode_content(staged), own.text if own is not None else base)
+        foreign = list_foreign_lines(base, decode_content(staged), own if own is not None else make_base_content(base))
         entangled = own.entangled if own is not None else ()
         shown = [f"  {line.kind.value} {line.line_number}: {line.text}" for line in foreign[:MAX_SHOWN_FOREIGN_LINES]]
         more = [f"  ... and {len(foreign) - MAX_SHOWN_FOREIGN_LINES} more"] if len(foreign) > MAX_SHOWN_FOREIGN_LINES else []
@@ -1612,7 +1612,7 @@ def make_unrecorded_message(path: str) -> str:
 
 def make_entangled_message(path: str, entangled: Sequence[str]) -> str:
     shown = [f"  ! {line.rstrip()}" for line in entangled[:MAX_SHOWN_FOREIGN_LINES]]
-    header = f"FAIL: in {path}, {len(entangled)} of your changes are tangled with uncommitted lines this session's write record does not show as its own (another session's, a person's, or a command the record did not see): your line changes or splits them, or they changed your replacement, so they cannot be committed apart:"
+    header = f"FAIL: in {path}, {len(entangled)} of your changes are tangled with uncommitted lines this session's write record does not show as its own (another session's, a person's, or a command the record did not see): your line changes or splits them, they changed your replacement, or a write moved or removed one of the same text so the record cannot tell which is yours, so they cannot be committed apart:"
 
     return "\n".join([header, *shown])
 
