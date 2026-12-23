@@ -70,6 +70,7 @@ from own_lines import (
     RecordedWrite,
     build_own_content,
     list_foreign_lines,
+    make_base_content,
 )
 from path_listing import list_matching_paths
 from session_lineage import (
@@ -895,9 +896,10 @@ def list_unproven_lines(session_id: str, root: str, path: str, working_text: str
     """
     base = _read_blob(root, _read_committed_blob(root, _HEAD_REVISION, path))
     history = load_file_history(session_id, root, path, working_text)
-    own = build_own_content(base, history).text if history is not None else base
+    own = build_own_content(base, history) if history is not None else make_base_content(base)
+    foreign = list_foreign_lines(base, working_text, own)
 
-    return [f"{line.kind.value} {line.text}" for line in list_foreign_lines(base, working_text, own)]
+    return [f"{line.kind.value} {line.text}" for line in foreign]
 
 
 def find_repository_paths(cwd: str, paths: Sequence[str]) -> tuple[str, list[str]] | None:
@@ -1129,7 +1131,7 @@ def _describe_file(session_id: str, absolute_path: str) -> str:
         return f"{path}: no writes recorded for this session that tell its lines apart; committing it needs --include-unrecorded {path}, unless it is too large to separate line by line and only this session's writes changed it"
     else:
         own = build_own_content(base, history)
-        foreign = list_foreign_lines(base, history.working_tree, own.text)
+        foreign = list_foreign_lines(base, history.working_tree, own)
         shown = "".join(f"\n  {line.kind.value} {line.line_number}: {line.text}" for line in foreign)
         tangled = "".join(f"\n  ! {line.rstrip()}" for line in own.entangled)
         summary = f"{path}: {len(foreign)} changed lines are not this session's and would be left out{shown}"

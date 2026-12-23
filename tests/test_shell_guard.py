@@ -2963,7 +2963,9 @@ def change_random_lines(
 
 
 def make_random_own_history(generator: random.Random) -> tuple[own_lines.FileHistory, str]:
-    """Own writes only, of lines whose text repeats, with a base from before them or after one (an own commit)."""
+    """Own writes only, of lines whose text repeats, with a base from before them or after one: an own commit, with
+    the commit point the record keeps for it, since a line removed before any commit the record shows may be another
+    session's line the session moved."""
     lines = [generator.choice(RANDOM_REPEATED_TEXTS) for _ in range(RANDOM_BASE_LINES)]
     versions = ["".join(lines)]
 
@@ -2972,8 +2974,12 @@ def make_random_own_history(generator: random.Random) -> tuple[own_lines.FileHis
 
         versions.append("".join(lines))
     writes = tuple(own_lines.RecordedWrite(before, after, False) for before, after in zip(versions, versions[1:]))
+    committed_index = generator.randrange(len(versions))
+    committed = versions[committed_index]
+    points = (own_lines.CommitPoint(committed_index, committed, versions[0], committed),)
+    history = own_lines.FileHistory(versions[0], writes, versions[-1], frozenset(), points if committed_index else ())
 
-    return own_lines.FileHistory(versions[0], writes, versions[-1]), generator.choice(versions)
+    return history, committed
 
 
 def make_random_shared_history(generator: random.Random) -> own_lines.FileHistory:
@@ -3190,6 +3196,20 @@ class OwnLinesTest(unittest.TestCase):
 
                 self.assertEqual((content.text, content.entangled, content.contested), (history.working_tree, (), ()))
 
+    def test_random_histories_of_one_session_without_commit_points_commit_whole_or_ask(self) -> None:
+        """A commit the record shows no point for leaves the lines it removed unsettled, so writing their text again
+        may ask, but never commits anything but the working tree."""
+        generator = random.Random(RANDOM_SEED)
+
+        for trial in range(RANDOM_TRIALS):
+            with self.subTest(trial=trial):
+                history, base = make_random_own_history(generator)
+                unpointed = own_lines.FileHistory(history.first_before, history.own_writes, history.working_tree)
+                content = own_lines.build_own_content(base, unpointed)
+                is_asked = bool(content.entangled or content.contested)
+
+                self.assertTrue(is_asked or content.text == history.working_tree)
+
     def test_random_histories_already_committed_stay_as_they_are(self) -> None:
         """When base is the working tree, nothing is left to commit: the commit is base, or it asks."""
         generator = random.Random(RANDOM_SEED)
@@ -3209,12 +3229,12 @@ class OwnLinesTest(unittest.TestCase):
 
     def test_foreign_lines_of_a_whole_file(self) -> None:
         case = OWN_LINES_CASES[0]
-        own = own_lines.build_own_content(case.base, make_history(case)).text
+        own = own_lines.build_own_content(case.base, make_history(case))
         foreign = own_lines.list_foreign_lines(case.base, case.working_tree, own)
 
         self.assertEqual([line.text for line in foreign if line.text], ["## theirs", "their text"])
         self.assertEqual({line.kind for line in foreign}, {own_lines.ChangeKind.ADDED})
-        self.assertEqual(own_lines.list_foreign_lines(case.base, own, own), [])
+        self.assertEqual(own_lines.list_foreign_lines(case.base, own.text, own), [])
         self.assertEqual(own_lines.list_foreign_lines(case.base, case.base + MINE_1, own), [])
 
 
