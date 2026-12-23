@@ -3,10 +3,10 @@ name: agent-usage
 description: Coordinate subagents only when the user explicitly authorizes delegation; define review scope and verify their evidence.
 ---
 
-<!-- Adapted from skills/agent-usage/SKILL.md at b303e9e3b57b6375a1ca32182de313112ce3d1e0, skills/agent-usage/references/codex-implementation.md at 98984aae27b5dcacc67957c8f4a5b8603c9ddbcf -->
+<!-- Adapted from skills/agent-usage/SKILL.md at c276612f3a554f402bab703f89433e62c67ef86a, skills/agent-usage/references/codex-implementation.md at 98984aae27b5dcacc67957c8f4a5b8603c9ddbcf -->
 <!-- Left out or changed on purpose (audited 2026-11-24):
 - The copy is a short rewrite, not a section-by-section port: Claude's Agent and team-agent tools, slash commands, and model names do not exist in Codex (codex/MIGRATION.md, "Claude Skill/Agent tools and slash commands").
-- Sections 1 to 6 are joined into the opening paragraph; section 6's team agents are left out, since Codex has no team-agent tool.
+- Sections 1 to 6 are joined into the opening paragraph; section 6's team agents and named subagents are left out, since Codex has neither the team-agent tool nor the Agent tool's names and stop tool (2026-12-23).
 - Section 7 keeps one reviewer at the checkpoints and points to decisions-and-collaboration; running outside-review is Claude's side, since Codex is that reviewer when Gemini cannot run, while the user subscribes to it (2026-12-07, 2026-12-11).
 - Section 12's model override and Section 13's Claude model names, session tools, Agent and fork options, and its desktop-app and Orca start lines, the Orca surface and self-change steps included, become "choose from the work-type table with Codex's own options", since Codex starts neither Claude sessions nor Orca launches and is not a Claude Code terminal session (re-audited 2026-12-01).
 - Section 13's Gemini line, the `/outside-review` fallback and subscription note in section 13's Codex line, and section 14's Gemini-then-Codex clause are left out too: Claude chooses and starts the `outside-review` runs, and Codex starts neither (2026-12-07, 2026-12-11).
