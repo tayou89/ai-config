@@ -12,15 +12,16 @@ import re
 import subprocess
 import sys
 import tempfile
-import time
 import unittest
 from collections.abc import Callable
+from functools import partial
 from pathlib import Path
 from types import ModuleType
 from typing import Any, NamedTuple, Optional
 from unittest import mock
 
 import question_log_installed_rule
+import time_budget
 from program_inputs import (
     ORCA_CHAT_MESSAGE,
     PROGRAM_PROMPTS,
@@ -1270,23 +1271,20 @@ class MaskSecretsTest(unittest.TestCase):
     def test_masks_a_long_label_line_quickly(self) -> None:
         for text in QUADRATIC_BEFORE_TEXTS:
             with self.subTest(text=text[:8]):
-                started = time.monotonic()
+                masking = partial(self.question_log.mask_secrets, text)
 
-                self.question_log.mask_secrets(text)
-                self.assertLess(time.monotonic() - started, SLOW_TEXT_SECONDS)
+                time_budget.run_within_processor_budget(self, masking, SLOW_TEXT_SECONDS)
 
     def test_stays_near_the_installed_rules_time_on_long_lines(self) -> None:
         """The masking also runs the shared rules it took in (plan-mask-merge, 2026-12-23), so their own time on the
         text counts with the installed rule's."""
         for name, text in LONG_LINES.items():
             with self.subTest(text=name):
-                shared_seconds = _time_masking(sys.modules["secret_prose"].list_record_spans, text)
-                installed_seconds = _time_masking(question_log_installed_rule.mask_secrets, text)
-                branch_seconds = _time_masking(self.question_log.mask_secrets, text)
-                budget = shared_seconds + SLOWER_THAN_INSTALLED * installed_seconds + SLOW_TEXT_SECONDS / 4
+                shared = partial(sys.modules["secret_prose"].list_record_spans, text)
+                excess = partial(_time_over_installed_rules, self.question_log.mask_secrets, text)
 
-                self.assertLess(shared_seconds, SLOW_TEXT_SECONDS)
-                self.assertLess(branch_seconds, budget)
+                time_budget.run_within_processor_budget(self, shared, SLOW_TEXT_SECONDS)
+                time_budget.run_within_budget(self, excess, SLOW_TEXT_SECONDS / 4)
 
     def test_stops_restoring_after_many_spans_in_one_text(self) -> None:
         text = " ".join(f"토큰 {count}으로 제한한다" for count in range(150000, 150000 + MANY_SPANS))
@@ -1569,14 +1567,24 @@ def _print_restored(restored: dict[str, list[tuple[str, str]]]) -> None:
             print(f"    {text!r} -> {output!r}")
 
 
-def _time_masking(mask: Any, text: str) -> float:
-    durations = []
+def _time_over_installed_rules(mask: Callable[[str], str], text: str) -> time_budget.Measurement[None]:
+    """How much longer the masking takes than the shared rules it runs and SLOWER_THAN_INSTALLED times the installed
+    rule, each the fastest of TIMING_RUNS runs taken in turns, so a slower moment falls on all three alike."""
+    shared: list[float] = []
+    installed: list[float] = []
+    branch: list[float] = []
 
     for _ in range(TIMING_RUNS):
-        started = time.perf_counter()
-        mask(text)
-        durations.append(time.perf_counter() - started)
-    return min(durations)
+        shared.append(_time_masking(sys.modules["secret_prose"].list_record_spans, text))
+        installed.append(_time_masking(question_log_installed_rule.mask_secrets, text))
+        branch.append(_time_masking(mask, text))
+    detail = f"(masking {min(branch):.3f} s, shared rules {min(shared):.3f} s, installed rule {min(installed):.3f} s)"
+
+    return time_budget.Measurement(None, min(branch) - min(shared) - SLOWER_THAN_INSTALLED * min(installed), detail)
+
+
+def _time_masking(mask: Callable[[str], Any], text: str) -> float:
+    return time_budget.measure_processor_time(partial(mask, text)).seconds
 
 
 def _load_question_log() -> ModuleType:

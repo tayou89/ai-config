@@ -396,7 +396,10 @@ class PreloadedPythonTest(unittest.TestCase):
         self.assertEqual(int(result.stdout), os.getpid())
 
     def test_a_call_queued_at_a_server_that_dies_runs_as_a_new_process(self) -> None:
-        """The connection reaches the stopped server's queue; once the server is killed, no supervisor took it."""
+        """The connection reaches the stopped server's queue; once the server is killed, no supervisor took it. The
+        helper waits for the server it drops, so the test only checks that no server is left, whichever reaped it: a
+        wait of its own raced the helper's, and on GitHub's slower runner the helper came first and the test's wait
+        found no child (2026-12-23)."""
         server = self.stop_server(signal.SIGSTOP)
         entered = threading.Event()
         results: list[str] = []
@@ -417,8 +420,8 @@ class PreloadedPythonTest(unittest.TestCase):
             thread.start()
             self.assertTrue(entered.wait(MAX_TIMEOUT_SECONDS))
             os.kill(server, signal.SIGKILL)
-            os.waitpid(server, 0)
             thread.join()
+        self.assertFalse(is_running(server))
         self.assertEqual(results, [str(os.getpid())])
 
     def test_more_environments_than_servers_are_all_served(self) -> None:

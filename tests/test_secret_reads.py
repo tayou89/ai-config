@@ -8,13 +8,13 @@ import json
 import os
 import sys
 import tempfile
-import time
 import unittest
 from collections.abc import Callable
 from pathlib import Path
 from unittest import mock
 
 import gh_command_classes
+import time_budget
 from secret_fakes import (
     CAPTURE_ADDRESS,
     CAPTURE_ID,
@@ -35,6 +35,7 @@ shell_command = sys.modules["shell_command"]
 SETTINGS_FILE = SCRIPTS_DIRECTORY.parent / "settings.json"
 READ_RULE_PREFIX = "Read("
 ENCODING = "utf-8"
+SLOW_SECONDS = 1.0
 
 MASK_START = "<masked secret: "
 NOTICE = "hidden by the masking hook"
@@ -218,10 +219,9 @@ class RecordTextTest(unittest.TestCase):
 
     def test_a_long_line_masks_quickly(self) -> None:
         """An unanchored pattern took seconds on 20 KB and timed out at 80 KB (review of the plan, 2026-12-07)."""
-        started = time.monotonic()
+        masking = functools.partial(secret_text.mask_capture_addresses, "a." * 100_000 + CAPTURE_ADDRESS)
 
-        secret_text.mask_capture_addresses("a." * 100_000 + CAPTURE_ADDRESS)
-        self.assertLess(time.monotonic() - started, 1.0)
+        time_budget.run_within_processor_budget(self, masking, SLOW_SECONDS)
 
     def test_the_raw_record_copy_masks_only_addresses_and_stays_valid_json(self) -> None:
         line = json.dumps({"text": f"saved {CAPTURE_ADDRESS}\nnext", "note": f"Authorization: Bearer {FAKE}"})

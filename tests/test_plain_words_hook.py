@@ -8,8 +8,8 @@ import os
 import subprocess
 import sys
 import tempfile
-import time
 import unittest
+from functools import partial
 from pathlib import Path
 from typing import Any
 
@@ -18,6 +18,7 @@ HOOK_SCRIPT = REPOSITORY_ROOT / "scripts" / "plain-words-hook.py"
 sys.path.insert(0, str(REPOSITORY_ROOT / "scripts"))
 
 import plain_words  # noqa: E402
+import time_budget
 from program_inputs import PEER_HEADER, PEER_NOTE
 
 WRAP_UP_TOOL = "mcp__ccd_turn__wrap_up"
@@ -26,6 +27,7 @@ PRE_TOOL_USE = "PreToolUse"
 HOOK_OUTPUT_KEY = "hookSpecificOutput"
 NOTICE_PREFIX = "[PLAIN WORDS]"
 DENY = "deny"
+SLOW_SECONDS = 1.0
 FAILED_CLOSING = """**아직 답을 기다리는 것**: 규칙 글 다섯 줄이 맞는지 확인 부탁드립니다.
 1. 설명서의 비밀 읽기 장치 설명입니다.
 2. 설명서의 우회 모드 안전장치 설명입니다. 가려 읽기 도구는 통과시킵니다.
@@ -386,10 +388,10 @@ class PlainWordsTest(unittest.TestCase):
             self.assertFalse(plain_words.asks_decision(text), text[:40])
 
     def test_long_text_is_read_quickly(self) -> None:
-        started = time.process_time()
+        texts = ["```" + "a" * 24000 + "```", "가" * 30000 + " 장치"]
+        listing = partial(plain_words.list_unshared_names, texts, [], 8)
 
-        plain_words.list_unshared_names(["```" + "a" * 24000 + "```", "가" * 30000 + " 장치"], [], 8)
-        self.assertLess(time.process_time() - started, 1.0)
+        time_budget.run_within_processor_budget(self, listing, SLOW_SECONDS)
 
 
 if __name__ == "__main__":
