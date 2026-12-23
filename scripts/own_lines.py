@@ -33,8 +33,15 @@ from dataclasses import dataclass
 from enum import Enum
 
 _EQUAL_TAG = "equal"
-_DELETE_TAGS = frozenset({"delete", "replace"})
-_INSERT_TAGS = frozenset({"insert", "replace"})
+_REPLACE_TAG = "replace"
+_DELETE_TAG = "delete"
+_INSERT_TAG = "insert"
+_DELETE_TAGS = frozenset({_DELETE_TAG, _REPLACE_TAG})
+_INSERT_TAGS = frozenset({_INSERT_TAG, _REPLACE_TAG})
+# Bazaar's patiencediff stops splitting at the same depth; it keeps the counting of lines linear in the stretch
+# even when each split leaves one more line unique.
+_MAX_ANCHOR_DEPTH = 10
+_NO_PAIR = -1
 
 
 class LineOrigin(str, Enum):
@@ -126,6 +133,8 @@ class _LineRecord:
 
 
 _Opcode = tuple[str, int, int, int, int]
+_Block = tuple[int, int, int]
+_Stretch = tuple[int, int, int, int]
 
 
 def build_own_content(base: str, history: FileHistory) -> OwnCommitContent:
@@ -301,13 +310,25 @@ def _take_count(counts: Counter[str], text: str) -> bool:
 
 
 def list_foreign_lines(base: str, staged: str, own: str) -> list[ForeignLine]:
-    """List staged changes that the own content does not have, numbered as in base and staged."""
+    """List staged changes that the own content does not have, numbered as in base and staged.
+
+    When own is base, as for a file this session has no stored write of, no
+    change is paired with an own one, so every line outside the diff's equal
+    blocks is listed whichever copies it pairs, and the quick
+    _diff_patience_opcodes keeps the commit dialog for a large file a tool
+    rewrote inside the shell guard's limit (2026-12-23: two feedback files
+    with 8,326 changed lines took difflib 35 seconds). Otherwise changes are
+    paired with own changes of the same text, and which copy of a moved line
+    a diff pairs decides what is listed, so the diff stays _diff_opcodes
+    (reviews of the plan, 2026-12-23).
+    """
     own_added, own_removed = _count_changes(base, own)
     base_lines = base.splitlines(keepends=True)
     staged_lines = staged.splitlines(keepends=True)
+    find_opcodes = _diff_patience_opcodes if own == base else _diff_opcodes
     foreign: list[ForeignLine] = []
 
-    for tag, i1, i2, j1, j2 in _diff_opcodes(base_lines, staged_lines):
+    for tag, i1, i2, j1, j2 in find_opcodes(base_lines, staged_lines):
         if tag != _EQUAL_TAG:
             foreign.extend(_take_foreign(ChangeKind.REMOVED, base_lines, i1, i2, own_removed))
             foreign.extend(_take_foreign(ChangeKind.ADDED, staged_lines, j1, j2, own_added))
@@ -642,3 +663,168 @@ def _diff_opcodes(old: list[str], new: list[str]) -> list[_Opcode]:
     tail: list[_Opcode] = [(_EQUAL_TAG, len(old) - suffix, len(old), len(new) - suffix, len(new))] if suffix else []
 
     return head + middle + tail
+
+
+def _diff_patience_opcodes(old: list[str], new: list[str]) -> list[_Opcode]:
+    """Opcodes from old to new in difflib's form, found quickly in large files of repeated lines.
+
+    Each stretch, the whole files first, drops the lines it starts and ends
+    with on both sides, then is split at lines that occur once on each side
+    of it, keeping the longest run of them in the same order on both sides
+    (patience diff, as `git diff --patience` and Bazaar's patiencediff do),
+    up to _MAX_ANCHOR_DEPTH splits deep. SequenceMatcher matches only a
+    stretch left with no such line, much as git falls back to its usual
+    diff there. SequenceMatcher alone compares every copy of a repeated line
+    with every other, so a file of thousands of records with a change in
+    each took longer than a hook may run (2026-12-23: two feedback files
+    with 8,326 changed lines, 35 seconds). Only list_foreign_lines uses it,
+    and only where pairing decides nothing.
+    """
+    return _make_opcodes(_list_matching_blocks(old, new), len(old), len(new))
+
+
+def _list_matching_blocks(old: list[str], new: list[str]) -> list[_Block]:
+    """Equal blocks of old and new, in order, found with a stack rather than recursion, so a stretch split many
+    times over never reaches Python's recursion limit."""
+    blocks: list[_Block] = []
+    pending: list[tuple[_Stretch, int]] = [((0, len(old), 0, len(new)), _MAX_ANCHOR_DEPTH)]
+
+    while pending:
+        stretch, depth = pending.pop()
+        middle, edges = _trim_stretch(old, new, stretch)
+        found, parts = _split_stretch(old, new, middle, depth) if _is_matchable(middle) else ([], [])
+
+        blocks.extend([*edges, *found])
+        pending.extend((part, depth - 1) for part in parts)
+    return sorted(blocks)
+
+
+def _trim_stretch(old: list[str], new: list[str], stretch: _Stretch) -> tuple[_Stretch, list[_Block]]:
+    """The stretch without the lines it starts and ends with on both sides, and those lines as equal blocks."""
+    old_start, old_end, new_start, new_end = stretch
+    limit = min(old_end - old_start, new_end - new_start)
+    prefix = next((offset for offset in range(limit) if old[old_start + offset] != new[new_start + offset]), limit)
+    rest = limit - prefix
+    suffix = next((offset for offset in range(rest) if old[old_end - 1 - offset] != new[new_end - 1 - offset]), rest)
+    head = [(old_start, new_start, prefix)] if prefix else []
+    tail = [(old_end - suffix, new_end - suffix, suffix)] if suffix else []
+
+    return (old_start + prefix, old_end - suffix, new_start + prefix, new_end - suffix), [*head, *tail]
+
+
+def _split_stretch(
+    old: list[str],
+    new: list[str],
+    stretch: _Stretch,
+    depth: int,
+) -> tuple[list[_Block], list[_Stretch]]:
+    """The anchors that split the stretch and the parts between them, or SequenceMatcher's blocks when it has none
+    or the splits went _MAX_ANCHOR_DEPTH deep."""
+    old_start, old_end, new_start, new_end = stretch
+    anchors = _find_unique_anchors(old, new, stretch) if depth > 0 else []
+
+    if anchors:
+        starts = [(old_start, new_start), *((old_index + 1, new_index + 1) for old_index, new_index in anchors)]
+        ends = [*anchors, (old_end, new_end)]
+        parts = [(old_from, old_to, new_from, new_to) for (old_from, new_from), (old_to, new_to) in zip(starts, ends)]
+
+        return [(old_index, new_index, 1) for old_index, new_index in anchors], parts
+    else:
+        matcher = difflib.SequenceMatcher(None, old[old_start:old_end], new[new_start:new_end], autojunk=False)
+        blocks = [
+            (old_start + old_index, new_start + new_index, size)
+            for old_index, new_index, size in matcher.get_matching_blocks()
+            if size
+        ]
+
+        return blocks, []
+
+
+def _find_unique_anchors(old: list[str], new: list[str], stretch: _Stretch) -> list[tuple[int, int]]:
+    """Pairs of lines that occur once on each side of the stretch, the longest chain of them in order on both."""
+    old_start, old_end, new_start, new_end = stretch
+    old_counts = Counter(old[old_start:old_end])
+    new_counts = Counter(new[new_start:new_end])
+    new_places = {
+        new[index]: index
+        for index in range(new_start, new_end)
+        if new_counts[new[index]] == 1 and old_counts[new[index]] == 1
+    }
+    pairs = [(index, new_places[old[index]]) for index in range(old_start, old_end) if old[index] in new_places]
+
+    return _find_longest_chain(pairs)
+
+
+def _find_longest_chain(pairs: list[tuple[int, int]]) -> list[tuple[int, int]]:
+    """The longest run of pairs, already in old order, whose new places also rise (patience sorting)."""
+    tails: list[int] = []
+    tail_positions: list[int] = []
+    earlier = [_NO_PAIR] * len(pairs)
+
+    for position, (_, new_index) in enumerate(pairs):
+        slot = bisect.bisect_left(tails, new_index)
+
+        tails[slot : slot + 1] = [new_index]
+        tail_positions[slot : slot + 1] = [position]
+        earlier[position] = tail_positions[slot - 1] if slot > 0 else _NO_PAIR
+    return _trace_chain(pairs, earlier, tail_positions[-1] if tail_positions else _NO_PAIR)
+
+
+def _trace_chain(pairs: list[tuple[int, int]], earlier: list[int], last: int) -> list[tuple[int, int]]:
+    """The chain that ends at pair `last`, followed back through each pair's earlier one."""
+    chain: list[tuple[int, int]] = []
+    position = last
+
+    while position != _NO_PAIR:
+        chain.append(pairs[position])
+        position = earlier[position]
+    return chain[::-1]
+
+
+def _make_opcodes(blocks: list[_Block], old_length: int, new_length: int) -> list[_Opcode]:
+    """difflib's opcodes for these equal blocks, joining blocks that touch into one equal run."""
+    opcodes: list[_Opcode] = []
+    old_position = new_position = 0
+
+    for old_index, new_index, size in [*blocks, (old_length, new_length, 0)]:
+        tag = _find_change_tag(old_position < old_index, new_position < new_index)
+        last = opcodes[-1] if opcodes else None
+        is_touching = last is not None and last[0] == _EQUAL_TAG and (last[2], last[4]) == (old_index, new_index)
+
+        if tag:
+            opcodes.append((tag, old_position, old_index, new_position, new_index))
+        if size:
+            _add_equal_run(opcodes, (old_index, new_index, size), is_touching)
+        old_position, new_position = old_index + size, new_index + size
+    return opcodes
+
+
+def _add_equal_run(opcodes: list[_Opcode], block: _Block, is_touching: bool) -> None:
+    """Add the block as an equal run, or lengthen the equal run it touches."""
+    old_index, new_index, size = block
+
+    if is_touching:
+        opcodes[-1] = (_EQUAL_TAG, opcodes[-1][1], old_index + size, opcodes[-1][3], new_index + size)
+    else:
+        opcodes.append((_EQUAL_TAG, old_index, old_index + size, new_index, new_index + size))
+
+
+def _find_change_tag(is_removing: bool, is_adding: bool) -> str:
+    if is_removing and is_adding:
+        return _REPLACE_TAG
+    elif is_removing:
+        return _DELETE_TAG
+    elif is_adding:
+        return _INSERT_TAG
+    else:
+        return ""
+
+
+def _is_matchable(stretch: _Stretch) -> bool:
+    """Whether a trimmed stretch can still hold an equal line: lines on both sides, and more than one on a side,
+    since one line against one line that differs never matches."""
+    old_start, old_end, new_start, new_end = stretch
+    old_span = old_end - old_start
+    new_span = new_end - new_start
+
+    return old_span > 0 and new_span > 0 and old_span + new_span > 2
