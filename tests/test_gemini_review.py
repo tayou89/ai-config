@@ -18,6 +18,7 @@ import threading
 import unittest
 from collections.abc import Callable
 from contextlib import redirect_stderr, redirect_stdout
+from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, TextIO
 from unittest import mock
@@ -166,6 +167,95 @@ class LimitsTest(unittest.TestCase):
             self.assertIsNone(gemini.read_limits())
 
 
+class PaceTest(unittest.TestCase):
+    now = datetime(2026, 12, 22, 9, 41, 50, tzinfo=timezone.utc)
+
+    def test_the_pace_compares_the_share_used_with_the_week_gone(self) -> None:
+        pace = gemini.find_pace(gemini.Limits(50, "f", 70, "2026-12-28T09:41:50Z"), self.now)
+
+        self.assertEqual(pace, gemini.Pace(30, 14, "2026-12-28T09:41:50Z"))
+        self.assertTrue(pace is not None and pace.is_ahead())
+
+    def test_ten_points_ahead_is_still_on_pace(self) -> None:
+        on_pace = gemini.find_pace(gemini.Limits(50, "f", 76, "2026-12-28T09:41:50Z"), self.now)
+
+        self.assertFalse(on_pace is None or on_pace.is_ahead())
+
+    def test_an_unknown_share_or_reset_time_gives_no_pace(self) -> None:
+        self.assertIsNone(gemini.find_pace(None, self.now))
+        self.assertIsNone(gemini.find_pace(gemini.Limits(50, "f", 70, "w"), self.now))
+        self.assertIsNone(gemini.find_pace(gemini.Limits(50, "f", 70, "2026-12-28T09:41:50"), self.now))
+
+    def test_a_reset_already_past_counts_the_week_as_gone(self) -> None:
+        pace = gemini.find_pace(gemini.Limits(50, "f", 2, "2026-12-14T09:41:50Z"), self.now)
+
+        self.assertEqual(pace, gemini.Pace(98, 100, "2026-12-14T09:41:50Z"))
+
+    def test_carbon_ahead_of_pace_refuses_with_the_reset_and_the_fallback(self) -> None:
+        pace = gemini.Pace(30, 14, "2026-12-28T09:41:50Z")
+
+        with self.assertRaisesRegex(
+            gemini.GeminiRefusal, "30% used with 14% of the week gone.*2026-12-28T09:41:50Z.*same-family"
+        ):
+            gemini.check_carbon_pace(pace, gemini.CARBON_MODEL, "Review /a/x.py")
+        for placeholder in ("<reason>", "`<the user's words>`", "the user said <their words>"):
+            with self.assertRaises(gemini.PaceRefusal):
+                gemini.check_carbon_pace(pace, gemini.CARBON_MODEL, f"Carbon past pace: {placeholder}\nReview /a/x.py")
+        gemini.check_carbon_pace(pace, gemini.CARBON_MODEL, "Carbon past pace: the user asked at 10:02\nReview /a/x.py")
+        gemini.check_carbon_pace(pace, gemini.MODEL, "Review /a/x.py")
+        gemini.check_carbon_pace(gemini.Pace(20, 14, "r"), gemini.CARBON_MODEL, "Review /a/x.py")
+        gemini.check_carbon_pace(None, gemini.CARBON_MODEL, "Review /a/x.py")
+
+    def test_neon_ahead_of_pace_starts_with_a_warning_that_names_what_to_do(self) -> None:
+        pace = gemini.find_pace(gemini.Limits(50, "f", 70, "2026-12-28T09:41:50Z"), self.now)
+
+        with redirect_stderr(io.StringIO()) as errors:
+            gemini.warn_pace(pace, gemini.MODEL)
+        self.assertIn("Warning: Gemini's weekly share is 30% used with 14% of the week gone", errors.getvalue())
+        self.assertIn("the week resets at 2026-12-28T09:41:50Z", errors.getvalue())
+        self.assertIn("tell your project's master", errors.getvalue())
+        with redirect_stderr(io.StringIO()) as errors:
+            gemini.warn_pace(pace, gemini.CARBON_MODEL)
+            gemini.warn_pace(gemini.Pace(20, 14, "r"), gemini.MODEL)
+        self.assertEqual(errors.getvalue(), "")
+
+    def test_an_unknown_pace_is_said_and_never_refuses(self) -> None:
+        with redirect_stderr(io.StringIO()) as errors:
+            gemini.check_carbon_pace(None, gemini.CARBON_MODEL, "Review /a/x.py")
+            gemini.warn_pace(None, gemini.CARBON_MODEL)
+        self.assertIn("the week's pace could not be judged", errors.getvalue())
+
+    def test_the_stream_gives_each_finished_step_s_tokens_and_reads(self) -> None:
+        steps = [
+            {"state": "DONE", "step_type": "agent_response", "usage": {"input_tokens": 100, "output_tokens": 7}},
+            {"state": "DONE", "tool_name": "read_file", "usage": {"input_tokens": 5, "cache_read_tokens": 40}},
+            {"state": "ACTIVE", "tool_name": "read_file", "usage": {"input_tokens": 1000}},
+            {"state": "DONE", "usage": {"thinking_tokens": 3, "output_tokens": True, "input_tokens": "9"}},
+        ]
+        stream = [json.dumps({"event": "step_update", "step_update": step}) for step in steps]
+        outcome = gemini.read_outcome([*stream, result_line("SUCCESS", "ok")], 0)
+
+        self.assertEqual(outcome.usage, gemini.TokenUsage(105, 40, 7, 3, 1))
+
+    def test_the_result_event_s_totals_win_over_the_steps(self) -> None:
+        step = {"state": "DONE", "tool_name": "read_file", "usage": {"input_tokens": 5}}
+        totals = {"input_tokens": 50, "cache_read_tokens": 8, "output_tokens": 9, "thinking_tokens": 2}
+        result = json.dumps({"event": "result", "result": {"status": "SUCCESS", "response": "ok", "usage": totals}})
+        outcome = gemini.read_outcome([json.dumps({"event": "step_update", "step_update": step}), result], 0)
+
+        self.assertEqual(outcome.usage, gemini.TokenUsage(50, 8, 9, 2, 1))
+
+    def test_a_ledger_write_that_fails_warns_and_goes_on(self) -> None:
+        result = gemini.LedgerResult.ANSWERED
+        entry = gemini.LedgerEntry("x", gemini.MODEL, "s", "e", 0, result, None, None, gemini.TokenUsage())
+
+        with tempfile.TemporaryDirectory() as folder:
+            (Path(folder) / gemini.LEDGER_FILE).mkdir(parents=True)
+            with redirect_stderr(io.StringIO()) as errors:
+                gemini.record_review(Path(folder), entry)
+        self.assertIn("the review ledger could not be written", errors.getvalue())
+
+
 class LimitsScriptTest(unittest.TestCase):
     script = ROOT / "skills" / "outside-review" / "gemini-limits.py"
 
@@ -207,6 +297,17 @@ class LimitsScriptTest(unittest.TestCase):
 
         self.assertEqual(json.loads(printed)["five_hour_percent"], 92)
         self.assertTrue(json.loads(printed)["known"])
+
+    def test_read_share_prints_the_pace(self) -> None:
+        with tempfile.TemporaryDirectory() as folder:
+            program = Path(folder) / gemini.PROGRAM
+            usage = Path(folder) / "usage.txt"
+            usage.write_text(USAGE.replace("98%\t2026-12-14T09:41:50Z", "40%\t2099-12-14T09:41:50Z"), encoding="utf-8")
+            program.write_text(f"#!/bin/sh\ncat '{usage}'\n", encoding="utf-8")
+            program.chmod(0o755)
+            printed = json.loads(self._run_script({"PATH": f"{folder}:/usr/bin:/bin"}))
+
+        self.assertEqual((printed["weekly_used"], printed["week_gone"], printed["ahead_of_pace"]), (60, 0, True))
 
     def _run_script(self, environment: dict[str, str], *arguments: str) -> str:
         finished = subprocess.run(
@@ -1390,6 +1491,35 @@ class ReadingListTest(unittest.TestCase):
         runner.check_reading_list(f"Large brief: the rename touches every hook\n{brief}")
         runner.check_reading_list(brief.replace("/a/file12.py", "/a/file0.py#L3"))
 
+    def test_a_file_over_100_kb_named_whole_first_refuses_unless_the_brief_says_why(self) -> None:
+        with tempfile.TemporaryDirectory() as folder:
+            large = Path(folder) / "large.py"
+            small = Path(folder) / "small.py"
+            diff = Path(folder) / "change.diff"
+
+            for path in (large, diff):
+                path.write_text("x" * (runner.LARGE_READ_FIRST_BYTES + 1), encoding="utf-8")
+            small.write_text("x" * runner.LARGE_READ_FIRST_BYTES, encoding="utf-8")
+            with self.assertRaisesRegex(ValueError, f"'Read first' part names {large} whole, over 100,000 bytes"):
+                runner.check_read_first_sizes(f"## Read first\n- {large}\n- {small}\n")
+            with self.assertRaisesRegex(ValueError, "no 'Read first' heading and names"):
+                runner.check_read_first_sizes(f"Review {large}")
+            with self.assertRaisesRegex(ValueError, "over 100,000 bytes"):
+                runner.check_read_first_sizes(f"Whole large file: <reason>\n## Read first\n- {large}\n")
+            with self.assertRaisesRegex(ValueError, "over 100,000 bytes"):
+                runner.check_read_first_sizes(f"Large brief: many files\n## Read first\n- {large}\n")
+            runner.check_reading_list(f"## Read first\n- {large}\n")
+            runner.check_read_first_sizes(f"## Read first\n- {large}:10-80\n- {large}#L90-L120\n- {small}\n")
+            runner.check_read_first_sizes(f"## Read first\n- {diff}\n- {small}\n## Open when needed\n- {large}\n")
+            needs_all = "Whole large file: the reviewer needs every hook"
+
+            runner.check_read_first_sizes(f"{needs_all}\n## Read first\n- {large}\n")
+            runner.check_read_first_sizes(f"## Read first\n- {folder}\n- {folder}/missing.py\n")
+            with mock.patch.dict(os.environ, {"HOME": folder}), self.assertRaisesRegex(ValueError, "large.py whole"):
+                runner.check_read_first_sizes("## Read first\n- ~/large.py\n")
+            with mock.patch.dict(os.environ, {"HOME": folder}):
+                runner.check_read_first_sizes("## Read first\n- ~/large.py:10-40\n- ~/small.py\n")
+
     def test_a_codex_brief_over_the_limit_refuses_before_its_reservation_starts(self) -> None:
         with tempfile.TemporaryDirectory() as folder:
             brief = Path(folder) / "review-brief-x.md"
@@ -1447,6 +1577,10 @@ class GeminiRunTest(unittest.TestCase):
         shutil.copyfile(AGENT_SOURCE, self.home / gemini.AGENT_FILE)
         self.brief.write_text(f"Review {self.root}/app.py", encoding="utf-8")
 
+    def review_call(self) -> tuple[list[str], dict[str, Any]]:
+        """The review's own agy start, apart from the share reading before it."""
+        return next(call for call in reversed(self.calls) if "--print" in call[0])
+
     def run_main(self, *extra: str) -> tuple[int, str]:
         errors = io.StringIO()
         real_run = subprocess.run
@@ -1500,7 +1634,7 @@ class GeminiRunTest(unittest.TestCase):
 
     def test_a_good_run_writes_the_answer_the_log_and_the_file_list(self) -> None:
         returncode, _ = self.run_main()
-        command, options = self.calls[-1]
+        command, options = self.review_call()
         settings = json.loads(command[command.index("--settings") + 1])
 
         self.assertEqual(returncode, 0)
@@ -1577,7 +1711,7 @@ class GeminiRunTest(unittest.TestCase):
         self.brief.write_text(f"Review {self.root}/app.py with {record}", encoding="utf-8")
         with mock.patch.object(gemini, "EXTRA_DENIED", (str(record.parent.parent),)):
             returncode, _ = self.run_main()
-        command = self.calls[-1][0]
+        command = self.review_call()[0]
         settings = json.loads(command[command.index("--settings") + 1])
 
         self.assertEqual(returncode, 0)
@@ -1593,6 +1727,10 @@ class GeminiRunTest(unittest.TestCase):
 
         stop.assert_called_once_with(FAKE_PID, signal.SIGKILL)
         self.assertEqual(gemini.list_running_reviews(self.home), [])
+        self.assertEqual(
+            json.loads((self.home / gemini.LEDGER_FILE).read_text(encoding="utf-8"))["result"],
+            gemini.LedgerResult.INTERRUPTED,
+        )
 
     def test_a_run_that_holds_its_output_after_the_stop_keeps_what_it_printed(self) -> None:
         self.agy_stuck = True
@@ -1605,22 +1743,125 @@ class GeminiRunTest(unittest.TestCase):
 
     def test_a_run_starts_neon_at_its_deepest_level_by_default(self) -> None:
         returncode, _ = self.run_main()
-        command = self.calls[-1][0]
+        command = self.review_call()[0]
 
         self.assertEqual(returncode, 0)
         self.assertEqual(command[command.index("--model") + 1], "gemini-4-neon-xhigh")
 
     def test_carbon_runs_only_when_asked(self) -> None:
         returncode, _ = self.run_main("--reviewer", "gemini", "--carbon")
-        command = self.calls[-1][0]
+        command = self.review_call()[0]
 
         self.assertEqual(returncode, 0)
         self.assertEqual(command[command.index("--model") + 1], "gemini-4-carbon-high")
 
+    def test_carbon_ahead_of_pace_starts_nothing(self) -> None:
+        self.usage = USAGE.replace("98%\t2026-12-14T09:41:50Z", "40%\t2099-12-14T09:41:50Z")
+        returncode, errors = self.run_main("--carbon")
+        entry = json.loads((self.home / gemini.LEDGER_FILE).read_text(encoding="utf-8"))
+
+        self.assertEqual(returncode, runner.REFUSED_EXIT)
+        self.assertIn("2099-12-14T09:41:50Z", errors)
+        self.assertIn("same-family", errors)
+        self.assertFalse(any("--print" in command for command, _ in self.calls))
+        self.assertEqual(sorted(path.name for path in self.notes.iterdir()), [self.brief.name])
+        self.assertEqual((entry["result"], entry["pace"]["used_percent"]), (gemini.LedgerResult.REFUSED_BY_PACE, 60))
+
+    def test_carbon_ahead_of_pace_starts_when_the_brief_carries_the_user_s_request(self) -> None:
+        self.usage = USAGE.replace("98%\t2026-12-14T09:41:50Z", "40%\t2099-12-14T09:41:50Z")
+        self.brief.write_text(
+            "Carbon past pace: the user asked for Carbon at 10:02\n" + self.brief.read_text(encoding="utf-8"),
+            encoding="utf-8",
+        )
+        returncode, _ = self.run_main("--carbon")
+        command = self.review_call()[0]
+
+        self.assertEqual(returncode, 0)
+        self.assertEqual(command[command.index("--model") + 1], "gemini-4-carbon-high")
+
+    def test_a_share_under_its_floor_is_kept_in_the_ledger(self) -> None:
+        self.usage = USAGE.replace("98%", "0%")
+        returncode, _ = self.run_main()
+        entry = json.loads((self.home / gemini.LEDGER_FILE).read_text(encoding="utf-8"))
+
+        self.assertEqual(returncode, runner.REFUSED_EXIT)
+        self.assertEqual(
+            (entry["result"], entry["before"]["weekly_percent"]), (gemini.LedgerResult.REFUSED_BY_SHARE, 0)
+        )
+
+    def test_output_that_could_not_be_written_whole_is_kept_as_failed(self) -> None:
+        failure = runner.IncompleteOutputError()
+
+        with mock.patch.object(runner, "_run_gemini_in_new_files", side_effect=failure):
+            returncode, _ = self.run_main()
+        entry = json.loads((self.home / gemini.LEDGER_FILE).read_text(encoding="utf-8"))
+
+        self.assertEqual(returncode, runner.OUTPUT_INCOMPLETE_EXIT)
+        self.assertEqual(entry["result"], gemini.LedgerResult.FAILED)
+
+    def test_each_run_leaves_one_ledger_line_with_its_reading_and_tokens(self) -> None:
+        step = {"state": "DONE", "tool_name": "read_file", "usage": {"input_tokens": 12, "output_tokens": 3}}
+        self.stream = [json.dumps({"event": "step_update", "step_update": step}), result_line("SUCCESS", "ok")]
+        returncode, _ = self.run_main()
+        lines = (self.home / gemini.LEDGER_FILE).read_text(encoding="utf-8").splitlines()
+        entry = json.loads(lines[0])
+
+        self.assertEqual(returncode, 0)
+        self.assertEqual(len(lines), 1)
+        self.assertEqual(
+            (entry["topic"], entry["model"], entry["result"]),
+            ("x", gemini.MODEL, gemini.LedgerResult.ANSWERED),
+        )
+        self.assertEqual(entry["before"]["weekly_percent"], 98)
+        self.assertNotIn("after", entry)
+        self.assertEqual(
+            entry["usage"],
+            {"input_tokens": 12, "cache_read_tokens": 0, "output_tokens": 3, "thinking_tokens": 0, "reads": 1},
+        )
+        self.assertEqual(sum(1 for command, _ in self.calls if command[1:] == ["usage"]), 1)
+
+    def test_a_failed_review_is_kept_in_the_ledger_too(self) -> None:
+        self.agy_exit = 1
+        returncode, _ = self.run_main()
+        entry = json.loads((self.home / gemini.LEDGER_FILE).read_text(encoding="utf-8"))
+
+        self.assertEqual(returncode, runner.FAILED_REVIEW_EXIT)
+        self.assertEqual(entry["result"], gemini.LedgerResult.FAILED)
+
+    def test_a_large_file_named_whole_first_refuses_before_a_slot_or_the_share_is_read(self) -> None:
+        large = self.root / "large.py"
+
+        large.write_text("x" * (runner.LARGE_READ_FIRST_BYTES + 1), encoding="utf-8")
+        self.brief.write_text(f"## Read first\n- {large}\n", encoding="utf-8")
+        returncode, errors = self.run_main()
+
+        self.assertEqual(returncode, runner.REFUSED_EXIT)
+        self.assertIn("over 100,000 bytes", errors)
+        self.assertEqual(self.calls, [])
+        self.assertFalse((self.home / gemini.SLOT_FOLDER).exists() and any((self.home / gemini.SLOT_FOLDER).iterdir()))
+
+    def test_an_interrupted_review_is_kept_without_reading_the_share_again(self) -> None:
+        with mock.patch.object(runner, "_run_gemini_in_new_files", side_effect=KeyboardInterrupt), self.assertRaises(
+            KeyboardInterrupt
+        ):
+            self.run_main()
+        entry = json.loads((self.home / gemini.LEDGER_FILE).read_text(encoding="utf-8"))
+
+        self.assertEqual((entry["result"], entry["usage"]["reads"]), (gemini.LedgerResult.INTERRUPTED, 0))
+        self.assertEqual(sum(1 for command, _ in self.calls if command[1:] == ["usage"]), 1)
+
+    def test_the_reading_note_keeps_large_files_to_line_ranges(self) -> None:
+        self.run_main()
+        command = self.review_call()[0]
+        prompt = command[command.index("--print") + 1]
+
+        self.assertIn("Of any other file over 100 KB read only the line ranges", prompt)
+        self.assertNotIn("all parts of a larger file", prompt)
+
     def test_the_run_holds_the_slot_lock_too(self) -> None:
         self.run_main()
 
-        self.assertEqual(len(self.calls[-1][1]["pass_fds"]), 1)
+        self.assertEqual(len(self.review_call()[1]["pass_fds"]), 1)
 
     def test_a_run_past_the_outer_limit_stops_its_process_group_fails_and_frees_its_slot(self) -> None:
         self.agy_timed_out = True
@@ -1632,7 +1873,7 @@ class GeminiRunTest(unittest.TestCase):
         self.assertIn("stopped agy after 62 minutes", self.log.read_text(encoding="utf-8"))
         self.assertEqual(self.timeouts, [gemini.OUTER_TIMEOUT_SECONDS, runner.STOPPED_OUTPUT_WAIT_SECONDS])
         stop.assert_called_once_with(FAKE_PID, signal.SIGKILL)
-        self.assertTrue(self.calls[-1][1]["start_new_session"])
+        self.assertTrue(self.review_call()[1]["start_new_session"])
         self.assertEqual(gemini.list_running_reviews(self.home), [])
 
     def test_two_running_reviews_refuse_a_third_before_any_check(self) -> None:
