@@ -75,11 +75,15 @@ REASON_KEY_STORE = "key store"
 REASON_CREDENTIAL_FILE = "credential file"
 REASON_PRIVATE_KEY_CONTENT = "contains a private key"
 REASON_TOKEN_CONTENT = "contains a registry token or password"
-SECRET_TOKEN_PATTERNS = (
+API_KEY_KIND = "API secret key"
+# An API key needs a digit and a capital letter, checked on the found run rather than looked ahead for from each
+# "sk-", which went through a long run once from each and took 1.2 s on 40,000 characters (2026-12-23).
+_API_KEY_REQUIRED_PATTERNS = (re.compile(r"[0-9]"), re.compile(r"[A-Z]"))
+_SECRET_TOKEN_PATTERNS = (
     ("GitHub token", re.compile(r"\b(?:gh[pousr]_[A-Za-z0-9]{36,}|github_pat_[A-Za-z0-9_]{60,})")),
     ("AWS access key", re.compile(r"\b(?:AKIA|ASIA)[0-9A-Z]{16}\b")),
     ("Slack token", re.compile(r"\bxox[abprs]-[A-Za-z0-9-]{10,}")),
-    ("API secret key", re.compile(r"\bsk-(?:ant-|proj-)?(?=[A-Za-z0-9_-]*[0-9])(?=[A-Za-z0-9_-]*[A-Z])[A-Za-z0-9_-]{32,}")),
+    (API_KEY_KIND, re.compile(r"\bsk-(?:ant-|proj-)?[A-Za-z0-9_-]{32,}")),
     ("Google API key", re.compile(r"\bAIza[0-9A-Za-z_-]{35}")),
     ("Stripe live key", re.compile(r"\b[rs]k_live_[0-9A-Za-z]{24,}")),
     ("npm token", re.compile(r"\bnpm_[A-Za-z0-9]{36}\b")),
@@ -173,7 +177,16 @@ def describe_token(path: str, kind: str, token: str) -> str:
 
 
 def find_secret_tokens(text: str) -> list[tuple[str, str]]:
-    return [(kind, match.group(0)) for kind, pattern in SECRET_TOKEN_PATTERNS for match in pattern.finditer(text)]
+    return [
+        (kind, match.group(0))
+        for kind, pattern in _SECRET_TOKEN_PATTERNS
+        for match in pattern.finditer(text)
+        if _has_required_characters(kind, match.group(0))
+    ]
+
+
+def _has_required_characters(kind: str, token: str) -> bool:
+    return kind != API_KEY_KIND or all(pattern.search(token) is not None for pattern in _API_KEY_REQUIRED_PATTERNS)
 
 
 def read_file_head(path: str) -> bytes | None:

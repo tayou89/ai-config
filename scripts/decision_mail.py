@@ -38,7 +38,7 @@ from typing import IO, Any
 
 from atomic_write import replace_file, sync_folder
 from integration_lock import hold_file_lock
-from secret_text import mask_secrets
+from secret_prose import mask_prose
 
 
 class MailKind(str, Enum):
@@ -131,20 +131,27 @@ _SUBJECT_DATE_FORMAT = "%m-%d"
 _OTHER_PROJECTS = "그 밖의 프로젝트"
 _COUNT_SEPARATOR = " · "
 _DAILY_KINDS = frozenset({MailKind.REPORT.value, MailKind.NOTHING.value})
+# Each pattern is searched for, so only whether it is found matters: an address is tried from the start of its run of
+# name characters, an address scheme from its last letter, and a path with an extension is read once per run below,
+# since trying them from every character took 14, 2, and 43 seconds on 100,000 characters (2026-12-23).
 _SENSITIVE_PATTERNS = (
-    re.compile(r"[\w.+-]+@[\w-]+(?:\.[\w-]+)+"),
+    re.compile(r"(?<![\w.+-])[\w.+-]+@[\w-]+(?:\.[\w-]+)+"),
     re.compile(r"(?<!\d)(?:\+?82[- .]?)?0?1[016789][- .]?\d{3,4}[- .]?\d{4}(?!\d)"),
     re.compile(r"(?<!\d)0\d{1,2}[- .]\d{3,4}[- .]\d{4}(?!\d)"),
     re.compile(r"(?<!\d)\d{6}[- ]?[1-8]\d{6}(?!\d)"),
     re.compile(r"(?<!\d)\d{3}-\d{2}-\d{5}(?!\d)"),
     re.compile(r"(?<!\d)\d{4}([- ]?)\d{4}\1\d{4}\1\d{4}(?!\d)"),
-    re.compile(r"[A-Za-z][A-Za-z0-9+.-]*://\S+"),
+    re.compile(r"[A-Za-z][0-9+.-]*://\S"),
     re.compile(r"(?<![A-Za-z0-9_.-])(?:~|\.{1,2})/[A-Za-z0-9_.~+-]+"),
     re.compile(r"(?<![A-Za-z0-9_.-])/[A-Za-z0-9_.~+-]+/[A-Za-z0-9_.~+-]+"),
     re.compile(r"(?<![A-Za-z0-9_-])[A-Za-z]:\\\S+"),
-    re.compile(r"[A-Za-z0-9_.-]+(?:/[A-Za-z0-9_.-]+)+\.(?=[A-Za-z0-9]*[A-Za-z])[A-Za-z0-9]{1,6}(?![A-Za-z0-9])"),
     re.compile(r"(?<![0-9A-Fa-f])[0-9A-Fa-f]{32,}(?![0-9A-Fa-f])"),
 )
+_PATH_RUN = re.compile(r"[A-Za-z0-9_./-]+")
+_PATH_SEPARATOR = "/"
+# A file name's extension in one part of a path: a dot after a name character, then one to six letters or digits
+# with a letter among them, then the part's end or a character that is not a letter or digit.
+_EXTENSION_IN_PART = re.compile(r"(?<=[A-Za-z0-9_.-])\.(?=[A-Za-z0-9]{0,5}[A-Za-z])[A-Za-z0-9]{1,6}(?![A-Za-z0-9])")
 _ASCII_RUN = re.compile(r"[A-Za-z0-9_+/=-]{24,}")
 _KEY_MIN_DISTINCT = 12
 _WORD_SEPARATORS = re.compile(r"[-_]")
@@ -523,8 +530,22 @@ def _format_day(day: datetime.date) -> str:
 def _has_sensitive_shape(text: str) -> bool:
     return (
         any(pattern.search(text) for pattern in _SENSITIVE_PATTERNS)
-        or bool(mask_secrets(text, frozenset(), False).kinds)
+        or _has_path_with_extension(text)
+        or mask_prose(text) != text
         or any(_is_key_like(run) for run in _ASCII_RUN.findall(text))
+    )
+
+
+def _has_path_with_extension(text: str) -> bool:
+    """A relative or absolute path to a file (notes/plan.md, a/b/c.py): a part with a name and an extension right
+    after another part that is not empty, which the pattern [A-Za-z0-9_.-]+(?:/[A-Za-z0-9_.-]+)+ then an extension
+    found before (2026-12-23)."""
+    return any(_has_named_file_part(run.group().split(_PATH_SEPARATOR)) for run in _PATH_RUN.finditer(text))
+
+
+def _has_named_file_part(parts: list[str]) -> bool:
+    return any(
+        parts[index - 1] != "" and _EXTENSION_IN_PART.search(parts[index]) is not None for index in range(1, len(parts))
     )
 
 

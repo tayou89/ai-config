@@ -14,10 +14,11 @@ from dataclasses import dataclass
 from enum import Enum
 from typing import Any, NamedTuple
 
-from secret_files import is_secret_variable_name
+from secret_files import API_KEY_KIND, is_secret_variable_name
 
 MASK_PREFIX = "<masked"
-MASK_MARK_PATTERN = re.compile(re.escape(MASK_PREFIX) + r"[^>\n]*>")
+# A mark holds no "<", so a run of mark openings without an end is read once, not once from each opening (2026-12-23).
+MASK_MARK_PATTERN = re.compile(re.escape(MASK_PREFIX) + r"[^<>\n]*>")
 _KNOWN_VALUE_KIND = "known value"
 _FINGERPRINT_MIN_LENGTH = 20
 _TEXT_VALUE_MIN_LENGTH = 4
@@ -33,6 +34,11 @@ _STRUCTURE_VALUE_PATTERN = re.compile(r"[a-z][a-z0-9_-]{0,39}")
 _IMAGE_SOURCE_KEY = "source"
 MAX_NESTING = 64
 DEEP_MASK = f"{MASK_PREFIX} nested too deep to check>"
+TOO_DEEP_KIND = "JSON nested too deep to check"
+# A conversation record line too deep to read is written as an entry the readers skip, holding only the mark.
+_RECORD_TYPE_KEY = "type"
+_LEFT_OUT_TYPE = "left-out"
+_LEFT_OUT_REASON_KEY = "reason"
 _SECRET_WORDS = frozenset(
     {
         "password",
@@ -244,6 +250,15 @@ _CODE_VALUE_MIN_LENGTH = 6
 _SHORT_NUMBER_LENGTH = 6
 _SHORT_WORD_LENGTH = 12
 _TOKEN_MIN_DISTINCT = 8
+_WEB_TOKEN_KIND = "JSON web token"
+# A JSON web token is read as a run of its characters and dots found once, then cut into its three parts here, since
+# a pattern that tried each part from every "eyJ" went back through a long run once from each (2026-12-23).
+_WEB_TOKEN_SEPARATOR = "."
+_WEB_TOKEN_START = "eyJ"
+_WEB_TOKEN_JOINER = "-"
+_WEB_TOKEN_PART_MIN_LENGTH = 8
+_WEB_TOKEN_PART_PATTERN = re.compile(r"eyJ[A-Za-z0-9_-]{8,}")
+_WEB_TOKEN_TAIL_PATTERN = re.compile(r"[A-Za-z0-9_-]{8,}")
 _AUTH_VALUE_MIN_LENGTH = 24
 _CODE_MARKS = ("{", "}", "(", "`", "<", "?", "&", "\\")
 _TIME_PATTERN = re.compile(r"^\d{4}-\d{2}-\d{2}|^\d{2}:\d{2}")
@@ -253,12 +268,12 @@ _TOKEN_PATTERNS = (
     ("GitHub token", re.compile(r"\b(?:gh[pousr]_[A-Za-z0-9]{30,}|github_pat_[A-Za-z0-9_]{40,})")),
     ("AWS access key", re.compile(r"\b(?:AKIA|ASIA)[0-9A-Z]{16}\b")),
     ("Slack token", re.compile(r"\bxox[abprs]-[A-Za-z0-9-]{10,}")),
-    ("API secret key", re.compile(r"\bsk-(?:ant-|proj-)?(?=[A-Za-z0-9_-]*[0-9])[A-Za-z0-9_-]{24,}")),
+    (API_KEY_KIND, re.compile(r"\bsk-(?:ant-|proj-)?[A-Za-z0-9_-]{24,}")),
     ("Google API key", re.compile(r"\bAIza[0-9A-Za-z_-]{30,}")),
     ("Stripe key", re.compile(r"\b[rs]k_(?:live|test)_[0-9A-Za-z]{16,}")),
     ("npm token", re.compile(r"\bnpm_[A-Za-z0-9]{30,}")),
     ("Figma token", re.compile(r"\bfigd_[A-Za-z0-9_-]{30,}")),
-    ("JSON web token", re.compile(r"\beyJ[A-Za-z0-9_-]{8,}\.eyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}")),
+    (_WEB_TOKEN_KIND, re.compile(r"\beyJ[A-Za-z0-9_.-]{24,}")),
     (
         "private key",
         re.compile(r"-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----[\s\S]*?(?:-----END [A-Z0-9 ]*PRIVATE KEY-----|$)"),
@@ -274,11 +289,20 @@ CAPTURE_ADDRESS_KIND = "Figma capture address"
 _CAPTURE_ADDRESS_PATTERN = re.compile(
     r"figma\.com/api/mcp/asset/[A-Za-z0-9_~%-]+(?:[./:?&+=]+[A-Za-z0-9_~%-]+)*=*", re.IGNORECASE
 )
-_URL_PASSWORD_PATTERN = re.compile(r"\b[a-z][a-z0-9+.-]*://[^\s:/@'\"]*:(?P<value>[^\s@/'\"]+)@")
+# The address after "://" is found first and its scheme read backwards from there, so a long run of scheme letters
+# without "://" is read once rather than once from each letter, which took 0.3 s on 40,000 characters (2026-12-23).
+# The scheme is a lowercase letter starting a word, then letters, digits, "+", ".", or "-", as before.
+_URL_PASSWORD_PATTERN = re.compile(r"://[^\s:/@'\"]*:(?P<value>[^\s@/'\"]+)@")
+_SCHEME_CHARACTERS = frozenset("abcdefghijklmnopqrstuvwxyz0123456789+.-")
+_SCHEME_START_CHARACTERS = frozenset("abcdefghijklmnopqrstuvwxyz")
+_WORD_CHARACTER_PATTERN = re.compile(r"\w")
 _KEY_VALUE_PATTERN = re.compile(
     r"""(?P<key>[A-Za-z_][A-Za-z0-9_.-]{0,60})(?P<close>["']?)(?P<separator>[ \t]*(?::|=>|\+?=)[ \t]*)(?:(?P<quote>["'])(?P<quoted>(?:\\.|(?!(?P=quote))[^\\\n])+)(?P=quote)|(?P<bare>[^\s,;}\]\)]+))"""
 )
 _KEY_GROUP = "key"
+_KEY_RUN_PATTERN = re.compile(r"[A-Za-z0-9_.-]+")
+_KEY_START_CHARACTERS = frozenset("ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz_")
+_LONGEST_KEY = 61
 _CLOSE_GROUP = "close"
 _SEPARATOR_GROUP = "separator"
 _ASSIGNMENT_SEPARATORS = frozenset({"=", "+="})
@@ -328,6 +352,22 @@ _SUFFIX_MARK = "."
 _SAMPLE_NAME_PARTS = ("example", "sample", "template", "dist", "default", "schema")
 _PACKAGE_MANIFEST_NAMES = frozenset({"package.json", "package-lock.json", "npm-shrinkwrap.json"})
 _COMMAND_MAP_KEYS = frozenset({"scripts", "bin"})
+
+
+class _JsonPlace(Enum):
+    """Where a JSON value stands: the whole text or a value inside a map, an item of a list, or a map's entry."""
+
+    VALUE = "value"
+    ITEM = "item"
+    ENTRY = "entry"
+
+
+class _JsonTask(NamedTuple):
+    place: _JsonPlace
+    key: str
+    value: Any
+    under_container: bool
+    path: str
 
 
 class KeyClass(str, Enum):
@@ -388,14 +428,47 @@ def mask_record_line(line: str, known_values: frozenset[str]) -> str:
     entry without its secrets (review of the code, 2026-12-07). A line that is not JSON is masked as text. Half of a
     character pair in the line stays in the result as is, so a caller writes it with an error handler such as
     backslashreplace, which keeps the line valid JSON."""
+    ending = line[len(line.rstrip("\r\n")) :]
+
     try:
         entry = json.loads(line)
+    except RecursionError:
+        return json.dumps({_RECORD_TYPE_KEY: _LEFT_OUT_TYPE, _LEFT_OUT_REASON_KEY: DEEP_MASK}) + ending
     except ValueError:
         return mask_record_text(line, known_values)
     else:
         masked = json.dumps(_mask_structure(entry, known_values, False, 0), ensure_ascii=False)
 
-        return mask_capture_addresses(masked) + line[len(line.rstrip("\r\n")) :]
+        return mask_capture_addresses(masked) + ending
+
+
+def list_record_spans(text: str) -> list[tuple[int, int]]:
+    """Where a record written as prose, such as the question log or a mail's title, holds a secret: what a tool's
+    result masks, and the design-tool capture addresses, except a value read from the text's JSON that cuts a word,
+    which the prose rules judge instead, since "pass" masked inside "password=pass1234" broke the label that masks
+    the rest (review of the plan, 2026-12-23)."""
+    spans = [
+        span
+        for span in _list_unmerged_spans(text, frozenset(), False, frozenset())
+        if span.kind != _KNOWN_VALUE_KIND or not _cuts_word(text, span)
+    ]
+
+    return [(span.start, span.end) for span in _merge_spans([*spans, *_list_capture_spans(text)])]
+
+
+def _cuts_word(text: str, span: _Span) -> bool:
+    is_cut_start = span.start > 0 and _is_word_pair(text[span.start - 1 : span.start + 1])
+    is_cut_end = span.end < len(text) and _is_word_pair(text[span.end - 1 : span.end + 1])
+
+    return is_cut_start or is_cut_end
+
+
+def _is_word_pair(pair: str) -> bool:
+    """Two word characters of one script: "pass" cuts password, but hunter2 is whole before a Korean particle
+    (hunter2로), which no ASCII value continues into (review of the code, 2026-12-23)."""
+    is_word = all(_WORD_CHARACTER_PATTERN.match(character) is not None for character in pair)
+
+    return is_word and pair[0].isascii() == pair[1].isascii()
 
 
 def mask_capture_addresses(text: str) -> str:
@@ -421,11 +494,16 @@ def _mask_spans(text: str, spans: list[_Span]) -> MaskResult:
     pieces = [
         piece
         for previous, span in zip([_Span(0, 0, ""), *spans], spans)
-        for piece in (text[previous.end : span.start], make_mask(text[span.start : span.end]))
+        for piece in (text[previous.end : span.start], _make_span_mask(text, span))
     ]
     tail = text[spans[-1].end :] if spans else text
 
     return MaskResult("".join([*pieces, tail]), tuple(span.kind for span in spans))
+
+
+def _make_span_mask(text: str, span: _Span) -> str:
+    """A text nested too deep to read is masked whole by one fixed mark rather than a hash of all of it."""
+    return DEEP_MASK if span.kind == TOO_DEEP_KIND else make_mask(text[span.start : span.end])
 
 
 def mask_tool_response(response: Any, known_values: frozenset[str], literal: bool) -> Any:
@@ -629,27 +707,97 @@ def _find_spans(
     literal: bool,
     command_maps: frozenset[str] = frozenset(),
 ) -> list[_Span]:
-    json_values = frozenset(
-        value for _path, value in list_json_secrets(text, command_maps) if len(value) >= _TEXT_VALUE_MIN_LENGTH
-    )
-    spans = [
-        *_list_token_spans(text),
-        *_list_header_spans(text),
-        *list_field_spans(text, literal),
-        *_list_value_spans(text, known_values | json_values),
-    ]
-    marks = [(found.start(), found.end()) for found in MASK_MARK_PATTERN.finditer(text)]
+    return _merge_spans(_list_unmerged_spans(text, known_values, literal, command_maps))
 
-    return _merge_spans([span for span in spans if not _overlaps_mark(span, marks)])
+
+def _list_unmerged_spans(
+    text: str,
+    known_values: frozenset[str],
+    literal: bool,
+    command_maps: frozenset[str],
+) -> list[_Span]:
+    """Every secret span outside the marks an earlier masking left, or the whole text when its JSON nests deeper
+    than the parser reads, since reading it as not JSON let a deep settings file through the read guard (review of
+    the plan, 2026-12-23)."""
+    json_secrets = list_json_secrets(text, command_maps)
+
+    if any(path == TOO_DEEP_KIND for path, _value in json_secrets):
+        return [_Span(0, len(text), TOO_DEEP_KIND)]
+    else:
+        values = known_values | {value for _path, value in json_secrets if len(value) >= _TEXT_VALUE_MIN_LENGTH}
+        spans = [
+            *_list_token_spans(text),
+            *_list_header_spans(text),
+            *list_field_spans(text, literal),
+            *_list_value_spans(text, values),
+        ]
+        marks = [(found.start(), found.end()) for found in MASK_MARK_PATTERN.finditer(text)]
+
+        return [span for span in spans if not _overlaps_mark(span, marks)]
 
 
 def _list_token_spans(text: str) -> Iterator[_Span]:
     return (
-        _Span(found.start(), found.end(), kind)
+        _Span(start, end, kind)
         for kind, pattern in _TOKEN_PATTERNS
         for found in pattern.finditer(text)
-        if len(set(found.group(0))) >= _TOKEN_MIN_DISTINCT
+        for start, end in _list_token_places(kind, found)
+        if len(set(text[start:end])) >= _TOKEN_MIN_DISTINCT
     )
+
+
+def _list_token_places(kind: str, found: re.Match[str]) -> list[tuple[int, int]]:
+    """Where a token stands in a found run: an API secret key needs a digit, which the pattern no longer looks ahead
+    for from each start; a JSON web token is the first three dotted parts that form one, as the pattern found them."""
+    if kind == API_KEY_KIND:
+        return [(found.start(), found.end())] if _DIGIT_PATTERN.search(found.group()) else []
+    elif kind == _WEB_TOKEN_KIND:
+        return _list_web_token_places(found)
+    else:
+        return [(found.start(), found.end())]
+
+
+def _list_web_token_places(found: re.Match[str]) -> list[tuple[int, int]]:
+    """Each token in the run, read from its first "eyJ" that starts a word, then a dot, a part starting with "eyJ",
+    a dot, and a last part, each part of at least eight characters after any "eyJ", as the earlier pattern did."""
+    parts = found.group().split(_WEB_TOKEN_SEPARATOR)
+    starts = [found.start()]
+    places = []
+    index = 0
+
+    for part in parts[:-1]:
+        starts.append(starts[-1] + len(part) + len(_WEB_TOKEN_SEPARATOR))
+    while index + 2 < len(parts):
+        head = _find_web_token_head(parts[index])
+        is_token_rest = (
+            _WEB_TOKEN_PART_PATTERN.fullmatch(parts[index + 1]) is not None
+            and _WEB_TOKEN_TAIL_PATTERN.fullmatch(parts[index + 2]) is not None
+        )
+
+        if head is not None and is_token_rest:
+            places.append((starts[index] + head, starts[index + 2] + len(parts[index + 2])))
+            index += 3
+        else:
+            index += 1
+    return places
+
+
+def _find_web_token_head(part: str) -> int | None:
+    """Where the first part of a token starts: its first "eyJ" at the start of the part or after a hyphen, with
+    enough characters after it; a later one is shorter, so it cannot be one either."""
+    head = next(
+        (
+            index
+            for index in range(len(part))
+            if part.startswith(_WEB_TOKEN_START, index) and (index == 0 or part[index - 1] == _WEB_TOKEN_JOINER)
+        ),
+        None,
+    )
+
+    if head is not None and len(part) - head - len(_WEB_TOKEN_START) >= _WEB_TOKEN_PART_MIN_LENGTH:
+        return head
+    else:
+        return None
 
 
 def _list_header_spans(text: str) -> Iterator[_Span]:
@@ -662,14 +810,28 @@ def _list_header_spans(text: str) -> Iterator[_Span]:
     passwords = (
         _Span(found.start(_VALUE_GROUP), found.end(_VALUE_GROUP), _URL_PASSWORD_KIND)
         for found in _URL_PASSWORD_PATTERN.finditer(text)
-        if not is_placeholder(found.group(_VALUE_GROUP))
+        if _has_scheme_before(text, found.start()) and not is_placeholder(found.group(_VALUE_GROUP))
     )
 
     return (span for group in (headers, passwords) for span in group)
 
 
+def _has_scheme_before(text: str, separator: int) -> bool:
+    """Whether a scheme ends at the "://" found at separator: a lowercase letter that starts a word, then scheme
+    characters up to it, as the pattern before matched them from the left."""
+    start = separator
+
+    while start > 0 and text[start - 1] in _SCHEME_CHARACTERS:
+        start -= 1
+    return any(
+        text[index] in _SCHEME_START_CHARACTERS
+        and (index == 0 or _WORD_CHARACTER_PATTERN.match(text[index - 1]) is None)
+        for index in range(start, separator)
+    )
+
+
 def list_field_spans(text: str, literal: bool) -> Iterator[_Span]:
-    for found in _KEY_VALUE_PATTERN.finditer(text):
+    for found in _list_key_values(text):
         group = _QUOTED_GROUP if found.group(_QUOTED_GROUP) is not None else _BARE_GROUP
         key = found.group(_KEY_GROUP)
 
@@ -679,11 +841,28 @@ def list_field_spans(text: str, literal: bool) -> Iterator[_Span]:
 
 def list_assignment_spans(text: str) -> Iterator[_Span]:
     """A value that starts with `$` names another variable or a command rather than holding one."""
-    for found in _KEY_VALUE_PATTERN.finditer(text):
+    for found in _list_key_values(text):
         group = _QUOTED_GROUP if found.group(_QUOTED_GROUP) is not None else _BARE_GROUP
 
         if _is_variable_assignment(found) and not found.group(group).startswith(_REFERENCE_START):
             yield _Span(found.start(group), found.end(group), f"{_FIELD_KIND_PREFIX}{found.group(_KEY_GROUP)}")
+
+
+def _list_key_values(text: str) -> Iterator[re.Match[str]]:
+    """The matches _KEY_VALUE_PATTERN.finditer gives, tried once for each run of key characters: a key ends where its
+    run does, since nothing after a key is a key character, so only the first character within a key's length of the
+    run's end that can start a key can match, and a later one fails as it does. The pattern tried from every
+    character went back up to 61 characters each time, 1.1 s on 800,000 letters (2026-12-23)."""
+    position = 0
+
+    for run in _KEY_RUN_PATTERN.finditer(text):
+        first = max(run.start(), run.end() - _LONGEST_KEY, position)
+        start = next((index for index in range(first, run.end()) if text[index] in _KEY_START_CHARACTERS), None)
+        found = _KEY_VALUE_PATTERN.match(text, start) if start is not None else None
+
+        if found is not None:
+            position = found.end()
+            yield found
 
 
 def _is_variable_assignment(found: re.Match[str]) -> bool:
@@ -726,60 +905,83 @@ def _merge_spans(spans: list[_Span]) -> list[_Span]:
 
 def list_json_secrets(text: str, command_maps: frozenset[str] = frozenset()) -> list[tuple[str, str]]:
     """Each secret value of a JSON text with the path of its field, judged by parsed keys; the texts in a map named in
-    `command_maps` are commands named by their keys, which the token shapes still check."""
+    `command_maps` are commands named by their keys, which the token shapes still check. A text nested deeper than the
+    parser reads gives one entry under TOO_DEEP_KIND with no value, so a caller masks or refuses it whole rather than
+    reading it as not JSON (2026-12-23)."""
     if text.lstrip().startswith(_JSON_STARTS):
         try:
-            return list(_iter_json_secrets(json.loads(text), False, "", command_maps))
+            parsed = json.loads(text)
         except ValueError:
             return []
+        except RecursionError:
+            return [(TOO_DEEP_KIND, "")]
+        else:
+            return list(_iter_json_secrets(parsed, command_maps))
     else:
         return []
 
 
-def _iter_json_secrets(
-    value: Any,
-    under_container: bool,
-    path: str,
-    command_maps: frozenset[str],
-) -> Iterator[tuple[str, str]]:
-    if isinstance(value, dict):
-        for key, item in value.items():
-            yield from _iter_entry_secrets(str(key), item, under_container, f"{path}.{key}", command_maps)
-    elif isinstance(value, list):
-        for item in value:
-            if isinstance(item, str) and under_container and is_random_value(item):
-                yield (f"{_JSON_KIND_PREFIX}{path}[]", item)
-            else:
-                yield from _iter_json_secrets(item, under_container, path, command_maps)
+def _iter_json_secrets(value: Any, command_maps: frozenset[str]) -> Iterator[tuple[str, str]]:
+    """The secrets in the order a reading from the top finds them, with a stack of its own rather than recursion,
+    since a text nested 600 deep parsed but stopped the recursive reading (2026-12-23)."""
+    tasks = [_JsonTask(_JsonPlace.VALUE, "", value, False, "")]
+
+    while tasks:
+        found, children = _read_json_task(tasks.pop(), command_maps)
+
+        yield from found
+        tasks.extend(reversed(children))
 
 
-def _iter_entry_secrets(
-    key: str,
-    item: Any,
-    under_container: bool,
-    path: str,
+def _read_json_task(
+    task: _JsonTask,
     command_maps: frozenset[str],
-) -> Iterator[tuple[str, str]]:
+) -> tuple[list[tuple[str, str]], list[_JsonTask]]:
+    if task.place == _JsonPlace.ENTRY:
+        return _read_json_entry(task, command_maps)
+    elif task.place == _JsonPlace.ITEM and isinstance(task.value, str):
+        is_secret = task.under_container and is_random_value(task.value)
+
+        return ([(f"{_JSON_KIND_PREFIX}{task.path}[]", task.value)] if is_secret else [], [])
+    elif isinstance(task.value, dict):
+        entries = [
+            _JsonTask(_JsonPlace.ENTRY, str(key), item, task.under_container, f"{task.path}.{key}")
+            for key, item in task.value.items()
+        ]
+
+        return ([], entries)
+    elif isinstance(task.value, list):
+        return ([], [_JsonTask(_JsonPlace.ITEM, "", item, task.under_container, task.path) for item in task.value])
+    else:
+        return ([], [])
+
+
+def _read_json_entry(
+    task: _JsonTask,
+    command_maps: frozenset[str],
+) -> tuple[list[tuple[str, str]], list[_JsonTask]]:
     """A field holding a credential counts whatever its form, a number only for a password or a code; a random value
     counts under a field that describes a credential or inside a container of them."""
-    key_class = read_key_class(key)
-    kind = f"{_JSON_KIND_PREFIX}{path}"
+    key, item = task.key, task.value
+    kind = f"{_JSON_KIND_PREFIX}{task.path}"
 
     if isinstance(item, bool) or item is None:
-        yield from ()
+        return ([], [])
     elif isinstance(item, (str, int, float)):
         text = str(item)
-        numeric = not isinstance(item, str)
+        is_secret = _is_json_secret(key, text, not isinstance(item, str), task.under_container)
 
-        yield from [(kind, text)] if _is_json_secret(key, text, numeric, under_container) else []
-    elif isinstance(item, list) and key_class == KeyClass.SECRET:
-        yield from ((f"{kind}[]", entry) for entry in item if isinstance(entry, str) and is_random_value(entry))
+        return ([(kind, text)] if is_secret else [], [])
+    elif isinstance(item, list) and read_key_class(key) == KeyClass.SECRET:
+        return ([(f"{kind}[]", entry) for entry in item if isinstance(entry, str) and is_random_value(entry)], [])
     elif isinstance(item, dict) and key in command_maps:
         commands = {name: entry for name, entry in item.items() if not isinstance(entry, str)}
 
-        yield from _iter_json_secrets(commands, under_container, path, command_maps)
+        return ([], [_JsonTask(_JsonPlace.VALUE, "", commands, task.under_container, task.path)])
     else:
-        yield from _iter_json_secrets(item, under_container or key.lower() in _CONTAINER_WORDS, path, command_maps)
+        is_under = task.under_container or key.lower() in _CONTAINER_WORDS
+
+        return ([], [_JsonTask(_JsonPlace.VALUE, "", item, is_under, task.path)])
 
 
 def _is_json_secret(key: str, text: str, numeric: bool, under_container: bool) -> bool:
@@ -857,5 +1059,5 @@ def _looks_like_code_value(value: str) -> bool:
 def _parses_as_json(text: str) -> bool:
     try:
         return isinstance(json.loads(text), (dict, list))
-    except ValueError:
+    except (ValueError, RecursionError):
         return False

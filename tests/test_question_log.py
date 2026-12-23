@@ -500,6 +500,10 @@ TraceDecider = Callable[[re.Match[str]], tuple[tuple[int, int, Optional[str]], .
 INSTALLED_VALUE = r"[^\s\"',]+"
 INSTALLED_VALUE_GROUP = "value"
 HIDDEN_VALUE = "hidden value"
+MARK_RULE = "mark"
+SPAN_SHOWN = "shown"
+SPAN_HIDDEN = "hidden"
+SPAN_INSERTED = "inserted"
 # The same span in places a rule reads differently, so a rendering kept for one place and reused in another shows.
 KEPT_SPAN_TEXTS = (
     "(토큰 사용량) 토큰 사용량) 끝",
@@ -1272,12 +1276,17 @@ class MaskSecretsTest(unittest.TestCase):
                 self.assertLess(time.monotonic() - started, SLOW_TEXT_SECONDS)
 
     def test_stays_near_the_installed_rules_time_on_long_lines(self) -> None:
+        """The masking also runs the shared rules it took in (plan-mask-merge, 2026-12-23), so their own time on the
+        text counts with the installed rule's."""
         for name, text in LONG_LINES.items():
             with self.subTest(text=name):
+                shared_seconds = _time_masking(sys.modules["secret_prose"].list_record_spans, text)
                 installed_seconds = _time_masking(question_log_installed_rule.mask_secrets, text)
                 branch_seconds = _time_masking(self.question_log.mask_secrets, text)
+                budget = shared_seconds + SLOWER_THAN_INSTALLED * installed_seconds + SLOW_TEXT_SECONDS / 4
 
-                self.assertLess(branch_seconds, SLOWER_THAN_INSTALLED * installed_seconds + SLOW_TEXT_SECONDS / 4)
+                self.assertLess(shared_seconds, SLOW_TEXT_SECONDS)
+                self.assertLess(branch_seconds, budget)
 
     def test_stops_restoring_after_many_spans_in_one_text(self) -> None:
         text = " ".join(f"토큰 {count}으로 제한한다" for count in range(150000, 150000 + MANY_SPANS))
@@ -1363,12 +1372,14 @@ def _compare_with_installed(question_log: ModuleType, text: str) -> MaskComparis
     output shows only as a label word or connector; restored maps the others it shows to their rule. The live steps
     are traced without the renderings the masking keeps, so the comparison of outputs also checks that keeping them
     changes nothing."""
-    installed = _trace_masking(text, _list_installed_steps())
-    branch = _trace_masking(text, _list_live_steps(question_log))
+    installed = _trace_masking(text, _list_installed_steps(), None)
+    prose = sys.modules["secret_prose"]
+    branch = _trace_masking(text, _list_live_steps(prose), prose)
     shown_again = installed.hidden & branch.visible
+    beside_marks = _list_marks_punctuation(text, installed.hidden, branch.shown)
     leaked = {
         index
-        for index in shown_again
+        for index in shown_again - beside_marks
         if index not in branch.shown or (index in installed.values and branch.shown[index] in LABEL_RULES)
     }
 
@@ -1379,8 +1390,25 @@ def _compare_with_installed(question_log: ModuleType, text: str) -> MaskComparis
     return MaskComparison(
         branch.output,
         leaked,
-        {index: branch.shown[index] for index in shown_again if index not in leaked},
+        {index: branch.shown.get(index, MARK_RULE) for index in shown_again if index not in leaked},
     )
+
+
+def _list_marks_punctuation(text: str, hidden: set[int], shown: dict[int, str]) -> set[int]:
+    """The spaces and punctuation in a run the installed rule hid that holds a mark an earlier masking left
+    (the :// and @ around a mark in an address, the space after Bearer), which the live masking shows since the
+    mark ends the value; a letter or digit there stays a leak."""
+    beside: set[int] = set()
+    run: list[int] = []
+
+    for index in [*range(len(text)), len(text)]:
+        if index < len(text) and index in hidden:
+            run.append(index)
+        else:
+            if any(shown.get(place) == MARK_RULE for place in run):
+                beside.update(place for place in run if not text[place].isalnum())
+            run = []
+    return beside
 
 
 def _list_installed_steps() -> list[tuple[re.Pattern[str], TraceDecider]]:
@@ -1397,23 +1425,36 @@ def _list_installed_steps() -> list[tuple[re.Pattern[str], TraceDecider]]:
     return steps
 
 
-def _list_live_steps(question_log: ModuleType) -> list[tuple[re.Pattern[str], TraceDecider]]:
-    """The live steps, each label step split by a renderer of its own, as mask_secrets makes one for each step."""
+def _list_live_steps(prose: ModuleType) -> list[tuple[re.Pattern[str], TraceDecider]]:
+    """The live steps after the first spans and the marks' stand-ins, each label step split by a renderer of its own,
+    as mask_prose makes one for each step."""
     return [
-        (pattern, decide if decide is question_log._mask_whole else question_log._LabelRenderer(decide).decide)
-        for pattern, decide in question_log._list_mask_steps()
+        (pattern, decide if decide is prose._mask_whole else prose._LabelRenderer(decide).decide)
+        for pattern, decide in prose._list_mask_steps()
     ]
 
 
-def _trace_masking(text: str, steps: list[tuple[re.Pattern[str], TraceDecider]]) -> MaskTrace:
+def _trace_masking(
+    text: str,
+    steps: list[tuple[re.Pattern[str], TraceDecider]],
+    prose: ModuleType | None,
+) -> MaskTrace:
     """Runs the steps as mask_secrets does, rendering each match from its decided pieces, and follows every
     character of text: the indexes any step hid, those hidden as a label's value, the prose rule (or else the
-    label rule) that showed each index inside a match, and the indexes left in the output."""
+    label rule) that showed each index inside a match, and the indexes left in the output. For the live masking
+    (prose), the marks an earlier masking left are shown under the mark rule while the steps read their stand-ins,
+    which keep every index in place, and the first spans are hidden last by their original indexes."""
     current, origins = text, list(range(len(text)))
     hidden: set[int] = set()
     values: set[int] = set()
     shown: dict[int, str] = {}
+    protected: Any = None
 
+    if prose is not None:
+        for found in prose._MARK_PATTERN.finditer(text):
+            shown.update({origin: MARK_RULE for origin in range(found.start(), found.end())})
+        protected = prose._protect_marks(text)
+        current = protected.text
     for pattern, decide in steps:
         parts: list[str] = []
         kept: list[int] = []
@@ -1446,7 +1487,39 @@ def _trace_masking(text: str, steps: list[tuple[re.Pattern[str], TraceDecider]])
         parts.append(current[last:])
         kept.extend(origins[last:])
         current, origins = "".join(parts), kept
+    if prose is not None:
+        first = {index for start, end in prose._list_first_spans(text) for index in range(start, end)}
+        current, origins = _hide_first_spans(current, origins, first)
+        hidden.update(first)
+    if prose is not None:
+        current = prose._restore_marks(current, protected)
     return MaskTrace(current, hidden, values, shown, {origin for origin in origins if origin >= 0})
+
+
+def _hide_first_spans(current: str, origins: list[int], first: set[int]) -> tuple[str, list[int]]:
+    """A first span's characters become one mark, joined with a step's mark right before or after them."""
+    parts: list[str] = []
+    kept: list[int] = []
+    index = 0
+    last = SPAN_SHOWN
+
+    while index < len(current):
+        if origins[index] < 0:
+            parts.append("" if last == SPAN_HIDDEN else MASK)
+            kept.extend([] if last == SPAN_HIDDEN else [-1] * len(MASK))
+            last = SPAN_INSERTED
+            index += len(MASK)
+        elif origins[index] in first:
+            parts.append("" if last != SPAN_SHOWN else MASK)
+            kept.extend([] if last != SPAN_SHOWN else [-1] * len(MASK))
+            last = SPAN_HIDDEN
+            index += 1
+        else:
+            parts.append(current[index])
+            kept.append(origins[index])
+            last = SPAN_SHOWN
+            index += 1
+    return "".join(parts), kept
 
 
 def _hide_whole(found: re.Match[str]) -> tuple[tuple[int, int, None], ...]:
