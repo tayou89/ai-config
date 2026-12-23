@@ -40,7 +40,8 @@ import sys
 import threading
 import time
 from collections.abc import Callable, Iterator
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
+from datetime import datetime, timezone
 from pathlib import Path
 from types import ModuleType
 from typing import Protocol, TextIO
@@ -72,10 +73,17 @@ SEARCH_OPTION = "--search"
 CARBON_OPTION = "--carbon"
 FILE_LIST_SUFFIX = ".files.txt"
 MAXIMUM_READ_FIRST_PATHS = 12
+# A file over this many bytes is paged through at 46,080 bytes a read, nearly half of all the week of 2026-12-21 read.
+LARGE_READ_FIRST_BYTES = 100_000
 READ_FIRST_HEADING = re.compile(r"^\s*(#{1,6})\s+\W*(read first\b|먼저 읽을)", re.IGNORECASE)
 OPEN_WHEN_NEEDED_HEADING = re.compile(r"^\s*#{1,6}\s+\W*(open when needed\b|열어 볼)", re.IGNORECASE)
 MARKDOWN_HEADING = re.compile(r"^\s*(#{1,6})\s+\S")
-LARGE_BRIEF_LINE = re.compile(r"^Large brief:[ \t]*(?!<reason>)\S", re.MULTILINE)
+LARGE_BRIEF_LINE = gemini.build_filled_line_pattern("Large brief")
+WHOLE_LARGE_FILE_LINE = gemini.build_filled_line_pattern("Whole large file")
+# A home-relative path, which briefs use for installed copies; only the size check reads it.
+HOME_PATH = re.compile(rf"(?<![\w.~/])~/{gemini.PATH_CHARACTERS}+")
+# The review's own diff is read whole whatever its size.
+DIFF_SUFFIXES = (".diff", ".patch")
 CODE_FENCE = re.compile(r"^\s*(```|~~~)")
 STOPPED_OUTPUT_WAIT_SECONDS = 30
 GEMINI_REVIEWER = "gemini"
@@ -568,7 +576,8 @@ def run_codex_review(brief: Path, brief_text: str, root: Path) -> int:
 def run_gemini_review(brief: Path, brief_text: str, root: Path, model: str) -> int:
     """Gemini keeps no reservation: it runs only reviews, so one of this computer's review slots, its remaining share,
     and its read-only agent are checked before each start, and nothing is written when a check or the size of the
-    command refuses; the slot stays held until the run ends."""
+    command refuses, apart from the ledger line a refused start leaves; the slot stays held until the run ends."""
+    check_read_first_sizes(brief_text)
     slot = gemini.take_review_slot(Path.home(), topic_of(brief))
 
     try:
@@ -584,7 +593,10 @@ def _run_gemini_review_in_slot(brief: Path, brief_text: str, root: Path, slot: g
 
     gemini.check_argument_size(prompt, "brief")
     gemini.check_reviewer_agent(Path.home())
-    gemini.check_limits(gemini.read_limits(), len(slot.others))
+    limits = gemini.read_limits()
+    entry = _start_ledger_entry(brief, model, limits, len(slot.others))
+
+    _check_start(entry, brief_text)
     reviewed = [root, folder, *gemini.list_brief_folders(brief_text)]
     scanned = [*reviewed, *gemini.list_cut_path_folders(brief_text)]
     used = [str(root), str(folder), *gemini.list_brief_paths(brief_text)]
@@ -610,10 +622,67 @@ def _run_gemini_review_in_slot(brief: Path, brief_text: str, root: Path, slot: g
             f"written whole ({error.describe()}); see {files.folder / files.log}",
             file=sys.stderr,
         )
+        _record_end(entry, gemini.LedgerResult.FAILED, gemini.TokenUsage())
         return OUTPUT_INCOMPLETE_EXIT
+    except KeyboardInterrupt:
+        _record_end(entry, gemini.LedgerResult.INTERRUPTED, gemini.TokenUsage())
+        raise
     finally:
         os.close(folder_descriptor)
-    return _report_gemini_outcome(outcome, files)
+    returncode = _report_gemini_outcome(outcome, files)
+    result = gemini.LedgerResult.ANSWERED if outcome.is_success() else gemini.LedgerResult.FAILED
+
+    _record_end(entry, result, outcome.usage)
+    return returncode
+
+
+def _start_ledger_entry(brief: Path, model: str, limits: "gemini.Limits | None", others: int) -> gemini.LedgerEntry:
+    """The ledger keeps each review's cost, as no review's cost had been kept when the week ran out in two days
+    (2026-12-23). The line is written when a check refuses the start or the run ends; it starts as interrupted, which
+    an interrupt while the file list is written, before agy starts, also leaves, with no tokens."""
+    now = datetime.now(timezone.utc)
+    started = _format_clock(now)
+
+    return gemini.LedgerEntry(
+        topic_of(brief),
+        model,
+        started,
+        started,
+        others,
+        gemini.LedgerResult.INTERRUPTED,
+        gemini.find_pace(limits, now),
+        limits,
+        gemini.TokenUsage(),
+    )
+
+
+def _check_start(entry: gemini.LedgerEntry, brief_text: str) -> None:
+    """A start the share or the pace refuses is kept in the ledger too, so the week's record shows each floor refusal
+    and each Carbon review that went to the fallback reviewer."""
+    try:
+        gemini.check_limits(entry.before, entry.others_running)
+        gemini.check_carbon_pace(entry.pace, entry.model, brief_text)
+    except gemini.GeminiRefusal as refusal:
+        is_pace = isinstance(refusal, gemini.PaceRefusal)
+        result = gemini.LedgerResult.REFUSED_BY_PACE if is_pace else gemini.LedgerResult.REFUSED_BY_SHARE
+
+        gemini.record_review(Path.home(), replace(entry, result=result))
+        raise
+    gemini.warn_pace(entry.pace, entry.model)
+
+
+def _record_end(entry: gemini.LedgerEntry, result: gemini.LedgerResult, usage: gemini.TokenUsage) -> None:
+    """Recorded after the outcome is reported, and without reading the share again, so the ledger never delays or
+    changes a finished review."""
+    gemini.record_review(Path.home(), replace(entry, ended=_read_clock(), result=result, usage=usage))
+
+
+def _read_clock() -> str:
+    return _format_clock(datetime.now(timezone.utc))
+
+
+def _format_clock(moment: datetime) -> str:
+    return moment.isoformat(timespec="seconds")
 
 
 def _run_gemini_in_new_files(
@@ -762,14 +831,17 @@ def _read_file_names(root: Path) -> str:
 
 
 def _add_reading_note(brief_text: str, root: Path, file_list: Path) -> str:
-    """The reviewer has no folder listing, search, or Git, and every read step sends all it has read again, so the
-    note keeps it to the brief's first part and whole-file reads; it still opens what its judgment needs, as the user
-    decided on 2026-11-25 (12-11: reviews that swept the project read 25 to 64 files in 68 to 204 reads)."""
+    """The reviewer has no folder listing, search, or Git, and the share counts what it newly reads, so the note keeps
+    it to the brief's first part, read whole, and to line ranges of large files; it still opens what its judgment
+    needs, as the user decided on 2026-11-25 (12-11: reviews that swept the project read 25 to 64 files in 68 to 204
+    reads; 12-23: paging through files over 100 KB was 45% of all the week of 2026-12-21 read)."""
     note = (
         "Reading: you read files by absolute path and run no commands; you may ask for several files at once. Read "
         "the brief's 'Read first' files first, each whole rather than in line-range pieces unless the brief gives a "
-        "range; one read returns at most 800 lines or 46,080 bytes, so ask for all parts of a larger file in the same "
-        "turn, by line range or byte offset, and no range past its end. Then open other files, from 'Open when "
+        "range; one read returns at most 800 lines or 46,080 bytes, so ask for all parts of a 'Read first' file "
+        "larger than that in the same turn, by line range or byte offset, and no range past its end. Of any other "
+        "file over 100 KB read only the line ranges the brief or your judgment points to, never the whole file page "
+        "by page, since every page counts against the share. Then open other files, from 'Open when "
         "needed' or paths you meet, only where your judgment needs them, and list in your answer what you opened and "
         "why. Do not read through the project to find other occurrences or history: use the search and history files "
         f"the brief gives, and name a missing one as a gap in the brief. The project root is {root}; its tracked files "
@@ -781,27 +853,64 @@ def _add_reading_note(brief_text: str, root: Path, file_list: Path) -> str:
 
 
 def check_reading_list(brief_text: str) -> None:
-    """Every file the reviewer reads first is sent again at each later step, so a long first list spends the share
-    before any judgment (2026-12-11: briefs naming 17 to 53 paths); 'Large brief: <reason>' lets a change that needs
-    them all through."""
+    """Every file the reviewer reads first is new input the share counts before any judgment (2026-12-11: briefs
+    naming 17 to 53 paths); 'Large brief: <reason>' lets a change that needs them all through."""
     paths, has_heading = list_read_first_paths(brief_text)
-    where = "the brief's 'Read first' part names" if has_heading else "the brief has no 'Read first' heading and names"
 
     if len(paths) > MAXIMUM_READ_FIRST_PATHS and not LARGE_BRIEF_LINE.search(brief_text):
         raise ValueError(
-            f"{where} {len(paths)} files, more than {MAXIMUM_READ_FIRST_PATHS}; put the diff and the main changed "
-            "files or sections under a 'Read first' heading, the rest under 'Open when needed', or add a line 'Large "
-            "brief: <reason>' when the review needs them all"
+            f"{_describe_read_first(has_heading)} {len(paths)} files, more than {MAXIMUM_READ_FIRST_PATHS}; put the "
+            "diff and the main changed files or sections under a 'Read first' heading, the rest under 'Open when "
+            "needed', or add a line 'Large brief: <reason>' when the review needs them all"
         )
+
+
+def check_read_first_sizes(brief_text: str) -> None:
+    """Gemini pages a file over 100 KB named whole in 'Read first' through in full, as it cannot search (2026-12-23:
+    nearly half of all the week of 2026-12-21 read); a line range, or a diff, which is the work itself, is read as
+    named, and 'Whole large file: <reason>' lets a review that needs the whole file through."""
+    names, has_heading = _list_read_first_names(brief_text)
+    named = [*names, *_list_read_first_home_paths(brief_text)]
+    whole = {name for name in named if _find_local_path(name) == name and not name.endswith(DIFF_SUFFIXES)}
+    large = sorted(path for path in whole if os.path.isfile(path) and os.path.getsize(path) > LARGE_READ_FIRST_BYTES)
+
+    if large and not WHOLE_LARGE_FILE_LINE.search(brief_text):
+        raise ValueError(
+            f"{_describe_read_first(has_heading)} {', '.join(large)} whole, over {LARGE_READ_FIRST_BYTES:,} bytes; put "
+            "first only the parts the work turns on with their surroundings (that file's diff with 50 lines of "
+            "context, an excerpt in the work-data folder, or line ranges written <path>:<first>-<last>) and the whole "
+            "file under 'Open when needed', or add a line 'Whole large file: <reason>' when the review needs it whole"
+        )
+
+
+def _describe_read_first(has_heading: bool) -> str:
+    return "the brief's 'Read first' part names" if has_heading else "the brief has no 'Read first' heading and names"
 
 
 def list_read_first_paths(brief_text: str) -> tuple[set[str], bool]:
     """The local files under the 'Read first' heading, or in the whole brief when it has none, each once whatever line
     range or link form names it, and whether the heading was there."""
-    lines, has_heading = _find_read_first_lines(brief_text.splitlines())
-    paths = {path for named in gemini.list_named_paths("\n".join(lines)) if (path := _find_local_path(named))}
+    names, has_heading = _list_read_first_names(brief_text)
 
-    return paths, has_heading
+    return _find_local_paths(names), has_heading
+
+
+def _list_read_first_names(brief_text: str) -> tuple[list[str], bool]:
+    """Each path the 'Read first' part names as written, with any line range."""
+    lines, has_heading = _find_read_first_lines(brief_text.splitlines())
+
+    return gemini.list_named_paths("\n".join(lines)), has_heading
+
+
+def _list_read_first_home_paths(brief_text: str) -> list[str]:
+    """Each `~/` path the 'Read first' part names, expanded, so a large installed copy named that way is counted too."""
+    lines, _ = _find_read_first_lines(brief_text.splitlines())
+
+    return [os.path.expanduser(path) for path in HOME_PATH.findall("\n".join(lines))]
+
+
+def _find_local_paths(names: list[str]) -> set[str]:
+    return {path for name in names if (path := _find_local_path(name))}
 
 
 def _find_read_first_lines(lines: list[str]) -> tuple[list[str], bool]:
