@@ -394,6 +394,7 @@ class OwnerGuardTest(unittest.TestCase):
         about whether the call names its folder, its handle, or neither, when Orca closes the active pane of the
         workspace it runs in, which may be any of its terminals; the folder's own session closes its terminals as
         before (review, 2026-12-07)."""
+        self.world.use_new_processes()
         dev = self.terminal("dev")
         commands = [
             f"orca terminal close --worktree 'path:{self.worktree}' --all",
@@ -1213,6 +1214,7 @@ class OwnerClaimTest(unittest.TestCase):
         self.assertEqual(self.world.decide(OTHER, "Write", self.write_input, self.world.root), PASS)
 
     def test_an_asked_take_stays_noted_until_its_step_after_the_call_takes_the_folder(self) -> None:
+        self.world.use_new_processes()
         gaps = self.world.git_directory(self.worktree) / GAPS_FILE_NAME
 
         self.world.write(self.worktree, "left.txt", "left behind\n")
@@ -1271,6 +1273,7 @@ class OwnerClaimTest(unittest.TestCase):
     def test_a_take_left_noted_after_another_session_won_stops_the_owners_commit_until_shown_once(self) -> None:
         """The note a failed step after the call leaves reaches the owner's real commit, which is refused for the gap
         while its owner record stays sound, and goes ahead once the guard's dialog has shown it."""
+        self.world.use_new_processes()
         gaps = self.world.git_directory(self.worktree) / GAPS_FILE_NAME
 
         self.world.write(self.worktree, LEFT_FILE, "left behind\n")
@@ -1335,6 +1338,7 @@ class OwnerClaimTest(unittest.TestCase):
         self.assertEqual(self.world.read_owner(self.worktree)["method"], "app-worktree")
 
     def test_session_start_in_the_folder_the_app_made_claims_it(self) -> None:
+        self.world.use_new_processes()
         self.world.write_app_record(OTHER, worktreePath=str(self.worktree), cwd=str(self.worktree))
         self.world.run_guard(OTHER, "", {}, self.worktree, SESSION_START)
         self.assertEqual(self.world.read_owner_cli(self.worktree), OTHER.cli)
