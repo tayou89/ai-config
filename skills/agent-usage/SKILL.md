@@ -30,9 +30,9 @@ Handle optional tasks that need only a handful of tool calls in the current sess
 
 Before proposing agents, estimate token cost (file count × avg complexity) and remaining budget. Adjust agent count accordingly — fewer agents with broader scope when budget is tight, with the rationale for the count in the proposal.
 
-## 6. Team Agents
+## 6. Team Agents and Named Subagents
 
-Create or delete team agents only as section 1 sets for agents.
+Create or delete team agents only as section 1 sets for agents. Start a subagent without `name` unless another agent must reach it by name, continue it with `SendMessage` to the agent ID its start returned, keeping that ID with the stage's record, and stop a named one with `TaskStop` once its result is recorded and nothing will message it again. In Claude Code a named subagent is a teammate that stays alive and idle after its result until stopped, while an unnamed one ends with its result and still runs in the background (Claude Code 2.1.351 Agent results `teammate_spawned` and `async_launched`, TeammateIdle hooks, ListAgents rows, observed 2026-12-23), and Orca lists each living teammate under its session and, after an Orca restart, kept stopped ones listed while another named one was alive (Orca 1.4.314 and 1.4.320 roster code and saved status, read 2026-12-23).
 
 ## 7. Independent Review
 
