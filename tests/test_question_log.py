@@ -868,6 +868,15 @@ class QuestionLogTest(unittest.TestCase):
         self.assertIn("notes copy failed", result.stdout)
         self.assertIn(DEPLOY_TARGET, (self.log / "decisions.jsonl").read_text(encoding="utf-8"))
 
+    def test_reading_gets_a_note_that_settled_matters_are_not_asked(self) -> None:
+        command = [sys.executable, str(ANSWERS_SCRIPT), "add", "--target", DEPLOY_TARGET, "--answer", "해"]
+        arguments = ["--relation", "approve", "--scope", "once", "--source", "session-0"]
+        with_reading = self._run_process([*command, *arguments, "--reading", "목표 문장만 정함"], "")
+        without_reading = self._run_process([*command, *arguments], "")
+
+        self.assertIn("gets its own add and is not asked again", with_reading.stdout)
+        self.assertNotIn("gets its own add", without_reading.stdout)
+
     def test_unreadable_decisions_never_empty_a_good_copy(self) -> None:
         self._add_decision(DEPLOY_TARGET, "해", "approve")
         copy = next(self.export.glob("decisions-*.jsonl"))
