@@ -110,7 +110,8 @@ class _Mode(str, Enum):
 @dataclass(frozen=True)
 class _Job:
     name: str
-    title: str
+    label: str
+    tab_title: str
     workspace: Path
     runner: tuple[str, ...]
     start_time: CalendarTime
@@ -142,7 +143,8 @@ _JOBS = {
     for job in (
         _Job(
             name="vault-weekly",
-            title="보관함 주간 점검",
+            label="보관함 주간 점검",
+            tab_title="vault weekly check",
             workspace=_HOME / "Desktop/project/second-brain",
             runner=("vault-weekly.py", "run"),
             start_time=CalendarTime(hour=9, minute=0, weekday=1),
@@ -151,7 +153,8 @@ _JOBS = {
         ),
         _Job(
             name="notes-snapshot",
-            title="노트 날마다 사본",
+            label="노트 날마다 사본",
+            tab_title="notes daily copy",
             workspace=_HOME,
             runner=("notes-snapshot.py",),
             start_time=CalendarTime(hour=12, minute=0),
@@ -239,7 +242,7 @@ def _enable_job(job: _Job, catch_up: bool) -> None:
     agent = launch_agents.Agent(job.name, arguments, job.start_time, job.log_file)
 
     launch_agents.install_agent(agent)
-    print(f"{job.title} 예약을 켰습니다: {agent.path}")
+    print(f"{job.label} 예약을 켰습니다: {agent.path}")
     _print_status([job])
 
 
@@ -258,7 +261,7 @@ def _disable_job(job: _Job) -> None:
     kept = job.state_folder / f"{_DISABLED_PREFIX}{_make_stamp()}{launch_agents.AGENT_SUFFIX}"
 
     launch_agents.remove_agent(job.name, kept)
-    print(f"{job.title} 예약을 껐습니다. 예약 파일은 {kept}에 두었습니다.")
+    print(f"{job.label} 예약을 껐습니다. 예약 파일은 {kept}에 두었습니다.")
 
 
 def _start_job(job: _Job, orca: Path) -> int:
@@ -324,7 +327,7 @@ def _open_tab(job: _Job, due: datetime, mode: _Mode, orca: Path) -> bool:
     slot = _format_slot(due)
     command = [sys.executable, *_PYTHON_OPTIONS, str(_find_own_script()), _Command.TAB_ENTRY.value, job.name, slot]
     command += [_MODE_OPTION, mode.value, _ORCA_OPTION, str(orca)]
-    title = job.title if mode == _Mode.RUN else f"{job.title} ({mode.value})"
+    title = job.tab_title if mode == _Mode.RUN else f"{job.tab_title} ({mode.value})"
     record = {_STATE_KEY: _TabState.OPENING.value, _SLOT_KEY: slot, _MODE_KEY: mode.value, _OPENED_AT_KEY: _now_text()}
     created = [str(orca), "terminal", "create", "--worktree", f"path:{job.workspace}", "--title", title]
 
@@ -443,7 +446,7 @@ def _report_cut_run(job: _Job) -> None:
             if job.cut_report is not None:
                 _write_json(job.state_folder / _CUT_PENDING_FILE, {_STARTED_AT_KEY: started})
             else:
-                _append_bulletin(f"{job.title} 끊김 · {started}에 시작한 실행이 끝나기 전에 멈춤(맥이나 Orca 꺼짐)")
+                _append_bulletin(f"{job.label} 끊김 · {started}에 시작한 실행이 끝나기 전에 멈춤(맥이나 Orca 꺼짐)")
             _log(job, f"끊긴 실행을 찾음: {record}")
 
 
@@ -471,7 +474,7 @@ def _run_now(job: _Job) -> None:
             elif not _open_tab(job, due, _Mode.RUN, orca):
                 raise _JobError("Orca가 탭을 열지 못함")
             else:
-                print(f"{job.title} 이번 몫을 Orca 탭에서 시작했습니다.")
+                print(f"{job.label} 이번 몫을 Orca 탭에서 시작했습니다.")
     except BlockingIOError:
         raise _JobError("예약 시작이 이미 기다리고 있음: 잠시 뒤 status로 확인해 주세요") from None
 
@@ -488,7 +491,7 @@ def _rehearse(job: _Job) -> None:
         job.state_folder.mkdir(parents=True, exist_ok=True)
         (job.state_folder / _REHEARSAL_FILE).write_text(_now_text(), encoding=_ENCODING)
         launch_agents.start_agent_now(job.name)
-        print(f"{job.title} 예약 길 시험을 시작했습니다. 기록: {job.log_file}")
+        print(f"{job.label} 예약 길 시험을 시작했습니다. 기록: {job.log_file}")
 
 
 def _wait_for_free_lock(path: Path) -> bool:
@@ -507,7 +510,7 @@ def _print_status(jobs: list[_Job]) -> None:
         cuts = sorted(job.state_folder.glob(f"{_CUT_PREFIX}*{_JSON_SUFFIX}"))
         pending = (job.state_folder / _CUT_PENDING_FILE).exists()
 
-        print(f"## {job.title} ({job.name})")
+        print(f"## {job.label} ({job.name})")
         print(f"- 예약: {'켜짐' if launch_agents.is_agent_loaded(job.name) else '꺼짐'}")
         print(f"- 이번 몫({_format_slot(due)}): {'시작함' if _is_started(job, _format_slot(due)) else '아직'}")
         print(f"- 지금 탭에서 도는 중: {record if record else '없음'}")
@@ -596,7 +599,7 @@ def _announce_gave_up(job: _Job, due: datetime) -> None:
     if not marker.exists():
         marker.write_text(_now_text(), encoding=_ENCODING)
         _append_bulletin(
-            f"{job.title} 보류 · {_format_slot(due)} 몫을 Orca가 꺼져 있거나 앞 실행이 끝나지 않아 시작하지 못함"
+            f"{job.label} 보류 · {_format_slot(due)} 몫을 Orca가 꺼져 있거나 앞 실행이 끝나지 않아 시작하지 못함"
         )
 
 

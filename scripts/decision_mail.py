@@ -261,7 +261,7 @@ def compose_nothing(day: datetime.date) -> Mail:
 def compose_failed(day: datetime.date) -> Mail:
     body = (
         f"{_format_day(day)} 아침 결정 보고가 끝까지 돌지 못했습니다.\n"
-        "까닭과 자세한 내용은 맥의 아침 결정 보고 노트와 설정 관리 마스터 알림에 있습니다."
+        "까닭과 자세한 내용은 맥의 아침 결정 보고 노트와 ai-config master 알림에 있습니다."
     )
 
     return Mail(MailKind.FAILED, _format_subject(day, "보고 실패 — 맥 노트 확인"), body)

@@ -100,11 +100,11 @@ class ReplyLanguageHookTest(unittest.TestCase):
         self.assertIsNone(self._run_pre(WRAP_UP_TOOL, {"recap": recap}))
 
     def test_name_only_field_passes_with_korean_word(self) -> None:
-        denied = self._run_pre(SESSION_TOOL, {"title": "Redis"})
+        denied = self._run_pre(CAPTION_TOOL, {"caption": "Redis"})
 
         self.assertEqual(self._get_decision(denied), DENY)
         self.assertIn("only a name", self._get_reason(denied))
-        self.assertIsNone(self._run_pre(SESSION_TOOL, {"title": "Redis 설정"}))
+        self.assertIsNone(self._run_pre(CAPTION_TOOL, {"caption": "Redis 설정"}))
 
     def test_denies_english_question_option(self) -> None:
         question = {
@@ -117,9 +117,9 @@ class ReplyLanguageHookTest(unittest.TestCase):
         self.assertEqual(self._get_decision(output), DENY)
         self.assertIn("options[0].description", self._get_reason(output))
 
-    def test_denies_english_caption_and_title(self) -> None:
+    def test_denies_english_caption_and_passes_titles(self) -> None:
         self.assertEqual(self._get_decision(self._run_pre(CAPTION_TOOL, {"caption": "Here is the report."})), DENY)
-        self.assertEqual(self._get_decision(self._run_pre(SESSION_TOOL, {"title": "Fix login bug"})), DENY)
+        self.assertIsNone(self._run_pre(SESSION_TOOL, {"title": "Fix login bug"}))
         self.assertIsNone(self._run_pre(CAPTION_TOOL, {"caption": "조사 보고서입니다."}))
 
     def test_ignores_other_tools(self) -> None:

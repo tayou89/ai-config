@@ -2094,7 +2094,7 @@ def _revive_tabs(timing: _Timing, boot_id_override: str) -> int:
 
     if damaged_boots:
         _append_bulletin(
-            f"{_build_headline(boot_time)} 멈춤: 직전 부팅의 탭 기록({damaged_names})을 읽을 수 없어, 더 오래된 기록으로 탭을 열지 않음 · 할 일: 설정 관리 마스터는 노트북 탭을 직접 다시 열 것 · 자세히: {_DETAIL_REFERENCE}"
+            f"{_build_headline(boot_time)} 멈춤: 직전 부팅의 탭 기록({damaged_names})을 읽을 수 없어, 더 오래된 기록으로 탭을 열지 않음 · 할 일: ai-config master는 노트북 탭을 직접 다시 열 것 · 자세히: {_DETAIL_REFERENCE}"
         )
         return 1
     elif source is None or not pending:
@@ -2114,7 +2114,7 @@ def _revive_tabs(timing: _Timing, boot_id_override: str) -> int:
         return _finish_revive(record, source, boot_time, _build_after_reset(hold.resets_at))
     else:
         _append_bulletin(
-            f"{_build_headline(boot_time)} 실패: Orca 서버가 {timing.runtime_wait_limit / 3600:.0f}시간 동안 응답하지 않아 탭 {len(pending)}개를 열지 못함(다음 부팅에 다시 시도) · 할 일: 설정 관리 마스터는 맥 Orca가 노트북에 붙는지 볼 것 · 자세히: {_DETAIL_REFERENCE}"
+            f"{_build_headline(boot_time)} 실패: Orca 서버가 {timing.runtime_wait_limit / 3600:.0f}시간 동안 응답하지 않아 탭 {len(pending)}개를 열지 못함(다음 부팅에 다시 시도) · 할 일: ai-config master는 맥 Orca가 노트북에 붙는지 볼 것 · 자세히: {_DETAIL_REFERENCE}"
         )
         return 1
 
@@ -2259,7 +2259,7 @@ def _revive_reporting_errors(timing: _Timing, boot_id_override: str) -> int:
         return _revive_with_lock(timing, boot_id_override)
     except Exception as error:
         _append_bulletin(
-            f"노트북 재시작 뒤 탭 되살리기가 오류로 멈춤({type(error).__name__}: {str(error)[:_ERROR_TEXT_LIMIT]}) · 할 일: 설정 관리 마스터는 노트북에서 journalctl --user -u {_REVIVE_UNIT}를 볼 것 · 자세히: {_DETAIL_REFERENCE}"
+            f"노트북 재시작 뒤 탭 되살리기가 오류로 멈춤({type(error).__name__}: {str(error)[:_ERROR_TEXT_LIMIT]}) · 할 일: ai-config master는 노트북에서 journalctl --user -u {_REVIVE_UNIT}를 볼 것 · 자세히: {_DETAIL_REFERENCE}"
         )
         raise
 

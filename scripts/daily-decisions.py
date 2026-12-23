@@ -80,6 +80,7 @@ from handed_decisions import (
     list_markdown_headings,
 )
 from integration_lock import LockTimeoutError, hold_file_lock
+from master_tabs import MASTERS_FILE_NAME, MasterListError, find_master_tabs, read_master_entries
 
 
 class ItemKind(str, Enum):
@@ -357,10 +358,12 @@ def _make_parser() -> argparse.ArgumentParser:
     show = commands.add_parser("show", help="print a numbered slice of a run file's items as JSON")
     mark = commands.add_parser("mark", help="record the items of a run file as reported and end the run's lease")
     baseline = commands.add_parser("baseline", help="write the first record before the first run")
+    masters = commands.add_parser("masters", help="print each master's Orca tab from the report folder's masters.json")
 
     for command in (pending, exists, precheck, mark, baseline, mail, mail_setup):
         command.add_argument("--notes", type=Path, default=NOTES_ROOT, help="the notes root folder")
         command.add_argument("--state-dir", type=Path, default=STATE_DIRECTORY, help="where the record is kept")
+    masters.add_argument("--notes", type=Path, default=NOTES_ROOT, help="the notes root folder")
     pending.add_argument(
         "--save",
         type=Path,
@@ -393,6 +396,7 @@ def _make_parser() -> argparse.ArgumentParser:
     show.set_defaults(run=_run_show)
     mark.set_defaults(run=_run_mark)
     baseline.set_defaults(run=_run_baseline)
+    masters.set_defaults(run=_run_masters)
     return parser
 
 
@@ -504,6 +508,19 @@ def _run_show(options: argparse.Namespace) -> int:
     except (OSError, ValueError, KeyError, TypeError) as error:
         print(f"Nothing was shown: {type(error).__name__}: {error}", file=sys.stderr)
         return _EXIT_RECORD_FAILURE
+
+
+def _run_masters(options: argparse.Namespace) -> int:
+    """The tab each master's notice goes to, found by the tool rather than by the run, so a title that changed is
+    still found under the earlier titles its entry keeps (decision 2026-12-23)."""
+    try:
+        entries = read_master_entries(options.notes / REPORT_FOLDER_NAME / MASTERS_FILE_NAME)
+    except MasterListError as error:
+        print(f"No master was looked up: {error}", file=sys.stderr)
+        return _EXIT_RECORD_FAILURE
+    else:
+        print(_dump_json([tab.to_json() for tab in find_master_tabs(entries)]))
+        return _EXIT_SUCCESS
 
 
 def _run_mark(options: argparse.Namespace) -> int:
@@ -701,7 +718,7 @@ def _make_reading_order(item: Item) -> tuple[bool, str, str, int]:
     return (item.kind == ItemKind.ANSWER, item.project, item.path, item.line)
 
 
-def _dump_json(data: dict[str, Any]) -> str:
+def _dump_json(data: object) -> str:
     return json.dumps(data, ensure_ascii=False, indent=2)
 
 

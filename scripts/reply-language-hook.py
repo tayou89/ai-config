@@ -2,7 +2,7 @@
 """Keep the text the user reads in the language set by REPLY_LANGUAGE.
 
 The app draws some tool inputs for the user (task list, next-step box,
-question dialog, file caption, session title), so PreToolUse can stop a
+question dialog, file caption), so PreToolUse can stop a
 field in another language before the user sees it. Prose between tool calls
 reaches the user before any hook runs, so PostToolUse can only remind the
 model afterwards, from the transcript. Some text never reaches the
@@ -129,16 +129,11 @@ def _read_caption_fields(tool_input: dict[str, Any]) -> Iterator[_Field]:
     yield _Field("caption", _to_text(tool_input.get("caption")))
 
 
-def _read_title_fields(tool_input: dict[str, Any]) -> Iterator[_Field]:
-    yield _Field("title", _to_text(tool_input.get("title")))
-
-
 _FIELD_READERS: dict[str, Callable[[dict[str, Any]], Iterator[_Field]]] = {
     "mcp__ccd_turn__update_plan": _read_plan_fields,
     "mcp__ccd_turn__wrap_up": _read_wrap_up_fields,
     "AskUserQuestion": _read_question_fields,
     "SendUserFile": _read_caption_fields,
-    "mcp__ccd_session__start_session": _read_title_fields,
 }
 
 

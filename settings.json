@@ -265,7 +265,7 @@
         ]
       },
       {
-        "matcher": "mcp__ccd_turn__update_plan|mcp__ccd_turn__wrap_up|AskUserQuestion|SendUserFile|mcp__ccd_session__start_session",
+        "matcher": "mcp__ccd_turn__update_plan|mcp__ccd_turn__wrap_up|AskUserQuestion|SendUserFile",
         "hooks": [
           {
             "type": "command",
