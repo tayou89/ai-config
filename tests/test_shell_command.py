@@ -15,6 +15,7 @@ sed's `-l` takes a value. The macOS cases were checked against /usr/bin/sed on
 from __future__ import annotations
 
 import dataclasses
+import itertools
 import json
 import os
 import re
@@ -66,6 +67,7 @@ from shell_command import (  # noqa: E402
     _Lexer,
     _list_git_settings_files,
     _list_origin_files,
+    _list_remote_repositories,
     expand_shell_command,
     list_gh_command_readings,
     parse_git_command,
@@ -1149,14 +1151,14 @@ VALUE_REREAD_CASES: dict[str, tuple[str, list[str]]] = {
     "[[ ]] reads no math in a string comparison beside one": ("x='b[$(git y)]'; [[ 1 -eq 1 && x == x ]]", ["[["]),
     "[ ] compares numbers without math": ("x='a[$(git y)]'; [ \"$x\" -eq 0 ]", ["["]),
     "test compares numbers without math": ("test 'a[$(git y)]' -eq 0", ["test"]),
-    "an element assignment reads its subscript as math": ("a['$(git y)']=1", ["git", "a[$(git y)]=1"]),
-    "an element assignment reads a name in its subscript": ("x='b[$(git y)]'; a[x]=2", ["git", "a[x]=2"]),
-    "a second element assignment reads its subscript": ("x='b[$(git y)]'; a[0]=0 a[x]=1", ["git", "a[0]=0"]),
-    "an element of an undeclared array reads its subscript": ("x='b[$(git y)]'; m[x]=1", ["git", "m[x]=1"]),
-    "math reads an element's value": ("a[0]='b[$(git y)]'; : $((a[0]))", ["a[0]=b[$(git y)]", "git", ":"]),
+    "an element assignment reads its subscript as math": ("a['$(git y)']=1", ["git"]),
+    "an element assignment reads a name in its subscript": ("x='b[$(git y)]'; a[x]=2", ["git"]),
+    "a second element assignment reads its subscript": ("x='b[$(git y)]'; a[0]=0 a[x]=1", ["git"]),
+    "an element of an undeclared array reads its subscript": ("x='b[$(git y)]'; m[x]=1", ["git"]),
+    "math reads an element's value": ("a[0]='b[$(git y)]'; : $((a[0]))", ["git", "git", ":"]),
     "an element of a -i array is read as math": (
         "declare -ia a; a[0]='b[$(git y)]'",
-        ["declare", "git", "a[0]=b[$(git y)]"],
+        ["declare", "git", "git"],
     ),
     "an element read reads its subscript as math": ("x='b[$(git y)]'; : ${a[x]}", ["git", ":"]),
     "an offset is read as math": ("x='b[$(git y)]'; s=hello; : ${s:x}", ["git", ":"]),
@@ -1176,7 +1178,7 @@ VALUE_REREAD_CASES: dict[str, tuple[str, list[str]]] = {
     "zsh's Qe flags read a quoted value again": ("x='\\$(git y)'; : ${(Qe)x}", ["git", ":"]),
     "zsh's e flag reads an element value again, and the array's own value the hook cannot read": (
         "typeset -A a; a[key]='$(git y)'; : ${(e)a[key]}",
-        ["typeset", "a[key]=$(git y)", ":", "git", ":"],
+        ["typeset", ":", "git", ":"],
     ),
     "math in a here-document reads a value as math": ("x='a[$(git y)]'; cat <<EOF\n$((x))\nEOF", ["git", "cat"]),
     "a here-document is read before its command sets the value": (
@@ -1267,7 +1269,7 @@ VALUE_REREAD_CASES: dict[str, tuple[str, list[str]]] = {
     ),
     "an element value zsh's -F reads as math may keep a name it sets": (
         "typeset -F a; y='b[$(git y)]'; a[1]='y=0'; : $((y))",
-        ["typeset", "a[1]=y=0", "git", ":"],
+        ["typeset", "git", ":"],
     ),
     "a declaration reads a value for an element of a -i array as math": (
         "typeset -ia a; typeset 'a[1]=b[$(git y)]'",
@@ -1275,7 +1277,7 @@ VALUE_REREAD_CASES: dict[str, tuple[str, list[str]]] = {
     ),
     "a declaration gives -i to the array of the element it sets": (
         "typeset -i 'a[1]=0'; a[1]='b[$(git y)]'",
-        ["typeset", "git", "a[1]=b[$(git y)]"],
+        ["typeset", "git", "git"],
     ),
     "math reads an element printf -v set": (
         "printf -v 'a[1]' '%s' 'b[$(git y)]'; declare -i n='a[1]'",
@@ -1582,12 +1584,12 @@ LAST_WORD_CASES: dict[str, tuple[str, str | None]] = {
     "after a glob": ('ls *.md; cd "$_"; git status', None),
     "after an assignment only": (': d; x=1; cd "$_"; git status', None),
     "after a declaration": ('declare y=d; cd "$_"; git status', None),
-    "after [[ ]]": (': d; [[ -n x ]]; cd "$_"; git status', "/tmp/d"),
+    "after [[ ]]": (': d; [[ -n x ]]; cd "$_" && git status', "/tmp/d"),
     "after a background job": (': d &\ncd "$_"; git status', None),
-    "after a function call": ('f(){ : c; }; f d; cd "$_"; git status', "/tmp/d"),
+    "after a function call": ('f(){ : c; }; f d; cd "$_" && git status', "/tmp/d"),
     "inside a function at its start": ('f(){ cd "$_"; git status; }; : d; f e', None),
     "after a loop": ('for i in a; do : d; done; cd "$_"; git status', None),
-    "after a command with no arguments": ('pwd; cd "$_"; git status', "/tmp/pwd"),
+    "after a command with no arguments": ('pwd; cd "$_" && git status', "/tmp/pwd"),
     "after a while loop, whose condition ran last": (': a; while false; do : d; done; cd "$_"; git status', None),
     "after an until loop": (': a; until true; do : d; done; cd "$_"; git status', None),
     "after a counting loop": (': a; for ((i=0;i<1;i++)); do : d; done; cd "$_"; git status', None),
@@ -1596,10 +1598,10 @@ LAST_WORD_CASES: dict[str, tuple[str, str | None]] = {
     "after eval behind builtin": (': a; builtin eval ": q"; cd "$_"; git status', None),
     "after alias behind builtin": (': a; builtin alias zz=:; cd "$_"; git status', None),
     "after exec with only redirections": (': a; exec 2>/dev/null; cd "$_"; git status', None),
-    "after a plain command behind builtin": (': a; builtin : d; cd "$_"; git status', "/tmp/d"),
-    "after a plain command behind command -p": (': a; command -p : d; cd "$_"; git status', "/tmp/d"),
-    "after a variable word": ('v=d; : "$v"; cd "$_"; git status', "/tmp/d"),
-    "inside bash": ("bash -c ': d; cd \"$_\"; git status'", "/tmp/d"),
+    "after a plain command behind builtin": (': a; builtin : d; cd "$_" && git status', "/tmp/d"),
+    "after a plain command behind command -p": (': a; command -p : d; cd "$_" && git status', "/tmp/d"),
+    "after a variable word": ('v=d; : "$v"; cd "$_" && git status', "/tmp/d"),
+    "inside bash": ("bash -c ': d; cd \"$_\" && git status'", "/tmp/d"),
     "inside sh, which may be dash and keeps its first value": ("sh -c ': d; cd \"$_\"; git status'", None),
 }
 GH_READING_CASES: dict[str, tuple[list[str], list[list[int]]]] = {
@@ -2510,7 +2512,7 @@ class PositionalParameterTest(unittest.TestCase):
             ('cd "sub/$X"; touch a', [f"{WORK_DIRECTORY}/sub"]),
             ('cd "/etc/$X"; touch a', ["/etc"]),
             ("cd sub; cd -; touch a", []),
-            ('cd "$X"; cd sub; touch a', [f"{WORK_DIRECTORY}/sub"]),
+            ('cd "$X"; cd sub; touch a', [WORK_DIRECTORY, f"{WORK_DIRECTORY}/sub"]),
             ('cd "$X"; (cd /etc); touch a', [WORK_DIRECTORY]),
             ('if true; then cd "$X"; else cd /etc; fi; touch a', ["/etc", WORK_DIRECTORY]),
             ('env -C "$X" touch a', [WORK_DIRECTORY]),
@@ -2520,7 +2522,7 @@ class PositionalParameterTest(unittest.TestCase):
         for command, guesses in cases:
             with self.subTest(command=command):
                 calls = expand_shell_command(command, WORK_DIRECTORY, NO_CONFIG_DIRECTORY)
-                touch = next(call for call in calls if call.argv == ["touch", "a"])
+                touch = next(call for call in calls if call.argv == _TOUCH_ARGV)
 
                 self.assertEqual((touch.cwd, sorted(touch.cwd_guesses)), (None, guesses))
         moved = expand_shell_command('cd "$X"; cd /etc; touch a', WORK_DIRECTORY, NO_CONFIG_DIRECTORY)
@@ -3179,6 +3181,335 @@ class SyntaxCheckTest(unittest.TestCase):
         calls = expand_shell_command(line, WORK_DIRECTORY, NO_CONFIG_DIRECTORY)
 
         self.assertEqual([call.argv[1:] for call in calls if call.argv[:1] == ["git"]], [[DYNAMIC_PLACEHOLDER]])
+
+
+_SHELL_COMMANDS = {
+    "bash": ("/bin/bash", "-c"),
+    "zsh": ("/bin/zsh", "-f", "-c"),
+    "zsh with autocd": ("/bin/zsh", "-f", "-o", "autocd", "-s"),
+    "sh": ("/bin/sh", "-c"),
+}
+_INPUT_READING_SHELLS = frozenset({"zsh with autocd"})
+_SHELL_SECONDS = 10
+_MARKER = "echo RAN"
+_MARKER_OUTPUT = "RAN"
+_FOLDER_MOVES_KNOWN = (
+    "cd sub",
+    "cd ./sub",
+    "cd ..",
+    "cd -- sub",
+    "cd -P sub",
+    "cd -LP -- sub",
+    "cd -- -x",
+    "cd ~+/sub",
+    "cd",
+    "cd ../other; cd ../own",
+    'W=~; cd "$W"',
+)
+_FOLDER_MOVES_UNKNOWN = (
+    "cd own other",
+    "cd -x",
+    "cd -q sub",
+    "cd ../other; cd ../own; cd ~-",
+    "cd ../other; cd -",
+    "cd -1",
+    "cd +1",
+    "pushd sub; popd",
+    "pushd -- +1",
+    "pushd -P sub",
+    "pushd",
+    "CDPATH=.. cd other",
+    "CDPATH=..; cd other",
+    "HOME=..; cd",
+    "cd ~''",
+    "cd ''~",
+    "cd $'\\x7e'",
+    "W='~'; cd \"$W\"",
+    "CDPATH=..; other",
+)
+_TOUCH_ARGV = ["touch", "a"]
+_FOLDER_MOVES_MAYBE = ("sub", "../other", "chdir sub", "cd ../other; sub")
+_FOLDER_MOVES_EITHER = ("cd missing", "cd '~'", "cd sub/missing", "cd ../other/sub/missing")
+_FOLDER_MOVES_GUESSED = ('cd "$(pwd)"; cd missing', "sub; cd ../../missing")
+_HEREDOC_DELIMITERS = (
+    "EOF",
+    "'EOF'",
+    '"$?"',
+    '$"EOF"',
+    "$'E\\x4fF'",
+    "$'\\u0045OF'",
+    "E\\\nOF",
+    "$'EOF\\x00x'",
+    "$'EOF\\x00\\c\\\\'",
+)
+_HEREDOC_ENDS = ("EOF", "$?", "$EOF", "\\u0045OF", "EOF\\x00x")
+_SUBSTITUTION_FORMS = (
+    "x=\"$(cat <<'EOF'\n{body}\nEOF\n)\"",
+    "x=$(cat <<'EOF'\n{body}\nEOF\n)",
+    "cat <(cat <<'EOF'\n{body}\nEOF\n)",
+    'x="$(cat <<\'EOF\'\n{body}\nEOF)"\n{marker}\nEOF\n)"',
+)
+_SUBSTITUTION_BODIES = (
+    "fix",
+    "foo )\n{marker}",
+    "- 1) keep `{marker}` asking",
+    "fix (#31)\n{marker}",
+    "it's\n{marker}",
+    "foo\\\n#)\n{marker}",
+    '"it\'s )"\n{marker}',
+    "# )\n{marker}",
+    "a;#)\n{marker}",
+    '"${{a:-\'"\'}}" )\n{marker}',
+)
+_REPLACEMENT = "\ufffd"
+_MARK_REPLACEMENTS = {code: _REPLACEMENT for code in (*range(0x09), *range(0x0E, 0x12))}
+_ANSI_C_ESCAPES = (
+    "\\u0045",
+    "\\U0001F600",
+    "\\cA",
+    "\\q",
+    "\\x41",
+    "\\101",
+    "\\501",
+    "E\\x00F",
+    "\\e",
+    "\\c",
+    "a\\c",
+    "a\\c\\\\z",
+    "\\b\\x04",
+)
+_WORDS_READ_AS_PROGRAMS = {
+    "a[\"0\"]'=1'": "a[0]=1",
+    "i='0]=1'; a[$i]": "a[0]=1]",
+    "'a[0]=1'": "a[0]=1",
+    'X["]"]=1 true': "X[]]=1",
+    "X[\\]]=1 true": "X[]]=1",
+    "env =true true": "=true",
+}
+_ELEMENT_ASSIGNMENTS = (
+    'a["k"]=1 git status',
+    "X[1]\\\n=1 git status",
+    "X\\\n[1]=1 git status",
+    "X[${a:-'}'}]=1 git status",
+    "typeset -A a; k='['; a[$k]=1 git status",
+    "env 'a b=1' git status",
+    "sudo 'a b=1' git status",
+)
+
+
+def _run_shells(text: str, folder: str) -> dict[str, bytes]:
+    """What each shell this computer has prints for the text, run in the folder with no startup files."""
+    environment = {"PATH": "/usr/bin:/bin", "HOME": str(Path.home()), "LANG": "en_US.UTF-8"}
+    commands = {name: command for name, command in _SHELL_COMMANDS.items() if os.path.exists(command[0])}
+
+    return {
+        name: subprocess.run(
+            list(command) if name in _INPUT_READING_SHELLS else [*command, text],
+            cwd=folder,
+            env=environment,
+            input=text.encode() if name in _INPUT_READING_SHELLS else b"",
+            capture_output=True,
+            timeout=_SHELL_SECONDS,
+            check=False,
+        ).stdout
+        for name, command in commands.items()
+    }
+
+
+class RealShellAgreementTest(unittest.TestCase):
+    """The parser reads folder moves, here-documents, substitutions, and `$'…'` quotes as the shells on this computer
+    run them, macOS's bash 3.2 and sh, and zsh without the user's `autocd` and, reading its input as in a terminal,
+    with it: a folder it names is the one every shell reaches, and every command a shell runs is among its calls
+    (plan-command-reading-gaps, 2026-12-23)."""
+
+    def setUp(self) -> None:
+        temporary = tempfile.TemporaryDirectory()
+        root = Path(temporary.name).resolve()
+
+        self.addCleanup(temporary.cleanup)
+        for folder in ("own/sub", "own/-x", "other/sub"):
+            (root / folder).mkdir(parents=True)
+        self.own = str(root / "own")
+
+    def test_a_folder_the_parser_names_is_the_one_every_shell_reaches(self) -> None:
+        for move in [*_FOLDER_MOVES_KNOWN, *_FOLDER_MOVES_UNKNOWN]:
+            with self.subTest(move=move):
+                outputs = _run_shells(f"{move} >/dev/null 2>&1\npwd", self.own)
+                reached = _read_reached_folders(outputs)
+                calls = expand_shell_command(f"{move}\ntouch a", self.own, NO_CONFIG_DIRECTORY)
+                touch = next(call for call in calls if call.argv == _TOUCH_ARGV)
+
+                self.assertEqual(touch.cwd is not None, move in _FOLDER_MOVES_KNOWN)
+                if touch.cwd is not None:
+                    self.assertEqual(reached, {touch.cwd})
+
+    def test_a_cd_that_may_fail_leaves_the_shell_in_either_folder(self) -> None:
+        """A folder that cannot be entered now makes the `cd` fail where it is still missing when the line runs, as
+        every shell here shows, so the next command may run in it or where the shell was."""
+        for move in _FOLDER_MOVES_EITHER:
+            with self.subTest(move=move):
+                outputs = _run_shells(f"{move} >/dev/null 2>&1\npwd", self.own)
+                reached = _read_reached_folders(outputs)
+                calls = expand_shell_command(f"{move}\ntouch a", self.own, NO_CONFIG_DIRECTORY)
+                folders = _list_touch_folders(calls)
+
+                self.assertEqual(len(folders), 2)
+                self.assertLessEqual(reached, folders)
+
+    def test_a_folder_autocd_or_chdir_may_reach_is_one_of_two(self) -> None:
+        """zsh's `autocd`, which runs a folder's name as a `cd` when zsh reads its input, and its `chdir`, which bash
+        lacks, leave the shell in that folder or where it was, both of which the parser keeps known."""
+        for move in _FOLDER_MOVES_MAYBE:
+            with self.subTest(move=move):
+                outputs = _run_shells(f"{move}\npwd", self.own)
+                reached = _read_reached_folders(outputs)
+                calls = expand_shell_command(f"{move}\ntouch a", self.own, NO_CONFIG_DIRECTORY)
+                folders = _list_touch_folders(calls)
+
+                self.assertEqual(len(reached), 2)
+                self.assertEqual(reached, folders)
+
+    def test_a_cd_that_may_fail_from_a_guessed_folder_keeps_the_guess(self) -> None:
+        """Where the parser only guesses the folder, a `cd` that may fail keeps the guess it starts from."""
+        for move in _FOLDER_MOVES_GUESSED:
+            with self.subTest(move=move):
+                outputs = _run_shells(f"{move} >/dev/null 2>&1\npwd", self.own)
+                reached = _read_reached_folders(outputs)
+                calls = expand_shell_command(f"{move}\ntouch a", self.own, NO_CONFIG_DIRECTORY)
+                places = {folder for call in calls if call.argv == _TOUCH_ARGV for folder in _list_call_places(call)}
+
+                self.assertLessEqual(reached, places)
+
+    def test_a_part_after_and_or_runs_in_the_folder_the_cd_result_leads_to(self) -> None:
+        cases = {
+            "cd missing && touch a": {os.path.join(self.own, "missing")},
+            "cd missing || touch a": {self.own},
+            "! cd missing && touch a": {self.own},
+            "mkdir made && cd made && touch a": {os.path.join(self.own, "made")},
+        }
+
+        for command, expected in cases.items():
+            with self.subTest(command=command):
+                calls = expand_shell_command(command, self.own, NO_CONFIG_DIRECTORY)
+
+                self.assertEqual(_list_touch_folders(calls), expected)
+
+    def test_a_tilde_folder_only_the_run_knows_is_read_as_unknown(self) -> None:
+        """`~-`, a folder-stack place, and an unknown name are folders only the run knows, `~+` is the folder the shell
+        is in, and a `cd` to one of the first leaves the folder unknown, while a variable keeps the home folder its
+        unquoted `~` named when it was set."""
+        calls = expand_shell_command("touch ~-/a ~1/b ~nosuchuser0/c ~+/d '~-/e'", self.own, NO_CONFIG_DIRECTORY)
+        moved = expand_shell_command("cd sub; cd ..; cd ~-; touch a", self.own, NO_CONFIG_DIRECTORY)
+        home = expand_shell_command('W=~; cd "$W"; touch a', self.own, NO_CONFIG_DIRECTORY)
+        touch = next(call for call in moved if call.argv == _TOUCH_ARGV)
+
+        self.assertEqual(calls[0].dynamic_words, frozenset({1, 2, 3}))
+        self.assertEqual(calls[0].argv[4:], [os.path.join(self.own, "d"), "~-/e"])
+        self.assertEqual((touch.cwd, touch.cwd_candidates, touch.cwd_guesses), (None, (), ()))
+        self.assertEqual([call.cwd for call in home if call.argv == _TOUCH_ARGV], [os.path.expanduser("~")])
+
+    def test_a_surrogate_code_reads_as_a_replacement_character(self) -> None:
+        """zsh writes a surrogate's code as bytes no text holds, which the hook could not encode again."""
+        calls = expand_shell_command("printf %s $'\\uD800'", self.own, NO_CONFIG_DIRECTORY)
+
+        self.assertIn(_REPLACEMENT, {call.argv[2] for call in calls})
+
+    def test_a_word_the_shells_read_as_a_command_is_no_assignment(self) -> None:
+        """bash and zsh tell an element assignment from a command by the word as the line writes it, before they
+        expand it, counting only the brackets as written, and `env` and `sudo` set any word with an `=` past its first
+        character before the program as a variable."""
+        for line, program in _WORDS_READ_AS_PROGRAMS.items():
+            with self.subTest(line=line):
+                calls = expand_shell_command(line, self.own, NO_CONFIG_DIRECTORY)
+
+                self.assertIn(program, [call.argv[0] for call in calls if call.argv])
+        for line in _ELEMENT_ASSIGNMENTS:
+            with self.subTest(line=line):
+                calls = expand_shell_command(line, self.own, NO_CONFIG_DIRECTORY)
+
+                self.assertIn(["git", "status"], [call.argv for call in calls])
+
+    def test_a_variable_env_or_sudo_sets_reaches_the_shell_it_runs(self) -> None:
+        """`env` and `sudo` give the program they run the variables the line sets for it, which a shell it starts
+        reads, except a word whose name no shell takes, as `F[0]`, which leaves `F` as it was."""
+        cases = {
+            "F=--dry-run; sudo F=--force sh -c 'git push origin HEAD $F'": "--force",
+            "F=--dry-run; env F=--force sh -c 'git push origin HEAD $F'": "--force",
+            "export F=--force; env 'F[0]=--dry-run' sh -c 'git push origin HEAD $F'": "--force",
+            "export F=--force; sudo 'F[0]=--dry-run' sh -c 'git push origin HEAD $F'": "--force",
+        }
+
+        for line, option in cases.items():
+            with self.subTest(line=line):
+                calls = expand_shell_command(line, self.own, NO_CONFIG_DIRECTORY)
+
+                self.assertIn(["git", "push", "origin", "HEAD", option], [call.argv for call in calls])
+
+    def test_a_cd_to_a_missing_folder_names_it_and_its_remotes_are_unknown(self) -> None:
+        """The shell stays where it was unless an earlier command makes the folder, so the next command runs in either,
+        and the missing folder's repository counts as unknown, so a pull-request write there asks (2026-12-23)."""
+        calls = expand_shell_command("cd missing; touch a", self.own, NO_CONFIG_DIRECTORY)
+        folders = [call.cwd for call in calls if call.argv == _TOUCH_ARGV]
+
+        self.assertEqual(folders, [os.path.join(self.own, "missing"), self.own])
+        self.assertIsNone(_list_remote_repositories(folders[0]))
+
+    def test_every_command_a_shell_runs_after_a_here_document_is_read(self) -> None:
+        for delimiter, end in itertools.product(_HEREDOC_DELIMITERS, _HEREDOC_ENDS):
+            text = f"cat <<{delimiter}\nfix\n{end}\n{_MARKER}\n"
+
+            with self.subTest(text=text):
+                self._check_marker_agrees(text)
+
+    def test_every_command_a_shell_runs_after_a_substitution_is_read(self) -> None:
+        for form, body in itertools.product(_SUBSTITUTION_FORMS, _SUBSTITUTION_BODIES):
+            text = form.format(body=body.format(marker=_MARKER), marker=_MARKER)
+
+            with self.subTest(text=text):
+                self._check_marker_agrees(text)
+
+    def test_a_plain_substitution_of_a_quoted_here_document_runs_nothing_else(self) -> None:
+        calls = expand_shell_command(_SUBSTITUTION_FORMS[0].format(body="fix (a)"), self.own, NO_CONFIG_DIRECTORY)
+
+        self.assertEqual([call.argv for call in calls if call.argv], [["cat"]])
+
+    def test_every_text_a_shell_gives_an_ansi_c_quote_is_read(self) -> None:
+        for escape in _ANSI_C_ESCAPES:
+            text = f"printf %s $'{escape}'"
+
+            with self.subTest(text=text):
+                outputs = _run_shells(text, self.own)
+                calls = expand_shell_command(text, self.own, NO_CONFIG_DIRECTORY)
+                read = {call.argv[2] for call in calls}
+                shown = {
+                    output.decode("utf-8", "surrogateescape").translate(_MARK_REPLACEMENTS)
+                    for output in outputs.values()
+                }
+                unread = shown - read
+
+                self.assertTrue(not unread or DYNAMIC_PLACEHOLDER in read, f"{unread} not read")
+
+    def _check_marker_agrees(self, text: str) -> None:
+        outputs = _run_shells(text, self.own)
+        runners = [name for name, output in outputs.items() if _MARKER_OUTPUT in output.decode().splitlines()]
+        calls = expand_shell_command(text, self.own, NO_CONFIG_DIRECTORY)
+        is_read = any(call.argv == _MARKER.split() for call in calls)
+
+        self.assertTrue(is_read or not runners, f"{runners} ran it")
+
+
+def _read_reached_folders(outputs: dict[str, bytes]) -> set[str]:
+    """The folders the shells printed last, one per shell."""
+    return {output.decode().strip().splitlines()[-1] for output in outputs.values()}
+
+
+def _list_touch_folders(calls: list[CommandCall]) -> set[str | None]:
+    return {call.cwd for call in calls if call.argv == _TOUCH_ARGV}
+
+
+def _list_call_places(call: CommandCall) -> tuple[str, ...]:
+    """The folders a call may run in or, where the parser only guesses, those it most likely runs in."""
+    return (call.cwd,) if call.cwd is not None else (*call.cwd_candidates, *call.cwd_guesses)
 
 
 def _read_nothing(name: str) -> str | None:

@@ -250,6 +250,38 @@ LITERAL_TEXT_LINES_THAT_PASS = (
 # Pull-request writes in the user's own repository that keep asking: run as another user, after a variable that names a
 # program gh may run, or with a word holding a command's output, which gh would publish (check of the pull request,
 # 2026-12-22), each beside the plain forms that pass.
+# Lines the parser read unlike the shells, so a write to another owner's repository passed: a folder move whose end
+# only the run knows, as zsh's two-word `cd`, `~-`, a folder stack, `CDPATH`, zsh's `autocd`, or a missing
+# folder, where the shell stays; a here-document's delimiter, `$'…'`, or a substitution bash 3.2 ends early, which
+# hides a later command; an element assignment, or a word `env` or `sudo` sets as a variable, read as a program's name;
+# or zsh's `path` array, which sets the program search path as `PATH` does (plan-command-reading-gaps, 2026-12-23).
+READING_GAP_LINES_THAT_ASK = (
+    "cd a b && gh pr ready 5",
+    "cd -- -x; gh pr ready 5",
+    "cd ~- && gh pr ready 5",
+    "cd -1 && gh pr ready 5",
+    "pushd -- +1 && gh pr ready 5",
+    "popd; gh pr ready 5",
+    "CDPATH=/tmp cd x; gh pr ready 5",
+    "cd missing; gh pr ready 5",
+    'cat <<"$?"\nfix\n$?\ngh pr ready -R someone/else 5',
+    "cat <<$'EOF\\x00x'\nfix\nEOF\ngh pr ready -R someone/else 5\nEOF\\x00x",
+    "x=$(cat <<'EOF'\nfoo )\ngh pr ready -R someone/else 5\nEOF\n)",
+    "cat <(cat <<'EOF'\nhi\nEOF)\ngh pr ready -R someone/else 5\nEOF\n)",
+    'x="$(cat <<\'EOF\'\nhi\nEOF)"\ngh pr ready -R someone/else 5\nEOF\n)"',
+    "GH_BROWSER[0]=open gh pr ready 5",
+    "cd /etc/hosts; gh pr ready 5",
+    "cd '~'; gh pr ready 5",
+    "CDPATH=/tmp; elsewhere && gh pr ready 5",
+    "path[1]=/tmp/elsewhere; /usr/local/bin/gh pr ready 5",
+    "env 'a b=1' gh pr ready -R someone/else 5",
+    "sudo 'a b=1' gh pr ready -R someone/else 5",
+    "cd ~''; gh pr ready 5",
+    "W='~'; cd \"$W\"; gh pr ready 5",
+    "X[1]\\\n=1 gh pr ready -R someone/else 5",
+    "x=$(cat <<'EOF'\n\"${a:-'\"'}\" )\ngh pr ready -R someone/else 5\nEOF\n)",
+    "cat <<$'EOF\\x00\\c\\\\'\nfix\nEOF\ngh pr ready -R someone/else 5 # '",
+)
 ROUTINE_WRITES_THAT_ASK = (
     "sudo -u other gh pr ready 5",
     "sudo -E gh pr ready 5",
@@ -271,6 +303,7 @@ ROUTINE_WRITES_THAT_ASK = (
     'm=$(env); gh pr close 5 -c "$m"',
     'gh pr revert 5 -b "$(env)"',
     *LITERAL_TEXT_LINES_THAT_ASK,
+    *READING_GAP_LINES_THAT_ASK,
 )
 ROUTINE_WRITES_THAT_PASS = (
     "gh pr ready 5",
@@ -280,6 +313,10 @@ ROUTINE_WRITES_THAT_PASS = (
     "NO_COLOR=1 gh pr ready 5",
     'gh pr create -t t --body "$(cat f)"',
     'gh pr edit 5 --body "$(cat f)"',
+    "cd -P . && gh pr ready 5",
+    "cd -- . && gh pr ready 5",
+    "cd ~+ && gh pr ready 5",
+    "..; gh pr ready 5",
     *LITERAL_TEXT_LINES_THAT_PASS,
 )
 # Commands that change only this computer, which the shell guard passes and the bypass guard asks about.
@@ -324,6 +361,8 @@ def list_literal_text_cd_lines_that_ask(own: str, other: str) -> list[str]:
         f"cd ~- && {comment}",
         f"cd - && {comment}",
         f"cd {own} && cd .. && {comment}",
+        f"{other} && {comment}",
+        f"chdir {other} && {comment}",
     ]
 
 
