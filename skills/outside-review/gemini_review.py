@@ -24,7 +24,9 @@ import sys
 import threading
 import time
 from collections.abc import Callable, Iterable, Iterator
-from dataclasses import dataclass
+from dataclasses import asdict, dataclass
+from datetime import datetime, timedelta
+from enum import Enum
 from pathlib import Path
 from typing import TextIO
 
@@ -70,6 +72,16 @@ MAXIMUM_ARGUMENT_BYTES = 100 * 1024
 MINIMUM_FIVE_HOUR_PERCENT = 10
 MINIMUM_WEEKLY_PERCENT = 1
 WEEKLY_PERCENT_PER_RUNNING_REVIEW = 3
+WEEK = timedelta(days=7)
+# Points of the weekly share a week may run ahead of the part of the week gone, about five Carbon reviews (2026-12-23).
+PACE_MARGIN_PERCENT = 10
+# A brief line whose value is filled in: one holding an unfilled placeholder such as "<the user's words>" fails.
+FILLED_LINE_PATTERN = r"^{label}:[ \t]*(?![^\n]*<[^>\n]*>)\S"
+CARBON_PAST_PACE_LINE = re.compile(FILLED_LINE_PATTERN.format(label="Carbon past pace"), re.MULTILINE)
+# Beside the Codex budget ledger, which this follows (2026-12-23).
+LEDGER_FILE = Path(".claude") / "gemini-review" / "ledger.jsonl"
+UTC_MARK = "Z"
+UTC_OFFSET = "+00:00"
 SLOT_FOLDER = Path(".gemini") / "outside-review-slots"
 SLOT_COUNT = 2
 SLOT_NAME = "slot-{index}.lock"
@@ -80,6 +92,11 @@ RESULT_EVENT = "result"
 STEP_EVENT = "step_update"
 ERROR_STATE = "ERROR"
 READ_TOOL = "read_file"
+DONE_STATE = "DONE"
+STATE_KEY = "state"
+TOOL_NAME_KEY = "tool_name"
+USAGE_KEY = "usage"
+USAGE_FIELDS = ("input_tokens", "cache_read_tokens", "output_tokens", "thinking_tokens")
 GEMINI_GROUP = "Gemini Models"
 FIVE_HOUR_LIMIT = "Five Hour Limit Remaining"
 WEEKLY_LIMIT = "Weekly Limit Remaining"
@@ -159,6 +176,60 @@ class Limits:
 
 
 @dataclass(frozen=True)
+class Pace:
+    """How much of the week's share is used against how much of the week is gone, in points."""
+
+    used_percent: int
+    gone_percent: int
+    reset: str
+
+    def describe(self) -> str:
+        return f"Gemini's weekly share is {self.used_percent}% used with {self.gone_percent}% of the week gone"
+
+    def is_ahead(self) -> bool:
+        return self.used_percent > self.gone_percent + PACE_MARGIN_PERCENT
+
+
+class LedgerResult(str, Enum):
+    """How a review the ledger keeps ended; a str enum, as the Codex budget ledger's kinds, so JSON writes its value."""
+
+    ANSWERED = "answered"
+    FAILED = "failed"
+    INTERRUPTED = "interrupted"
+    REFUSED_BY_PACE = "refused: ahead of pace"
+    REFUSED_BY_SHARE = "refused: share under the floor"
+
+
+@dataclass(frozen=True)
+class TokenUsage:
+    """The token counts agy reports for a run as the event stream names them, thinking already inside output, and the
+    files read."""
+
+    input_tokens: int = 0
+    cache_read_tokens: int = 0
+    output_tokens: int = 0
+    thinking_tokens: int = 0
+    reads: int = 0
+
+
+@dataclass(frozen=True)
+class LedgerEntry:
+    """One Gemini review as the ledger keeps it, with the share read before it and how many other reviews ran here then
+    (2026-12-23: no per-review cost was kept since 2026-12-07). The share is not read again after the run: readings are
+    whole percents a Neon review hardly moves, so the tokens and the next start's reading carry the cost."""
+
+    topic: str
+    model: str
+    started: str
+    ended: str
+    others_running: int
+    result: LedgerResult
+    pace: Pace | None
+    before: Limits | None
+    usage: TokenUsage
+
+
+@dataclass(frozen=True)
 class ReviewOutcome:
     status: str
     answer: str
@@ -166,6 +237,7 @@ class ReviewOutcome:
     refused_reads: tuple[str, ...]
     returncode: int
     timed_out: bool = False
+    usage: TokenUsage = TokenUsage()
 
     def describe_failure(self) -> str:
         if self.timed_out:
@@ -193,6 +265,10 @@ class ReviewOutcome:
 
 class GeminiRefusal(Exception):
     """A reason the review does not start on Gemini, worded for the user, with the step to take instead."""
+
+
+class PaceRefusal(GeminiRefusal):
+    """A Carbon start refused while the week runs ahead of pace, kept apart in the ledger from a share under a floor."""
 
 
 @dataclass
@@ -620,6 +696,75 @@ def check_limits(limits: Limits | None, running: int = 0) -> None:
         )
 
 
+def find_pace(limits: Limits | None, now: datetime) -> Pace | None:
+    """None when the share or its reset time is unknown, so only the floors judge the start; a week whose reset has
+    passed counts as gone."""
+    reset = _read_reset_time(limits.weekly_reset) if limits is not None else None
+
+    if limits is not None and reset is not None:
+        gone = (now - (reset - WEEK)) / WEEK
+
+        return Pace(100 - limits.weekly_percent, round(min(max(gone, 0.0), 1.0) * 100), limits.weekly_reset)
+    else:
+        return None
+
+
+def build_filled_line_pattern(label: str) -> re.Pattern[str]:
+    return re.compile(FILLED_LINE_PATTERN.format(label=re.escape(label)), re.MULTILINE)
+
+
+def check_carbon_pace(pace: Pace | None, model: str, brief_text: str) -> None:
+    """Carbon costs about six Neon reviews, so while the week runs ahead of pace a Carbon start is refused unless the
+    user asked for it, and the review goes to the fallback reviewer rather than a weaker model (2026-12-23: the week of
+    2026-12-21 ran out in two days, 44 of 85 reviews on Carbon)."""
+    if model == CARBON_MODEL and pace is not None and pace.is_ahead() and not CARBON_PAST_PACE_LINE.search(brief_text):
+        raise PaceRefusal(
+            f"{pace.describe()}, more than {PACE_MARGIN_PERCENT} points ahead of pace, so Carbon is refused until the "
+            f"week is back on pace or resets at {pace.reset}; review this piece now with a same-family reviewer, not "
+            "on Neon, as outside-review section 2 sets, or, only when the user asked for Carbon, add a line 'Carbon "
+            "past pace: ' with their words"
+        )
+
+
+def warn_pace(pace: Pace | None, model: str) -> None:
+    """A Neon start ahead of pace runs with a warning that names what to do, and a pace that cannot be judged is said,
+    never silent (review of the plan, 2026-12-23)."""
+    if pace is None:
+        print(
+            "Warning: the week's pace could not be judged, as Gemini's weekly reset time could not be read",
+            file=sys.stderr,
+        )
+    elif model != CARBON_MODEL and pace.is_ahead():
+        print(
+            f"Warning: {pace.describe()}, more than {PACE_MARGIN_PERCENT} points ahead of pace (the week resets at "
+            f"{pace.reset}); check fixes that keep the approach yourself, review a small plan together with its "
+            "result, and tell your project's master, if it has one",
+            file=sys.stderr,
+        )
+
+
+def record_review(home: Path, entry: LedgerEntry) -> None:
+    """The ledger is a record beside the review, so a failed write warns and never changes the review's outcome; one
+    short line appended in one write keeps concurrent reviews' lines whole."""
+    try:
+        path = home / LEDGER_FILE
+
+        path.parent.mkdir(parents=True, exist_ok=True)
+        with open(path, "a", encoding=ENCODING) as ledger:
+            ledger.write(json.dumps(asdict(entry), ensure_ascii=False) + "\n")
+    except (OSError, ValueError) as error:
+        print(f"Warning: the review ledger could not be written ({error})", file=sys.stderr)
+
+
+def _read_reset_time(text: str) -> datetime | None:
+    try:
+        moment = datetime.fromisoformat(text.strip().replace(UTC_MARK, UTC_OFFSET))
+    except ValueError:
+        return None
+    else:
+        return moment if moment.tzinfo is not None else None
+
+
 @dataclass
 class ReviewSlot:
     """One of this computer's review slots, held by its open file's lock until the run closes it; the system drops the
@@ -794,6 +939,7 @@ def read_outcome(stream: Iterable[str], returncode: int, timed_out: bool = False
     """The answer is the final result event's response; reads that failed are tool steps that ended in an error."""
     result: dict[str, object] = {}
     failed_reads: list[str] = []
+    steps: list[dict[str, object]] = []
 
     for event in _read_events(stream):
         result_part = event.get(RESULT_EVENT)
@@ -803,6 +949,7 @@ def read_outcome(stream: Iterable[str], returncode: int, timed_out: bool = False
             result = result_part
         elif isinstance(step_part, dict):
             failed_reads.extend(_find_failed_read(step_part))
+            steps.append(step_part)
     return ReviewOutcome(
         _read_text_field(result, "status"),
         _read_text_field(result, "response"),
@@ -810,7 +957,28 @@ def read_outcome(stream: Iterable[str], returncode: int, timed_out: bool = False
         tuple(failed_reads),
         returncode,
         timed_out,
+        _sum_usage(result, steps),
     )
+
+
+def _sum_usage(result: dict[str, object], steps: list[dict[str, object]]) -> TokenUsage:
+    """The result event's totals when it has them, else the finished steps' own counts, which matched them in 250 of
+    251 logs of the week of 2026-12-21 (a failed or cut run has no result); a count that is missing or not a whole
+    number counts as none."""
+    finished = [step for step in steps if step.get(STATE_KEY) == DONE_STATE]
+    total = result.get(USAGE_KEY)
+    step_usages = [usage for step in finished if isinstance(usage := step.get(USAGE_KEY), dict)]
+    usages = [total] if isinstance(total, dict) else step_usages
+    totals = {field: sum(_read_count(usage, field) for usage in usages) for field in USAGE_FIELDS}
+    reads = sum(1 for step in finished if step.get(TOOL_NAME_KEY) == READ_TOOL)
+
+    return TokenUsage(**totals, reads=reads)
+
+
+def _read_count(usage: dict[str, object], field: str) -> int:
+    value = usage.get(field)
+
+    return value if isinstance(value, int) and not isinstance(value, bool) else 0
 
 
 def _read_text_field(result: dict[str, object], key: str) -> str:
@@ -833,7 +1001,7 @@ def _read_events(stream: Iterable[str]) -> Iterator[dict[str, object]]:
 def _find_failed_read(step: dict[str, object]) -> list[str]:
     info = step.get("tool_info")
 
-    if step.get("state") == ERROR_STATE and step.get("tool_name") == READ_TOOL and isinstance(info, dict):
+    if step.get(STATE_KEY) == ERROR_STATE and step.get(TOOL_NAME_KEY) == READ_TOOL and isinstance(info, dict):
         parameters = info.get("parameters")
         path = parameters.get("Path") if isinstance(parameters, dict) else None
 
