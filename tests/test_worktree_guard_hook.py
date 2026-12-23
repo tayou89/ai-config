@@ -316,6 +316,40 @@ class WorktreeGuardHookTest(unittest.TestCase):
         self.assertEqual(self.run_hook("Write", {"file_path": "notes.txt"}, None), DENY)
         self.assertEqual(self.run_hook("Write", {"file_path": str(self.worktree / "notes.txt")}, None), PASS)
 
+    def test_a_cd_that_may_fail_leaves_the_write_in_the_folder_before_too(self) -> None:
+        """A `cd` to a folder that cannot be entered now fails and leaves the shell where it was, unless an earlier
+        command makes the folder, so a write after it is judged in both, while a part after `&&` runs only where the
+        `cd` succeeded (plan-command-reading-gaps, 2026-12-23)."""
+        cases = [
+            (f"cd {self.original}; cd {self.world.root}/missing; touch AGENTS.md", DENY),
+            (f"cd {self.original}; cd {self.world.root}/missing || touch AGENTS.md", DENY),
+            (f"cd {self.original}; cd '~'; touch AGENTS.md", DENY),
+            (f"cd {self.original}; cd {self.world.root}/missing && touch AGENTS.md", PASS),
+            ("mkdir -p made && cd made && touch AGENTS.md", PASS),
+        ]
+
+        for command, expected in cases:
+            with self.subTest(command=command):
+                self.assertEqual(self.bash(command, self.worktree), expected)
+
+    def test_a_folder_or_value_the_shells_read_otherwise_keeps_the_write_judged(self) -> None:
+        """Forms the shells read otherwise than the words suggest leave the write judged where it may land: a folder
+        word zsh's `autocd` may enter, a `cd` from it that may fail, a `~` bash keeps as a name, a variable `sudo`
+        gives a shell, and an element assignment over a line continuation (code review, 2026-12-23)."""
+        parent, name = os.path.split(str(self.original))
+        cases = [
+            f"cd {self.original}; .git; cd ../../missing; touch AGENTS.md",
+            f"cd {self.original}; cd ~''; touch AGENTS.md",
+            f"cd {self.original}; W='~'; cd \"$W\"; touch AGENTS.md",
+            f"P=/tmp/safe; sudo P={self.original}/AGENTS.md sh -c 'touch \"$P\"'",
+            f"X[1]\\\n=1 touch {self.original}/AGENTS.md",
+            f"CDPATH={parent}; {name} && touch AGENTS.md",
+        ]
+
+        for command in cases:
+            with self.subTest(command=command):
+                self.assertEqual(self.bash(command, self.worktree), DENY)
+
     def test_a_hidden_write_is_judged_by_where_that_call_may_write(self) -> None:
         """Only the call that hides its file counts: the literal folder before the hidden part, or the folder the call
         runs in, after a `cd` the guard cannot follow the folder that `cd` may go to."""
