@@ -11,15 +11,19 @@ import sys
 import tempfile
 import time
 import unittest
+from functools import partial
 from pathlib import Path
 from types import ModuleType
 from typing import Any
 from unittest import mock
 
+import time_budget
+
 REPOSITORY_ROOT = Path(__file__).resolve().parent.parent
 SCRIPTS_DIRECTORY = REPOSITORY_ROOT / "scripts"
 HOOK_SCRIPT = SCRIPTS_DIRECTORY / "skill-gate-hook.py"
 HOOK_MODULE_NAME = "skill_gate_hook"
+LONG_DIGITS_SECONDS = 2.0
 
 
 def load_hook() -> ModuleType:
@@ -786,11 +790,8 @@ class SkillGateHookTest(unittest.TestCase):
 
     def test_long_runs_of_digits_are_read_quickly(self) -> None:
         texts = ("transition: " + "1" * 5000, "transition = '" + "1" * 5000, "전환 " + "1" * 5000 + "초")
-        started = time.process_time()
 
-        for text in texts:
-            skill_gate_hook.find_requirement("Write", {"file_path": "/a/a.md", "content": text}, "/tmp")
-        self.assertLess(time.process_time() - started, 2)
+        time_budget.run_within_processor_budget(self, partial(_find_write_requirements, texts), LONG_DIGITS_SECONDS)
 
     def test_unreadable_file_counts_all_of_the_write_as_new(self) -> None:
         folder = Path(self.directory.name) / "folder.css"
@@ -1150,6 +1151,11 @@ class SkillGateHookTest(unittest.TestCase):
             env=environment,
             check=False,
         )
+
+
+def _find_write_requirements(texts: tuple[str, ...]) -> None:
+    for text in texts:
+        skill_gate_hook.find_requirement("Write", {"file_path": "/a/a.md", "content": text}, "/tmp")
 
 
 if __name__ == "__main__":

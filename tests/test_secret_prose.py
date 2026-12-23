@@ -13,12 +13,13 @@ import stat
 import subprocess
 import sys
 import tempfile
-import time
 import unittest
+from functools import partial
 from pathlib import Path
 from types import ModuleType
 from unittest import mock
 
+import time_budget
 from secret_fakes import CAPTURE_ADDRESS, make_fake
 
 REPOSITORY_ROOT = Path(__file__).resolve().parent.parent
@@ -210,11 +211,7 @@ class MaskProseTest(unittest.TestCase):
 
         for name, text in texts.items():
             with self.subTest(text=name):
-                started = time.monotonic()
-                secret_prose.mask_prose(text)
-                secret_text.mask_secrets(text, frozenset(), False)
-
-                self.assertLess(time.monotonic() - started, SLOW_SECONDS * 2)
+                time_budget.run_within_processor_budget(self, partial(_mask_both_ways, text), SLOW_SECONDS * 2)
 
 
 class AsksForSecretTest(unittest.TestCase):
@@ -273,10 +270,9 @@ class DecisionMailTest(unittest.TestCase):
     def test_long_titles_take_linear_time(self) -> None:
         for unit in ("a.", "a/", "a/1.", "a@", "1://", "a-"):
             with self.subTest(unit=unit):
-                started = time.monotonic()
-                decision_mail.hide_sensitive(unit * (LONG_LENGTH // len(unit)))
+                hiding = partial(decision_mail.hide_sensitive, unit * (LONG_LENGTH // len(unit)))
 
-                self.assertLess(time.monotonic() - started, SLOW_SECONDS)
+                time_budget.run_within_processor_budget(self, hiding, SLOW_SECONDS)
 
 
 class RemaskTest(unittest.TestCase):
@@ -374,6 +370,12 @@ class RemaskTest(unittest.TestCase):
             check=False,
             timeout=REMASK_SECONDS,
         )
+
+
+def _mask_both_ways(text: str) -> None:
+    """The prose masking and the tool-result masking, which a record's text goes through one after the other."""
+    secret_prose.mask_prose(text)
+    secret_text.mask_secrets(text, frozenset(), False)
 
 
 def _load_module(name: str, path: Path) -> ModuleType:

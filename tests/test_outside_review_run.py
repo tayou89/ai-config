@@ -21,6 +21,7 @@ from types import ModuleType
 from typing import TYPE_CHECKING, Any, BinaryIO, TextIO
 from unittest import mock
 
+import time_budget
 from secret_fakes import CAPTURE_ADDRESS, CAPTURE_ID, FAKE
 
 if TYPE_CHECKING:
@@ -31,6 +32,9 @@ RUN_SCRIPT = REPOSITORY_ROOT / "skills" / "outside-review" / "run-review.py"
 NOT_A_REPOSITORY = subprocess.CompletedProcess([], 128, stdout="", stderr="")
 LINE_COUNT = 1500
 FINISH_SECONDS = 60
+LINE_PIECE_SIZE = 16_384
+LINE_PIECE_COUNT = 1024
+LINE_PIECES_SECONDS = 2.0
 
 
 def load_module(path: Path, name: str) -> ModuleType:
@@ -97,6 +101,19 @@ def add_reservation(budget: ModuleType, kind: str, folder: str = "", session: st
 
 def read_state(budget: ModuleType, identifier: str) -> str:
     return str(budget._read_reservation_strictly(identifier).state)
+
+
+def join_line_pieces() -> str:
+    """A 16 MB line read in pieces, as from a pipe, starting each run from an empty output."""
+    target = io.StringIO()
+    lines = runner.MaskedLines(target, frozenset())
+    piece = b"x" * LINE_PIECE_SIZE
+
+    for _ in range(LINE_PIECE_COUNT):
+        lines.add(piece)
+    lines.add(b"\nnext")
+    lines.finish()
+    return target.getvalue()
 
 
 def make_filled_pipe(text: str) -> BinaryIO:
@@ -646,19 +663,10 @@ class MaskedOutputTest(unittest.TestCase):
     def test_a_long_line_arriving_in_pieces_is_kept_in_linear_time(self) -> None:
         """Joining the pending start again at every read took seconds for a 16 MB line (review of the plan,
         2026-12-23); the masking itself is timed in the shared masking's tests."""
-        target = io.StringIO()
-        lines = runner.MaskedLines(target, frozenset())
-        piece = b"x" * 16_384
-        started = time.monotonic()
-
         with mock.patch.object(runner, "mask_line", side_effect=lambda line, known: line):
-            for _ in range(1024):
-                lines.add(piece)
-            lines.add(b"\nnext")
-            lines.finish()
+            kept = time_budget.run_within_processor_budget(self, join_line_pieces, LINE_PIECES_SECONDS)
 
-        self.assertLess(time.monotonic() - started, 2.0)
-        self.assertEqual(target.getvalue(), "x" * 16_384 * 1024 + "\nnext")
+        self.assertEqual(kept, "x" * LINE_PIECE_SIZE * LINE_PIECE_COUNT + "\nnext")
 
     def test_an_address_split_across_reads_is_masked_whole(self) -> None:
         target = io.StringIO()
