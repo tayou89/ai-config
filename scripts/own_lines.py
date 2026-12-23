@@ -27,8 +27,9 @@ from __future__ import annotations
 
 import bisect
 import difflib
-from collections import Counter
-from collections.abc import Callable
+import itertools
+from collections import Counter, defaultdict
+from collections.abc import Callable, Iterable, Iterator
 from dataclasses import dataclass
 from enum import Enum
 
@@ -42,6 +43,12 @@ _INSERT_TAGS = frozenset({_INSERT_TAG, _REPLACE_TAG})
 # even when each split leaves one more line unique.
 _MAX_ANCHOR_DEPTH = 10
 _NO_PAIR = -1
+# A Mersenne prime keeps window hashes of long files apart; a clash is caught by comparing the lines themselves.
+_HASH_MODULUS = (1 << 61) - 1
+_HASH_BASE = 1_000_003
+# Below this much work SequenceMatcher matches a stretch sooner than window hashes do; above it, a stretch of unique
+# lines every other one of which changed took it 29 seconds at 400 KB (code review, 2026-12-23).
+_DIFFLIB_WORK_LIMIT = 1_000_000
 
 
 class LineOrigin(str, Enum):
@@ -111,6 +118,7 @@ class OwnCommitContent:
     text: str
     entangled: tuple[str, ...]
     contested: tuple[ContestedLine, ...]
+    unsure: tuple[ContestedLine, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -130,11 +138,24 @@ class _LineRecord:
     step: int = 0
     position: int = 0
     contested: bool = False
+    kept_equals: tuple[_LineRecord, ...] = ()
 
 
 _Opcode = tuple[str, int, int, int, int]
 _Block = tuple[int, int, int]
 _Stretch = tuple[int, int, int, int]
+_BoundedStretch = tuple[_Stretch, int]
+
+
+@dataclass(frozen=True)
+class _KeptRun:
+    """Lines of one text a step kept with no other kept line between them: where the run starts and ends among the
+    step's lines, and its own lines."""
+
+    start: int
+    end: int
+    text: str
+    own_records: tuple[_LineRecord, ...]
 
 
 def build_own_content(base: str, history: FileHistory) -> OwnCommitContent:
@@ -145,8 +166,12 @@ def build_own_content(base: str, history: FileHistory) -> OwnCommitContent:
     text. Own lines that replace, or sit inside, lines another session has
     not committed cannot be committed apart from them, and neither can an own
     removal whose replacement another session has since changed; they come
-    back in `entangled`. An own removal of a base line that another session
-    has since written again in its place comes back in `contested`, since
+    back in `entangled`, and so do own lines that may be another session's
+    line a write moved or the diff paired the wrong way, and own removals
+    of base lines that may be another session's removal; those changes also
+    come back in `unsure` for the commit dialog to list. An own removal of a
+    base line that another session has since written again in its place
+    comes back in `contested`, since
     that line may be the removed one put back. When base has the text of
     several recorded versions, which of them base is cannot be told: if
     their records give different results, the lines they disagree on come
@@ -160,28 +185,43 @@ def build_own_content(base: str, history: FileHistory) -> OwnCommitContent:
     base_lines = base.splitlines(keepends=True)
     first_lines = history.first_before.splitlines(keepends=True)
     working_lines = history.working_tree.splitlines(keepends=True)
-    weave, versions = _build_weave(history)
+    weave, versions, settled = _build_weave(history)
     base_versions = _find_base_versions(base_lines, versions)
     readings = [_link_base_lines(base_lines, weave, version) for version in base_versions]
     renders = [_render_lines(base_lines, weave, links) for links in readings]
     lines = renders[0]
     ambiguous = next((_list_line_changes(lines, other) for other in renders[1:] if other != lines), [])
-    entangled = next(
-        filter(None, (_find_entangled(weave, {id(weave[index]) for index in links.values()}) for links in readings)),
-        [],
-    )
+    committed = [{id(weave[index]) for index in links.values()} for links in readings]
+    unsure = [_find_unsure_changes(weave, ids, ids | settled) for ids in committed]
+    entangled = next(filter(None, (_find_entangled(weave, *found) for found in zip(committed, unsure))), [])
     hidden = next(filter(None, (_find_hidden_removals(weave, set(links.values())) for links in readings)), [])
     base_record_ids = _find_base_record_ids(base_lines, base_versions[0])
     unproven = _find_unproven_changes(base_lines, first_lines, lines, working_lines, weave, base_record_ids)
+    unsure_ids = set().union(*unsure)
 
-    return OwnCommitContent("".join(lines), tuple(entangled), (*ambiguous, *hidden, *unproven))
+    return OwnCommitContent(
+        "".join(lines),
+        tuple(entangled),
+        (*ambiguous, *hidden, *unproven),
+        tuple(_list_unsure_changes(weave, unsure_ids)),
+    )
 
 
 def _find_base_versions(base: list[str], versions: list[list[_LineRecord]]) -> list[list[_LineRecord]]:
-    """The recorded versions with the text of base, oldest first, or the version before the first write if none."""
-    matching = [version for version in versions if [record.text for record in version] == base]
+    """The recorded versions with the text of base, oldest first, or the version before the first write if none.
 
-    return matching or versions[:1]
+    A version that holds the same records as an earlier one reads the same
+    way, so it is left out: each commit point adds what it committed by
+    every reading of its parent, and without this a history committing
+    every few writes read the same versions again and again (2026-12-23:
+    11 readings of one version after 10 commits).
+    """
+    distinct: dict[tuple[int, ...], list[_LineRecord]] = {}
+
+    for version in versions:
+        if _is_version_text(version, base):
+            distinct.setdefault(tuple(map(id, version)), version)
+    return list(distinct.values()) or versions[:1]
 
 
 def _find_hidden_removals(weave: list[_LineRecord], linked: set[int]) -> list[ContestedLine]:
@@ -309,8 +349,17 @@ def _take_count(counts: Counter[str], text: str) -> bool:
         return False
 
 
-def list_foreign_lines(base: str, staged: str, own: str) -> list[ForeignLine]:
+def make_base_content(base: str) -> OwnCommitContent:
+    """The own content of a file this session has no stored write of: base, with nothing of its own."""
+    return OwnCommitContent(base, (), ())
+
+
+def list_foreign_lines(base: str, staged: str, own: OwnCommitContent) -> list[ForeignLine]:
     """List staged changes that the own content does not have, numbered as in base and staged.
+
+    A change in own.unsure may be another session's, so it is listed as not
+    the session's own and the commit dialog shows it (review of the plan,
+    2026-12-23).
 
     When own is base, as for a file this session has no stored write of, no
     change is paired with an own one, so every line outside the diff's equal
@@ -322,10 +371,12 @@ def list_foreign_lines(base: str, staged: str, own: str) -> list[ForeignLine]:
     a diff pairs decides what is listed, so the diff stays _diff_opcodes
     (reviews of the plan, 2026-12-23).
     """
-    own_added, own_removed = _count_changes(base, own)
+    counted_added, counted_removed = _count_changes(base, own.text)
+    own_added = counted_added - Counter(line.text for line in own.unsure if line.kind == ChangeKind.ADDED)
+    own_removed = counted_removed - Counter(line.text for line in own.unsure if line.kind == ChangeKind.REMOVED)
     base_lines = base.splitlines(keepends=True)
     staged_lines = staged.splitlines(keepends=True)
-    find_opcodes = _diff_patience_opcodes if own == base else _diff_opcodes
+    find_opcodes = _diff_patience_opcodes if own.text == base else _diff_opcodes
     foreign: list[ForeignLine] = []
 
     for tag, i1, i2, j1, j2 in find_opcodes(base_lines, staged_lines):
@@ -335,34 +386,40 @@ def list_foreign_lines(base: str, staged: str, own: str) -> list[ForeignLine]:
     return foreign
 
 
-def _build_weave(history: FileHistory) -> tuple[list[_LineRecord], list[list[_LineRecord]]]:
-    """Every line the history shows, in file order, and the records each recorded version of the file holds."""
+def _build_weave(history: FileHistory) -> tuple[list[_LineRecord], list[list[_LineRecord]], set[int]]:
+    """Every line the history shows, in file order, the records each recorded version of the file holds, and the ids
+    of the records a commit held (_apply_commit_points)."""
     first_lines = history.first_before.splitlines(keepends=True)
     weave = [_LineRecord(line, LineOrigin.EARLIER, position=index) for index, line in enumerate(first_lines)]
     versions = [list(weave)]
     current = history.first_before
     final_step = len(history.own_writes) + 1
+    own_deleted: list[_LineRecord] = []
+    settled: set[int] = set()
 
     for step, write in enumerate(history.own_writes, start=1):
-        weave, current = _apply_commit_points(weave, versions, current, history, step)
+        weave, current = _apply_commit_points(weave, versions, settled, current, history, step)
         if write.before != current:
             weave = _apply_gap(weave, write.before, -step, step in history.unexplained_steps)
             versions.append(_list_live(weave))
         weave, inserted, deleted = _apply_version(weave, write.after, LineOrigin.OWN, step)
         versions.append(_list_live(weave))
+        own_deleted.extend(deleted)
         if write.contested:
             _mark_contested(inserted, deleted)
         current = write.after
-    weave, current = _apply_commit_points(weave, versions, current, history, final_step)
+    weave, current = _apply_commit_points(weave, versions, settled, current, history, final_step)
     if history.working_tree != current:
         weave = _apply_gap(weave, history.working_tree, final_step, final_step in history.unexplained_steps)
         versions.append(_list_live(weave))
-    return weave, versions
+    _link_own_deletions(weave, own_deleted)
+    return weave, versions, settled
 
 
 def _apply_commit_points(
     weave: list[_LineRecord],
     versions: list[list[_LineRecord]],
+    settled: set[int],
     current: str,
     history: FileHistory,
     step: int,
@@ -371,7 +428,13 @@ def _apply_commit_points(
 
     The file then splits the gap before that write; its lines get a group
     number of their own, below every step, so they never read as written
-    together with the gap's. Returns the weave and the content it now holds.
+    together with the gap's. The records of the versions so far that hold
+    the commit's parent, and of the versions it made, go into `settled`:
+    they were committed then, so removing one and writing its text again
+    later is the session's own work, never another session's uncommitted
+    line moved. Only versions up to the commit count, since a later version
+    of the same text may hold another session's line written back after it
+    (code review, 2026-12-23). Returns the weave and the content it now holds.
     """
     for index, point in enumerate(history.commit_points):
         if point.after_writes == step - 1:
@@ -381,8 +444,17 @@ def _apply_commit_points(
                 weave = _apply_gap(weave, point.file_then, group, False)
                 versions.append(_list_live(weave))
                 current = point.file_then
-            versions.extend(_find_committed_versions(point, weave, versions))
+            parent_lines = point.base.splitlines(keepends=True)
+            parents = [version for version in versions if _is_version_text(version, parent_lines)]
+            committed = _find_committed_versions(point, weave, versions)
+
+            settled.update(id(record) for version in (*parents, *committed) for record in version)
+            versions.extend(committed)
     return weave, current
+
+
+def _is_version_text(version: list[_LineRecord], lines: list[str]) -> bool:
+    return len(version) == len(lines) and all(record.text == line for record, line in zip(version, lines))
 
 
 def _find_committed_versions(
@@ -406,8 +478,10 @@ def _find_committed_versions(
 
 def _apply_gap(weave: list[_LineRecord], text: str, step: int, is_unexplained: bool) -> list[_LineRecord]:
     """Apply what changed between own writes as others' lines, marked contested when no record explains it."""
+    live = _list_live(weave)
     applied, inserted, deleted = _apply_version(weave, text, LineOrigin.OTHER, step)
 
+    _link_gap_deletions(live)
     if is_unexplained:
         _mark_contested(inserted, deleted)
     return applied
@@ -451,6 +525,61 @@ def _apply_version(
     inserted = [record for group in inserts.values() for record in group]
 
     return _weave_inserts(weave, live, inserts), inserted, deleted
+
+
+def _link_own_deletions(weave: list[_LineRecord], deleted: list[_LineRecord]) -> None:
+    """Tie each line an own write deleted to every own line of the same text, which a diff could have deleted in its
+    place: a write that moves a line, and two that cut and paste it, leave the same records as deleting one line and
+    writing another (review of the plan, 2026-12-23)."""
+    own_by_text = _group_by_text(record for record in weave if record.origin == LineOrigin.OWN)
+
+    for record in deleted:
+        record.kept_equals = own_by_text.get(record.text, ())
+
+
+def _link_gap_deletions(live: list[_LineRecord]) -> None:
+    """Tie each line another session's step deleted to the own lines of the same text it kept with no kept line of
+    other text between them, which the diff could have deleted in its place.
+
+    live is the step's lines before it, now marked with what it deleted.
+    Deleting any line of such a run instead keeps the order of every line
+    kept, so the records cannot tell which one went (review of the plan,
+    2026-12-23: a function's last line took the place of another's when the
+    lines between them went). A kept line of other text between them fixes
+    the order, so other sessions' edits away from this session's lines ask
+    nothing.
+    """
+    runs = _list_kept_runs(live)
+
+    for index, run in enumerate(runs):
+        if run.own_records:
+            start = runs[index - 1].end + 1 if index > 0 else 0
+            end = runs[index + 1].start if index + 1 < len(runs) else len(live)
+
+            for record in live[start:end]:
+                if record.deleted_by is not None and record.text == run.text:
+                    record.kept_equals = run.own_records
+
+
+def _list_kept_runs(live: list[_LineRecord]) -> list[_KeptRun]:
+    """The runs of lines of one text that a step kept with no other kept line between them, in order."""
+    kept = [(index, record) for index, record in enumerate(live) if record.deleted_by is None]
+    runs: list[_KeptRun] = []
+
+    for text, group in itertools.groupby(kept, key=lambda item: item[1].text):
+        members = list(group)
+        own = tuple(record for _, record in members if record.origin == LineOrigin.OWN)
+
+        runs.append(_KeptRun(members[0][0], members[-1][0], text, own))
+    return runs
+
+
+def _group_by_text(records: Iterable[_LineRecord]) -> dict[str, tuple[_LineRecord, ...]]:
+    groups: defaultdict[str, list[_LineRecord]] = defaultdict(list)
+
+    for record in records:
+        groups[record.text].append(record)
+    return {text: tuple(group) for text, group in groups.items()}
 
 
 def _weave_inserts(
@@ -508,8 +637,9 @@ def _link_by_text(
 ) -> None:
     """Link base lines not yet linked to candidate records of the same text between their neighbours' records."""
     bounds = [(-1, -1), *sorted(links.items()), (len(base), len(weave))]
+    gaps = [(start, end) for start, end in zip(bounds, bounds[1:]) if end[0] - start[0] > 1]
 
-    for (base_start, weave_start), (base_end, weave_end) in zip(bounds, bounds[1:]):
+    for (base_start, weave_start), (base_end, weave_end) in gaps:
         candidates = [index for index in range(weave_start + 1, weave_end) if is_candidate(weave[index])]
         pairs = _match_texts(base[base_start + 1 : base_end], [weave[index].text for index in candidates])
 
@@ -530,6 +660,7 @@ def _render_records(
     Every line base kept keeps base text; a base line that is no record
     stays, with None, ahead of the new own lines next to it.
     """
+    own_positions = [index for index, record in enumerate(weave) if _is_live_own(record)]
     rendered: list[tuple[str, _LineRecord | None]] = []
     cursor = 0
 
@@ -539,21 +670,31 @@ def _render_records(
         if link is None:
             rendered.append((line, None))
         else:
-            rendered.extend((record.text, record) for record in _list_new_own_records(weave[cursor:link]))
+            rendered.extend(_list_new_own_records(weave, own_positions, cursor, link))
             if weave[link].deleted_by != LineOrigin.OWN:
                 rendered.append((line, weave[link]))
             cursor = link + 1
-    rendered.extend((record.text, record) for record in _list_new_own_records(weave[cursor:]))
+    rendered.extend(_list_new_own_records(weave, own_positions, cursor, len(weave)))
     return rendered
 
 
-def _list_new_own_records(records: list[_LineRecord]) -> list[_LineRecord]:
-    return [record for record in records if _is_live_own(record)]
+def _list_new_own_records(
+    weave: list[_LineRecord],
+    own_positions: list[int],
+    start: int,
+    end: int,
+) -> list[tuple[str, _LineRecord | None]]:
+    """The live own records from start up to end, found among own_positions rather than by reading every record
+    between them, since a render asks once per base line (2026-12-23: 2.9 million reads for 40 writes)."""
+    first = bisect.bisect_left(own_positions, start)
+    last = bisect.bisect_left(own_positions, end)
+
+    return [(weave[index].text, weave[index]) for index in own_positions[first:last]]
 
 
-def _find_entangled(weave: list[_LineRecord], committed: set[int]) -> list[str]:
-    """New own lines that replace another session's uncommitted line or split lines it wrote in one go, and own
-    removals of base lines whose replacement another session has since removed.
+def _find_entangled(weave: list[_LineRecord], committed: set[int], unsure: set[int]) -> list[str]:
+    """New own lines that replace another session's uncommitted line or split lines it wrote in one go, own
+    removals of base lines whose replacement another session has since removed, and the changes in `unsure`.
 
     `committed` holds the ids of the records that are base lines. An own line
     already in the base adds nothing to the commit, so what it replaced no
@@ -568,11 +709,67 @@ def _find_entangled(weave: list[_LineRecord], committed: set[int]) -> list[str]:
             replaced.origin != LineOrigin.OWN and id(replaced) not in committed for replaced in record.replaced
         )
         is_tangled_addition = is_new_own and (replaces_uncommitted or _is_splitting(weave, others, index, committed))
-        is_orphaned_removal = record.deleted_by == LineOrigin.OWN and id(record) in committed and _is_orphaned(record)
+        is_own_removal = record.deleted_by == LineOrigin.OWN and id(record) in committed
+        is_orphaned_removal = is_own_removal and _is_orphaned(record)
+        is_unsure_change = (is_new_own or is_own_removal) and id(record) in unsure
 
-        if is_tangled_addition or is_orphaned_removal:
+        if is_tangled_addition or is_orphaned_removal or is_unsure_change:
             entangled.append(record.text)
     return entangled
+
+
+def _find_unsure_changes(weave: list[_LineRecord], committed: set[int], settled: set[int]) -> set[int]:
+    """The ids of the own changes that may be another session's not in the base, which no commit may take unasked:
+    own lines that may be its line, and own removals of base lines that may be its removal.
+
+    Which of several equal lines a diff deletes is a guess (2026-12-23: own
+    writes that moved one of them past a longer block committed another
+    session's line). When a step deleted a line of others that no commit
+    held, the own lines tied to it (_link_own_deletions and
+    _link_gap_deletions) may be that line instead, so taking them for
+    theirs asks rather than commits. An own line that may be theirs makes
+    the lines tied to it so too, and the search goes on until nothing more
+    is found. In the other direction, when another session deleted an own
+    line tied to a base line an own write deleted, that deletion may have
+    been of the base line, so the removal may be theirs (code review,
+    2026-12-23: swapping two imports, then another session removing one,
+    committed the removal unasked).
+    """
+    unsure: set[int] = set()
+    seen: set[int] = set()
+    pending = [
+        record.kept_equals
+        for record in weave
+        if record.kept_equals and record.origin != LineOrigin.OWN and id(record) not in settled
+    ]
+
+    while pending:
+        group = pending.pop()
+
+        if id(group) not in seen:
+            seen.add(id(group))
+            for kept in group:
+                if kept.origin == LineOrigin.OWN and id(kept) not in committed and id(kept) not in unsure:
+                    unsure.add(id(kept))
+                    pending.append(kept.kept_equals)
+    for record in weave:
+        is_own_removal = record.deleted_by == LineOrigin.OWN and id(record) in committed
+
+        if is_own_removal and any(kept.deleted_by == LineOrigin.OTHER for kept in record.kept_equals):
+            unsure.add(id(record))
+    return unsure
+
+
+def _list_unsure_changes(weave: list[_LineRecord], unsure: set[int]) -> list[ContestedLine]:
+    """The changes in unsure, in file order: own lines still in the file, and own removals."""
+    changes: list[ContestedLine] = []
+
+    for record in filter(lambda record: id(record) in unsure, weave):
+        if _is_live_own(record):
+            changes.append(ContestedLine(ChangeKind.ADDED, record.text))
+        elif record.deleted_by == LineOrigin.OWN:
+            changes.append(ContestedLine(ChangeKind.REMOVED, record.text))
+    return changes
 
 
 def _is_live_other(record: _LineRecord) -> bool:
@@ -653,16 +850,252 @@ def _diff_opcodes(old: list[str], new: list[str]) -> list[_Opcode]:
     limit = min(len(old), len(new))
     prefix = next((index for index in range(limit) if old[index] != new[index]), limit)
     suffix = next((index for index in range(limit - prefix) if old[-1 - index] != new[-1 - index]), limit - prefix)
-    matcher = difflib.SequenceMatcher(
-        None, old[prefix : len(old) - suffix], new[prefix : len(new) - suffix], autojunk=False
-    )
+    old_middle = old[prefix : len(old) - suffix]
+    new_middle = new[prefix : len(new) - suffix]
+    blocks = _find_difflib_blocks(old_middle, new_middle) if old_middle and new_middle else []
     middle = [
-        (tag, i1 + prefix, i2 + prefix, j1 + prefix, j2 + prefix) for tag, i1, i2, j1, j2 in matcher.get_opcodes()
+        (tag, i1 + prefix, i2 + prefix, j1 + prefix, j2 + prefix)
+        for tag, i1, i2, j1, j2 in _make_opcodes(blocks, len(old_middle), len(new_middle))
     ]
     head: list[_Opcode] = [(_EQUAL_TAG, 0, prefix, 0, prefix)] if prefix else []
     tail: list[_Opcode] = [(_EQUAL_TAG, len(old) - suffix, len(old), len(new) - suffix, len(new))] if suffix else []
 
     return head + middle + tail
+
+
+def _find_difflib_blocks(old: list[str], new: list[str]) -> list[_Block]:
+    """The equal blocks SequenceMatcher(autojunk=False) finds, in order, without its closing empty block.
+
+    SequenceMatcher takes the longest block of a stretch, the leftmost of
+    equally long ones, then does the same on each side of it. To find that
+    block it pairs every line with every copy of it on the other side, again
+    for each smaller stretch, so a large file of repeated lines takes longer
+    than a hook may run (2026-12-23: 400 records rewritten each, 15 seconds).
+    Here a stretch of many such pairs finds the length of its longest block
+    by comparing hashes of equally long windows of lines, then takes in one
+    pass every block of that length that SequenceMatcher would take one by
+    one, each the leftmost that fits after the last: none of them can lie
+    between the stretch's start and the first, which is the leftmost. The
+    stretches between and around them hold only shorter blocks and go
+    through the same steps. Every block taken is compared line by line, so
+    a hash clash only sends its stretch back to SequenceMatcher. Which lines
+    pair is SequenceMatcher's own result, so whose line a line is does not
+    depend on which way it was found.
+    """
+    numbers: dict[str, int] = {}
+    old_numbers = [numbers.setdefault(line, len(numbers) + 1) for line in old]
+    new_numbers = [numbers.setdefault(line, len(numbers) + 1) for line in new]
+    hashes = _WindowHashes(old_numbers, new_numbers)
+    blocks: list[_Block] = []
+    pending: list[_BoundedStretch] = [((0, len(old), 0, len(new)), min(len(old), len(new)))]
+
+    while pending:
+        stretch, longest = pending.pop()
+        found, parts = _match_stretch(hashes, stretch, longest)
+
+        blocks.extend(found)
+        pending.extend(parts)
+    return _join_touching_blocks(sorted(blocks))
+
+
+class _WindowHashes:
+    """Two line sequences as numbers, with the hash of every prefix of each, so a window's hash takes two steps."""
+
+    def __init__(self, old: list[int], new: list[int]) -> None:
+        self.old = old
+        self.new = new
+        self._old_prefixes = _hash_prefixes(old)
+        self._new_prefixes = _hash_prefixes(new)
+        self._powers = list(_list_base_powers(max(len(old), len(new)) + 1))
+
+    def list_old_windows(self, start: int, end: int, length: int) -> list[int]:
+        return _hash_windows(self._old_prefixes, self._powers[length], start, end - length + 1, length)
+
+    def list_new_windows(self, start: int, end: int, length: int) -> list[int]:
+        return _hash_windows(self._new_prefixes, self._powers[length], start, end - length + 1, length)
+
+    def is_matching(self, old_start: int, new_start: int, length: int) -> bool:
+        return self.old[old_start : old_start + length] == self.new[new_start : new_start + length]
+
+
+class _HashClashError(Exception):
+    """Two different windows of lines had the same hash."""
+
+
+def _hash_prefixes(numbers: list[int]) -> list[int]:
+    prefixes = [0]
+
+    for number in numbers:
+        prefixes.append((prefixes[-1] * _HASH_BASE + number) % _HASH_MODULUS)
+    return prefixes
+
+
+def _list_base_powers(count: int) -> Iterator[int]:
+    power = 1
+
+    for _ in range(count):
+        yield power
+        power = power * _HASH_BASE % _HASH_MODULUS
+
+
+def _hash_windows(prefixes: list[int], power: int, start: int, stop: int, length: int) -> list[int]:
+    """The hashes of the windows of length lines that start from start up to stop."""
+    return [(prefixes[index + length] - prefixes[index] * power) % _HASH_MODULUS for index in range(start, stop)]
+
+
+def _match_stretch(
+    hashes: _WindowHashes,
+    stretch: _Stretch,
+    longest: int,
+) -> tuple[list[_Block], list[_BoundedStretch]]:
+    """SequenceMatcher's blocks in the stretch, or its longest ones and the stretches left between and around them,
+    each with a bound on its longest block; longest bounds the stretch's own."""
+    if _estimate_difflib_work(hashes, stretch) <= _DIFFLIB_WORK_LIMIT:
+        return _match_with_difflib(hashes, stretch), []
+    else:
+        try:
+            return _match_longest_blocks(hashes, stretch, longest)
+        except _HashClashError:
+            return _match_with_difflib(hashes, stretch), []
+
+
+def _estimate_difflib_work(hashes: _WindowHashes, stretch: _Stretch) -> int:
+    """A bound on SequenceMatcher's work for the stretch: each search for a longest block reads every old line and
+    every pair of equal lines, and it searches once for each block it finds, at most once per line of the shorter
+    side."""
+    old_start, old_end, new_start, new_end = stretch
+    old_length = old_end - old_start
+    new_length = new_end - new_start
+    new_counts = Counter(hashes.new[new_start:new_end])
+    pairs = sum(new_counts[number] for number in hashes.old[old_start:old_end])
+
+    return (old_length + new_length + pairs) * (min(old_length, new_length) + 1)
+
+
+def _match_with_difflib(hashes: _WindowHashes, stretch: _Stretch) -> list[_Block]:
+    old_start, old_end, new_start, new_end = stretch
+    matcher = difflib.SequenceMatcher(
+        None,
+        hashes.old[old_start:old_end],
+        hashes.new[new_start:new_end],
+        autojunk=False,
+    )
+
+    return [
+        (old_start + old_index, new_start + new_index, size)
+        for old_index, new_index, size in matcher.get_matching_blocks()
+        if size
+    ]
+
+
+def _match_longest_blocks(
+    hashes: _WindowHashes,
+    stretch: _Stretch,
+    longest: int,
+) -> tuple[list[_Block], list[_BoundedStretch]]:
+    """Every block of the stretch's longest length that SequenceMatcher takes, and the stretches it leaves."""
+    old_start, old_end, new_start, new_end = stretch
+    length = _find_longest_length(hashes, stretch, longest)
+    places: defaultdict[int, list[int]] = defaultdict(list)
+    blocks: list[_Block] = []
+    gaps: list[_Stretch] = []
+    old_from, new_from = old_start, new_start
+    old_windows = hashes.list_old_windows(old_start, old_end, length) if length else []
+    old_index = old_start
+
+    for offset, value in enumerate(hashes.list_new_windows(new_start, new_end, length) if length else []):
+        places[value].append(new_start + offset)
+    while old_index < old_start + len(old_windows):
+        window_places = places.get(old_windows[old_index - old_start], [])
+        new_index = _find_first_place(hashes, window_places, old_index, new_from, length)
+
+        if new_index is None:
+            old_index += 1
+        else:
+            blocks.append((old_index, new_index, length))
+            gaps.append((old_from, old_index, new_from, new_index))
+            old_from, new_from = old_index + length, new_index + length
+            old_index += length
+    gaps.append((old_from, old_end, new_from, new_end))
+    return blocks, [(gap, length - 1) for gap in gaps if _is_matchable_gap(gap) and length > 1]
+
+
+def _find_first_place(
+    hashes: _WindowHashes,
+    places: list[int],
+    old_index: int,
+    new_from: int,
+    length: int,
+) -> int | None:
+    """The first new place from new_from whose window has the old window's lines, checked line by line."""
+    position = bisect.bisect_left(places, new_from)
+
+    if position == len(places):
+        return None
+    elif hashes.is_matching(old_index, places[position], length):
+        return places[position]
+    else:
+        raise _HashClashError
+
+
+def _is_matchable_gap(stretch: _Stretch) -> bool:
+    """Whether a stretch has lines on both sides, the only kind SequenceMatcher goes on to match."""
+    old_start, old_end, new_start, new_end = stretch
+
+    return old_start < old_end and new_start < new_end
+
+
+def _find_longest_length(hashes: _WindowHashes, stretch: _Stretch, longest: int) -> int:
+    """The length of the stretch's longest block: searched down from the bound longest in doubling steps, since a
+    stretch left beside the blocks of a longer length mostly holds one nearly as long, then by halves."""
+    old_start, old_end, new_start, new_end = stretch
+    high = min(longest, old_end - old_start, new_end - new_start)
+    low = high
+    step = 1
+
+    while low > 0 and not _has_common_window(hashes, stretch, low):
+        high = low - 1
+        low = max(high - step + 1, 0)
+        step *= 2
+    while low < high:
+        middle = (low + high + 1) // 2
+
+        if _has_common_window(hashes, stretch, middle):
+            low = middle
+        else:
+            high = middle - 1
+    return low
+
+
+def _has_common_window(hashes: _WindowHashes, stretch: _Stretch, length: int) -> bool:
+    old_start, old_end, new_start, new_end = stretch
+    first_places: dict[int, int] = {}
+
+    for offset, value in enumerate(hashes.list_new_windows(new_start, new_end, length)):
+        first_places.setdefault(value, new_start + offset)
+    for offset, value in enumerate(hashes.list_old_windows(old_start, old_end, length)):
+        new_index = first_places.get(value)
+
+        if new_index is not None:
+            if hashes.is_matching(old_start + offset, new_index, length):
+                return True
+            else:
+                raise _HashClashError
+    return False
+
+
+def _join_touching_blocks(blocks: list[_Block]) -> list[_Block]:
+    """The blocks with each run of touching ones joined into one, as SequenceMatcher reports them."""
+    joined: list[_Block] = []
+
+    for old_index, new_index, size in blocks:
+        last = joined[-1] if joined else None
+
+        if last is not None and (last[0] + last[2], last[1] + last[2]) == (old_index, new_index):
+            joined[-1] = (last[0], last[1], last[2] + size)
+        else:
+            joined.append((old_index, new_index, size))
+    return joined
 
 
 def _diff_patience_opcodes(old: list[str], new: list[str]) -> list[_Opcode]:
