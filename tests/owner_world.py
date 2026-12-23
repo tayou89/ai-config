@@ -21,6 +21,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
+from preloaded_python import PreloadedPython
 from steady_clock import SteadyClock
 from workflow_world import BASE, ENCODING, SCRIPTS_DIRECTORY, WorkflowWorld, load_script
 
@@ -276,10 +277,18 @@ class OwnerWorld:
         self.clock = SteadyClock()
         self.clock.update_environment(self.world.environment)
         self.clock.start()
+        self._python = PreloadedPython([GUARD_SCRIPT, COMMIT_WRAPPER, FOLDER_OWNER_SCRIPT])
+        self._run_script: Callable[..., subprocess.CompletedProcess[str]] = self._python.run
 
     def close(self) -> None:
+        self._python.close()
         self.clock.stop()
         self.world.close()
+
+    def use_new_processes(self) -> None:
+        """Run the guard, the commit wrapper, and folder_owner as new processes from here on, so a test covers the
+        scripts' own start."""
+        self._run_script = subprocess.run
 
     def add_worktree(self, name: str) -> Path:
         return self.world.add_worktree(name)
@@ -432,7 +441,7 @@ class OwnerWorld:
             payload["tool_response"] = tool_response
         if transcript is not None:
             payload["transcript_path"] = str(transcript)
-        return subprocess.run(
+        return self._run_script(
             [sys.executable, str(GUARD_SCRIPT)],
             input=json.dumps(payload),
             env=self.environment(session),
@@ -476,7 +485,7 @@ class OwnerWorld:
     def run_commit(
         self, session: Session | None, worktree: Path, *arguments: str
     ) -> subprocess.CompletedProcess[str]:
-        return subprocess.run(
+        return self._run_script(
             [sys.executable, str(COMMIT_WRAPPER), *arguments],
             cwd=worktree,
             env=self.environment(session),
@@ -488,7 +497,7 @@ class OwnerWorld:
         )
 
     def run_folder_owner(self, session: Session, cwd: Path, *arguments: str) -> subprocess.CompletedProcess[str]:
-        return subprocess.run(
+        return self._run_script(
             [sys.executable, str(FOLDER_OWNER_SCRIPT), *arguments],
             cwd=cwd,
             env=self.environment(session),

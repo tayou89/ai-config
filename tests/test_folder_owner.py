@@ -596,6 +596,7 @@ class FolderOwnerCommandTest(unittest.TestCase):
         self.worktree = self.world.add_worktree("task-a")
 
     def test_owner_hands_the_folder_to_another_session(self) -> None:
+        self.world.use_new_processes()
         self.world.write_owner(self.worktree, OWNER)
         result = self.world.run_folder_owner(OWNER, self.worktree, "hand-over", "--to", OTHER.app)
 

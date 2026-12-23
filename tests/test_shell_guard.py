@@ -34,6 +34,7 @@ from typing import Any
 from unittest import mock
 
 import gh_command_classes
+from preloaded_python import PreloadedPython
 from steady_clock import SteadyClock
 from workflow_world import BASE, WorkflowWorld, load_script, record_direct_workflow
 
@@ -210,6 +211,7 @@ CONFIG_DIRECTORY_VARIABLE = "CLAUDE_CONFIG_DIR"
 RECORD_DIRECTORY_NAME = "session-writes"
 RECORD_HOOK = SCRIPTS_DIRECTORY / "session-writes-hook.py"
 SESSION_WRITES_SCRIPT = SCRIPTS_DIRECTORY / "session_writes.py"
+PRELOADED_SCRIPTS = [HOOK_SCRIPT, COMMIT_WRAPPER, RECORD_HOOK, SESSION_WRITES_SCRIPT]
 RECORD_FORMAT = 2
 OWN_LINES_MODULE = SCRIPTS_DIRECTORY / "own_lines.py"
 OWN_SESSION = "session-own"
@@ -1336,6 +1338,11 @@ class GuardFixture:
             "github": self.root / "github",
             "forked": self.root / "forked",
         }
+        self._python = PreloadedPython(PRELOADED_SCRIPTS)
+
+    def close(self) -> None:
+        self._python.close()
+        self.directory.cleanup()
 
     def create(self) -> None:
         snapshot_directory = self.config_directory / "shell-snapshots"
@@ -1414,15 +1421,20 @@ class GuardFixture:
             check=True,
         )
 
-    def run_hook(self, case: GuardCase, program_folder: Path | None = None) -> tuple[str, str]:
+    def run_hook(
+        self, case: GuardCase, program_folder: Path | None = None, new_process: bool = False
+    ) -> tuple[str, str]:
         """Run the hook on a case; `program_folder` goes first on PATH, to stand in for a program such as gh."""
-        decision, reason, _ = self.run_hook_questions(case, program_folder)
+        decision, reason, _ = self.run_hook_questions(case, program_folder, new_process)
 
         return decision, reason
 
-    def run_hook_questions(self, case: GuardCase, program_folder: Path | None = None) -> tuple[str, str, list[str]]:
+    def run_hook_questions(
+        self, case: GuardCase, program_folder: Path | None = None, new_process: bool = False
+    ) -> tuple[str, str, list[str]]:
         """Run the hook on a case, with each question an asking answer joins, as hook_failure.make_decision receives
-        them, so a check on every question does not depend on how the answer joins them."""
+        them, so a check on every question does not depend on how the answer joins them. A call runs in a fork of a
+        preloaded Python unless `new_process` asks for the script's own start."""
         cwd = str(self.locations[case.location])
         command = case.command
 
@@ -1440,9 +1452,9 @@ class GuardFixture:
 
         if program_folder is not None:
             environment["PATH"] = os.pathsep.join([str(program_folder), environment.get("PATH", "")])
-        return self._run_hook_script((), payload, environment, cwd)
+        return self._run_hook_script((), payload, environment, cwd, new_process)
 
-    def run_codex_hook(self, case: GuardCase) -> tuple[str, str]:
+    def run_codex_hook(self, case: GuardCase, new_process: bool = False) -> tuple[str, str]:
         """Run the hook on a case the way Codex 0.163.0 runs it: with `--tool codex` and the input Codex gives."""
         cwd = str(self.locations[case.location])
         payload = {
@@ -1454,7 +1466,7 @@ class GuardFixture:
             "cwd": cwd,
         }
 
-        decision, reason, _ = self._run_hook_script(CODEX_TOOL_ARGUMENTS, payload, self.environment(), cwd)
+        decision, reason, _ = self._run_hook_script(CODEX_TOOL_ARGUMENTS, payload, self.environment(), cwd, new_process)
 
         return decision, reason
 
@@ -1464,9 +1476,11 @@ class GuardFixture:
         payload: dict[str, Any],
         environment: dict[str, str],
         cwd: str,
+        new_process: bool,
     ) -> tuple[str, str, list[str]]:
         recorder = [sys.executable, "-c", QUESTION_RECORDER, str(SCRIPTS_DIRECTORY), str(HOOK_SCRIPT), *arguments]
-        result = subprocess.run(
+        run = subprocess.run if new_process else self._python.run
+        result = run(
             recorder,
             input=json.dumps(payload),
             env=environment,
@@ -1486,8 +1500,10 @@ class GuardFixture:
         else:
             return PASS, "", questions
 
-    def run_wrapper(self, location: Path, *arguments: str) -> subprocess.CompletedProcess:
-        return subprocess.run(
+    def run_wrapper(self, location: Path, *arguments: str, new_process: bool = False) -> subprocess.CompletedProcess:
+        run = subprocess.run if new_process else self._python.run
+
+        return run(
             [sys.executable, str(COMMIT_WRAPPER), *arguments],
             env=self.environment(),
             cwd=location,
@@ -1507,14 +1523,15 @@ class ShellGuardHookTest(unittest.TestCase):
 
     @classmethod
     def tearDownClass(cls) -> None:
-        cls.fixture.directory.cleanup()
+        cls.fixture.close()
 
     def test_cases(self) -> None:
         """Each question an asking answer holds starts with the ask tests that make it the user's, or says the guard
-        could not judge it (decision 2026-12-20), so a new question without them fails here."""
-        for case in CASES:
+        could not judge it (decision 2026-12-20), so a new question without them fails here. The first case runs
+        the hook in a new process, the rest in forks of a preloaded Python."""
+        for index, case in enumerate(CASES):
             with self.subTest(group=case.group, command=case.command, tool=case.tool):
-                decision, reason, questions = self.fixture.run_hook_questions(case)
+                decision, reason, questions = self.fixture.run_hook_questions(case, new_process=index == 0)
 
                 self.assertEqual(decision, case.expected, reason)
                 self.assertEqual(bool(questions), decision == ASK, questions)
@@ -1709,7 +1726,7 @@ class ShellGuardHookTest(unittest.TestCase):
 
                 self.assertEqual(decision, expected, reason)
         refused = GuardCase("github write", f"{RERUN_LINE} -R someone/else", ASK, RERUN_LOCATION)
-        _, reason = self.fixture.run_hook(refused, programs)
+        _, reason = self.fixture.run_hook(refused, programs, new_process=True)
 
         self.assertTrue(reason.startswith(ASK_TEST_LINE_START.format(tests=ASK_TEST_NAMES[1])), reason)
         self.assertIn("does not own", reason)
@@ -1819,7 +1836,8 @@ class ShellGuardHookTest(unittest.TestCase):
 
         for command, expected in [(patch_line, PASS), (CODEX_COMMIT_LINE, DENY)]:
             with self.subTest(command=command):
-                decision, reason = self.fixture.run_codex_hook(GuardCase("codex patch", command, expected))
+                case = GuardCase("codex patch", command, expected)
+                decision, reason = self.fixture.run_codex_hook(case, new_process=True)
 
                 self.assertEqual(decision, expected, reason)
 
@@ -1834,7 +1852,7 @@ class ShellGuardHookTest(unittest.TestCase):
 
     def test_wrapper_commits_clean_files(self) -> None:
         location = self.fixture.locations["plain"]
-        result = self.fixture.run_wrapper(location, COMMIT_MESSAGE, "a.txt")
+        result = self.fixture.run_wrapper(location, COMMIT_MESSAGE, "a.txt", new_process=True)
 
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
         self.assertIn("No credential files", result.stdout)
@@ -1876,8 +1894,10 @@ class WrapperHeadFixture:
         self.config_directory = self.root / "config"
         self.tool_uses = 0
         self.clock = SteadyClock()
+        self._python = PreloadedPython(PRELOADED_SCRIPTS)
 
     def close(self) -> None:
+        self._python.close()
         self.clock.stop()
         self.directory.cleanup()
 
@@ -1957,7 +1977,7 @@ class WrapperHeadFixture:
     def run_wrapper(
         self, *arguments: str, landing: Landing | None = None, session: str | None = None
     ) -> subprocess.CompletedProcess[str]:
-        return subprocess.run(
+        return self._python.run(
             [sys.executable, str(COMMIT_WRAPPER), *arguments],
             env=self.environment(self.private_index, landing, session),
             cwd=self.repository,
@@ -1967,7 +1987,7 @@ class WrapperHeadFixture:
         )
 
     def run_wrapper_with_own_index(self, *arguments: str) -> subprocess.CompletedProcess[str]:
-        return subprocess.run(
+        return self._python.run(
             [sys.executable, str(COMMIT_WRAPPER), *arguments],
             env=self.environment(),
             cwd=self.repository,
@@ -2015,7 +2035,7 @@ class WrapperHeadFixture:
         self.run_record_hook(make_record_payload(session, POST_TOOL_USE, tool_use, command, self.repository, {}))
 
     def run_record_hook(self, payload: dict[str, Any]) -> None:
-        subprocess.run(
+        self._python.run(
             [sys.executable, str(RECORD_HOOK)],
             input=json.dumps(payload),
             env=self.environment(),
@@ -3389,8 +3409,10 @@ class SessionWritesFixture:
         self.git_config = self.root / "gitconfig"
         self.tool_uses = 0
         self.clock = SteadyClock()
+        self._python = PreloadedPython(PRELOADED_SCRIPTS)
 
     def close(self) -> None:
+        self._python.close()
         self.clock.stop()
         self.directory.cleanup()
 
@@ -3449,7 +3471,7 @@ class SessionWritesFixture:
     ) -> subprocess.CompletedProcess[str]:
         payload = self.make_hook_payload(session, event, tool_use, tool_input, response, tool)
 
-        return subprocess.run(
+        return self._python.run(
             [sys.executable, str(RECORD_HOOK)],
             input=json.dumps(payload),
             env=self.environment(None, broken_index),
@@ -3562,7 +3584,7 @@ class SessionWritesFixture:
             file.write(text)
 
     def report(self, session: str, path: str) -> str:
-        result = subprocess.run(
+        result = self._python.run(
             [sys.executable, str(SESSION_WRITES_SCRIPT), "report", path],
             env=self.environment(session),
             cwd=self.repository,
@@ -3580,7 +3602,7 @@ class SessionWritesFixture:
         index: Path | None = None,
         cwd: Path | None = None,
     ) -> subprocess.CompletedProcess[str]:
-        return subprocess.run(
+        return self._python.run(
             [sys.executable, str(COMMIT_WRAPPER), *arguments],
             env=self.environment(session, index),
             cwd=cwd or self.repository,
@@ -3701,7 +3723,7 @@ class SessionWritesFixture:
             "cwd": str(self.repository),
         }
 
-        return subprocess.run(
+        return self._python.run(
             [sys.executable, str(HOOK_SCRIPT)],
             input=json.dumps(payload),
             env=self.environment(None),
@@ -5197,7 +5219,7 @@ def print_table() -> None:
         tool = "" if case.tool == BASH_TOOL else f" ({case.tool.split('__')[-1]})"
         mark = "OK" if decision == case.expected else "**FAIL**"
         rows.append(f"| {case.group} | `{shown}`{tool} | {case.location} | {case.expected} | {decision} | {mark} |")
-    fixture.directory.cleanup()
+    fixture.close()
     print("| Group | Command | Repository | Expected | Actual | Result |")
     print("| --- | --- | --- | --- | --- | --- |")
     print("\n".join(rows))
@@ -5235,7 +5257,7 @@ class GhCommandClassesTest(unittest.TestCase):
 
     @classmethod
     def tearDownClass(cls) -> None:
-        cls.fixture.directory.cleanup()
+        cls.fixture.close()
 
     def setUp(self) -> None:
         environment = mock.patch.dict(os.environ, self.fixture.environment(), clear=True)

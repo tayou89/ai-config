@@ -49,6 +49,7 @@ class OwnerCommitTest(unittest.TestCase):
     def setUp(self) -> None:
         self.world = OwnerWorld()
         self.addCleanup(self.world.close)
+        self.world.use_new_processes()
         self.worktree = self.world.add_worktree_as(OWNER, "task-a")
 
     def test_owner_commits_lines_no_record_explains(self) -> None:
