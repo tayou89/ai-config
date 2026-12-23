@@ -6,33 +6,32 @@ tool had re-masked (8,326 changed lines, one in each of 4,163 records) on its
 35 seconds in difflib, which compares every copy of a repeated line with every
 other. These tests build files of the same shape and hold the work to a budget
 far below that limit, counted in this process's processor time (and its
-children's for the hook), so a loaded computer does not fail them.
+children's for the hook) and scaled to the computer's speed (time_budget.py),
+so neither a loaded computer nor a slower one fails them.
 """
 
 from __future__ import annotations
 
 import difflib
-import importlib.util
 import json
 import os
 import random
-import resource
 import shlex
 import subprocess
 import sys
 import tempfile
-import time
 import unittest
 from collections import Counter
+from functools import partial
 from pathlib import Path
 from unittest import mock
 
+import time_budget
+
 SCRIPTS_DIRECTORY = Path(__file__).resolve().parent.parent / "scripts"
-OWN_LINES_SPECIFICATION = importlib.util.spec_from_file_location("own_lines", SCRIPTS_DIRECTORY / "own_lines.py")
-assert OWN_LINES_SPECIFICATION is not None and OWN_LINES_SPECIFICATION.loader is not None
-own_lines = importlib.util.module_from_spec(OWN_LINES_SPECIFICATION)
-sys.modules[OWN_LINES_SPECIFICATION.name] = own_lines
-OWN_LINES_SPECIFICATION.loader.exec_module(own_lines)
+sys.path.insert(0, str(SCRIPTS_DIRECTORY))
+
+import own_lines
 
 RECORD_COUNT = 2_800
 OLD_MASK = "f144d58b5846"
@@ -70,9 +69,9 @@ RECORD_TOOL_USE = "call-remask"
 # 2026-12-23)
 HISTORY_WRITE_COUNT = 40
 HISTORY_COMMIT_EVERY = 4
-# The judgment and listing take 1.3 seconds on Python 3.9 on the Mac they were measured on, and the pull-request check's
-# runner took 2.8 times as long as that Mac (2026-12-23)
-HISTORY_SECONDS = 6.0
+# The judgment and listing take 1.3 seconds on Python 3.9 on the reference computer (2026-12-23); 6 seconds held the
+# pull-request check's runner at 2.8 times that, which time_budget.py now allows for itself
+HISTORY_SECONDS = 3.0
 # A commit in the same second as the write that follows it reads as made after the write, since commit times count
 # whole seconds; the seed commit is dated well before
 EARLIER_COMMIT_DATE = "2026-01-01T00:00:00+0000"
@@ -136,12 +135,10 @@ class RecordFileDiffTest(unittest.TestCase):
     def test_listing_every_rewritten_record_stays_within_budget(self) -> None:
         base = make_records(OLD_MASK)
         changed = make_records(NEW_MASK)
-        start = time.process_time()
-        found = own_lines.list_foreign_lines(base, changed, own_lines.make_base_content(base))
-        seconds = time.process_time() - start
+        listing = partial(own_lines.list_foreign_lines, base, changed, own_lines.make_base_content(base))
+        found = time_budget.run_within_processor_budget(self, listing, DIFF_SECONDS)
 
         self.assertEqual(len(found), 2 * RECORD_COUNT)
-        self.assertLess(seconds, DIFF_SECONDS)
 
 
 class DiffOpcodesTest(unittest.TestCase):
@@ -173,21 +170,17 @@ class DiffOpcodesTest(unittest.TestCase):
     def test_lines_unique_one_split_at_a_time_stay_within_budget(self) -> None:
         old = make_cascade_lines("old\n")
         new = make_cascade_lines("new\n")
-        start = time.process_time()
-        opcodes = own_lines._diff_opcodes(old, new)
-        seconds = time.process_time() - start
+        diff = partial(own_lines._diff_opcodes, old, new)
+        opcodes = time_budget.run_within_processor_budget(self, diff, DIFF_SECONDS)
 
         check_opcodes(self, old, new, opcodes)
-        self.assertLess(seconds, DIFF_SECONDS)
 
     def test_reversed_lines_stay_within_budget(self) -> None:
         old = [f"line {index}\n" for index in range(HASHED_REVERSED_LENGTH)]
-        start = time.process_time()
-        opcodes = own_lines._diff_opcodes(old, old[::-1])
-        seconds = time.process_time() - start
+        diff = partial(own_lines._diff_opcodes, old, old[::-1])
+        opcodes = time_budget.run_within_processor_budget(self, diff, DIFF_SECONDS)
 
         check_opcodes(self, old, old[::-1], opcodes)
-        self.assertLess(seconds, DIFF_SECONDS)
 
 
 class OwnRecordsCostTest(unittest.TestCase):
@@ -198,31 +191,23 @@ class OwnRecordsCostTest(unittest.TestCase):
         rewritten = make_records(NEW_MASK, OWN_RECORD_COUNT)
         staged = rewritten + OTHER_SESSION_LINE
         history = own_lines.FileHistory(base, (own_lines.RecordedWrite(base, rewritten, False),), staged)
-        start = time.process_time()
-        own = own_lines.build_own_content(base, history)
-        foreign = own_lines.list_foreign_lines(base, staged, own)
-        seconds = time.process_time() - start
+        own, foreign = run_judgment_within_budget(self, base, staged, history, DIFF_SECONDS)
 
         self.assertEqual((own.text, own.entangled, own.contested), (rewritten, (), ()))
         self.assertEqual(
             [(line.kind, line.text) for line in foreign],
             [(own_lines.ChangeKind.ADDED, OTHER_SESSION_LINE.rstrip("\n"))],
         )
-        self.assertLess(seconds, DIFF_SECONDS)
 
     def test_own_line_after_another_session_rewrite_stays_within_budget(self) -> None:
         base = make_records(OLD_MASK, OWN_RECORD_COUNT)
         rewritten = make_records(NEW_MASK, OWN_RECORD_COUNT)
         staged = rewritten + OWN_LINE
         history = own_lines.FileHistory(rewritten, (own_lines.RecordedWrite(rewritten, staged, False),), staged)
-        start = time.process_time()
-        own = own_lines.build_own_content(base, history)
-        foreign = own_lines.list_foreign_lines(base, staged, own)
-        seconds = time.process_time() - start
+        own, foreign = run_judgment_within_budget(self, base, staged, history, DIFF_SECONDS)
 
         self.assertEqual((own.text, own.entangled, own.contested), (base + OWN_LINE, (), ()))
         self.assertEqual(len(foreign), 2 * OWN_RECORD_COUNT)
-        self.assertLess(seconds, DIFF_SECONDS)
 
     def test_another_session_rewrite_after_an_own_line_stays_within_budget(self) -> None:
         base = make_records(OLD_MASK, OWN_RECORD_COUNT)
@@ -230,14 +215,10 @@ class OwnRecordsCostTest(unittest.TestCase):
         history = own_lines.FileHistory(
             base, (own_lines.RecordedWrite(base, base + OWN_LINE, False),), rewritten + OWN_LINE
         )
-        start = time.process_time()
-        own = own_lines.build_own_content(base, history)
-        foreign = own_lines.list_foreign_lines(base, history.working_tree, own)
-        seconds = time.process_time() - start
+        own, foreign = run_judgment_within_budget(self, base, history.working_tree, history, DIFF_SECONDS)
 
         self.assertEqual((own.text, own.entangled, own.contested), (base + OWN_LINE, (), ()))
         self.assertEqual(len(foreign), 2 * OWN_RECORD_COUNT)
-        self.assertLess(seconds, DIFF_SECONDS)
 
     def test_appending_history_with_commits_stays_within_budget(self) -> None:
         versions = [make_records(OLD_MASK, OWN_RECORD_COUNT)]
@@ -250,13 +231,9 @@ class OwnRecordsCostTest(unittest.TestCase):
             for count in range(HISTORY_COMMIT_EVERY, HISTORY_WRITE_COUNT + 1, HISTORY_COMMIT_EVERY)
         )
         history = own_lines.FileHistory(versions[0], writes, versions[-1], frozenset(), points)
-        start = time.process_time()
-        own = own_lines.build_own_content(versions[-1], history)
-        foreign = own_lines.list_foreign_lines(versions[-1], versions[-1], own)
-        seconds = time.process_time() - start
+        own, foreign = run_judgment_within_budget(self, versions[-1], versions[-1], history, HISTORY_SECONDS)
 
         self.assertEqual((own.text, own.entangled, own.contested, foreign), (versions[-1], (), (), []))
-        self.assertLess(seconds, HISTORY_SECONDS)
 
 
 class PatienceOpcodesTest(unittest.TestCase):
@@ -284,14 +261,12 @@ class PatienceOpcodesTest(unittest.TestCase):
         """Each split leaves one more line unique, the case a split without a depth limit counts over and over."""
         old = make_cascade_lines("old\n")
         new = make_cascade_lines("new\n")
-        start = time.process_time()
-        opcodes = own_lines._diff_patience_opcodes(old, new)
-        seconds = time.process_time() - start
+        patience = partial(own_lines._diff_patience_opcodes, old, new)
+        opcodes = time_budget.run_within_processor_budget(self, patience, DIFF_SECONDS)
         matched = sum(old_end - old_start for tag, old_start, old_end, _, _ in opcodes if tag == EQUAL_TAG)
 
         check_opcodes(self, old, new, opcodes)
         self.assertEqual(matched, 2 * CASCADE_LENGTH - 1)
-        self.assertLess(seconds, DIFF_SECONDS)
 
     def test_reversed_lines_give_valid_opcodes(self) -> None:
         old = [f"line {index}\n" for index in range(REVERSED_LENGTH)]
@@ -356,6 +331,23 @@ class ForeignListingTest(unittest.TestCase):
         changes = list_changes("guard = True\na\na\n", "a\na\nguard = True\n", "guard = True\na\na\nguard = True\n")
 
         self.assertEqual(changes, [(own_lines.ChangeKind.REMOVED.value, "guard = True")])
+
+
+def judge_and_list(
+    base: str, staged: str, history: own_lines.FileHistory
+) -> tuple[own_lines.OwnCommitContent, list[own_lines.ForeignLine]]:
+    """The own-line judgment and the listing it feeds, the work a commit of the file does."""
+    own = own_lines.build_own_content(base, history)
+
+    return own, own_lines.list_foreign_lines(base, staged, own)
+
+
+def run_judgment_within_budget(
+    test: unittest.TestCase, base: str, staged: str, history: own_lines.FileHistory, seconds: float
+) -> tuple[own_lines.OwnCommitContent, list[own_lines.ForeignLine]]:
+    """The judgment and listing once their processor time kept within the budget; judge_and_list is looked up at
+    each call, so a test can slow it down on purpose."""
+    return time_budget.run_within_processor_budget(test, partial(judge_and_list, base, staged, history), seconds)
 
 
 def make_random_cases() -> list[tuple[list[str], list[str]]]:
@@ -447,38 +439,36 @@ class ShellGuardDialogTest(unittest.TestCase):
     """The guard builds the --include-unrecorded dialog for a large tool rewrite well inside its 30-second limit."""
 
     def test_dialog_for_a_rewritten_records_file_stays_within_budget(self) -> None:
-        hook_output, seconds = time_records_dialog()
+        hook_output = time_budget.run_within_budget(self, time_records_dialog, HOOK_SECONDS)
         reason = hook_output["permissionDecisionReason"]
 
         self.assertEqual(hook_output["permissionDecision"], "ask")
         self.assertIn(f"{RECORDS_FILE}:", reason)
         self.assertIn(f'maskVersion": "{NEW_MASK}"', reason)
         self.assertIn(f"그 밖에 {2 * RECORD_COUNT - SHOWN_DIALOG_LINES}줄", reason)
-        self.assertLess(seconds, HOOK_SECONDS)
 
 
 class OwnRecordsDialogTest(unittest.TestCase):
     """The guard tells this session's rewrite of the largest kept records file from another session's line in time."""
 
     def test_dialog_lists_only_the_other_session_line_within_budget(self) -> None:
-        hook_output, seconds = time_own_records_dialog()
+        hook_output = time_budget.run_within_budget(self, time_own_records_dialog, HOOK_SECONDS)
         reason = hook_output["permissionDecisionReason"]
 
         self.assertEqual(hook_output["permissionDecision"], "ask")
         self.assertIn(OTHER_SESSION_LINE.rstrip("\n"), reason)
         self.assertNotIn(f'maskVersion": "{NEW_MASK}"', reason)
-        self.assertLess(seconds, HOOK_SECONDS)
 
     def test_dialog_lists_a_line_the_rewrite_moved_past_the_records(self) -> None:
-        hook_output, seconds = time_own_records_dialog(is_moving=True)
+        dialog = partial(time_own_records_dialog, is_moving=True)
+        hook_output = time_budget.run_within_budget(self, dialog, HOOK_SECONDS)
         reason = hook_output["permissionDecisionReason"]
 
         self.assertEqual(hook_output["permissionDecision"], "ask")
         self.assertIn(OTHER_SESSION_LINE.rstrip("\n"), reason)
-        self.assertLess(seconds, HOOK_SECONDS)
 
 
-def time_own_records_dialog(is_moving: bool = False) -> tuple[dict[str, str], float]:
+def time_own_records_dialog(is_moving: bool = False) -> time_budget.Measurement[dict[str, str]]:
     with tempfile.TemporaryDirectory() as folder:
         root = Path(folder)
         environment = make_environment(root)
@@ -534,7 +524,7 @@ def run_record_hook(repository: Path, environment: dict[str, str], event: str) -
     )
 
 
-def time_records_dialog() -> tuple[dict[str, str], float]:
+def time_records_dialog() -> time_budget.Measurement[dict[str, str]]:
     with tempfile.TemporaryDirectory() as folder:
         root = Path(folder)
         environment = make_environment(root)
@@ -557,14 +547,13 @@ def seed_records_repository(root: Path, environment: dict[str, str]) -> Path:
     return repository
 
 
-def time_shell_guard(repository: Path, environment: dict[str, str]) -> tuple[dict[str, str], float]:
+def time_shell_guard(repository: Path, environment: dict[str, str]) -> time_budget.Measurement[dict[str, str]]:
     """The guard's answer and the processor time it took, counted for its own process so load does not count."""
-    before = resource.getrusage(resource.RUSAGE_CHILDREN)
-    hook_output = run_shell_guard(repository, environment)[HOOK_OUTPUT_KEY]
-    after = resource.getrusage(resource.RUSAGE_CHILDREN)
-    seconds = (after.ru_utime + after.ru_stime) - (before.ru_utime + before.ru_stime)
+    return time_budget.measure_children_processor_time(partial(read_shell_guard_answer, repository, environment))
 
-    return hook_output, seconds
+
+def read_shell_guard_answer(repository: Path, environment: dict[str, str]) -> dict[str, str]:
+    return run_shell_guard(repository, environment)[HOOK_OUTPUT_KEY]
 
 
 def make_environment(root: Path) -> dict[str, str]:
