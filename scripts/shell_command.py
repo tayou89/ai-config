@@ -64,6 +64,21 @@ FORWARDED_MARK = "\x0e"
 NUMBER_MARK = "\x0f"
 DEFERRED_MARK = "\x10"
 MATH_NUMBER_MARK = "\x11"
+PARSER_MARKS = (
+    VARIABLE_MARK,
+    UNKNOWN_MARK,
+    TEMP_FILE_MARK,
+    SPLIT_VARIABLE_MARK,
+    FIELD_BREAK,
+    DYNAMIC_PART_MARK,
+    ELEMENT_MARK,
+    EMPTY_LIST_MARK,
+    OPEN_COUNT_MARK,
+    FORWARDED_MARK,
+    NUMBER_MARK,
+    DEFERRED_MARK,
+    MATH_NUMBER_MARK,
+)
 NUMBER_PART = UNKNOWN_MARK + NUMBER_MARK
 MATH_NUMBER_PART = UNKNOWN_MARK + MATH_NUMBER_MARK
 DEFERRED_PART = UNKNOWN_MARK + DEFERRED_MARK
@@ -397,6 +412,23 @@ ANSI_C_ESCAPES = {
     '"': '"',
     "?": "?",
 }
+ANSI_C_UNICODE_ESCAPES = frozenset({"u", "U"})
+ANSI_C_CONTROL_ESCAPE = "c"
+CONTROL_CHARACTER_BITS = 0x1F
+MAX_CHARACTER_CODE = 0x10FFFF
+REPLACEMENT_CHARACTER = "\ufffd"
+MARK_REPLACEMENTS = {ord(mark): REPLACEMENT_CHARACTER for mark in PARSER_MARKS}
+SURROGATE_CODES = range(0xD800, 0xE000)
+BYTE_BITS = 0xFF
+ANSI_C_QUOTE_OPEN = "$'"
+LOCALE_QUOTE_OPEN = '$"'
+LINE_CONTINUATION = "\\\n"
+DOUBLE_QUOTE_ESCAPES = frozenset({"$", "`", '"', "\\"})
+BASH_COMMENT_STARTS = frozenset({*BLANK_CHARACTERS, LINE_BREAK})
+BASH_COMMENT_START = "#"
+BASH_QUOTE_CHARACTERS = MATH_QUOTE_CHARACTERS
+SINGLE_QUOTE = "'"
+PARAMETER_CLOSE = GROUP_CLOSE
 ANSI_C_NUMERIC_ESCAPE_PATTERN = re.compile(r"x([0-9A-Fa-f]{1,2})|u([0-9A-Fa-f]{1,4})|U([0-9A-Fa-f]{1,8})|([0-7]{1,3})")
 ALIAS_LINE_PATTERN = re.compile(r"^alias (?:-- )?([^=\s]+)=(.*)$")
 FUNCTION_START_PATTERN = re.compile(
@@ -524,7 +556,25 @@ WATCH_EXEC_OPTIONS = frozenset({"-x", "--exec"})
 FIND_EXEC_ACTIONS = frozenset({"-exec", "-execdir", "-ok", "-okdir"})
 FIND_EXEC_TERMINATORS = frozenset({";", "+"})
 FIND_REPLACEMENT = "{}"
-CD_NAMES = frozenset({"cd", "pushd"})
+POPD_NAME = "popd"
+PUSHD_NAME = "pushd"
+CHDIR_NAME = "chdir"
+FOLDER_STACK_NAMES = frozenset({PUSHD_NAME, POPD_NAME})
+CD_NAMES = frozenset({"cd", CHDIR_NAME, *FOLDER_STACK_NAMES})
+CD_OPTION_PATTERN = re.compile(r"-[LP]+")
+FOLDER_STACK_PLACE_PATTERN = re.compile(r"[+-]\d+")
+CD_SEARCH_VARIABLES = frozenset({"CDPATH", "cdpath"})
+CD_SEARCH_PATH_VARIABLE = "CDPATH"
+CD_UNSEARCHED_STARTS = frozenset({".", ".."})
+HOME_TILDE = "~"
+CURRENT_FOLDER_TILDE = "~+"
+TILDE_QUOTE_STARTS = "'\"\\$"
+EMPTY_QUOTES_PATTERN = re.compile(r"^(?:''|\"\")*")
+QUOTED_TILDE_PATTERN = re.compile(r"(?:'|\"|\\|\$')~")
+SUDO_NAME = "sudo"
+HIDDEN_FOLDER_TILDE_PATTERN = re.compile(r"~(?:[+-]?\d+|-)")
+ASSIGNED_LIST_SEPARATOR = ":"
+PIPELINE_NEGATION = "!"
 MKTEMP_PATTERN = re.compile(r"\s*mktemp(?:\s+(?:-[dqu]+|-[dqu]*t\s+[\w.-]+))*\s*")
 TEMP_DIRECTORY_VARIABLE = "TMPDIR"
 DEFAULT_TEMP_DIRECTORY = "/tmp"
@@ -1776,7 +1826,10 @@ class Word:
     """`open_count`: the word may become any number of words when the line runs, as an unquoted `$(...)`, glob, or
     brace expansion may, or a `"$@"` joined to other text. `deferred_parts` holds, in order, the parts its text
     marks for the expander to tell whether each is a number, and `source` the word as the line writes it.
-    `unterminated`: a here-document's text that the line ended before its delimiter line."""
+    `unterminated`: a here-document's text that the line ended before its delimiter line. `assigns_element`: the line
+    writes the word as an array element's assignment, its name, `[`, the `]` closing the subscript, and the `=` or
+    `+=` after it outside quotes, which bash and zsh decide before they expand the word, so `a["0"]=1` assigns while
+    `a["0"]'=1'` and `a[$i]` with `i='0]=1'` name commands (bash 3.2 and zsh 5.9, 2026-12-23)."""
 
     text: str
     quoted: bool
@@ -1785,6 +1838,7 @@ class Word:
     deferred_parts: tuple[_DeferredPart, ...] = field(default=(), compare=False, repr=False)
     source: str = field(default="", compare=False, repr=False)
     unterminated: bool = field(default=False, compare=False, repr=False)
+    assigns_element: bool = field(default=False, compare=False, repr=False)
 
 
 @dataclass
@@ -2562,7 +2616,7 @@ def _keeps_input(command: SimpleCommand, arguments: list[_Argument]) -> bool:
     """Whether a command reads none of the input it gets: one that runs nothing past its reserved words and
     assignments, or a program such as `echo` or `cd`, with no word a substitution, which may read it, fills in."""
     words = arguments[_count_reserved_words(command.words) :]
-    rest = words[_count_leading_assignments([word.unquoted_prefix for word in words]) :]
+    rest = words[len(list(itertools.takewhile(_is_leading_assignment, words))) :]
     is_keeping = not rest or os.path.basename(rest[0].text) in INPUT_KEEPING_NAMES
 
     return is_keeping and not any(word.dynamic for word in words)
@@ -2604,8 +2658,9 @@ class _ConditionalReading:
 
 @dataclass
 class _ShellReading:
-    """Whose rules the lexers reading one line follow where bash and zsh end math or a `${ }` at different places,
-    and whether the line holds such a place, so the caller reads it by the other shell's rules too and counts the
+    """Whose rules the lexers reading one line follow where bash and zsh end math, a `${ }`, or a command or process
+    substitution at different places, or read a `$'…'` escape or a here-document's delimiter differently, and
+    whether the line holds such a place, so the caller reads it by the other shell's rules too and counts the
     commands of both readings."""
 
     bash_rules: bool = False
@@ -2676,7 +2731,11 @@ class _Argument:
     `Inf`, or `1e+20`, so it reads back as the same number only whole, not cut or joined to other text (review of
     the code, 2026-12-03). `literal_text`: every part only the run knows is the text of a quoted here-document a lone
     `cat` prints in `$(…)`, which the line itself writes (`CommandExpander._is_literal_text_word`, follow-up of
-    2026-12-22)."""
+    2026-12-22). `assigns_element`: the line writes the word as an array element's assignment, as `Word` says.
+    `hides_folder`: the word starts with a `~` form whose folder only the run knows, as `~-`. `quotes_tilde`: the line
+    writes the word's leading `~` in quotes or after a backslash, so it is no home folder in either shell.
+    `unsure_tilde`: the word's leading `~` is a home folder in zsh but not in bash, as in `~''`, or comes from a value
+    an expansion gave, which no shell expands again, while a variable's value keeps no `~` the assignment expanded."""
 
     text: str
     quoted: bool
@@ -2693,6 +2752,10 @@ class _Argument:
     texts_known: bool = False
     whole_number: bool = False
     literal_text: bool = False
+    assigns_element: bool = field(default=False, compare=False)
+    hides_folder: bool = field(default=False, compare=False)
+    quotes_tilde: bool = field(default=False, compare=False)
+    unsure_tilde: bool = field(default=False, compare=False)
 
 
 @dataclass
@@ -2818,6 +2881,19 @@ class _ShellInput:
     texts: tuple[_Argument, ...] | None = None
 
 
+_FolderPlace = tuple[Optional[str], tuple[str, ...], tuple[str, ...]]
+
+
+@dataclass(frozen=True)
+class _CdOutcomes:
+    """The folders a `cd` that may fail leaves the shell in: `reached` when it succeeds, `origin` when it fails, and
+    `either` when the line goes on whatever its result."""
+
+    reached: _FolderPlace
+    origin: _FolderPlace
+    either: _FolderPlace
+
+
 @dataclass
 class _ExpansionState:
     cwd: str | None
@@ -2843,6 +2919,7 @@ class _ExpansionState:
     files: dict[str, _FileContents] = field(default_factory=dict)
     command_input: tuple[_Argument, ...] | None = None
     process_lineage: tuple[int, ...] = ()
+    cd_outcomes: _CdOutcomes | None = None
 
     def take_folder(self, other: _ExpansionState) -> None:
         """Move to the folder, or the folders, another state of the same shell reached."""
@@ -2869,6 +2946,37 @@ class _ExpansionState:
     def forget_folder(self) -> None:
         """`cd -`: the folder before is not kept, so the shell may be anywhere, with nothing to guess."""
         self.cwd, self.cwd_candidates, self.cwd_guesses = None, (), ()
+
+    def record_cd_outcomes(self, origin: _FolderPlace) -> None:
+        """After a `cd` from `origin`: a folder it reaches that cannot be entered when the hook reads the line, one that
+        is missing, a file, or closed to this user, makes the `cd` fail and leave the shell where it was, as every
+        shell does, unless an earlier command makes it, as `mkdir d && cd d` does (bash 3.2 and zsh 5.9,
+        2026-12-23); the shell may then be in either, and the part after a `&&` or `||` that follows the `cd` in the
+        one its result leads to."""
+        reached = _read_folders(self)
+
+        if not all(map(_can_enter_directory, _list_guessed_folders(self))):
+            either = _join_folder_places(reached, origin)
+
+            self.cwd, self.cwd_candidates, self.cwd_guesses = either
+            self.cd_outcomes = _CdOutcomes(reached, origin, either)
+
+    def move_or_stay(self, target: _Argument) -> None:
+        """zsh's `autocd` runs a command of one word that names a folder as a `cd` to it, where bash runs it as a
+        program, and zsh's `chdir` is a `cd` that bash lacks: the shell may then be in that folder or where it was,
+        one of them when the hook knows both, or else most likely either."""
+        folders = _list_guessed_folders(self)
+        joined = [join_directory(folder, _read_cd_folder(target)) for folder in folders]
+        moved = self.guess_folders(target.text) if target.dynamic else tuple(folder for folder in joined if folder)
+        guesses = tuple(dict.fromkeys([*moved, *folders]))
+
+        if _list_folders(self) and not target.dynamic and all(joined):
+            self.cwd, self.cwd_candidates, self.cwd_guesses = _join_folder_places(
+                (None, moved, ()), _read_folders(self)
+            )
+        else:
+            self.cwd, self.cwd_candidates = None, ()
+            self.cwd_guesses = guesses if len(guesses) <= MAX_FOLDER_CANDIDATES else ()
 
     def guess_folders(self, target: str) -> tuple[str, ...]:
         """Where a move to `target`, a path known only when the line runs, most likely goes: the folder its literal
@@ -3429,6 +3537,36 @@ class _Lexer:
         text = self._read_double_quoted("")
 
         return text, tuple(part.parameter for part in self._deferred_parts)
+
+    def _read_heredoc_delimiter(self) -> str:
+        """The line that ends a here-document, from the word after `<<` as written: the shells only remove its quotes,
+        so a `$`, a backtick, or a substitution in it stays text, as in `"$?"`; `$'…'` reads its escapes, and zsh
+        keeps the `$` of `$"…"`, which bash and sh remove (bash 3.2, zsh 5.9, and sh, 2026-12-23)."""
+        parts: list[str] = []
+
+        while self._index < len(self._text):
+            character = self._text[self._index]
+
+            if self._text.startswith(LINE_CONTINUATION, self._index):
+                self._index += len(LINE_CONTINUATION)
+            elif character == BACKSLASH:
+                parts.append(self._text[self._index + 1 : self._index + 2])
+                self._index += 2
+            elif character == SINGLE_QUOTE:
+                parts.append(self._read_single_quoted())
+            elif self._text.startswith(ANSI_C_QUOTE_OPEN, self._index):
+                parts.append(self._read_ansi_c_quoted())
+            elif self._text.startswith(LOCALE_QUOTE_OPEN, self._index):
+                self._shell_reading.mark_difference()
+                parts.append("" if self._shell_reading.bash_rules else "$")
+                self._index += 1
+            elif character == DOUBLE_QUOTE:
+                self._index += 1
+                parts.append(self._read_delimiter_double_quoted())
+            else:
+                parts.append(character)
+                self._index += 1
+        return "".join(parts)
 
     def scan_substitutions(self) -> list[SimpleCommand]:
         """The commands the substitutions in a text run, single-quoted ones included, and a command without words
@@ -4011,7 +4149,8 @@ class _Lexer:
         target = self._read_word() if has_target else Word("", False, "")
 
         if operator in HEREDOC_OPERATORS:
-            pending = _PendingHeredoc(restore_marks(target.text), operator == "<<-", not target.quoted, current)
+            delimiter = self._make_inner_lexer(target.source)._read_heredoc_delimiter()
+            pending = _PendingHeredoc(delimiter, operator == "<<-", not target.quoted, current)
             self._pending_heredocs.append(pending)
         else:
             target = self._read_glob_groups(target)
@@ -4019,6 +4158,38 @@ class _Lexer:
             current.here_strings.append(target)
         if operator in FILE_WRITE_OPERATORS or operator in STANDARD_INPUT_OPERATORS:
             current.redirections.append(_FileRedirection(operator, target, descriptor))
+
+    def _read_delimiter_double_quoted(self) -> str:
+        """The inside of double quotes in a here-document's delimiter, where a backslash escapes only `$`, a backtick,
+        `"`, a backslash, or a line break, and nothing is expanded."""
+        parts: list[str] = []
+
+        while self._index < len(self._text) and self._text[self._index] != DOUBLE_QUOTE:
+            escaped = self._read_double_quote_escape()
+
+            if escaped is not None:
+                parts.append(escaped)
+            else:
+                parts.append(self._text[self._index])
+                self._index += 1
+        self._index += 1
+        return "".join(parts)
+
+    def _read_double_quote_escape(self) -> str | None:
+        """What a backslash at the reading position gives inside double quotes, past it: nothing for a line
+        continuation, the next character when it is one a backslash escapes there; None, reading nothing, otherwise."""
+        following = self._text[self._index + 1 : self._index + 2]
+
+        if self._text[self._index] != BACKSLASH:
+            return None
+        elif following == LINE_BREAK:
+            self._index += 2
+            return ""
+        elif following in DOUBLE_QUOTE_ESCAPES:
+            self._index += 2
+            return following
+        else:
+            return None
 
     def _read_heredoc_bodies(self) -> None:
         """The shell expands a here-document before its command runs, so the values its body reads again are read
@@ -4112,8 +4283,9 @@ class _Lexer:
         if self._index == start:
             self._index += 1
         source = self._text[start : self._index]
+        assigns_element = _is_element_assignment_source(source)
 
-        return Word("".join(parts), quoted, "".join(prefix), open_count, deferred_parts, source)
+        return Word("".join(parts), quoted, "".join(prefix), open_count, deferred_parts, source, False, assigns_element)
 
     def _is_at_zsh_process_substitution(self, word_start: int) -> bool:
         """zsh runs `=( )` that starts a word as a process substitution, as in `cat =(cmd)`, which bash rejects (checked
@@ -4133,13 +4305,10 @@ class _Lexer:
 
         while self._index < len(self._text) and not (closing and self._text[self._index] == closing):
             character = self._text[self._index]
-            following = self._text[self._index + 1:self._index + 2]
+            escaped = self._read_double_quote_escape()
 
-            if character == BACKSLASH and following == "\n":
-                self._index += 2
-            elif character == BACKSLASH and following in ("$", "`", '"', BACKSLASH):
-                parts.append(following)
-                self._index += 2
+            if escaped is not None:
+                parts.append(escaped)
             elif character == "$":
                 parts.append(self._read_dollar(True)[0])
             elif character == "`":
@@ -4176,8 +4345,7 @@ class _Lexer:
             body_start = self._index + 2
             start = len(self._commands)
 
-            self._index = body_start
-            self._parse_subshell()
+            self._read_parenthesized_code(body_start)
             return self._mark_command_substitution(self._text[body_start : self._index - 1], start), False
         elif following == "{":
             return self._read_braced_parameter(inside_double_quotes), False
@@ -4241,36 +4409,64 @@ class _Lexer:
         )
 
     def _read_ansi_c_quoted(self) -> str:
+        """The text of a `$'…'`, which bash ends at a null character, where zsh keeps it (bash 3.2 and zsh 5.9,
+        2026-12-23), with each character that is one of the parser's own marks, as `$'\\b'` or `$'\\x04'` gives, read
+        as a replacement character so it never passes for one."""
         parts: list[str] = []
+        end = _skip_bash_quote(self._text, self._index + 1, True) - 1
 
         self._index += 2
-        while self._index < len(self._text) and self._text[self._index] != "'":
+        while self._index < end:
             character = self._text[self._index]
 
-            if character == BACKSLASH and self._index + 1 < len(self._text):
-                parts.append(self._read_ansi_c_escape())
+            if character == BACKSLASH and self._index + 1 < end:
+                parts.append(self._read_ansi_c_escape(end))
             else:
                 parts.append(character)
                 self._index += 1
-        self._index += 1
-        return "".join(parts)
+        self._index = end + 1
+        text = "".join(parts)
 
-    def _read_ansi_c_escape(self) -> str:
+        if NULL_CHARACTER in text:
+            self._shell_reading.mark_difference()
+        kept = text.partition(NULL_CHARACTER)[0] if self._shell_reading.bash_rules else text
+
+        return kept.translate(MARK_REPLACEMENTS)
+
+    def _read_ansi_c_escape(self, end: int) -> str:
+        """One escape of a `$'…'`: bash 3.2 keeps `\\u` and `\\U` and an escape it does not know as written and reads
+        `\\cX` as a control character, where zsh reads the code `\\u` gives and drops the backslash of the others
+        (bash 3.2 and zsh 5.9, 2026-12-23), and `\\c` at the quote's end as a backslash; an octal code keeps its last
+        byte, as both shells do, and a code past Unicode's last or a surrogate reads as a replacement character. The
+        quote ends at `end`, where both shells find it first, pairing each backslash with the next character, so `\\c`
+        before an escaped backslash, as in `$'\\c\\\\'`, leaves that backslash's own as written (bash 3.2.57,
+        2026-12-23)."""
         following = self._text[self._index + 1]
-        hex_match = ANSI_C_NUMERIC_ESCAPE_PATTERN.match(self._text, self._index + 1)
+        numeric_match = ANSI_C_NUMERIC_ESCAPE_PATTERN.match(self._text, self._index + 1, end)
+        bash_rules = self._shell_reading.bash_rules
+        is_unicode = following in ANSI_C_UNICODE_ESCAPES
+        control_letter = self._text[self._index + 2 : min(self._index + 3, end)]
 
+        if is_unicode or not (following in ANSI_C_ESCAPES or numeric_match):
+            self._shell_reading.mark_difference()
         if following in ANSI_C_ESCAPES:
             self._index += 2
             return ANSI_C_ESCAPES[following]
-        elif hex_match:
-            digits = next(group for group in hex_match.groups() if group)
-            base = 8 if hex_match.group(4) else 16
+        elif numeric_match and not (bash_rules and is_unicode):
+            digits = next(group for group in numeric_match.groups() if group)
+            code = int(digits, 8) & BYTE_BITS if numeric_match.group(4) else int(digits, 16)
 
-            self._index = hex_match.end()
-            return chr(int(digits, base))
+            self._index = numeric_match.end()
+            return chr(code) if code <= MAX_CHARACTER_CODE and code not in SURROGATE_CODES else REPLACEMENT_CHARACTER
+        elif bash_rules and following == ANSI_C_CONTROL_ESCAPE and control_letter not in ("", SINGLE_QUOTE):
+            self._index += 3
+            return chr(ord(control_letter) & CONTROL_CHARACTER_BITS)
+        elif bash_rules and following == ANSI_C_CONTROL_ESCAPE:
+            self._index += 2
+            return BACKSLASH
         else:
             self._index += 2
-            return following
+            return BACKSLASH + following if bash_rules else following
 
     def _read_braced_parameter(self, inside_double_quotes: bool) -> str:
         start = self._index + len(PARAMETER_OPEN)
@@ -4385,9 +4581,24 @@ class _Lexer:
         return DEFERRED_PART
 
     def _read_process_substitution(self) -> str:
-        self._index += 2
-        self._parse_subshell()
+        self._read_parenthesized_code(self._index + 2)
         return UNKNOWN_MARK
+
+    def _read_parenthesized_code(self, body_start: int) -> None:
+        """Read the code of a `$( )`, `<( )`, or `>( )` from its first character to past its `)`. zsh reads it as
+        commands, here-documents included, while bash 3.2, the macOS /bin/bash, ends it where its parentheses balance
+        as text, so a `)` in a here-document's text, such as `EOF)` or `1)`, may end it there and run the rest as
+        commands (bash 3.2.57 and zsh 5.9, 2026-12-23)."""
+        bash_end = _find_bash_substitution_end(self._text, body_start)
+
+        if self._shell_reading.bash_rules and bash_end is not None:
+            self._add_subshell_commands(self._make_inner_lexer(self._text[body_start:bash_end]).parse())
+            self._index = bash_end + 1
+        else:
+            self._index = body_start
+            self._parse_subshell()
+            if bash_end is not None and bash_end != self._index - 1:
+                self._shell_reading.mark_difference()
 
     def _read_arithmetic(self, start: int) -> bool:
         """Read the arithmetic `((` at a position with the substitutions it runs, which bash and zsh run anywhere in
@@ -4985,19 +5196,23 @@ class CommandExpander:
         """Whether a command succeeds is known only when it runs, so each part after `&&` runs from the states in which
         the list before it may have succeeded, each part after `||` from those in which it may have failed, and the
         list leaves any of them."""
+        state.cd_outcomes = None
         calls = self._expand_nodes(and_or.first, state, tracker)
 
         tracker.move(and_or.level, state)
-        start = state.take_snapshot()
-        succeeded, failed = [start], [start]
+        start_succeeded, start_failed = _read_outcomes(and_or.first, state)
+        succeeded, failed = [start_succeeded], [start_failed]
 
         for operator, nodes in and_or.rest:
             state.restore(functools.reduce(_ShellSnapshot.join, succeeded if operator == AND_OPERATOR else failed))
+            state.cd_outcomes = None
             calls.extend(self._expand_nodes(nodes, state, tracker))
             tracker.move(and_or.level, state)
-            after = state.take_snapshot()
+            after_succeeded, after_failed = _read_outcomes(nodes, state)
             succeeded, failed = (
-                ([after], [*failed, after]) if operator == AND_OPERATOR else ([*succeeded, after], [after])
+                ([after_succeeded], [*failed, after_failed])
+                if operator == AND_OPERATOR
+                else ([*succeeded, after_succeeded], [after_failed])
             )
         state.restore(functools.reduce(_ShellSnapshot.join, [*succeeded, *failed]))
         return calls
@@ -5411,7 +5626,8 @@ class CommandExpander:
     ) -> list[CommandCall]:
         """`finds_functions` is false after `command`, `builtin`, and the programs that run another program, such as
         `env` or `sudo`, none of which runs a shell function of the name."""
-        count = _count_leading_assignments([argument.unquoted_prefix for argument in arguments])
+        element_calls = self._expand_element_assignments(arguments, state)
+        count = len(list(itertools.takewhile(_is_leading_assignment, arguments)))
         all_assignments = assignments + [_split_assignment(argument.text) for argument in arguments[:count]]
         assigned = [self._split_known_assignment(index, arguments, state) for index in range(count)]
         remaining = arguments[count:]
@@ -5419,7 +5635,7 @@ class CommandExpander:
         self._expanded_count += 1
         self._check_expansion_budget()
         if remaining:
-            return self._expand_with_command_variables(
+            command_calls = self._expand_with_command_variables(
                 remaining,
                 all_assignments,
                 stdin_texts,
@@ -5427,6 +5643,8 @@ class CommandExpander:
                 assigned,
                 finds_functions,
             )
+
+            return [*element_calls, *command_calls]
         elif all_assignments:
             reread_calls: list[CommandCall] = []
 
@@ -5435,9 +5653,9 @@ class CommandExpander:
             if any(name == POSITIONAL_ARRAY_NAME for name, _ in assigned):
                 state.positional.forget()
             state.mark_last_word_unsure()
-            return [*reread_calls, self._make_call([], all_assignments, state)]
+            return [*element_calls, *reread_calls, self._make_call([], all_assignments, state)]
         else:
-            return []
+            return element_calls
 
     def _expand_with_command_variables(
         self,
@@ -5480,10 +5698,9 @@ class CommandExpander:
         finds_functions: bool = True,
     ) -> list[CommandCall]:
         """A command runs the substitutions in the words it reads as math, which the shell expands as it reads them,
-        and in the subscripts of the names it sets or tests, and its leading words may give array elements values
-        first."""
+        and in the subscripts of the names it sets or tests; `_expand_arguments` reads the leading element assignments
+        before it."""
         words = [argument.text for argument in arguments]
-        element_calls = self._expand_element_assignments(arguments, state)
         math_calls = self._expand_math(_list_math_words(words), state, set())
         math_values = [arguments[index] for index in _find_math_word_indexes(words)]
         hidden_name_indexes = [
@@ -5500,7 +5717,7 @@ class CommandExpander:
 
         if words[:1] == [CONDITIONAL_OPEN]:
             self._record_matches(state)
-        return [*element_calls, *math_calls, *name_calls, *unknown_calls, *named_calls]
+        return [*math_calls, *name_calls, *unknown_calls, *named_calls]
 
     def _list_word_texts(self, index: int, arguments: list[_Argument], state: _ExpansionState) -> list[str] | None:
         """The texts a word may have when it is one variable with plain text around it, every value of which is a
@@ -5528,11 +5745,15 @@ class CommandExpander:
         state: _ExpansionState,
     ) -> tuple[str, _Argument]:
         """A leading assignment's name and value, which keeps the texts the line gives the variable it copies, as
-        `for c in 40 abc; do COLUMNS=$c tput cols; done` gives `COLUMNS` one of those."""
+        `for c in 40 abc; do COLUMNS=$c tput cols; done` gives `COLUMNS` one of those. An element's value leaves
+        the name holding the texts it held or the new one, as zsh's `path[1]=…` changes `PATH` and bash's
+        `PATH[0]=…` sets it (bash 3.2 and zsh 5.9, 2026-12-23)."""
         name, value = _split_assigned_argument(arguments[index])
         texts = self._list_word_texts(index, arguments, state) if value.dynamic else None
 
-        if texts is None:
+        if arguments[index].assigns_element:
+            return name, _make_unsure_argument(_read_variable(name, state), value)
+        elif texts is None:
             return name, value
         else:
             given = tuple(sorted({text.partition(ASSIGNMENT_SEPARATOR)[2] for text in texts}))
@@ -5623,14 +5844,17 @@ class CommandExpander:
         """A builtin or program the hook reads, a script named by its path, or another program."""
         name = arguments[0]
         handler = self._handlers.get(base)
+        is_autocd = not handler and _moves_by_autocd(arguments, state)
 
         if handler and not name.dynamic:
             return handler(arguments, assignments, stdin_texts, state)
-        elif PATH_SEPARATOR in name.text and not name.dynamic:
+        elif PATH_SEPARATOR in name.text and not name.dynamic and not is_autocd:
             return self._expand_script_program(name, arguments, assignments, stdin_texts, state)
         else:
             call = self._make_call(arguments, assignments, state, stdin_texts)
 
+            if is_autocd:
+                _move_by_autocd(name, assignments, state)
             return [_mark_unread(call, _may_turn_on_glob_subst(base, arguments))]
 
     def _expand_script_program(
@@ -5779,7 +6003,9 @@ class CommandExpander:
         commands = parsed if parsed and parsed[-1].function_definition is None else [*parsed, SimpleCommand()]
         calls: list[CommandCall] = []
         last = commands[-1]
-        rest = arguments[1:] if len(commands) == 1 else [_forget_literal_text(argument) for argument in arguments[1:]]
+        rest = (
+            arguments[1:] if len(commands) == 1 else [_forget_read_ahead_values(argument) for argument in arguments[1:]]
+        )
 
         for command in commands[:-1]:
             calls.extend(self._expand_command(command, child))
@@ -5974,7 +6200,10 @@ class CommandExpander:
                 work_dir_text = os.path.join(work_dir_text, inline_value or _text_at(arguments, index + 1))
             if name == EXEC_NAME and option == EXEC_PROGRAM_NAME_OPTION and index + 1 < end:
                 program_names = [(PROGRAM_NAME_VARIABLE, arguments[index + 1].text)]
-        rest = arguments[_skip_option_end(arguments, end):]
+        given = arguments[_skip_option_end(arguments, end) :]
+        assigned, rest = _split_program_assignments(given) if name == SUDO_NAME else ([], given)
+
+        program_names.extend((variable, value.text) for variable, value in assigned)
 
         if name == EXEC_NAME and not rest:
             state.shell_input.texts = tuple(stdin_texts)
@@ -5984,6 +6213,7 @@ class CommandExpander:
             guesses = () if work_dir else state.guess_folders(work_dir_text)
             origin = _add_user_origin(state.origin, name)
             child = dataclasses.replace(state, cwd=work_dir, cwd_guesses=guesses, origin=origin)
+            child = _give_program_variables(child, assigned) if assigned else child
             finds_functions = name in FUNCTION_WRAPPERS
             calls = self._expand_arguments(rest, [*assignments, *program_names], stdin_texts, child, finds_functions)
 
@@ -6032,25 +6262,23 @@ class CommandExpander:
             elif text.startswith(ENV_SHORT_SPLIT_OPTION) and len(text) > len(ENV_SHORT_SPLIT_OPTION):
                 split_text = text[len(ENV_SHORT_SPLIT_OPTION) :]
                 split_dynamic = arguments[index].dynamic
-        rest = arguments[_skip_option_end(arguments, end):]
+        rest = arguments[_skip_option_end(arguments, end) :]
         words = [*_make_env_split_arguments(split_text, split_dynamic), *rest]
-        count = _count_leading_assignments([word.text for word in words])
+        assigned, rest = _split_program_assignments(words)
         given = [
             *assignments,
             *((name, "") for name in cleared),
-            *(_split_assignment(word.text) for word in words[:count]),
+            *((name, value.text) for name, value in assigned),
         ]
-        variables = {**state.variables, **state.command_variables, **dict(map(_split_assigned_argument, words[:count]))}
-        child = dataclasses.replace(
+        moved = dataclasses.replace(
             state,
             cwd=work_dir,
             cwd_guesses=() if work_dir else state.guess_folders(work_dir_text),
-            variables=variables,
-            command_variables={},
         )
+        child = _give_program_variables(moved, assigned)
 
-        if words[count:]:
-            return self._expand_arguments(words[count:], given, stdin_texts, child, False)
+        if rest:
+            return self._expand_arguments(rest, given, stdin_texts, child, False)
         else:
             return [self._make_call(arguments, assignments, state, stdin_texts)]
 
@@ -6477,6 +6705,7 @@ class CommandExpander:
                     state.variables[target] = _join_values(held, attribute)
                 if assigned is not None:
                     _add_element_value(state, target, assigned)
+                    state.assign(target, _make_unsure_argument(_read_variable(target, state), assigned))
         return [*reread_calls, call]
 
     def _expand_alias_definition(
@@ -6515,21 +6744,33 @@ class CommandExpander:
         stdin_texts: list[_Argument],
         state: _ExpansionState,
     ) -> list[CommandCall]:
-        targets = [
-            argument
-            for argument in arguments[1:]
-            if not _is_option(argument.text) or argument.text == CD_PREVIOUS_DIRECTORY
-        ]
+        """`cd`, `pushd`, and `popd` move the shell to the folder bash and zsh both reach, and leave it unknown where
+        they differ or only the run knows it: a folder stack, the folder before (`-`, `~-`), zsh's two-word `cd`,
+        which swaps a part of the folder's path, an option one shell lacks, a `HOME` the line sets, or a `CDPATH`
+        either shell searches; zsh's `chdir`, which bash lacks, may leave the shell where it was (bash 3.2 and zsh
+        5.9, 2026-12-23)."""
+        name = os.path.basename(arguments[0].text)
+        operands = _read_cd_operands(name, arguments[1:])
         call = self._make_call(arguments, assignments, state)
+        target = operands[0] if operands else _Argument(HOME_TILDE, False, False, HOME_TILDE)
+        is_unsure = operands is None or len(operands) > 1 or name == POPD_NAME or (name == PUSHD_NAME and not operands)
 
-        if not targets:
-            state.move_into(str(Path.home()))
-        elif targets[0].text == CD_PREVIOUS_DIRECTORY:
+        if (
+            is_unsure
+            or target.hides_folder
+            or target.unsure_tilde
+            or _is_unsure_cd_target(target.text, assignments, state)
+        ):
             state.forget_folder()
-        elif targets[0].dynamic:
-            state.move_out_of_sight(targets[0].text)
+        elif name == CHDIR_NAME:
+            state.move_or_stay(target)
+        elif target.dynamic:
+            state.move_out_of_sight(target.text)
         else:
-            state.move_into(targets[0].text)
+            origin = _read_folders(state)
+
+            state.move_into(_read_cd_folder(target))
+            state.record_cd_outcomes(origin)
         return [call]
 
     def _expand_git(
@@ -7208,26 +7449,44 @@ class CommandExpander:
         return calls
 
     def _resolve_word(self, word: Word, state: _ExpansionState) -> _Argument:
+        word, hides_folder = _hide_tilde_folders(word, state)
         text = self._substitute_variables(self._settle_deferred_parts(word, state), state, False)
+        argument = _make_resolved_argument(text, word.quoted, word.unquoted_prefix)
+        quotes_tilde, unsure_tilde = _read_leading_tilde(word, argument.text)
 
-        return _make_resolved_argument(text, word.quoted, word.unquoted_prefix)
+        return dataclasses.replace(
+            argument,
+            assigns_element=word.assigns_element,
+            hides_folder=hides_folder,
+            quotes_tilde=quotes_tilde,
+            unsure_tilde=unsure_tilde,
+        )
 
     def _resolve_fields(self, word: Word, state: _ExpansionState) -> list[_Argument]:
         """The words a command word becomes: bash and sh split an unquoted variable's value at blanks and drop an
         unquoted word that comes out empty, but leave an assignment whole. zsh splits neither, so the hook reads the
         split, which only adds words a zsh line would fail on."""
-        if ASSIGNMENT_PATTERN.match(word.unquoted_prefix):
+        if ASSIGNMENT_PATTERN.match(word.unquoted_prefix) or word.assigns_element:
             return [self._resolve_word(word, state)]
         else:
+            word, hides_folder = _hide_tilde_folders(word, state)
             substituted = self._substitute_variables(self._settle_deferred_parts(word, state), state, True)
             fields = [part for part in substituted.split(FIELD_BREAK) if _holds_field(part)]
             split_apart = len(fields) > 1 and SPLIT_VARIABLE_MARK in word.text
+            resolved = [
+                _make_resolved_argument(part, word.quoted, word.unquoted_prefix if index == 0 else "")
+                for index, part in enumerate(fields)
+            ]
+            quotes_tilde, unsure_tilde = _read_leading_tilde(word, resolved[0].text) if resolved else (False, False)
             arguments = [
                 dataclasses.replace(
-                    _make_resolved_argument(part, word.quoted, word.unquoted_prefix if index == 0 else ""),
+                    argument,
                     split_apart=split_apart,
+                    hides_folder=hides_folder and index == 0,
+                    quotes_tilde=quotes_tilde and index == 0,
+                    unsure_tilde=unsure_tilde and index == 0,
                 )
-                for index, part in enumerate(fields)
+                for index, argument in enumerate(resolved)
             ]
 
             if word.open_count or OPEN_COUNT_MARK in substituted:
@@ -8187,11 +8446,12 @@ def _reads_gh_credential(call: CommandCall, reading: list[int]) -> bool:
 def _list_remote_repositories(folder: str | None) -> list[tuple[str, str]] | None:
     """The hosts and owners of the network remotes of a folder's repository, among which gh picks the repository a
     call names none of: a fork's upstream may be the one it picks, so a folder with another owner's remote asks
-    (decision of the shared-configuration master, 2026-12-17). None when the folder is known only when the line runs;
-    a folder outside any repository has none, since gh then finds no repository to write to. The repository `gh repo
+    (decision of the shared-configuration master, 2026-12-17). None when the folder is known only when the line runs,
+    or cannot be entered now, since an earlier command may make it as a clone of any repository (2026-12-23); a
+    folder outside any repository has none, since gh then finds no repository to write to. The repository `gh repo
     set-default` recorded for a remote counts too, since gh picks it over the remote's own address even when no remote
     holds it, as a fork's parent (review of the code, 2026-12-22)."""
-    if folder is None:
+    if folder is None or not _can_enter_directory(folder):
         return None
     elif _read_git_folder(folder, GIT_FOLDER_OPTION) is None:
         return []
@@ -8900,6 +9160,34 @@ def _split_assigned_argument(argument: _Argument) -> tuple[str, _Argument]:
     return name, dataclasses.replace(argument, text=value, unquoted_prefix=value)
 
 
+def _split_program_assignment(argument: _Argument) -> tuple[str, _Argument]:
+    """The name and value of a word `env` or `sudo` sets for the program it runs: the text before its first `=`, as
+    written, since neither reads an array element or `+=`, as `env 'F[0]=x'` sets a variable named `F[0]` (macOS env
+    and sudo, 2026-12-23)."""
+    name, _, value = argument.text.partition(ASSIGNMENT_SEPARATOR)
+
+    return name, dataclasses.replace(argument, text=value, unquoted_prefix=value)
+
+
+def _split_program_assignments(words: list[_Argument]) -> tuple[list[tuple[str, _Argument]], list[_Argument]]:
+    """The variables `env` or `sudo` sets from the words before the program's name, and the words from it on."""
+    count = len(list(itertools.takewhile(_is_program_assignment, words)))
+
+    return [_split_program_assignment(word) for word in words[:count]], words[count:]
+
+
+def _give_program_variables(state: _ExpansionState, assigned: list[tuple[str, _Argument]]) -> _ExpansionState:
+    """The state a program `env` or `sudo` runs reads, with the variables the line gives it and those they set, of
+    which a shell the program starts reads only the ones with a name a shell takes."""
+    named = {name: value for name, value in assigned if _is_name(name)}
+
+    return dataclasses.replace(
+        state,
+        variables={**state.variables, **state.command_variables, **named},
+        command_variables={},
+    )
+
+
 def _add_write_targets(call: CommandCall, targets: list[_Argument], cwd: str | None) -> CommandCall:
     """Add a command's redirection targets to a call it runs, keeping which of them are known only when it runs. The
     shell opens them before the command runs, so a call in another folder, as after a `cd` inside `bash -c`, gets
@@ -8985,10 +9273,12 @@ def _read_variable(name: str, state: _ExpansionState) -> _Argument | None:
 def find_literal_folder(path: str, folder: str | None) -> str | None:
     """The folder that the literal part of a path, before its first part known only when the line runs, names: from
     `folder` for a relative path, and None when that folder is unknown."""
-    literal = os.path.expanduser(path.split(UNKNOWN_TEXT_START, 1)[0])
-    parent = literal.rpartition(os.sep)[0]
+    literal = _expand_tilde(path.split(UNKNOWN_TEXT_START, 1)[0], folder)
+    parent = literal.rpartition(os.sep)[0] if literal is not None else ""
 
-    if os.path.isabs(literal):
+    if literal is None:
+        return None
+    elif os.path.isabs(literal):
         return parent or os.sep
     elif folder is not None:
         return os.path.normpath(os.path.join(folder, parent)) if parent else folder
@@ -8997,9 +9287,9 @@ def find_literal_folder(path: str, folder: str | None) -> str | None:
 
 
 def join_directory(base: str | None, path: str) -> str | None:
-    expanded = os.path.expanduser(path)
+    expanded = _expand_tilde(path, base)
 
-    if not path or "$" in path:
+    if not path or "$" in path or expanded is None:
         return None
     elif os.path.isabs(expanded):
         return os.path.normpath(expanded)
@@ -9007,6 +9297,90 @@ def join_directory(base: str | None, path: str) -> str | None:
         return os.path.normpath(os.path.join(base, expanded))
     else:
         return None
+
+
+def _expand_tilde(path: str, base: str | None) -> str | None:
+    """A path with its leading `~` form expanded: `~+` is the folder the shell is in, and a form the hook cannot
+    expand is None, as `~-`, the folder before, zsh's `~1`, a folder-stack place, or a name no user has, which may be
+    one of zsh's named folders (bash 3.2 and zsh 5.9, 2026-12-23)."""
+    head, _, rest = path.partition(os.sep)
+    expanded = os.path.expanduser(path)
+
+    if head == CURRENT_FOLDER_TILDE:
+        return os.path.join(base, rest) if base is not None else None
+    elif expanded.startswith(HOME_TILDE):
+        return None
+    else:
+        return expanded
+
+
+def _read_cd_operands(name: str, words: list[_Argument]) -> list[_Argument] | None:
+    """The folder words of a `cd`, `chdir`, `pushd`, or `popd`, after the options both bash and zsh take, `-L` and
+    `-P` of `cd`, and a `--` that ends them; None when the shells read a word differently: another option, which one
+    of them refuses or reads otherwise, as zsh's `-q` or bash's `pushd -n`, a word that starts with `-` and is no
+    option, which zsh takes as a folder, or a folder-stack place such as `-1` or `+1`, which zsh's `pushd` takes as
+    one even after `--` (bash 3.2 and zsh 5.9, 2026-12-23)."""
+    start = next(
+        (index for index, word in enumerate(words) if not _is_option(word.text) or word.text == OPTION_END), len(words)
+    )
+    operands = words[start + 1 :] if words[start : start + 1] and words[start].text == OPTION_END else words[start:]
+    has_known_options = all(
+        name not in FOLDER_STACK_NAMES and CD_OPTION_PATTERN.fullmatch(word.text) and not word.dynamic
+        for word in words[:start]
+    )
+    has_stack_place = any(FOLDER_STACK_PLACE_PATTERN.fullmatch(word.text) for word in operands)
+
+    return operands if has_known_options and not has_stack_place else None
+
+
+def _is_unsure_cd_target(target: str, assignments: list[tuple[str, str]], state: _ExpansionState) -> bool:
+    """Whether a `cd` to a written folder may reach another than the one it names: `-`, the folder before; `~` once
+    the line sets `HOME`; or a relative folder a `CDPATH` or zsh's `cdpath` may find first, which bash searches
+    before the folder the shell is in (bash 3.2 and zsh 5.9, 2026-12-23)."""
+    set_names = _list_set_names(assignments, state)
+    is_home_changed = not set_names.isdisjoint({HOME_VARIABLE, NAME_REFERENCE_KEY}) and target.startswith(HOME_TILDE)
+    is_searched = not os.path.isabs(target) and not target.startswith(HOME_TILDE)
+    is_searched = is_searched and target.split(os.sep, 1)[0] not in CD_UNSEARCHED_STARTS
+
+    return target == CD_PREVIOUS_DIRECTORY or is_home_changed or (_has_cd_search(set_names, state) and is_searched)
+
+
+def _list_set_names(assignments: list[tuple[str, str]], state: _ExpansionState) -> set[str]:
+    return {*state.variables, *state.command_variables, *(name for name, _ in assignments)}
+
+
+def _has_cd_search(set_names: set[str], state: _ExpansionState) -> bool:
+    """Whether `cd` may search a `CDPATH` or zsh's `cdpath`: the line sets one, or a name reference that may reach
+    one, or the session holds one."""
+    has_search_names = not set_names.isdisjoint({*CD_SEARCH_VARIABLES, NAME_REFERENCE_KEY})
+
+    return has_search_names or bool(state.environment.get(CD_SEARCH_PATH_VARIABLE))
+
+
+def _moves_by_autocd(arguments: list[_Argument], state: _ExpansionState) -> bool:
+    """Whether zsh's `autocd`, which the user's shell turns on, may run a command as a `cd`: a lone written word that
+    names a folder, or that a `CDPATH` may find, and no builtin or program the search path finds. zsh does so only
+    for commands it reads from its input, as in a terminal, not for `zsh -c` text, which the AI tools run, so a word
+    only the run knows, which would leave the folder unknown for each command after it there, counts as a program
+    (zsh 5.9, 2026-12-23)."""
+    name = arguments[0]
+    folders = (join_directory(folder, name.text) for folder in _list_folders(state))
+    names_folder = any(folder is not None and os.path.isdir(folder) for folder in folders)
+    is_searched = PATH_SEPARATOR not in name.text and _has_cd_search(_list_set_names([], state), state)
+    is_command = name.text in SHELL_BUILTIN_NAMES or (
+        PATH_SEPARATOR not in name.text and shutil.which(name.text) is not None
+    )
+
+    return len(arguments) == 1 and not name.dynamic and (names_folder or is_searched) and not is_command
+
+
+def _move_by_autocd(name: _Argument, assignments: list[tuple[str, str]], state: _ExpansionState) -> None:
+    """A folder name zsh's `autocd` runs as a `cd` leaves the shell there or, when that fails, where it was; one a
+    `CDPATH` may find leaves the folder unknown, as for `cd`."""
+    if _is_unsure_cd_target(name.text, assignments, state):
+        state.forget_folder()
+    else:
+        state.move_or_stay(name)
 
 
 def read_git_alias(work_dir: str | None, name: str) -> str | None:
@@ -9315,16 +9689,17 @@ def _read_xargs_replacement(options: list[_Argument]) -> str:
     return replacement
 
 
-def _forget_literal_text(argument: _Argument) -> _Argument:
+def _forget_read_ahead_values(argument: _Argument) -> _Argument:
     """The words after an alias of several commands were read before them, while the shell runs those commands first,
-    so a function they define may change what a `$(cat …)` in those words runs (review of the code, 2026-12-23)."""
-    return dataclasses.replace(argument, literal_text=False)
+    so a function they define may change what a `$(cat …)` in those words runs (review of the code, 2026-12-23), or
+    what a `$(wc -l <file)` the hook reads as a number prints (2026-12-23)."""
+    return dataclasses.replace(argument, literal_text=False, texts_known=False, whole_number=False)
 
 
 def _mark_replaced_words(arguments: list[_Argument], replacement: str) -> list[_Argument]:
     """The words `find` or `xargs` put a file name or an input into are known only when the line runs."""
     return [
-        dataclasses.replace(argument, dynamic=True, literal_text=False)
+        dataclasses.replace(_forget_read_ahead_values(argument), dynamic=True)
         if replacement and replacement in argument.text
         else argument
         for argument in arguments
@@ -9581,7 +9956,35 @@ def _join_values(first: _Argument | None, second: _Argument | None) -> _Argument
 
 
 def _list_folders(state: _ShellSnapshot | _ExpansionState) -> tuple[str, ...]:
-    return (state.cwd,) if state.cwd is not None else state.cwd_candidates
+    return _list_place_folders(_read_folders(state))
+
+
+def _list_place_folders(place: _FolderPlace) -> tuple[str, ...]:
+    cwd, candidates, _ = place
+
+    return (cwd,) if cwd is not None else candidates
+
+
+def _read_outcomes(nodes: list[_Node], state: _ExpansionState) -> tuple[_ShellSnapshot, _ShellSnapshot]:
+    """The states a part of a `&&` and `||` list leaves when it succeeds and when it fails: those a lone `cd` that may
+    fail leaves, swapped by a `!` before it, or the one it leaves either way."""
+    after = state.take_snapshot()
+    outcomes, state.cd_outcomes = state.cd_outcomes, None
+    command = nodes[0] if len(nodes) == 1 and isinstance(nodes[0], SimpleCommand) else None
+
+    if command is None or outcomes is None or _read_folders(after) != outcomes.either:
+        return after, after
+    else:
+        succeeded = _replace_folders(after, outcomes.reached)
+        failed = _replace_folders(after, outcomes.origin)
+        reserved = [word.text for word in command.words[: _count_reserved_words(command.words)]]
+
+        return (failed, succeeded) if PIPELINE_NEGATION in reserved else (succeeded, failed)
+
+
+def _can_enter_directory(folder: str) -> bool:
+    """Whether a `cd` to the folder succeeds now: it is a folder this user may search."""
+    return os.path.isdir(folder) and os.access(folder, os.X_OK)
 
 
 def _list_guessed_folders(state: _ShellSnapshot | _ExpansionState) -> tuple[str, ...]:
@@ -9589,17 +9992,27 @@ def _list_guessed_folders(state: _ShellSnapshot | _ExpansionState) -> tuple[str,
     return _list_folders(state) or state.cwd_guesses
 
 
-def _read_folders(state: _ShellSnapshot) -> tuple[str | None, tuple[str, ...], tuple[str, ...]]:
+def _read_folders(state: _ShellSnapshot | _ExpansionState) -> _FolderPlace:
     return state.cwd, state.cwd_candidates, state.cwd_guesses
 
 
-def _join_folders(first: _ShellSnapshot, second: _ShellSnapshot) -> tuple[str | None, tuple[str, ...], tuple[str, ...]]:
+def _replace_folders(snapshot: _ShellSnapshot, place: _FolderPlace) -> _ShellSnapshot:
+    cwd, candidates, guesses = place
+
+    return dataclasses.replace(snapshot, cwd=cwd, cwd_candidates=candidates, cwd_guesses=guesses)
+
+
+def _join_folders(first: _ShellSnapshot, second: _ShellSnapshot) -> _FolderPlace:
+    return _join_folder_places(_read_folders(first), _read_folders(second))
+
+
+def _join_folder_places(first: _FolderPlace, second: _FolderPlace) -> _FolderPlace:
     """The folders either state may be in, one folder when they agree; a state whose folder is unknown, or more than
     MAX_FOLDER_CANDIDATES folders, leave it unknown, guessed to be any folder either state may be in or guesses; a
     state with nothing to guess, or more than MAX_FOLDER_CANDIDATES guesses, leave none."""
-    sides = [_list_folders(first), _list_folders(second)]
+    sides = [_list_place_folders(first), _list_place_folders(second)]
     folders = tuple(dict.fromkeys(folder for side in sides for folder in side))
-    guessed = [_list_guessed_folders(first), _list_guessed_folders(second)]
+    guessed = [sides[0] or first[2], sides[1] or second[2]]
     guesses = tuple(dict.fromkeys(folder for side in guessed for folder in side))
     is_guessed = all(guessed) and len(guesses) <= MAX_FOLDER_CANDIDATES
 
@@ -9838,6 +10251,120 @@ def _read_syntax_check(process: subprocess.Popen[bytes], data: bytes, pattern: r
         return True
     else:
         return process.returncode != 0 and pattern.search(errors) is not None
+
+
+def _find_bash_substitution_end(text: str, start: int) -> int | None:
+    """Where bash 3.2, the macOS /bin/bash, ends a `$( )`, `<( )`, or `>( )` whose code starts at `start`: it
+    balances parentheses over the text, here-documents' text included, past quotes, backtick substitutions, escapes,
+    and comments, a `#` starting one only at the code's start or after a blank or a line break, and folds a line
+    continuation first; inside double quotes only a backslash, a backtick, `$(`, and `${` count (bash 3.2.57,
+    2026-12-23). None when the text ends first, which bash rejects."""
+    depth = 1
+    index = start
+    previous = LINE_BREAK
+
+    while index < len(text) and depth > 0:
+        character = text[index]
+        is_continuation = text.startswith(LINE_CONTINUATION, index)
+
+        if is_continuation:
+            index += len(LINE_CONTINUATION)
+        elif character == BACKSLASH:
+            index += 2
+        elif character == BASH_COMMENT_START and previous in BASH_COMMENT_STARTS:
+            index = len(text) if text.find(LINE_BREAK, index) < 0 else text.find(LINE_BREAK, index)
+        elif _starts_bash_quote(text, index):
+            index = _skip_bash_quote_at(text, index)
+        else:
+            depth += {"(": 1, ")": -1}.get(character, 0)
+            index += 1
+        previous = previous if is_continuation else character
+    return index - 1 if depth == 0 else None
+
+
+def _starts_bash_quote(text: str, index: int) -> bool:
+    return text.startswith(ANSI_C_QUOTE_OPEN, index) or text[index] in BASH_QUOTE_CHARACTERS
+
+
+def _skip_bash_quote_at(text: str, index: int) -> int:
+    """The position after a quote that starts at `index`, a `$'…'` included, as bash 3.2 reads a substitution."""
+    if text.startswith(ANSI_C_QUOTE_OPEN, index):
+        return _skip_bash_quote(text, index + 1, True)
+    else:
+        return _skip_bash_quote(text, index, text[index] != SINGLE_QUOTE)
+
+
+def _skip_bash_quote(text: str, index: int, escapes: bool) -> int:
+    """The position after the quote closing the one at `index` as bash 3.2 reads a substitution, or the text's end:
+    a backslash escapes the next character where `escapes` holds, and double quotes skip a `$( )`, a `${ }`, and a
+    backtick substitution whole, as `"${a:-'"'}"` is one quoted text (bash 3.2.57, 2026-12-23)."""
+    quote = text[index]
+    end = index + 1
+
+    while end < len(text) and text[end] != quote:
+        is_double = quote == DOUBLE_QUOTE
+        nested = (
+            _find_bash_substitution_end(text, end + len(COMMAND_SUBSTITUTION_OPEN))
+            if is_double and text.startswith(COMMAND_SUBSTITUTION_OPEN, end)
+            else None
+        )
+
+        if escapes and text[end] == BACKSLASH:
+            end += 2
+        elif nested is not None:
+            end = nested + 1
+        elif is_double and text.startswith(PARAMETER_OPEN, end):
+            end = _find_bash_parameter_end(text, end + len(PARAMETER_OPEN)) + 1
+        elif is_double and text[end] == BACKTICK:
+            end = _skip_bash_quote(text, end, True)
+        else:
+            end += 1
+    return min(end + 1, len(text) + 1)
+
+
+def _find_bash_parameter_end(text: str, start: int) -> int:
+    """Where the `}` closing a `${` whose inside starts at `start` is, as bash 3.2 reads it, or the text's end: past
+    escapes, quotes, `$( )`, and inner `${ }`, so a quoted `}` or `"` inside does not end it (bash 3.2.57,
+    2026-12-23)."""
+    index = start
+
+    while index < len(text) and text[index] != PARAMETER_CLOSE:
+        character = text[index]
+
+        if character == BACKSLASH:
+            index += 2
+        elif _starts_bash_quote(text, index):
+            index = _skip_bash_quote_at(text, index)
+        elif text.startswith(COMMAND_SUBSTITUTION_OPEN, index):
+            end = _find_bash_substitution_end(text, index + len(COMMAND_SUBSTITUTION_OPEN))
+            index = len(text) if end is None else end + 1
+        elif text.startswith(PARAMETER_OPEN, index):
+            index = _find_bash_parameter_end(text, index + len(PARAMETER_OPEN)) + 1
+        else:
+            index += 1
+    return min(index, len(text))
+
+
+def _fold_line_continuations(source: str) -> str:
+    """A word as the line writes it without the line continuations bash and zsh drop before reading it, outside
+    single quotes and `$'…'`, where they stay."""
+    parts: list[str] = []
+    index = 0
+
+    while index < len(source):
+        if source.startswith(LINE_CONTINUATION, index):
+            end = index + len(LINE_CONTINUATION)
+        elif source.startswith(ANSI_C_QUOTE_OPEN, index):
+            end = _skip_bash_quote(source, index + 1, True)
+        elif source[index] == SINGLE_QUOTE:
+            end = _skip_bash_quote(source, index, False)
+        elif source[index] == BACKSLASH:
+            end = index + 2
+        else:
+            end = index + 1
+        parts.append("" if source.startswith(LINE_CONTINUATION, index) else source[index:end])
+        index = end
+    return "".join(parts)
 
 
 def _read_both_ways(
@@ -10592,9 +11119,19 @@ def _list_reader_operands(words: list[str], options_with_value: frozenset[str]) 
 
 
 def _split_assignment(text: str) -> tuple[str, str]:
+    """An assignment's name and value; an element's name is its array's, as `a` in `a[x=1]=2`, and its value is known
+    only when the line runs where a subscript's value hides where the subscript ends, as zsh's `a[$k]=1` with `k='['`
+    does."""
+    element = _split_element_assignment(text)
+    subscripted = SUBSCRIPTED_NAME_PATTERN.match(text)
     name, _, value = text.partition("=")
 
-    return name.rstrip("+"), value
+    if element is not None:
+        return element[0], element[2]
+    elif subscripted is not None and not ASSIGNMENT_PATTERN.match(text):
+        return text[: subscripted.end() - len(SUBSCRIPT_OPEN)], UNKNOWN_MARK
+    else:
+        return name.rstrip("+"), value
 
 
 def _split_words(text: str) -> list[str]:
@@ -11423,9 +11960,119 @@ def _list_held_values(name: str, state: _ExpansionState) -> list[_Argument]:
 
 
 def _is_leading_assignment(argument: _Argument) -> bool:
-    is_element = _split_element_assignment(argument.text) is not None
+    """A word the shell takes as an assignment: a name and `=` outside quotes, or an array element's assignment as
+    the line writes it (`Word.assigns_element`), whatever text its subscript's value gives."""
+    return bool(ASSIGNMENT_PATTERN.match(argument.unquoted_prefix)) or argument.assigns_element
 
-    return bool(ASSIGNMENT_PATTERN.match(argument.unquoted_prefix)) or is_element
+
+def _is_program_assignment(argument: _Argument) -> bool:
+    """A word `env` or `sudo` sets as a variable for the program it runs: a word before the program's name with an
+    `=` after its first character, whether or not the shell would take the name, as `env 'a b=1' git` runs git
+    (macOS env and sudo, 2026-12-23). A word that starts with `=` is none, since `env =ls` sets no variable and zsh
+    reads an unquoted `=ls` as the path of the `ls` program."""
+    return argument.text.find(ASSIGNMENT_SEPARATOR) > 0
+
+
+def _is_element_assignment_source(source: str) -> bool:
+    """Whether a word as the line writes it assigns an array element: past the name and `[`, bash counts the brackets
+    as written, quotes, escapes, and substitutions included, and needs an `=` or `+=` right after the `]` that closes
+    them, so `X["]"]=1` and `X[${a:-]}]=1` are no assignments while `X[${a:-"}"]=1` is one (bash 3.2.57,
+    2026-12-23), once the line continuations both shells drop first are gone, as in `X[1]\\<newline>=1`."""
+    source = _fold_line_continuations(source)
+    start = SUBSCRIPTED_NAME_PATTERN.match(source)
+    depth = 1
+    index = start.end() if start else len(source)
+
+    while index < len(source) and depth > 0:
+        depth += {SUBSCRIPT_OPEN: 1, BRACKET_MATH_CLOSE: -1}.get(source[index], 0)
+        index += 1
+    return start is not None and depth == 0 and ELEMENT_ASSIGNMENT_OPERATOR_PATTERN.match(source, index) is not None
+
+
+def _hide_tilde_folders(word: Word, state: _ExpansionState) -> tuple[Word, bool]:
+    """A word with each `~` form the shell expands written out, at its unquoted start, or at an assignment value's start
+    and after each `:` in it: `~+` is the folder the shell is in, and `~-`, the folder before, a folder-stack place
+    such as `~1`, or a name no user has, which zsh may take as a named folder, are folders only the run knows, and an
+    assignment, an array element's included, keeps `~` and `~user` as the folders they name, as both shells do when
+    they assign, while elsewhere they stay for the reader of the path; and whether the word starts with such a folder
+    (bash 3.2 and zsh 5.9, 2026-12-23)."""
+    prefix = word.unquoted_prefix
+    value_start = _find_assigned_value_start(word)
+    is_assignment = value_start is not None
+    first = value_start or 0
+    separators = [index + 1 for index in range(first, len(prefix)) if prefix[index] == ASSIGNED_LIST_SEPARATOR]
+    starts = [first, *separators] if is_assignment else [0]
+    ends = (os.sep, ASSIGNED_LIST_SEPARATOR) if is_assignment else (os.sep,)
+    text, kept, hides_folder = word.text, len(prefix), False
+
+    for start in reversed(starts):
+        found = [index for index in (prefix.find(end, start) for end in ends) if index >= 0]
+        end = min(found) if found else (len(prefix) if prefix == word.text else start)
+        folder = _read_tilde_folder(prefix[start:end], state, is_assignment)
+
+        if folder is not None:
+            text, kept = text[:start] + folder + text[end:], start
+            hides_folder = hides_folder or (start == 0 and folder == UNKNOWN_MARK)
+    return dataclasses.replace(word, text=text, unquoted_prefix=prefix[:kept]), hides_folder
+
+
+def _find_assigned_value_start(word: Word) -> int | None:
+    """Where the value of an assignment the word makes starts, an array element's included, or None."""
+    prefix = word.unquoted_prefix
+    assignment = ASSIGNMENT_PATTERN.match(prefix)
+    closing = _find_subscript_close(prefix) if word.assigns_element else None
+    operator = ELEMENT_ASSIGNMENT_OPERATOR_PATTERN.match(prefix, closing + 1) if closing is not None else None
+
+    if assignment:
+        return assignment.end()
+    elif operator:
+        return operator.end()
+    else:
+        return None
+
+
+def _read_tilde_folder(head: str, state: _ExpansionState, in_value: bool) -> str | None:
+    """The folder a `~` form stands for, as `_hide_tilde_folders` says, or None where it stays; in an assignment, a
+    `HOME` the line sets makes `~` known only when the line runs."""
+    sets_home = not _list_set_names([], state).isdisjoint({HOME_VARIABLE, NAME_REFERENCE_KEY})
+
+    if not head.startswith(HOME_TILDE):
+        return None
+    elif head == CURRENT_FOLDER_TILDE:
+        return state.cwd if state.cwd is not None else UNKNOWN_MARK
+    elif HIDDEN_FOLDER_TILDE_PATTERN.fullmatch(head) or os.path.expanduser(head) == head:
+        return UNKNOWN_MARK
+    elif in_value and head == HOME_TILDE and sets_home:
+        return UNKNOWN_MARK
+    elif in_value:
+        return os.path.expanduser(head)
+    else:
+        return None
+
+
+def _read_cd_folder(target: _Argument) -> str:
+    """The folder a written `cd` target names: a `~` the line quotes is a folder of that name, as `cd '~'` enters
+    `./~` (bash 3.2 and zsh 5.9, 2026-12-23)."""
+    return os.path.join(os.curdir, target.text) if target.quotes_tilde else target.text
+
+
+def _read_leading_tilde(word: Word, text: str) -> tuple[bool, bool]:
+    """Whether the `~` a word's resolved text starts with is a folder of that name in both shells, as the line writes
+    it in quotes or after a backslash, as in `'~'`, `"~/x"`, `\\~`, or `$'~'`, and whether the shells may differ or
+    the hook cannot tell: bash expands only a `~` that starts the word with no quote up to the first `/`, zsh one no
+    quote covers, after empty quotes too, as in `~''` or `''~`, and neither one an expansion gives, as `"$W"` with
+    `W='~'` (bash 3.2 and zsh 5.9, 2026-12-23)."""
+    source = _fold_line_continuations(word.source)
+    unquoted = EMPTY_QUOTES_PATTERN.sub("", source, count=1)
+    head = source.split(os.sep, 1)[0]
+    is_quoted = QUOTED_TILDE_PATTERN.match(unquoted) is not None
+
+    if not text.startswith(HOME_TILDE):
+        return False, False
+    elif unquoted.startswith(HOME_TILDE):
+        return False, unquoted != source or any(character in head for character in TILDE_QUOTE_STARTS)
+    else:
+        return is_quoted, not is_quoted
 
 
 def _read_given_value(arguments: list[_Argument]) -> _Argument:

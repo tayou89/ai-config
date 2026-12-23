@@ -31,6 +31,7 @@ from shell_command import (
     OPTION_END,
     OPTION_PREFIX,
     ORIGIN_SEPARATOR,
+    SEARCH_PATH_ARRAY,
     SECURE_COPY_PROGRAM,
     SET_NAME,
     SET_OPTION_NAME_LETTER,
@@ -366,9 +367,10 @@ _UNPLACED_WRITERS = frozenset({"tar", "bsdtar", "gtar", "unzip", "ditto", "cpio"
 _FOLDER_MERGING_PROGRAM = "ditto"
 _TAR_PROGRAM = "tar"
 _PROGRAM_SEARCH_VARIABLE = "PATH"
+_SEARCH_PATH_NAMES = frozenset({_PROGRAM_SEARCH_VARIABLE, SEARCH_PATH_ARRAY})
 _GH_PROGRAM_VARIABLES = frozenset(
     {
-        _PROGRAM_SEARCH_VARIABLE,
+        *_SEARCH_PATH_NAMES,
         "GH_PATH",
         "GIT_EXEC_PATH",
         "LD_PRELOAD",
@@ -958,7 +960,7 @@ def _keeps_codex_name_unrun(call: CommandCall, line: Sequence[CommandCall] | Non
     name runs. A copy read out of a word, whose line is unknown, never counts (checklist review, 2026-12-21)."""
     program = _read_program_name(call.argv[0]) if call.argv else ""
     set_names = {*(name for name, _ in call.assignments), *call.line_variables}
-    runs_program = _PROGRAM_SEARCH_VARIABLE in set_names or any(map(_is_program_running_variable, set_names))
+    runs_program = bool(set_names & _SEARCH_PATH_NAMES) or any(map(_is_program_running_variable, set_names))
     hides_words = call.dynamic_name or bool(call.dynamic_words) or call.unknown_arguments or call.runs_unread_code
     moves_names = program in _NAME_COPYING_SWITCHES or program == _TAR_PROGRAM
     is_alone = not moves_names or (
