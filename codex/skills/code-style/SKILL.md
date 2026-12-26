@@ -3,7 +3,7 @@ name: code-style
 description: Apply personal coding conventions when writing or editing code, including code examples; honor language syntax and project conventions.
 ---
 
-<!-- Adapted from skills/code-style/SKILL.md at 3b07793157ee4be3ef723715031664071f5b7ea4, skills/code-style/references/examples-and-procedures.md at 86b52fc6d0fcc2da1b73a7af0090c7a42569045e -->
+<!-- Adapted from skills/code-style/SKILL.md at 65082feb644d5c2670f5b42bad4e73dbc58f044b, skills/code-style/references/examples-and-procedures.md at 86b52fc6d0fcc2da1b73a7af0090c7a42569045e -->
 <!-- Left out or changed on purpose (audited 2026-11-24):
 - The opening authorization line, and the scope paragraph that limits syntax rules to languages that have them and leaves unrelated code alone: Codex permissions and codex/MIGRATION.md, "Clarified Technical Assumptions".
 - The rules JavaScript and TypeScript share, apart from "Imports at File Top Only", sit in this skill's references/javascript-and-typescript.md rather than in typescript, which Codex loads for TypeScript only.
@@ -43,6 +43,10 @@ All types, interfaces, constants, enums are defined and exported by the **provid
 - Find inline redefinitions → move to provider and replace with import
 - No duplicate definitions. Search for existing ones first; extend the existing definition if fields are insufficient (TypeScript specifics in `typescript` "Definition Ownership in TypeScript").
 - **Derived constants** (arrays/maps derived from a const, e.g. the list of a const object's keys or values): if **multiple consumers** use the same derivation → define in provider; if **single consumer** → define in that consumer file (don't preemptively pollute provider API).
+
+## Script Runners
+
+A script running other scripts or commands takes an explicit target list, sits outside their folder, caps processes and per-run time, tries three first while watching process count, and never runs beside another runner, to avoid process and load spikes (2026-12-01, 12-17).
 
 ## Control Flow Braces
 
