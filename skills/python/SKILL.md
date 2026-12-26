@@ -63,7 +63,7 @@ Put every import at the top of the file (PEP 8). Order them as standard library,
 
 ## Constants and Enums
 
-Express a fixed set of string values as a `StrEnum` and a single value as a module constant. `code-style` "Repeated Literals → Constants", "String Literal Constants", and "Constant Location by Scope" otherwise apply unchanged.
+Express a fixed set of string values as a `StrEnum` and a single value as a module constant. `StrEnum` needs Python 3.11, so in a project that must still run on an older Python (such as a check run by macOS's system Python 3.9), write `class Name(str, Enum)` instead and use `.value` wherever a member becomes text: `str()` of such a member gives `Name.MEMBER`, and from 3.11 so does an f-string (checked on 3.9.6 and 3.12.16, 2026-12-27). `code-style` "Repeated Literals → Constants", "String Literal Constants", and "Constant Location by Scope" otherwise apply unchanged.
 
 ## Comments
 

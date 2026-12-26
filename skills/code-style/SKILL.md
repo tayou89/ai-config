@@ -66,6 +66,10 @@ After completing code changes, run the project's linter on changed files (TypeSc
 
 Then show the changes to the user and get confirmation **before running an output-generating build** (e.g. `npm run build`, `tsc`). Never run such a build without user review. Commits follow `git-commit`. When writing a pre-commit check, read the reference file "Pre-Commit Checks".
 
+## Script Runners
+
+A script running other scripts or commands takes an explicit target list, sits outside their folder, caps processes and per-run time, tries three first while watching process count, and never runs beside another runner, to avoid process and load spikes (2026-12-01, 12-17).
+
 ## No Early Void Return / Guard Throw — Use if-else or Check Functions
 
 Value-returning early returns (`return false`, `return 0`) are allowed. **Void returns and guard throws to exit a function are not.** Single condition: use if-else. Multiple conditions: extract to a check function (see check function pattern below).
