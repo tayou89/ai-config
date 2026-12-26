@@ -12,6 +12,13 @@ heading, a bold label, a bullet, a quote, or a callout starts it (the record wor
 the summary of daily field reports (daily-reports/<date>/<field>.md), the user's recorded answers each computer copies
 to .question-log/decisions-<computer>.jsonl, and any other line that names "먼저 정한 것", so a section in a shape this
 tool does not know still reaches the run. Sections of plan versions marked SUPERSEDED are history and are left out.
+The same "먼저 정한 것" records are read in two places outside the notes, for each repository the report folder's
+repositories.json lists: the code plans in its claude-plans folder, which Git ignores and so only this computer holds,
+and the bodies of its pull requests updated in the last 30 days, read with gh (work-principles 2 names the plan and
+the pull request beside the report). A repository source counts its items dated before the day it is first read in
+full as reported (the floor for a first record or baseline), so adding one never floods a report with its history;
+the scheduled check writes that day into an existing record, so a decision written after one morning's check is not
+taken for history the next morning, and a source never read in full lists nothing until it is.
 
 The notes sync keeps each file's original modification time (unison "times = true"), so a decision written on another
 computer can arrive after a later report; the tool therefore reads every file on each run, about 1,780 files on
@@ -41,13 +48,17 @@ from __future__ import annotations
 
 import argparse
 import datetime
+import functools
 import json
 import os
 import re
+import shutil
+import subprocess
 import sys
 from collections.abc import Callable, Iterator
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import AbstractContextManager
-from dataclasses import asdict, dataclass, replace
+from dataclasses import asdict, dataclass, field, replace
 from enum import Enum
 from pathlib import Path
 from typing import Any
@@ -109,6 +120,10 @@ class UnjudgedItemsError(Exception):
     """The run did not judge every item of its list, so recording it would count unseen items as reported."""
 
 
+class _PullRequestReadError(Exception):
+    """A repository's pull requests could not be listed whole, so none of them is read this time."""
+
+
 NOTES_ROOT = Path.home() / "Documents" / "session-notes"
 REPORT_FOLDER_NAME = "daily-decisions"
 STATE_DIRECTORY = Path(os.environ.get("CLAUDE_CONFIG_DIR", Path.home() / ".claude")).expanduser() / "daily-decisions"
@@ -119,6 +134,38 @@ _LEASE_FILE_NAME = "run-lease.json"
 _LAST_CHECK_FILE_NAME = "last-check.json"
 _RUNS_FOLDER_NAME = "runs"
 _RUN_FILE_PATTERN = "*.json"
+REPOSITORIES_FILE_NAME = "repositories.json"
+_REPOSITORIES_KEY = "repositories"
+_REPOSITORY_PROJECT_KEY = "project"
+_REPOSITORY_PATH_KEY = "path"
+_REPOSITORY_GITHUB_KEY = "github"
+_GITHUB_NAME = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.-]*/[A-Za-z0-9_.-]+")
+_PLANS_FOLDER_NAME = "claude-plans"
+_PLANS_PREFIX = "plans "
+_PULL_REQUESTS_PREFIX = "pull requests "
+_PLANS_SOURCE = _PLANS_PREFIX + "{path}"
+_PULL_REQUESTS_SOURCE = _PULL_REQUESTS_PREFIX + "{repository}"
+_GH_PROGRAM = "gh"
+_GH_FALLBACK_PATH = "/opt/homebrew/bin:/usr/local/bin"
+_GH_TIMEOUT_SECONDS = 60
+_GH_WORKERS = 8
+_PULL_REQUEST_WINDOW = datetime.timedelta(days=30)
+_PULL_REQUEST_LIMIT = 1000
+_PULL_REQUEST_FIELDS = "number,title,body,url,updatedAt"
+_NUMBER_KEY = "number"
+_TITLE_KEY = "title"
+_BODY_KEY = "body"
+_URL_KEY = "url"
+_UPDATED_AT_KEY = "updatedAt"
+_PULL_REQUEST_TEXT_KEYS = (_TITLE_KEY, _BODY_KEY, _URL_KEY, _UPDATED_AT_KEY)
+_NO_PULL_REQUEST_LIST = "gh printed no pull request list"
+_UTC_SUFFIX = "Z"
+_UTC_OFFSET = "+00:00"
+_FOLD_TAG_LINE = re.compile(r"^[ \t]*</?details(?:[ \t][^>]*)?>[ \t]*$", re.MULTILINE | re.IGNORECASE)
+_SUMMARY_TAG = re.compile(r"</?summary(?:[ \t][^>]*)?>", re.IGNORECASE)
+_CRLF = "\r\n"
+_LF = "\n"
+_PULL_REQUEST_BODIES_KEY = "pull_request_bodies"
 _INDEX_FILE_NAME = "INDEX.md"
 _ANSWER_FOLDER_NAME = ".question-log"
 _ANSWER_FILE_PATTERN = "decisions-*.jsonl"
@@ -173,7 +220,9 @@ _CHECKS_KEY = "checks"
 _UNREADABLE_KEY = "unreadable"
 _VERSION_KEY = "version"
 _FLOOR_KEY = "floor"
+_SOURCES_KEY = "sources"
 _ITEMS_KEY = "items"
+_LISTED_ONLY_KEYS = frozenset({_ITEMS_KEY, _PULL_REQUEST_BODIES_KEY})
 _ITEM_ID_KEY = "item_id"
 _FINGERPRINT_KEY = "fingerprint"
 _EXCERPT_KEY = "excerpt"
@@ -221,15 +270,33 @@ class Item:
     reading: str = ""
     previous_excerpt: str = ""
     same_as: tuple[str, ...] = ()
+    source: str = ""
+    title: str = ""
+
+
+@dataclass(frozen=True)
+class RepositoryReading:
+    """What one listed repository gave: its plan files and its pull requests read, each None when not read in full."""
+
+    project: str
+    path: str
+    plan_files: int | None
+    pull_requests: int | None
 
 
 @dataclass(frozen=True)
 class Collection:
+    """sources_read holds the repository sources read in full, the only ones whose history may be counted as
+    reported on their first day."""
+
     items: tuple[Item, ...]
     files_read: int
     unreadable_files: tuple[str, ...]
     unreadable_rows: tuple[str, ...]
     answer_logs: tuple[tuple[str, str], ...]
+    repositories: tuple[RepositoryReading, ...]
+    sources_read: frozenset[str]
+    pull_request_bodies: dict[str, dict[str, str]]
 
 
 @dataclass(frozen=True)
@@ -244,8 +311,30 @@ class ReportedItem:
 
 @dataclass(frozen=True)
 class ReportedRecord:
+    """sources holds the day each repository source was first read in full."""
+
     floor: datetime.date
     items: dict[str, ReportedItem]
+    sources: dict[str, datetime.date] = field(default_factory=dict)
+
+
+@dataclass(frozen=True)
+class _Repository:
+    project: str
+    path: Path
+    github: str | None
+
+
+@dataclass(frozen=True)
+class _SourceReading:
+    """One repository source's items, how many files or pull requests gave them, whether it was read in full, and the
+    pull requests' titles and bodies by web address, which a saved run keeps for the ones it lists."""
+
+    source: str
+    items: list[Item]
+    count: int
+    is_whole: bool
+    bodies: dict[str, dict[str, str]] = field(default_factory=dict)
 
 
 @dataclass(frozen=True)
@@ -286,7 +375,7 @@ def main(arguments: list[str]) -> int:
 
 
 def collect_items(notes_root: Path, today: datetime.date) -> Collection:
-    """Every item the notes hold now, before any filtering, with what could not be read."""
+    """Every item the notes and the listed repositories hold now, before any filtering, with what could not be read."""
     items: list[Item] = []
     unreadable_files: list[str] = []
     unreadable_rows: list[str] = []
@@ -309,12 +398,16 @@ def collect_items(notes_root: Path, today: datetime.date) -> Collection:
             files_read += 1
             items.extend(answers)
             answer_logs.append((str(path), max((item.date for item in answers), default="")))
+    repositories, sources_read, bodies = _read_repositories(notes_root, today, items, unreadable_files)
     return Collection(
         _link_same_answers(items),
-        files_read,
+        files_read + sum(repository.plan_files or 0 for repository in repositories),
         tuple(unreadable_files),
         tuple(unreadable_rows),
         tuple(answer_logs),
+        tuple(repositories),
+        frozenset(sources_read),
+        bodies,
     )
 
 
@@ -322,11 +415,13 @@ def select_pending(items: tuple[Item, ...], record: ReportedRecord) -> tuple[Ite
     """Items never reported, and reported items whose fingerprint changed since, with the excerpt last reported; an
     item under a new id whose fingerprint was reported under another, as after its file moved, counts as reported.
     Answers, which a file across computers groups, come after the notes, which come by project, file, and line, so
-    the run reads each file's items together."""
+    the run reads each file's items together. An item of a repository source never read in full waits, so a first
+    reading that fails in part lets none of that source's history through."""
     reported_fingerprints = {reported.fingerprint for reported in record.items.values() if reported.fingerprint}
+    listed = [item for item in items if not item.source or item.source in record.sources]
     pending: list[Item] = []
 
-    for item in items:
+    for item in listed:
         reported = record.items.get(item.item_id)
 
         if reported is None and item.fingerprint not in reported_fingerprints:
@@ -336,12 +431,37 @@ def select_pending(items: tuple[Item, ...], record: ReportedRecord) -> tuple[Ite
     return tuple(sorted(pending, key=_make_reading_order))
 
 
+def add_first_sources(
+    record: ReportedRecord,
+    collection: Collection,
+    before: datetime.date,
+    today: datetime.date,
+) -> ReportedRecord:
+    """A repository source read in full for the first time counts its items dated before `before` as reported, as
+    the first record does for the notes, and keeps that day: today for a record that exists, the first record's floor
+    for a new one, and the chosen floor for baseline. A source read only in part waits for a day it is read whole, so
+    a failed first reading never lets its history through later."""
+    new_sources = collection.sources_read - record.sources.keys()
+    cutoff = before.isoformat()
+
+    if new_sources:
+        items = dict(record.items)
+
+        for item in collection.items:
+            if item.source in new_sources and item.date < cutoff:
+                items.setdefault(item.item_id, ReportedItem(item.fingerprint, item.excerpt, today.isoformat()))
+        return ReportedRecord(record.floor, items, {**record.sources, **dict.fromkeys(sorted(new_sources), before)})
+    else:
+        return record
+
+
 def make_first_record(items: tuple[Item, ...], floor: datetime.date, today: datetime.date) -> ReportedRecord:
-    """A first record: every item dated before the floor counted as already reported."""
+    """A first record: every note item dated before the floor counted as already reported; a repository source's
+    items wait for add_first_sources, which counts them only once the source is read in full."""
     baseline = {
         item.item_id: ReportedItem(item.fingerprint, item.excerpt, today.isoformat())
         for item in items
-        if item.date < floor.isoformat()
+        if not item.source and item.date < floor.isoformat()
     }
 
     return ReportedRecord(floor, baseline)
@@ -351,7 +471,10 @@ def _make_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(description=(__doc__ or "").splitlines()[0])
     commands = parser.add_subparsers(required=True)
     pending = commands.add_parser("pending", help="print the items not yet reported as JSON")
-    exists = commands.add_parser("exists", help="exit 10 when nothing is to be reported, else 0, a failure included")
+    exists = commands.add_parser(
+        "exists",
+        help="exit 10 when nothing is to be reported, else 0, a failure included; keeps a repository's first full read",
+    )
     precheck = commands.add_parser("precheck", help="exists, sending the no-decisions mail on a day with nothing new")
     mail = commands.add_parser("mail", help="send the morning mail: exit 4 when not set up, 5 for a rejected summary")
     mail_setup = commands.add_parser("mail-setup", help="enroll a new key with the web app whose address is on stdin")
@@ -372,6 +495,10 @@ def _make_parser() -> argparse.ArgumentParser:
     show.add_argument("saved", type=Path, help="the run file pending --save wrote")
     show.add_argument("--start", type=int, default=1, help="the number of the first item to print, from 1")
     show.add_argument("--count", type=int, default=_SHOW_COUNT, help="how many items to print")
+    show.add_argument(
+        "--pull-request",
+        help="print instead the title and whole body of this listed pull request, by its web address",
+    )
     mark.add_argument("saved", type=Path, help="the run file pending --save wrote")
     mark.add_argument(
         "--judged",
@@ -407,9 +534,9 @@ def _run_pending(options: argparse.Namespace) -> int:
         saved: Path | None = options.save
         collection = collect_items(options.notes, now.date())
         record = (
-            _read_record_or_first(state_directory, collection.items, now)
+            _read_record_or_first(state_directory, collection, now)
             if saved is None
-            else _start_run(state_directory, saved.stem, collection.items, now)
+            else _start_run(state_directory, saved.stem, collection, now)
         )
         listing = _make_listing(state_directory, collection, record, now)
 
@@ -479,7 +606,7 @@ def _run_exists(options: argparse.Namespace) -> int:
     try:
         now = datetime.datetime.now().astimezone()
         collection = collect_items(options.notes, now.date())
-        record = _read_record_or_first(options.state_dir, collection.items, now)
+        record = _read_record_for_check(options.state_dir, collection, now)
         unreadable = sorted(collection.unreadable_files + collection.unreadable_rows)
         has_new_unreadable = bool(unreadable) and unreadable != _read_last_unreadable(options.state_dir)
         has_items = bool(select_pending(collection.items, record)) or has_new_unreadable
@@ -492,22 +619,38 @@ def _run_exists(options: argparse.Namespace) -> int:
 
 
 def _run_show(options: argparse.Namespace) -> int:
+    """A pull request's whole body comes from the saved run, so the run reads the text its items came from without
+    another command or a later edit of the body."""
     try:
-        items = json.loads(options.saved.read_text(encoding=_ENCODING))[_ITEMS_KEY]
-        start = max(options.start, 1)
-        chosen = items[start - 1 : start - 1 + max(options.count, 0)]
-        page = {
-            "total": len(items),
-            "start": start,
-            "end": start + len(chosen) - 1,
-            _ITEMS_KEY: [{"number": start + offset, **item} for offset, item in enumerate(chosen)],
-        }
+        listing = json.loads(options.saved.read_text(encoding=_ENCODING))
+        pull_request: str | None = options.pull_request
 
-        print(_dump_json(page))
+        print(
+            _dump_json(_make_page(listing, options) if pull_request is None else _make_body_page(listing, pull_request))
+        )
         return _EXIT_SUCCESS
     except (OSError, ValueError, KeyError, TypeError) as error:
         print(f"Nothing was shown: {type(error).__name__}: {error}", file=sys.stderr)
         return _EXIT_RECORD_FAILURE
+
+
+def _make_page(listing: dict[str, Any], options: argparse.Namespace) -> dict[str, Any]:
+    items = listing[_ITEMS_KEY]
+    start = max(options.start, 1)
+    chosen = items[start - 1 : start - 1 + max(options.count, 0)]
+
+    return {
+        "total": len(items),
+        "start": start,
+        "end": start + len(chosen) - 1,
+        _ITEMS_KEY: [{_NUMBER_KEY: start + offset, **item} for offset, item in enumerate(chosen)],
+    }
+
+
+def _make_body_page(listing: dict[str, Any], url: str) -> dict[str, Any]:
+    body: dict[str, Any] = listing[_PULL_REQUEST_BODIES_KEY][url]
+
+    return {_URL_KEY: url, **body}
 
 
 def _run_masters(options: argparse.Namespace) -> int:
@@ -560,17 +703,27 @@ def _run_baseline(options: argparse.Namespace) -> int:
     try:
         today = datetime.datetime.now().astimezone().date()
         collection = collect_items(options.notes, today)
-        record = make_first_record(collection.items, options.floor, today)
+        first = make_first_record(collection.items, options.floor, today)
+        record = add_first_sources(first, collection, options.floor, today)
         remaining = len(select_pending(collection.items, record))
 
         with _hold_lock(state_directory):
             _check_no_record(state_directory)
             _write_record(state_directory / _RECORD_FILE_NAME, record)
         print(f"Recorded {len(record.items)} items dated before {options.floor} as reported; {remaining} remain.")
+        _print_unread_sources(collection)
         return _EXIT_SUCCESS
     except (ReportedRecordError, LockTimeoutError, OSError) as error:
         print(f"Nothing was recorded: {type(error).__name__}: {error}", file=sys.stderr)
         return _EXIT_RECORD_FAILURE
+
+
+def _print_unread_sources(collection: Collection) -> None:
+    """A place baseline could not read starts later from the day it is first read in full, not from the floor, so the
+    person running it sees which and can run baseline again once it reads."""
+    for place in collection.unreadable_files:
+        if place.startswith((_PLANS_PREFIX, _PULL_REQUESTS_PREFIX)):
+            print(f"Not read, so counted from the day it is first read in full: {place}", file=sys.stderr)
 
 
 def _send_nothing_mail(state_directory: Path) -> int:
@@ -628,22 +781,26 @@ def _read_run_items(saved: Path) -> list[dict[str, Any]]:
         raise MailSummaryError(f"{saved}: {type(error).__name__}: {error}") from error
 
 
-def _start_run(state_directory: Path, run: str, items: tuple[Item, ...], now: datetime.datetime) -> ReportedRecord:
-    """Reads the record, or makes a first run's, before taking the lease, so a broken record never leaves one."""
+def _start_run(state_directory: Path, run: str, collection: Collection, now: datetime.datetime) -> ReportedRecord:
+    """Reads the record, or makes a first run's, before taking the lease, so a broken record never leaves one; a
+    repository source read in full for the first time is written in with its history, under the same lock."""
     with _hold_lock(state_directory):
         record_path = state_directory / _RECORD_FILE_NAME
         is_first = not record_path.exists()
         record = (
-            make_first_record(items, _make_default_floor(now), now.date()) if is_first else _parse_record(record_path)
+            make_first_record(collection.items, _make_default_floor(now), now.date())
+            if is_first
+            else _parse_record(record_path)
         )
+        started = add_first_sources(record, collection, record.floor if is_first else now.date(), now.date())
 
         _take_lease(state_directory, run, now)
-        if is_first:
-            _write_first_record(state_directory, run, record)
-        return record
+        if is_first or started.sources != record.sources:
+            _write_started_record(state_directory, run, started)
+        return started
 
 
-def _write_first_record(state_directory: Path, run: str, record: ReportedRecord) -> None:
+def _write_started_record(state_directory: Path, run: str, record: ReportedRecord) -> None:
     try:
         _write_record(state_directory / _RECORD_FILE_NAME, record)
     except BaseException:
@@ -661,13 +818,34 @@ def _write_run_file(state_directory: Path, saved: Path, text: str) -> None:
         raise
 
 
-def _read_record_or_first(state_directory: Path, items: tuple[Item, ...], now: datetime.datetime) -> ReportedRecord:
+def _read_record_or_first(state_directory: Path, collection: Collection, now: datetime.datetime) -> ReportedRecord:
+    """The record as the next saved run would start it, written nowhere."""
     record_path = state_directory / _RECORD_FILE_NAME
 
     if record_path.exists():
-        return _parse_record(record_path)
+        return add_first_sources(_parse_record(record_path), collection, now.date(), now.date())
     else:
-        return make_first_record(items, _make_default_floor(now), now.date())
+        first = make_first_record(collection.items, _make_default_floor(now), now.date())
+
+        return add_first_sources(first, collection, first.floor, now.date())
+
+
+def _read_record_for_check(state_directory: Path, collection: Collection, now: datetime.datetime) -> ReportedRecord:
+    """The scheduled check writes a repository source's first full reading into the record, so a decision written
+    after one morning's check is never taken for history on a later morning (review, 2026-12-27); it never makes a
+    record, which only pending --save or baseline makes."""
+    record_path = state_directory / _RECORD_FILE_NAME
+
+    if record_path.exists():
+        with _hold_lock(state_directory):
+            record = _parse_record(record_path)
+            checked = add_first_sources(record, collection, now.date(), now.date())
+
+            if checked.sources != record.sources:
+                _write_record(record_path, checked)
+            return checked
+    else:
+        return _read_record_or_first(state_directory, collection, now)
 
 
 def _make_default_floor(now: datetime.datetime) -> datetime.date:
@@ -684,6 +862,7 @@ def _make_listing(
         {_TIME_KEY: check.get(_TIME_KEY), _RESULT_KEY: check.get(_RESULT_KEY)}
         for check in _read_checks(state_directory)
     ]
+    pending = select_pending(collection.items, record)
 
     return {
         "generated_at": now.isoformat(timespec="seconds"),
@@ -692,14 +871,21 @@ def _make_listing(
         "unreadable_files": list(collection.unreadable_files),
         "unreadable_rows": list(collection.unreadable_rows),
         "answer_logs": [{"path": path, "last_date": last} for path, last in collection.answer_logs],
+        _REPOSITORIES_KEY: [asdict(repository) for repository in collection.repositories],
         "recent_checks": checks,
         "recent_mails": read_recent_mails(state_directory),
-        _ITEMS_KEY: [asdict(item) for item in select_pending(collection.items, record)],
+        _PULL_REQUEST_BODIES_KEY: {
+            item.path: collection.pull_request_bodies[item.path]
+            for item in pending
+            if item.path in collection.pull_request_bodies
+        },
+        _ITEMS_KEY: [asdict(item) for item in pending],
     }
 
 
 def _make_run_summary(saved: Path, listing: dict[str, Any]) -> dict[str, Any]:
-    """What the run needs before reading its items with show: everything but the items, and their counts."""
+    """What the run needs before reading its items with show: everything but the items and pull request bodies, and
+    the items' counts."""
     counts: dict[str, dict[str, int]] = {}
 
     for item in listing[_ITEMS_KEY]:
@@ -707,7 +893,7 @@ def _make_run_summary(saved: Path, listing: dict[str, Any]) -> dict[str, Any]:
 
         kinds[item["kind"]] = kinds.get(item["kind"], 0) + 1
     return {
-        **{key: value for key, value in listing.items() if key != _ITEMS_KEY},
+        **{key: value for key, value in listing.items() if key not in _LISTED_ONLY_KEYS},
         "run_file": str(saved),
         "item_count": len(listing[_ITEMS_KEY]),
         "item_counts": counts,
@@ -762,7 +948,7 @@ def _add_reported_items(state_directory: Path, listing: dict[str, Any], today: d
                 str(entry[_EXCERPT_KEY]),
                 today.isoformat(),
             )
-        _write_record(record_path, ReportedRecord(record.floor, items))
+        _write_record(record_path, ReportedRecord(record.floor, items, record.sources))
     else:
         raise ReportedRecordError(f"{record_path} is missing; pending --save makes it before any run can be marked")
 
@@ -804,8 +990,9 @@ def _parse_record(record_path: Path) -> ReportedRecord:
     try:
         data = json.loads(record_path.read_text(encoding=_ENCODING))
         items = data[_ITEMS_KEY]
+        sources = data.get(_SOURCES_KEY, {})
 
-        if data.get(_VERSION_KEY) == _RECORD_VERSION and isinstance(items, dict):
+        if data.get(_VERSION_KEY) == _RECORD_VERSION and isinstance(items, dict) and isinstance(sources, dict):
             return ReportedRecord(
                 datetime.date.fromisoformat(data[_FLOOR_KEY]),
                 {
@@ -816,9 +1003,10 @@ def _parse_record(record_path: Path) -> ReportedRecord:
                     )
                     for key, value in items.items()
                 },
+                {str(key): datetime.date.fromisoformat(value) for key, value in sources.items()},
             )
         else:
-            raise ReportedRecordError(f"{record_path} is not version {_RECORD_VERSION} with an item map")
+            raise ReportedRecordError(f"{record_path} is not version {_RECORD_VERSION} with item and source maps")
     except (OSError, ValueError, KeyError, TypeError) as error:
         raise ReportedRecordError(f"{record_path}: {type(error).__name__}: {error}") from error
 
@@ -828,6 +1016,7 @@ def _write_record(record_path: Path, record: ReportedRecord) -> None:
         _VERSION_KEY: _RECORD_VERSION,
         _FLOOR_KEY: record.floor.isoformat(),
         _ITEMS_KEY: {item_id: asdict(value) for item_id, value in record.items.items()},
+        _SOURCES_KEY: {source: day.isoformat() for source, day in record.sources.items()},
     }
 
     replace_file(record_path, json.dumps(data, ensure_ascii=False, indent=1, sort_keys=True))
@@ -939,15 +1128,24 @@ def _read_markdown(notes_root: Path, path: Path, dated_text: tuple[str, str], to
     relative = path.relative_to(notes_root)
     project = relative.parts[0]
     note = _read_note(text)
-    sections = _list_decided_first_sections(note)
-    reading = _FileReading(_make_block_items(ItemKind.DECIDED_FIRST, relative, project, sections, date), [])
+    reading = _FileReading(_read_decided_first(str(relative), project, note, date), [])
 
-    reading.items.extend(_read_mentions(relative, project, note, sections, date))
     if path.name == _INDEX_FILE_NAME and len(relative.parts) == _INDEX_PATH_PARTS:
         _read_decision_rows(relative, project, text, today, reading)
     if _is_daily_report(relative):
         _read_daily_report(relative, project, note, reading)
     return reading
+
+
+def _read_decided_first(path: str, project: str, note: _Note, date: str) -> list[Item]:
+    """The "먼저 정한 것" records of one text, a notes file, a code plan, or a pull request body, with the lines that
+    name the words outside them."""
+    sections = _list_decided_first_sections(note)
+
+    return [
+        *_make_block_items(ItemKind.DECIDED_FIRST, path, project, sections, date),
+        *_read_mentions(path, project, note, sections, date),
+    ]
 
 
 def _read_note(text: str) -> _Note:
@@ -990,7 +1188,7 @@ def _read_decision_rows(
     for row in rows.rows:
         words = _MASTER_DECISION_PREFIX.sub("", _normalize(row.words))
         base = _join_parts(
-            ItemKind.DECISION_ROW.value, _make_path_key(relative), _normalize(row.decided), words[:_WORDS_LENGTH]
+            ItemKind.DECISION_ROW.value, _make_path_key(str(relative)), _normalize(row.decided), words[:_WORDS_LENGTH]
         )
         occurrence = seen.get(base, 0)
 
@@ -1027,13 +1225,13 @@ def _read_daily_report(relative: Path, project: str, note: _Note, reading: _File
     date = relative.parts[-2]
 
     if sections:
-        reading.items.extend(_make_block_items(ItemKind.DAILY_REPORT, relative, project, sections, date))
+        reading.items.extend(_make_block_items(ItemKind.DAILY_REPORT, str(relative), project, sections, date))
     else:
         text = _normalize(" ".join(note.lines))
 
         reading.items.append(
             Item(
-                item_id=_join_parts(ItemKind.DAILY_REPORT.value, _make_path_key(relative), _NO_SUMMARY_LEAD),
+                item_id=_join_parts(ItemKind.DAILY_REPORT.value, _make_path_key(str(relative)), _NO_SUMMARY_LEAD),
                 fingerprint=text,
                 status=ItemStatus.NEW,
                 kind=ItemKind.DAILY_REPORT,
@@ -1050,7 +1248,7 @@ def _read_daily_report(relative: Path, project: str, note: _Note, reading: _File
 
 def _make_block_items(
     kind: ItemKind,
-    relative: Path,
+    path: str,
     project: str,
     sections: list[_Section],
     date: str,
@@ -1059,7 +1257,7 @@ def _make_block_items(
 
     for section in sections:
         for line, block in section.blocks:
-            _add_block_item(items, _make_block_item(kind, relative, project, section.heading, line, block, date))
+            _add_block_item(items, _make_block_item(kind, path, project, section.heading, line, block, date))
     return list(items.values())
 
 
@@ -1245,7 +1443,7 @@ def _list_blocks(body: list[tuple[int, str]], opening: tuple[int, str] | None) -
     return [(number, _normalize(" ".join(parts))) for number, parts in blocks if _normalize(" ".join(parts))]
 
 
-def _read_mentions(relative: Path, project: str, note: _Note, sections: list[_Section], date: str) -> list[Item]:
+def _read_mentions(path: str, project: str, note: _Note, sections: list[_Section], date: str) -> list[Item]:
     """Lines naming the words outside every section read, so a record in a shape this tool misses still reaches the
     run, which leaves plain mentions out."""
     covered = {number for section in sections for number in section.covered}
@@ -1253,7 +1451,7 @@ def _read_mentions(relative: Path, project: str, note: _Note, sections: list[_Se
 
     for number, line in enumerate(note.lines, start=1):
         if _is_mention(note, covered, number, line):
-            _add_block_item(items, _make_block_item(ItemKind.MENTION, relative, project, "", number, line, date))
+            _add_block_item(items, _make_block_item(ItemKind.MENTION, path, project, "", number, line, date))
     return list(items.values())
 
 
@@ -1268,7 +1466,7 @@ def _is_mention(note: _Note, covered: set[int], number: int, line: str) -> bool:
 
 def _make_block_item(
     kind: ItemKind,
-    relative: Path,
+    path: str,
     project: str,
     heading: str,
     line: int,
@@ -1281,18 +1479,249 @@ def _make_block_item(
     lead = _normalize(bold.group("text")) if bold is not None else _shorten(block, _LEAD_LENGTH)
 
     return Item(
-        item_id=_join_parts(kind.value, _make_path_key(relative), lead),
+        item_id=_join_parts(kind.value, _make_path_key(path), lead),
         fingerprint=_normalize(block),
         status=ItemStatus.NEW,
         kind=kind,
         project=project,
-        path=str(relative),
+        path=path,
         line=line,
         heading=heading,
         lead=lead,
         excerpt=_shorten(block, _EXCERPT_LENGTH),
         date=date,
     )
+
+
+def _read_repositories(
+    notes_root: Path,
+    today: datetime.date,
+    items: list[Item],
+    unreadable: list[str],
+) -> tuple[list[RepositoryReading], set[str], dict[str, dict[str, str]]]:
+    """Each listed repository's code plans and recent pull request bodies, adding their items; what could not be read
+    goes to unreadable in words that stay the same from day to day, so a lasting failure starts one run, not one every
+    morning, and its source is left out of the sources read in full. The pull requests are listed side by side, so
+    the slowest repository, not their sum, bounds the scheduled check's time."""
+    repositories = _read_repository_list(notes_root, unreadable)
+    listed = [repository for repository in repositories if repository.github is not None]
+
+    with ThreadPoolExecutor(max_workers=max(1, min(len(listed), _GH_WORKERS))) as pool:
+        listings = dict(zip(listed, pool.map(functools.partial(_list_pull_requests, today=today), listed)))
+    readings: list[RepositoryReading] = []
+    sources_read: set[str] = set()
+    bodies: dict[str, dict[str, str]] = {}
+
+    for repository in repositories:
+        plans = _read_plans(repository, unreadable)
+        pull_requests = _read_pull_requests(repository, listings.get(repository), unreadable)
+
+        items.extend([*plans.items, *pull_requests.items])
+        sources_read.update(reading.source for reading in (plans, pull_requests) if reading.is_whole)
+        bodies.update(pull_requests.bodies)
+        readings.append(
+            RepositoryReading(
+                repository.project,
+                str(repository.path),
+                plans.count if plans.is_whole else None,
+                pull_requests.count if pull_requests.is_whole else None,
+            )
+        )
+    return readings, sources_read, bodies
+
+
+def _read_repository_list(notes_root: Path, unreadable: list[str]) -> list[_Repository]:
+    """No list means no repository is read, as on a computer that keeps none; a list in a wrong shape is unreadable,
+    so the run shows it rather than reading none in silence."""
+    path = notes_root / REPORT_FOLDER_NAME / REPOSITORIES_FILE_NAME
+
+    if path.exists():
+        try:
+            entries = json.loads(path.read_text(encoding=_ENCODING))[_REPOSITORIES_KEY]
+            repositories = [_parse_repository(entry) for entry in entries]
+
+            _check_unique_repositories(repositories)
+            return repositories
+        except (OSError, ValueError, KeyError, TypeError) as error:
+            unreadable.append(f"{path}: {type(error).__name__}")
+            return []
+    else:
+        return []
+
+
+def _check_unique_repositories(repositories: list[_Repository]) -> None:
+    """A repository listed twice would list each of its items twice."""
+    paths = [repository.path for repository in repositories]
+    names = [repository.github for repository in repositories if repository.github is not None]
+
+    if len(set(paths)) != len(paths) or len(set(names)) != len(names):
+        raise ValueError("a repository is listed twice")
+
+
+def _parse_repository(entry: dict[str, Any]) -> _Repository:
+    """The path is resolved once, so a ~, a trailing slash, or a link never changes the items' paths and sources."""
+    project = entry[_REPOSITORY_PROJECT_KEY]
+    path = entry[_REPOSITORY_PATH_KEY]
+    github = entry.get(_REPOSITORY_GITHUB_KEY)
+
+    if (
+        isinstance(project, str)
+        and project
+        and isinstance(path, str)
+        and path
+        and (github is None or (isinstance(github, str) and _GITHUB_NAME.fullmatch(github) is not None))
+    ):
+        return _Repository(project, Path(path).expanduser().resolve(), github.lower() if github else None)
+    else:
+        raise ValueError(f"{entry!r} needs a project, a path, and an optional GitHub owner/name")
+
+
+def _read_plans(repository: _Repository, unreadable: list[str]) -> _SourceReading:
+    """Every plan file in the repository's claude-plans folder, outside hidden, unpacked, backup, and version folders
+    as in the notes. A repository folder that is missing or cannot be listed, or a plans folder or file that cannot be
+    read, leaves the source not read in full, so its plans are not taken for history once they can be read; a
+    repository without the plans folder has none and is read in full."""
+    source = _PLANS_SOURCE.format(path=repository.path)
+
+    try:
+        readings = [(path, _read_dated_text(path, unreadable)) for path in _list_plan_files(repository.path)]
+        items = [
+            replace(item, source=source)
+            for path, dated_text in readings
+            if dated_text is not None
+            for item in _read_decided_first(str(path), repository.project, _read_note(dated_text[0]), dated_text[1])
+        ]
+        count = sum(1 for _, dated_text in readings if dated_text is not None)
+
+        return _SourceReading(source, items, count, count == len(readings))
+    except OSError as error:
+        unreadable.append(f"{source}: {type(error).__name__}")
+        return _SourceReading(source, [], 0, False)
+
+
+def _list_plan_files(repository_path: Path) -> list[Path]:
+    """os.listdir and os.walk raise on a folder they cannot list, which Path.rglob passes over in silence."""
+    folder = repository_path / _PLANS_FOLDER_NAME
+
+    return _walk_markdown_files(folder) if _PLANS_FOLDER_NAME in os.listdir(repository_path) else []
+
+
+def _walk_markdown_files(folder: Path) -> list[Path]:
+    paths: list[Path] = []
+
+    for directory, folders, files in os.walk(folder, onerror=_raise_walk_error):
+        folders[:] = sorted(name for name in folders if _is_read_folder(name))
+        paths.extend(Path(directory) / name for name in files if Path(name).match(_MARKDOWN_PATTERN))
+    return sorted(paths)
+
+
+def _raise_walk_error(error: OSError) -> None:
+    raise error
+
+
+def _read_pull_requests(
+    repository: _Repository,
+    listing: list[dict[str, Any]] | str | None,
+    unreadable: list[str],
+) -> _SourceReading:
+    """A listing is the pull requests, the words saying why they could not be listed, or None for a repository with
+    no GitHub name."""
+    source = _PULL_REQUESTS_SOURCE.format(repository=repository.github)
+
+    if isinstance(listing, list):
+        items = [item for record in listing for item in _read_pull_request(repository.project, record, source)]
+        bodies = {
+            str(record[_URL_KEY]): {_TITLE_KEY: str(record[_TITLE_KEY]), _BODY_KEY: str(record[_BODY_KEY])}
+            for record in listing
+        }
+
+        return _SourceReading(source, items, len(listing), True, bodies)
+    elif isinstance(listing, str):
+        unreadable.append(f"{source}: {listing}")
+        return _SourceReading(source, [], 0, False)
+    else:
+        return _SourceReading("", [], 0, False)
+
+
+def _list_pull_requests(repository: _Repository, today: datetime.date) -> list[dict[str, Any]] | str:
+    """The pull requests updated in the last 30 days, long enough for missed mornings, since items already reported
+    are filtered by the record, or fixed words saying why they could not be listed."""
+    since = (today - _PULL_REQUEST_WINDOW).isoformat()
+
+    try:
+        command = [
+            _find_gh_program(),
+            "pr",
+            "list",
+            "--repo",
+            str(repository.github),
+            "--state",
+            "all",
+            "--search",
+            f"updated:>={since}",
+            "--limit",
+            str(_PULL_REQUEST_LIMIT),
+            "--json",
+            _PULL_REQUEST_FIELDS,
+        ]
+        result = subprocess.run(
+            command,
+            capture_output=True,
+            text=True,
+            encoding=_ENCODING,
+            timeout=_GH_TIMEOUT_SECONDS,
+            check=False,
+        )
+
+        return _parse_pull_requests(result.stdout) if result.returncode == 0 else f"gh exited {result.returncode}"
+    except subprocess.TimeoutExpired:
+        return "gh timed out"
+    except _PullRequestReadError as error:
+        return str(error)
+    except ValueError:
+        return _NO_PULL_REQUEST_LIST
+    except OSError as error:
+        return type(error).__name__
+
+
+def _find_gh_program() -> str:
+    """gh from the search path, or from Homebrew's folders when the precheck runs with a short one."""
+    program = shutil.which(_GH_PROGRAM) or shutil.which(_GH_PROGRAM, path=_GH_FALLBACK_PATH)
+
+    if program is not None:
+        return program
+    else:
+        raise _PullRequestReadError("gh not found")
+
+
+def _parse_pull_requests(output: str) -> list[dict[str, Any]]:
+    """A list cut at the limit may leave pull requests out, so it counts as not read in full."""
+    records = json.loads(output)
+
+    if isinstance(records, list) and all(_is_pull_request_record(record) for record in records):
+        _check_listing_whole(records)
+        return records
+    else:
+        raise _PullRequestReadError(_NO_PULL_REQUEST_LIST)
+
+
+def _read_pull_request(project: str, record: dict[str, Any], source: str) -> list[Item]:
+    """Each item's path is the pull request's web address, its line the body's line, and its date the day of the
+    pull request's last update on this computer's clock. The body's line ends are read as one kind, so an edit on
+    GitHub's web page that saves them otherwise changes no fingerprint. The lines of the fold the pull request template
+    wraps its developer record in are read as blank, and a fold's title keeps its words without its tags, so neither
+    joins a decision nor stands as one, while a title that names "먼저 정한 것" still reaches the run as a mention (dry
+    run over 473 real bodies, 2026-12-27: 17 items held fold tags before)."""
+    date = _read_update_time(record).astimezone().date().isoformat()
+    body = _SUMMARY_TAG.sub("", _FOLD_TAG_LINE.sub("", str(record[_BODY_KEY]).replace(_CRLF, _LF)))
+    items = _read_decided_first(str(record[_URL_KEY]), project, _read_note(body), date)
+
+    return [replace(item, source=source, title=str(record[_TITLE_KEY])) for item in items]
+
+
+def _read_update_time(record: dict[str, Any]) -> datetime.datetime:
+    """gh writes UTC with a Z, which Python before 3.11 does not read."""
+    return datetime.datetime.fromisoformat(str(record[_UPDATED_AT_KEY]).replace(_UTC_SUFFIX, _UTC_OFFSET))
 
 
 def _read_answers(notes_root: Path, path: Path, text: str, unreadable: list[str]) -> list[Item]:
@@ -1368,9 +1797,10 @@ def _link_answer(answer: Item, rows: list[Item]) -> Item:
     return replace(answer, same_as=same) if same else answer
 
 
-def _make_path_key(relative: Path) -> str:
-    """A plan renamed when it is done keeps its items."""
-    text = str(relative)
+def _make_path_key(path: str) -> str:
+    """A plan renamed when it is done keeps its items. A pull request's path is its web address, which a Path would
+    shorten by one slash."""
+    text = path
 
     for suffix, plain in _DONE_SUFFIXES:
         text = text[: -len(suffix)] + plain if text.endswith(suffix) else text
@@ -1396,7 +1826,11 @@ def _is_project_folder(entry: Path) -> bool:
 
 
 def _is_read_path(relative: Path) -> bool:
-    return not any(part.startswith(_HIDDEN_PREFIX) or part in _SKIPPED_FOLDER_NAMES for part in relative.parts[:-1])
+    return all(_is_read_folder(part) for part in relative.parts[:-1])
+
+
+def _is_read_folder(name: str) -> bool:
+    return not name.startswith(_HIDDEN_PREFIX) and name not in _SKIPPED_FOLDER_NAMES
 
 
 def _is_daily_report(relative: Path) -> bool:
@@ -1405,6 +1839,30 @@ def _is_daily_report(relative: Path) -> bool:
         and relative.parts[-3] == _DAILY_REPORT_FOLDER_NAME
         and bool(_DATE_FOLDER.match(relative.parts[-2]))
     )
+
+
+def _check_listing_whole(records: list[dict[str, Any]]) -> None:
+    if len(records) >= _PULL_REQUEST_LIMIT:
+        raise _PullRequestReadError("listing limit reached")
+
+
+def _is_pull_request_record(record: object) -> bool:
+    """A record whose update time cannot be read fails the whole listing here, not one morning's collection later."""
+    return (
+        isinstance(record, dict)
+        and isinstance(record.get(_NUMBER_KEY), int)
+        and not isinstance(record.get(_NUMBER_KEY), bool)
+        and all(isinstance(record.get(key), str) for key in _PULL_REQUEST_TEXT_KEYS)
+        and _is_update_time(record)
+    )
+
+
+def _is_update_time(record: dict[str, Any]) -> bool:
+    try:
+        _read_update_time(record)
+        return True
+    except ValueError:
+        return False
 
 
 def _is_lease_alive(lease: dict[str, Any], now: datetime.datetime) -> bool:
