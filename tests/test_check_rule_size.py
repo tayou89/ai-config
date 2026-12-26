@@ -73,8 +73,6 @@ class RuleSizeFixture:
         (self.repository / "scripts").mkdir(parents=True)
         shutil.copy2(SIZE_SCRIPT, self.repository / "scripts" / SIZE_SCRIPT.name)
         self.write_bytes("CLAUDE.md", REPOSITORY_CLAUDE_BYTES)
-        for path, ceiling in check_rule_size.SKILL_CEILINGS.items():
-            self.write_bytes(path, ceiling)
         self.write_bytes("rules/collaboration-core.md", 1_000)
         self.write_bytes("codex/global-instructions.md", GLOBAL_BYTES)
         settings = {"config": {check_rule_size.CODEX_LIMIT_KEY: LIMIT}}
@@ -457,13 +455,17 @@ class RepositoryClaudeRulesTest(RuleSizeTestCase):
 
 
 class SkillSizeTest(RuleSizeTestCase):
-    def test_a_new_skill_over_the_limit_fails(self) -> None:
+    def test_a_skill_over_the_limit_fails_in_either_tool(self) -> None:
         self.fixture.write_bytes("skills/new/SKILL.md", check_rule_size.SKILL_CHARACTER_LIMIT + 1)
+        self.fixture.write_bytes("codex/skills/large/SKILL.md", check_rule_size.SKILL_CHARACTER_LIMIT + 1)
         self.fixture.write_bytes("codex/skills/small/SKILL.md", check_rule_size.SKILL_CHARACTER_LIMIT)
         result = self.fixture.run()
 
         self.assertEqual(result.returncode, 1)
         self.assertIn("skills/new/SKILL.md is 20,001 characters, over the 20,000-character limit", result.stderr)
+        self.assertIn(
+            "codex/skills/large/SKILL.md is 20,001 characters, over the 20,000-character limit", result.stderr
+        )
         self.assertNotIn("small", result.stderr)
 
     def test_counts_characters_not_bytes(self) -> None:
@@ -471,29 +473,6 @@ class SkillSizeTest(RuleSizeTestCase):
         result = self.fixture.run()
 
         self.assertEqual(result.returncode, 0, result.stderr)
-
-    def test_a_held_skill_fails_on_growth_shrink_and_return_within_the_limit(self) -> None:
-        path = "skills/code-plan/SKILL.md"
-        ceiling = check_rule_size.SKILL_CEILINGS[path]
-        cases = {
-            ceiling + 1: f"grew to {ceiling + 1:,} characters",
-            ceiling - 1: f"lower its SKILL_CEILINGS entry to {ceiling - 1:,}",
-            check_rule_size.SKILL_CHARACTER_LIMIT: "remove its SKILL_CEILINGS entry",
-        }
-
-        for size, message in cases.items():
-            self.fixture.write_bytes(path, size)
-            result = self.fixture.run()
-
-            self.assertEqual(result.returncode, 1, size)
-            self.assertIn(f"{path} ", result.stderr)
-            self.assertIn(message, result.stderr)
-
-    def test_a_ceiling_without_its_file_fails(self) -> None:
-        (self.fixture.repository / "codex" / "skills" / "apple-design" / "SKILL.md").unlink()
-        result = self.fixture.run()
-
-        self.assertIn("codex/skills/apple-design/SKILL.md has a SKILL_CEILINGS entry but no file", result.stderr)
 
 
 class ApprovedSizeTest(RuleSizeTestCase):

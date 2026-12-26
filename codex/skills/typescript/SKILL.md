@@ -6,7 +6,7 @@ description: Apply personal TypeScript and TSX conventions for type safety, modu
 <!-- Adapted from skills/typescript/SKILL.md at 0189c48684504bf7a4095d653cbf016a71bb0d7a, skills/typescript/references/examples-and-procedures.md at baf1863c778a24cf97a93dbb19afa1a98dd8654d -->
 <!-- Left out or changed on purpose (audited 2026-11-24):
 - The opening authorization line, and the scope paragraph that covers TSX, uses the installed toolchain, and lets typescript-migration lead on behavior preservation: Codex permissions and codex/MIGRATION.md, "Clarified Technical Assumptions".
-- The "JavaScript and TypeScript" rules, and the TypeScript rules "Type/Interface Section — No Blank Lines Between" and "Named Alias for Complex Type Constraints", stay in code-style, and the reference file's examples sit beside their rules. History: Claude moved them on 2026-11-12 to fit how much of a skill Claude Code restores after context compaction. Kept in this audit: whether Codex cuts long skills the same way is not checked, and the content is the same wherever it sits.
+- The "JavaScript and TypeScript" rules stay in code-style: its references/javascript-and-typescript.md holds them, with "Imports at File Top Only" in its SKILL.md. This skill's reference examples sit beside their rules.
 - "Build Quality" adjusts a lint rule only for a demonstrated false positive, "Source and Build Artifacts" checks the build before treating a .js file as generated, and "ESModule Syntax" checks the real module output: codex/MIGRATION.md, "Clarified Technical Assumptions".
 - "Build Procedure" runs an output build within authorized scope instead of asking each time: codex/MIGRATION.md, "Repeated plan/build/commit approvals".
 - "Generic Variance — Plan-Time Check" is a shorter Codex wording of the same rule and its reference example (codex/MIGRATION.md, "Clarified Technical Assumptions").
@@ -203,6 +203,10 @@ Define concrete function signatures instead.
 
 **Object shapes → `interface`**. Unions/intersections/utility types → **`type`**.
 
+## Type/Interface Section — No Blank Lines Between
+
+Type and interface declarations form one section. No blank lines between them. One blank line only after the entire section ends (before const).
+
 ## Extract Long Inline Types
 
 When inline types (function types, object types, unions) in parameters/returns/properties get long, extract to `type` alias or `interface`.
@@ -267,6 +271,10 @@ Co-locate types near their module: `types/` folder with `{module}.types.ts`.
 ## Definition Ownership in TypeScript
 
 Follow `code-style` "Definition Ownership". When the provider's definition lacks fields, extend it (`extends`, `&`, optional fields) instead of redefining it. For an unconverted JS module, define a temporary interface in the consumer with `// TODO: [module] replace with import after TS conversion`.
+
+## Named Alias for Complex Type Constraints
+
+When `extends` condition in conditional types exceeds one line or same structure repeats 2+ times, extract to a named type alias.
 
 ## Conditional Types for Input Shape Detection
 

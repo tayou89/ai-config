@@ -429,11 +429,24 @@ class ShellGuardFailureTest(unittest.TestCase):
             offers = session_writes.get_record_directory() / SESSION_ID / "offered-includes.jsonl"
             judgment = shell_guard.judge(INCLUDE_COMMAND, str(self.original), SESSION_ID)
             was_written = offers.exists()
-            output = shell_guard.store_offers(judgment, SESSION_ID)
+            output = shell_guard.store_offers(judgment, SESSION_ID, lambda: True)
 
             self.assertTrue(offers.exists())
         self.assertFalse(was_written)
         self.assertTrue(judgment.offers)
+        self.assertEqual(output["hookSpecificOutput"]["permissionDecision"], ASK)
+
+    def test_an_include_dialog_nobody_sees_writes_no_dialog_record(self) -> None:
+        """An ask nobody would see is turned down (`dialog_relay.relay_unseen_ask`), so the commit wrapper must not
+        later take its lines as shown (review of the plan, 2026-12-08)."""
+        environment = {"CLAUDE_CONFIG_DIR": str(self.guard.config_directory)}
+
+        with mock.patch.dict(os.environ, environment):
+            offers = session_writes.get_record_directory() / SESSION_ID / "offered-includes.jsonl"
+            judgment = shell_guard.judge(INCLUDE_COMMAND, str(self.original), SESSION_ID)
+            output = shell_guard.store_offers(judgment, SESSION_ID, lambda: False)
+
+            self.assertFalse(offers.exists())
         self.assertEqual(output["hookSpecificOutput"]["permissionDecision"], ASK)
 
     def test_judging_an_include_stores_no_object_until_the_hook_keeps_it(self) -> None:
@@ -449,7 +462,7 @@ class ShellGuardFailureTest(unittest.TestCase):
             was_stored = has_object(self.original, blob)
 
             (self.original / "README.md").write_text("a later change\n", encoding="utf-8")
-            shell_guard.store_offers(judgment, SESSION_ID)
+            shell_guard.store_offers(judgment, SESSION_ID, lambda: True)
         self.assertFalse(was_stored)
         self.assertTrue(has_object(self.original, blob))
 
@@ -482,7 +495,7 @@ class ShellGuardFailureTest(unittest.TestCase):
         with mock.patch.dict(os.environ, environment):
             judgment = shell_guard.judge(INCLUDE_COMMAND, str(self.original), SESSION_ID)
             (self.original / ".gitattributes").write_text("README.md text\n", encoding="utf-8")
-            output = shell_guard.store_offers(judgment, SESSION_ID)
+            output = shell_guard.store_offers(judgment, SESSION_ID, lambda: True)
         self.assertEqual(judgment.output["hookSpecificOutput"]["permissionDecision"], ASK)
         self.assertEqual(output["hookSpecificOutput"]["permissionDecision"], DENY)
         self.assertIn("than the guard judged", output["hookSpecificOutput"]["permissionDecisionReason"])
@@ -496,7 +509,7 @@ class ShellGuardFailureTest(unittest.TestCase):
             mock.patch.object(shell_guard, "add_include_offer", side_effect=failure),
         ):
             judgment = shell_guard.judge(INCLUDE_COMMAND, str(self.original), SESSION_ID)
-            output = shell_guard.store_offers(judgment, SESSION_ID)
+            output = shell_guard.store_offers(judgment, SESSION_ID, lambda: True)
         self.assertEqual(output["hookSpecificOutput"]["permissionDecision"], DENY)
         self.assertIn("the record folder is full", output["hookSpecificOutput"]["permissionDecisionReason"])
 
