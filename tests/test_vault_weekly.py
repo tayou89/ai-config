@@ -34,10 +34,20 @@ control = Path(os.environ["FAKE_CONTROL"])
 mode = (control / "claude-mode").read_text().strip()
 (control / "claude-arguments.json").write_text(json.dumps(sys.argv[1:]))
 (control / "claude-pid").write_text(str(os.getpid()))
-if mode in ("commit", "commit-fail"):
+if mode.startswith("commit"):
     Path("weekly-note.md").write_text("점검\\n")
-    subprocess.run(["git", "add", "weekly-note.md"], check=True)
+    Path("tool_helper.py").write_text("VALUE = 1\\n")
+    subprocess.run(["git", "add", "weekly-note.md", "tool_helper.py"], check=True)
     subprocess.run(["git", "commit", "--quiet", "-m", "Weekly check"], check=True)
+    subprocess.run([sys.executable, "-c", "import tool_helper"], check=True)
+    (control / "pycache-prefix").write_text(os.environ.get("PYTHONPYCACHEPREFIX", ""))
+if mode == "commit-cache":
+    Path("__pycache__").mkdir()
+    Path("__pycache__/note.cpython-312.pyc").write_bytes(b"cache")
+elif mode == "commit-child":
+    (control / "child-pid").write_text(str(subprocess.Popen(["/bin/sleep", "30"]).pid))
+elif mode == "commit-detached":
+    subprocess.Popen(["/bin/sleep", "2"], start_new_session=True)
 elif mode == "dirty":
     Path("half.md").write_text("반쯤\\n")
 elif mode == "sleep":
@@ -53,6 +63,8 @@ control = Path(os.environ["FAKE_CONTROL"])
 sys.exit(int((control / "uv-exit").read_text()))
 """
 INSTRUCTIONS = "---\nname: second-brain-weekly\ndescription: test\n---\n\n이번 주 점검을 하세요.\n"
+CLEANUP_COMMANDS = ("env", "lsof", "ps")
+DIRECT_WORKFLOW = {"mode": "direct", "base": "main"}
 
 
 class VaultWeeklyTest(unittest.TestCase):
@@ -84,7 +96,10 @@ class VaultWeeklyTest(unittest.TestCase):
         self.addCleanup(directory.cleanup)
         for folder in (self._control, fake_bin, real_bin):
             folder.mkdir()
-        self._write_command(real_bin / "git", f'#!/bin/sh\nexec {shlex.quote(shutil.which("git") or "git")} "$@"\n')
+        for command in ("git", *CLEANUP_COMMANDS):
+            found = shlex.quote(shutil.which(command) or command)
+
+            self._write_command(real_bin / command, f'#!/bin/sh\nexec {found} "$@"\n')
         git_config.write_text("[init]\n\tdefaultBranch = main\n", encoding="utf-8")
         instructions.write_text(INSTRUCTIONS, encoding="utf-8")
         self._write_command(fake_bin / "claude", FAKE_CLAUDE)
@@ -102,14 +117,16 @@ class VaultWeeklyTest(unittest.TestCase):
             mock.patch.object(vault_weekly, "_BULLETIN_FILE", self._bulletin),
             mock.patch.object(vault_weekly, "_MERGE_RETRY_SECONDS", 0),
             mock.patch.object(vault_weekly, "_STOP_GRACE_SECONDS", 1),
+            mock.patch.object(vault_weekly, "_CLEANUP_RETRY_SECONDS", 0),
         ):
             patch.start()
             self.addCleanup(patch.stop)
         self._git(self._root, "init", "--quiet", "--bare", str(self._origin))
         self._git(self._root, "clone", "--quiet", str(self._origin), str(self._vault))
         (self._vault / "README.md").write_text("보관함\n", encoding="utf-8")
-        (self._vault / ".gitignore").write_text(".vault-lock/\n", encoding="utf-8")
-        self._git(self._vault, "add", "README.md", ".gitignore")
+        (self._vault / ".gitignore").write_text(".vault-lock/\n__pycache__/\n", encoding="utf-8")
+        (self._vault / ".agent-workflow.json").write_text(json.dumps(DIRECT_WORKFLOW), encoding="utf-8")
+        self._git(self._vault, "add", "README.md", ".gitignore", ".agent-workflow.json")
         self._git(self._vault, "commit", "--quiet", "-m", "Start")
         self._git(self._vault, "push", "--quiet", "origin", "main")
 
@@ -127,6 +144,59 @@ class VaultWeeklyTest(unittest.TestCase):
         self.assertFalse((self._vault / ".vault-lock").exists())
         self.assertFalse((self._state / "running.json").exists())
         self.assertFalse(self._results.exists())
+
+    def test_the_cleanup_tool_removes_the_worktree_and_keeps_a_restore_list(self) -> None:
+        self.assertEqual(self._run(), 0)
+        restore_lists = list((self._vault / ".git" / "branch-sweep").glob("*.txt"))
+
+        self.assertFalse(self._worktree.exists())
+        self.assertEqual(len(restore_lists), 1)
+        self.assertIn("local weekly-run ", restore_lists[0].read_text(encoding="utf-8"))
+
+    def test_the_check_writes_python_caches_outside_the_worktree(self) -> None:
+        """The fake check imports a module of the worktree, which without the prefix leaves an unmarked __pycache__."""
+        self.assertEqual(self._run(), 0)
+        prefix = (self._control / "pycache-prefix").read_text(encoding="utf-8")
+
+        self.assertEqual(prefix, str(self._state / "pycache"))
+        self.assertFalse(self._worktree.exists())
+        self.assertTrue(any((self._state / "pycache").rglob("tool_helper*.pyc")))
+
+    def test_a_program_left_in_claudes_group_is_ended_before_cleanup(self) -> None:
+        self._set_claude("commit-child")
+        self.addCleanup(self._stop_child)
+
+        self.assertEqual(self._run(), 0)
+        self.assertFalse(self._worktree.exists())
+
+    def test_a_refusal_keeps_the_notice_short_and_is_not_tried_again(self) -> None:
+        reasons = "".join(f"- reason {number} {'x' * 300}\n" for number in range(6))
+        refusal = subprocess.CompletedProcess([], vault_weekly._CLEANUP_NOT_READY, "", f"Not removed:\n{reasons}")
+
+        with mock.patch.object(vault_weekly, "_run_cleanup_tool", return_value=refusal) as tool:
+            notice = vault_weekly._remove_worktree()
+
+        self.assertEqual(tool.call_count, 1)
+        self.assertIn("reason 3", notice)
+        self.assertNotIn("reason 4", notice)
+        self.assertLess(len(notice), 1200)
+
+    def test_a_refusal_over_a_process_that_ends_soon_is_tried_again(self) -> None:
+        self._set_claude("commit-detached")
+
+        with mock.patch.object(vault_weekly, "_CLEANUP_RETRY_SECONDS", 4):
+            self.assertEqual(self._run(), 0)
+        self.assertFalse(self._worktree.exists())
+
+    def test_an_unmarked_cache_left_in_the_worktree_keeps_it_and_says_why(self) -> None:
+        self._set_claude("commit-cache")
+
+        self.assertEqual(self._run(), 1)
+        self.assertIn("Weekly check", self._git(self._origin, "log", "--format=%s", "main"))
+        self.assertTrue(self._worktree.is_dir())
+        self.assertNotEqual(self._git(self._vault, "branch", "--list", "weekly-run"), "")
+        self.assertIn("__pycache__", self._results.read_text(encoding="utf-8"))
+        self.assertIn("정리 도구", self._results.read_text(encoding="utf-8"))
 
     def test_rehearsal_uses_the_short_prompt_and_skips_the_end_entry(self) -> None:
         self._set_claude("none")
@@ -299,8 +369,14 @@ class VaultWeeklyTest(unittest.TestCase):
                 "GIT_SSH_COMMAND": "ssh -o BatchMode=yes",
                 "GIT_TERMINAL_PROMPT": "0",
                 "GCM_INTERACTIVE": "never",
+                "PYTHONPYCACHEPREFIX": str(self._state / "pycache"),
             },
         )
+
+    def _stop_child(self) -> None:
+        """A regression would leave the fake check's child running past the test."""
+        with contextlib.suppress(FileNotFoundError, ProcessLookupError, ValueError):
+            os.kill(int((self._control / "child-pid").read_text(encoding="utf-8")), signal.SIGKILL)
 
     def _send_stop_when_claude_starts(self) -> None:
         pid_file = self._control / "claude-pid"
