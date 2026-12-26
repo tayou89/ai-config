@@ -113,6 +113,7 @@ from command_reading import (
     read_gh_line,
 )
 from commit_arguments import CommitArguments, CommitArgumentsError, parse_commit_arguments
+from dialog_relay import DialogCheck
 from folder_owner import find_linked_worktree
 from hook_failure import (
     DECISION_KEY,
@@ -688,20 +689,28 @@ def main() -> int:
 
 
 def make_output(payload: dict[str, Any]) -> dict[str, Any] | None:
+    """The answer, an ask nobody would see turned down with its question (`dialog_relay`)."""
     command, cwd = read_tool_command(payload)
     session_id = payload.get(SESSION_KEY) or None
+    dialog = DialogCheck(payload)
 
-    return store_offers(judge(command, cwd, session_id), session_id) if command and session_id else decide(command, cwd)
+    if command and session_id:
+        output = store_offers(judge(command, cwd, session_id), session_id, dialog.is_shown)
+    else:
+        output = decide(command, cwd)
+    return dialog.relay_unseen_ask(output)
 
 
-def store_offers(judgment: Judgment, session_id: str) -> dict[str, Any] | None:
-    """Keep what each --include-unrecorded dialog shows once the answer is to ask, as the commit wrapper commits only
-    that; when it cannot be kept, refuse, since the wrapper would refuse the approved call anyway."""
+def store_offers(judgment: Judgment, session_id: str, is_shown: Callable[[], bool]) -> dict[str, Any] | None:
+    """Keep what each --include-unrecorded dialog shows once the answer is to ask and the dialog reaches someone, as
+    the commit wrapper commits only that; an ask nobody would see is turned down instead, so it keeps nothing. When it
+    cannot be kept, refuse, since the wrapper would refuse the approved call anyway. Codex shows no dialog, so there it
+    keeps nothing either."""
     output = judgment.output
     is_asking = output is not None and output[OUTPUT_KEY][DECISION_KEY] == Decision.ASK.value
 
     try:
-        for offer in judgment.offers if is_asking else []:
+        for offer in judgment.offers if is_asking and is_shown() else []:
             add_include_offer(session_id, offer.root, offer.paths, store_offer(offer))
     except SessionWritesError as error:
         return make_decision(Decision.DENY, [make_git_failure_reason("unrecorded lines").format(error=error)])
