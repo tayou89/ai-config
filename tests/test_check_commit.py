@@ -16,6 +16,7 @@ import re
 import shutil
 import signal
 import subprocess
+import sys
 import tempfile
 import threading
 import time
@@ -26,7 +27,9 @@ from unittest import mock
 from workflow_world import load_script
 
 REPOSITORY_ROOT = Path(__file__).resolve().parent.parent
-COPIED_FILES = ("scripts/check-commit.py", "scripts/secret_files.py", ".githooks/pre-commit")
+RUNNER = "scripts/check-commit.py"
+HOOK_FILE = ".githooks/pre-commit"
+COPIED_FILES = (RUNNER, "scripts/secret_files.py", HOOK_FILE)
 PRIVATE_INDEX_VARIABLE = "GIT_INDEX_FILE"
 GOOD_VALUE = "good\n"
 BAD_VALUE = "bad\n"
@@ -34,10 +37,28 @@ FAKE_GITHUB_TOKEN = "gh" + "p_" + "B" * 36
 PASSING_STAND_IN = "import sys\nsys.exit(0)\n"
 FAILING_STAND_IN = "import sys\nsys.exit(1)\n"
 STAND_IN_SCRIPTS = ("sync-shared-rules.py", "check-references.py", "check-rule-size.py", "check-codex-skills.py")
-RUNNER = "scripts/check-commit.py"
 PARALLEL_TESTS_OPTION = "--parallel-tests"
 SYNC_STAND_IN = "scripts/sync-shared-rules.py"
 SAMPLE_TEST_NAME = "test_value_in_the_copied_index"
+SYSTEM_PYTHON = "/usr/bin/python3"
+SYSTEM_PYTHON_LINE = f"python={SYSTEM_PYTHON}"
+HOOK_RUN_LINE = '"$python" "$copy/scripts/check-commit.py"'
+HOOK_COMMENT = "#"
+FALLBACK_NOTE = "is missing, so the check runs python3 from PATH"
+DECOY_FOLDER = "decoy-bin"
+DECOY_PYTHON = "#!/bin/sh\necho 'ran python3 from PATH instead of the system Python' >&2\nexit 99\n"
+EXECUTABLE_MODE = 0o755
+WORKFLOW_FILE = ".github/workflows/checks.yml"
+PRINT_VERSION_PROGRAM = "import sys; sys.stdout.write(sys.version)"
+VERSION_TEST_PATH = "tests/test_version.py"
+VERSION_TEST = """import sys
+import unittest
+
+
+class VersionTest(unittest.TestCase):
+    def test_runs_on_the_expected_python(self):
+        self.assertEqual(sys.version, {expected!r})
+"""
 SKIPPED_TESTS = "tests: not run"
 TESTS_CHECK_LINE = "    (TESTS_CHECK,"
 ADDED_CHECK_NAME = "a check only the edited runner lists"
@@ -184,7 +205,7 @@ class CheckCommitFixture:
         self.run_git("add", ".")
         self.run_git("commit", "-q", "-m", "Chore: seed")
 
-    def environment(self, index: Path | None = None) -> dict[str, str]:
+    def environment(self, index: Path | None = None, path_prefix: Path | None = None) -> dict[str, str]:
         environment = {name: value for name, value in os.environ.items() if not name.startswith("GIT_")}
         isolation = {
             "GIT_CONFIG_GLOBAL": str(self.git_config),
@@ -196,6 +217,8 @@ class CheckCommitFixture:
         environment.update(isolation)
         if index is not None:
             environment[PRIVATE_INDEX_VARIABLE] = str(index)
+        if path_prefix is not None:
+            environment["PATH"] = f"{path_prefix}{os.pathsep}{environment['PATH']}"
         return environment
 
     def run_git(
@@ -203,10 +226,11 @@ class CheckCommitFixture:
         *arguments: str,
         index: Path | None = None,
         check: bool = True,
+        path_prefix: Path | None = None,
     ) -> subprocess.CompletedProcess[str]:
         return subprocess.run(
             ["git", *arguments],
-            env=self.environment(index),
+            env=self.environment(index, path_prefix),
             cwd=self.repository,
             capture_output=True,
             text=True,
@@ -239,7 +263,22 @@ class CheckCommitFixture:
 
         return runner.replace(TESTS_CHECK_LINE, ADDED_CHECK_LINE + TESTS_CHECK_LINE, 1)
 
-    def commit_private_index(self, path: str, text: str) -> subprocess.CompletedProcess[str]:
+    def make_decoy_python(self) -> Path:
+        """A python3 that fails, first on PATH, so a hook that runs python3 from PATH fails wherever it runs."""
+        folder = self.root / DECOY_FOLDER
+        decoy = folder / "python3"
+
+        folder.mkdir()
+        decoy.write_text(DECOY_PYTHON)
+        decoy.chmod(EXECUTABLE_MODE)
+        return folder
+
+    def commit_private_index(
+        self,
+        path: str,
+        text: str,
+        path_prefix: Path | None = None,
+    ) -> subprocess.CompletedProcess[str]:
         blob = subprocess.run(
             ["git", "hash-object", "-w", "--stdin"],
             input=text,
@@ -252,7 +291,15 @@ class CheckCommitFixture:
 
         self.run_git("read-tree", "HEAD", index=self.private_index)
         self.run_git("update-index", "--add", "--cacheinfo", f"100644,{blob},{path}", index=self.private_index)
-        return self.run_git("commit", "-q", "-m", "Fix: change the value", index=self.private_index, check=False)
+        return self.run_git(
+            "commit",
+            "-q",
+            "-m",
+            "Fix: change the value",
+            index=self.private_index,
+            check=False,
+            path_prefix=path_prefix,
+        )
 
 
 class CheckCommitTest(unittest.TestCase):
@@ -368,6 +415,49 @@ class CheckCommitTest(unittest.TestCase):
         self.assertNotIn(FAKE_GITHUB_TOKEN, result.stderr)
         self.assertEqual(self.fixture.read_head(), base)
 
+    @unittest.skipUnless(os.path.isfile(SYSTEM_PYTHON) and os.access(SYSTEM_PYTHON, os.X_OK), "no system Python here")
+    def test_hook_runs_the_checks_on_the_system_python(self) -> None:
+        system_version = subprocess.run(
+            [SYSTEM_PYTHON, "-c", PRINT_VERSION_PROGRAM],
+            capture_output=True,
+            text=True,
+            check=True,
+        ).stdout
+        test_text = VERSION_TEST.format(expected=system_version)
+        result = self.fixture.commit_private_index(VERSION_TEST_PATH, test_text, self.fixture.make_decoy_python())
+
+        self.assertEqual(result.returncode, 0, result.stderr)
+
+    def test_hook_without_the_system_python_says_it_runs_python3_from_path(self) -> None:
+        hook = self.fixture.repository / HOOK_FILE
+        missing = self.fixture.root / "missing" / "python3"
+
+        hook.write_text(hook.read_text().replace(SYSTEM_PYTHON_LINE, f"python={missing}", 1))
+        result = self.fixture.commit_private_index("other.txt", "fine\n")
+
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn(f"{missing} {FALLBACK_NOTE}", result.stderr)
+
+
+def read_command_lines(text: str) -> list[str]:
+    stripped = (line.strip() for line in text.splitlines())
+
+    return [line for line in stripped if line and not line.startswith(HOOK_COMMENT)]
+
+
+class CommitPythonTest(unittest.TestCase):
+    """The commit hook and the pull-request check must run the same Python, or code one passes the other refuses."""
+
+    def test_hook_and_pull_request_check_name_one_python(self) -> None:
+        hook = read_command_lines((REPOSITORY_ROOT / HOOK_FILE).read_text())
+        workflow = read_command_lines((REPOSITORY_ROOT / WORKFLOW_FILE).read_text())
+        assignments = [line for line in hook if line.startswith("python=")]
+        workflow_runs = [line.split()[0] for line in workflow if RUNNER in line]
+
+        self.assertEqual(assignments[:1], [SYSTEM_PYTHON_LINE])
+        self.assertEqual([line for line in hook if RUNNER in line], [HOOK_RUN_LINE])
+        self.assertEqual(workflow_runs, [SYSTEM_PYTHON])
+
 
 class CheckAgainstTest(unittest.TestCase):
     """The --against form the GitHub Actions job runs on a checked-out pull request."""
@@ -384,7 +474,7 @@ class CheckAgainstTest(unittest.TestCase):
 
     def run_check(self, *options: str) -> subprocess.CompletedProcess[str]:
         return subprocess.run(
-            ["python3", "scripts/check-commit.py", "--against", self.base, *options],
+            [sys.executable, RUNNER, "--against", self.base, *options],
             env=self.fixture.environment(),
             cwd=self.fixture.repository,
             capture_output=True,

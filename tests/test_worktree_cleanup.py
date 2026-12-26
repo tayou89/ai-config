@@ -19,7 +19,8 @@ from typing import Any
 from unittest import mock
 
 from github_double import COMMITS_FIELD, LISTED_COMMIT_LIMIT
-from workflow_world import BASE, WorkflowWorld, load_script
+from test_pr_merge import SleepClock, merge_on_test_time
+from workflow_world import BASE, ENCODING, WorkflowWorld, load_script
 
 PULL_REQUEST_POLICY = {
     "mode": "pull-request",
@@ -28,8 +29,11 @@ PULL_REQUEST_POLICY = {
     "cleanupIgnored": ["node_modules"],
 }
 LOCAL_POLICY = {"mode": "local-integration", "base": BASE, "checkCommands": [[sys.executable, "-c", "pass"]]}
+DIRECT_POLICY = {"mode": "direct", "base": BASE}
+UNPUSHED_BASE_NOTE = f"origin's {BASE} does not hold"
 EXIT_DONE = 0
 EXIT_NOT_READY = 2
+EXIT_NO_POLICY = 3
 CACHE_FOLDER = ".tool_cache"
 CACHE_TAG = f"{CACHE_FOLDER}/CACHEDIR.TAG"
 CACHE_FOLDER_ENTRY = f"{CACHE_FOLDER}/"
@@ -91,6 +95,7 @@ GENERATED_EXCLUDES = f"{DEFAULT_EXCLUDES}.env\ndraft.txt.link\n"
 GENERATED_RECORD = "disposable-files.sha256"
 GENERATED_TEXT = "DATABASE_PORT=5433\nPROVIDER_KEY=\n"
 LINKED_GENERATED_FILE = "draft.txt.link"
+_FAST_IMPORT_COMMIT = "commit refs/heads/{branch}\ncommitter Test <test@example.com> now\ndata <<END\nFeat: add step {step}\nEND\n"
 
 
 def _read_restore_list(result: subprocess.CompletedProcess[str]) -> Path:
@@ -165,10 +170,17 @@ class PullRequestCleanupTest(unittest.TestCase):
         self.world = self.cleanup_world.world
         self.addCleanup(self.world.close)
 
-    def merge(self, worktree: Path) -> None:
-        result = self.world.run_script("pr-merge", [], worktree)
+    def merge(self, worktree: Path, *arguments: str) -> None:
+        """pr-merge runs in this process with its gh calls answered here too, as the merge tool's own tests run it,
+        which halves a merge's time; the folder it changes to is left again at once, so this process never works in a
+        worktree the cleanup judges."""
+        folder = os.getcwd()
 
-        self.assertEqual(result.returncode, 0, result.stderr)
+        try:
+            result = merge_on_test_time(self, self.world, worktree, SleepClock(), *arguments)
+        finally:
+            os.chdir(folder)
+        self.assertEqual(result.returncode, EXIT_DONE, result.stderr)
 
     def test_squash_merged_branch_is_removed_on_the_pull_request_record_not_on_ancestry(self) -> None:
         worktree, tip = self.cleanup_world.make_task(1, "task-a")
@@ -532,21 +544,37 @@ class PullRequestCleanupTest(unittest.TestCase):
 
         self.world.push_base_commit("other.txt", "other\n")
         self.world.git(self.world.root, "clone", "-q", str(self.world.remote), str(other_computer))
-        merged = self.world.run_script("pr-merge", ["1", *MERGE_WAIT], other_computer)
-
-        self.assertEqual(merged.returncode, EXIT_DONE, merged.stderr)
+        self.merge(other_computer, "1", *MERGE_WAIT)
         self.world.git(self.world.original, "fetch", "-q", "origin", BASE)
         return str(self.world.load_state()["pulls"]["1"]["mergedHead"])
 
     def _make_long_task(self) -> tuple[Path, str]:
         worktree = self.world.add_worktree("task-a")
 
-        for step in range(LISTED_COMMIT_LIMIT):
-            self.world.git(worktree, "commit", "-q", "--allow-empty", "-m", f"Feat: add step {step}")
+        self._add_empty_commits(worktree, "task-a", LISTED_COMMIT_LIMIT)
         tip = self.world.commit_file(worktree, "task-a.txt", "work\n", "Feat: add task-a")
 
         self.world.open_pull_request(1, "task-a", worktree)
         return worktree, tip
+
+    def _add_empty_commits(self, worktree: Path, branch: str, count: int) -> None:
+        """One git fast-import run instead of a commit process each: the first names the branch's tip as its parent,
+        and every later one follows the commit before it, keeping the tree, so the worktree's files stay as they are."""
+        parent = self.world.git(worktree, "rev-parse", "HEAD")
+        commits = [_FAST_IMPORT_COMMIT.format(branch=branch, step=step) for step in range(count)]
+        stream = commits[0] + f"from {parent}\n" + "".join(commits[1:])
+        result = subprocess.run(
+            ["git", "-C", str(worktree), "fast-import", "--quiet", "--date-format=now"],
+            input=stream,
+            env=self.world.environment,
+            capture_output=True,
+            text=True,
+            encoding=ENCODING,
+            check=False,
+        )
+
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(self.world.git(worktree, "status", "--porcelain"), "")
 
     def _list_merged_commits(self) -> list[str]:
         listing = subprocess.run(
@@ -630,6 +658,127 @@ class LocalIntegrationCleanupTest(unittest.TestCase):
         self.assertEqual(result.returncode, EXIT_NOT_READY)
         self.assertIn("is not in main", result.stderr)
         self.assertTrue(worktree.exists())
+
+    def test_a_pushed_branch_stays_on_origin_until_the_base_is_pushed(self) -> None:
+        worktree, tip = self.cleanup_world.make_task(0, "task-a")
+        self.world.git(worktree, "push", "-q", "origin", "task-a")
+        integrated = self.world.run_script("local-integrate", [], worktree)
+        result = self.cleanup_world.cleanup(worktree)
+        restore = _read_restore_list(result).read_text(encoding="utf-8")
+
+        self.assertEqual(integrated.returncode, EXIT_DONE, integrated.stderr)
+        self.assertEqual(result.returncode, EXIT_DONE, result.stderr)
+        self.assertFalse(worktree.exists())
+        self.assertIn(UNPUSHED_BASE_NOTE, result.stdout)
+        self.assertEqual(self.world.git(self.world.remote, "rev-parse", "refs/heads/task-a"), tip)
+        self.assertNotIn("remote task-a", restore)
+        self.assertIn(f"# Kept task-a on origin: {UNPUSHED_BASE_NOTE}", restore)
+
+
+class DirectCleanupTest(unittest.TestCase):
+    """A repository that commits straight to the base in its original checkout, where a tool such as the weekly vault
+    runner makes a worktree of its own and brings its commits in."""
+
+    def setUp(self) -> None:
+        self.cleanup_world = CleanupWorld(DIRECT_POLICY)
+        self.world = self.cleanup_world.world
+        self.addCleanup(self.world.close)
+
+    def test_a_branch_in_the_original_checkouts_base_is_removed(self) -> None:
+        worktree, _ = self.cleanup_world.make_task(0, "task-a")
+        self._bring_in("task-a")
+        check = self.cleanup_world.cleanup(worktree, CHECK_OPTION)
+        result = self.cleanup_world.cleanup(worktree)
+
+        self.assertEqual(check.returncode, EXIT_DONE, check.stderr)
+        self.assertEqual(result.returncode, EXIT_DONE, result.stderr)
+        self.assertFalse(worktree.exists())
+        self.assertFalse(self.cleanup_world.has_branch("task-a"))
+        self.assertIn("task-a is not on origin.", result.stdout)
+
+    def test_a_branch_not_in_the_base_is_kept(self) -> None:
+        worktree, _ = self.cleanup_world.make_task(0, "task-a")
+        result = self.cleanup_world.cleanup(worktree)
+
+        self.assertEqual(result.returncode, EXIT_NOT_READY)
+        self.assertIn(f"is not in {BASE}", result.stderr)
+        self.assertTrue(worktree.exists())
+        self.assertTrue(self.cleanup_world.has_branch("task-a"))
+
+    def test_a_commit_after_bringing_in_keeps_the_worktree(self) -> None:
+        worktree, _ = self.cleanup_world.make_task(0, "task-a")
+        self._bring_in("task-a")
+        self.world.commit_file(worktree, "later.txt", "later\n", "Feat: add a later change")
+        result = self.cleanup_world.cleanup(worktree)
+
+        self.assertEqual(result.returncode, EXIT_NOT_READY)
+        self.assertTrue(worktree.exists())
+
+    def test_unsaved_and_unlisted_ignored_files_keep_the_worktree(self) -> None:
+        worktree, _ = self.cleanup_world.make_task(0, "task-a")
+        self._bring_in("task-a")
+
+        for name, words in (("draft.txt", "untracked"), ("secret.local", "cleanupIgnored")):
+            with self.subTest(name):
+                self.world.write(worktree, name, "keep me\n")
+                result = self.cleanup_world.cleanup(worktree)
+                (worktree / name).unlink()
+
+                self.assertEqual(result.returncode, EXIT_NOT_READY)
+                self.assertIn(words, result.stderr)
+                self.assertTrue(worktree.exists())
+
+    def test_a_pushed_branch_stays_on_origin_until_the_base_is_pushed(self) -> None:
+        worktree, tip = self.cleanup_world.make_task(0, "task-a")
+        self.world.git(worktree, "push", "-q", "origin", "task-a")
+        self._bring_in("task-a")
+        result = self.cleanup_world.cleanup(worktree)
+
+        self.assertEqual(result.returncode, EXIT_DONE, result.stderr)
+        self.assertIn(UNPUSHED_BASE_NOTE, result.stdout)
+        self.assertEqual(self.world.git(self.world.remote, "rev-parse", "refs/heads/task-a"), tip)
+
+    def test_a_pushed_branch_goes_once_origins_base_holds_it(self) -> None:
+        worktree, tip = self.cleanup_world.make_task(0, "task-a")
+        self.world.git(worktree, "push", "-q", "origin", "task-a")
+        self._bring_in("task-a")
+        self.world.git(self.world.original, "push", "-q", "origin", BASE)
+        result = self.cleanup_world.cleanup(worktree)
+        restore = _read_restore_list(result).read_text(encoding="utf-8")
+
+        self.assertEqual(result.returncode, EXIT_DONE, result.stderr)
+        self.assertFalse(self.cleanup_world.has_remote_branch("task-a"))
+        self.assertIn(f"remote task-a {tip} worktree", restore)
+
+    def test_a_base_origin_moved_past_this_computer_keeps_the_remote_branch(self) -> None:
+        """Origin's base holds the tip, but this computer has not fetched it, so nothing here can show that."""
+        worktree, tip = self.cleanup_world.make_task(0, "task-a")
+        self.world.git(worktree, "push", "-q", "origin", "task-a")
+        self._bring_in("task-a")
+        self.world.git(self.world.original, "push", "-q", "origin", BASE)
+        self.world.push_base_commit("other.txt", "other\n")
+        self.world.git(self.world.original, "update-ref", "-d", f"refs/remotes/origin/{BASE}")
+        result = self.cleanup_world.cleanup(worktree)
+
+        self.assertEqual(result.returncode, EXIT_DONE, result.stderr)
+        self.assertIn(UNPUSHED_BASE_NOTE, result.stdout)
+        self.assertEqual(self.world.git(self.world.remote, "rev-parse", "refs/heads/task-a"), tip)
+
+    def test_a_branch_checked_out_with_a_wider_list_stops_the_cleanup(self) -> None:
+        """The original checkout is writable here, so a branch there that lets more files go must not decide."""
+        worktree, _ = self.cleanup_world.make_task(0, "task-a")
+        self._bring_in("task-a")
+        self.world.git(self.world.original, "switch", "-q", "-c", "wider")
+        wider = {**DIRECT_POLICY, "cleanupIgnored": ["draft.txt"]}
+        self.world.commit_file(self.world.original, ".agent-workflow.json", json.dumps(wider), "Chore: let drafts go")
+        result = self.cleanup_world.cleanup(worktree)
+
+        self.assertEqual(result.returncode, EXIT_NO_POLICY, result.stderr)
+        self.assertIn("is not the one its base branch", result.stderr)
+        self.assertTrue(worktree.exists())
+
+    def _bring_in(self, branch: str) -> None:
+        self.world.git(self.world.original, "merge", "-q", "--ff-only", branch)
 
 
 class RegenerableMatchingTest(unittest.TestCase):
