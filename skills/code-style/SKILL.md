@@ -38,9 +38,7 @@ All types, interfaces, constants, enums are defined and exported by the **provid
 
 When two or more clients perform the same multi-line guard/narrow/query pattern against the same owner's internal state (current task, config, flag; e.g. `owner.getCurrent()` → `if (!== undefined && !== SENTINEL && .flag)` → invoke), the boilerplate belongs on the owner as a typed API, not as a shared helper outside the owner. Examples are in the reference file "Boilerplate Belongs on the Owner".
 
-Rule of thumb: client code accessing owner internals with guards is a signal the owner is missing an API. Add the API on the owner.
-
-**General API + specialized helper coexist on the owner**: When the owner already exposes a general API (`listenX`, `on`, `emit`) and clients wrap it with the same guard/check boilerplate, add a specialized helper on the owner that takes only the action-specific callback. The general API stays for arbitrary handlers; the specialized helper takes one line at the call site. Threshold: ~5+ lines of repeating boilerplate across 2+ clients warrants the specialized helper; less than that, direct use of the general API is fine.
+Rule of thumb: client code accessing owner internals with guards is a signal the owner is missing an API. Add the API on the owner. When the owner already exposes a general API (`listenX`, `on`, `emit`) that clients wrap with the same boilerplate, read the reference file "Boilerplate Belongs on the Owner" for the specialized helper beside it and its threshold.
 
 ## Resource Cleanup in Owner, Not Caller
 
@@ -130,18 +128,7 @@ Use concrete verbs that describe the specific action (add/remove, mark/unmark, r
 
 ## Avoid Filler Prepositions in Identifier Names
 
-Avoid filler prepositions (`of`, `in`, `at`, `on`) in identifier names when they don't disambiguate. Use compound-noun form.
-
-- `getNameOfPerson` → `getPersonName`
-- `enableRetryOfUpload` → `enableUploadRetry`
-- `listOfItems` → `items` or `itemList`
-
-Keep meaningful prepositions (`to`, `from`, `by`, `with`) that express direction or relationship:
-
-- `convertToString` (direction) ✓
-- `parseFromJson` (origin) ✓
-- `getOrderByCustomerId` (relation) ✓
-- `mergeWithDefault` (combine) ✓
+Avoid filler prepositions (`of`, `in`, `at`, `on`) in identifier names when they don't disambiguate. Use compound-noun form, and keep meaningful prepositions (`to`, `from`, `by`, `with`) that express direction or relationship. Examples are in the reference file "Avoid Filler Prepositions in Identifier Names".
 
 ## Name by Purpose, Not Input Shape
 

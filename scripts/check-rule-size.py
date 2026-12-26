@@ -42,9 +42,7 @@ always-loaded files in bytes (user decision, 2026-11-12):
   check and the pull-request check measure the same total.
 - Each skill file, Claude's and Codex's copies, stays within
   SKILL_CHARACTER_LIMIT characters, about what Claude Code restores of a skill
-  after a compaction (rule-writing "Size"). A file already over it is held
-  at its SKILL_CEILINGS entry until it is split: growth fails, and so does a
-  shrink until the ceiling is lowered to it, as with the record above.
+  after a compaction (rule-writing "Size").
 
 Exit codes:
     0  every total is within its budget and matches its record, or --record wrote it
@@ -80,16 +78,6 @@ CLAUDE_PROJECTS_DIRECTORY = "projects"
 SESSION_WINDOW_SECONDS = 30 * 24 * 60 * 60
 PROJECT_WARNING_BYTES = CODEX_DEFAULT_LIMIT_BYTES
 SKILL_CHARACTER_LIMIT = 20_000
-# Skill files over the limit when the check began (2026-12-17), each held at its size until it is split.
-SKILL_CEILINGS = {
-    "skills/emil-design-eng/SKILL.md": 27_415,
-    "skills/apple-design/SKILL.md": 22_880,
-    "skills/code-plan/SKILL.md": 21_548,
-    "codex/skills/emil-design-eng/SKILL.md": 27_415,
-    "codex/skills/code-style/SKILL.md": 24_911,
-    "codex/skills/code-plan/SKILL.md": 23_365,
-    "codex/skills/apple-design/SKILL.md": 22_880,
-}
 _SKILL_FILE_PATTERNS = ("skills/*/SKILL.md", "codex/skills/*/SKILL.md")
 _ROOT = Path(__file__).resolve().parent.parent
 _CLAUDE_INSTRUCTION_NAME = "CLAUDE.md"
@@ -132,12 +120,6 @@ _CLAUDE_PROJECT_FAILURE = "Claude project rules of this repository are {total:,}
 _CLAUDE_CHAIN_WARNING = "Claude project instructions in {root} are {total:,} bytes, over {warning:,} bytes: every session opened in that folder reads them all"
 _CLAUDE_CHAIN_FAILURE = "Claude project instructions in {root} are {total:,} bytes, over {failure:,} bytes: every session opened in that folder reads them all; shrink that project's rules in its own session"
 _SKILL_OVER_LIMIT = "{path} is {size:,} characters, over the {limit:,}-character limit, past which a compaction restores only its first part: move long examples and rarely needed procedures into a reference file"
-_SKILL_GROWTH = (
-    "{path} grew to {size:,} characters, over its ceiling of {ceiling:,} in SKILL_CEILINGS: remove or move text"
-)
-_SKILL_SHRINK = "{path} shrank to {size:,} characters, under its ceiling of {ceiling:,}: lower its SKILL_CEILINGS entry to {size:,} in scripts/check-rule-size.py"
-_SKILL_WITHIN = "{path} is {size:,} characters, within the {limit:,}-character limit: remove its SKILL_CEILINGS entry"
-_SKILL_MISSING = "{path} has a SKILL_CEILINGS entry but no file: remove the entry"
 _CODEX_WARNING = (
     "Codex project instructions in {root} are {total:,} bytes, over the {warning:,}-byte default"
     " project_doc_max_bytes: a computer without the raised limit cuts their end"
@@ -661,25 +643,11 @@ def _measure_skill_files() -> dict[str, int]:
 
 
 def _find_skill_failures(skills: dict[str, int]) -> list[str]:
-    missing = [_SKILL_MISSING.format(path=path) for path in SKILL_CEILINGS if path not in skills]
-
-    return [failure for path, size in skills.items() for failure in _compare_skill_size(path, size)] + missing
-
-
-def _compare_skill_size(path: str, size: int) -> list[str]:
-    ceiling = SKILL_CEILINGS.get(path)
-    values = {"path": path, "size": size, "ceiling": ceiling, "limit": SKILL_CHARACTER_LIMIT}
-
-    if ceiling is None:
-        return [_SKILL_OVER_LIMIT.format(**values)] if size > SKILL_CHARACTER_LIMIT else []
-    elif size <= SKILL_CHARACTER_LIMIT:
-        return [_SKILL_WITHIN.format(**values)]
-    elif size > ceiling:
-        return [_SKILL_GROWTH.format(**values)]
-    elif size < ceiling:
-        return [_SKILL_SHRINK.format(**values)]
-    else:
-        return []
+    return [
+        _SKILL_OVER_LIMIT.format(path=path, size=size, limit=SKILL_CHARACTER_LIMIT)
+        for path, size in skills.items()
+        if size > SKILL_CHARACTER_LIMIT
+    ]
 
 
 def _find_codex_folders() -> set[Path]:
