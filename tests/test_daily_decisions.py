@@ -42,6 +42,24 @@ LEAD = "lead"
 LINE = "line"
 STATUS = "status"
 NEW_DECISION = "## 먼저 정한 것\n\n- **새 결정**: 오늘\n"
+REPOSITORY_NAME = "owner/name"
+PULL_REQUESTS_SOURCE = f"pull requests {REPOSITORY_NAME}"
+PULL_REQUEST_ADDRESS = f"https://github.com/{REPOSITORY_NAME}/pull/"
+GH_STAND_IN = """import os
+import sys
+from pathlib import Path
+
+Path(os.environ["GH_STAND_IN_CALLS"]).write_text(" ".join(sys.argv[1:]), encoding="utf-8")
+answer = Path(os.environ["GH_STAND_IN_ANSWER"])
+if os.environ.get("GH_STAND_IN_FAIL") == sys.argv[sys.argv.index("--repo") + 1]:
+    sys.stderr.write("could not reach this repository")
+    sys.exit(1)
+elif answer.exists():
+    sys.stdout.write(answer.read_text(encoding="utf-8"))
+else:
+    sys.stderr.write("could not reach GitHub")
+    sys.exit(1)
+"""
 
 
 def load_module() -> ModuleType:
@@ -63,6 +81,7 @@ class DailyDecisionsCase(unittest.TestCase):
         self.notes = self.root / "notes"
         self.config = self.root / "config"
         self.state = self.config / "daily-decisions"
+        self.extra_environment: dict[str, str] = {}
         (self.notes / "daily-decisions").mkdir(parents=True)
 
     def tearDown(self) -> None:
@@ -88,7 +107,7 @@ class DailyDecisionsCase(unittest.TestCase):
             "--state-dir",
             str(state or self.state),
         ]
-        environment = {**os.environ, "CLAUDE_CONFIG_DIR": str(self.config)}
+        environment = {**os.environ, "CLAUDE_CONFIG_DIR": str(self.config), **self.extra_environment}
 
         return subprocess.run(command, capture_output=True, text=True, encoding=ENCODING, check=False, env=environment)
 
@@ -602,6 +621,284 @@ class MorningMailTest(DailyDecisionsCase):
         self.assertEqual(self.run_in_process("mail", "report", *arguments), EXIT_SUCCESS)
         self.assertIn("- 새 결정", app.requests[-1]["body"])
         self.assertEqual(self.pending()["recent_mails"][-1]["kind"], "report")
+
+
+class RepositorySourcesTest(DailyDecisionsCase):
+    """Code plans and pull request bodies of the repositories the report folder lists, with gh answered by a stand-in
+    that prints a test's pull requests, or fails when the test gives none, and keeps the words it was called with."""
+
+    def setUp(self) -> None:
+        super().setUp()
+        self.repository = self.root.resolve() / "repository"
+        self.plans = self.repository / "claude-plans"
+        self.answer = self.root / "gh-answer.json"
+        self.calls = self.root / "gh-calls.txt"
+        programs = self.root / "bin"
+        gh = programs / "gh"
+
+        self.plans.mkdir(parents=True)
+        programs.mkdir()
+        gh.write_text(f"#!{sys.executable}\n{GH_STAND_IN}", encoding=ENCODING)
+        gh.chmod(0o755)
+        self.extra_environment = {
+            "PATH": f"{programs}{os.pathsep}{os.environ.get('PATH', '')}",
+            "GH_STAND_IN_ANSWER": str(self.answer),
+            "GH_STAND_IN_CALLS": str(self.calls),
+        }
+        self.list_repositories({"project": "t", "path": str(self.repository), "github": REPOSITORY_NAME})
+
+    def list_repositories(self, *entries: dict[str, Any]) -> None:
+        self.write("daily-decisions/repositories.json", json.dumps({"repositories": list(entries)}))
+
+    def write_plan(self, name: str, text: str, age_seconds: float = 0) -> Path:
+        path = self.plans / name
+        moment = time.time() - age_seconds
+
+        path.write_text(text, encoding=ENCODING)
+        os.utime(path, (moment, moment))
+        return path
+
+    def answer_pulls(self, *pulls: tuple[int, str, str]) -> None:
+        """Each pull request as its number, the day it was last updated, and its body."""
+        records = [
+            {
+                "number": number,
+                "title": f"Pull request {number}",
+                "body": body,
+                "url": f"{PULL_REQUEST_ADDRESS}{number}",
+                "updatedAt": f"{day}T12:00:00Z",
+            }
+            for number, day, body in pulls
+        ]
+
+        self.answer.write_text(json.dumps(records), encoding=ENCODING)
+
+    def test_plan_decisions_are_listed_with_their_path_project_and_source(self) -> None:
+        path = self.write_plan("plan-x.md", NEW_DECISION)
+
+        self.answer_pulls()
+        listing = self.pending()
+        item = listing[ITEMS][0]
+
+        self.assertEqual([item[LEAD] for item in listing[ITEMS]], ["새 결정"])
+        self.assertEqual((item["path"], item["project"]), (str(path), "t"))
+        self.assertEqual(item["source"], f"plans {self.repository}")
+        self.assertEqual(
+            listing["repositories"],
+            [{"project": "t", "path": str(self.repository), "plan_files": 1, "pull_requests": 0}],
+        )
+
+    def test_pull_request_decisions_carry_the_web_address_and_title(self) -> None:
+        body = "할 일 없음.\n\n<details>\n\n**먼저 정한 것(에이전트 결정):** 지도 먼저. 다른 안: 나중.\n\n</details>\n"
+        since = (TODAY - datetime.timedelta(days=30)).isoformat()
+
+        self.answer_pulls((7, TODAY_TEXT, body))
+        item = self.pending()[ITEMS][0]
+
+        self.assertEqual(item["path"], PULL_REQUEST_ADDRESS + "7")
+        self.assertEqual((item["title"], item[LINE], item[KIND]), ("Pull request 7", 5, "decided-first"))
+        self.assertIn("지도 먼저", item[LEAD])
+        self.assertIn(f"updated:>={since}", self.calls.read_text(encoding=ENCODING).split())
+
+    def test_a_first_read_counts_earlier_history_as_reported_and_lists_later_changes(self) -> None:
+        old_plan = "## 먼저 정한 것\n\n- **옛 계획 결정**: 오래됨\n"
+
+        self.write_plan("plan-old.md", old_plan, OLD_SECONDS)
+        self.answer_pulls(
+            (1, OLD_DATE_TEXT, "**먼저 정한 것:** 옛 풀 요청 결정"),
+            (2, TODAY_TEXT, "**먼저 정한 것:** 오늘 풀 요청 결정"),
+        )
+        self.assertEqual(self.leads(self.report("run-1")), ["오늘 풀 요청 결정"])
+        record = json.loads((self.state / "reported.json").read_text(encoding=ENCODING))
+
+        self.assertEqual(sorted(record["sources"]), ["plans " + str(self.repository), PULL_REQUESTS_SOURCE])
+        self.write_plan("plan-old.md", old_plan + "- **새로 더한 결정**: 오늘\n")
+        self.assertEqual(self.leads(self.pending()), ["새로 더한 결정"])
+
+    def test_a_failed_read_is_unreadable_and_its_history_waits_for_a_full_read(self) -> None:
+        self.write("p/new.md", NEW_DECISION)
+        listing = self.report("run-1")
+        record = json.loads((self.state / "reported.json").read_text(encoding=ENCODING))
+
+        self.assertIn(PULL_REQUESTS_SOURCE + ": gh exited 1", listing["unreadable_files"])
+        self.assertIsNone(listing["repositories"][0]["pull_requests"])
+        self.assertEqual(list(record["sources"]), ["plans " + str(self.repository)])
+        self.answer_pulls((1, OLD_DATE_TEXT, "**먼저 정한 것:** 옛 풀 요청 결정"))
+        self.assertEqual(self.pending()[ITEMS], [])
+
+    def test_no_list_reads_no_repository_and_a_broken_list_is_unreadable(self) -> None:
+        (self.notes / "daily-decisions" / "repositories.json").unlink()
+        listing = self.pending()
+
+        self.assertEqual((listing["repositories"], listing["unreadable_files"]), ([], []))
+        self.write("daily-decisions/repositories.json", "{")
+        self.assertIn("repositories.json", " ".join(self.pending()["unreadable_files"]))
+        self.list_repositories({"project": "t", "path": str(self.repository)})
+        self.assertIsNone(self.pending()["repositories"][0]["pull_requests"])
+        self.assertFalse(self.calls.exists())
+
+    def test_show_prints_a_listed_pull_requests_whole_body(self) -> None:
+        body = "**먼저 정한 것:** 고른 길\n\n### 되돌리기\n이 PR을 되돌리면 됩니다.\n"
+        url = PULL_REQUEST_ADDRESS + "3"
+
+        self.answer_pulls((3, TODAY_TEXT, body), (4, OLD_DATE_TEXT, "먼저 정한 것 없음"))
+        summary = json.loads(self.run_tool("pending", "--save", self.run_file("run-1")).stdout)
+        shown = self.run_show("run-1", "--pull-request", url)
+
+        self.assertNotIn("pull_request_bodies", summary)
+        self.assertEqual(shown, {"url": url, "title": "Pull request 3", "body": body})
+        self.assertEqual(
+            list(json.loads(Path(self.run_file("run-1")).read_text(encoding=ENCODING))["pull_request_bodies"]), [url]
+        )
+
+    def test_the_check_writes_a_first_read_into_an_existing_record(self) -> None:
+        """A decision written after one morning's check must not be taken for history the next morning (review,
+        2026-12-27), so the check keeps the day it first read a source in full, with that source's history."""
+        self.answer_pulls()
+        self.write("p/new.md", NEW_DECISION)
+        self.report("run-1")
+        record_path = self.state / "reported.json"
+        record = json.loads(record_path.read_text(encoding=ENCODING))
+
+        record.pop("sources")
+        record_path.write_text(json.dumps(record), encoding=ENCODING)
+        self.write_plan("plan-old.md", "## 먼저 정한 것\n\n- **옛 계획 결정**: 오래됨\n", OLD_SECONDS)
+        self.answer_pulls((1, OLD_DATE_TEXT, "**먼저 정한 것:** 옛 풀 요청 결정"))
+        self.assertEqual(self.run_tool("exists").returncode, EXIT_NOTHING)
+        record = json.loads(record_path.read_text(encoding=ENCODING))
+
+        self.assertEqual(
+            record["sources"],
+            {f"plans {self.repository}": TODAY_TEXT, PULL_REQUESTS_SOURCE: TODAY_TEXT},
+        )
+        self.assertIn(PULL_REQUEST_ADDRESS + "1", " ".join(record["items"]))
+
+    def test_the_check_makes_no_record(self) -> None:
+        self.answer_pulls()
+        self.run_tool("exists")
+        self.assertFalse((self.state / "reported.json").exists())
+
+    def test_baseline_keeps_its_floor_for_repository_sources(self) -> None:
+        floor = (TODAY - datetime.timedelta(days=5)).isoformat()
+
+        self.answer_pulls()
+        self.write_plan("plan-old.md", "## 먼저 정한 것\n\n- **열흘 전 결정**: 옛날\n", OLD_SECONDS)
+        self.write_plan("plan-mid.md", "## 먼저 정한 것\n\n- **사흘 전 결정**: 늦은 예약\n", 3 * 24 * 60 * 60)
+        self.assertEqual(self.run_tool("baseline", "--floor", floor).returncode, EXIT_SUCCESS)
+        self.assertEqual(self.leads(self.pending()), ["사흘 전 결정"])
+
+    def test_a_missing_repository_folder_is_unreadable_and_not_taken_for_history(self) -> None:
+        missing = self.root.resolve() / "not-cloned"
+
+        self.answer_pulls()
+        self.list_repositories({"project": "t", "path": str(missing), "github": REPOSITORY_NAME})
+        self.write("p/new.md", NEW_DECISION)
+        listing = self.report("run-1")
+        record = json.loads((self.state / "reported.json").read_text(encoding=ENCODING))
+
+        self.assertIn(f"plans {missing}: FileNotFoundError", listing["unreadable_files"])
+        self.assertEqual(list(record["sources"]), [PULL_REQUESTS_SOURCE])
+
+    def test_fold_tags_neither_join_nor_stand_as_decisions(self) -> None:
+        """A body saved on GitHub's web page ends its lines with CR LF, and a fold may be open or name the marker in
+        its title, whose words still reach the run (review, 2026-12-27)."""
+        lines = [
+            "<details open>",
+            "<summary>개발 기록 (먼저 정한 것)</summary>",
+            "",
+            "**먼저 정한 것:**",
+            "",
+            "- **고른 길**: 까닭",
+            "</DETAILS>",
+        ]
+
+        self.answer_pulls((5, TODAY_TEXT, "\r\n".join(lines) + "\r\n"))
+        items = self.pending()[ITEMS]
+
+        self.assertEqual(
+            [(item[KIND], item[LINE], item["excerpt"]) for item in items],
+            [("mention", 2, "개발 기록 (먼저 정한 것)"), ("decided-first", 6, "**고른 길**: 까닭")],
+        )
+
+    def test_a_plan_source_read_in_part_lists_none_of_its_items(self) -> None:
+        """A first reading that fails on one file must neither flood the readable files' history nor count it."""
+        unreadable = self.write_plan("plan-locked.md", NEW_DECISION)
+
+        self.answer_pulls()
+        self.write_plan("plan-old.md", "## 먼저 정한 것\n\n- **옛 계획 결정**: 오래됨\n", OLD_SECONDS)
+        self.write_plan("plan-new.md", NEW_DECISION)
+        unreadable.chmod(0)
+
+        try:
+            listing = self.report("run-1")
+        finally:
+            unreadable.chmod(0o644)
+        record = json.loads((self.state / "reported.json").read_text(encoding=ENCODING))
+
+        self.assertEqual(listing[ITEMS], [])
+        self.assertEqual(listing["repositories"][0]["plan_files"], None)
+        self.assertEqual(list(record["sources"]), [PULL_REQUESTS_SOURCE])
+
+    def test_a_plans_folder_that_cannot_be_listed_is_unreadable(self) -> None:
+        locked = self.plans / "locked"
+
+        self.answer_pulls()
+        locked.mkdir()
+        locked.chmod(0)
+
+        try:
+            listing = self.pending()
+        finally:
+            locked.chmod(0o755)
+
+        self.assertIn(f"plans {self.repository}: PermissionError", listing["unreadable_files"])
+        self.assertEqual(listing["repositories"][0]["plan_files"], None)
+
+    def test_a_pull_request_with_an_unreadable_update_time_fails_its_listing_only(self) -> None:
+        self.answer_pulls((3, "not a day", "**먼저 정한 것:** 결정"))
+        self.write_plan("plan-x.md", NEW_DECISION)
+        listing = self.pending()
+
+        self.assertIn(PULL_REQUESTS_SOURCE + ": gh printed no pull request list", listing["unreadable_files"])
+        self.assertEqual(self.leads(listing), ["새 결정"])
+
+    def test_a_repository_listed_twice_makes_the_list_unreadable(self) -> None:
+        entry = {"project": "t", "path": str(self.repository), "github": REPOSITORY_NAME}
+
+        self.list_repositories(entry, {**entry, "github": "Owner/Name"})
+        listing = self.pending()
+
+        self.assertEqual(listing["repositories"], [])
+        self.assertIn("ValueError", " ".join(listing["unreadable_files"]))
+
+    def test_one_failing_repository_leaves_the_others_read(self) -> None:
+        other = self.root.resolve() / "other"
+
+        (other / "claude-plans").mkdir(parents=True)
+        self.answer_pulls((4, TODAY_TEXT, "**먼저 정한 것:** 다른 저장소 결정"))
+        self.list_repositories(
+            {"project": "t", "path": str(self.repository), "github": REPOSITORY_NAME},
+            {"project": "o", "path": str(other), "github": "owner/other"},
+        )
+        self.extra_environment["GH_STAND_IN_FAIL"] = REPOSITORY_NAME
+        listing = self.pending()
+
+        self.assertEqual(listing["unreadable_files"], [PULL_REQUESTS_SOURCE + ": gh exited 1"])
+        self.assertEqual([item["project"] for item in listing[ITEMS]], ["o"])
+
+    def test_the_same_failure_opens_one_run_not_one_every_check(self) -> None:
+        self.assertEqual(self.run_tool("exists").returncode, EXIT_SUCCESS)
+        self.assertEqual(self.run_tool("exists").returncode, EXIT_NOTHING)
+
+    def test_superseded_plan_versions_are_left_out(self) -> None:
+        text = (
+            "# 계획\n\n## v2 — 2026-12-27 | REVIEWED\n\n### 먼저 정한 것\n\n- **새 판 결정**: 지금\n\n"
+            "## v1 — 2026-12-20 | SUPERSEDED\n\n### 먼저 정한 것\n\n- **옛 판 결정**: 그때\n"
+        )
+
+        self.answer_pulls()
+        self.write_plan("plan-y.md", text)
+        self.assertEqual(self.leads(self.pending()), ["새 판 결정"])
 
 
 class BriefTest(unittest.TestCase):
