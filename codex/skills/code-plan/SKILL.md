@@ -3,7 +3,7 @@ name: code-plan
 description: Prepare evidence-based plans for substantial features, structural changes, complex fixes, or operational changes (settings, scheduled jobs, access, data moves), have them reviewed, and carry them out on your recommendation; skip trivial edits and already settled planning.
 ---
 
-<!-- Adapted from skills/code-plan/SKILL.md at 55932ac4be401f62559a4383555ec74d99bd5685 -->
+<!-- Adapted from skills/code-plan/SKILL.md at ccc0350b010b3f5d7cb7e167010657f415098db2 -->
 <!-- Left out or changed on purpose (audited 2026-11-24):
 - The opening authorization line, and sections 7 and 9 reuse existing answers instead of asking again: Codex permissions (codex/MIGRATION.md, "Repeated plan/build/commit approvals"). Section 10 also asks to confirm the commit is your own and unpushed before amending, which Claude's commit wrapper checks.
 - Section 1 uses the project's plan folder or plans/ and leaves global Git ignore settings to the shared install: codex/MIGRATION.md, "claude-plans/ plus global Git ignore changes".
@@ -27,9 +27,9 @@ Use the project's existing plan/document location; otherwise use `plans/` at the
 - Filename: `plan-{feature-name}.md` (English kebab-case)
 - Existing file: add new version at top (keep previous versions)
 - New file: create fresh
-- **Parent-child structure**: Child plans live in a subfolder named after the parent's topic (parent filename without `plan-` prefix and `.md` suffix). When a plan first gains children, the parent itself moves INTO that folder (`plan-foo.md` → `foo/plan-foo.md`). Children sit alongside the parent (`foo/plan-bar.md`). Grandchildren recurse: `foo/bar/plan-baz.md`. Standalone plans (no children) stay flat at `plans/plan-xxx.md`.
-- **Split rule**: If parent file exceeds ~30k tokens OR a task is conceptually separate, create a child plan following the structure above. Include `### Parent Plan` section with sibling path (`plan-foo.md`) or ancestor path (`../plan-foo.md`), version, task reference, prerequisites. Update parent's task entry with a cross-reference to the new file.
-- **Completion marking**: When a plan's latest version's work is fully complete (all implementation steps committed, no follow-up scope remaining, no further versions expected), rename `plan-foo.md` to `plan-foo.done.md` and change the latest version's status line to `COMPLETED (<commit-hash>)`. Parent plan references to this file must update to the new `.done.md` suffix. Plans with any pending/active work stay as `plan-foo.md`. Filter active plans with `find plans -name 'plan-*.md' ! -name '*.done.md'`.
+- **Parent-child structure**: Child plans live in a subfolder named after the parent's topic (parent filename without `plan-` prefix and `.md` suffix). When a plan first gains children, the parent stays where it is and its children go into that folder beside it (`plan-foo.md` with `foo/plan-bar.md`); grandchildren recurse (`foo/bar/plan-baz.md`). Standalone plans (no children) stay flat at `plans/plan-xxx.md`.
+- **Split rule**: If parent file exceeds ~30k tokens OR a task is conceptually separate, create a child plan following the structure above. Include `### Parent Plan` section with the parent's relative path (such as `../plan-foo.md`), version, task reference, prerequisites. Update parent's task entry with a cross-reference to the new file.
+- **Completion marking**: When a plan's latest version's work is fully complete (all implementation steps committed, no follow-up scope remaining, no further versions expected), change the latest version's status line to `COMPLETED (<commit-hash>)` and keep the file's name and place: a plan is never renamed or moved once written, since renaming 16 plans broke 327 links in 42 notes, besides memory, pull requests, and other plans (2026-12-17). Earlier `.done.md` names stay. Active plans: `grep -r -m1 -H --include='plan-*.md' --exclude='*.done.md' '^## v[0-9]' plans | grep -v '| COMPLETED'`.
 
 ## 3. Reference Relevant Skills
 
@@ -179,4 +179,4 @@ When deferring verification, record in the plan **what other plans the verificat
 
 ## 12. After Each Commit
 
-After committing a task from a plan, immediately update: (1) parent plan — mark the task completed with the commit hash, (2) the status record the session keeps for handover (memory or the project's notes) — reflect the new status, (3) if this was the **final** task of the plan (no remaining work in the latest version, no further versions expected, and no child plans still active), apply the section 2 completion marking and update every parent plan's cross-reference to the renamed file. Never defer these updates.
+After committing a task from a plan, immediately update: (1) parent plan — mark the task completed with the commit hash, (2) the status record the session keeps for handover (memory or the project's notes) — reflect the new status, (3) if this was the **final** task of the plan (no remaining work in the latest version, no further versions expected, and no child plans still active), apply the section 2 completion marking. Never defer these updates.
