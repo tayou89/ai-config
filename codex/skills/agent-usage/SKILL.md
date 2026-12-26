@@ -3,7 +3,7 @@ name: agent-usage
 description: Coordinate subagents only when the user explicitly authorizes delegation; define review scope and verify their evidence.
 ---
 
-<!-- Adapted from skills/agent-usage/SKILL.md at c276612f3a554f402bab703f89433e62c67ef86a, skills/agent-usage/references/codex-implementation.md at 98984aae27b5dcacc67957c8f4a5b8603c9ddbcf -->
+<!-- Adapted from skills/agent-usage/SKILL.md at 747fef075378bba23b80239db9879cbb6edaa5bb, skills/agent-usage/references/codex-implementation.md at 98984aae27b5dcacc67957c8f4a5b8603c9ddbcf -->
 <!-- Left out or changed on purpose (audited 2026-11-24):
 - The copy is a short rewrite, not a section-by-section port: Claude's Agent and team-agent tools, slash commands, and model names do not exist in Codex (codex/MIGRATION.md, "Claude Skill/Agent tools and slash commands").
 - Sections 1 to 6 are joined into the opening paragraph; section 6's team agents and named subagents are left out, since Codex has neither the team-agent tool nor the Agent tool's names and stop tool (2026-12-23).

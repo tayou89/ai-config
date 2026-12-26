@@ -3,7 +3,7 @@ name: code-plan
 description: Prepare evidence-based plans for substantial features, structural changes, complex fixes, or operational changes (settings, scheduled jobs, access, data moves), have them reviewed, and carry them out on your recommendation; skip trivial edits and already settled planning.
 ---
 
-<!-- Adapted from skills/code-plan/SKILL.md at 4623acdbf971db5afef3a9d7871992f4b45cb72c, skills/code-plan/references/plan-checks.md at 531c3f98e950d3d6886954fe0392fe5bb7628bba, skills/code-plan/references/plan-files.md at 1bbde7d3cfcc4e37ec802e102ec153c7cadbf462 -->
+<!-- Adapted from skills/code-plan/SKILL.md at a738c00a3f0a5e998a30cdf96ac7e8054f2fec90, skills/code-plan/references/plan-checks.md at 531c3f98e950d3d6886954fe0392fe5bb7628bba, skills/code-plan/references/plan-files.md at b46fdeb6f137deca63d58b664435922ea4ec526e -->
 <!-- Left out or changed on purpose (audited 2026-11-24):
 - The opening authorization line, and sections 7 and 9 reuse existing answers instead of asking again: Codex permissions (codex/MIGRATION.md, "Repeated plan/build/commit approvals"). Section 10 also asks to confirm the commit is your own and unpushed before amending, which Claude's commit wrapper checks.
 - Section 1 uses the project's plan folder or plans/ and leaves global Git ignore settings to the shared install: codex/MIGRATION.md, "claude-plans/ plus global Git ignore changes".
@@ -33,7 +33,7 @@ Use the project's existing plan/document location; otherwise use `plans/` at the
 - Existing file: add new version at top (keep previous versions)
 - New file: create fresh
 - **Child plans**: when a plan file exceeds ~30k tokens or a task is conceptually separate, split it into a child plan, placed and linked as [references/plan-files.md](references/plan-files.md) "Parent and child plans" sets.
-- **Completion marking**: when a plan's latest version is fully complete, rename it to `plan-foo.done.md` and mark the version `COMPLETED (<commit-hash>)` as [references/plan-files.md](references/plan-files.md) "Completion marking" sets.
+- **Completion marking**: when a plan's latest version is fully complete, mark it `COMPLETED (<commit-hash>)` and never rename or move the plan, as [references/plan-files.md](references/plan-files.md) "Completion marking" sets.
 
 ## 3. Reference Relevant Skills
 
@@ -142,4 +142,4 @@ Batch verification with high setup cost (live runtime, simulator startup, extern
 
 ## 12. After Each Commit
 
-After committing a task from a plan, immediately update: (1) parent plan — mark the task completed with the commit hash, (2) the status record the session keeps for handover (memory or the project's notes) — reflect the new status, (3) if this was the **final** task of the plan (no remaining work in the latest version, no further versions expected, and no child plans still active), apply the section 2 completion marking and update every parent plan's cross-reference to the renamed file. Never defer these updates.
+After committing a task from a plan, immediately update: (1) parent plan — mark the task completed with the commit hash, (2) the status record the session keeps for handover (memory or the project's notes) — reflect the new status, (3) if this was the **final** task of the plan (no remaining work in the latest version, no further versions expected, and no child plans still active), apply the section 2 completion marking. Never defer these updates.

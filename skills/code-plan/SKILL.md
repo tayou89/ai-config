@@ -20,7 +20,7 @@ Ensure `claude-plans/` exists in the project root, the original checkout's when 
 - Existing file: add new version at top (keep previous versions)
 - New file: create fresh
 - **Child plans**: when a plan file exceeds ~30k tokens or a task is conceptually separate, split it into a child plan, placed and linked as [references/plan-files.md](references/plan-files.md) "Parent and child plans" sets.
-- **Completion marking**: when a plan's latest version is fully complete, rename it to `plan-foo.done.md` and mark the version `COMPLETED (<commit-hash>)` as [references/plan-files.md](references/plan-files.md) "Completion marking" sets.
+- **Completion marking**: when a plan's latest version is fully complete, mark it `COMPLETED (<commit-hash>)` and never rename or move the plan, as [references/plan-files.md](references/plan-files.md) "Completion marking" sets.
 
 ## 3. Reference Relevant Skills
 
@@ -131,4 +131,4 @@ Batch verification with high setup cost (live runtime, simulator startup, extern
 
 ## 12. After Each Commit
 
-After committing a task from a plan, immediately update: (1) parent plan — mark the task completed with the commit hash, (2) memory — reflect the new status, (3) if this was the **final** task of the plan (no remaining work in the latest version, no further versions expected, and no child plans still active), apply the section 2 completion marking and update every parent plan's cross-reference to the renamed file. Never defer these updates.
+After committing a task from a plan, immediately update: (1) parent plan — mark the task completed with the commit hash, (2) memory — reflect the new status, (3) if this was the **final** task of the plan (no remaining work in the latest version, no further versions expected, and no child plans still active), apply the section 2 completion marking. Never defer these updates.

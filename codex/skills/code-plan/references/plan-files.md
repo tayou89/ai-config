@@ -46,14 +46,14 @@ When a revision happens, in the new version's "Changes from v(N-1)" section, bri
 
 Section 2 "Determine Plan File":
 
-- **Parent-child structure**: Child plans live in a subfolder named after the parent's topic (parent filename without `plan-` prefix and `.md` suffix). When a plan first gains children, the parent itself moves INTO that folder (`plan-foo.md` → `foo/plan-foo.md`). Children sit alongside the parent (`foo/plan-bar.md`). Grandchildren recurse: `foo/bar/plan-baz.md`. Standalone plans (no children) stay flat at `plans/plan-xxx.md`.
-- **Split rule**: If parent file exceeds ~30k tokens OR a task is conceptually separate, create a child plan following the structure above. Include `### Parent Plan` section with sibling path (`plan-foo.md`) or ancestor path (`../plan-foo.md`), version, task reference, prerequisites. Update parent's task entry with a cross-reference to the new file.
+- **Parent-child structure**: Child plans live in a subfolder named after the parent's topic (parent filename without `plan-` prefix and `.md` suffix). When a plan first gains children, the parent stays where it is and its children go into that folder beside it (`plan-foo.md` with `foo/plan-bar.md`); grandchildren recurse (`foo/bar/plan-baz.md`). Standalone plans (no children) stay flat at `plans/plan-xxx.md`.
+- **Split rule**: If parent file exceeds ~30k tokens OR a task is conceptually separate, create a child plan following the structure above. Include `### Parent Plan` section with the parent's relative path (such as `../plan-foo.md`), version, task reference, prerequisites. Update parent's task entry with a cross-reference to the new file.
 
 ## Completion marking
 
 Section 2 "Determine Plan File":
 
-- **Completion marking**: When a plan's latest version's work is fully complete (all implementation steps committed, no follow-up scope remaining, no further versions expected), rename `plan-foo.md` to `plan-foo.done.md` and change the latest version's status line to `COMPLETED (<commit-hash>)`. Parent plan references to this file must update to the new `.done.md` suffix. Plans with any pending/active work stay as `plan-foo.md`. Filter active plans with `find plans -name 'plan-*.md' ! -name '*.done.md'`.
+- **Completion marking**: When a plan's latest version's work is fully complete (all implementation steps committed, no follow-up scope remaining, no further versions expected), change the latest version's status line to `COMPLETED (<commit-hash>)` and keep the file's name and place: a plan is never renamed or moved once written, since renaming 16 plans broke 327 links in 42 notes, besides memory, pull requests, and other plans (2026-12-17). Earlier `.done.md` names stay. Active plans: `grep -r -m1 -H --include='plan-*.md' --exclude='*.done.md' '^## v[0-9]' plans | grep -v '| COMPLETED'`.
 
 ## Commit groups
 
