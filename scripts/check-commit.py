@@ -1,9 +1,9 @@
 #!/usr/bin/env python3
 """check-commit.py — pre-commit check for this repository.
 
-Git runs it through .githooks/pre-commit once core.hooksPath points
-there (install.py sets it), for Claude's commit wrapper and for plain
-git commit alike. Commits need no user approval (user decision,
+Git runs it through .githooks/pre-commit, which the link install.py
+writes in .git/hooks/pre-commit calls, for Claude's commit wrapper and
+for plain git commit alike. Commits need no user approval (user decision,
 2026-11-09), so these checks stand where that review was.
 
 Several sessions share one checkout, so the working tree can hold other

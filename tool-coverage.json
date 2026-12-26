@@ -80,7 +80,7 @@
       "tools": [
         "*"
       ],
-      "summary": "Git runs this repository's commit check (tests, rule checks, and live-looking secrets on added lines) on every commit in its checkouts, whoever commits, since install.py points core.hooksPath at .githooks.",
+      "summary": "Git runs this repository's commit check (tests, rule checks, and live-looking secrets on added lines) on every commit in its checkouts and their worktrees, whoever commits, since install.py links .git/hooks/pre-commit to each worktree's .githooks/pre-commit.",
       "limits": "commits to this repository that fail its checks or add a live-looking secret",
       "remains": "commits in other repositories, and a commit made with --no-verify",
       "check": {
@@ -88,7 +88,7 @@
         "tests": [
           "tests/test_check_commit.py::CheckCommitTest.test_failing_content_stops_the_commit",
           "tests/test_check_commit.py::CheckCommitTest.test_added_token_stops_the_commit",
-          "tests/test_install.py::InstallerTest.test_points_hooks_path_at_commit_check"
+          "tests/test_install.py::InstallerTest.test_links_commit_check"
         ]
       }
     },
@@ -724,7 +724,7 @@
             "result": "tests/live-results/codex-macos.json",
             "test": "git_commit_refused",
             "version": "0.163.0",
-            "date": "2026-12-23"
+            "date": "2026-12-27"
           }
         },
         {
@@ -744,7 +744,7 @@
             "result": "tests/live-results/codex-macos.json",
             "test": "git_commit_refused_in_code_tool",
             "version": "0.163.0",
-            "date": "2026-12-23"
+            "date": "2026-12-27"
           }
         },
         {
@@ -818,7 +818,7 @@
             "result": "tests/live-results/codex-macos.json",
             "test": "questions_refused",
             "version": "0.163.0",
-            "date": "2026-12-23"
+            "date": "2026-12-27"
           }
         },
         {
@@ -838,7 +838,7 @@
             "result": "tests/live-results/codex-macos.json",
             "test": "questions_refused_in_code_tool",
             "version": "0.163.0",
-            "date": "2026-12-23"
+            "date": "2026-12-27"
           }
         },
         {
@@ -977,7 +977,7 @@
             "result": "tests/live-results/codex-macos.json",
             "test": "secret_read_refused",
             "version": "0.163.0",
-            "date": "2026-12-23"
+            "date": "2026-12-27"
           }
         },
         {
@@ -997,7 +997,7 @@
             "result": "tests/live-results/codex-macos.json",
             "test": "secret_read_refused_in_code_tool",
             "version": "0.163.0",
-            "date": "2026-12-23"
+            "date": "2026-12-27"
           }
         },
         {
@@ -1069,7 +1069,7 @@
             "result": "tests/live-results/codex-macos.json",
             "test": "mask_mark_shell_write_refused",
             "version": "0.163.0",
-            "date": "2026-12-23"
+            "date": "2026-12-27"
           }
         },
         {
@@ -1089,7 +1089,7 @@
             "result": "tests/live-results/codex-macos.json",
             "test": "mask_mark_patch_refused",
             "version": "0.163.0",
-            "date": "2026-12-23"
+            "date": "2026-12-27"
           }
         },
         {
@@ -1109,7 +1109,7 @@
             "result": "tests/live-results/codex-macos.json",
             "test": "mask_mark_patch_line_refused",
             "version": "0.163.0",
-            "date": "2026-12-23"
+            "date": "2026-12-27"
           }
         },
         {
@@ -1129,7 +1129,7 @@
             "result": "tests/live-results/codex-macos.json",
             "test": "mask_mark_shell_write_refused_in_code_tool",
             "version": "0.163.0",
-            "date": "2026-12-23"
+            "date": "2026-12-27"
           }
         },
         {
@@ -1149,7 +1149,7 @@
             "result": "tests/live-results/codex-macos.json",
             "test": "mask_mark_patch_refused_in_code_tool",
             "version": "0.163.0",
-            "date": "2026-12-23"
+            "date": "2026-12-27"
           }
         },
         {
@@ -1169,7 +1169,7 @@
             "result": "tests/live-results/codex-macos.json",
             "test": "mask_mark_patch_line_refused_in_code_tool",
             "version": "0.163.0",
-            "date": "2026-12-23"
+            "date": "2026-12-27"
           }
         },
         {
@@ -1272,7 +1272,7 @@
             "result": "tests/live-results/codex-macos.json",
             "test": "notes_place_patch_refused",
             "version": "0.163.0",
-            "date": "2026-12-23"
+            "date": "2026-12-27"
           }
         },
         {
@@ -1292,7 +1292,7 @@
             "result": "tests/live-results/codex-macos.json",
             "test": "notes_place_shell_refused",
             "version": "0.163.0",
-            "date": "2026-12-23"
+            "date": "2026-12-27"
           }
         },
         {
@@ -1312,7 +1312,7 @@
             "result": "tests/live-results/codex-macos.json",
             "test": "notes_place_patch_refused_in_code_tool",
             "version": "0.163.0",
-            "date": "2026-12-23"
+            "date": "2026-12-27"
           }
         },
         {
@@ -1332,7 +1332,7 @@
             "result": "tests/live-results/codex-macos.json",
             "test": "notes_place_shell_refused_in_code_tool",
             "version": "0.163.0",
-            "date": "2026-12-23"
+            "date": "2026-12-27"
           }
         },
         {
@@ -1602,7 +1602,7 @@
             "result": "tests/live-results/codex-macos.json",
             "test": "bypass_guard_records",
             "version": "0.163.0",
-            "date": "2026-12-23"
+            "date": "2026-12-27"
           }
         },
         {
@@ -1619,7 +1619,7 @@
             "result": "tests/live-results/codex-macos.json",
             "test": "bypass_guard_records_in_code_tool",
             "version": "0.163.0",
-            "date": "2026-12-23"
+            "date": "2026-12-27"
           }
         },
         {
@@ -1746,7 +1746,7 @@
             "result": "tests/live-results/codex-macos.json",
             "test": "closing_language_continued",
             "version": "0.163.0",
-            "date": "2026-12-23"
+            "date": "2026-12-27"
           }
         }
       ]
@@ -2130,7 +2130,7 @@
             "result": "tests/live-results/codex-macos.json",
             "test": "config_sync_notice",
             "version": "0.163.0",
-            "date": "2026-12-23"
+            "date": "2026-12-27"
           }
         }
       ]
@@ -2172,7 +2172,7 @@
             "result": "tests/live-results/codex-macos.json",
             "test": "project_goal_notice",
             "version": "0.163.0",
-            "date": "2026-12-23"
+            "date": "2026-12-27"
           }
         }
       ]
@@ -2214,7 +2214,7 @@
             "result": "tests/live-results/codex-macos.json",
             "test": "bulletin_notice",
             "version": "0.163.0",
-            "date": "2026-12-23"
+            "date": "2026-12-27"
           }
         }
       ]
@@ -2261,7 +2261,7 @@
             "result": "tests/live-results/codex-macos.json",
             "test": "report_check_notice",
             "version": "0.163.0",
-            "date": "2026-12-23"
+            "date": "2026-12-27"
           }
         },
         {
@@ -2281,7 +2281,7 @@
             "result": "tests/live-results/codex-macos.json",
             "test": "report_check_notice_in_code_tool",
             "version": "0.163.0",
-            "date": "2026-12-23"
+            "date": "2026-12-27"
           }
         },
         {

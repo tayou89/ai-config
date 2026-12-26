@@ -257,6 +257,11 @@ _PROJECT_CONFIG_NAME = ".claude"
 _WORKTREES_FOLDER = "worktrees"
 _PROJECT_MCP_FILE = ".mcp.json"
 _GIT_FOLDER = ".git"
+# install.py's link in a repository's shared hooks folder runs .githooks/pre-commit of the worktree being committed, so
+# that folder is a hooks folder too wherever the link is; install.py's COMMIT_HOOK_MARK, which a test keeps the same.
+_COMMIT_HOOK_MARK = "# Written by ai-config scripts/install.py"
+_LINKED_HOOK_NAME = "pre-commit"
+_LINKED_HOOKS_FOLDER = ".githooks"
 _INTERPRETERS = frozenset({"python", "python3", "bash", "sh", "zsh", "node"})
 _DESTINATION_ONLY_PROGRAMS = frozenset({"cp", "ln", "rsync", "ditto", "scp", "install"})
 _OPTION_PREFIX = "-"
@@ -2915,11 +2920,43 @@ def _is_git_internal(path: str) -> bool:
 
 
 def _is_in_hooks_folder(path: str) -> bool:
-    """Whether a path lies in the hooks folder Git really uses for its repository, which settings may move."""
+    """Whether a path lies in the hooks folder Git really uses for its repository, which settings may move, or in the
+    worktree's .githooks folder that install.py's link there runs."""
     folder = _find_existing_folder(path)
     hooks = _run_git(folder, ["rev-parse", "--path-format=absolute", "--git-path", "hooks"], {})
 
-    return hooks is not None and _is_under_any(path, [_resolve(hooks)])
+    if hooks is None:
+        return False
+    elif _is_under_any(path, [_resolve(hooks)]):
+        return True
+    elif _names_linked_hooks_folder(path):
+        return _is_commit_hook_linked(hooks) and _is_in_linked_hooks_folder(path, folder)
+    else:
+        return False
+
+
+def _names_linked_hooks_folder(path: str) -> bool:
+    """Only a path through a .githooks folder can be in it, so other writes cost no more Git calls or reads."""
+    return _LINKED_HOOKS_FOLDER in [part.casefold() for part in Path(path).parts]
+
+
+def _is_commit_hook_linked(hooks: str) -> bool:
+    """Read no further than a hook's start and never from a pipe or folder; a hook there that cannot be read may be
+    the link, so it counts as one and the write is asked about."""
+    hook = os.path.join(hooks, _LINKED_HOOK_NAME)
+
+    try:
+        start = read_file_head(hook) if os.path.isfile(hook) else None
+
+        return start is not None and _COMMIT_HOOK_MARK in start.decode(_ENCODING, errors="replace")
+    except OSError:
+        return True
+
+
+def _is_in_linked_hooks_folder(path: str, folder: str) -> bool:
+    top = _run_git(folder, ["rev-parse", "--show-toplevel"], {})
+
+    return top is not None and _is_under_any(path, [_resolve(os.path.join(top, _LINKED_HOOKS_FOLDER))])
 
 
 def _find_existing_folder(path: str) -> str:

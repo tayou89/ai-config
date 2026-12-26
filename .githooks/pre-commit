@@ -1,5 +1,6 @@
 #!/bin/sh
-# Runs this repository's pre-commit check; install.py points core.hooksPath here.
+# Runs this repository's pre-commit check; install.py's link in .git/hooks/pre-commit runs this file of the worktree
+# being committed.
 # Git reads only this file from the working tree. The check runner, its list of checks, and their inputs all
 # come from the index being committed, so another session's unfinished edit to them cannot decide this commit.
 copy=$(mktemp -d "${TMPDIR:-/tmp}/ai-config-commit-check.XXXXXX") || exit 1

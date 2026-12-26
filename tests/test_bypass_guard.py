@@ -715,6 +715,43 @@ class InstalledSettingsTest(GuardTestCase):
 
 
 class AskedPathTest(GuardTestCase):
+    def test_the_folder_the_install_link_runs_is_asked_about(self) -> None:
+        """With core.hooksPath gone, Git runs .githooks/pre-commit only through the install's link in the shared hooks
+        folder, so a write there is asked about in every worktree while the link is there, and not in a project
+        without it, whose .githooks Git never runs (2026-12-27)."""
+        other = self.world.other
+        worktree = self.world.root / "other-task"
+        link = Path(self.world.git(other, "rev-parse", "--path-format=absolute", "--git-common-dir"), "hooks")
+        write = [
+            ("Write", {"file_path": str(folder / ".githooks" / "pre-commit"), "content": "x"})
+            for folder in (other, worktree)
+        ]
+
+        self.world.git(other, "worktree", "add", "-q", "-b", "task", str(worktree))
+        self.check_tools([(*call, PASS) for call in write])
+        link.mkdir(exist_ok=True)
+        (link / install.COMMIT_HOOK_NAME).write_text(install.COMMIT_HOOK_TEXT, encoding=ENCODING)
+        self.check_tools([(*call, ASK) for call in write])
+        self.check_tools(
+            [
+                (
+                    "Edit",
+                    {"file_path": str(worktree / ".githooks" / "pre-commit"), "old_string": "a", "new_string": "b"},
+                    ASK,
+                ),
+                ("Write", {"file_path": str(worktree / "src" / "a.py"), "content": "x"}, PASS),
+            ]
+        )
+        self.check_commands(
+            [
+                ("echo x > .githooks/pre-commit", ASK),
+                ("mv README.md .githooks/pre-commit", ASK),
+                ("chmod -x .githooks/pre-commit", ASK),
+                ("cp README.md notes.md", PASS),
+            ],
+            worktree,
+        )
+
     def test_settings_outside_the_installed_folder_are_asked_about(self) -> None:
         other = self.world.other
 
@@ -3242,6 +3279,12 @@ class ChecklistReviewTest(GuardTestCase):
 
 
 class ContractTest(unittest.TestCase):
+    def test_the_linked_hooks_folder_is_the_one_the_install_link_runs(self) -> None:
+        self.assertEqual(guard._COMMIT_HOOK_MARK, install.COMMIT_HOOK_MARK)
+        self.assertIn(guard._COMMIT_HOOK_MARK, install.COMMIT_HOOK_TEXT)
+        self.assertIn(f"{guard._LINKED_HOOKS_FOLDER}/{guard._LINKED_HOOK_NAME}", install.COMMIT_HOOK_TEXT)
+        self.assertEqual(guard._LINKED_HOOK_NAME, install.COMMIT_HOOK_NAME)
+
     def test_protected_parts_cover_everything_the_install_writes(self) -> None:
         claude_parts = {
             install.CLAUDE_INSTRUCTION_FILE,
