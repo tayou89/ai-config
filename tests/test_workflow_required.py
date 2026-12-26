@@ -89,12 +89,19 @@ class WorkflowRequiredTest(unittest.TestCase):
             with self.subTest(workflow=name):
                 self.assertEqual(self._run_guard_edit(world, world.original / "README.md"), expected)
 
-    def test_cleanup_refuses_workflows_without_worktrees(self) -> None:
+    def test_cleanup_refuses_a_team_workflow(self) -> None:
+        """Only a committed file reaches the mode check; a team's copy kept out of Git reads as no workflow."""
+        world = self._make_world(TEAM_POLICY)
+        cleanup = load_script("worktree-cleanup")
+
+        with self.assertRaisesRegex(cleanup.PolicyError, "rules of its own"):
+            cleanup.read_cleanup_policy(world.original)
+
+    def test_cleanup_reads_a_direct_workflow_from_its_original_checkout(self) -> None:
         world = self._make_world(DIRECT_POLICY)
         cleanup = load_script("worktree-cleanup")
 
-        with self.assertRaisesRegex(cleanup.PolicyError, "no worktrees to clean up"):
-            cleanup.read_cleanup_policy(world.original)
+        self.assertEqual(cleanup.read_cleanup_policy(world.original).mode.value, "direct")
 
     def test_only_pull_request_and_local_integration_are_worktree_modes(self) -> None:
         policy = load_script("workflow_policy")

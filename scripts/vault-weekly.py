@@ -3,10 +3,12 @@
 
 The vault's own rules and the check's instructions are the vault's; this runner only gives the check a place and a
 lock. It takes the vault's lock, makes a linked worktree from the checkout's main branch, runs the check there with
-Claude Code, and then fast-forwards the checkout to the check's commits, pushes them, releases the lock, and removes the
-worktree and its branch. In the worktree a Claude session's commit is judged by the folder's owner, not by other
-sessions' commands at the same moment, which stopped the check's records in the shared checkout twice (2026-12-06,
-2026-12-07). The vault hook writes the run's start and end entries; this runner adds entries for what the hook cannot
+Claude Code, and then fast-forwards the checkout to the check's commits, pushes them, releases the lock, and has the
+shared cleanup tool (worktree-cleanup.py beside it) remove the worktree and its branch once it shows the commits are in
+the checkout's main branch and nothing left there would be lost. Python writes its caches for the check outside the
+worktree, so no unmarked cache keeps it (2026-12-26). In the worktree a Claude session's commit is judged by the
+folder's owner, not by other sessions' commands at the same moment, which stopped the check's records in the shared
+checkout twice (2026-12-06, 2026-12-07). The vault hook writes the run's start and end entries; this runner adds entries for what the hook cannot
 see: a run held off before it started, a run that ended with an error or without an end entry, work it could not bring
 in, push, or remove, and a run cut off before it finished. Work not yet in the checkout stays in the worktree under
 the lock until second-brain master settles it and runs "vault-weekly.py finish".
@@ -24,7 +26,6 @@ import contextlib
 import fcntl
 import json
 import os
-import re
 import shutil
 import signal
 import subprocess
@@ -69,7 +70,16 @@ _LOCK_OWNER_FILE = "owner"
 _END_TOOL = Path("도구") / "weekly_run_end.py"
 _ASK_BEFORE_PUSH_KEY = "shellGuard.askBeforePush"
 _GIT_CONFIG_UNSET_EXIT = 1
-_CACHE_PATTERN = re.compile(r'^!! "?(.*/)?(__pycache__|\.pytest_cache|\.mypy_cache|\.ruff_cache)/"?$')
+_CLEANUP_TOOL = Path(__file__).resolve().parent / "worktree-cleanup.py"
+_CLEANUP_LIMIT_SECONDS = 900
+_CLEANUP_RETRY_SECONDS = float(os.environ.get("VAULT_WEEKLY_CLEANUP_RETRY", "15"))
+_CLEANUP_NOT_READY = 2
+_CLEANUP_REASON_LIMIT = 200
+_CLEANUP_REASON_LINES = 4
+_CLEANUP_BUSY_MARK = "processes still work in it"
+_CLEANUP_HEADERS = ("Not removed:", "Stopped:")
+_PYCACHE_VARIABLE = "PYTHONPYCACHEPREFIX"
+_PYCACHE_FOLDER = "pycache"
 _RUN_ID_LENGTH = 8
 _TASK_NAME = "second-brain-weekly"
 _MODEL = "claude-opus-5-5"
@@ -81,7 +91,7 @@ _DENIED_TOOLS = (
     "Bash(rm -r .vault-lock)",
     "Edit(/.vault-lock/owner)",
 )
-_REQUIRED_COMMANDS = ("claude", "uv", "git", "gh")
+_REQUIRED_COMMANDS = ("claude", "uv", "git", "gh", "lsof", "ps", "env")
 _CLAUDE_VARIABLE_PREFIXES = ("CLAUDECODE", "CLAUDE_CODE_")
 _CLAUDE_SESSION_VARIABLES = ("CLAUDE_PROJECT_DIR", "CLAUDE_PID", "CLAUDE_EFFORT")
 _RUNNING_LOCK_FILE = "running.lock"
@@ -321,8 +331,8 @@ def _run_claude(session: str, options: _RunOptions) -> int | None:
     finally:
         for number, handler in previous_handlers.items():
             signal.signal(number, handler)
-        if process is not None and process.poll() is None:
-            _stop_process_group(process)
+        if process is not None:
+            _end_process_group(process)
 
 
 def _raise_stop(signal_number: int, _frame: FrameType | None) -> None:
@@ -336,6 +346,25 @@ def _stop_process_group(process: subprocess.Popen[bytes]) -> None:
     except subprocess.TimeoutExpired:
         _send_group_signal(process.pid, signal.SIGKILL)
         process.wait()
+
+
+def _end_process_group(process: subprocess.Popen[bytes]) -> None:
+    if process.poll() is None:
+        _stop_process_group(process)
+    else:
+        _end_leftover_processes(process.pid)
+
+
+def _end_leftover_processes(group: int) -> None:
+    """A program Claude started in its group may outlive it for a moment with its working folder in the worktree, which
+    keeps the cleanup tool from removing it; an empty group is the usual case and says nothing. A signal that cannot be
+    sent is reported, not raised, since the run's work still has to be brought in."""
+    try:
+        with contextlib.suppress(ProcessLookupError):
+            os.killpg(group, signal.SIGTERM)
+            print(f"Claude가 남긴 프로세스 묶음({group})에 종료 신호를 보냈습니다.")
+    except OSError as error:
+        print(f"Claude가 남긴 프로세스 묶음({group})에 종료 신호를 보내지 못했습니다: {error}", file=sys.stderr)
 
 
 def _send_group_signal(group: int, signal_number: int) -> None:
@@ -368,14 +397,16 @@ def _read_instructions() -> str:
 
 def _make_claude_environment() -> dict[str, str]:
     """A run started from a Claude Code session would otherwise pass on that session's markers, which make the new
-    session refuse to start or write into the starting session's records."""
+    session refuse to start or write into the starting session's records. Python and pytest write their compiled
+    caches under the runner's state folder instead of __pycache__ folders in the worktree, which carry no cache tag and
+    would keep the cleanup tool from removing it."""
     kept = {
         name: value
         for name, value in os.environ.items()
         if not name.startswith(_CLAUDE_VARIABLE_PREFIXES) and name not in _CLAUDE_SESSION_VARIABLES
     }
 
-    return {**_BATCH_SSH, **kept, **_NON_INTERACTIVE_GIT}
+    return {**_BATCH_SSH, **kept, **_NON_INTERACTIVE_GIT, _PYCACHE_VARIABLE: str(_STATE_DIRECTORY / _PYCACHE_FOLDER)}
 
 
 def _take_vault_lock() -> bool:
@@ -537,31 +568,77 @@ def _push_base_branch() -> bool:
 
 
 def _remove_worktree() -> str | None:
-    kept = _list_kept_files()
+    """The shared cleanup tool removes the worktree and its branch only once it shows the commits are in the checkout's
+    main branch and nothing left there would be lost. A process that outlives Claude for a moment keeps them, so a
+    refusal over a process still working there is tried once more after a pause; a process that stays longer keeps
+    them, and the reasons go into the notice and the whole output into the log."""
+    result = _run_cleanup_tool()
 
-    if kept:
-        return f"점검 내용은 넣었으나 작업 사본({_WORKTREE_DIRECTORY})에 지우면 잃을 파일이 남아 지우지 않음: {kept}"
-    elif _delete_worktree():
-        print(f"작업 사본({_WORKTREE_DIRECTORY})과 가지({_WORKTREE_BRANCH})를 지움")
+    if _is_refused_over_process(result):
+        print(f"정리 도구가 작업 사본을 남겨 {_CLEANUP_RETRY_SECONDS:g}초 뒤 한 번 더 해 봅니다.")
+        time.sleep(_CLEANUP_RETRY_SECONDS)
+        result = _run_cleanup_tool()
+    return _read_cleanup_result(result)
+
+
+def _is_refused_over_process(result: subprocess.CompletedProcess[str] | str) -> bool:
+    return (
+        isinstance(result, subprocess.CompletedProcess)
+        and result.returncode == _CLEANUP_NOT_READY
+        and _CLEANUP_BUSY_MARK in result.stderr
+    )
+
+
+def _run_cleanup_tool() -> subprocess.CompletedProcess[str] | str:
+    """The completed run, or why it could not run; each of the tool's own commands has a time limit shorter than this
+    one, so the tool reports a hung network call itself rather than being stopped halfway through a removal."""
+    arguments = [sys.executable, str(_CLEANUP_TOOL), str(_WORKTREE_DIRECTORY)]
+
+    try:
+        result = subprocess.run(
+            arguments,
+            cwd=_VAULT_DIRECTORY,
+            env={**_BATCH_SSH, **os.environ, **_NON_INTERACTIVE_GIT},
+            stdin=subprocess.DEVNULL,
+            capture_output=True,
+            text=True,
+            encoding=_ENCODING,
+            errors="replace",
+            timeout=_CLEANUP_LIMIT_SECONDS,
+            check=False,
+        )
+    except subprocess.TimeoutExpired:
+        return f"정리 도구가 {_CLEANUP_LIMIT_SECONDS}초 안에 끝나지 않음"
+    except OSError as error:
+        return f"정리 도구를 실행하지 못함({error})"
+    else:
+        print(result.stdout, end="")
+        print(result.stderr, end="", file=sys.stderr)
+        return result
+
+
+def _read_cleanup_result(result: subprocess.CompletedProcess[str] | str) -> str | None:
+    prefix = f"점검 내용은 넣었으나 작업 사본({_WORKTREE_DIRECTORY})과 가지({_WORKTREE_BRANCH})를 지우지 않음"
+
+    if isinstance(result, str):
+        return f"{prefix}: {result}"
+    elif result.returncode == 0:
         return None
     else:
-        return f"점검 내용은 넣었으나 작업 사본({_WORKTREE_DIRECTORY})이나 가지({_WORKTREE_BRANCH})를 지우지 못함"
+        reasons = [reason for line in result.stderr.splitlines() if (reason := _shorten_reason(line))]
+        shown = reasons[:_CLEANUP_REASON_LINES] + (["…"] if len(reasons) > _CLEANUP_REASON_LINES else [])
+
+        return f"{prefix}: 정리 도구 종료 코드 {result.returncode}, {' / '.join(shown) or '까닭 없음'}"
 
 
-def _list_kept_files() -> str:
-    """Files a removal would lose: anything left in the worktree but the tool caches."""
-    listing = _run_git(_WORKTREE_DIRECTORY, ["--no-optional-locks", "status", "--porcelain", "--ignored"], local=True)
+def _shorten_reason(line: str) -> str:
+    """One of the tool's reasons without its header or list mark, cut short, since the notice reaches every master's
+    bulletin; the log keeps the whole text."""
+    reason = line.strip().removeprefix("- ")
 
-    if listing.returncode != 0:
-        return _UNREADABLE_STATUS
-    else:
-        return " ".join(line for line in listing.stdout.splitlines() if line and not _CACHE_PATTERN.match(line))
-
-
-def _delete_worktree() -> bool:
-    removed = _run_git(_VAULT_DIRECTORY, ["worktree", "remove", str(_WORKTREE_DIRECTORY)]).returncode == 0
-
-    return removed and _run_git(_VAULT_DIRECTORY, ["branch", "--delete", "--quiet", _WORKTREE_BRANCH]).returncode == 0
+    for header in _CLEANUP_HEADERS:
+        reason = reason.removeprefix(header).strip()
+    return reason if len(reason) <= _CLEANUP_REASON_LIMIT else reason[:_CLEANUP_REASON_LIMIT] + "…"
 
 
 def _report_interrupted_run(tab_started_at: str | None = None) -> None:
