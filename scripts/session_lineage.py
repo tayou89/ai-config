@@ -41,7 +41,15 @@ from pathlib import Path
 from typing import Any, TypeVar
 
 from integration_commands import is_linux, list_processes_naming
-from question_log import is_human_text
+from question_log import (
+    QUEUED_COMMAND_TYPE,
+    SESSION_TAB_COMMAND,
+    find_queued_human_text,
+    has_queued_words_beyond_commands,
+    is_human_text,
+    list_content_texts,
+    list_queued_prompt_texts,
+)
 
 CLAUDE_SESSION_ID_PATTERN = re.compile(r"[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}", re.IGNORECASE)
 HOST_SESSION_VARIABLE = "CLAUDE_CODE_HOST_SESSION_ID"
@@ -92,7 +100,6 @@ _HEX_AND_DASH_PATTERN = re.compile(r"[0-9a-f-]+", re.IGNORECASE)
 _ELLIPSIS_MARKS = ("...", "…")
 _MESSAGE_KEY = "message"
 _CONTENT_KEY = "content"
-_TEXT_KEY = "text"
 _TIMESTAMP_KEY = "timestamp"
 _UTC_SUFFIX = "Z"
 _UTC_OFFSET = "+00:00"
@@ -108,15 +115,10 @@ _PROCESS_START_KEY = "procStart"
 _STATUS_KEY = "status"
 _WORKING_STATUSES = frozenset({"busy", "waiting", "shell"})
 _COMPACT_SUMMARY_KEY = "isCompactSummary"
-_USER_WORDS_MARKS = (b'"user"', b'"queued_command"')
-_ATTACHMENT_TYPE = "attachment"
-_ATTACHMENT_KEY = "attachment"
-_PROMPT_KEY = "prompt"
-_QUEUED_COMMAND_TYPE = "queued_command"
-_COMMAND_MODE_KEY = "commandMode"
-_PROMPT_MODE = "prompt"
-_LINE_BREAK = "\n"
-_SLASH_COMMAND = re.compile(r"/[A-Za-z][\w:-]*(?:[ \t][^\n]*)?")
+_USER_WORDS_MARKS = (b'"user"', f'"{QUEUED_COMMAND_TYPE}"'.encode(_ENCODING))
+_SHELL_INPUT_TAG = "<bash-input>"
+_COMMAND_TAG = "<command-"
+_COMMAND_NAME = re.compile(r"<command-name>\s*(/[^<\s]*)")
 _PROC_STAT_PATH = "/proc/{pid}/stat"
 _PROC_STAT_END = ")"
 _PROC_STAT_START_FIELD = 19
@@ -471,60 +473,59 @@ def list_session_processes(session_id: str) -> list[int]:
 
 def has_user_words(transcript_path: str) -> bool:
     """Whether the user wrote in this conversation: a message typed, pasted, picked from a suggestion, or queued
-    during a turn, or a turn they stopped, as opposed to a started brief, another program's notice, another session's
-    or agent's message, a summary, or a tool's own result, told apart as the question log tells the user's words
-    (question_log.is_human_text, PR #179). A line that is cut off or holds no entry is skipped. Raises OSError when the
-    transcript cannot be read."""
+    during a turn, a turn they stopped, or a command they ran in the tab, as opposed to a started brief, another
+    program's notice, another session's or agent's message, a summary, a tool's own result, or a session's `/rename`
+    of its own tab, told apart as the question log tells the user's words (question_log.is_human_text, PR #179). A
+    command counts here, since a tab whose words are missed closes without a question. A line that is cut off or holds
+    no entry is skipped. Raises OSError when the transcript cannot be read."""
     with open(transcript_path, "rb") as stream:
         entries = (_read_json_line(line) for line in stream if any(mark in line for mark in _USER_WORDS_MARKS))
 
-        return any(_holds_user_words(entry) for entry in entries)
+        return any(_holds_user_words_or_commands(entry) for entry in entries)
 
 
 def _holds_user_words(entry: Any) -> bool:
-    """Whether an entry holds the user's words, each text part judged apart, since the desktop app puts a reminder part
-    of its own before the user's message: a prompt's text parts, also those beside a tool's result, where Claude Code
-    2.1.332 puts what the user typed into a permission dialog, but no summary; and a message the user typed during a
-    turn, which Claude Code 2.1.333 records only as a queued command attachment (master's check, 2026-12-22)."""
-    if _is_prompt_entry(entry) and entry.get(_COMPACT_SUMMARY_KEY) is not True:
-        message = entry.get(_MESSAGE_KEY)
-        texts = _list_texts(message.get(_CONTENT_KEY) if isinstance(message, dict) else None)
-
-        return any(is_human_text(text) for text in texts)
-    elif _is_queued_prompt(entry):
-        return any(_is_queued_human_text(text) for text in _list_texts(entry[_ATTACHMENT_KEY].get(_PROMPT_KEY)))
-    else:
-        return False
-
-
-def _is_queued_prompt(entry: Any) -> bool:
-    attachment = entry.get(_ATTACHMENT_KEY) if isinstance(entry, dict) else None
-
-    return (
-        isinstance(attachment, dict)
-        and entry.get(_ENTRY_TYPE_KEY) == _ATTACHMENT_TYPE
-        and attachment.get(_ENTRY_TYPE_KEY) == _QUEUED_COMMAND_TYPE
-        and attachment.get(_COMMAND_MODE_KEY) == _PROMPT_MODE
+    """Whether an entry holds words only the user writes, as the unseen-dialog check reads them: a prompt's text parts
+    (`_list_prompt_texts`) or a message queued during a turn, where every slash command may be one the session typed
+    into its own pane, so no command counts and a dialog is never kept for a user who is not there."""
+    return any(is_human_text(text) for text in _list_prompt_texts(entry)) or any(
+        has_queued_words_beyond_commands(text) for text in list_queued_prompt_texts(entry)
     )
 
 
-def _is_queued_human_text(text: str) -> bool:
-    """Whether a message queued during a turn holds the user's words. Claude Code joins the inputs queued before it
-    delivers them with line breaks, so a session's `/rename` typed into its own tab after Orca's notice arrived as one
-    message (master's check, 2026-12-22: two started tabs read as written in); the message is the user's unless its
-    lines split into runs that are each program input or a slash command, which a transcript records as a command
-    rather than the user's words when it opens a turn."""
-    lines = text.split(_LINE_BREAK)
-    program_ends = [0]
+def _holds_user_words_or_commands(entry: Any) -> bool:
+    """Whether an entry holds the user's words or a command they ran, as tab closing reads them: the prompt parts
+    `_holds_user_words` reads or a command recorded in one, and a message queued during a turn with only a session's
+    `/rename` taken as the session's."""
+    prompt_texts = _list_prompt_texts(entry)
 
-    for end in range(1, len(lines) + 1):
-        if any(_is_program_part(_LINE_BREAK.join(lines[start:end])) for start in program_ends):
-            program_ends.append(end)
-    return program_ends[-1] != len(lines)
+    return any(is_human_text(text) or _is_user_command(text) for text in prompt_texts) or any(
+        find_queued_human_text(text) for text in list_queued_prompt_texts(entry)
+    )
 
 
-def _is_program_part(text: str) -> bool:
-    return not is_human_text(text) or bool(_SLASH_COMMAND.fullmatch(text.strip()))
+def _list_prompt_texts(entry: Any) -> list[str]:
+    """A prompt's text parts, each judged apart, since the desktop app puts a reminder part of its own before the
+    user's message; also those beside a tool's result, where Claude Code 2.1.332 puts what the user typed into a
+    permission dialog; none for a summary or another entry. A message typed during a turn, which Claude Code 2.1.333
+    records only as a queued command attachment (master's check, 2026-12-22), is read through
+    `question_log.list_queued_prompt_texts`."""
+    message = (
+        entry.get(_MESSAGE_KEY) if _is_prompt_entry(entry) and entry.get(_COMPACT_SUMMARY_KEY) is not True else None
+    )
+
+    return list_content_texts(message.get(_CONTENT_KEY) if isinstance(message, dict) else None)
+
+
+def _is_user_command(text: str) -> bool:
+    """Whether a prompt's text records a command the user ran in the tab: a `!` shell command, which Claude Code
+    records as a bash-input block (marked as the user's in 2.1.317), or a slash command other than the `/rename` a
+    session types into its own tab (re-survey 2026-12-27: 282 shell and 40 slash commands in top-level tabs read as no
+    words, so a finished tab the user only ran commands in could close without a question)."""
+    stripped = text.lstrip()
+    command = _COMMAND_NAME.search(stripped) if stripped.startswith(_COMMAND_TAG) else None
+
+    return stripped.startswith(_SHELL_INPUT_TAG) or (command is not None and command.group(1) != SESSION_TAB_COMMAND)
 
 
 def find_session_transcript(session_id: str) -> str | None:
@@ -1201,16 +1202,7 @@ def _is_turned_down_result(entry: Any, call_id: str) -> bool:
 def _read_message_text(entry: dict[str, Any]) -> str:
     message = entry.get(_MESSAGE_KEY)
 
-    return "\n".join(_list_texts(message.get(_CONTENT_KEY) if isinstance(message, dict) else None))
-
-
-def _list_texts(content: Any) -> list[str]:
-    if isinstance(content, str):
-        return [content]
-    elif isinstance(content, list):
-        return [part[_TEXT_KEY] for part in content if isinstance(part, dict) and isinstance(part.get(_TEXT_KEY), str)]
-    else:
-        return []
+    return "\n".join(list_content_texts(message.get(_CONTENT_KEY) if isinstance(message, dict) else None))
 
 
 def _read_json_line(line: bytes) -> Any:

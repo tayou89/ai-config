@@ -118,10 +118,12 @@ def _record_closing_question(message: str, session: str, transcript: str) -> Non
 
 
 def _record_user_input(prompt: str, session: str) -> dict[str, Any] | None:
-    if question_log.is_human_text(prompt):
-        context = _make_context(prompt)
+    words = question_log.find_queued_human_text(prompt)
 
-        question_log.add_input(session, prompt)
+    if words:
+        context = _make_context(words)
+
+        question_log.add_input(session, words)
         return context
     else:
         return None

@@ -79,6 +79,38 @@ USER_WORDS_BESIDE_PROGRAM_PROMPTS = (
     "[Request interrupted by user]",
     "[Request interrupted by user for tool use]",
 )
+# The desktop app (2.1.309) puts its note of the artifact the user is viewing before their words, in the same text
+# (line 537 of a desktop conversation on the Mac, 2026-12-27) or in a text part after its reminder.
+APP_CONTEXT_BLOCK = (
+    '<artifact-view-context artifact="93879f8e-0000-4000-8000-000000000001">\n'
+    'The user is viewing the artifact "사용량 표".\n'
+    "</artifact-view-context>"
+)
+APP_CONTEXT_WORDS = f"{APP_CONTEXT_BLOCK}\n\n아래 줄도 같은 모양으로 맞춰 줘"
+# A `!` shell command the user ran, as the desktop app (2.1.317) records it in one text; a terminal records the input
+# and its output as separate prompts.
+SHELL_COMMAND_TEXT = (
+    "<bash-input>git status</bash-input><bash-stdout>On branch main</bash-stdout><bash-stderr></bash-stderr>"
+)
+SHELL_INPUT_TEXT = "<bash-input>git status</bash-input>"
+ORCA_NOTICE = "You have 1 orchestration message. Run `orca orchestration check --terminal term_1a2b`."
+SESSION_RENAME = "/rename 작업 이름"
+
+
+def make_slash_command_text(name: str, arguments: str = "") -> str:
+    """A slash command as the desktop app (2.1.317) records it when it opens a turn."""
+    return (
+        f"<command-name>/{name}</command-name>\n            <command-message>{name}</command-message>\n"
+        f"            <command-args>{arguments}</command-args>"
+    )
+
+
+def make_skill_command_text(name: str, arguments: str = "") -> str:
+    """A skill's slash command, which puts its message line before its name."""
+    return (
+        f"<command-message>{name}</command-message>\n<command-name>/{name}</command-name>\n"
+        f"<command-args>{arguments}</command-args>"
+    )
 
 
 def make_teammate_entry(text: str = TEAMMATE_MESSAGE) -> dict[str, Any]:
