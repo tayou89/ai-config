@@ -21,7 +21,8 @@ folder is inside it other than the calling session and what that session
 started, and in the Orca terminal whose ORCA_WORKTREE_ID names it, since
 that session would lose its folder mid-task; the session that started it
 removes it from outside once it has closed that one. It also refuses until
-the branch's last commit is integrated:
+the branch's last commit is integrated, read by the repository's recorded
+workflow:
 
   pull-request       origin's base, as last fetched, already holds the
                      branch's last commit, as for a branch that made no
@@ -42,13 +43,24 @@ the branch's last commit is integrated:
                      first.
   local-integration  the branch's last commit is an ancestor of the base,
                      which local-integrate.py's merge commits make it.
+  direct             the same: the branch's last commit is an ancestor of
+                     the base in the original checkout, where this workflow
+                     commits, as a tool that makes its own worktree there
+                     brings it in (vault-weekly.py, 2026-12-26).
+
+A team workflow follows rules of its own that this tool cannot read, so it
+removes none of its worktrees.
 
 It never removes the base branch itself. Before removing anything it writes
 the branches and the commands that bring them back to the restore list in
 the repository's Git folder (see branch_sweep.py), fetching a squash-merged
 commit from its pull request's head. Then it removes the worktree without
 --force, deletes the local branch only while it still points at that commit,
-and deletes the remote branch with a lease on the same commit. With --check
+and deletes the remote branch with a lease on the same commit. Where the
+proof read the local base (local-integration and direct), it deletes the
+remote branch only once origin's base holds that commit too, since until the
+base is pushed the remote branch may be the only copy of its commits off this
+computer, and says why it kept it. With --check
 it runs every check, prints what keeps the worktree or that it is ready, and
 changes nothing: Git reads the status without refreshing the index or
 running a file monitor or filter. With --abandoned, for a task the user gave up, it
@@ -84,7 +96,9 @@ repository or index. A write after the comparison is not seen.
 Exit codes:
     0  removed, or with --check ready to remove
     2  not removed: something in it is not preserved; the reasons are printed
-    3  the repository records no worktree workflow, or its file is wrong
+    3  the repository records no workflow this tool cleans up (none, or team),
+       its file is wrong, or the branch checked out in the original checkout
+       holds another file than the base
     4  a git, gh, or lsof command failed
 """
 
@@ -139,6 +153,7 @@ from workflow_policy import (
     format_restore_line,
     is_original_checkout,
     list_filter_off_options,
+    read_committed_policy,
     read_original_checkout,
     read_original_policy,
     write_restore_list,
@@ -178,6 +193,9 @@ PULL_REQUEST_FIELDS = f"{_NUMBER_FIELD},{_HEAD_FIELD},{_COMMITS_FIELD}"
 ORCA_WORKTREE_VARIABLE = "ORCA_WORKTREE_ID"
 ORCA_FOLDER_SEPARATOR = "::"
 _RESTORE_KIND = "worktree"
+_CLEANED_MODES = frozenset({WorkflowMode.PULL_REQUEST, WorkflowMode.LOCAL_INTEGRATION, WorkflowMode.DIRECT})
+_COMMIT_TYPE_SUFFIX = "^{commit}"
+_RESTORE_COMMENT = "# "
 
 
 @dataclass(frozen=True)
@@ -217,7 +235,7 @@ def main(arguments: Sequence[str]) -> int:
             print(f"Ready to remove {worktree}; nothing was changed.")
             return EXIT_DONE
         else:
-            remove(worktree, original, branch, tip, options.abandoned, integration.pull_number)
+            remove(worktree, original, policy, branch, tip, options.abandoned, integration.pull_number)
             return EXIT_DONE
     except NotReadyError as error:
         print_problems("Not removed", error.problems)
@@ -255,15 +273,23 @@ def find_original_checkout(worktree: Path) -> Path:
 
 
 def read_cleanup_policy(original: Path) -> WorkflowPolicy:
+    """The file committed on the branch checked out in the original checkout names the base, and the base branch must
+    hold the same file, since a direct workflow leaves that checkout writable and a branch checked out there could
+    otherwise widen what the tool lets go (review, 2026-12-26). A branch that also names itself as the base is not
+    caught: no other local record says which branch is the base."""
     policy = read_original_policy(original)
 
     if policy is None:
         raise PolicyError(
             f"{original} records no worktree workflow, so this tool cannot tell how its work is integrated"
         )
-    elif not policy.mode.is_worktree_mode:
+    elif policy.mode not in _CLEANED_MODES:
         raise PolicyError(
-            f"{original} records the {policy.mode.value} workflow, which gives tasks no worktrees to clean up"
+            f"{original} records the {policy.mode.value} workflow, which follows rules of its own that this tool cannot read, so it removes none of its worktrees"
+        )
+    elif read_committed_policy(original, BRANCH_REF_PREFIX + policy.base) != policy:
+        raise PolicyError(
+            f"the {POLICY_FILE} checked out in {original} is not the one its base branch {policy.base} holds, so this tool cannot tell which rules hold there"
         )
     else:
         check_cleanup_patterns(policy.cleanup_ignored, f"{POLICY_FILE} in {original}")
@@ -445,19 +471,28 @@ def _read_remote_tip(original: Path, ref: str) -> str:
     return next((line.split()[0] for line in listed.splitlines() if line.split()[-1] == ref), "")
 
 
-def remove(worktree: Path, original: Path, branch: str, tip: str, abandoned: bool, pull_number: int | None) -> None:
+def remove(
+    worktree: Path,
+    original: Path,
+    policy: WorkflowPolicy,
+    branch: str,
+    tip: str,
+    abandoned: bool,
+    pull_number: int | None,
+) -> None:
     if abandoned:
         _remove_worktree(worktree, original)
         print(f"Kept the branch {branch} at {tip[:12]}, since the task was abandoned.")
     else:
-        lines = _list_restore_lines(worktree, original, branch, tip, pull_number)
+        remote_problem = _find_remote_branch_problem(original, policy, branch, tip)
+        lines = _list_restore_lines(worktree, original, branch, tip, pull_number, remote_problem)
         restore = write_restore_list(original, lines)
 
         print(f"Restore list: {restore}")
         _remove_worktree(worktree, original)
         delete_local_branch(original, branch, tip)
         print(f"Deleted the local branch {branch}, whose last commit {tip[:12]} is integrated.")
-        remove_remote_branch(original, branch, tip)
+        _remove_remote_branch(original, branch, tip, remote_problem)
 
 
 def _remove_worktree(worktree: Path, original: Path) -> None:
@@ -465,38 +500,82 @@ def _remove_worktree(worktree: Path, original: Path) -> None:
     print(f"Removed the worktree {worktree}.")
 
 
-def _list_restore_lines(worktree: Path, original: Path, branch: str, tip: str, pull_number: int | None) -> list[str]:
+def _list_restore_lines(
+    worktree: Path,
+    original: Path,
+    branch: str,
+    tip: str,
+    pull_number: int | None,
+    remote_problem: str | None,
+) -> list[str]:
     """The line form branch_sweep.py writes, so one restore list serves both; the remote line is written only for a
-    remote branch the removal will delete. Ignored files the checks let go are not kept, since they are made again or
-    listed as disposable."""
+    remote branch the removal will delete, and otherwise why it stays. Ignored files the checks let go are not kept,
+    since they are made again or listed as disposable."""
     git_command = ["git", "-C", str(original)]
     add_worktree = [[*git_command, "worktree", "add", str(worktree), branch]]
     local = format_restore_line(RestoreSide.LOCAL, branch, tip, _RESTORE_KIND, pull_number, git_command, add_worktree)
     remote = format_restore_line(RestoreSide.REMOTE, branch, tip, _RESTORE_KIND, pull_number, git_command)
-    lines = [f"# Worktree cleanup is about to remove {worktree} and its branch {branch} in {original}.", local]
+    lines = [f"{_RESTORE_COMMENT}Worktree cleanup is about to remove {worktree} and its branch {branch} in {original}.", local]
 
+    if remote_problem is None:
+        return [*lines, remote]
+    else:
+        return [*lines, _RESTORE_COMMENT + remote_problem]
+
+
+def _find_remote_branch_problem(original: Path, policy: WorkflowPolicy, branch: str, tip: str) -> str | None:
+    """Why the removal leaves the remote branch, or None when it deletes it: it must still point at the integrated
+    commit, and where the proof read the local base, origin's base must hold that commit too, since a base not yet
+    pushed leaves the remote branch the only copy of its commits off this computer (review, 2026-12-08). Decided once
+    before the restore list is written, so the list and the deletion agree."""
     try:
         remote_tip = _read_remote_tip(original, BRANCH_REF_PREFIX + branch)
+
+        if remote_tip == tip:
+            return _find_unpushed_base_problem(original, policy, branch, tip)
+        elif remote_tip:
+            return f"Kept {branch} on {REMOTE}: it points at {remote_tip[:12]}, not the integrated commit."
+        else:
+            return f"{branch} is not on {REMOTE}."
     except CommandError as error:
-        return [*lines, f"# {REMOTE} could not be read ({error}), so its branch is left as it is."]
+        detail = " ".join(str(error).split())
+
+        return f"{branch} on {REMOTE} could not be checked ({detail}), so it is left as it is."
+
+
+def _find_unpushed_base_problem(original: Path, policy: WorkflowPolicy, branch: str, tip: str) -> str | None:
+    """A pull-request repository's proof already read origin's base, checked against origin just before."""
+    if policy.mode == WorkflowMode.PULL_REQUEST or _is_on_remote_base(original, policy.base, tip):
+        return None
     else:
-        return [*lines, remote] if remote_tip == tip else lines
+        return f"Kept {branch} on {REMOTE}: {REMOTE}'s {policy.base} does not hold {tip[:12]} yet, so that branch may be the only copy of its commits off this computer."
 
 
-def remove_remote_branch(original: Path, branch: str, tip: str) -> None:
-    """Delete the remote branch only while it points at the integrated commit; GitHub may have deleted it already."""
+def _is_on_remote_base(original: Path, base: str, tip: str) -> bool:
+    """Origin's base as origin has it now; a commit this computer lacks cannot be shown to hold the tip."""
+    base_tip = _read_remote_tip(original, BRANCH_REF_PREFIX + base)
+
+    return bool(base_tip) and _has_commit(original, base_tip) and is_ancestor_checked(original, tip, base_tip)
+
+
+def _has_commit(original: Path, commit: str) -> bool:
+    return run_command(["git", "-C", str(original), "cat-file", "-e", commit + _COMMIT_TYPE_SUFFIX]).returncode == 0
+
+
+def _remove_remote_branch(original: Path, branch: str, tip: str, problem: str | None) -> None:
+    if problem is None:
+        _delete_remote_branch(original, branch, tip)
+    else:
+        print(problem)
+
+
+def _delete_remote_branch(original: Path, branch: str, tip: str) -> None:
+    """The lease deletes the remote branch only while it still points at the integrated commit."""
     ref = BRANCH_REF_PREFIX + branch
 
     try:
-        remote_tip = _read_remote_tip(original, ref)
-
-        if remote_tip == tip:
-            git(original, "push", "--quiet", f"--force-with-lease={ref}:{tip}", REMOTE, f":{ref}")
-            print(f"Deleted {branch} on {REMOTE}.")
-        elif remote_tip:
-            print(f"Kept {branch} on {REMOTE}: it points at {remote_tip[:12]}, not the integrated commit.")
-        else:
-            print(f"{branch} is not on {REMOTE}.")
+        git(original, "push", "--quiet", f"--force-with-lease={ref}:{tip}", REMOTE, f":{ref}")
+        print(f"Deleted {branch} on {REMOTE}.")
     except CommandError as error:
         print(f"The worktree and the local branch are removed, but {branch} on {REMOTE} is not ({error}).")
 
