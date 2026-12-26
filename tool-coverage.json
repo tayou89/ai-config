@@ -82,7 +82,7 @@
       ],
       "summary": "Git runs this repository's commit check (tests, rule checks, and live-looking secrets on added lines) on every commit in its checkouts and their worktrees, whoever commits, since install.py links .git/hooks/pre-commit to each worktree's .githooks/pre-commit.",
       "limits": "commits to this repository that fail its checks or add a live-looking secret",
-      "remains": "commits in other repositories, and a commit made with --no-verify",
+      "remains": "commits in other repositories, a commit made with --no-verify, a commit run outside the commit wrapper with Git pointed at another working tree or hooks folder, a core.hooksPath written in the repository's or a worktree's own Git settings or a file they include (named by the install's check; writing those settings or their include entry is asked about once the bypass guard enforces), and checkouts on other computers until an install there that does not leave the checkout links them",
       "check": {
         "kind": "suite",
         "tests": [

@@ -752,6 +752,33 @@ class AskedPathTest(GuardTestCase):
             worktree,
         )
 
+    def test_the_linked_folder_is_asked_about_however_it_is_reached(self) -> None:
+        """The guard sees paths with links already followed, so a .githooks link hid the folder, and os.path.isfile
+        took a hooks folder it could not read for one without the link (Carbon review of #227, 2026-12-27)."""
+        other = self.world.other
+        hooks = Path(self.world.git(other, "rev-parse", "--path-format=absolute", "--git-common-dir"), "hooks")
+        source = other / "hook-source"
+        write = [
+            ("Write", {"file_path": str(path), "content": "x"})
+            for path in (other / ".githooks" / "pre-commit", source / "pre-commit")
+        ]
+        named = [
+            ("Write", {"file_path": str(other / ".GITHOOKS" / "x"), "content": "x"}, ASK),
+            ("Write", {"file_path": str(other / "sub" / ".githooks" / "pre-commit"), "content": "x"}, PASS),
+        ]
+
+        hooks.mkdir(exist_ok=True)
+        (hooks / install.COMMIT_HOOK_NAME).write_text(install.COMMIT_HOOK_TEXT, encoding=ENCODING)
+        self.check_tools(named)
+        source.mkdir()
+        (other / ".githooks").symlink_to(source.name)
+        self.check_tools([(*call, ASK) for call in write])
+        (hooks / install.COMMIT_HOOK_NAME).write_text("#!/bin/sh\nexit 0\n", encoding=ENCODING)
+        self.check_tools([(*call, PASS) for call in write])
+        hooks.chmod(0)
+        self.addCleanup(hooks.chmod, 0o755)
+        self.check_tools([(*call, ASK) for call in write[:1]])
+
     def test_settings_outside_the_installed_folder_are_asked_about(self) -> None:
         other = self.world.other
 
