@@ -243,6 +243,10 @@ class CheckReferencesTest(unittest.TestCase):
         self.fixture.append("CLAUDE.md", "\nRun `scripts/gone.py --check`.\n")
         self.assert_reported("path scripts/gone.py does not exist")
 
+    def test_missing_path_in_a_shared_rules_folder_is_reported(self) -> None:
+        self.fixture.append("CLAUDE.md", "\nRead `shared-rules/sessions/gone.md` first.\n")
+        self.assert_reported("path shared-rules/sessions/gone.md does not exist")
+
     def test_listed_notice_that_no_hook_emits_is_reported(self) -> None:
         self.fixture.append("CLAUDE.md", "- Also `[OLD NOTICE]`.\n")
         self.assert_reported("CLAUDE.md:6: no hook emits [OLD NOTICE]")
