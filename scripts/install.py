@@ -306,6 +306,7 @@ RUNTIME_SCRIPTS = (
     "worktree-guard-hook.py",
     "notes-place-hook.py",
     "plan-reminder-hook.py",
+    "pipe-status-hook.py",
     "tab-revive.py",
     "orca-tab-sweep.py",
     "scheduled-jobs.py",

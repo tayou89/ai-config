@@ -370,6 +370,20 @@
         "PreToolUse": "own error: exits 1; failed run: continue"
       }
     },
+    "pipe-status-hook.py": {
+      "entry": "run_hook",
+      "events": [
+        "PreToolUse"
+      ],
+      "inputs": [
+        "tool_input.command"
+      ],
+      "environment": [],
+      "state": "None.",
+      "on_failure": {
+        "PreToolUse": "own error: exits 1; failed run: continue"
+      }
+    },
     "reply-language-hook.py": {
       "entry": "run_hook",
       "events": [
@@ -1662,6 +1676,39 @@
             "kind": "suite",
             "tests": [
               "tests/test_plan_reminder_hook.py::PlanReminderHookTest"
+            ]
+          }
+        },
+        {
+          "environment": "codex-macos",
+          "path": "*",
+          "status": "missing",
+          "reason": "Not in the first group connected to Codex (plan of 2026-12-01); each later check gets its own plan."
+        }
+      ]
+    },
+    {
+      "id": "pipe-status.notice",
+      "entry": "pipe-status-hook.py",
+      "action": "notice",
+      "summary": "Notes that a shell line's exit status is tail's or head's when its pipeline ends in one of them after a program that does more than read or filter text.",
+      "restrictions": {
+        "codex": [
+          "codex-review-read-only"
+        ],
+        "agy": [
+          "gemini-review-read-only"
+        ]
+      },
+      "rows": [
+        {
+          "environment": "claude-code",
+          "path": "PreToolUse Bash, Monitor, terminal connector",
+          "status": "applied",
+          "evidence": {
+            "kind": "suite",
+            "tests": [
+              "tests/test_pipe_status_hook.py::PipeStatusHookTest"
             ]
           }
         },
