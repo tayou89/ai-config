@@ -3,10 +3,11 @@ name: code-style
 description: Apply personal coding conventions when writing or editing code, including code examples; honor language syntax and project conventions.
 ---
 
-<!-- Adapted from skills/code-style/SKILL.md at 61193ee86d3d291b421af2258198f3024c1decbf, skills/code-style/references/examples-and-procedures.md at cd1632743deb04a0cd4b9bff3e7c604d5d133787 -->
+<!-- Adapted from skills/code-style/SKILL.md at 65082feb644d5c2670f5b42bad4e73dbc58f044b, skills/code-style/references/examples-and-procedures.md at 86b52fc6d0fcc2da1b73a7af0090c7a42569045e -->
 <!-- Left out or changed on purpose (audited 2026-11-24):
 - The opening authorization line, and the scope paragraph that limits syntax rules to languages that have them and leaves unrelated code alone: Codex permissions and codex/MIGRATION.md, "Clarified Technical Assumptions".
-- One file holds the rules JavaScript and TypeScript share and the reference file's examples and class member order. History: Claude split them out on 2026-11-12 to fit how much of a skill Claude Code restores after context compaction. Kept in this audit: whether Codex cuts long skills the same way is not checked, and the content is the same wherever it sits.- "File Top Structure" makes type aliases and interfaces one section, "Direct Method Reference for Callbacks" keeps receiver binding, and "Await Only Thenables" keeps intentional background work: codex/MIGRATION.md, "Clarified Technical Assumptions".
+- The rules JavaScript and TypeScript share, apart from "Imports at File Top Only", sit in this skill's references/javascript-and-typescript.md rather than in typescript, which Codex loads for TypeScript only.
+- "File Top Structure" makes type aliases and interfaces one section, "Direct Method Reference for Callbacks" keeps receiver binding, and "Await Only Thenables" keeps intentional background work: codex/MIGRATION.md, "Clarified Technical Assumptions".
 - "Avoid Redundant State Checks" allows only value-returning early returns, which "No Early Void Return / Guard Throw" requires.
 - "Post-Change Verification" uses the linter already installed and reuses an existing authorization for an output build: codex/MIGRATION.md, "Clarified Technical Assumptions" and "Repeated plan/build/commit approvals".
 -->
@@ -16,6 +17,8 @@ description: Apply personal coding conventions when writing or editing code, inc
 Follow the current user request, applicable project instructions, and Codex permissions. Existing explicit authorization remains valid; do not ask again for the same approved action. These are personal working conventions, not universal language requirements.
 
 Apply these conventions to implementation code and relevant code examples in plans or explanations. Syntax-specific rules (braces, strict equality, imports, class access, and TypeScript types) apply only to languages that support them; use the target language and project conventions elsewhere. For `.py` files the python skill overrides these conventions where they conflict. Do not rewrite unrelated existing code solely to impose this style. During type-only migration, preserve runtime behavior and defer cosmetic refactoring.
+
+The rules JavaScript and TypeScript share are in [references/javascript-and-typescript.md](references/javascript-and-typescript.md): read it before writing, editing, or reviewing JavaScript or TypeScript code, examples in plans included. Long examples and rarely needed procedures are in [references/examples-and-procedures.md](references/examples-and-procedures.md), which the rules below call the reference file.
 
 ## Design-First Proposal
 
@@ -41,6 +44,10 @@ All types, interfaces, constants, enums are defined and exported by the **provid
 - No duplicate definitions. Search for existing ones first; extend the existing definition if fields are insufficient (TypeScript specifics in `typescript` "Definition Ownership in TypeScript").
 - **Derived constants** (arrays/maps derived from a const, e.g. the list of a const object's keys or values): if **multiple consumers** use the same derivation → define in provider; if **single consumer** → define in that consumer file (don't preemptively pollute provider API).
 
+## Script Runners
+
+A script running other scripts or commands takes an explicit target list, sits outside their folder, caps processes and per-run time, tries three first while watching process count, and never runs beside another runner, to avoid process and load spikes (2026-12-01, 12-17).
+
 ## Control Flow Braces
 
 All control statements (`if`, `else`, `for`, `while`, `do`) use braces `{}` with the body on a new line. Never omit braces or write single-line bodies.
@@ -57,40 +64,6 @@ Prefer positive conditions over negated (`!`) conditions. Exception: simple cond
 
 When if branches return values or diverge processing, **always wrap the last branch in else**. Don't fall through past if to return.
 
-## No Unnecessary `return undefined`
-
-When return type includes `undefined`, don't write `else { return undefined; }` or `else { return; }`. Just omit the else block.
-
-## Strict Equality Only
-
-Always use `===`/`!==`. Never use `==`/`!=`.
-
-## Nullish Checks
-
-For null+undefined checks, prefer in this order:
-
-1. **Truthy check** (default): `if (value)` / `if (!value)` — when `0`, `""`, `false` are NOT valid values
-2. **Explicit comparison** (when `0`/`""`/`false` are valid): `value === undefined || value === null` (or `value !== undefined && value !== null`)
-
-## File Top Structure: import → type → interface → const
-
-Order file top sections with **one blank line** between sections:
-1. **import / require**
-2. **type aliases and interface definitions** (one contiguous section)
-3. **const/let declarations**
-
-## Import Ordering
-
-Order imports by group, no blank lines between groups:
-
-1. **Node.js built-ins** (`events`, `fs`, `path`, `net`, etc.)
-2. **External packages** (`axios`, `lodash`, `ws`, etc.)
-3. **Internal modules** (relative `./` `../` imports)
-4. **Internal constants** (large destructured imports from a shared constants module)
-5. **`import type`** (always last)
-
-Multiline destructured imports (4+ items) use one item per line with trailing comma.
-
 ## Imports at File Top Only
 
 All `import`/`require` at file top. No inline `import()` or `require()` mid-code. No `import('path').Type` inline type references. If inline import is unavoidable (circular dependency), explain and get user approval.
@@ -98,10 +71,6 @@ All `import`/`require` at file top. No inline `import()` or `require()` mid-code
 ## Line Wrapping Style
 
 When wrapping a line over 120 chars: **one item per line** (destructuring, literals, params, args, imports) and **trailing operator** (`&&`, `||` at line end, not line start). Exceptions: type union `|` stays **leading**, ternary `?`/`:` stays **leading**, intersection `&` stays trailing. For long `if`/`while` conditions, break right after `(` and put `)` on its own line. Do not split string or template literals with `+`; wrap the call structure and keep the literal on one line, even past 120 characters.
-
-## Type/Interface Section — No Blank Lines Between
-
-Type and interface declarations form one section. No blank lines between them. One blank line only after the entire section ends (before const).
 
 ## Blank Line After Variable Declarations
 
@@ -113,29 +82,7 @@ Always one blank line between class members, methods, and function definitions.
 
 ## Class Member Ordering
 
-Order class members:
-
-1. **Static properties** (public → protected → private)
-2. **Static methods** (public → protected → private) — type order below
-3. **Instance properties** (public → protected → private)
-4. **Constructor**
-5. **Public instance methods** — type order below
-6. **Protected instance methods** — type order below
-7. **Private instance methods** — type order below
-
-Static members come first because they're class-level utilities available without instantiation; instance code (including field initializers) may reference them.
-
-Within each access level, order method groups as (Angular/React/C++ convention — lifecycle first, predicates last):
-
-1. **Lifecycle** (in order): `dispose*` → `create*` → `init*` → `start*` → `stop*` → `reset*` → `remove*` → `clear*`
-   - `dispose` is the destructor counterpart to constructor — placed at the very top of each access section.
-2. **Event/communication**: `on*`, `handle*`, `*EventHandler`, `send*`, `notify*`
-3. **Accessors**: `get*`, `set*`
-4. **Data operations**: `add*`, `update*`, `find*`, `parse*`, `make*`, `record*`, `alloc*`/`unalloc*`
-5. **Misc** — methods not matching any listed prefix, grouped by their own prefix
-6. **Predicates** (near bottom): `has*`, `is*`, `check*` (individual → composite)
-
-Same-prefix methods must be adjacent. The numbered order above is the default; adjust if a file's domain makes a different grouping more natural, but never scatter same-prefix methods.
+Order class members as static properties, static methods, instance properties, the constructor, then public, protected, and private instance methods; within each access level put lifecycle methods (`dispose*` first) at the top and predicates (`has*`, `is*`, `check*`) at the bottom, and keep same-prefix methods adjacent. Read the full order in the reference file "Class Member Ordering" before writing or reordering a class.
 
 ## Method Naming Convention
 
@@ -143,18 +90,7 @@ Method and function names use camelCase. PascalCase is reserved for classes, int
 
 ## Avoid Filler Prepositions in Identifier Names
 
-Avoid filler prepositions (`of`, `in`, `at`, `on`) in identifier names when they don't disambiguate. Use compound-noun form.
-
-- `getNameOfPerson` → `getPersonName`
-- `enableRetryOfUpload` → `enableUploadRetry`
-- `listOfItems` → `items` or `itemList`
-
-Keep meaningful prepositions (`to`, `from`, `by`, `with`) that express direction or relationship:
-
-- `convertToString` (direction) ✓
-- `parseFromJson` (origin) ✓
-- `getOrderByCustomerId` (relation) ✓
-- `mergeWithDefault` (combine) ✓
+Avoid filler prepositions (`of`, `in`, `at`, `on`) in identifier names when they don't disambiguate. Use compound-noun form, and keep meaningful prepositions (`to`, `from`, `by`, `with`) that express direction or relationship. Examples are in the reference file "Avoid Filler Prepositions in Identifier Names".
 
 ## Minimum Access Exposure
 
@@ -167,14 +103,6 @@ Prefer the most restrictive access modifier: private > protected > public. Use p
 ## No Unnecessary Blank Lines Inside Methods
 
 Blank lines inside method bodies are allowed **only after variable declaration blocks**. No blank lines between execution statements, before/after `}` blocks, or before/after comments. Applies to nested blocks too.
-
-## Remove Unnecessary async
-
-Don't add `async` to functions that don't use `await`.
-
-## Sync Return When Signature Allows
-
-When the signature accepts both sync and async (`() => Promise<T> | void`), write sync logic without `Promise.resolve()` wrap or `async` keyword.
 
 ## Avoid Redundant State Checks
 
@@ -192,10 +120,6 @@ Use concrete verbs that describe the specific action (add/remove, mark/unmark, r
 
 Function arguments spanning 2+ lines (object literals, multi-property configs, multi-line arrow callbacks) should be extracted to a named local variable so the call site stays single-line and the name documents intent.
 
-## Prefer const
-
-Use `const` unless the variable is actually reassigned. `let` only for reassigned variables.
-
 ## Repeated Literals → Constants
 
 String/number literals with structural meaning that appear **2+ times** should be defined as constants. Match the existing constant definition pattern (e.g. object form).
@@ -208,18 +132,6 @@ String/number literals with structural meaning that appear **2+ times** should b
 ## Pure Helper Placement
 
 Place pure helpers (no `this`) in the narrowest consumer scope: single-class → class member; multi-function in module → module-level const; cross-module → shared util. Within a class follow the Class Member Ordering rule.
-
-## await Over Promise Chains
-
-Use `async/await` + `try/catch` instead of `.then().catch()`.
-
-## Floating Promises in Fan-out Callbacks
-
-Inside fire-and-forget callbacks (forEach without await, event-emitter listeners, setInterval): never leave a Promise unhandled. Use `await Promise.allSettled([...].map(fn))` with per-result `if rejected` log for parallel fan-out, or `for-of + await + try/catch` for sequential. Per-promise `.catch()` chaining is forbidden — violates "Don't mix await with .catch()" and returns void instead of propagating reject to the caller's try-catch.
-
-## Await Only Thenables
-
-Never `await` a function with `void` or non-Promise return — silent no-op masking a sync/async mismatch. Verify callee's return type before adding `await`. If the caller needs completion or failure propagation, give the callee a truthful Promise-returning contract and await its internal work. For intentional background scheduling, preserve that contract and handle failures at its owner. Remove unnecessary async only when doing so preserves the public return contract.
 
 ## Avoid Redundant Wrappers
 
@@ -240,10 +152,6 @@ Default: wrap **entire function body**. Partial try-catch only when error handli
 **Handler/callback functions** (event handlers, setInterval/setTimeout, Express middleware): wrap **everything including variable declarations** in try-catch since errors can't propagate upward.
 
 **Auxiliary functions** (logging, monitoring, metrics, diagnostics): when called inside another function's logic, must contain their own try-catch internally so they never propagate errors to the caller. Auxiliary work must not break primary logic.
-
-## Variable Scope at try-catch Boundaries
-
-`let`/`const` declared inside `try` are not visible in `catch`/`finally` (block-scoped) — declare them outside `try` when shared across blocks, and inside the block when used only there.
 
 ## User-Friendly Error Messages
 
@@ -273,10 +181,6 @@ check functions validate only — they don't return values. If you need the valu
 
 Use in methods: common preconditions via composite, method-specific conditions by combining composite + individual. Even single-use preconditions should be extracted to check functions. Don't branch check calls with if-else in method body — use composite with parameters.
 
-## throw Over Promise.reject
-
-In async functions: use `throw` not `Promise.reject`. Use `await this.send()` not `return this.send()`. Never use `new Promise(async (resolve, reject) => ...)` anti-pattern.
-
 ## Minimize Comments + Explicit Naming
 
 No comments explaining "what" code does — use clear names instead. Only allow comments explaining "why". **Section divider comments are forbidden** in all forms (text, lines, emoji, `// ===`, `// ---`, `// MARK:`, `#region`, etc.).
@@ -299,18 +203,9 @@ Logic or identical code repeated in 2+ places → extract to a shared method or 
 
 ## Boilerplate Belongs on the Owner
 
-When two or more clients perform the same multi-line guard/narrow/query pattern against the same owner's internal state (current task, config, flag; e.g. `owner.getCurrent()` → `if (!== undefined && !== SENTINEL && .flag)` → invoke), the boilerplate belongs on the owner as a typed API, not as a shared helper outside the owner.
+When two or more clients perform the same multi-line guard/narrow/query pattern against the same owner's internal state (current task, config, flag; e.g. `owner.getCurrent()` → `if (!== undefined && !== SENTINEL && .flag)` → invoke), the boilerplate belongs on the owner as a typed API, not as a shared helper outside the owner. Examples are in the reference file "Boilerplate Belongs on the Owner".
 
-- Anti-pattern: two modules define `_registerXxxHandler` private methods, each performing identical narrowing on `jobQueue.getCurrentJob()`. → Promote into `jobQueue.registerXxxHandler(callback)` and call sites become one line.
-- Anti-pattern: multiple consumers each implement the same `find by id + null check + cast` lookup. → Expose `findX(id): X | undefined` on the owner.
-
-Rule of thumb: client code accessing owner internals with guards is a signal the owner is missing an API. Add the API on the owner.
-
-**General API + specialized helper coexist on the owner**: When the owner already exposes a general API (`listenX`, `on`, `emit`) and clients wrap it with the same guard/check boilerplate, add a specialized helper on the owner that takes only the action-specific callback. The general API stays for arbitrary handlers; the specialized helper takes one line at the call site. Threshold: ~5+ lines of repeating boilerplate across 2+ clients warrants the specialized helper; less than that, direct use of the general API is fine.
-
-## Named Alias for Complex Type Constraints
-
-When `extends` condition in conditional types exceeds one line or same structure repeats 2+ times, extract to a named type alias.
+Rule of thumb: client code accessing owner internals with guards is a signal the owner is missing an API. Add the API on the owner. When the owner already exposes a general API (`listenX`, `on`, `emit`) that clients wrap with the same boilerplate, read the reference file "Boilerplate Belongs on the Owner" for the specialized helper beside it and its threshold.
 
 ## Resource Cleanup in Owner, Not Caller
 
@@ -328,4 +223,4 @@ Run the repository's configured linter on changed files using already installed 
 
 Then show the changes to the user and confirm before running an output-generating build (e.g. `npm run build`, `tsc`), reusing an explicit authorization already given for it. Commits follow `git-commit`.
 
-When writing a pre-commit check, check what is being committed — the index git uses, including a private `GIT_INDEX_FILE` — not the working tree; copy the index out with `git checkout-index` and check that copy.
+When writing a pre-commit check, read the reference file "Pre-Commit Checks".

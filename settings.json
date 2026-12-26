@@ -232,6 +232,17 @@
         ]
       },
       {
+        "matcher": "mcp__.*__(use_figma|upload_assets|generate_image|generate_vector_illustration|send_code_to_figma)",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "python3 \"$HOME/.claude/scripts/design-page-guard-hook.py\"",
+            "timeout": 30,
+            "onFailure": "block"
+          }
+        ]
+      },
+      {
         "matcher": "Edit|Write|NotebookEdit|Bash|Monitor|mcp__terminal__run_in_terminal",
         "hooks": [
           {
@@ -418,6 +429,17 @@
         ]
       }
     ],
+    "PermissionRequest": [
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "command": "python3 \"$HOME/.claude/scripts/sub-session-question-hook.py\"",
+            "timeout": 30
+          }
+        ]
+      }
+    ],
     "PreSkillShellCommand": [
       {
         "matcher": "Bash",
@@ -450,6 +472,16 @@
             "type": "command",
             "command": "python3 \"$HOME/.claude/scripts/secret-read-guard-hook.py\"",
             "timeout": 10
+          }
+        ]
+      },
+      {
+        "matcher": "Bash",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "python3 \"$HOME/.claude/scripts/design-page-guard-hook.py\"",
+            "timeout": 30
           }
         ]
       },

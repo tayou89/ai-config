@@ -49,6 +49,7 @@ UNREADABLE_INPUTS = (
 JUDGMENT_PARTS = {
     "back-reference-hook.py": "_make_output",
     "bypass-guard-hook.py": "judge",
+    "design-page-guard-hook.py": "_make_output",
     "main-session-hook.py": "_make_hook_output",
     "notes-place-hook.py": "_find_notes_place_reason",
     "plain-words-hook.py": "_make_output",

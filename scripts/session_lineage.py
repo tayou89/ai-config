@@ -33,7 +33,8 @@ import re
 import string
 import subprocess
 import sys
-from collections.abc import Callable, Collection
+import time
+from collections.abc import Callable, Collection, Iterable
 from dataclasses import dataclass, field
 from enum import Enum
 from pathlib import Path
@@ -131,6 +132,16 @@ _IDLE_STATUS = "idle"
 _DENIAL_AFTER_RUN_KEY = "toolDenialAfterRun"
 _SESSION_WORD_EDGE = "0-9A-Za-z-"
 _SHORT_RESUME_OPTION = "-r"
+DIALOG_SWITCH_VARIABLE = "SUB_SESSION_QUESTION"
+DIALOG_SWITCH_OFF = "off"
+# A person who wrote in a conversation this recently is taken to be watching it: in the records read for this check the
+# user answered a dialog within two minutes of writing, while dialogs nobody watched waited for hours (2026-12-08, and
+# three subagents of a master two hours each on 2026-12-23).
+RECENT_WORDS_SECONDS = 600
+_TRANSCRIPT_CHUNK_BYTES = 1 << 20
+_TRANSCRIPT_TAIL_BYTES = 32 << 20
+_TIMED_LINE_BYTES = 256 << 10
+_LINE_BREAK_BYTES = b"\n"
 
 
 @dataclass(frozen=True)
@@ -198,6 +209,29 @@ def find_lineage_source(transcript_path: str | None) -> LineageSource | None:
         mark = read_brief_mark(transcript_path)
 
         return LineageSource.BRIEF_LINE if mark is not None and not mark.is_top_level else None
+
+
+class DialogPlace(str, Enum):
+    """Whether a dialog shown now would reach someone; str and Enum rather than StrEnum, since the macOS check runs
+    Python 3.9."""
+
+    SEEN = "seen"
+    UNSEEN = "unseen"
+    UNREADABLE = "unreadable"
+
+
+def find_dialog_place(transcript_path: str | None, is_subagent: bool, recent_seconds: int) -> DialogPlace:
+    """Whether a dialog in this conversation would be seen. A session a brief started, not as top-level, and any
+    subagent, whose dialog shows in its session's tab, are watched only when the user wrote in the session within
+    `recent_seconds`; a top-level session's own calls, and a session whose start cannot be read, keep their dialogs,
+    since turning them down would also stop the user's own tab. A hook judges once per run (`dialog_relay`), so a
+    guard's records and its answer agree."""
+    is_checked = os.environ.get(DIALOG_SWITCH_VARIABLE) != DIALOG_SWITCH_OFF
+
+    if is_checked and (is_subagent or find_lineage_source(transcript_path) == LineageSource.BRIEF_LINE):
+        return _read_words_place(transcript_path, time.time(), recent_seconds)
+    else:
+        return DialogPlace.SEEN
 
 
 def make_starter_line(session_id: str) -> str:
@@ -880,6 +914,68 @@ def _is_brief_started_by(path: Path, own_path: Path, line: bytes, session_id: st
             return False
     except OSError:
         return False
+
+
+def _read_words_place(transcript_path: str | None, now: float, recent_seconds: int) -> DialogPlace:
+    try:
+        is_recent = _find_user_words_recency(transcript_path, now, recent_seconds) if transcript_path else None
+    except OSError:
+        is_recent = None
+    if is_recent is None:
+        return DialogPlace.UNREADABLE
+    elif is_recent:
+        return DialogPlace.SEEN
+    else:
+        return DialogPlace.UNSEEN
+
+
+def _find_user_words_recency(transcript_path: str, now: float, recent_seconds: int) -> bool | None:
+    """Whether the latest of the user's words, told apart as `_holds_user_words` tells them, came within
+    `recent_seconds` of now, either side, so a clock that stepped back keeps a dialog no longer than the window. The
+    transcript is read backwards a megabyte at a time, carrying a line cut at a chunk's start into the next, and stops
+    at the user's words, at an entry whose own time is older than the window (the time inside a file snapshot or a
+    tool's result is not the entry's), or at the transcript's start; None when 32 MiB hold neither. Raises OSError when
+    it cannot be read."""
+    with Path(transcript_path).open("rb") as stream:
+        position = stream.seek(0, os.SEEK_END)
+        end = position
+        carried = b""
+        found: bool | None = None
+
+        while found is None and position > 0 and end - position < _TRANSCRIPT_TAIL_BYTES:
+            size = min(_TRANSCRIPT_CHUNK_BYTES, position)
+
+            position -= size
+            stream.seek(position)
+            lines = (stream.read(size) + carried).split(_LINE_BREAK_BYTES)
+            carried = lines.pop(0) if position > 0 else b""
+            found = _settle_words_recency(reversed(lines), now, recent_seconds)
+        return False if found is None and position == 0 else found
+
+
+def _settle_words_recency(lines: Iterable[bytes], now: float, recent_seconds: int) -> bool | None:
+    """True or False once the user's words or an entry older than the window settle it, None when these lines do not.
+    A line too long to parse cheaply is read only when it may hold the user's words."""
+    for line in lines:
+        is_parsed = len(line) <= _TIMED_LINE_BYTES or any(mark in line for mark in _USER_WORDS_MARKS)
+        entry = _read_json_line(line) if is_parsed else None
+        sent_at = _read_entry_time(entry) if isinstance(entry, dict) else None
+
+        if sent_at is not None and sent_at < now - recent_seconds:
+            return False
+        elif entry is not None and _holds_user_words(entry):
+            return _is_recent(sent_at, now, recent_seconds)
+    return None
+
+
+def _is_recent(sent_at: float | None, now: float, recent_seconds: int) -> bool:
+    return sent_at is not None and abs(now - sent_at) <= recent_seconds
+
+
+def _read_entry_time(entry: dict[str, Any]) -> float | None:
+    stamp = entry.get(_TIMESTAMP_KEY)
+
+    return _parse_time(stamp) if isinstance(stamp, str) else None
 
 
 def _read_transcript_head(path: Path) -> bytes | None:
