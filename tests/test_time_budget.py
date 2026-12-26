@@ -68,6 +68,9 @@ WAITING_LIMIT_TESTS = {
     ("test_check_commit.py", "ParallelTestsTest.test_a_program_a_test_leaves_running_does_not_hold_the_run"): (
         "a program left running against a 60 s limit"
     ),
+    ("test_hook_replay.py", "SandboxTest.test_a_hook_past_its_timeout_ends_with_what_it_started"): (
+        "a 2 s timeout against a 30 s sleep, under a 20 s limit"
+    ),
     ("test_install.py", "ClaudeShellSnapshotTest.test_a_process_the_snapshot_leaves_gets_no_lock_and_is_ended"): (
         "a process left running against a 10 s limit"
     ),
