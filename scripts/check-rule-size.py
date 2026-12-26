@@ -87,12 +87,12 @@ SKILL_CEILINGS = {
     "skills/emil-design-eng/SKILL.md": 27_415,
     "skills/git-commit/SKILL.md": 26_472,
     "skills/apple-design/SKILL.md": 22_880,
-    "skills/code-plan/SKILL.md": 21_548,
+    "skills/code-plan/SKILL.md": 21_540,
     "codex/skills/session-management/SKILL.md": 38_156,
     "codex/skills/decisions-and-collaboration/SKILL.md": 28_534,
     "codex/skills/emil-design-eng/SKILL.md": 27_415,
     "codex/skills/code-style/SKILL.md": 24_911,
-    "codex/skills/code-plan/SKILL.md": 23_365,
+    "codex/skills/code-plan/SKILL.md": 23_357,
     "codex/skills/apple-design/SKILL.md": 22_880,
 }
 _SKILL_FILE_PATTERNS = ("skills/*/SKILL.md", "codex/skills/*/SKILL.md")

@@ -52,6 +52,7 @@ JUDGMENT_PARTS = {
     "main-session-hook.py": "_make_hook_output",
     "notes-place-hook.py": "_find_notes_place_reason",
     "plain-words-hook.py": "_make_output",
+    "pipe-status-hook.py": "_make_output",
     "plan-reminder-hook.py": "_is_plan_file",
     "question-log-hook.py": "_make_output",
     "recommendation-change-hook.py": "_make_output",

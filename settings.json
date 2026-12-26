@@ -265,6 +265,17 @@
         ]
       },
       {
+        "matcher": "Bash|Monitor|mcp__terminal__run_in_terminal",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "python3 \"$HOME/.claude/scripts/pipe-status-hook.py\"",
+            "timeout": 10,
+            "onFailure": "continue"
+          }
+        ]
+      },
+      {
         "matcher": "mcp__ccd_turn__update_plan|mcp__ccd_turn__wrap_up|AskUserQuestion|SendUserFile",
         "hooks": [
           {
