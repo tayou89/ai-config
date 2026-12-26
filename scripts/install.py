@@ -244,6 +244,7 @@ RUNTIME_SCRIPTS = (
     "integration_commands.py",
     "question_log.py",
     "session_lineage.py",
+    "dialog_relay.py",
     "orca_calls.py",
     "command_reading.py",
     "secret_reads.py",

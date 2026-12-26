@@ -132,6 +132,9 @@ _PATH_PATTERN = re.compile(r"`((?:scripts|tests)/[\w.-]+\.py|(?:shared-rules|rul
 _IMPORT_PATTERN = re.compile(r"(?<!\S)@([A-Za-z0-9._-](?:[^\s\\]|\\ )*)")
 _FRONT_MATTER_PATTERN = re.compile(r"\A---\n.*?\n---\n", re.DOTALL)
 _TAG_PATTERN = re.compile(r"\[([A-Z]{2,}(?:[ -][A-Z]+)*)\]")
+_TAG_LITERAL_PATTERN = re.compile(r"[\"']\[([A-Z]{2,}(?:[ -][A-Z]+)*)\][\"']")
+_LOCAL_IMPORT_PATTERN = re.compile(r"^(?:from|import) ([A-Za-z_]\w*)", re.MULTILINE)
+_MODULE_SUFFIX = ".py"
 _HEADING_PATTERN = re.compile(r"^#+ (.+?)\s*$", re.MULTILINE)
 _HEADING_NUMBER_PATTERN = re.compile(r"^\d+[a-z]?\.\s+")
 _INSTRUCTION_FILES = {
@@ -471,14 +474,26 @@ def _read_listed_tags() -> dict[str, int]:
 
 
 def _read_emitted_tags() -> dict[str, _Location]:
+    """Tags in the settings and hook scripts, and tags a module those hooks import holds as a whole string, since a
+    hook may emit a tag a shared module defines; a module's other bracketed words are code, such as a pattern."""
+    hooks = _list_hook_scripts()
+    sources = [(source, _TAG_PATTERN) for source in [_CLAUDE_SETTINGS_PATH, *hooks]]
     tags: dict[str, _Location] = {}
 
-    for source in [_CLAUDE_SETTINGS_PATH, *_list_hook_scripts()]:
+    for source, pattern in [*sources, *[(module, _TAG_LITERAL_PATTERN) for module in _list_hook_modules(hooks)]]:
         text = _read_text(source)
 
-        for match in _TAG_PATTERN.finditer(text):
+        for match in pattern.finditer(text):
             tags.setdefault(match.group(1), _Location(source, _line_number(text, match.start())))
     return tags
+
+
+def _list_hook_modules(hooks: list[Path]) -> list[Path]:
+    """The repository's own modules the hook scripts import by name."""
+    names = {name for hook in hooks for name in _LOCAL_IMPORT_PATTERN.findall(_read_text(hook))}
+    modules = [_SCRIPTS_DIRECTORY / f"{name}{_MODULE_SUFFIX}" for name in sorted(names)]
+
+    return [module for module in modules if module.is_file()]
 
 
 def _list_hook_scripts() -> list[Path]:

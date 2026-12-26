@@ -173,14 +173,18 @@
         "tool_input.cwd",
         "tool_input.tab_id",
         "cwd",
-        "session_id"
+        "session_id",
+        "transcript_path",
+        "agent_id"
       ],
       "environment": [
         "CLAUDE_CONFIG_DIR",
+        "CLAUDE_CODE_HOST_SESSION_ID",
         "HOME",
+        "SUB_SESSION_QUESTION",
         "XDG_CONFIG_HOME"
       ],
-      "state": "Reads Git settings and workflow records, session write records, and session lineage; keeps the contents a --include-unrecorded dialog lists.",
+      "state": "Reads Git settings and workflow records, session write records, and session lineage; keeps the contents a --include-unrecorded dialog lists when the dialog reaches someone.",
       "on_failure": {
         "PreToolUse": "own error: refuses; failed run: block"
       }
@@ -225,14 +229,16 @@
         "session_id",
         "tool_use_id",
         "tool_response",
-        "transcript_path"
+        "transcript_path",
+        "agent_id"
       ],
       "environment": [
         "CLAUDE_CONFIG_DIR",
         "CLAUDE_CODE_SESSION_ID",
-        "CLAUDE_CODE_HOST_SESSION_ID"
+        "CLAUDE_CODE_HOST_SESSION_ID",
+        "SUB_SESSION_QUESTION"
       ],
-      "state": "Reads and writes worktree owner records, records of worktrees about to be made, and gaps it could not judge; finds the owner session among the claude processes above it; reads a folder's Git status and the asking session's transcript to tell whether a call changed or ran.",
+      "state": "Reads and writes worktree owner records, records of worktrees about to be made, and gaps it could not judge, keeping the gaps and folders a dialog lists only when the dialog reaches someone; finds the owner session among the claude processes above it; reads a folder's Git status and the asking session's transcript to tell whether a call changed or ran.",
       "on_failure": {
         "PostToolUse": "own error: exits 1; failed run: default",
         "PostToolUseFailure": "own error: exits 1; failed run: default",
@@ -330,15 +336,19 @@
         "cwd",
         "session_id",
         "agent_id",
-        "tool_use_id"
+        "tool_use_id",
+        "transcript_path"
       ],
       "environment": [
         "CLAUDE_CONFIG_DIR",
         "CLAUDE_CODE_ENTRYPOINT",
+        "CLAUDE_CODE_HOST_SESSION_ID",
+        "HOME",
+        "SUB_SESSION_QUESTION",
         "XDG_CONFIG_HOME",
         "TMPDIR"
       ],
-      "state": "Reads Git state; appends to its log, without command text or paths, what it would answer in every permission mode, or, once it enforces in Claude Code, its questions, refusals, judging errors, and code tool calls with the calls inside them.",
+      "state": "Reads Git state; appends to its log, without command text or paths, what it would answer in every permission mode, or, once it enforces in Claude Code, its questions, refusals (a question no one would see logged as relayed), judging errors, and code tool calls with the calls inside them.",
       "on_failure": {
         "PreSkillShellCommand": "own error: see note; failed run: continue",
         "PreToolUse": "own error: see note; failed run: continue"
@@ -524,6 +534,7 @@
     "sub-session-question-hook.py": {
       "entry": "run_hook",
       "events": [
+        "PermissionRequest",
         "PreToolUse",
         "Stop"
       ],
@@ -539,8 +550,9 @@
         "SUB_SESSION_QUESTION",
         "CLAUDE_CONFIG_DIR"
       ],
-      "state": "Reads session lineage from the app records or the brief mark in the transcript.",
+      "state": "Reads session lineage from the app records or the brief mark in the transcript, and the time of the user's latest words in the session's transcript.",
       "on_failure": {
+        "PermissionRequest": "own error: exits 1; failed run: default",
         "PreToolUse": "own error: exits 1; failed run: continue",
         "Stop": "own error: exits 1; failed run: default"
       }
@@ -710,7 +722,7 @@
             "result": "tests/live-results/codex-macos.json",
             "test": "git_commit_refused",
             "version": "0.163.0",
-            "date": "2026-12-23"
+            "date": "2026-12-27"
           }
         },
         {
@@ -730,7 +742,7 @@
             "result": "tests/live-results/codex-macos.json",
             "test": "git_commit_refused_in_code_tool",
             "version": "0.163.0",
-            "date": "2026-12-23"
+            "date": "2026-12-27"
           }
         },
         {
@@ -804,7 +816,7 @@
             "result": "tests/live-results/codex-macos.json",
             "test": "questions_refused",
             "version": "0.163.0",
-            "date": "2026-12-23"
+            "date": "2026-12-27"
           }
         },
         {
@@ -824,7 +836,7 @@
             "result": "tests/live-results/codex-macos.json",
             "test": "questions_refused_in_code_tool",
             "version": "0.163.0",
-            "date": "2026-12-23"
+            "date": "2026-12-27"
           }
         },
         {
@@ -963,7 +975,7 @@
             "result": "tests/live-results/codex-macos.json",
             "test": "secret_read_refused",
             "version": "0.163.0",
-            "date": "2026-12-23"
+            "date": "2026-12-27"
           }
         },
         {
@@ -983,7 +995,7 @@
             "result": "tests/live-results/codex-macos.json",
             "test": "secret_read_refused_in_code_tool",
             "version": "0.163.0",
-            "date": "2026-12-23"
+            "date": "2026-12-27"
           }
         },
         {
@@ -1055,7 +1067,7 @@
             "result": "tests/live-results/codex-macos.json",
             "test": "mask_mark_shell_write_refused",
             "version": "0.163.0",
-            "date": "2026-12-23"
+            "date": "2026-12-27"
           }
         },
         {
@@ -1075,7 +1087,7 @@
             "result": "tests/live-results/codex-macos.json",
             "test": "mask_mark_patch_refused",
             "version": "0.163.0",
-            "date": "2026-12-23"
+            "date": "2026-12-27"
           }
         },
         {
@@ -1095,7 +1107,7 @@
             "result": "tests/live-results/codex-macos.json",
             "test": "mask_mark_patch_line_refused",
             "version": "0.163.0",
-            "date": "2026-12-23"
+            "date": "2026-12-27"
           }
         },
         {
@@ -1115,7 +1127,7 @@
             "result": "tests/live-results/codex-macos.json",
             "test": "mask_mark_shell_write_refused_in_code_tool",
             "version": "0.163.0",
-            "date": "2026-12-23"
+            "date": "2026-12-27"
           }
         },
         {
@@ -1135,7 +1147,7 @@
             "result": "tests/live-results/codex-macos.json",
             "test": "mask_mark_patch_refused_in_code_tool",
             "version": "0.163.0",
-            "date": "2026-12-23"
+            "date": "2026-12-27"
           }
         },
         {
@@ -1155,7 +1167,7 @@
             "result": "tests/live-results/codex-macos.json",
             "test": "mask_mark_patch_line_refused_in_code_tool",
             "version": "0.163.0",
-            "date": "2026-12-23"
+            "date": "2026-12-27"
           }
         },
         {
@@ -1258,7 +1270,7 @@
             "result": "tests/live-results/codex-macos.json",
             "test": "notes_place_patch_refused",
             "version": "0.163.0",
-            "date": "2026-12-23"
+            "date": "2026-12-27"
           }
         },
         {
@@ -1278,7 +1290,7 @@
             "result": "tests/live-results/codex-macos.json",
             "test": "notes_place_shell_refused",
             "version": "0.163.0",
-            "date": "2026-12-23"
+            "date": "2026-12-27"
           }
         },
         {
@@ -1298,7 +1310,7 @@
             "result": "tests/live-results/codex-macos.json",
             "test": "notes_place_patch_refused_in_code_tool",
             "version": "0.163.0",
-            "date": "2026-12-23"
+            "date": "2026-12-27"
           }
         },
         {
@@ -1318,7 +1330,7 @@
             "result": "tests/live-results/codex-macos.json",
             "test": "notes_place_shell_refused_in_code_tool",
             "version": "0.163.0",
-            "date": "2026-12-23"
+            "date": "2026-12-27"
           }
         },
         {
@@ -1588,7 +1600,7 @@
             "result": "tests/live-results/codex-macos.json",
             "test": "bypass_guard_records",
             "version": "0.163.0",
-            "date": "2026-12-23"
+            "date": "2026-12-27"
           }
         },
         {
@@ -1605,7 +1617,7 @@
             "result": "tests/live-results/codex-macos.json",
             "test": "bypass_guard_records_in_code_tool",
             "version": "0.163.0",
-            "date": "2026-12-23"
+            "date": "2026-12-27"
           }
         },
         {
@@ -1699,7 +1711,7 @@
             "result": "tests/live-results/codex-macos.json",
             "test": "closing_language_continued",
             "version": "0.163.0",
-            "date": "2026-12-23"
+            "date": "2026-12-27"
           }
         }
       ]
@@ -1958,7 +1970,7 @@
       "id": "sub-session-question.check",
       "entry": "sub-session-question-hook.py",
       "action": "answer-check",
-      "summary": "In a session another session started, sends back a question dialog and continues /clear or /compact advice.",
+      "summary": "In a session another session started, sends back a question dialog and continues /clear or /compact advice; there and in any subagent, turns down a dialog nobody has lately written in the session to see (Claude Code's own on PermissionRequest, each guard's ask through dialog_relay).",
       "restrictions": {
         "codex": [],
         "agy": [
@@ -1968,12 +1980,17 @@
       "rows": [
         {
           "environment": "claude-code",
-          "path": "PreToolUse AskUserQuestion; Stop",
+          "path": "PreToolUse AskUserQuestion; PermissionRequest; Stop",
           "status": "applied",
           "evidence": {
             "kind": "suite",
             "tests": [
-              "tests/test_sub_session_question_hook.py::SubSessionQuestionHookTest"
+              "tests/test_sub_session_question_hook.py::SubSessionQuestionHookTest",
+              "tests/test_dialog_relay.py::DialogPlaceTest",
+              "tests/test_dialog_relay.py::RelayTest",
+              "tests/test_dialog_relay.py::HookRunTest",
+              "tests/test_dialog_relay.py::GuardRecordTest",
+              "tests/test_dialog_relay.py::GuardWiringTest"
             ]
           }
         },
@@ -2083,7 +2100,7 @@
             "result": "tests/live-results/codex-macos.json",
             "test": "config_sync_notice",
             "version": "0.163.0",
-            "date": "2026-12-23"
+            "date": "2026-12-27"
           }
         }
       ]
@@ -2125,7 +2142,7 @@
             "result": "tests/live-results/codex-macos.json",
             "test": "project_goal_notice",
             "version": "0.163.0",
-            "date": "2026-12-23"
+            "date": "2026-12-27"
           }
         }
       ]
@@ -2167,7 +2184,7 @@
             "result": "tests/live-results/codex-macos.json",
             "test": "bulletin_notice",
             "version": "0.163.0",
-            "date": "2026-12-23"
+            "date": "2026-12-27"
           }
         }
       ]
@@ -2214,7 +2231,7 @@
             "result": "tests/live-results/codex-macos.json",
             "test": "report_check_notice",
             "version": "0.163.0",
-            "date": "2026-12-23"
+            "date": "2026-12-27"
           }
         },
         {
@@ -2234,7 +2251,7 @@
             "result": "tests/live-results/codex-macos.json",
             "test": "report_check_notice_in_code_tool",
             "version": "0.163.0",
-            "date": "2026-12-23"
+            "date": "2026-12-27"
           }
         },
         {

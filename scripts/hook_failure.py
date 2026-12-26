@@ -42,7 +42,13 @@ from dataclasses import dataclass
 from enum import Enum
 from typing import Any
 
-from tool_protocol import CLAUDE_CODE_PROTOCOL, ToolProtocol, print_answer, select_protocol
+from tool_protocol import (
+    CLAUDE_CODE_PROTOCOL,
+    PERMISSION_REASON_KEY,
+    ToolProtocol,
+    print_answer,
+    select_protocol,
+)
 
 TOOL_NAME_KEY = "tool_name"
 TOOL_INPUT_KEY = "tool_input"
@@ -141,7 +147,7 @@ def make_decision(decision: Decision, reasons: Sequence[str]) -> dict[str, Any]:
     payload = {
         "hookEventName": PRE_TOOL_USE,
         DECISION_KEY: decision.value,
-        "permissionDecisionReason": _REASON_SEPARATOR.join(dict.fromkeys(reasons)),
+        PERMISSION_REASON_KEY: _REASON_SEPARATOR.join(dict.fromkeys(reasons)),
     }
 
     return {OUTPUT_KEY: payload}

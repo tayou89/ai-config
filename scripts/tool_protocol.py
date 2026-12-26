@@ -38,19 +38,20 @@ _EVENT_NAME_KEY = "hookEventName"
 _DECISION_KEY = "decision"
 _REASON_KEY = "reason"
 _PERMISSION_KEY = "permissionDecision"
-_PERMISSION_REASON_KEY = "permissionDecisionReason"
+PERMISSION_REASON_KEY = "permissionDecisionReason"
 _CONTEXT_KEY = "additionalContext"
 _SYSTEM_MESSAGE_KEY = "systemMessage"
-_PERMISSION_KEYS = frozenset({_PERMISSION_KEY, _PERMISSION_REASON_KEY})
-_TEXT_FIELDS = frozenset({_REASON_KEY, _PERMISSION_REASON_KEY, _CONTEXT_KEY, _SYSTEM_MESSAGE_KEY})
+_PERMISSION_KEYS = frozenset({_PERMISSION_KEY, PERMISSION_REASON_KEY})
+_TEXT_FIELDS = frozenset({_REASON_KEY, PERMISSION_REASON_KEY, _CONTEXT_KEY, _SYSTEM_MESSAGE_KEY})
 _BLOCK = "block"
 _ALLOW = "allow"
 _DENY = "deny"
 _ASK = "ask"
 _PERMISSIONS = frozenset({_ALLOW, _DENY, _ASK})
 _ASK_AS_DENY_PREFIX = (
-    "Codex cannot ask the user before a call, so this hook refuses what it would have asked about. Tell the user what"
-    " you meant to run and why, so they can decide and run it themselves:\n"
+    "Codex cannot ask the user before a call, so this hook refuses what it would have asked about. The user decides it"
+    " where they talk: they run it themselves, or the session that started this one takes it on as a step of its own and"
+    " asks them first where an ask test holds. What was meant to run and why:\n"
 )
 _UNKNOWN_EVENT_ERROR = "Codex takes no answer these hooks know how to write for {event}"
 _UNKNOWN_FIELD_ERROR = "Codex drops a {event} answer holding {fields}, which it does not read"
@@ -67,7 +68,10 @@ _TWO_DECISIONS_ERROR = (
 
 
 class ToolProtocol(Protocol):
-    """How one AI tool hands a hook its input and reads the hook's answer to an event."""
+    """How one AI tool hands a hook its input and reads the hook's answer to an event, and whether it can show a
+    dialog before a call."""
+
+    shows_dialogs: bool
 
     def read_input(self, text: str) -> Any:
         """The JSON value the tool sent, in the shape Claude Code sends; the hook checks that shape itself."""
@@ -80,6 +84,8 @@ class ToolProtocol(Protocol):
 
 class _ClaudeCodeProtocol:
     """Claude Code sends the input the checks judge and reads their answer as it is."""
+
+    shows_dialogs = True
 
     def read_input(self, text: str) -> Any:
         return json.loads(text)
@@ -100,7 +106,7 @@ class _CodexAnswerShape:
 _CODEX_SHAPES = {
     "PreToolUse": _CodexAnswerShape(
         frozenset({_HOOK_OUTPUT_KEY, _DECISION_KEY, _REASON_KEY, _SYSTEM_MESSAGE_KEY}),
-        frozenset({_EVENT_NAME_KEY, _PERMISSION_KEY, _PERMISSION_REASON_KEY, _CONTEXT_KEY}),
+        frozenset({_EVENT_NAME_KEY, _PERMISSION_KEY, PERMISSION_REASON_KEY, _CONTEXT_KEY}),
     ),
     "PostToolUse": _CodexAnswerShape(
         frozenset({_HOOK_OUTPUT_KEY, _DECISION_KEY, _REASON_KEY, _SYSTEM_MESSAGE_KEY}),
@@ -122,6 +128,8 @@ class _CodexProtocol:
     """Codex 0.163.0 sends Claude Code's input, and reads an answer against a schema per event that refuses unknown
     fields, dropping the whole answer when one field is unsupported (hooks schema.rs and output_parser.rs, tried in
     isolated runs on 2026-12-01). So an answer Codex would drop raises, and the hook's failure policy decides."""
+
+    shows_dialogs = False
 
     def read_input(self, text: str) -> Any:
         """Codex names its own session file in `transcript_path`, whose lines differ from Claude Code's, so the
@@ -239,13 +247,13 @@ def _convert_codex_answer(output: dict[str, Any]) -> dict[str, Any]:
 
 def _convert_specific_answer(specific: dict[str, Any]) -> dict[str, Any]:
     decision = specific.get(_PERMISSION_KEY)
-    reason = str(specific.get(_PERMISSION_REASON_KEY) or "")
+    reason = str(specific.get(PERMISSION_REASON_KEY) or "")
     rest = {key: value for key, value in specific.items() if key not in _PERMISSION_KEYS}
 
     if decision == _DENY:
-        return {**rest, _PERMISSION_KEY: _DENY, _PERMISSION_REASON_KEY: reason}
+        return {**rest, _PERMISSION_KEY: _DENY, PERMISSION_REASON_KEY: reason}
     elif decision == _ASK:
-        return {**rest, _PERMISSION_KEY: _DENY, _PERMISSION_REASON_KEY: _ASK_AS_DENY_PREFIX + reason}
+        return {**rest, _PERMISSION_KEY: _DENY, PERMISSION_REASON_KEY: _ASK_AS_DENY_PREFIX + reason}
     else:
         return rest
 
@@ -288,11 +296,11 @@ def _check_one_decision(output: dict[str, Any]) -> None:
 def _check_codex_permission(specific: dict[str, Any]) -> None:
     decision = specific.get(_PERMISSION_KEY)
 
-    if decision is None and _PERMISSION_REASON_KEY in specific:
-        raise ValueError(_LONE_REASON_ERROR.format(key=_PERMISSION_REASON_KEY))
+    if decision is None and PERMISSION_REASON_KEY in specific:
+        raise ValueError(_LONE_REASON_ERROR.format(key=PERMISSION_REASON_KEY))
     elif decision is not None and decision not in _PERMISSIONS:
         raise ValueError(_PERMISSION_ERROR.format(decision=decision))
-    elif decision == _DENY and not _is_filled(specific.get(_PERMISSION_REASON_KEY)):
+    elif decision == _DENY and not _is_filled(specific.get(PERMISSION_REASON_KEY)):
         raise ValueError(_DENY_REASON_ERROR)
 
 

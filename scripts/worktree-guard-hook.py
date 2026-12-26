@@ -85,6 +85,7 @@ from commit_arguments import (
     CommitArgumentsError,
     parse_commit_arguments,
 )
+from dialog_relay import DialogCheck
 from folder_owner import (
     CLAIM_COMMAND,
     COMMONDIR_FILE,
@@ -488,8 +489,10 @@ def decide(payload: dict[str, Any]) -> dict[str, Any] | None:
 def _decide_before_call(payload: dict[str, Any]) -> dict[str, Any] | None:
     identity = _make_identity_reader(payload)
     call = _PendingCall(_read_tool_use_id(payload), _read_transcript_path(payload))
-    decision = _settle_verdict(judge_before_call(payload, identity), identity, call)
-    is_refused = decision is not None and decision[OUTPUT_KEY][DECISION_KEY] == _DENY
+    dialog = DialogCheck(payload)
+    verdict = judge_before_call(payload, identity)
+    decision = dialog.relay_unseen_ask(_settle_verdict(verdict, identity, call, dialog.is_shown))
+    is_refused = decision is not None and (decision[OUTPUT_KEY][DECISION_KEY] == _DENY or not dialog.is_shown())
 
     if _read_tool_name(payload) in SHELL_TOOLS and not is_refused:
         _note_folders_to_add(payload)
@@ -512,11 +515,18 @@ def judge_before_call(payload: dict[str, Any], identity: _IdentityReader) -> _Ve
         return _NO_VERDICT
 
 
-def _settle_verdict(verdict: _Verdict, identity: _IdentityReader, call: _PendingCall) -> dict[str, Any] | None:
+def _settle_verdict(
+    verdict: _Verdict,
+    identity: _IdentityReader,
+    call: _PendingCall,
+    is_shown: Callable[[], bool],
+) -> dict[str, Any] | None:
     """Refuse, ask, or claim the folders the call takes and let it through. A folder may change between the judgment
     and the claim: another session's claim refuses, and new uncommitted changes ask first. Before asking, the call is
     noted as a pending gap in every folder it takes that is not claimed yet, the ones it asks about and the ones it
-    would have claimed without asking, which its step after the call settles."""
+    would have claimed without asking, which its step after the call settles, and the gaps the dialog lists are marked
+    offered; an ask nobody would see, Codex's included, is turned down instead (`dialog_relay`), so it notes and offers
+    nothing."""
     for worktree, owner, caller in verdict.refreshes:
         refresh_owner_process(worktree, owner, caller)
     current = identity() if verdict.claims and not verdict.deny and not verdict.ask else None
@@ -527,9 +537,10 @@ def _settle_verdict(verdict: _Verdict, identity: _IdentityReader, call: _Pending
     if verdict.deny or claimed.deny:
         return _make_decision(_DENY, [*verdict.deny, *claimed.deny])
     elif verdict.ask or claimed.ask:
-        for worktree, gaps in verdict.offered_gaps:
-            offer_gaps(worktree, gaps)
-        _add_pending_gaps([*verdict.pending, *unclaimed, *claimed.pending], identity, call)
+        if is_shown():
+            for worktree, gaps in verdict.offered_gaps:
+                offer_gaps(worktree, gaps)
+            _add_pending_gaps([*verdict.pending, *unclaimed, *claimed.pending], identity, call)
         return _make_decision(_ASK, [*verdict.ask, *claimed.ask])
     else:
         return None

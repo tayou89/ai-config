@@ -251,6 +251,14 @@ class CheckReferencesTest(unittest.TestCase):
         self.fixture.append("scripts/notice-hook.py", "NOTICE = '[NEW NOTICE]'\n")
         self.assert_reported("scripts/notice-hook.py:2: emits [NEW NOTICE], which CLAUDE.md does not list")
 
+    def test_a_notice_a_hook_imports_from_a_module_counts_as_emitted(self) -> None:
+        """A tag a shared module holds as a whole string is emitted by the hooks that import it; other bracketed words
+        in a module, such as a pattern, are not tags."""
+        self.fixture.append("CLAUDE.md", "- Also `[SHARED NOTICE]`.\n")
+        self.fixture.write("scripts/shared_notice.py", "TAG = '[SHARED NOTICE]'\nOPTION = re.compile(r'-[LP]+')\n")
+        self.fixture.append("scripts/notice-hook.py", "from shared_notice import TAG\n")
+        self.assert_passes()
+
     def test_project_instruction_file_is_checked(self) -> None:
         self.fixture.append("AGENTS.md", "\nSee [gone](rules/gone.md).\n")
         self.assert_reported("AGENTS.md:5: link to missing file rules/gone.md")

@@ -407,6 +407,17 @@
         ]
       }
     ],
+    "PermissionRequest": [
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "command": "python3 \"$HOME/.claude/scripts/sub-session-question-hook.py\"",
+            "timeout": 30
+          }
+        ]
+      }
+    ],
     "PreSkillShellCommand": [
       {
         "matcher": "Bash",
