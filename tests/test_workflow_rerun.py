@@ -3,11 +3,12 @@
 
 from __future__ import annotations
 
+import contextlib
 import os
 import shutil
 import subprocess
-import time
 import unittest
+from collections.abc import Iterator
 from pathlib import Path
 from typing import Any
 from unittest import mock
@@ -46,9 +47,12 @@ HIDDEN_WORD = "hidden-word"
 NOT_PLAIN = "more than one re-run in plain words"
 UNREAD_OPTION = "option this check does not read"
 REPEATS = "repeats"
-SHORT_GUARD_SECONDS = 1
+GITHUB_READ_SECONDS_LEFT = 1
 SLOW_ANSWER_SECONDS = 3
 JUDGE_SECONDS = 30.0
+TEST_CLOCK_START_SECONDS = 1000.0
+GITHUB_READ_FAILED = "could not read the workflows on GitHub: gh api "
+GITHUB_TIME_RAN_OUT = "could not read the workflows on GitHub: the time for reading GitHub ran out"
 SIMPLE = """on:
   pull_request:
   push:
@@ -63,6 +67,20 @@ jobs:
       - run: |
           echo {a: 1} &anchor
 """
+
+
+class JudgeClock:
+    """Stands in for the judge's time module: its monotonic clock moves only when a test moves it, so the time the
+    reads before a slow one take on a slow computer never uses up the judgment's shared time and decides which limit a
+    test reaches (GitHub checks of pull requests #219, #221, #224, and #228 and of main, 2026-12-26 and 12-27).
+    subprocess keeps the real clock, so a read longer than the time left is still cut off in real time. It starts at a
+    fixed number, as SleepClock in test_pr_merge.py does."""
+
+    def __init__(self) -> None:
+        self.now = TEST_CLOCK_START_SECONDS
+
+    def monotonic(self) -> float:
+        return self.now
 
 
 def replace_line(old: str, new: str) -> str:
@@ -170,9 +188,14 @@ class WorldTestCase(unittest.TestCase):
     def setUp(self) -> None:
         self.world = WorkflowWorld({"mode": "pull-request", "base": BASE, "requiredChecks": ["checks"]})
         self.addCleanup(self.world.close)
-        patcher = mock.patch.dict(os.environ, self.world.environment)
-        patcher.start()
-        self.addCleanup(patcher.stop)
+        self.clock = JudgeClock()
+        environment = mock.patch.dict(os.environ, self.world.environment)
+        clock = mock.patch.object(workflow_rerun, "time", self.clock)
+
+        environment.start()
+        self.addCleanup(environment.stop)
+        clock.start()
+        self.addCleanup(clock.stop)
 
     def push_files(self, files: dict[str, str]) -> str:
         for name, text in files.items():
@@ -202,7 +225,7 @@ class WorldTestCase(unittest.TestCase):
 class JudgeTest(WorldTestCase):
     def judge(self) -> Any:
         """A workflow_rerun.RerunJudgment; the script is loaded at run time, so its type is not known statically."""
-        return workflow_rerun.judge_rerun(RUN_ID, self.world.original, time.monotonic() + JUDGE_SECONDS)
+        return workflow_rerun.judge_rerun(RUN_ID, self.world.original, TEST_CLOCK_START_SECONDS + JUDGE_SECONDS)
 
     def test_allows_a_run_of_a_repository_whose_workflows_all_fit(self) -> None:
         head = self.push_files({CHECKS_FILE: REAL_WORKFLOW, ".github/workflows/lint.yaml": SIMPLE})
@@ -307,7 +330,7 @@ class JudgeTest(WorldTestCase):
         self.record_run(head)
         with mock.patch.dict(os.environ, {"PATH": str(Path(self.world.root) / "nothing")}):
             self.assertFalse(self.judge().allowed)
-        self.assertFalse(workflow_rerun.judge_rerun(RUN_ID, self.world.original, time.monotonic()).allowed)
+        self.assertFalse(workflow_rerun.judge_rerun(RUN_ID, self.world.original, TEST_CLOCK_START_SECONDS).allowed)
 
 
 class CommandTest(WorldTestCase):
@@ -349,6 +372,19 @@ class CommandTest(WorldTestCase):
         self.assertTrue(judgments)
         self.assertFalse(any(judgment.allowed for judgment in judgments), reasons)
         self.assertIn(reason, reasons)
+
+    @contextlib.contextmanager
+    def move_clock_on_api_reads(self, elapsed_seconds: float) -> Iterator[None]:
+        """Moves the judge's clock when a read of GitHub's API starts, so the reads before it keep the guard's whole
+        time whatever they take, and that read gets exactly the time the test leaves it."""
+        real_read = workflow_rerun._read_api
+
+        def read_api(path: str, github: Any) -> Any:
+            self.clock.now = TEST_CLOCK_START_SECONDS + elapsed_seconds
+            return real_read(path, github)
+
+        with mock.patch.object(workflow_rerun, "_read_api", read_api):
+            yield
 
     def test_allows_a_rerun_by_run_or_job_in_a_safe_repository(self) -> None:
         lines = [
@@ -439,14 +475,27 @@ class CommandTest(WorldTestCase):
 
     def test_refuses_when_the_time_for_reading_has_run_out(self) -> None:
         call = self.expand(RERUN_LINE)[0]
+        reasons = workflow_rerun.judge_rerun_call(call, os.environ, TEST_CLOCK_START_SECONDS).reasons
 
-        self.assertIn("ran out", " ".join(workflow_rerun.judge_rerun_call(call, os.environ, time.monotonic()).reasons))
+        self.assertIn("ran out", " ".join(reasons))
+
+    def test_refuses_without_reading_github_when_earlier_reads_leave_too_little_time(self) -> None:
+        elapsed_seconds = workflow_rerun.GUARD_SECONDS - workflow_rerun.MIN_CALL_SECONDS / 2
+
+        with self.move_clock_on_api_reads(elapsed_seconds):
+            self.assert_refused(RERUN_LINE, GITHUB_TIME_RAN_OUT)
+        self.assertEqual(self.list_api_paths(), [])
 
     def test_refuses_when_github_answers_too_slowly_for_the_guard(self) -> None:
         self.world.update_state(apiDelaySeconds=SLOW_ANSWER_SECONDS)
+        with self.move_clock_on_api_reads(workflow_rerun.GUARD_SECONDS - GITHUB_READ_SECONDS_LEFT):
+            judgments = [item.judgment for item in self.judge_line(RERUN_LINE)]
+        reasons = [reason for judgment in judgments for reason in judgment.reasons]
 
-        with mock.patch.object(workflow_rerun, "GUARD_SECONDS", SHORT_GUARD_SECONDS):
-            self.assert_refused(RERUN_LINE, "timed out")
+        self.assertFalse(any(judgment.allowed for judgment in judgments), reasons)
+        self.assertEqual(len(reasons), 1, reasons)
+        self.assertTrue(reasons[0].startswith(GITHUB_READ_FAILED), reasons)
+        self.assertIn("timed out", reasons[0])
 
     def test_a_failure_inside_the_judge_leaves_the_line_unjudged(self) -> None:
         with mock.patch.object(workflow_rerun, "_list_line_problems", side_effect=RuntimeError("broken")):
