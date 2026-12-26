@@ -3,7 +3,7 @@ name: python
 description: Apply personal Python conventions for PEP 8 naming, formatter-owned layout, uv, ruff, and mypy tooling, and asyncio task handling.
 ---
 
-<!-- Adapted from skills/python/SKILL.md at 0de0df5805a6f3b52ad5334a481c63d13550f932 -->
+<!-- Adapted from skills/python/SKILL.md at 8cddc862fcca16165789a80d0cfde8b73f3c7222 -->
 <!-- Left out or changed on purpose (audited 2026-11-24):
 - The opening paragraph adds the installed-toolchain line, and "Tooling" limits uv add and uvx to authorized scope: codex/MIGRATION.md, "Applied", says the Codex copy adds the authorization preamble.
 - The JavaScript rules point to code-style's references/javascript-and-typescript.md instead of typescript, and the overrides heading says "Overrides of code-style": the Codex code-style keeps the rules JavaScript and TypeScript share there, with "Imports at File Top Only" in its SKILL.md.
@@ -71,7 +71,7 @@ Put every import at the top of the file (PEP 8). Order them as standard library,
 
 ## Constants and Enums
 
-Express a fixed set of string values as a `StrEnum` and a single value as a module constant. `code-style` "Repeated Literals → Constants", "String Literal Constants", and "Constant Location by Scope" otherwise apply unchanged.
+Express a fixed set of string values as a `StrEnum` and a single value as a module constant. `StrEnum` needs Python 3.11, so in a project that must still run on an older Python (such as a check run by macOS's system Python 3.9), write `class Name(str, Enum)` instead and use `.value` wherever a member becomes text: `str()` of such a member gives `Name.MEMBER`, and from 3.11 so does an f-string (checked on 3.9.6 and 3.12.16, 2026-12-27). `code-style` "Repeated Literals → Constants", "String Literal Constants", and "Constant Location by Scope" otherwise apply unchanged.
 
 ## Comments
 
