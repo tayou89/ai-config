@@ -6,4 +6,11 @@ copy=$(mktemp -d "${TMPDIR:-/tmp}/ai-config-commit-check.XXXXXX") || exit 1
 trap 'rm -rf "$copy"' EXIT
 trap 'exit 1' HUP INT TERM
 git checkout-index --all --prefix="$copy/" || exit 1
-python3 "$copy/scripts/check-commit.py"
+# The pull-request check runs the system Python (3.9 on macOS), the oldest these scripts must run on, so the commit
+# check runs it too: python3 from PATH ran a newer one on the MacBook and passed code that check refused (#195).
+python=/usr/bin/python3
+if [ ! -f "$python" ] || [ ! -x "$python" ]; then
+    echo "pre-commit: $python is missing, so the check runs python3 from PATH, which may differ from the pull-request check's" >&2
+    python=python3
+fi
+"$python" "$copy/scripts/check-commit.py"
