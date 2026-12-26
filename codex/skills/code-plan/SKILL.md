@@ -3,11 +3,11 @@ name: code-plan
 description: Prepare evidence-based plans for substantial features, structural changes, complex fixes, or operational changes (settings, scheduled jobs, access, data moves), have them reviewed, and carry them out on your recommendation; skip trivial edits and already settled planning.
 ---
 
-<!-- Adapted from skills/code-plan/SKILL.md at ccc0350b010b3f5d7cb7e167010657f415098db2 -->
+<!-- Adapted from skills/code-plan/SKILL.md at a738c00a3f0a5e998a30cdf96ac7e8054f2fec90, skills/code-plan/references/plan-checks.md at 531c3f98e950d3d6886954fe0392fe5bb7628bba, skills/code-plan/references/plan-files.md at b46fdeb6f137deca63d58b664435922ea4ec526e -->
 <!-- Left out or changed on purpose (audited 2026-11-24):
 - The opening authorization line, and sections 7 and 9 reuse existing answers instead of asking again: Codex permissions (codex/MIGRATION.md, "Repeated plan/build/commit approvals"). Section 10 also asks to confirm the commit is your own and unpushed before amending, which Claude's commit wrapper checks.
 - Section 1 uses the project's plan folder or plans/ and leaves global Git ignore settings to the shared install: codex/MIGRATION.md, "claude-plans/ plus global Git ignore changes".
-- Section 3 names typescript for .ts only: the Codex code-style still holds the rules JavaScript and TypeScript share, which Claude moved into typescript on 2026-11-12.
+- Section 3 names typescript for .ts only: the Codex code-style keeps the rules JavaScript and TypeScript share.
 - Section 3b adds how a review applies the check, since Codex reviews plans and installs nothing (user decision, 2026-11-24).
 - Section 3c says "command guards and approval reviews": Codex has no shell guard hook (codex/MIGRATION.md, "Claude commit wrapper and PreToolUse hooks").
 - Section 9 lets work that does not depend on the halted design go on, and section 12 names the session's status record instead of memory alone: Codex wording kept on restoring the Claude text (user decision, 2026-11-24).
@@ -15,6 +15,11 @@ description: Prepare evidence-based plans for substantial features, structural c
 -->
 
 # Plan Workflow
+
+Procedures needed only for one kind of step are in reference files beside this skill; read the one that applies before that step:
+
+- [references/plan-files.md](references/plan-files.md) before writing a plan version or its commit groups, before a plan gains a child plan, is split, or is marked complete, before writing a revision, and before deferring a verification or batching it across plans.
+- [references/plan-checks.md](references/plan-checks.md) before planning a fix of a failure, before running the mock feasibility check or the formatter check, and before trying a plan's code in the project as evidence for it.
 
 Follow the current user request, applicable project instructions, and Codex permissions. Existing explicit authorization remains valid; do not ask again for the same approved action. These are personal working conventions, not universal language requirements.
 
@@ -27,9 +32,8 @@ Use the project's existing plan/document location; otherwise use `plans/` at the
 - Filename: `plan-{feature-name}.md` (English kebab-case)
 - Existing file: add new version at top (keep previous versions)
 - New file: create fresh
-- **Parent-child structure**: Child plans live in a subfolder named after the parent's topic (parent filename without `plan-` prefix and `.md` suffix). When a plan first gains children, the parent stays where it is and its children go into that folder beside it (`plan-foo.md` with `foo/plan-bar.md`); grandchildren recurse (`foo/bar/plan-baz.md`). Standalone plans (no children) stay flat at `plans/plan-xxx.md`.
-- **Split rule**: If parent file exceeds ~30k tokens OR a task is conceptually separate, create a child plan following the structure above. Include `### Parent Plan` section with the parent's relative path (such as `../plan-foo.md`), version, task reference, prerequisites. Update parent's task entry with a cross-reference to the new file.
-- **Completion marking**: When a plan's latest version's work is fully complete (all implementation steps committed, no follow-up scope remaining, no further versions expected), change the latest version's status line to `COMPLETED (<commit-hash>)` and keep the file's name and place: a plan is never renamed or moved once written, since renaming 16 plans broke 327 links in 42 notes, besides memory, pull requests, and other plans (2026-12-17). Earlier `.done.md` names stay. Active plans: `grep -r -m1 -H --include='plan-*.md' --exclude='*.done.md' '^## v[0-9]' plans | grep -v '| COMPLETED'`.
+- **Child plans**: when a plan file exceeds ~30k tokens or a task is conceptually separate, split it into a child plan, placed and linked as [references/plan-files.md](references/plan-files.md) "Parent and child plans" sets.
+- **Completion marking**: when a plan's latest version is fully complete, mark it `COMPLETED (<commit-hash>)` and never rename or move the plan, as [references/plan-files.md](references/plan-files.md) "Completion marking" sets.
 
 ## 3. Reference Relevant Skills
 
@@ -68,15 +72,15 @@ Before drafting any plan, perform all of the following. Skipping any is the root
 2. **3+ alternatives required**: Never propose the first working design. Evaluate at least three: (a) the dominant local pattern, (b) an industry-standard pattern for this concern (Observer, Strategy, etc.), (c) any cross-cutting-concern separation form. Compare them on the shared decision axes, naming the lifetime assumptions, failure conditions, and evidence that tell them apart. Present the best, not the first found.
 3. **Cross-cutting policy fields vs metadata**: Behavior-controlling flags (cancel policy, retry policy, timeout policy) belong as top-level fields on the entity, at the same level as other policy fields, not crammed into `metadata`/generic data containers. `metadata` is for identifiers and payload, not for policy.
 4. **Shared resources**: For a quota, port, lock, or other resource that several sessions or processes use at once, name its single owner and how concurrent users reserve and release it, and check the rules that already gate that resource for conflicts, since a read-only check cannot stop two users from taking the same share (user decision, 2026-11-17).
-5. **Earlier repairs**: For a plan that fixes a failure, state the failed expectation and record `Earlier repairs:` with each earlier repair of it found in the commits, plans, and notes, searched by behavior and mechanism rather than only by file name or commit type, with what each was meant to prevent and whether it was in place when the failure recurred, or `none found` with where you searched. When there are any, say what they left in place and why this plan reaches it, as the root-cause principle in the global instructions describes (user decisions, 2026-11-18 and 2026-11-20).
+5. **Earlier repairs**: For a plan that fixes a failure, state the failed expectation and record `Earlier repairs:` with each earlier repair found, searched by behavior and mechanism, or `none found` with where you searched, as [references/plan-checks.md](references/plan-checks.md) "Earlier repairs" sets and the root-cause principle in the global instructions describes (user decisions, 2026-11-18 and 2026-11-20).
 6. **Evidence before first showing**: Before a plan is first presented or sent to its independent review, and again for the parts a revision changes, tie each acceptance criterion and safety boundary it affects to the existing behavior and decisions it relies on, with their sources (reusing versioned evidence that still applies, and investigating the rest under 4c), the cases that could break it (unknown, failed, partial, repeated, and concurrent, where they change the outcome), and a check that tells success from failure, saying for a test with stand-ins what stays real and which claim it cannot prove. For a step that changes something running, record its precondition, completion evidence, state if interrupted, and undo, and link the install, generated-copy, documentation, and handover changes to the steps they complete. Keep this in the plan's own steps and tables rather than a second checklist (decision 2026-12-05).
 7. **Actions left to the user**: For each action a plan or handover leaves to the user, separate the user's decision or authorization from its execution, and record the routes checked, the tools that session has, and the rule or observed limit that stops the session from executing it; a missing API, a needed approval, or a cost of the session's route (such as interrupting an app the user is using) does not by itself make execution the user's, so ask approval for that cost and offer the user's own step only as an alternative with its own cost; unverified routes stay marked unverified, and a recurring user action counts as ongoing cost (decision 2026-12-05).
 
 ## 4b. Plan Revision Minimization
 
-v2+ plan revisions are failure signals — the design thinking that led to v(N+1) should have happened at v1. Acceptable revisions: user requirement change, externally-discovered constraint. Unacceptable: design omissions that section 4a should have caught (missed duplication, missed owner, missed alternative). When evidence shows the design is wrong, revise at once, however large the change, rather than finishing on it: the omission is the failure, not the revision (user decision, 2026-11-18).
+v2+ plan revisions are failure signals — the design thinking that led to v(N+1) should have happened at v1. When evidence shows the design is wrong, revise at once, however large the change, rather than finishing on it: the omission is the failure, not the revision (user decision, 2026-11-18).
 
-When a revision happens, in the new version's "Changes from v(N-1)" section, briefly state what v(N-1) missed and why. Then check whether the miss should become a permanent rule and, if so, record it at once as `collaboration-core` "Decisions and corrections" describes; one correction is enough.
+Before writing a revision, read [references/plan-files.md](references/plan-files.md) "Revisions": which revisions are acceptable, what to record about the miss, marking previous versions `SUPERSEDED`, and keeping the new version complete.
 
 ## 4c. Plan Completeness
 
@@ -94,56 +98,19 @@ Commit messages follow git-commit skill rules separately.
 
 New plan = v1, revision = previous version + 1.
 
-```markdown
-## v{N} — {YYYY-MM-DD} | PENDING REVIEW
-{revision only: ### Changes from v{N-1}\n- change list}
-
-### Goal
-What and why, concisely.
-
-### Implementation Steps
-1. Step-by-step plan with before/after diff blocks:
-
-\`\`\`diff
-# path/to/file.ts (L42-45)
-- old code
-+ new code
-\`\`\`
-
-### Architecture (if structural changes)
-Module relationships, data flow, inheritance in ASCII diagrams. Skip for simple file edits.
-
-### Files to Modify / Create
-- `path/to/file.ts` — reason
-
-### Test Approach
-- How to verify
-```
-
-**Revision rules**: Mark previous version as `SUPERSEDED`. New version must be **independent and complete** — don't reference previous versions ("same as v2"). Keep previous versions as history.
+Write each version with the headings of the template in [references/plan-files.md](references/plan-files.md) "Version template": a `## v{N} — {YYYY-MM-DD} | PENDING REVIEW` line, `### Changes from v{N-1}` in a revision, then Goal, Implementation Steps with before/after diff blocks, Architecture for structural changes, Files to Modify / Create, and Test Approach.
 
 ## 6. Mock Feasibility Check (mandatory for type/signature-changing plans)
 
-When the plan changes generic signatures, interface contracts, callback signatures, or types used across multiple consumers/providers, perform a mock feasibility check **before the plan's review**:
+When the plan changes generic signatures, interface contracts, callback signatures, or types used across multiple consumers/providers, perform a mock feasibility check **before the plan's review**, following [references/plan-checks.md](references/plan-checks.md) "Mock feasibility steps": a scratch-copy baseline and the full test suite before and after the change, generic variance, internal call chains, and the result line in the plan body. Failure → revise the plan before its review. A plan that only adds optional fields may skip it with the note that file gives.
 
-1. **Extract sample code's key signatures** — interface definitions, function signatures, generic declarations, call-site examples.
-2. **Prepare a scratch copy of the project** (a temporary worktree or copy of the current commit, with its own configuration and dependencies), stubbing only consumers and providers that do not exist yet (or a TypeScript playground for `.ts` when the project has no code yet).
-3. **Run the language's type checker and the project's full test suite** — `tsc --noEmit` for TypeScript, `mypy` for Python with type hints, `cargo check` for Rust, etc. — on the unchanged copy for a baseline, then apply the change and run the same commands again. Existing tests exercise signatures and behavior, also through subprocesses and fixtures that never name the changed code, so a search cannot pick the tests that matter: running only the new tests once missed three broken existing tests (2026-11-16). Focused runs may come first for quick feedback but never replace the full run; follow a narrower set only where the project's rules name one, and when the full run cannot finish, record the check as incomplete, not passed.
-4. **Map variance positions** of every generic parameter in the plan (covariant / contravariant / invariant). Confirm the variance is what the plan assumes — sibling-generic assignability often fails silently when a callback puts `T` in argument position. See `typescript` skill "Generic Variance — Plan-Time Check" for details.
-5. **Trace internal call chains**. If method A calls method B, and B's signature changes, A must still compile. Map A→B→C... chains explicitly.
-6. **Record result in the plan body** — `Mock feasibility: passed` only when every required check finished with no new failures (with what was stubbed and the baseline and trial results: counts and the names of failures and skips), `Mock feasibility: failed (reason)`, or `Mock feasibility: incomplete (what did not run and why)`.
-
-Failure → revise the plan before its review. Don't defer this to implementation — implementation surprises ("the plan compiled in isolation but the whole project doesn't") almost always trace back to skipping this step.
-
-**Skip allowed only when**: the plan adds optional fields without changing existing signatures, generics, or call chains. Even then, briefly note `Mock feasibility: skipped (additive-only change)` in the plan body for traceability.
-
-Run the same baseline and full-suite steps whenever a plan's code is tried in the project as evidence for the plan, whether or not it changes signatures; an isolated experiment shows only the property it tests.
+Run the same baseline and full-suite steps from that file whenever a plan's code is tried in the project as evidence for the plan, whether or not it changes signatures; an isolated experiment shows only the property it tests.
 
 ## 6a. Style Compliance Check (mandatory before review)
 
 Before the plan's review, audit every diff block line-by-line against every rule of `code-style` and the language skill, not a subset. Record result in plan body — `Style compliance: passed (rules audited: ...)` or `Style compliance: failed (reason → fixed)`. Failure → revise diff before review; don't carry violations into implementation.
 
-**Formatter check**: When the project uses or the plan adopts an auto-formatter or a linter with automatic fixes, run them in the project's order (fixes, then formatting) over sample code that exercises every wrapping and layout rule the plan keeps: a wrapped condition, a long signature and call, multi-item collections and imports, and blank lines between definitions. Sample code without those cases passes trivially and hides conflicts. Formatter output overrides hand style; where they differ, follow the formatter and record which one wins in the language skill, not only in the plan. Record `Formatter check: passed (<tool> <version>, cases exercised)` or the differences found and how they were resolved.
+**Formatter check**: When the project uses or the plan adopts an auto-formatter or a linter with automatic fixes, run them over the plan's sample code before the review as [references/plan-checks.md](references/plan-checks.md) "Formatter check" sets (the layout cases to exercise, the language skill record, the result line); formatter output overrides hand style, and the plan records the result.
 
 ## 7. Review, Show, and Go On
 
@@ -165,17 +132,13 @@ Plans are written at a point in time and may omit applicable rules. When executi
 
 Plan steps ≠ commit count. Group steps so each commit is **independently buildable, self-sufficient (a reviewer understands why without reading the next commit), and revertable as one topic**. Write proposed commit groups in the plan alongside the step list — don't default to one-commit-per-step.
 
-Belong-together signals: a definition with its first consumer ("introduce X" with X actually used); a producer change with the contract tightening it enables; small follow-up cleanup that depends on a prior structural change. If splitting them leaves one commit reading as "why is Y still stale?", fold into one. Decide by topic, not by step count or LOC.
+Group by topic, not by step count or LOC; [references/plan-files.md](references/plan-files.md) "Commit groups" lists the signals that steps belong together.
 
 If a partial commit was already made and the follow-up completes the picture, amend it before pushing rather than landing the orphan commit, once you have confirmed it is your own and unpushed. Never rewrite someone else's work or published history without explicit approval.
 
 ## 11. Verification Batching
 
-Verification with high setup cost (live runtime, simulator startup, external service stubs, manual operator steps) should be **batched across plans that touch the same system or pattern**. Don't run the same expensive verification twice when one round can cover both.
-
-Batch-together signals: shared external system, shared simulator/harness setup, shared operator-driven flow, same pattern being introduced across multiple plans (validation, retry, caching, etc.). Don't batch unrelated topics — a problem in one section blocks the whole batch.
-
-When deferring verification, record in the plan **what other plans the verification will batch with** so the deferral isn't forgotten and individual plans don't get pushed without coverage.
+Batch verification with high setup cost (live runtime, simulator startup, external service stubs, manual operator steps) across plans that touch the same system or pattern, and when deferring one, record in the plan which plans it batches with, as [references/plan-files.md](references/plan-files.md) "Verification batching" sets.
 
 ## 12. After Each Commit
 

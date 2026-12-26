@@ -84,6 +84,7 @@ try:
         read_interpreter,
         read_program,
     )
+    from dialog_relay import DialogCheck
     from hook_failure import (
         DECISION_KEY,
         OUTPUT_KEY,
@@ -173,6 +174,7 @@ _MISSING_MODE = "missing"
 _REASON_KEY = "permissionDecisionReason"
 _PASS_DECISION = "pass"
 _ERROR_DECISION = "error"
+_RELAYED_DECISION = "relayed"
 _RECORD_DECISION_KEY = "decision"
 _RECORD_ERROR_KEY = "error"
 _CODE_TOOL = "REPL"
@@ -1620,6 +1622,7 @@ _SAFETY_SCRIPTS = frozenset(
         "command_calls",
         "command_reading",
         "commit_arguments",
+        "dialog_relay",
         "folder_owner",
         "harmless_calls",
         "hook_failure",
@@ -1929,17 +1932,22 @@ class Judgment:
 
 
 def make_output(hook_input: dict[str, Any]) -> dict[str, Any] | None:
-    """The guard's answer while it enforces."""
-    return _judge_and_record(hook_input, enforced=True).output
+    """The guard's answer while it enforces, an ask nobody would see turned down with its question (`dialog_relay`)."""
+    return _judge_and_record(hook_input, enforced=True, settle=DialogCheck(hook_input).relay_unseen_ask).output
 
 
-def _judge_and_record(hook_input: dict[str, Any], enforced: bool) -> Judgment:
+def _judge_and_record(
+    hook_input: dict[str, Any],
+    enforced: bool,
+    settle: Callable[[dict[str, Any] | None], dict[str, Any] | None] | None = None,
+) -> Judgment:
     """The judgment, after its log line: every line while observing, and while enforcing what
     `_is_recorded_while_enforcing` keeps. `enforced` says whether the call took the path where the guard answers and
-    an error refuses. An error's line names its call as the others do, with the error's kind but not its message, so
-    the log holds no secrets (review of the enforcing preparation, 2026-12-05)."""
+    an error refuses, and `settle` turns its answer into the one given, an ask turned down unseen logged as relayed.
+    An error's line names its call as the others do, with the error's kind but not its message, so the log holds no
+    secrets (review of the enforcing preparation, 2026-12-05)."""
     try:
-        judgment = judge(hook_input)
+        judgment = _settle_judgment(judge(hook_input), settle)
     except Exception as error:
         error_record = {
             _RECORD_DECISION_KEY: _ERROR_DECISION,
@@ -1953,6 +1961,19 @@ def _judge_and_record(hook_input: dict[str, Any], enforced: bool) -> Judgment:
         if judgment.record is not None and (not enforced or _is_recorded_while_enforcing(hook_input, judgment)):
             _append_log({**judgment.record, _ENFORCED_KEY: enforced})
         return judgment
+
+
+def _settle_judgment(
+    judgment: Judgment,
+    settle: Callable[[dict[str, Any] | None], dict[str, Any] | None] | None,
+) -> Judgment:
+    output = settle(judgment.output) if settle is not None else judgment.output
+    is_relayed = output is not None and judgment.output is not None and output != judgment.output
+
+    if is_relayed and judgment.record is not None:
+        return Judgment(output, {**judgment.record, _RECORD_DECISION_KEY: _RELAYED_DECISION})
+    else:
+        return Judgment(output, judgment.record)
 
 
 def _is_recorded_while_enforcing(hook_input: dict[str, Any], judgment: Judgment) -> bool:
