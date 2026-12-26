@@ -765,6 +765,16 @@ class MergeTest(unittest.TestCase):
         self.assertEqual(result.returncode, EXIT_MERGED, result.stderr)
         self.assertIn("changes what its own checks run (.github/workflows/checks.yml)", result.stdout)
 
+    def test_warns_when_the_pull_request_changes_the_install(self) -> None:
+        """The install writes the Git hook link that runs the commit check, so changing it can disconnect that check."""
+        worktree, _ = self.make_task(1, "task-a", "a.txt")
+        self.world.commit_file(worktree, "scripts/install.py", "print('install')\n", "Chore: change the install")
+        self.world.git(worktree, "push", "-q", "origin", "task-a")
+        result = self.merge(worktree)
+
+        self.assertEqual(result.returncode, EXIT_MERGED, result.stderr)
+        self.assertIn("changes what its own checks run (scripts/install.py)", result.stdout)
+
     def wait_for_gh_call(self, prefix: list[str]) -> None:
         deadline = time.monotonic() + 60
 

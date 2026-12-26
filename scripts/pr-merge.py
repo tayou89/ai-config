@@ -164,7 +164,8 @@ UNSTABLE_MERGE_STATE = "UNSTABLE"
 BLOCKED_MERGE_STATE = "BLOCKED"
 UNKNOWN_MERGE_STATE = "UNKNOWN"
 SETTLING_MERGE_STATES = (UNSTABLE_MERGE_STATE, BLOCKED_MERGE_STATE, UNKNOWN_MERGE_STATE)
-GATE_PATHS = (POLICY_FILE, ".github/workflows/", ".githooks/", "scripts/check-commit.py")
+# install.py writes the Git hook link that runs the commit check, so a change to it can disconnect that check.
+GATE_PATHS = (POLICY_FILE, ".github/workflows/", ".githooks/", "scripts/check-commit.py", "scripts/install.py")
 CONFIRM_ATTEMPTS = 6
 CONFIRM_DELAY_SECONDS = 2.0
 MERGEABLE = "MERGEABLE"

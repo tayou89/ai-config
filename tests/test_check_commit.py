@@ -2,9 +2,10 @@
 
 Each test builds a small repository with the real check script, the real
 hook, a stand-in sync script, and a one-file test suite that reads
-value.txt from the copied index. Commits go through plain git with
-core.hooksPath set, as they do in the shared checkout. The parallel test
-run that only GitHub's check uses is tested on small test folders of its own.
+value.txt from the copied index. Commits go through plain git and the
+link install.py writes in the repository's Git hooks folder, as they do in
+the shared checkout. The parallel test run that only GitHub's check uses is
+tested on small test folders of its own.
 """
 
 from __future__ import annotations
@@ -26,9 +27,11 @@ from unittest import mock
 
 from workflow_world import load_script
 
+install = load_script("install")
 REPOSITORY_ROOT = Path(__file__).resolve().parent.parent
 RUNNER = "scripts/check-commit.py"
 HOOK_FILE = ".githooks/pre-commit"
+LINK_FILE = ".git/hooks/pre-commit"
 COPIED_FILES = (RUNNER, "scripts/secret_files.py", HOOK_FILE)
 PRIVATE_INDEX_VARIABLE = "GIT_INDEX_FILE"
 GOOD_VALUE = "good\n"
@@ -201,7 +204,7 @@ class CheckCommitFixture:
         (self.repository / TESTS_FOLDER / "test_sample.py").write_text(SAMPLE_TEST)
         (self.repository / "value.txt").write_text(GOOD_VALUE)
         self.run_git("init", "-q", "-b", "main")
-        self.run_git("config", "core.hooksPath", ".githooks")
+        install.write_executable_text(self.repository / LINK_FILE, install.COMMIT_HOOK_TEXT)
         self.run_git("add", ".")
         self.run_git("commit", "-q", "-m", "Chore: seed")
 
@@ -247,8 +250,6 @@ class CheckCommitFixture:
         shutil.copy2(REPOSITORY_ROOT / SIZE_SCRIPT, self.repository / SIZE_SCRIPT)
         for path, size in SIZE_RULE_FILES.items():
             self.write(path, "x" * size)
-        for path, ceiling in load_script("check-rule-size").SKILL_CEILINGS.items():
-            self.write(path, "x" * ceiling)
         self.write("codex/settings.json", SIZE_SETTINGS)
         self.write(SIZE_RECORD, '{"claude": 2000, "claude_project": 1000, "codex_global": 1000}\n')
         (self.codex_home / "sessions").mkdir(parents=True)

@@ -3,10 +3,10 @@ name: python
 description: Apply personal Python conventions for PEP 8 naming, formatter-owned layout, uv, ruff, and mypy tooling, and asyncio task handling.
 ---
 
-<!-- Adapted from skills/python/SKILL.md at 0de0df5805a6f3b52ad5334a481c63d13550f932 -->
+<!-- Adapted from skills/python/SKILL.md at 8cddc862fcca16165789a80d0cfde8b73f3c7222 -->
 <!-- Left out or changed on purpose (audited 2026-11-24):
 - The opening paragraph adds the installed-toolchain line, and "Tooling" limits uv add and uvx to authorized scope: codex/MIGRATION.md, "Applied", says the Codex copy adds the authorization preamble.
-- The JavaScript rules are named as code-style rules, and the overrides heading says "Overrides of code-style": the Codex code-style still holds the rules JavaScript and TypeScript share, which Claude moved into typescript on 2026-11-12.
+- The JavaScript rules point to code-style's references/javascript-and-typescript.md instead of typescript, and the overrides heading says "Overrides of code-style": the Codex code-style keeps the rules JavaScript and TypeScript share there, with "Imports at File Top Only" in its SKILL.md.
 - "Mis-declared sync functions" keeps intentional background work as it is and demotes an async def only when the public return contract allows: codex/MIGRATION.md, "Applied" and "Clarified Technical Assumptions".
 -->
 
@@ -60,18 +60,18 @@ Python has no access modifiers, so `code-style` "Minimum Access Exposure" is exp
 ## Control Flow and Comparisons
 
 - **Explicit else** ("Always Write Explicit else") and **no void return or guard raise** ("No Early Void Return / Guard Throw") apply unchanged. A project that follows this skill turns off ruff's RET505–RET508 (superfluous `else` after `return`, `raise`, `continue`, or `break`), because they require the opposite.
-- **Returning `None`:** a function annotated `-> T | None` ends every path with a return, so write `else: return None` where "No Unnecessary `return undefined`" would omit the branch. Otherwise mypy reports a missing return statement and ruff RET503 flags it.
-- **Comparisons:** compare values with `==` and `!=`, and `None` with `is None` and `is not None` (PEP 8), in place of "Strict Equality Only".
-- **Truthiness** ("Nullish Checks"): use `if value:` when `0`, `""`, and empty collections are not valid values, and `is None` when they are.
+- **Returning `None`:** a function annotated `-> T | None` ends every path with a return, so write `else: return None` where the JavaScript rule "No Unnecessary `return undefined`" would omit the branch. Otherwise mypy reports a missing return statement and ruff RET503 flags it.
+- **Comparisons:** compare values with `==` and `!=`, and `None` with `is None` and `is not None` (PEP 8), in place of the JavaScript rule "Strict Equality Only".
+- **Truthiness** (the JavaScript rule "Nullish Checks"): use `if value:` when `0`, `""`, and empty collections are not valid values, and `is None` when they are.
 - **Braces** ("Control Flow Braces") do not apply. Indentation delimits blocks, and each body stays on its own line; the formatter splits `if x: y` anyway.
 
 ## Imports
 
-Put every import at the top of the file (PEP 8). Order them as standard library, third-party packages, then first-party modules, with one blank line between groups, as ruff's isort rules (`I`) enforce. This replaces `code-style` "Import Ordering", which puts no blank lines between groups.
+Put every import at the top of the file (PEP 8). Order them as standard library, third-party packages, then first-party modules, with one blank line between groups, as ruff's isort rules (`I`) enforce. This replaces "Import Ordering" in [code-style's JavaScript and TypeScript rules](../code-style/references/javascript-and-typescript.md), which puts no blank lines between groups.
 
 ## Constants and Enums
 
-Express a fixed set of string values as a `StrEnum` and a single value as a module constant. `code-style` "Repeated Literals → Constants", "String Literal Constants", and "Constant Location by Scope" otherwise apply unchanged.
+Express a fixed set of string values as a `StrEnum` and a single value as a module constant. `StrEnum` needs Python 3.11, so in a project that must still run on an older Python (such as a check run by macOS's system Python 3.9), write `class Name(str, Enum)` instead and use `.value` wherever a member becomes text: `str()` of such a member gives `Name.MEMBER`, and from 3.11 so does an f-string (checked on 3.9.6 and 3.12.16, 2026-12-27). `code-style` "Repeated Literals → Constants", "String Literal Constants", and "Constant Location by Scope" otherwise apply unchanged.
 
 ## Comments
 
@@ -79,7 +79,7 @@ Express a fixed set of string values as a `StrEnum` and a single value as a modu
 
 ## asyncio
 
-These are the Python forms of the `code-style` async rules ("Remove Unnecessary async", "Sync Return When Signature Allows", "await Over Promise Chains", "Floating Promises in Fan-out Callbacks", "Await Only Thenables", and "throw Over Promise.reject"):
+These are the Python forms of the async rules in [code-style's JavaScript and TypeScript rules](../code-style/references/javascript-and-typescript.md) ("Remove Unnecessary async", "Sync Return When Signature Allows", "await Over Promise Chains", "Floating Promises in Fan-out Callbacks", "Await Only Thenables", and "throw Over Promise.reject"):
 
 - **No `async` without `await`:** declare `async def` only when the body uses `await`, `async for`, or `async with`; otherwise write `def`. When a callback type accepts both a plain and an awaitable return, write the plain function.
 - **No floating coroutines or tasks:** await every coroutine, since calling a coroutine function without `await` never runs it (mypy reports `unused-coroutine`). Keep every `asyncio.create_task()` result in its owner and await or cancel it before the owner stops: the event loop holds tasks only weakly, so an unreferenced task can be garbage-collected mid-run and its exception is never seen (ruff RUF006 flags a discarded task).
@@ -106,6 +106,8 @@ async def load_pages(urls: list[str]) -> list[str]:
 ```
 
 ## Overrides of code-style
+
+The JavaScript rules named here are in [code-style's JavaScript and TypeScript rules](../code-style/references/javascript-and-typescript.md), and `typescript` "Type/Interface Section — No Blank Lines Between" is in typescript.
 
 | `code-style` rule | Python rule |
 | --- | --- |

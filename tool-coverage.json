@@ -80,7 +80,7 @@
       "tools": [
         "*"
       ],
-      "summary": "Git runs this repository's commit check (tests, rule checks, and live-looking secrets on added lines) on every commit in its checkouts, whoever commits, since install.py points core.hooksPath at .githooks.",
+      "summary": "Git runs this repository's commit check (tests, rule checks, and live-looking secrets on added lines) on every commit in its checkouts and their worktrees, whoever commits, since install.py links .git/hooks/pre-commit to each worktree's .githooks/pre-commit.",
       "limits": "commits to this repository that fail its checks or add a live-looking secret",
       "remains": "commits in other repositories, and a commit made with --no-verify",
       "check": {
@@ -88,7 +88,7 @@
         "tests": [
           "tests/test_check_commit.py::CheckCommitTest.test_failing_content_stops_the_commit",
           "tests/test_check_commit.py::CheckCommitTest.test_added_token_stops_the_commit",
-          "tests/test_install.py::InstallerTest.test_points_hooks_path_at_commit_check"
+          "tests/test_install.py::InstallerTest.test_links_commit_check"
         ]
       }
     },
@@ -368,6 +368,39 @@
       "state": "None.",
       "on_failure": {
         "PreToolUse": "own error: exits 1; failed run: continue"
+      }
+    },
+    "design-page-guard-hook.py": {
+      "entry": "run_hook",
+      "events": [
+        "PreToolUse",
+        "PostToolUse"
+      ],
+      "inputs": [
+        "hook_event_name",
+        "tool_name",
+        "tool_input.fileKey",
+        "tool_input.code",
+        "tool_input.currentPageId",
+        "tool_input.nodeId",
+        "tool_input.nodeIds",
+        "tool_input.parentNodeId",
+        "tool_input.repairFrom",
+        "tool_input.command",
+        "tool_response.stdout",
+        "tool_response.interrupted",
+        "permission_mode",
+        "cwd",
+        "session_id",
+        "agent_id"
+      ],
+      "environment": [
+        "CLAUDE_CONFIG_DIR"
+      ],
+      "state": "Reads .agent-protected-pages.json at the top of the session's worktree and of its original checkout, and the session's review records in design-page-guard/ in the Claude folder; after a shell call that ran design-review-record.py for a file and printed its marker line, appends a record for the session and agent there and removes record files older than 14 days.",
+      "on_failure": {
+        "PreToolUse": "own error: refuses; failed run: block",
+        "PostToolUse": "own error: exits 1; failed run: default"
       }
     },
     "pipe-status-hook.py": {
@@ -1684,6 +1717,39 @@
           "path": "*",
           "status": "missing",
           "reason": "Not in the first group connected to Codex (plan of 2026-12-01); each later check gets its own plan."
+        }
+      ]
+    },
+    {
+      "id": "design-page-guard.refuse-unguarded-write",
+      "entry": "design-page-guard-hook.py",
+      "action": "block",
+      "summary": "Until the agent records the task's finished review for a design file whose project lists protected pages, puts the page guard before use_figma code (refusing the call and showing the guard in auto mode or an unknown mode), which refuses writes to those pages and to file-wide variables, styles, annotation categories, and library imports inside the design tool before they run; refuses code naming globalThis or carrying an older guard, generate_image and send_code_to_figma, and upload_assets and generate_vector_illustration calls whose currentPageId is not an unprotected page or that name a node.",
+      "restrictions": {
+        "codex": [
+          "codex-review-read-only"
+        ],
+        "agy": [
+          "gemini-review-read-only"
+        ]
+      },
+      "rows": [
+        {
+          "environment": "claude-code",
+          "path": "PreToolUse Figma use_figma, upload_assets, generate_image, generate_vector_illustration, send_code_to_figma",
+          "status": "applied",
+          "evidence": {
+            "kind": "suite",
+            "tests": [
+              "tests/test_design_page_guard_hook.py::DesignPageGuardHookTest"
+            ]
+          }
+        },
+        {
+          "environment": "codex-macos",
+          "path": "*",
+          "status": "missing",
+          "reason": "Not in the first group connected to Codex (plan of 2026-12-01), and Codex hooks on connector tool calls are not tested; each later check gets its own plan."
         }
       ]
     },

@@ -109,12 +109,14 @@ the claude and codex commands. Sign-ins stay manual and are listed at the end.
 
 It records the working checkout in .ai-config-install/checkout inside the
 Claude folder, where the session-start hook runs --check, and points that
-checkout's core.hooksPath at .githooks, so every commit there runs
-scripts/check-commit.py on the content being committed. A run from another
+checkout's shared Git folder at .githooks/pre-commit through a link in its
+hooks/ folder, so every commit there, in any of its worktrees, runs that
+worktree's scripts/check-commit.py on the content being committed; it
+removes a core.hooksPath there, which would hide the link. A run from another
 copy of the repository keeps a recorded checkout that still has
 scripts/install.py; --checkout names the one to record instead.
 --leave-checkout reads and writes nothing in the recorded checkout: no
-record, no core.hooksPath, no fast-forward, and --check compares only the
+record, no commit-check link, no fast-forward, and --check compares only the
 installed setup. The scheduled install (auto-install.py) runs this way from
 a clone in the home folder, since macOS keeps background jobs out of the
 Desktop folder the checkout lives in.
@@ -307,6 +309,10 @@ RUNTIME_SCRIPTS = (
     "notes-place-hook.py",
     "plan-reminder-hook.py",
     "pipe-status-hook.py",
+    "design-page-guard.js",
+    "design_pages.py",
+    "design-review-record.py",
+    "design-page-guard-hook.py",
     "tab-revive.py",
     "orca-tab-sweep.py",
     "scheduled-jobs.py",
@@ -363,6 +369,22 @@ WINDOWS_SYSTEM_FOLDER = ("windows", "system32")
 WINDOWS_NEWLINE = "\r\n"
 UNIX_NEWLINE = "\n"
 COMMIT_HOOKS_DIRECTORY = ".githooks"
+COMMIT_HOOK_NAME = "pre-commit"
+GIT_HOOKS_DIRECTORY = "hooks"
+COMMIT_HOOK_MARK = "# Written by ai-config scripts/install.py"
+# Git looks for hooks in the shared Git folder when core.hooksPath is unset and runs them from the top of the working
+# tree being committed (githooks), so this one file runs each worktree's own commit check. A relative core.hooksPath did
+# the same until Claude Code, making a worktree, rewrote it into an absolute path to the original checkout in the shared
+# config (reproduced with 2.1.317 on 2026-11-24 and 2.1.357 on 2026-12-27), so every worktree ran the original's hook.
+COMMIT_HOOK_TEXT = f"""#!/bin/sh
+{COMMIT_HOOK_MARK}: runs the commit check of the working tree being committed.
+if [ -f {COMMIT_HOOKS_DIRECTORY}/{COMMIT_HOOK_NAME} ]; then
+    exec {COMMIT_HOOKS_DIRECTORY}/{COMMIT_HOOK_NAME} "$@"
+else
+    echo "{COMMIT_HOOK_NAME}: $(pwd) has no {COMMIT_HOOKS_DIRECTORY}/{COMMIT_HOOK_NAME}, so this commit is refused." >&2
+    exit 1
+fi
+"""
 MERGE_BY_NAME_KEYS = ("enabledPlugins", "extraKnownMarketplaces", "env")
 PLUGIN_CONFIGS_KEY = "pluginConfigs"
 PLUGIN_OPTIONS_KEY = "options"
@@ -729,6 +751,18 @@ VERSION_OPTION = "--version"
 VERSION_PATTERN = re.compile(r"\d+(?:\.\d+)+")
 UNKNOWN_VERSION = "version unknown"
 UNIGNORED_SECTION = "Paths Git should ignore in every repository but does not here"
+COMMIT_CHECK_SECTION = "Where the commit check does not hold in the working checkout"
+LOCAL_GIT_SCOPE = "local"
+GIT_NULL_SEPARATOR = "\0"
+WORKTREE_FIELD_SEPARATOR = " "
+GIT_ORIGIN_FILE_PREFIX = "file:"
+GIT_CONFIG_FILE = "config"
+PATH_FORMAT_OPTION = "--path-format=absolute"
+READ_BITS = stat.S_IRUSR | stat.S_IRGRP | stat.S_IROTH
+READ_TO_EXECUTE_SHIFT = 2
+EMPTY_VALUE = "(empty)"
+PRUNABLE_WORKTREE_FIELD = "prunable"
+WORKTREE_FIELD = "worktree"
 MANUAL_STEPS = (
     "Sign in to the Claude app and run `claude` once to sign in there too.",
     "Sign in to `agy` (the Antigravity CLI), which runs outside reviews on Gemini.",
@@ -761,6 +795,15 @@ class MergeConflictError(Exception):
         super().__init__(f"{path} has lines changed both here and in the repository")
         self.path = path
         self.merged_text = merged_text
+
+
+@dataclass(frozen=True)
+class HooksPath:
+    """One core.hooksPath value as `git config --show-scope --show-origin` prints it."""
+
+    scope: str
+    origin: str
+    value: str
 
 
 @dataclass(frozen=True)
@@ -2941,6 +2984,81 @@ def read_execute_bits(path: Path) -> int:
     return path.stat().st_mode & EXECUTE_BITS
 
 
+def make_executable(path: Path) -> None:
+    """Add an execute bit only where a read bit is, so a file kept from the group and others stays kept from them."""
+    mode = path.stat().st_mode
+
+    path.chmod(mode | (mode & READ_BITS) >> READ_TO_EXECUTE_SHIFT)
+
+
+def read_hooks_paths(run: Runner, checkout: Path) -> list[HooksPath] | None:
+    """Every core.hooksPath Git reads in the checkout with the scope and file that set it, or None when Git cannot read
+    its settings: `--get` shows only the value that wins, so one in another scope would take over unseen once the local
+    one is gone (review, 2026-12-08). Read with -z, since Git quotes a file name that is not plain ASCII otherwise."""
+    lookup = ["git", "-C", str(checkout), "config", "-z", "--show-scope", "--show-origin", "--get-all", HOOKS_PATH_KEY]
+    result = run(lookup)
+    fields = result.stdout.split(GIT_NULL_SEPARATOR)[:-1]
+
+    if result.returncode == 0:
+        return [HooksPath(*fields[index : index + 3]) for index in range(0, len(fields) - 2, 3)]
+    elif result.returncode == GIT_CONFIG_UNSET_EXIT:
+        return []
+    else:
+        return None
+
+
+def is_old_hooks_path(checkout: Path, common: Path, hooks_path: HooksPath) -> bool:
+    """The value an earlier install wrote in the shared Git settings file, as written or as Claude Code rewrote it into
+    an absolute path; the same value in a file those settings include is not one `config --local` can remove."""
+    source = Path(hooks_path.origin.removeprefix(GIT_ORIGIN_FILE_PREFIX))
+    is_shared_file = hooks_path.origin.startswith(GIT_ORIGIN_FILE_PREFIX) and is_same_path(
+        checkout / source, common / GIT_CONFIG_FILE
+    )
+
+    return (
+        hooks_path.scope == LOCAL_GIT_SCOPE
+        and bool(hooks_path.value)
+        and is_shared_file
+        and is_same_path(checkout / hooks_path.value, checkout / COMMIT_HOOKS_DIRECTORY)
+    )
+
+
+def is_same_path(left: Path, right: Path) -> bool:
+    """Through links, a trailing slash, and the letter case macOS ignores; a path that cannot be followed is not the
+    same, so the install stops rather than guesses."""
+    try:
+        return os.path.samefile(left, right) if left.exists() and right.exists() else left.resolve() == right.resolve()
+    except (OSError, RuntimeError):
+        return False
+
+
+def read_commit_hook_text(path: Path) -> str | None:
+    """None where no hook is; a link, a folder, or another file kind reads as text without the mark, so it is never
+    replaced or followed, and a hook that is not UTF-8 text reads with replacement characters for the same reason."""
+    try:
+        if not os.path.lexists(path):
+            return None
+        elif path.is_symlink() or not path.is_file():
+            return ""
+        else:
+            return path.read_text(encoding="utf-8", errors="replace")
+    except OSError:
+        return ""
+
+
+def list_worktree_paths(listing: str) -> list[Path]:
+    """The worktrees `git worktree list --porcelain` names, leaving out those Git marks prunable, whose folder is gone."""
+    entries = [entry.splitlines() for entry in listing.split("\n\n")]
+
+    return [
+        Path(lines[0].partition(WORKTREE_FIELD_SEPARATOR)[2])
+        for lines in entries
+        if lines
+        and lines[0].startswith(f"{WORKTREE_FIELD}{WORKTREE_FIELD_SEPARATOR}")
+        and not any(line.partition(WORKTREE_FIELD_SEPARATOR)[0] == PRUNABLE_WORKTREE_FIELD for line in lines)
+    ]
+
+
 def load_json(path: Path) -> dict:
     return json.loads(path.read_text(encoding="utf-8"))
 
@@ -3101,13 +3219,18 @@ def write_text(path: Path, text: str) -> None:
     replace_text(path, text, lambda: True)
 
 
+def write_executable_text(path: Path, text: str) -> None:
+    """write_text with the execute bits set before the rename, since Git skips a hook it cannot run and commits anyway."""
+    replace_text(path, text, lambda: True, executable=True)
+
+
 def write_text_if_unchanged(path: Path, text: str, original: str | None) -> bool:
     """write_text while the file still holds `original`, compared once the new file is ready, so only a change in the
     instant before the rename is lost; Codex and the other apps that write hooks.json take no lock to stop that."""
     return replace_text(path, text, lambda: read_text_if_exists(path) == original)
 
 
-def replace_text(path: Path, text: str, is_current: Callable[[], bool]) -> bool:
+def replace_text(path: Path, text: str, is_current: Callable[[], bool], executable: bool = False) -> bool:
     """Rename a new file holding `text` over `path` when `is_current` agrees just before, keeping the old file's
     permissions and writing through a link to the file it names. The temporary file is created exclusively, as in
     copy_into_place."""
@@ -3124,6 +3247,8 @@ def replace_text(path: Path, text: str, is_current: Callable[[], bool]) -> bool:
         with os.fdopen(descriptor, "w", encoding="utf-8", newline="\n") as file:
             file.write(text)
         copy_file_mode(destination, partial)
+        if executable:
+            make_executable(partial)
         current = is_current()
 
         if current:
@@ -3473,6 +3598,7 @@ class Installer:
         self._codex_attention: list[str] = []
         self._skipped: list[str] = []
         self._unignored: List[str] = []
+        self._commit_check_problems: list[str] = []
         self._mods = find_mods(REPOSITORY_ROOT)
         self._recorded_checkout = None if options.leave_checkout else read_checkout_record(platform_paths.claude_home)
         self._checkout = None if options.leave_checkout else self._resolve_checkout()
@@ -3483,7 +3609,7 @@ class Installer:
         self._report_prerequisites()
         self._notes.extend(self.list_check_notes())
         self._forget_installed_commit()
-        self._set_commit_hooks_path()
+        self._install_commit_check()
         self._install_global_git_ignore()
         self._record_checkout()
         self._install_instruction_files()
@@ -3499,7 +3625,7 @@ class Installer:
 
     def check(self) -> Dict[str, List[str]]:
         """Collect differences without writing and without the plugin commands, which take seconds."""
-        self._set_commit_hooks_path()
+        self._install_commit_check()
         self._install_global_git_ignore()
         self._record_checkout()
         self._install_instruction_files()
@@ -3513,6 +3639,7 @@ class Installer:
                 *self._changes,
                 *[conflict.splitlines()[0] for conflict in self._conflicts],
                 *self._unignored,
+                *self._commit_check_problems,
             ],
             CODEX_HOOKS_SECTION: self._codex_attention,
             LOCAL_ONLY_SECTION: self._local_only,
@@ -3530,6 +3657,7 @@ class Installer:
         sections = (
             (LOCAL_ONLY_SECTION, self._local_only),
             (UNIGNORED_SECTION, self._unignored),
+            (COMMIT_CHECK_SECTION, self._commit_check_problems),
             (CODEX_HOOKS_SECTION, self._codex_attention),
         )
 
@@ -3652,16 +3780,90 @@ class Installer:
         else:
             return []
 
-    def _set_commit_hooks_path(self) -> None:
+    def _install_commit_check(self) -> None:
         if self._checkout is not None:
-            self._point_commit_hooks(self._checkout)
+            self._link_commit_hook(self._checkout)
+            self._find_unlinked_repository_hooks()
 
-    def _point_commit_hooks(self, checkout: Path) -> None:
-        repository = str(checkout)
-        current = self._run(["git", "-C", repository, "config", "--get", HOOKS_PATH_KEY]).stdout.strip()
+    def _link_commit_hook(self, checkout: Path) -> None:
+        """Write the link before removing the old core.hooksPath, so a commit meanwhile runs one hook or the other. Any
+        other core.hooksPath, a hook this install did not write, or settings Git cannot read stop this step before it
+        writes anything: Git would skip the link, and removing the old value then would leave no check at all."""
+        hooks_paths = read_hooks_paths(self._run, checkout)
+        common = self._read_git_path(checkout, "--git-common-dir")
+        hook = Path(common) / GIT_HOOKS_DIRECTORY / COMMIT_HOOK_NAME
+        current = read_commit_hook_text(hook) if common else None
+        foreign = [
+            f"{path.value or EMPTY_VALUE} ({path.scope}, {path.origin})"
+            for path in hooks_paths or []
+            if not is_old_hooks_path(checkout, Path(common), path)
+        ]
 
-        if current != COMMIT_HOOKS_DIRECTORY:
-            self._run_action(["git", "-C", repository, "config", HOOKS_PATH_KEY, COMMIT_HOOKS_DIRECTORY])
+        if hooks_paths is None or not common:
+            self._conflicts.append(
+                f"Git could not read the settings of {checkout}, so its commit check was not linked."
+            )
+        elif foreign:
+            self._conflicts.append(
+                f"Git's {HOOKS_PATH_KEY} is set to {', '.join(foreign)}, so Git would skip {hook}, the link to the commit check; remove that setting, then run the install again.",
+            )
+        elif current is not None and COMMIT_HOOK_MARK not in current:
+            self._conflicts.append(
+                f"{hook} holds a hook this install did not write, so the commit check was not linked; move it away, then run the install again.",
+            )
+        else:
+            self._write_commit_hook(hook, current)
+            self._clear_old_hooks_path(checkout, hook.parent, bool(hooks_paths))
+
+    def _clear_old_hooks_path(self, checkout: Path, hooks: Path, is_old_path_set: bool) -> None:
+        """A dry run that would remove the old value cannot ask the worktrees yet, since they still run the old folder."""
+        if is_old_path_set:
+            self._run_action(["git", "-C", str(checkout), "config", "--local", "--unset-all", HOOKS_PATH_KEY])
+            if self._options.apply:
+                self._find_unlinked_worktrees(checkout, hooks)
+        else:
+            self._find_unlinked_worktrees(checkout, hooks)
+
+    def _write_commit_hook(self, hook: Path, current: str | None) -> None:
+        if current != COMMIT_HOOK_TEXT or not os.access(hook, os.X_OK):
+            self._changes.append(f"write {hook}, which runs the commit check of the worktree being committed")
+            if self._options.apply:
+                write_executable_text(hook, COMMIT_HOOK_TEXT)
+
+    def _find_unlinked_worktrees(self, checkout: Path, hooks: Path) -> None:
+        """Git in every worktree must run hooks from the shared folder the link is in: a core.hooksPath in one
+        worktree's own settings, or a Git folder link that points elsewhere, would skip the commit check there."""
+        listing = self._run(["git", "-C", str(checkout), "worktree", "list", "--porcelain"])
+
+        if listing.returncode == 0:
+            for worktree in list_worktree_paths(listing.stdout):
+                self._find_unlinked_worktree(worktree, hooks)
+        else:
+            self._commit_check_problems.append(
+                f"Git could not list the worktrees of {checkout}, so whether each runs the commit check is unknown.",
+            )
+
+    def _find_unlinked_worktree(self, worktree: Path, hooks: Path) -> None:
+        actual = self._read_git_path(worktree, "--git-path", GIT_HOOKS_DIRECTORY)
+
+        if not actual or not is_same_path(Path(actual), hooks):
+            self._commit_check_problems.append(
+                f"Git in {worktree} runs hooks from {actual or 'a folder it could not name'}, not {hooks}, so commits there skip the commit check; remove the {HOOKS_PATH_KEY} setting or the Git folder link that sends it there.",
+            )
+
+    def _find_unlinked_repository_hooks(self) -> None:
+        """The link runs pre-commit alone, while the old core.hooksPath ran every hook in the folder, so another hook
+        added there would never run. REPOSITORY_ROOT is the commit being installed, as an install clones it."""
+        for entry in sorted(list_entries(REPOSITORY_ROOT / COMMIT_HOOKS_DIRECTORY)):
+            if entry.name != COMMIT_HOOK_NAME:
+                self._commit_check_problems.append(
+                    f"{entry.name} is in the repository's {COMMIT_HOOKS_DIRECTORY} folder, but the install links only {COMMIT_HOOK_NAME}, so Git never runs it; link it in install.py or remove it.",
+                )
+
+    def _read_git_path(self, folder: Path, *options: str) -> str:
+        result = self._run(["git", "-C", str(folder), "rev-parse", PATH_FORMAT_OPTION, *options])
+
+        return result.stdout.strip() if result.returncode == 0 else ""
 
     def _install_global_git_ignore(self) -> None:
         """Add the lines every repository must ignore to the file Git reads for that, then ask Git whether it ignores
@@ -4544,7 +4746,7 @@ def parse_options(arguments: Sequence[str]) -> Options:
     parser.add_argument(
         LEAVE_CHECKOUT_FLAG,
         action="store_true",
-        help="read and write nothing in the recorded checkout: no record, no core.hooksPath, no fast-forward, and --check compares only the installed setup (the scheduled install runs from its own clone)",
+        help="read and write nothing in the recorded checkout: no record, no commit-check link, no fast-forward, and --check compares only the installed setup (the scheduled install runs from its own clone)",
     )
     parser.add_argument(
         UNATTENDED_FLAG,
@@ -4559,7 +4761,7 @@ def parse_options(arguments: Sequence[str]) -> Options:
     parser.add_argument(
         CHECKOUT_FLAG,
         type=parse_checkout,
-        help="the working checkout to record for the session-start check and to set core.hooksPath in (default: the recorded one while it has scripts/install.py, else this one)",
+        help="the working checkout to record for the session-start check and to link the commit check in (default: the recorded one while it has scripts/install.py, else this one)",
     )
     parsed = parser.parse_args(arguments)
 
@@ -5407,7 +5609,7 @@ def hold_integration_lock(run: Runner, checkout: Path, wait_seconds: float) -> I
 
 
 def find_git_directory(run: Runner, checkout: Path) -> Path:
-    result = run(["git", "-C", str(checkout), "rev-parse", "--path-format=absolute", "--git-dir"])
+    result = run(["git", "-C", str(checkout), "rev-parse", PATH_FORMAT_OPTION, "--git-dir"])
 
     if result.returncode == 0 and result.stdout.strip():
         return Path(result.stdout.strip())

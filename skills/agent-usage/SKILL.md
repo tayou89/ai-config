@@ -6,13 +6,15 @@ user-invocable: false
 
 # Agent Usage Rules
 
-Apply these rules before spawning any agent (sub-agent or team agent) and when coordinating multi-agent work, and section 1's last paragraph also before starting another session.
+Apply these rules before spawning any agent (sub-agent or team agent) and when coordinating multi-agent work, and section 1's last two paragraphs also before starting another session.
 
 ## 1. Plan Agents Before Starting Them
 
 Start an agent only as part of a plan or step that `work-principles` 2 lets go on after its independent review, with its count, role/scope for each, and cost concerns in that plan, without waiting for approval (decision 2026-12-05). A stage subagent a main session or project master starts under `session-management` "Stages and subagents", such as the one that writes the plan, needs no earlier plan: its prompt holds that stage's scope, model, and effort (decision 2026-12-20). A user-invoked skill whose instructions spawn agents (e.g. `/domain-pass`) covers the agents it describes. A reviewer a rule requires needs no separate approval: the checklist reviewer of a large commit (`git-commit`) and a checkpoint reviewer (section 7), on Gemini or Codex or on a Claude model in its place; record that it ran in its packet or the pull request (user decisions, 2026-11-09 and 2026-11-18). Ask before max effort and before any Codex or Gemini run other than the reviews section 14 allows. An agent that only stands in for a tool the session lacks, such as the app's web-fetch agent reading a page, is a tool call: it needs no approval, and its prompt needs no skills (user decision, 2026-11-11). Starting another session follows the session rules in `collaboration-core` and `session-management` "Working alongside other sessions", not the agent-start rules above.
 
 Carry the user's question into each agent prompt and session brief as they asked it, without reframing the task or adding sub-questions, options, or comparisons that change its direction, such as whether to do what they chose or posit; keep any risk check subordinate to their question (corrected 2026-12-22).
+
+Put each review the work needs (a plan, code, or screen review, a check of the result) into the agent prompt's or session brief's numbered steps, as its own step at the point where it runs, never only in a sentence beside them, since a session follows its numbered steps: a design task session twice skipped a review its brief stated only outside them (2026-12-08).
 
 ## 2. Propose Delegation When It Improves the Work
 

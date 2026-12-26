@@ -22,6 +22,9 @@ REPOSITORY_ROOT = Path(__file__).resolve().parent.parent
 SCRIPTS_DIRECTORY = REPOSITORY_ROOT / "scripts"
 TODAY = datetime.date(2026, 12, 2)
 HEADER = "| 정한 날 | 사용자 말과 날짜 | 맡은 세션 | 상태 | 하는 곳 |\n| --- | --- | --- | --- | --- |\n"
+CHECKED_HEADER = (
+    "| 정한 날 | 사용자 말과 날짜 | 맡은 세션 | 상태 | 하는 곳 | 다음 확인일 |\n| --- | --- | --- | --- | --- | --- |\n"
+)
 SESSION = "0a1b2c3d-0000-4000-8000-000000000001"
 GIT_VARIABLE_PREFIX = "GIT_"
 ENCODING = "utf-8"
@@ -81,6 +84,14 @@ def make_row(state: str, owner: str = "깃 가지 정리", words: str = '"네"(1
     return f"| 11-29 | {words} | {owner} | {state} | 보고서 |"
 
 
+def make_checked_index(*rows: str) -> str:
+    return make_index(*rows).replace(HEADER, CHECKED_HEADER)
+
+
+def make_checked_row(state: str, check: str = "2026-12-02", owner: str = "깃 가지 정리") -> str:
+    return f"{make_row(state, owner=owner)} {check} |"
+
+
 def make_follow_up_index(*rows: str) -> str:
     return f"# 목록\n\n## 후속 일\n\n{FOLLOW_UP_HEADER}" + "".join(row + "\n" for row in rows) + "\n## 다음\n"
 
@@ -109,10 +120,113 @@ class DecisionTableTest(unittest.TestCase):
     def test_row_handed_on_yesterday_is_not_yet_overdue(self) -> None:
         self.assertEqual(read(make_index(make_row("맡김 12-01"))).due_rows, ())
 
-    def test_received_done_and_decided_rows_are_not_overdue(self) -> None:
+    def test_done_and_decided_rows_are_quiet_and_received_ones_without_a_check_column_are_listed(self) -> None:
         reading = read(make_index(make_row("받음 11-20"), make_row("끝남 11-20"), make_row("정함 11-20")))
 
+        self.assertEqual((reading.due_rows, reading.unreadable_lines, reading.unchecked_lines), ((), (), (9,)))
+
+    def test_received_decision_is_due_from_its_check_date(self) -> None:
+        rows = [
+            make_checked_row("받음 11-30", check="2026-12-02", owner="오늘"),
+            make_checked_row("받음 11-30", check="2026-12-01", owner="어제"),
+            make_checked_row("받음 11-30", check="2026-12-03", owner="내일"),
+        ]
+        reading = read(make_checked_index(*rows))
+
+        self.assertEqual([row.owner for row in reading.due_rows], ["오늘", "어제"])
+        self.assertEqual(reading.due_rows[0].check_on, datetime.date(2026, 12, 2))
+        self.assertEqual((reading.unreadable_lines, reading.unchecked_lines), ((), ()))
+
+    def test_received_decision_without_a_readable_check_date_is_unreadable_and_no_decision_item(self) -> None:
+        text = make_checked_index(
+            make_checked_row("받음 11-30", check=""),
+            make_checked_row("받음 11-30", check="곧"),
+            make_checked_row("받음 11-30", check="12-01"),
+        )
+        decisions = handed_decisions.list_decision_rows(text, TODAY)
+
+        self.assertEqual([line for line, _ in read(text).unreadable_lines], [9, 10, 11])
+        self.assertEqual(decisions.rows, ())
+        self.assertEqual([line for line, _ in decisions.unreadable_lines], [9, 10, 11])
+
+    def test_check_date_of_a_decision_row_not_received_is_not_required(self) -> None:
+        rows = [
+            make_checked_row("끝남 11-20", check="—"),
+            make_checked_row("정함 11-20", check="곧"),
+            make_checked_row(HANDED_TWO_DAYS_AGO, check=""),
+        ]
+        reading = read(make_checked_index(*rows))
+
+        self.assertEqual([row.state_word for row in reading.due_rows], ["맡김"])
+        self.assertEqual(len(handed_decisions.list_decision_rows(make_checked_index(*rows), TODAY).rows), 3)
+        self.assertEqual((reading.unreadable_lines, reading.unchecked_lines), ((), ()))
+
+    def test_received_decision_without_a_check_column_stays_a_decision_item(self) -> None:
+        decisions = handed_decisions.list_decision_rows(make_index(make_row("받음 11-20")), TODAY)
+
+        self.assertEqual(([row.line_number for row in decisions.rows], decisions.unreadable_lines), ([9], ()))
+
+    def test_decision_table_with_two_check_columns_is_unreadable(self) -> None:
+        text = make_checked_index(make_checked_row("받음 11-30")).replace(
+            "| 다음 확인일 |\n| --- |", "| 다음 확인일 | Next check date |\n| --- | --- |"
+        )
+        doubled = text.replace("| 2026-12-02 |", "| 2026-12-02 | 2026-12-02 |")
+        reading = read(doubled)
+
+        self.assertEqual([line for line, _ in reading.unreadable_lines], [7])
+        self.assertEqual((reading.due_rows, reading.unchecked_lines), ((), ()))
+        self.assertEqual(handed_decisions.list_decision_rows(doubled, TODAY).rows, ())
+
+    def test_received_decision_with_a_check_date_stays_a_decision_item(self) -> None:
+        decisions = handed_decisions.list_decision_rows(make_checked_index(make_checked_row("받음 11-30")), TODAY)
+
+        self.assertEqual(([row.state_word for row in decisions.rows], decisions.unreadable_lines), (["받음"], ()))
+
+    def test_freshly_handed_decision_with_a_past_check_date_is_not_due(self) -> None:
+        reading = read(make_checked_index(make_checked_row("맡김 12-01", check="2026-12-01")))
+
         self.assertEqual((reading.due_rows, reading.unreadable_lines), ((), ()))
+
+    def test_received_decision_with_an_impossible_check_date_is_unreadable(self) -> None:
+        reading = read(make_checked_index(make_checked_row("받음 11-30", check="2026-02-30")))
+
+        self.assertEqual([line for line, _ in reading.unreadable_lines], [9])
+
+    def test_english_decision_table_without_a_check_column_lists_its_received_rows(self) -> None:
+        text = make_index(make_row("received 2026-11-30"), heading="## Decisions")
+        english = text.replace("상태", "State").replace("맡은 세션", "Owner session")
+        reading = read(english.replace("사용자 말과 날짜", "User's words with their date"))
+
+        self.assertEqual((reading.due_rows, reading.unchecked_lines), ((), (9,)))
+
+    def test_checked_and_unchecked_decision_tables_in_one_index_are_read_apart(self) -> None:
+        checked = make_checked_index(make_checked_row("받음 11-30")).removeprefix("# 목록\n\n")
+        text = make_index(make_row("받음 11-20"), after="\n" + checked.replace("\n## 다음\n", ""))
+        reading = read(text)
+
+        self.assertEqual(([row.line_number for row in reading.due_rows], reading.unchecked_lines), ([17], (9,)))
+
+    def test_english_decision_table_reads_its_check_date(self) -> None:
+        text = make_checked_index(make_checked_row("received 2026-11-30")).replace("## 결정", "## Decisions")
+        english = (
+            text.replace("상태", "State")
+            .replace("맡은 세션", "Owner session")
+            .replace("다음 확인일", "Next check date")
+        )
+        reading = read(english.replace("사용자 말과 날짜", "User's words with their date"))
+
+        self.assertEqual([row.check_on for row in reading.due_rows], [datetime.date(2026, 12, 2)])
+
+    def test_received_decision_check_date_across_a_year_end(self) -> None:
+        text = make_checked_index(make_checked_row("받음 2026-12-30", check="2027-01-02"))
+
+        self.assertEqual(read(text, datetime.date(2026, 12, 31)).due_rows, ())
+        self.assertEqual(len(read(text, datetime.date(2027, 1, 2)).due_rows), 1)
+
+    def test_received_decision_after_a_blank_line_is_unreadable(self) -> None:
+        text = make_index(make_row("끝남 11-20"), after="\n" + make_row("받음 11-30") + "\n")
+
+        self.assertEqual(([line for line, _ in read(text).unreadable_lines], read(text).unchecked_lines), ([11], ()))
 
     def test_english_state_words_and_a_full_date_are_read(self) -> None:
         text = make_index(make_row("handed on 2026-11-28"), heading="## Decisions")
@@ -194,19 +308,19 @@ class DecisionTableTest(unittest.TestCase):
     def test_index_without_a_decision_table_or_the_handed_word_is_quiet(self) -> None:
         reading = read("# 목록\n\n| 날짜 | 파일 |\n| --- | --- |\n")
 
-        self.assertEqual(reading, handed_decisions.HandedTablesReading((), (), False))
+        self.assertEqual(reading, handed_decisions.HandedTablesReading((), (), False, ()))
 
     def test_table_in_a_longer_fence_holding_a_shorter_one_is_left_out(self) -> None:
         outer = "\x60" * 4
         inner = "\x60" * 3
         text = f"## 결정\n\n{outer}\n{inner}\n{HEADER}{make_row('맡김 11-20')}\n{inner}\n{outer}\n"
 
-        self.assertEqual(read(text), handed_decisions.HandedTablesReading((), (), False))
+        self.assertEqual(read(text), handed_decisions.HandedTablesReading((), (), False, ()))
 
     def test_table_in_indented_code_is_left_out(self) -> None:
         indented = "".join(f"    {line}\n" for line in (HEADER + make_row("맡김 11-20")).splitlines())
 
-        self.assertEqual(read(f"## 결정\n\n{indented}"), handed_decisions.HandedTablesReading((), (), False))
+        self.assertEqual(read(f"## 결정\n\n{indented}"), handed_decisions.HandedTablesReading((), (), False, ()))
 
     def test_handed_word_only_inside_code_is_not_a_missing_table(self) -> None:
         fence = "\x60" * 3
@@ -287,7 +401,7 @@ class FollowUpTableTest(unittest.TestCase):
     def test_done_or_freshly_handed_follow_up_is_quiet_without_a_check_date(self) -> None:
         rows = [make_follow_up_row("끝남 11-20", check="—"), make_follow_up_row("맡김 12-01", check="")]
 
-        self.assertEqual(read(make_follow_up_index(*rows)), handed_decisions.HandedTablesReading((), (), False))
+        self.assertEqual(read(make_follow_up_index(*rows)), handed_decisions.HandedTablesReading((), (), False, ()))
 
     def test_english_follow_up_table_is_read(self) -> None:
         rows = [make_follow_up_row("received 2026-11-30", check="2026-12-02")]
@@ -439,9 +553,42 @@ class HandedNoticeTest(unittest.TestCase):
     def test_handled_row_leaves_the_rest_untold_again(self) -> None:
         self._write_index(make_row(HANDED_TWO_DAYS_AGO), make_row("맡김 11-29", owner="다른 세션"))
         self._make_notice(TODAY)
-        self._write_index(make_row("받음 12-02"), make_row("맡김 11-29", owner="다른 세션"))
+        self._write_index(make_row("끝남 12-02"), make_row("맡김 11-29", owner="다른 세션"))
 
         self.assertIsNone(self._make_notice(TODAY))
+
+    def test_received_decision_is_told_with_its_check_date(self) -> None:
+        self._index.write_text(make_checked_index(make_checked_row("받음 11-30")), encoding=ENCODING)
+        notice = self._make_notice(TODAY) or ""
+
+        self.assertIn("holds 1 decision row handed on (맡김) for more than a day or received (받음)", notice)
+        self.assertIn('line 9, 깃 가지 정리, 받음 11-30, next check 12-02, ""네"(11-29)"', notice)
+        self.assertIsNone(self._make_notice(TODAY))
+        self.assertIsNotNone(self._make_notice(TODAY + datetime.timedelta(days=1)))
+
+    def test_received_decision_stops_once_done_or_checked_later(self) -> None:
+        later = TODAY + datetime.timedelta(days=2)
+
+        self._index.write_text(make_checked_index(make_checked_row("끝남 12-02")), encoding=ENCODING)
+        self.assertIsNone(self._make_notice(later))
+        self._index.write_text(
+            make_checked_index(make_checked_row("받음 11-30", check="2026-12-09")), encoding=ENCODING
+        )
+        self.assertIsNone(self._make_notice(later))
+
+    def test_received_decisions_without_a_check_column_share_one_sentence_a_day(self) -> None:
+        self._write_index(make_row("받음 11-20"))
+        first = self._make_notice(TODAY) or ""
+
+        self._write_index(make_row("받음 11-20"), make_row("받음 11-21", owner="다른 세션"))
+        same_day = self._make_notice(TODAY)
+        next_day = self._make_notice(TODAY + datetime.timedelta(days=1)) or ""
+
+        self.assertIn("holds 1 received (받음) decision row without a 다음 확인일", first)
+        self.assertIn("at line 9, outside", first)
+        self.assertIsNone(same_day)
+        self.assertIn("holds 2 received (받음) decision rows", next_day)
+        self.assertIn("at lines 9, 10, outside", next_day)
 
     def test_follow_up_row_is_told_in_its_own_sentence(self) -> None:
         self._index.write_text(
