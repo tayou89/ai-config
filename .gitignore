@@ -16,7 +16,7 @@ debug/
 file-history/
 ide/
 session-env/
-sessions/
+/sessions/
 shell-snapshots/
 statsig/
 telemetry/
