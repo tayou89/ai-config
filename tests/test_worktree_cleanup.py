@@ -9,6 +9,7 @@ import hashlib
 import io
 import json
 import os
+import shlex
 import shutil
 import subprocess
 import sys
@@ -95,7 +96,26 @@ GENERATED_EXCLUDES = f"{DEFAULT_EXCLUDES}.env\ndraft.txt.link\n"
 GENERATED_RECORD = "disposable-files.sha256"
 GENERATED_TEXT = "DATABASE_PORT=5433\nPROVIDER_KEY=\n"
 LINKED_GENERATED_FILE = "draft.txt.link"
+PLANS_FOLDER = "claude-plans"
+PLAN_FILE = f"{PLANS_FOLDER}/plan-task.md"
+NESTED_PLAN_FILE = f"{PLANS_FOLDER}/topic/plan-step.md"
+PLAN_TEXT = "# Plan\n\nv1\n"
+PLAN_TIME = 1_700_000_000
+PLAN_FILE_MODE = 0o644
+PLAN_FOLDER_MODE = 0o755
+PLAN_EXCLUDES = f"{DEFAULT_EXCLUDES}{PLANS_FOLDER}/\n"
+PLAN_CONFLICT_WORDS = "plan files the original checkout cannot keep"
+KEPT_WORDS = "ignored files that nothing shows"
+REMOTE_DELETION_WORDS = "is asked about first; to delete it, run: "
 _FAST_IMPORT_COMMIT = "commit refs/heads/{branch}\ncommitter Test <test@example.com> now\ndata <<END\nFeat: add step {step}\nEND\n"
+
+
+def _run_offered_deletion(result: subprocess.CompletedProcess[str], environment: dict[str, str]) -> str:
+    """The remote deletion the tool leaves to the session, run as the session would once the user agrees."""
+    command = result.stdout.split(REMOTE_DELETION_WORDS, 1)[1].splitlines()[0]
+
+    subprocess.run(shlex.split(command), env=environment, check=True, capture_output=True)
+    return command
 
 
 def _read_restore_list(result: subprocess.CompletedProcess[str]) -> Path:
@@ -196,7 +216,8 @@ class PullRequestCleanupTest(unittest.TestCase):
         self.assertEqual(result.returncode, EXIT_DONE, result.stderr)
         self.assertFalse(worktree.exists())
         self.assertFalse(self.cleanup_world.has_branch("task-a"))
-        self.assertFalse(self.cleanup_world.has_remote_branch("task-a"))
+        self.assertTrue(self.cleanup_world.has_remote_branch("task-a"))
+        self.assertIn(REMOTE_DELETION_WORDS, result.stdout)
 
     def test_remote_branch_that_moved_after_the_merge_is_kept(self) -> None:
         worktree, _ = self.cleanup_world.make_task(1, "task-a")
@@ -406,6 +427,7 @@ class PullRequestCleanupTest(unittest.TestCase):
         worktree, tip = self.cleanup_world.make_task(1, "task-a")
         self.merge(worktree)
         result = self.cleanup_world.cleanup(worktree)
+        _run_offered_deletion(result, self.world.environment)
         kept, restored = self._prune_and_restore(result, tip)
 
         self.assertFalse(kept)
@@ -745,10 +767,14 @@ class DirectCleanupTest(unittest.TestCase):
         self.world.git(self.world.original, "push", "-q", "origin", BASE)
         result = self.cleanup_world.cleanup(worktree)
         restore = _read_restore_list(result).read_text(encoding="utf-8")
+        kept = self.cleanup_world.has_remote_branch("task-a")
+        command = _run_offered_deletion(result, self.world.environment)
 
         self.assertEqual(result.returncode, EXIT_DONE, result.stderr)
-        self.assertFalse(self.cleanup_world.has_remote_branch("task-a"))
+        self.assertTrue(kept)
         self.assertIn(f"remote task-a {tip} worktree", restore)
+        self.assertIn(command, restore)
+        self.assertFalse(self.cleanup_world.has_remote_branch("task-a"))
 
     def test_a_base_origin_moved_past_this_computer_keeps_the_remote_branch(self) -> None:
         """Origin's base holds the tip, but this computer has not fetched it, so nothing here can show that."""
@@ -1182,6 +1208,140 @@ def _append_record_line(record: Path, name: str, text: str) -> None:
 
 def _hash_text(text: str) -> str:
     return hashlib.sha256(text.encode("utf-8")).hexdigest()
+
+
+class PlanCopyTest(_KeptFileTest):
+    """A session working in a worktree may write its plan to the worktree's claude-plans folder, which Git ignores; the
+    removal copies it to the same place in the original checkout first, so the plan outlives the worktree."""
+
+    EXCLUDES = PLAN_EXCLUDES
+
+    def test_a_plan_the_original_lacks_is_copied_there_before_the_removal(self) -> None:
+        self.world.write(self.worktree, PLAN_FILE, PLAN_TEXT)
+        os.utime(self.worktree / PLAN_FILE, (PLAN_TIME, PLAN_TIME))
+        result = self.cleanup_world.cleanup(self.worktree, "--abandoned")
+        copy = self.world.original / PLAN_FILE
+
+        self.assertEqual(result.returncode, EXIT_DONE, result.stderr)
+        self.assertFalse(self.worktree.exists())
+        self.assertEqual(copy.read_text(encoding="utf-8"), PLAN_TEXT)
+        self.assertEqual(copy.stat().st_mtime, PLAN_TIME)
+        self.assertIn(PLAN_FILE, result.stdout)
+
+    def test_a_plan_in_a_new_subfolder_is_copied_with_its_folders(self) -> None:
+        self.world.write(self.worktree, NESTED_PLAN_FILE, PLAN_TEXT)
+        result = self.cleanup_world.cleanup(self.worktree, "--abandoned")
+
+        self.assertEqual(result.returncode, EXIT_DONE, result.stderr)
+        self.assertEqual((self.world.original / NESTED_PLAN_FILE).read_text(encoding="utf-8"), PLAN_TEXT)
+
+    def test_the_check_names_the_plans_it_would_copy_and_changes_nothing(self) -> None:
+        unchanged = self.world.add_worktree("task-b")
+
+        self.world.write(unchanged, PLAN_FILE, PLAN_TEXT)
+        result = self.cleanup_world.cleanup(unchanged, CHECK_OPTION)
+
+        self.assertEqual(result.returncode, EXIT_DONE, result.stderr)
+        self.assertIn(PLAN_FILE, result.stdout)
+        self.assertTrue(unchanged.exists())
+        self.assertFalse((self.world.original / PLAN_FILE).exists())
+
+    def test_a_plan_the_original_holds_equal_is_a_copy(self) -> None:
+        self.world.write(self.world.original, PLAN_FILE, PLAN_TEXT)
+        self.world.write(self.worktree, PLAN_FILE, PLAN_TEXT)
+        result = self.cleanup_world.cleanup(self.worktree, "--abandoned")
+
+        self.assertEqual(result.returncode, EXIT_DONE, result.stderr)
+        self.assertFalse(self.worktree.exists())
+        self.assertNotIn(PLAN_FILE, result.stdout)
+
+    def test_a_plan_the_original_holds_in_another_version_keeps_the_worktree(self) -> None:
+        self.world.write(self.world.original, PLAN_FILE, PLAN_TEXT)
+        self.world.write(self.worktree, PLAN_FILE, PLAN_TEXT + "v2\n")
+        self._assert_kept(PLAN_CONFLICT_WORDS)
+        self.assertEqual((self.world.original / PLAN_FILE).read_text(encoding="utf-8"), PLAN_TEXT)
+
+    def test_a_place_the_original_does_not_ignore_keeps_the_worktree(self) -> None:
+        self.world.write(self.world.original, ".gitignore", f"!{PLANS_FOLDER}/\n")
+        self.world.write(self.worktree, PLAN_FILE, PLAN_TEXT)
+        self._assert_kept(PLAN_CONFLICT_WORDS)
+        self.assertFalse((self.world.original / PLAN_FILE).exists())
+
+    def test_a_link_on_the_way_in_the_original_keeps_the_worktree(self) -> None:
+        elsewhere = self.world.root / "elsewhere"
+
+        elsewhere.mkdir()
+        (self.world.original / PLANS_FOLDER).symlink_to(elsewhere, target_is_directory=True)
+        self.world.write(self.worktree, PLAN_FILE, PLAN_TEXT)
+        self._assert_kept(PLAN_CONFLICT_WORDS)
+        self.assertEqual(list(elsewhere.iterdir()), [])
+
+    def test_a_plan_that_is_a_link_keeps_the_worktree(self) -> None:
+        self.world.write(self.worktree, "outside.md", PLAN_TEXT)
+        (self.worktree / PLANS_FOLDER).mkdir()
+        (self.worktree / PLAN_FILE).symlink_to(self.worktree / "outside.md")
+        self._assert_kept(PLAN_CONFLICT_WORDS)
+        self.assertFalse((self.world.original / PLAN_FILE).exists())
+
+    def test_a_plans_folder_below_the_top_is_no_plan_folder(self) -> None:
+        self.world.write(self.worktree, f"app/{PLAN_FILE}", PLAN_TEXT)
+        self._assert_kept(KEPT_WORDS)
+        self.assertFalse((self.world.original / "app").exists())
+
+    def test_a_place_filled_after_the_check_stops_the_copy_unless_equal(self) -> None:
+        cleanup = load_script("worktree-cleanup")
+        path = os.fsencode(PLAN_FILE)
+
+        self.world.write(self.worktree, PLAN_FILE, PLAN_TEXT)
+        self.world.write(self.world.original, PLAN_FILE, PLAN_TEXT)
+        self.assertFalse(cleanup._copy_plan(self.worktree, self.world.original, path))
+        self.world.write(self.world.original, PLAN_FILE, PLAN_TEXT + "other\n")
+        with self.assertRaises(cleanup.NotReadyError):
+            cleanup._copy_plan(self.worktree, self.world.original, path)
+        self.assertEqual((self.world.original / PLAN_FILE).read_text(encoding="utf-8"), PLAN_TEXT + "other\n")
+
+    def test_a_link_put_on_the_way_after_the_check_stops_the_copy(self) -> None:
+        cleanup = load_script("worktree-cleanup")
+        elsewhere = self.world.root / "elsewhere"
+
+        elsewhere.mkdir()
+        self.world.write(self.worktree, NESTED_PLAN_FILE, PLAN_TEXT)
+        (self.world.original / PLANS_FOLDER).symlink_to(elsewhere, target_is_directory=True)
+        with self.assertRaises(cleanup.NotReadyError):
+            cleanup._copy_plan(self.worktree, self.world.original, os.fsencode(NESTED_PLAN_FILE))
+        self.assertEqual(list(elsewhere.iterdir()), [])
+
+    def test_an_interrupted_copy_leaves_no_partial_file(self) -> None:
+        cleanup = load_script("worktree-cleanup")
+        interrupt = mock.patch.object(cleanup.shutil, "copyfileobj", side_effect=KeyboardInterrupt)
+
+        self.world.write(self.worktree, PLAN_FILE, PLAN_TEXT)
+        (self.world.original / PLANS_FOLDER).mkdir()
+        with interrupt, self.assertRaises(KeyboardInterrupt):
+            cleanup._copy_plan(self.worktree, self.world.original, os.fsencode(PLAN_FILE))
+        self.assertFalse((self.world.original / PLAN_FILE).exists())
+
+    def test_an_unreadable_plan_keeps_the_worktree(self) -> None:
+        self.world.write(self.worktree, PLAN_FILE, PLAN_TEXT)
+        (self.worktree / PLAN_FILE).chmod(0)
+        self.addCleanup((self.worktree / PLAN_FILE).chmod, PLAN_FILE_MODE)
+        self._assert_kept(PLAN_CONFLICT_WORDS)
+
+    def test_an_original_plans_folder_that_cannot_be_searched_keeps_the_worktree(self) -> None:
+        folder = self.world.original / PLANS_FOLDER
+
+        self.world.write(self.world.original, PLAN_FILE, PLAN_TEXT + "other\n")
+        self.world.write(self.worktree, PLAN_FILE, PLAN_TEXT)
+        folder.chmod(0)
+        self.addCleanup(folder.chmod, PLAN_FOLDER_MODE)
+        self._assert_kept(PLAN_CONFLICT_WORDS)
+
+    def test_a_plan_the_original_tracks_keeps_the_worktree(self) -> None:
+        self.world.write(self.world.original, PLAN_FILE, PLAN_TEXT)
+        self.world.git(self.world.original, "add", "--force", PLAN_FILE)
+        (self.world.original / PLAN_FILE).unlink()
+        self.world.write(self.worktree, PLAN_FILE, PLAN_TEXT)
+        self._assert_kept(PLAN_CONFLICT_WORDS)
 
 
 class CleanupPatternTest(unittest.TestCase):

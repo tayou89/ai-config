@@ -14,8 +14,9 @@ the Cache Directory Tagging Specification's signature, as ruff, mypy, and
 pytest write; bford.info/cachedir, read 2026-11-30), the original
 checkout's .worktreeinclude does not name as a copy still equal to the
 original's file at the same path, and no program that made them listed as
-disposable and still unchanged (disposable-files.sha256 below), a folder
-holding its own Git repository, whose commits may exist nowhere else, or a
+disposable and still unchanged (disposable-files.sha256 below), plan files
+in claude-plans/ that the original checkout cannot keep at the same place
+(below), a folder holding its own Git repository, whose commits may exist nowhere else, or a
 process whose working
 folder is inside it other than the calling session and what that session
 started, and in the Orca terminal whose ORCA_WORKTREE_ID names it, since
@@ -51,16 +52,33 @@ workflow:
 A team workflow follows rules of its own that this tool cannot read, so it
 removes none of its worktrees.
 
+Ignored files under the worktree's top claude-plans/ folder, where code-plan
+keeps plans and a session in a worktree sometimes writes them, are copied to
+the same place in the original checkout before the removal, so a plan
+outlives the worktree as code-plan requires (2026-12-22: two subagents'
+plans stopped the cleanup until they were moved by hand). A plan whose place
+there already holds an equal file is a copy and is not copied again. One
+whose place holds another file, Git there does not ignore it (so the copy
+could be committed), or a link lies on the way keeps the worktree, and so
+does a plan that is itself a link. A copy never replaces a file: a place
+that fills between the check and the copy stops the removal unless it holds
+equal bytes. --check prints the plans it would copy.
+
 It never removes the base branch itself. Before removing anything it writes
 the branches and the commands that bring them back to the restore list in
 the repository's Git folder (see branch_sweep.py), fetching a squash-merged
 commit from its pull request's head. Then it removes the worktree without
---force, deletes the local branch only while it still points at that commit,
-and deletes the remote branch with a lease on the same commit. Where the
-proof read the local base (local-integration and direct), it deletes the
-remote branch only once origin's base holds that commit too, since until the
-base is pushed the remote branch may be the only copy of its commits off this
-computer, and says why it kept it. With --check
+--force, and deletes the local branch only while it still points at that commit.
+It never deletes the remote branch itself, since deleting a branch on the
+remote is asked about first when run by hand (the user's decision of
+2026-12-06 keeps deletions asking; master's request, 2026-12-27): it prints
+the command that deletes it with a lease on the same commit, for the
+session to run where that question reaches the user. It offers that command
+only while the remote branch points at that commit and, where the proof
+read the local base (local-integration and direct), once origin's base
+holds that commit too, since until the base is pushed the remote branch may
+be the only copy of its commits off this computer, and otherwise says why
+it leaves it. With --check
 it runs every check, prints what keeps the worktree or that it is ready, and
 changes nothing: Git reads the status without refreshing the index or
 running a file monitor or filter. With --abandoned, for a task the user gave up, it
@@ -111,12 +129,15 @@ import hashlib
 import itertools
 import os
 import re
+import shlex
+import shutil
 import stat
 import sys
 from collections.abc import Sequence
 from dataclasses import dataclass
+from enum import Enum, auto
 from pathlib import Path
-from typing import Any
+from typing import Any, BinaryIO
 
 from cache_folders import CACHE_TAG_FILE, is_cache_tag
 from integration_commands import (
@@ -196,6 +217,30 @@ _RESTORE_KIND = "worktree"
 _CLEANED_MODES = frozenset({WorkflowMode.PULL_REQUEST, WorkflowMode.LOCAL_INTEGRATION, WorkflowMode.DIRECT})
 _COMMIT_TYPE_SUFFIX = "^{commit}"
 _RESTORE_COMMENT = "# "
+PLANS_FOLDER_NAME = "claude-plans"
+PLANS_FOLDER = os.fsencode(PLANS_FOLDER_NAME)
+PLAN_STATUS_ARGUMENTS = (*STATUS_ARGUMENTS, "--", PLANS_FOLDER_NAME)
+PLAN_CONFLICT_PROBLEM = "plan files the original checkout cannot keep at the same place, since another file is there, its Git does not ignore that place, or a link is on the way"
+PLAN_CONFLICT_ADVICE = "Keep the version worth keeping at that place in the original checkout, or move the plan to the project's notes folder, then run this again"
+PLAN_COPIES_NOTE = "Removing it first copies these plan files to the same place in {original}: {plans}."
+PLAN_COPIED_NOTE = "Copied plan files to the same place in {original}: {plans}."
+CHECK_IGNORE_ARGUMENTS = ("check-ignore", "--quiet", "--")
+CHECK_IGNORE_IGNORED = 0
+CHECK_IGNORE_NOT_IGNORED = 1
+PLAN_COPY_FLAGS = os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW
+PLAN_COPY_MODE = 0o666
+REMOTE_DELETION_NOTE = (
+    "Left {branch} on {remote}, since deleting a remote branch is asked about first; to delete it, run: {command}"
+)
+REMOTE_RESTORE_NOTE = "The line below brings {branch} back on {remote} if the session deletes it there with: {command}"
+
+
+class _PlanPlace(Enum):
+    """Where a plan in the worktree stands against the same place in the original checkout."""
+
+    COPY = auto()
+    EQUAL = auto()
+    CONFLICT = auto()
 
 
 @dataclass(frozen=True)
@@ -232,7 +277,10 @@ def main(arguments: Sequence[str]) -> int:
         if problems:
             raise NotReadyError(problems)
         elif options.check:
+            copies = _list_plan_copies(worktree, original)
+
             print(f"Ready to remove {worktree}; nothing was changed.")
+            _print_plan_note(PLAN_COPIES_NOTE, original, copies)
             return EXIT_DONE
         else:
             remove(worktree, original, policy, branch, tip, options.abandoned, integration.pull_number)
@@ -308,16 +356,22 @@ def list_branch_problems(branch: str, base: str) -> list[str]:
 
 def list_file_problems(worktree: Path, original: Path, patterns: Sequence[str]) -> list[str]:
     entries = parse_status_entries(_read_status_output(worktree, STATUS_ARGUMENTS))
-    ignored = [path for status, path in entries if status == IGNORED_STATUS]
+    ignored = _select_ignored(entries)
     unsaved = [path for status, path in entries if status != IGNORED_STATUS]
     repositories = _list_nested_repositories(worktree)
+    plans = _judge_plans(worktree, original, ignored)
+    conflicts = [path for path, place in plans.items() if place == _PlanPlace.CONFLICT]
     vouched = (
         _list_vouched_paths(worktree, patterns)
         | _list_included_copies(worktree, original, ignored)
         | _list_disposable_files(worktree, ignored)
+        | {path for path, place in plans.items() if place != _PlanPlace.CONFLICT}
     )
     skipped_folders = [*repositories, *_list_tagged_caches(worktree, ignored)]
-    kept = [path for path in ignored if not _is_vouched(path, vouched) and not _is_inside_any(path, skipped_folders)]
+    unproven = [
+        path for path in ignored if not _is_vouched(path, vouched) and not _is_inside_any(path, skipped_folders)
+    ]
+    kept = [path for path in unproven if path not in conflicts]
     problems = []
 
     if unsaved:
@@ -326,6 +380,8 @@ def list_file_problems(worktree: Path, original: Path, patterns: Sequence[str]) 
         problems.append(f"{REPOSITORY_PROBLEM}: {show_paths(repositories)}")
     if kept:
         problems.append(f"{KEPT_PROBLEM}: {_show_kept_files(worktree, kept)}. {KEPT_ADVICE}")
+    if conflicts:
+        problems.append(_describe_plan_conflicts(conflicts))
     return problems
 
 
@@ -481,6 +537,7 @@ def remove(
     pull_number: int | None,
 ) -> None:
     if abandoned:
+        _copy_plans(worktree, original)
         _remove_worktree(worktree, original)
         print(f"Kept the branch {branch} at {tip[:12]}, since the task was abandoned.")
     else:
@@ -489,10 +546,100 @@ def remove(
         restore = write_restore_list(original, lines)
 
         print(f"Restore list: {restore}")
+        _copy_plans(worktree, original)
         _remove_worktree(worktree, original)
         delete_local_branch(original, branch, tip)
         print(f"Deleted the local branch {branch}, whose last commit {tip[:12]} is integrated.")
-        _remove_remote_branch(original, branch, tip, remote_problem)
+        _offer_remote_branch_deletion(original, branch, tip, remote_problem)
+
+
+def _copy_plans(worktree: Path, original: Path) -> None:
+    """Plans are read and judged again right before the worktree is removed, after any remote lookup."""
+    copies = _list_plan_copies(worktree, original)
+    copied = [path for path in copies if _copy_plan(worktree, original, path)]
+
+    _print_plan_note(PLAN_COPIED_NOTE, original, copied)
+
+
+def _list_plan_copies(worktree: Path, original: Path) -> list[bytes]:
+    """The plans the original checkout lacks; one it can no longer keep stops the removal before anything is removed.
+    Git lists only the plans folder, and nothing when the worktree has none."""
+    if _has_path_entry(worktree / PLANS_FOLDER_NAME):
+        ignored = _select_ignored(parse_status_entries(_read_status_output(worktree, PLAN_STATUS_ARGUMENTS)))
+        plans = _judge_plans(worktree, original, ignored)
+        conflicts = [path for path, place in plans.items() if place == _PlanPlace.CONFLICT]
+
+        if conflicts:
+            raise NotReadyError([_describe_plan_conflicts(conflicts)])
+        else:
+            return [path for path, place in plans.items() if place == _PlanPlace.COPY]
+    else:
+        return []
+
+
+def _copy_plan(worktree: Path, original: Path, path: bytes) -> bool:
+    """True when it wrote a new copy, False when an equal file filled the place meanwhile."""
+    try:
+        return _write_plan_copy(worktree, original, os.fsdecode(path))
+    except (OSError, RuntimeError) as error:
+        detail = getattr(error, "strerror", None) or type(error).__name__
+
+        raise CommandError(
+            f"could not copy the plan file {_quote_path(path)} into {original} ({detail}), so nothing was removed"
+        ) from error
+
+
+def _write_plan_copy(worktree: Path, original: Path, name: str) -> bool:
+    """The plan is opened without following a link and checked again, and each folder on the way is made and checked
+    one at a time from the top, since either may have changed since the check: a folder made past a link put there
+    meanwhile would land outside the original checkout."""
+    source = worktree / name
+    target = original / name
+
+    with open(source, "rb", opener=_open_record) as opened:
+        _check_plan_source(opened.fileno(), worktree, name)
+        _make_plan_folders(original, worktree, name)
+        if _write_new_copy(opened, target):
+            shutil.copystat(source, target, follow_symlinks=False)
+            return True
+        else:
+            _check_equal_copy(worktree, original, name)
+            return False
+
+
+def _write_new_copy(opened: BinaryIO, target: Path) -> bool:
+    """False when the place filled after the check: O_EXCL never replaces a file there, and O_NOFOLLOW never writes
+    through a link put there."""
+    try:
+        descriptor = os.open(target, PLAN_COPY_FLAGS, PLAN_COPY_MODE)
+    except FileExistsError:
+        return False
+    else:
+        _fill_new_copy(descriptor, opened, target)
+        return True
+
+
+def _fill_new_copy(descriptor: int, opened: BinaryIO, target: Path) -> None:
+    """A copy cut short, by an error or an interrupt, is removed, so it never reads as the plan's version later."""
+    try:
+        with open(descriptor, "wb") as copy:
+            shutil.copyfileobj(opened, copy)
+    except BaseException:
+        target.unlink(missing_ok=True)
+        raise
+
+
+def _print_plan_note(note: str, original: Path, plans: Sequence[bytes]) -> None:
+    if plans:
+        print(note.format(original=original, plans=show_paths(plans)))
+
+
+def _describe_plan_conflicts(conflicts: Sequence[bytes]) -> str:
+    return f"{PLAN_CONFLICT_PROBLEM}: {show_paths(conflicts)}. {PLAN_CONFLICT_ADVICE}"
+
+
+def _make_plan_conflict(path: bytes) -> NotReadyError:
+    return NotReadyError([_describe_plan_conflicts([path])])
 
 
 def _remove_worktree(worktree: Path, original: Path) -> None:
@@ -508,9 +655,10 @@ def _list_restore_lines(
     pull_number: int | None,
     remote_problem: str | None,
 ) -> list[str]:
-    """The line form branch_sweep.py writes, so one restore list serves both; the remote line is written only for a
-    remote branch the removal will delete, and otherwise why it stays. Ignored files the checks let go are not kept,
-    since they are made again or listed as disposable."""
+    """The line form branch_sweep.py writes, so one restore list serves both; the remote line, after a comment naming
+    the deletion command this tool leaves to the session, is written only for a remote branch that command may delete,
+    and otherwise why it stays. Ignored files the checks let go are not kept, since they are made again, listed as
+    disposable, or copied to the original checkout as plans."""
     git_command = ["git", "-C", str(original)]
     add_worktree = [[*git_command, "worktree", "add", str(worktree), branch]]
     local = format_restore_line(RestoreSide.LOCAL, branch, tip, _RESTORE_KIND, pull_number, git_command, add_worktree)
@@ -518,16 +666,19 @@ def _list_restore_lines(
     lines = [f"{_RESTORE_COMMENT}Worktree cleanup is about to remove {worktree} and its branch {branch} in {original}.", local]
 
     if remote_problem is None:
-        return [*lines, remote]
+        command = _format_remote_deletion(original, branch, tip)
+        note = REMOTE_RESTORE_NOTE.format(branch=branch, remote=REMOTE, command=command)
+
+        return [*lines, _RESTORE_COMMENT + note, remote]
     else:
         return [*lines, _RESTORE_COMMENT + remote_problem]
 
 
 def _find_remote_branch_problem(original: Path, policy: WorkflowPolicy, branch: str, tip: str) -> str | None:
-    """Why the removal leaves the remote branch, or None when it deletes it: it must still point at the integrated
-    commit, and where the proof read the local base, origin's base must hold that commit too, since a base not yet
-    pushed leaves the remote branch the only copy of its commits off this computer (review, 2026-12-08). Decided once
-    before the restore list is written, so the list and the deletion agree."""
+    """Why no command to delete the remote branch is offered, or None when one is: it must still point at the
+    integrated commit, and where the proof read the local base, origin's base must hold that commit too, since a base
+    not yet pushed leaves the remote branch the only copy of its commits off this computer (review, 2026-12-08).
+    Decided once before the restore list is written, so the list and the command offered agree."""
     try:
         remote_tip = _read_remote_tip(original, BRANCH_REF_PREFIX + branch)
 
@@ -562,22 +713,55 @@ def _has_commit(original: Path, commit: str) -> bool:
     return run_command(["git", "-C", str(original), "cat-file", "-e", commit + _COMMIT_TYPE_SUFFIX]).returncode == 0
 
 
-def _remove_remote_branch(original: Path, branch: str, tip: str, problem: str | None) -> None:
+def _offer_remote_branch_deletion(original: Path, branch: str, tip: str, problem: str | None) -> None:
+    """The remote branch stays: deleting a branch on the remote is asked about when run by hand, so this tool only
+    names the command, whose lease deletes it only while it still points at the integrated commit (master's request,
+    2026-12-27, after the user's 2026-12-06 decision that deletions keep asking)."""
     if problem is None:
-        _delete_remote_branch(original, branch, tip)
+        command = _format_remote_deletion(original, branch, tip)
+
+        print(REMOTE_DELETION_NOTE.format(branch=branch, remote=REMOTE, command=command))
     else:
         print(problem)
 
 
-def _delete_remote_branch(original: Path, branch: str, tip: str) -> None:
-    """The lease deletes the remote branch only while it still points at the integrated commit."""
+def _format_remote_deletion(original: Path, branch: str, tip: str) -> str:
     ref = BRANCH_REF_PREFIX + branch
 
+    return shlex.join(["git", "-C", str(original), "push", f"--force-with-lease={ref}:{tip}", REMOTE, f":{ref}"])
+
+
+def _check_plan_source(descriptor: int, worktree: Path, name: str) -> None:
+    if not (stat.S_ISREG(os.fstat(descriptor).st_mode) and _is_unlinked_file(worktree, name)):
+        raise _make_plan_conflict(os.fsencode(name))
+
+
+def _make_plan_folders(original: Path, worktree: Path, name: str) -> None:
+    for folder in _list_plan_folders(original, name):
+        _make_folder_if_missing(folder)
+        _check_real_plan_folder(folder, worktree, name)
+
+
+def _make_folder_if_missing(folder: Path) -> None:
+    """One folder at a time: mkdir never follows a link at the folder's own place, which then counts as existing."""
     try:
-        git(original, "push", "--quiet", f"--force-with-lease={ref}:{tip}", REMOTE, f":{ref}")
-        print(f"Deleted {branch} on {REMOTE}.")
-    except CommandError as error:
-        print(f"The worktree and the local branch are removed, but {branch} on {REMOTE} is not ({error}).")
+        folder.mkdir()
+    except FileExistsError:
+        pass
+
+
+def _check_real_plan_folder(folder: Path, worktree: Path, name: str) -> None:
+    if not _is_real_folder(folder, worktree):
+        raise _make_plan_conflict(os.fsencode(name))
+
+
+def _check_equal_copy(worktree: Path, original: Path, name: str) -> None:
+    """A place that filled after the check passes only when it holds the plan's bytes, unlinked, outside the
+    worktree."""
+    path = os.fsencode(name)
+
+    if not _is_original_copy(worktree, original, path):
+        raise _make_plan_conflict(path)
 
 
 def check_repository_environment() -> None:
@@ -632,9 +816,7 @@ def _show_kept_files(worktree: Path, kept: Sequence[bytes]) -> str:
 
 def _list_matched_paths(worktree: Path) -> list[bytes]:
     """Git shows a folder an ignore rule matches without its contents, and every other ignored file by itself."""
-    entries = parse_status_entries(_read_status_output(worktree, MATCHED_STATUS_ARGUMENTS))
-
-    return [path for status, path in entries if status == IGNORED_STATUS]
+    return _select_ignored(parse_status_entries(_read_status_output(worktree, MATCHED_STATUS_ARGUMENTS)))
 
 
 def _show_grouped(matched: Sequence[bytes], kept: Sequence[bytes]) -> str:
@@ -665,6 +847,10 @@ def _join_shown(labels: Sequence[str]) -> str:
 
 def _quote_path(path: bytes) -> str:
     return repr(os.fsdecode(path))
+
+
+def _select_ignored(entries: Sequence[tuple[bytes, bytes]]) -> list[bytes]:
+    return [path for status, path in entries if status == IGNORED_STATUS]
 
 
 def _read_status_output(worktree: Path, arguments: Sequence[str]) -> bytes:
@@ -735,6 +921,95 @@ def _is_original_copy(worktree: Path, original: Path, path: bytes) -> bool:
         )
     except (OSError, RuntimeError):
         return False
+
+
+def _judge_plans(worktree: Path, original: Path, ignored: Sequence[bytes]) -> dict[bytes, _PlanPlace]:
+    """Plans are the ignored files under the worktree's top claude-plans folder, each of which Git lists by itself
+    here; a folder entry is one Git did not look inside, so it is no plan and keeps the worktree."""
+    plans = [path for path in ignored if _is_plan_path(path)]
+
+    return {path: _judge_plan(worktree, original, path) for path in plans}
+
+
+def _judge_plan(worktree: Path, original: Path, path: bytes) -> _PlanPlace:
+    """Git is asked only about a place reached without a link, since it refuses a path beyond one; a place that
+    cannot be read counts as one the plan cannot go to."""
+    name = os.fsdecode(path)
+
+    try:
+        if _is_plan_place(worktree, original, name) and _is_ignored_place(original, name):
+            return _compare_plan_place(worktree, original, name)
+        else:
+            return _PlanPlace.CONFLICT
+    except (OSError, RuntimeError):
+        return _PlanPlace.CONFLICT
+
+
+def _compare_plan_place(worktree: Path, original: Path, name: str) -> _PlanPlace:
+    target = original / name
+
+    if _has_path_entry(target):
+        return _PlanPlace.EQUAL if _is_original_copy(worktree, original, os.fsencode(name)) else _PlanPlace.CONFLICT
+    else:
+        return _PlanPlace.COPY
+
+
+def _is_ignored_place(original: Path, name: str) -> bool:
+    """Git in the original checkout ignores the place and does not track it, so a copy there is never committed."""
+    result = run_binary_command(["git", "-C", str(original), *CHECK_IGNORE_ARGUMENTS, name])
+
+    if result.returncode in (CHECK_IGNORE_IGNORED, CHECK_IGNORE_NOT_IGNORED):
+        return result.returncode == CHECK_IGNORE_IGNORED
+    else:
+        error = result.stderr.decode(ENCODING, DISPLAY_ERRORS).strip()
+
+        raise CommandError(f"Git could not tell whether it ignores {name!r} in {original}: {error}")
+
+
+def _is_plan_place(worktree: Path, original: Path, name: str) -> bool:
+    """The plan is a readable ordinary file reached without a link, and the folders on the way to its place in the
+    original checkout are real folders other than the worktree, which Claude Code nests in the original checkout."""
+    return (
+        _is_unlinked_file(worktree, name)
+        and _is_readable_file(worktree / name)
+        and _are_real_plan_folders(original, worktree, name)
+    )
+
+
+def _is_readable_file(path: Path) -> bool:
+    with open(path, "rb", opener=_open_record) as opened:
+        return stat.S_ISREG(os.fstat(opened.fileno()).st_mode)
+
+
+def _are_real_plan_folders(original: Path, worktree: Path, name: str) -> bool:
+    """Folders not made yet are made by the copy, so only those that exist are judged."""
+    existing = itertools.takewhile(_has_path_entry, _list_plan_folders(original, name))
+
+    return all(_is_real_folder(folder, worktree) for folder in existing)
+
+
+def _list_plan_folders(original: Path, name: str) -> list[Path]:
+    """The folders on the way to the plan's place in the original checkout, from the top."""
+    return [original / parent for parent in reversed(list(Path(name).parents)[:-1])]
+
+
+def _has_path_entry(path: Path) -> bool:
+    """Only a missing entry means the place is free; os.path.lexists would also read a folder it may not search, or a
+    failing disk, as nothing there."""
+    try:
+        path.lstat()
+    except FileNotFoundError:
+        return False
+    else:
+        return True
+
+
+def _is_real_folder(folder: Path, worktree: Path) -> bool:
+    return stat.S_ISDIR(folder.lstat().st_mode) and not folder.samefile(worktree)
+
+
+def _is_plan_path(path: bytes) -> bool:
+    return path.startswith(PLANS_FOLDER + FOLDER_ENTRY_SUFFIX) and not path.endswith(FOLDER_ENTRY_SUFFIX)
 
 
 def _list_disposable_files(worktree: Path, ignored: Sequence[bytes]) -> set[bytes]:
