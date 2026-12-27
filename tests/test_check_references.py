@@ -36,12 +36,13 @@ BROKEN_LINK_LINE = "See [gone](gone.md).\n"
 MISSING_IMPORT_LINE = "@gone.md\n"
 CODEX_ONLY_READ_LINE = "\nRead `only-codex` first.\n"
 PROJECT_CLAUDE_PATH = ".claude/CLAUDE.md"
+CLAUDE_GLOBAL_PATH = "global-instructions.md"
 IGNORED_FOLDER_RULE = "worktrees/\n"
 IGNORED_README_PATH = "worktrees/other/README.md"
 QUIET = "-q"
 COMMIT = "commit"
 CLEAN_FILES = {
-    "CLAUDE.md": "# Claude\n\n## Hooks\n\n- Notices: `[GOOD NOTICE]`.\n",
+    CLAUDE_GLOBAL_PATH: "# Claude\n\n## Hooks\n\n- Notices: `[GOOD NOTICE]`.\n",
     "AGENTS.md": "# Project\n\nCommit as `git-commit` describes.\n",
     PROJECT_CLAUDE_PATH: "@../AGENTS.md\n",
     "README.md": "# Readme\n\nSee [the rules](rules/collaboration-core.md).\n",
@@ -130,7 +131,7 @@ class CheckReferencesTest(unittest.TestCase):
         for hop in range(1, length):
             self.fixture.write(f"hop{hop}.md", f"@hop{hop + 1}.md\n")
         self.fixture.write(f"hop{length}.md", "# Last\n")
-        self.fixture.append("CLAUDE.md", "\n@hop1.md\n")
+        self.fixture.append(CLAUDE_GLOBAL_PATH, "\n@hop1.md\n")
 
     def test_clean_repository_passes(self) -> None:
         self.assert_passes()
@@ -193,15 +194,15 @@ class CheckReferencesTest(unittest.TestCase):
         )
 
     def test_plugin_skill_section_is_not_checked(self) -> None:
-        self.fixture.append("CLAUDE.md", '\nCritique it as `design` "Critique" describes.\n')
+        self.fixture.append(CLAUDE_GLOBAL_PATH, '\nCritique it as `design` "Critique" describes.\n')
         self.assert_passes()
 
     def test_misspelled_skill_to_read_is_reported(self) -> None:
-        self.fixture.append("CLAUDE.md", "\nRead `code-plann` first.\n")
-        self.assert_reported("CLAUDE.md:7: `code-plann` names no skill")
+        self.fixture.append(CLAUDE_GLOBAL_PATH, "\nRead `code-plann` first.\n")
+        self.assert_reported("global-instructions.md:7: `code-plann` names no skill")
 
     def test_code_word_after_use_is_not_taken_for_a_skill(self) -> None:
-        self.fixture.append("CLAUDE.md", "\nUse `grep` to search.\n")
+        self.fixture.append(CLAUDE_GLOBAL_PATH, "\nUse `grep` to search.\n")
         self.assert_passes()
 
     def test_skill_of_the_other_tool_is_reported(self) -> None:
@@ -223,7 +224,7 @@ class CheckReferencesTest(unittest.TestCase):
 
     def test_enabled_plugin_counts_as_the_tool_s_skill(self) -> None:
         self.fixture.write("codex/skills/design/SKILL.md", "# Design\n")
-        self.fixture.append("CLAUDE.md", "\nRead `design` for visual work.\n")
+        self.fixture.append(CLAUDE_GLOBAL_PATH, "\nRead `design` for visual work.\n")
         self.assert_passes()
 
     def test_a_scheduled_task_names_the_sections_of_the_repository_it_runs_in(self) -> None:
@@ -240,25 +241,25 @@ class CheckReferencesTest(unittest.TestCase):
         self.assert_passes()
 
     def test_missing_repository_path_is_reported(self) -> None:
-        self.fixture.append("CLAUDE.md", "\nRun `scripts/gone.py --check`.\n")
+        self.fixture.append(CLAUDE_GLOBAL_PATH, "\nRun `scripts/gone.py --check`.\n")
         self.assert_reported("path scripts/gone.py does not exist")
 
     def test_missing_path_in_a_shared_rules_folder_is_reported(self) -> None:
-        self.fixture.append("CLAUDE.md", "\nRead `shared-rules/sessions/gone.md` first.\n")
+        self.fixture.append(CLAUDE_GLOBAL_PATH, "\nRead `shared-rules/sessions/gone.md` first.\n")
         self.assert_reported("path shared-rules/sessions/gone.md does not exist")
 
     def test_listed_notice_that_no_hook_emits_is_reported(self) -> None:
-        self.fixture.append("CLAUDE.md", "- Also `[OLD NOTICE]`.\n")
-        self.assert_reported("CLAUDE.md:6: no hook emits [OLD NOTICE]")
+        self.fixture.append(CLAUDE_GLOBAL_PATH, "- Also `[OLD NOTICE]`.\n")
+        self.assert_reported("global-instructions.md:6: no hook emits [OLD NOTICE]")
 
     def test_emitted_notice_that_claude_instructions_omit_is_reported_where_it_is_emitted(self) -> None:
         self.fixture.append("scripts/notice-hook.py", "NOTICE = '[NEW NOTICE]'\n")
-        self.assert_reported("scripts/notice-hook.py:2: emits [NEW NOTICE], which CLAUDE.md does not list")
+        self.assert_reported("scripts/notice-hook.py:2: emits [NEW NOTICE], which global-instructions.md does not list")
 
     def test_a_notice_a_hook_imports_from_a_module_counts_as_emitted(self) -> None:
         """A tag a shared module holds as a whole string is emitted by the hooks that import it; other bracketed words
         in a module, such as a pattern, are not tags."""
-        self.fixture.append("CLAUDE.md", "- Also `[SHARED NOTICE]`.\n")
+        self.fixture.append(CLAUDE_GLOBAL_PATH, "- Also `[SHARED NOTICE]`.\n")
         self.fixture.write("scripts/shared_notice.py", "TAG = '[SHARED NOTICE]'\nOPTION = re.compile(r'-[LP]+')\n")
         self.fixture.append("scripts/notice-hook.py", "from shared_notice import TAG\n")
         self.assert_passes()
@@ -360,27 +361,27 @@ class CheckReferencesTest(unittest.TestCase):
         self.assert_reported("hop4.md:1: import of `hop5.md` is more than 4 hops deep, so Claude skips it")
 
     def test_import_ends_before_a_heading_anchor(self) -> None:
-        self.fixture.append("CLAUDE.md", "\n@rules/collaboration-core.md#decisions-and-corrections\n")
+        self.fixture.append(CLAUDE_GLOBAL_PATH, "\n@rules/collaboration-core.md#decisions-and-corrections\n")
         self.assert_passes()
 
     def test_import_in_html_comment_or_front_matter_is_not_read(self) -> None:
         self.fixture.write("rules/scoped.md", "---\ndescription: ask @owner\n---\n\n# Scoped\n")
-        self.fixture.append("CLAUDE.md", "\n<!-- old: @gone.md -->\n")
+        self.fixture.append(CLAUDE_GLOBAL_PATH, "\n<!-- old: @gone.md -->\n")
         self.assert_passes()
 
     def test_import_leading_out_of_the_repository_is_not_checked(self) -> None:
-        self.fixture.append("CLAUDE.md", "\n@../../outside.md\n")
+        self.fixture.append(CLAUDE_GLOBAL_PATH, "\n@../../outside.md\n")
         self.assert_passes()
 
     def test_import_with_an_escaped_space_resolves(self) -> None:
         self.fixture.write("two words.md", "# Two words\n")
-        self.fixture.append("CLAUDE.md", "\n@two\\ words.md\n")
+        self.fixture.append(CLAUDE_GLOBAL_PATH, "\n@two\\ words.md\n")
         self.assert_passes()
 
     def test_at_signs_claude_does_not_import_are_not_checked(self) -> None:
         words = 'Mail name@example.com, keep `@gone.md`, skip @"quoted.md", @~/home.md, @/absolute.md, and @@twice.\n'
 
-        self.fixture.append("CLAUDE.md", f"\n{words}\n{FENCE}\n@gone.md\n{FENCE}\n")
+        self.fixture.append(CLAUDE_GLOBAL_PATH, f"\n{words}\n{FENCE}\n@gone.md\n{FENCE}\n")
         self.assert_passes()
 
     def test_at_sign_outside_an_instruction_file_is_not_an_import(self) -> None:
@@ -389,31 +390,33 @@ class CheckReferencesTest(unittest.TestCase):
 
     def test_import_through_a_text_file_of_any_name_is_followed(self) -> None:
         self.fixture.write("policy.txt", MISSING_IMPORT_LINE)
-        self.fixture.append("CLAUDE.md", "\n@policy.txt\n")
+        self.fixture.append(CLAUDE_GLOBAL_PATH, "\n@policy.txt\n")
         self.assert_reported("policy.txt:1: import of missing file `gone.md`")
 
     def test_import_of_a_file_claude_does_not_read_as_text_is_reported(self) -> None:
         (self.fixture.repository / "image.png").write_bytes(b"\x89PNG\r\n\x1a\n\0\0\0\rIHDR")
-        self.fixture.append("CLAUDE.md", "\n@image.png\n")
-        self.assert_reported("CLAUDE.md:7: import of `image.png` names a file Claude does not read as text")
+        self.fixture.append(CLAUDE_GLOBAL_PATH, "\n@image.png\n")
+        self.assert_reported(
+            "global-instructions.md:7: import of `image.png` names a file Claude does not read as text"
+        )
 
     def test_import_in_a_nested_project_rules_folder_is_checked(self) -> None:
         self.fixture.write("feature/.claude/rules/local.md", MISSING_IMPORT_LINE)
         self.assert_reported("feature/.claude/rules/local.md:1: import of missing file `gone.md`")
 
     def test_code_spans_and_comments_are_read_in_one_pass(self) -> None:
-        self.fixture.append("CLAUDE.md", "\n`<!--` @gone.md `-->`\n")
-        self.assert_reported("CLAUDE.md:7: import of missing file `gone.md`")
+        self.fixture.append(CLAUDE_GLOBAL_PATH, "\n`<!--` @gone.md `-->`\n")
+        self.assert_reported("global-instructions.md:7: import of missing file `gone.md`")
 
     def test_import_inside_a_double_or_multi_line_code_span_is_not_read(self) -> None:
-        self.fixture.append("CLAUDE.md", "\nKeep ``@gone.md`` and `a\n@also-gone.md` as text.\n")
+        self.fixture.append(CLAUDE_GLOBAL_PATH, "\nKeep ``@gone.md`` and `a\n@also-gone.md` as text.\n")
         self.assert_passes()
 
     def test_file_first_reached_deep_keeps_its_depth(self) -> None:
         for name, target in (("a", "b"), ("b", "c"), ("c", "shared"), ("shared", "leaf")):
             self.fixture.write(f"{name}.md", f"@{target}.md\n")
         self.fixture.write("leaf.md", "# Leaf\n")
-        self.fixture.append("CLAUDE.md", "\n@a.md\n@shared.md\n")
+        self.fixture.append(CLAUDE_GLOBAL_PATH, "\n@a.md\n@shared.md\n")
         self.assert_reported("shared.md:1: import of `leaf.md` is more than 4 hops deep, so Claude skips it")
 
     def test_import_counts_from_where_a_linked_file_really_sits(self) -> None:

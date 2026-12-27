@@ -9,7 +9,9 @@ Every instruction line that loads in every session competes with all the
 others for the model's attention, so the commit check measures the
 always-loaded files in bytes (user decision, 2026-11-12):
 
-- Claude loads CLAUDE.md and every file in rules/ in every session.
+- Claude loads its global CLAUDE.md, kept here as global-instructions.md so a session
+  in this repository does not load it again as project rules, and every file in
+  rules/ in every session.
 - Codex loads codex/global-instructions.md whole, outside any limit, so it gets a byte
   budget of its own. In the folder it runs in, it then adds one project
   instruction file per directory from the project root down to that folder
@@ -84,9 +86,10 @@ _CLAUDE_INSTRUCTION_NAME = "CLAUDE.md"
 _RULES_DIRECTORY_NAME = "rules"
 _CLAUDE_FOLDER_NAME = ".claude"
 _AGENTS_NAME = "AGENTS.md"
-_CLAUDE_INSTRUCTION_PATH = _ROOT / _CLAUDE_INSTRUCTION_NAME
+_GLOBAL_INSTRUCTION_SOURCE_NAME = "global-instructions.md"
+_CLAUDE_INSTRUCTION_PATH = _ROOT / _GLOBAL_INSTRUCTION_SOURCE_NAME
 _CLAUDE_RULES_DIRECTORY = _ROOT / _RULES_DIRECTORY_NAME
-_CODEX_AGENTS_PATH = _ROOT / "codex" / "global-instructions.md"
+_CODEX_AGENTS_PATH = _ROOT / "codex" / _GLOBAL_INSTRUCTION_SOURCE_NAME
 _CODEX_SETTINGS_PATH = _ROOT / "codex" / "settings.json"
 _CLAUDE_SETTINGS_PATH = _ROOT / "settings.json"
 _AGENTS_PLUGIN_PATH = ("pluginConfigs", "cc-plugin-agents-md@builtin", "options", "instructionFiles")
@@ -535,7 +538,7 @@ def _sum_imported_files(files: list[Path], inside: Path | None = None) -> int:
 
     Breadth first, so a file reached by two import paths is expanded at its fewest hops. A chain outside this
     repository leaves out Claude's own global rules, which the global total already counts; inside this
-    repository nothing is left out, since its CLAUDE.md is that global file and Claude reads it here too.
+    repository nothing is left out, so its total does not depend on this computer's Claude folder.
     """
     sizes: dict[Path, int] = {}
     pending = deque((path, 0) for path in files)

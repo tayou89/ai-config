@@ -28,6 +28,8 @@ SIZE_SPECIFICATION.loader.exec_module(check_rule_size)
 LIMIT = 65536
 FAILURE_BYTES = int(LIMIT * check_rule_size.CODEX_FAILURE_SHARE)
 CLAUDE_BYTES = 2_000
+RULE_BYTES = 1_000
+GLOBAL_SOURCE_NAME = "global-instructions.md"
 GLOBAL_BYTES = 10_000
 OLD_SECONDS = check_rule_size.SESSION_WINDOW_SECONDS + 24 * 60 * 60
 RECORD_NAME = check_rule_size.APPROVED_SIZES_NAME
@@ -72,8 +74,9 @@ class RuleSizeFixture:
     def create(self) -> None:
         (self.repository / "scripts").mkdir(parents=True)
         shutil.copy2(SIZE_SCRIPT, self.repository / "scripts" / SIZE_SCRIPT.name)
+        self.write_bytes(GLOBAL_SOURCE_NAME, CLAUDE_BYTES - RULE_BYTES)
         self.write_bytes("CLAUDE.md", REPOSITORY_CLAUDE_BYTES)
-        self.write_bytes("rules/collaboration-core.md", 1_000)
+        self.write_bytes("rules/collaboration-core.md", RULE_BYTES)
         self.write_bytes("codex/global-instructions.md", GLOBAL_BYTES)
         settings = {"config": {check_rule_size.CODEX_LIMIT_KEY: LIMIT}}
         (self.repository / "codex" / "settings.json").write_text(json.dumps(settings))
@@ -425,6 +428,29 @@ class ClaudeProjectChainTest(RuleSizeTestCase):
 
 
 class RepositoryClaudeRulesTest(RuleSizeTestCase):
+    def test_global_source_counts_only_in_the_claude_total(self) -> None:
+        self.fixture.write_bytes(GLOBAL_SOURCE_NAME, CLAUDE_BYTES - RULE_BYTES + 100)
+        result = self.fixture.run()
+
+        self.assertEqual(result.returncode, 1)
+        self.assertIn("Claude always-loaded rules grew to 2,100 bytes", result.stderr)
+        self.assertNotIn("Claude project rules of this repository grew", result.stderr)
+        self.assertIn("Claude project rules of this repository: 1,000 of", result.stdout)
+
+    def test_this_layout_counts_the_project_files_and_a_root_claude_file_grows_them(self) -> None:
+        loader = "@../AGENTS.md\n"
+
+        self.fixture.write_text(self.fixture.repository / ".claude" / "CLAUDE.md", loader)
+        self.fixture.write_bytes("AGENTS.md", REPOSITORY_CLAUDE_BYTES - len(loader))
+        (self.fixture.repository / "CLAUDE.md").unlink()
+        without_root_file = self.fixture.run()
+        self.fixture.write_bytes("CLAUDE.md", 100)
+        with_root_file = self.fixture.run()
+
+        self.assertEqual(without_root_file.returncode, 0, without_root_file.stderr)
+        self.assertEqual(with_root_file.returncode, 1)
+        self.assertIn("Claude project rules of this repository grew to 1,100 bytes", with_root_file.stderr)
+
     def test_growth_past_the_record_fails_and_record_takes_it(self) -> None:
         self.fixture.write_text(self.fixture.repository / ".claude" / "CLAUDE.md", "@../AGENTS.md\n@../CLAUDE.md\n")
         self.fixture.write_bytes("AGENTS.md", 500)

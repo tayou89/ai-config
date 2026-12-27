@@ -21,9 +21,10 @@ this script (user decision, 2026-11-16). It checks:
   other tool has, since "use" also introduces commands and code words;
 - a repository path in code (`scripts/name.py`), which must exist;
 - an import (`@path`) in a file Claude loads as instructions (a CLAUDE.md
-  or CLAUDE.local.md, a file in rules/ or in any .claude/rules/, and the
-  files they import), which must name an existing text file that Claude
-  reaches within the four hops it follows. It reads imports as Claude Code
+  or CLAUDE.local.md, the global CLAUDE.md source global-instructions.md,
+  a file in rules/ or in any .claude/rules/, and the files they import),
+  which must name an existing text file that Claude reaches within the four
+  hops it follows. It reads imports as Claude Code
   2.1.319 does: an `@` at the start of a line or after a space, outside
   code spans of any length, fences, HTML comments, and front matter,
   followed by a path that starts with a letter, digit, `.`, `_`, or `-`,
@@ -36,8 +37,9 @@ this script (user decision, 2026-11-16). It checks:
   takes a file for text when it decodes as UTF-8 without NUL bytes, reads an
   `@` inside an indented code block or an HTML block, and misses one right
   after emphasis or a link bracket (`**@path**`);
-- the bracketed notice tags CLAUDE.md lists for the hooks, each of which a
-  hook must emit, and each tag a hook emits, which CLAUDE.md must list.
+- the bracketed notice tags global-instructions.md (the global CLAUDE.md)
+  lists for the hooks, each of which a hook must emit, and each tag a hook
+  emits, which it must list.
 
 Every Markdown file the repository holds is checked, so a rule file in a
 new place needs no listing here (user decision, 2026-11-24): in a Git work
@@ -47,8 +49,9 @@ shared-rules/ are left out, since the tools read only the copies generated
 from them, which are checked. Files under codex/, and an AGENTS.md that no
 Claude file imports, are read by Codex and checked against the Codex skills
 and codex/global-instructions.md; the rest against the Claude skills, rules/, and
-CLAUDE.md. A copy generated from shared-rules/ and an AGENTS.md that a
-Claude file imports are read by both tools, so a skill they name needs to
+global-instructions.md, the source of the global CLAUDE.md, which a quoted
+`CLAUDE.md "Heading"` names. A copy generated from shared-rules/ and an
+AGENTS.md that a Claude file imports are read by both tools, so a skill they name needs to
 exist for one of them, and the AGENTS.md may quote a section of either
 tool's skill or rule. A skill from an enabled plugin counts as the tool's
 skill, but its sections cannot be read here. A skill folder with its own
@@ -83,8 +86,9 @@ _SCRIPTS_DIRECTORY = _ROOT / "scripts"
 _SOURCE_DIRECTORY = _ROOT / "shared-rules"
 _SCHEDULED_TASKS_DIRECTORY = _ROOT / "scheduled-tasks"
 _PROJECT_RULE_PARTS = (".claude", "rules")
-_CLAUDE_INSTRUCTION_PATH = _ROOT / "CLAUDE.md"
-_CODEX_INSTRUCTION_PATH = _CODEX_DIRECTORY / "global-instructions.md"
+_GLOBAL_INSTRUCTION_SOURCE_NAME = "global-instructions.md"
+_CLAUDE_INSTRUCTION_PATH = _ROOT / _GLOBAL_INSTRUCTION_SOURCE_NAME
+_CODEX_INSTRUCTION_PATH = _CODEX_DIRECTORY / _GLOBAL_INSTRUCTION_SOURCE_NAME
 _README_PATH = _ROOT / "README.md"
 _CLAUDE_SETTINGS_PATH = _ROOT / "settings.json"
 _CODEX_SETTINGS_PATH = _CODEX_DIRECTORY / "settings.json"
@@ -456,7 +460,7 @@ def _find_tag_problems() -> list[_Problem]:
         if tag not in emitted
     ]
     unlisted = [
-        _Problem(location.path, location.line, f"emits [{tag}], which CLAUDE.md does not list")
+        _Problem(location.path, location.line, f"emits [{tag}], which {_CLAUDE_INSTRUCTION_PATH.name} does not list")
         for tag, location in sorted(emitted.items())
         if tag not in listed
     ]
@@ -548,7 +552,12 @@ def _is_claude_instruction(document: Path) -> bool:
     parts = document.relative_to(_ROOT).parts
     is_project_rule = any(parts[index : index + 2] == _PROJECT_RULE_PARTS for index in range(len(parts) - 1))
 
-    return document.name in _CLAUDE_INSTRUCTION_NAMES or document.is_relative_to(_RULES_DIRECTORY) or is_project_rule
+    return (
+        document.name in _CLAUDE_INSTRUCTION_NAMES
+        or document == _CLAUDE_INSTRUCTION_PATH
+        or document.is_relative_to(_RULES_DIRECTORY)
+        or is_project_rule
+    )
 
 
 def _is_generated(text: str) -> bool:

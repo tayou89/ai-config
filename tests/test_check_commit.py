@@ -68,7 +68,13 @@ ADDED_CHECK_NAME = "a check only the edited runner lists"
 ADDED_CHECK_LINE = f'    ("{ADDED_CHECK_NAME}", ["scripts/added-check.py"]),\n'
 SIZE_SCRIPT = "scripts/check-rule-size.py"
 SIZE_RECORD = "always-loaded-sizes.json"
-SIZE_RULE_FILES = {"CLAUDE.md": 1_000, "rules/core.md": 1_000, "codex/global-instructions.md": 1_000}
+SIZE_GLOBAL_FILE = "global-instructions.md"
+SIZE_RULE_FILES = {
+    SIZE_GLOBAL_FILE: 1_000,
+    "CLAUDE.md": 1_000,
+    "rules/core.md": 1_000,
+    "codex/global-instructions.md": 1_000,
+}
 SIZE_SETTINGS = '{"config": {"project_doc_max_bytes": 65536}}\n'
 CODEX_HOME_VARIABLE = "CODEX_HOME"
 CHILD_PID_FILE = "child.pid"
@@ -395,9 +401,9 @@ class CheckCommitTest(unittest.TestCase):
 
     def test_size_record_is_read_from_the_index(self) -> None:
         self.fixture.add_real_size_check()
-        self.fixture.write("CLAUDE.md", "x" * 1_100)
-        self.fixture.write(SIZE_RECORD, '{"claude": 2100, "claude_project": 1100, "codex_global": 1000}\n')
-        self.fixture.run_git("add", "CLAUDE.md")
+        self.fixture.write(SIZE_GLOBAL_FILE, "x" * 1_100)
+        self.fixture.write(SIZE_RECORD, '{"claude": 2100, "claude_project": 1000, "codex_global": 1000}\n')
+        self.fixture.run_git("add", SIZE_GLOBAL_FILE)
         rules_only = self.fixture.run_git("commit", "-q", "-m", "Feat: grow the rules", check=False)
 
         self.fixture.run_git("add", SIZE_RECORD)
