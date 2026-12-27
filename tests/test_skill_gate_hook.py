@@ -334,6 +334,16 @@ PASSING_MOTION_FILE_CASES = (
     ("Write", {"file_path": "/a/a.json", "content": '{"name": "x", "duration": 30}'}, None),
     (
         "Write",
+        {"file_path": "/a/batch-1.classified.jsonl", "content": '{"summary": "화면 전환 애니메이션을 300ms로 줄여 달라는 고침"}\n'},
+        None,
+    ),
+    (
+        "Write",
+        {"file_path": "/a/events.ndjson", "content": '{"quote": "transition: opacity 300ms ease-out"}\n'},
+        None,
+    ),
+    (
+        "Write",
         {
             "file_path": "/a/variants.json",
             "content": '{\n  "label": "reduced-motion",\n  "busy": {\n    "screen": "─ 33s ─ 1m 9s"\n  }\n}',

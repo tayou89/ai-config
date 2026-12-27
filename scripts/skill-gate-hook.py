@@ -179,6 +179,9 @@ _CODEX_SUBCOMMANDS = frozenset({"exec", "e"})
 _OPTIONS_END = "--"
 _STYLE_EXTENSIONS = _SCREEN_EXTENSIONS - _TYPESCRIPT_EXTENSIONS
 _TOKEN_EXTENSIONS = frozenset({".json", ".yaml", ".yml", ".toml"})
+# Line-delimited JSON records, one object per line, never a design: the weekly vault run's classifier writes users'
+# quoted feedback about motion there, and the gate refused that write (2026-12-27).
+_RECORD_EXTENSIONS = frozenset({".jsonl", ".ndjson"})
 _ARGUMENT_WRITERS = frozenset({"echo", "printf"})
 _INPUT_WRITERS = frozenset({"cat", "tee"})
 _EXISTING_TEXT_LIMIT = 2 * 1024 * 1024
@@ -324,7 +327,7 @@ def _find_message_requirement(tool_input: dict[str, Any]) -> Requirement | None:
 
 
 def _is_motion_write(path: str, tool_input: dict[str, Any]) -> bool:
-    """Whether a file write sets or changes motion; other code files are not read for it."""
+    """Whether a file write sets or changes motion; other code files and line-delimited records are not read for it."""
     kind = _find_motion_kind(path)
 
     if kind:
@@ -342,7 +345,7 @@ def _find_motion_kind(path: str) -> TextKind | None:
         return TextKind.STYLE
     elif extension in _TYPESCRIPT_EXTENSIONS:
         return TextKind.SCRIPT
-    elif extension in _CODE_EXTENSIONS:
+    elif extension in _CODE_EXTENSIONS or extension in _RECORD_EXTENSIONS:
         return None
     elif extension in _TOKEN_EXTENSIONS:
         return TextKind.TOKENS
