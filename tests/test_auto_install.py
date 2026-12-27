@@ -24,7 +24,8 @@ import subprocess
 import sys
 import tempfile
 import unittest
-from contextlib import redirect_stdout
+from collections.abc import Callable, Sequence
+from contextlib import redirect_stderr, redirect_stdout
 from pathlib import Path
 from typing import Any
 from unittest import mock
@@ -44,12 +45,19 @@ answer = json.loads((pathlib.Path.home() / "installer-answer.json").read_text())
 for line in answer.get("lines", []):
     print(line)
 sys.stdout.flush()
+for line in answer.get("errors", []):
+    print(line, file=sys.stderr, flush=True)
 time.sleep(answer.get("sleep", 0))
 sys.exit(answer.get("exit", 0))
 """
 FAILING_MAIN = '    _code = main(sys.argv[1:])\n    _copy_apply = "--apply" in sys.argv and "--unattended" not in sys.argv\n    sys.exit(5 if _copy_apply else _code)'
 ORIGINAL_MAIN = "    sys.exit(main(sys.argv[1:]))"
 RULE_FILE = Path("rules") / "work-principles.md"
+STUB_COMMIT = "0123456789abcdef0123456789abcdef01234567"
+LATE_WARNING = "a late warning"
+# Text holding a line separator, which json.dumps(ensure_ascii=False) leaves as it is and splitlines() splits at.
+SEPARATED_TEXT = "a\u2028b"
+COPY_FOLDER = Path("copy")
 INSTALLED_RULE = Path(".claude") / "rules" / "work-principles.md"
 ADDED_SKILL = Path("skills") / "added-by-a-failed-commit" / "SKILL.md"
 GIT_IDENTITY = {
@@ -125,6 +133,27 @@ class ResultLineTest(unittest.TestCase):
         self.assertIsNotNone(auto_install.describe_result_problem(step, result))
         self.assertIsNone(auto_install.describe_result_problem(auto_install.StepResult(0, False, ""), result))
 
+    @unittest.skipIf(sys.platform == "win32", "process groups")
+    def test_the_result_is_read_from_standard_output_whatever_standard_error_says_last(self) -> None:
+        """The result was the last line of both channels together, so a warning written after it stopped the job
+        (follow-up, 2026-12-23)."""
+        code = (
+            "import sys; "
+            f"print({make_result('none')!r}, flush=True); "
+            f"print({LATE_WARNING!r}, file=sys.stderr, flush=True)"
+        )
+        step = auto_install.run_step([sys.executable, "-c", code], dict(os.environ))
+
+        self.assertEqual(auto_install.read_run_result(step.output).notice, auto_install.Notice.NONE)
+        self.assertEqual(auto_install.join_step_output(step).splitlines()[-1], LATE_WARNING)
+
+    def test_a_result_holding_a_line_separator_is_still_one_line(self) -> None:
+        """json.dumps(ensure_ascii=False) keeps U+2028 as it is, and splitlines() split the result there (#207)."""
+        line = json.dumps(json.loads(make_result("none", text=SEPARATED_TEXT)), ensure_ascii=False)
+        result = auto_install.read_run_result(f"installing\n{line}\n")
+
+        self.assertEqual(result.text, SEPARATED_TEXT)
+
 
 class JobTestCase(unittest.TestCase):
     """A temporary home whose job clone comes from a temporary remote holding a stand-in installer."""
@@ -174,8 +203,8 @@ class JobTestCase(unittest.TestCase):
 
         auto_install.write_state(self._paths.state, state)
 
-    def _answer(self, *lines: str, exit_code: int = 0, sleep: float = 0) -> None:
-        answer = {"lines": list(lines), "exit": exit_code, "sleep": sleep}
+    def _answer(self, *lines: str, exit_code: int = 0, sleep: float = 0, errors: Sequence[str] = ()) -> None:
+        answer = {"lines": list(lines), "exit": exit_code, "sleep": sleep, "errors": list(errors)}
 
         (self._home / ANSWER_FILE).write_text(json.dumps(answer), encoding="utf-8")
 
@@ -203,6 +232,24 @@ class ScheduledRunTest(JobTestCase):
         self.assertIsNone(state["running"])
         self.assertIn("installing", state["output_tail"])
         self.assertEqual(self._read_bulletin(), [])
+
+    def test_the_installers_standard_error_is_kept_after_its_result(self) -> None:
+        """The result is read from standard output alone, and a person still reads both channels (follow-up,
+        2026-12-23)."""
+        self._write_state()
+        self._answer("installing", make_result("none"), errors=[LATE_WARNING])
+        state = self._run()
+
+        self.assertEqual(state["last"]["outcome"], "installed")
+        self.assertEqual(state["output_tail"][-1], LATE_WARNING)
+
+    def test_a_run_past_its_time_keeps_both_channels(self) -> None:
+        code = "import sys, time; print('out', flush=True); print('err', file=sys.stderr, flush=True); time.sleep(30)"
+
+        with mock.patch.object(auto_install, "INSTALL_SECONDS", 5):
+            step = auto_install.run_step([sys.executable, "-c", code], dict(os.environ))
+        self.assertTrue(step.timed_out)
+        self.assertEqual((step.output, step.errors), ("out\n", "err\n"))
 
     def test_a_python_that_is_no_longer_held_stops_the_job_before_the_clone_is_touched(self):
         self._write_state()
@@ -1335,6 +1382,57 @@ class UnattendedRunTest(unittest.TestCase):
         self.assertEqual(self._read_record(), tip)
         self.assertEqual(Path(record.read_text(encoding="utf-8").strip()).resolve(), self._clone.resolve())
 
+    def test_the_check_reads_the_commit_not_files_only_on_disk(self) -> None:
+        """The check compared the checkout's own files after a hand install began putting the commit from a clone, so a
+        file Git ignores and an edit hidden from Git showed as not installed, and an ignored folder among the scripts
+        stopped the check (follow-up, 2026-12-17)."""
+        record = self._home / ".claude" / ".ai-config-install" / "checkout"
+
+        record.write_text(f"{self._clone}\n", encoding="utf-8")
+        installed = self._run_installer("--apply")
+        before = self._run_installer("--check=json")
+
+        self.assertEqual(installed.returncode, 0, installed.stdout[-3000:])
+        for case, add in self._list_disk_only_files():
+            with self.subTest(case=case):
+                add()
+                after = self._run_installer("--check=json")
+
+                self.assertEqual((after.returncode, after.stdout), (before.returncode, before.stdout), after.stderr)
+
+    def test_the_check_lists_uncommitted_work_from_the_checkout_and_compares_the_commit(self) -> None:
+        record = self._home / ".claude" / ".ai-config-install" / "checkout"
+        rule = self._clone / RULE_FILE
+
+        record.write_text(f"{self._clone}\n", encoding="utf-8")
+        installed = self._run_installer("--apply")
+        rule.write_text(rule.read_text(encoding="utf-8") + "\nnot committed\n", encoding="utf-8")
+        result = self._run_installer("--check=json")
+        entries = json.loads(result.stdout.rstrip("\n").split("\n")[-1])["differences"]
+
+        self.assertEqual(installed.returncode, 0, installed.stdout[-3000:])
+        self.assertIn({"kind": "uncommitted", "text": f"{self._clone.resolve()} has uncommitted changes"}, entries)
+        self.assertFalse([entry for entry in entries if entry["kind"] in {"not-installed", "no-upstream"}], entries)
+
+    def _list_disk_only_files(self) -> list[tuple[str, Callable[[], None]]]:
+        """Each case is added on top of the ones before, the ignored folder among the scripts last, since the check
+        before this fix stopped there before comparing anything (plan review, 2026-12-27)."""
+        return [
+            ("ignored in a skill", lambda: self._add_ignored_file(self._clone / "skills" / "code-style" / "cache")),
+            ("hidden from Git", self._hide_rule_edit),
+            ("ignored among the scripts", lambda: self._add_ignored_file(self._clone / "scripts" / "cache")),
+        ]
+
+    def _add_ignored_file(self, folder: Path) -> None:
+        folder.mkdir(parents=True)
+        (folder / "unreviewed.md").write_text("unreviewed\n", encoding="utf-8")
+
+    def _hide_rule_edit(self) -> None:
+        hidden = self._clone / RULE_FILE
+
+        self._git(self._clone, "update-index", "--skip-worktree", RULE_FILE.as_posix())
+        hidden.write_text(hidden.read_text(encoding="utf-8") + "\nhidden edit\n", encoding="utf-8")
+
     def test_without_a_record_nothing_is_installed(self):
         result = self._run_unattended(exit_code=4)
 
@@ -1621,20 +1719,40 @@ class ContractTest(unittest.TestCase):
         step = install.StepResult(7, False, "Differences:\n  - x\n")
         installer = mock.MagicMock()
         moved_output = io.StringIO()
+        copy_output = io.StringIO()
         here_output = io.StringIO()
 
         installer.return_value.check.return_value = {heading: ["x"] for heading in install.KIND_HEADINGS.values()}
         with redirect_stdout(moved_output), mock.patch.object(install, "run_step", return_value=step):
-            install.check_with_moved_code(moved, options, None)
-        with (
-            redirect_stdout(here_output),
-            mock.patch.object(install, "Installer", installer),
-            mock.patch.object(install, "find_checkout_differences", return_value=[]),
-        ):
-            install.check_here(mock.sentinel.platform, options, left)
-        for output in (moved_output, here_output):
+            install.run_child_check(COPY_FOLDER, STUB_COMMIT, options, 1.0, moved, None)
+        with redirect_stdout(copy_output), mock.patch.object(install, "run_step", return_value=step):
+            install.run_child_check(COPY_FOLDER, STUB_COMMIT, options, 1.0, left, None)
+        with redirect_stdout(here_output), mock.patch.object(install, "Installer", installer):
+            install.check_here(mock.sentinel.platform, options, left, [])
+        for output in (moved_output, copy_output, here_output):
             with self.subTest(first=output.getvalue().splitlines()[0]):
                 self.assertRegex(output.getvalue().splitlines()[0], self._contract["catch_up_line"]["pattern"])
+
+    def test_another_checks_json_gets_the_catch_up_and_keeps_its_channels(self) -> None:
+        install = self._install
+        options = install.parse_options(["--check=json", "--catch-up-checkout"])
+        left = install.CheckoutMove(install.CheckoutState.APART, "Left it.")
+        answer_line = json.dumps({"differences": [{"kind": "local-only", "text": SEPARATED_TEXT}]}, ensure_ascii=False)
+        step = install.StepResult(7, False, f"a line\n{answer_line}\n", errors="a warning")
+        output = io.StringIO()
+        errors = io.StringIO()
+        answer = mock.patch.object(install, "run_step", return_value=step)
+
+        with redirect_stdout(output), redirect_stderr(errors), answer:
+            code = install.run_child_check(COPY_FOLDER, STUB_COMMIT, options, 1.0, left, None)
+        lines = output.getvalue().split("\n")
+        document = json.loads(lines[1])
+
+        self.assertEqual(code, 7)
+        self.assertEqual(lines[0], "a line")
+        self.assertEqual(document["checkout"], {"state": "apart", "text": "Left it."})
+        self.assertEqual(document["differences"][0]["text"], SEPARATED_TEXT)
+        self.assertEqual(errors.getvalue(), "a warning\n")
 
     def _git(self, *arguments: str) -> subprocess.CompletedProcess[bytes]:
         return subprocess.run(["git", "-C", str(REPOSITORY_ROOT), *arguments], capture_output=True, check=False)
