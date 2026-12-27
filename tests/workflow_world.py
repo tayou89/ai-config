@@ -226,11 +226,17 @@ class WorkflowWorld:
 
         return [json.loads(line)["argv"] for line in lines]
 
-    def run_script(self, name: str, arguments: list[str], cwd: Path) -> subprocess.CompletedProcess[str]:
+    def run_script(
+        self,
+        name: str,
+        arguments: list[str],
+        cwd: Path,
+        environment: dict[str, str] | None = None,
+    ) -> subprocess.CompletedProcess[str]:
         return subprocess.run(
             [sys.executable, str(SCRIPTS_DIRECTORY / f"{name}.py"), *arguments],
             cwd=cwd,
-            env=self.environment,
+            env=environment or self.environment,
             capture_output=True,
             text=True,
             encoding=ENCODING,

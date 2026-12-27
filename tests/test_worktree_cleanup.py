@@ -13,6 +13,7 @@ import shlex
 import shutil
 import subprocess
 import sys
+import time
 import unittest
 from collections.abc import Iterator, Sequence
 from pathlib import Path
@@ -84,6 +85,14 @@ NESTED_NAME = "data.json"
 INCLUDED_EXCLUDES = f"{DEFAULT_EXCLUDES}{INCLUDED_FILE}\n{LINKED_FOLDER}/\n{NESTED_NAME}\n"
 SETTINGS = '{"permissions": {"allow": []}}\n'
 CHECK_OPTION = "--check"
+ABANDONED_OPTION = "--abandoned"
+UNOWNED_QUIET_SECONDS = 3600
+LOG_FILE_MODE = 0o644
+SLEEP_COMMAND = ["sleep", "30"]
+NO_HEAD_LOG_WORDS = "no record of the commits its HEAD held"
+OWNER_WORDS = "owns it and may still work there"
+HEAD_LOG_PATH = Path("logs") / "HEAD"
+WORKTREES_PATH = Path(".claude") / "worktrees"
 MERGE_WAIT = ["--wait", "--poll-seconds", "0.05"]
 RESTORE_LIST_LINE = "Restore list: "
 CHECK_ORDER = ("list_process_problems", "list_orca_problems", "read_integration", "list_file_problems", "remove")
@@ -107,6 +116,8 @@ PLAN_EXCLUDES = f"{DEFAULT_EXCLUDES}{PLANS_FOLDER}/\n"
 PLAN_CONFLICT_WORDS = "plan files the original checkout cannot keep"
 KEPT_WORDS = "ignored files that nothing shows"
 REMOTE_DELETION_WORDS = "is asked about first; to delete it, run: "
+DETACHED_RESTORE_WORDS = "To bring the folder back, run: "
+DETACHED_OUTSIDE_WORDS = f"are not in origin/{BASE}"
 _FAST_IMPORT_COMMIT = "commit refs/heads/{branch}\ncommitter Test <test@example.com> now\ndata <<END\nFeat: add step {step}\nEND\n"
 
 
@@ -252,6 +263,17 @@ class PullRequestCleanupTest(unittest.TestCase):
         self.assertTrue(worktree.exists())
         self.assertTrue(self.cleanup_world.has_branch("task-a"))
 
+    def test_a_squash_merged_commit_keeps_a_folder_without_a_branch(self) -> None:
+        """Without a branch no pull request is looked up, so only ancestry counts (master's decision, 2026-12-27)."""
+        worktree, _ = self.cleanup_world.make_task(1, "task-a")
+        self.merge(worktree)
+        self.world.git(worktree, "checkout", "-q", "--detach")
+        result = self.cleanup_world.cleanup(worktree)
+
+        self.assertEqual(result.returncode, EXIT_NOT_READY)
+        self.assertIn(DETACHED_OUTSIDE_WORDS, result.stderr)
+        self.assertTrue(worktree.exists())
+
     def test_open_pull_request_keeps_the_worktree(self) -> None:
         worktree, _ = self.cleanup_world.make_task(1, "task-a")
         result = self.cleanup_world.cleanup(worktree)
@@ -337,7 +359,7 @@ class PullRequestCleanupTest(unittest.TestCase):
     def test_a_process_working_in_the_worktree_keeps_it(self) -> None:
         worktree, _ = self.cleanup_world.make_task(1, "task-a")
         self.merge(worktree)
-        sleeper = subprocess.Popen(["sleep", "30"], cwd=worktree)
+        sleeper = subprocess.Popen(SLEEP_COMMAND, cwd=worktree)
         self.addCleanup(sleeper.wait)
         self.addCleanup(sleeper.kill)
         result = self.cleanup_world.cleanup(worktree)
@@ -355,7 +377,7 @@ class PullRequestCleanupTest(unittest.TestCase):
 
     def test_abandoned_task_removes_the_worktree_and_keeps_its_branches(self) -> None:
         worktree, tip = self.cleanup_world.make_task(1, "task-a")
-        result = self.cleanup_world.cleanup(worktree, "--abandoned")
+        result = self.cleanup_world.cleanup(worktree, ABANDONED_OPTION)
 
         self.assertEqual(result.returncode, EXIT_DONE, result.stderr)
         self.assertFalse(worktree.exists())
@@ -365,13 +387,13 @@ class PullRequestCleanupTest(unittest.TestCase):
     def test_abandoned_task_with_uncommitted_work_is_kept(self) -> None:
         worktree, _ = self.cleanup_world.make_task(1, "task-a")
         self.world.write(worktree, "task-a.txt", "changed but not committed\n")
-        result = self.cleanup_world.cleanup(worktree, "--abandoned")
+        result = self.cleanup_world.cleanup(worktree, ABANDONED_OPTION)
 
         self.assertEqual(result.returncode, EXIT_NOT_READY)
         self.assertTrue(worktree.exists())
 
     def test_the_original_checkout_is_never_removed(self) -> None:
-        result = self.cleanup_world.cleanup(self.world.original, "--abandoned")
+        result = self.cleanup_world.cleanup(self.world.original, ABANDONED_OPTION)
 
         self.assertEqual(result.returncode, EXIT_NOT_READY)
         self.assertIn("original checkout", result.stderr)
@@ -807,6 +829,297 @@ class DirectCleanupTest(unittest.TestCase):
         self.world.git(self.world.original, "merge", "-q", "--ff-only", branch)
 
 
+class DetachedCleanupTest(unittest.TestCase):
+    """A worktree with no branch checked out goes only when every commit it holds or held is already in the base, Git
+    runs no operation there, and no session that may still run owns it (master's decision, 2026-12-27)."""
+
+    def setUp(self) -> None:
+        self.cleanup_world = CleanupWorld(PULL_REQUEST_POLICY)
+        self.world = self.cleanup_world.world
+        self.addCleanup(self.world.close)
+
+    def test_a_folder_on_the_base_is_removed_and_its_restore_line_makes_it_again(self) -> None:
+        worktree = self._add_detached_worktree("on-base")
+        tip = self.world.git(worktree, "rev-parse", "HEAD")
+        check = self.cleanup_world.cleanup(worktree, CHECK_OPTION)
+        is_kept_after_check = worktree.exists() and not self._has_restore_lists()
+        result = self.cleanup_world.cleanup(worktree)
+        restore = _read_restore_list(result).read_text(encoding=ENCODING)
+        command = restore.split(DETACHED_RESTORE_WORDS, 1)[1].splitlines()[0]
+
+        self.assertEqual(check.returncode, EXIT_DONE, check.stderr)
+        self.assertTrue(is_kept_after_check)
+        self.assertEqual(result.returncode, EXIT_DONE, result.stderr)
+        self.assertFalse(worktree.exists())
+        self.assertIn("Deleted no branch", result.stdout)
+        subprocess.run(shlex.split(command), env=self.world.environment, check=True, capture_output=True)
+        self.assertEqual(self.world.git(worktree, "rev-parse", "HEAD"), tip)
+
+    def test_a_plan_in_the_folder_is_copied_before_it_goes(self) -> None:
+        excludes = self.world.original / ".git" / "info" / "exclude"
+        excludes.write_text(PLAN_EXCLUDES, encoding=ENCODING)
+        worktree = self._add_detached_worktree("with-plan")
+        self.world.write(worktree, PLAN_FILE, PLAN_TEXT)
+        result = self.cleanup_world.cleanup(worktree)
+
+        self.assertEqual(result.returncode, EXIT_DONE, result.stderr)
+        self.assertEqual((self.world.original / PLAN_FILE).read_text(encoding=ENCODING), PLAN_TEXT)
+
+    def test_a_commit_of_its_own_keeps_the_folder(self) -> None:
+        worktree = self._add_detached_worktree("own-commit")
+        self._commit_work(worktree)
+        result = self.cleanup_world.cleanup(worktree)
+
+        self.assertEqual(result.returncode, EXIT_NOT_READY)
+        self.assertIn(DETACHED_OUTSIDE_WORDS, result.stderr)
+        self.assertTrue(worktree.exists())
+
+    def test_a_commit_the_head_moved_away_from_keeps_the_folder(self) -> None:
+        worktree = self._add_detached_worktree("moved-away")
+        self._commit_work(worktree)
+        self.world.git(worktree, "checkout", "-q", "--detach", f"origin/{BASE}")
+        result = self.cleanup_world.cleanup(worktree)
+
+        self.assertEqual(result.returncode, EXIT_NOT_READY)
+        self.assertIn(DETACHED_OUTSIDE_WORDS, result.stderr)
+        self.assertTrue(worktree.exists())
+
+    def test_a_commit_only_the_first_logged_move_came_from_keeps_the_folder(self) -> None:
+        """After the log expired, its oldest line still names the commit HEAD moved from, which %H leaves out."""
+        worktree = self._add_detached_worktree("expired-log")
+        loose = self._make_loose_commit(worktree)
+        log = self._read_linked(worktree).git_directory / HEAD_LOG_PATH
+        line = log.read_bytes().splitlines()[0]
+        log.write_bytes(loose.encode(ENCODING) + line[len(loose) :] + b"\n")
+        result = self.cleanup_world.cleanup(worktree)
+
+        self.assertEqual(result.returncode, EXIT_NOT_READY)
+        self.assertIn(loose[:12], result.stderr)
+        self.assertTrue(worktree.exists())
+
+    def test_a_commit_only_a_ref_of_the_folder_names_keeps_it(self) -> None:
+        for ref in ("refs/worktree/aside", "refs/bisect/bad", "ORIG_HEAD"):
+            with self.subTest(ref):
+                worktree = self._add_detached_worktree(ref.replace("/", "-"))
+                loose = self._make_loose_commit(worktree)
+                self.world.git(worktree, "update-ref", ref, loose)
+                result = self.cleanup_world.cleanup(worktree)
+
+                self.assertEqual(result.returncode, EXIT_NOT_READY)
+                self.assertIn(loose[:12], result.stderr)
+                self.assertTrue(worktree.exists())
+
+    def test_a_missing_head_log_keeps_the_folder(self) -> None:
+        worktree = self._add_detached_worktree("no-log")
+        (self._read_linked(worktree).git_directory / HEAD_LOG_PATH).unlink()
+        result = self.cleanup_world.cleanup(worktree)
+
+        self.assertEqual(result.returncode, EXIT_NOT_READY)
+        self.assertIn(NO_HEAD_LOG_WORDS, result.stderr)
+        self.assertTrue(worktree.exists())
+
+    def test_an_unreadable_or_damaged_head_log_stops_the_cleanup(self) -> None:
+        damages = (
+            ("unreadable", self._make_unreadable),
+            ("damaged", self._damage_line),
+            ("blank-line", self._add_blank_line),
+        )
+
+        for name, damage in damages:
+            with self.subTest(name):
+                worktree = self._add_detached_worktree(name)
+                damage(self._read_linked(worktree).git_directory / HEAD_LOG_PATH)
+                result = self.cleanup_world.cleanup(worktree)
+
+                self.assertEqual(result.returncode, EXIT_COMMAND_FAILED, result.stderr)
+                self.assertIn("HEAD log", result.stderr)
+                self.assertTrue(worktree.exists())
+
+    def test_a_head_log_naming_no_commit_keeps_the_folder(self) -> None:
+        worktree = self._add_detached_worktree("zero-log")
+        log = self._read_linked(worktree).git_directory / HEAD_LOG_PATH
+        line = log.read_bytes().splitlines()[0]
+        zero = b"0" * len(line.split(b" ")[0])
+        log.write_bytes(zero + b" " + zero + line[2 * len(zero) + 1 :] + b"\n")
+        result = self.cleanup_world.cleanup(worktree)
+
+        self.assertEqual(result.returncode, EXIT_NOT_READY)
+        self.assertIn(NO_HEAD_LOG_WORDS, result.stderr)
+        self.assertTrue(worktree.exists())
+
+    def test_abandoning_a_folder_without_a_branch_keeps_it(self) -> None:
+        worktree = self._add_detached_worktree("abandoned")
+        result = self.cleanup_world.cleanup(worktree, ABANDONED_OPTION)
+
+        self.assertEqual(result.returncode, EXIT_NOT_READY)
+        self.assertIn(ABANDONED_OPTION, result.stderr)
+        self.assertTrue(worktree.exists())
+
+    def test_uncommitted_work_keeps_the_folder(self) -> None:
+        worktree = self._add_detached_worktree("unsaved")
+        self.world.write(worktree, "README.md", "changed\n")
+        result = self.cleanup_world.cleanup(worktree)
+
+        self.assertEqual(result.returncode, EXIT_NOT_READY)
+        self.assertIn("uncommitted or untracked files", result.stderr)
+        self.assertTrue(worktree.exists())
+
+    def test_a_bisect_in_progress_keeps_the_folder(self) -> None:
+        worktree = self._add_detached_worktree("bisecting")
+        self.world.git(worktree, "bisect", "start")
+        result = self.cleanup_world.cleanup(worktree)
+
+        self.assertEqual(result.returncode, EXIT_NOT_READY)
+        self.assertIn("BISECT_START", result.stderr)
+        self.assertTrue(worktree.exists())
+
+    def test_a_locked_folder_is_kept_before_anything_changes(self) -> None:
+        worktree = self._add_detached_worktree("locked")
+        self.world.git(self.world.original, "worktree", "lock", str(worktree))
+        check = self.cleanup_world.cleanup(worktree, CHECK_OPTION)
+        result = self.cleanup_world.cleanup(worktree)
+
+        self.assertEqual(check.returncode, EXIT_NOT_READY)
+        self.assertEqual(result.returncode, EXIT_NOT_READY)
+        self.assertIn("locked", result.stderr)
+        self.assertFalse(self._has_restore_lists())
+        self.assertTrue(worktree.exists())
+
+    def test_a_base_origin_moved_past_the_last_fetch_keeps_the_folder(self) -> None:
+        worktree = self._add_detached_worktree("stale")
+        self.world.push_base_commit("later.txt", "later\n")
+        result = self.cleanup_world.cleanup(worktree)
+
+        self.assertEqual(result.returncode, EXIT_NOT_READY)
+        self.assertIn(f"git fetch origin {BASE}", result.stderr)
+        self.assertTrue(worktree.exists())
+
+    def test_an_unclaimed_folder_whose_head_moved_within_the_hour_is_kept(self) -> None:
+        worktree = self._add_detached_worktree("fresh", moved_ago_seconds=0)
+        result = self.cleanup_world.cleanup(worktree)
+
+        self.assertEqual(result.returncode, EXIT_NOT_READY)
+        self.assertIn("less than an hour ago", result.stderr)
+        self.assertTrue(worktree.exists())
+
+    def test_an_owner_still_running_keeps_the_folder_and_one_that_left_does_not(self) -> None:
+        worktree = self._add_detached_worktree("owned", moved_ago_seconds=0)
+        sleeper = self._start_sleeper()
+        self._claim(worktree, "other-session", sleeper.pid)
+        kept = self.cleanup_world.cleanup(worktree)
+        sleeper.kill()
+        sleeper.wait()
+        removed = self.cleanup_world.cleanup(worktree)
+
+        self.assertEqual(kept.returncode, EXIT_NOT_READY)
+        self.assertIn(OWNER_WORDS, kept.stderr)
+        self.assertEqual(removed.returncode, EXIT_DONE, removed.stderr)
+        self.assertFalse(worktree.exists())
+
+    def test_the_owner_itself_removes_its_folder(self) -> None:
+        worktree = self._add_detached_worktree("own-folder", moved_ago_seconds=0)
+        sleeper = self._start_sleeper()
+        self._claim(worktree, "caller-session", sleeper.pid)
+        session_variable = load_script("session_lineage").CLI_SESSION_VARIABLE
+        environment = {**self.world.environment, session_variable: "caller-session"}
+        result = self.world.run_script("worktree-cleanup", [str(worktree)], self.world.root, environment)
+
+        self.assertEqual(result.returncode, EXIT_DONE, result.stderr)
+        self.assertFalse(worktree.exists())
+
+    def test_an_owner_that_cannot_be_told_running_keeps_the_folder(self) -> None:
+        worktree = self._add_detached_worktree("unknown-owner")
+        self._claim(worktree, "unknown-session", None)
+        result = self.cleanup_world.cleanup(worktree)
+
+        self.assertEqual(result.returncode, EXIT_NOT_READY)
+        self.assertIn(OWNER_WORDS, result.stderr)
+        self.assertTrue(worktree.exists())
+
+    def test_an_owner_record_that_cannot_be_read_stops_the_cleanup(self) -> None:
+        worktree = self._add_detached_worktree("broken-owner")
+        (self._read_linked(worktree).git_directory / "claude-owner.json").write_text("{", encoding=ENCODING)
+        result = self.cleanup_world.cleanup(worktree)
+
+        self.assertEqual(result.returncode, EXIT_COMMAND_FAILED, result.stderr)
+        self.assertIn("could not read who owns", result.stderr)
+        self.assertTrue(worktree.exists())
+
+    def test_a_folder_on_the_local_base_is_removed_in_a_local_integration_repository(self) -> None:
+        """The local base holds a commit origin lacks, so only the local base proves the folder's commit."""
+        cleanup_world = CleanupWorld(LOCAL_POLICY)
+        world = cleanup_world.world
+        self.addCleanup(world.close)
+        world.commit_file(world.original, "local.txt", "local\n", "Feat: add a local change")
+        worktree = world.original / WORKTREES_PATH / "local"
+        self._git_moved_ago(world, world.original, "worktree", "add", "-q", "--detach", str(worktree), BASE)
+        result = cleanup_world.cleanup(worktree)
+
+        self.assertEqual(result.returncode, EXIT_DONE, result.stderr)
+        self.assertIn(f"every commit it held is in {BASE}.", result.stdout)
+        self.assertFalse(worktree.exists())
+
+    def _start_sleeper(self) -> subprocess.Popen[bytes]:
+        sleeper = subprocess.Popen(SLEEP_COMMAND)
+
+        self.addCleanup(sleeper.wait)
+        self.addCleanup(sleeper.kill)
+        return sleeper
+
+    def _add_detached_worktree(self, name: str, moved_ago_seconds: int = UNOWNED_QUIET_SECONDS * 2) -> Path:
+        """Made with its HEAD log dated `moved_ago_seconds` back, since an unclaimed folder waits an hour."""
+        worktree = self.world.original / WORKTREES_PATH / name
+        arguments = ("worktree", "add", "-q", "--detach", str(worktree), f"origin/{BASE}")
+
+        self._git_moved_ago(self.world, self.world.original, *arguments, seconds=moved_ago_seconds)
+        return worktree
+
+    def _add_blank_line(self, path: Path) -> None:
+        path.write_bytes(path.read_bytes() + b"\n" + path.read_bytes())
+
+    def _commit_work(self, worktree: Path) -> str:
+        return self.world.commit_file(worktree, "work.txt", "work\n", "Feat: add work")
+
+    def _make_loose_commit(self, worktree: Path) -> str:
+        """A commit no branch, log, or ref of the folder holds yet, made without moving HEAD."""
+        tree = self.world.git(worktree, "rev-parse", "HEAD^{tree}")
+
+        return self.world.git(worktree, "commit-tree", tree, "-p", "HEAD", "-m", "Feat: keep aside")
+
+    def _make_unreadable(self, path: Path) -> None:
+        path.chmod(0)
+        self.addCleanup(path.chmod, LOG_FILE_MODE)
+
+    def _claim(self, worktree: Path, session: str, pid: int | None) -> None:
+        """Records as the owner the Claude Code session `session`, whose process is `pid` (None: not known)."""
+        owners = load_script("folder_owner")
+        mark = owners.read_process_mark(pid) if pid is not None else None
+        identity = owners.SessionIdentity(None, session, mark)
+
+        owners.claim_folder(self._read_linked(worktree), identity, "other task", owners.ClaimMethod.CREATED)
+
+    def _damage_line(self, path: Path) -> None:
+        path.write_bytes(b"not a log line\n")
+
+    def _git_moved_ago(
+        self,
+        world: WorkflowWorld,
+        folder: Path,
+        *arguments: str,
+        seconds: int = UNOWNED_QUIET_SECONDS * 2,
+    ) -> None:
+        dated = f"@{int(time.time()) - seconds} +0000"
+        environment = {**world.environment, "GIT_COMMITTER_DATE": dated}
+
+        subprocess.run(["git", "-C", str(folder), *arguments], env=environment, check=True, capture_output=True)
+
+    def _read_linked(self, worktree: Path) -> Any:
+        return load_script("folder_owner").find_linked_worktree(worktree)
+
+    def _has_restore_lists(self) -> bool:
+        return (self.world.original / ".git" / "branch-sweep").exists()
+
+
 class RegenerableMatchingTest(unittest.TestCase):
     """cleanupIgnored holds Git path patterns read from the repository root, matched by Git with letter case kept."""
 
@@ -828,7 +1141,7 @@ class RegenerableMatchingTest(unittest.TestCase):
             (self.worktree / name).parent.mkdir(parents=True, exist_ok=True)
             (self.worktree / name).symlink_to(self.outside.parent, target_is_directory=True)
         (self.worktree / "node_modules" / "broken").symlink_to(self.world.root / "missing")
-        result = self.cleanup_world.cleanup(self.worktree, "--abandoned")
+        result = self.cleanup_world.cleanup(self.worktree, ABANDONED_OPTION)
 
         self.assertEqual(result.returncode, EXIT_DONE, result.stderr)
         self.assertFalse(self.worktree.exists())
@@ -914,7 +1227,7 @@ class RegenerableMatchingTest(unittest.TestCase):
         self.world.git(self.worktree, "init", "-q", "build/dependency")
         dependency = self.worktree / "build" / "dependency"
         commit = self.world.commit_file(dependency, "work.txt", "not pushed anywhere\n", "Feat: add unpushed work")
-        result = self.cleanup_world.cleanup(self.worktree, "--abandoned")
+        result = self.cleanup_world.cleanup(self.worktree, ABANDONED_OPTION)
 
         self.assertEqual(result.returncode, EXIT_NOT_READY)
         self.assertIn(self.cleanup.REPOSITORY_PROBLEM, result.stderr)
@@ -938,7 +1251,7 @@ class RegenerableMatchingTest(unittest.TestCase):
         with contextlib.redirect_stderr(io.StringIO()):
             for name, failure in failures.items():
                 with self.subTest(name), failure, mock.patch.object(self.cleanup, "remove") as remove:
-                    exit_code = self.cleanup.main([str(self.worktree), "--abandoned"])
+                    exit_code = self.cleanup.main([str(self.worktree), ABANDONED_OPTION])
 
                     self.assertEqual(exit_code, EXIT_COMMAND_FAILED)
                     remove.assert_not_called()
@@ -985,7 +1298,7 @@ class _KeptFileTest(unittest.TestCase):
         self.worktree, _ = self.cleanup_world.make_task(0, "task-a")
 
     def _assert_kept(self, words: str) -> None:
-        result = self.cleanup_world.cleanup(self.worktree, "--abandoned")
+        result = self.cleanup_world.cleanup(self.worktree, ABANDONED_OPTION)
 
         self.assertEqual(result.returncode, EXIT_NOT_READY)
         self.assertIn(words, result.stderr)
@@ -1004,7 +1317,7 @@ class IncludedCopyTest(_KeptFileTest):
     def test_a_copy_equal_to_the_original_file_does_not_block(self) -> None:
         self.world.write(self.world.original, INCLUDED_FILE, SETTINGS)
         self.world.write(self.worktree, INCLUDED_FILE, SETTINGS)
-        result = self.cleanup_world.cleanup(self.worktree, "--abandoned")
+        result = self.cleanup_world.cleanup(self.worktree, ABANDONED_OPTION)
 
         self.assertEqual(result.returncode, EXIT_DONE, result.stderr)
         self.assertFalse(self.worktree.exists())
@@ -1083,7 +1396,7 @@ class GeneratedFileTest(_KeptFileTest):
 
     def test_a_recorded_file_still_unchanged_does_not_block(self) -> None:
         self._make_recorded(GENERATED_FILE, GENERATED_TEXT)
-        result = self.cleanup_world.cleanup(self.worktree, "--abandoned")
+        result = self.cleanup_world.cleanup(self.worktree, ABANDONED_OPTION)
 
         self.assertEqual(result.returncode, EXIT_DONE, result.stderr)
         self.assertFalse(self.worktree.exists())
@@ -1092,7 +1405,7 @@ class GeneratedFileTest(_KeptFileTest):
         self._record(GENERATED_FILE, "DATABASE_PORT=5434\n")
         self._make_recorded(GENERATED_FILE, GENERATED_TEXT)
         self._record(GENERATED_FILE, "DATABASE_PORT=5435\n")
-        result = self.cleanup_world.cleanup(self.worktree, "--abandoned")
+        result = self.cleanup_world.cleanup(self.worktree, ABANDONED_OPTION)
 
         self.assertEqual(result.returncode, EXIT_DONE, result.stderr)
 
@@ -1166,7 +1479,7 @@ class GeneratedFileTest(_KeptFileTest):
             with self.subTest(name):
                 self._remove_record()
                 make(self._record_path())
-                result = self.cleanup_world.cleanup(self.worktree, "--abandoned")
+                result = self.cleanup_world.cleanup(self.worktree, ABANDONED_OPTION)
 
                 self.assertEqual(result.returncode, EXIT_COMMAND_FAILED, result.stderr)
                 self.assertTrue(self.worktree.exists())
@@ -1179,7 +1492,7 @@ class GeneratedFileTest(_KeptFileTest):
             variables = {name: str(self.world.original / ".git")}
 
             with self.subTest(name), mock.patch.dict(os.environ, variables), contextlib.redirect_stderr(io.StringIO()):
-                self.assertEqual(cleanup.main([str(self.worktree), "--abandoned"]), EXIT_NOT_READY)
+                self.assertEqual(cleanup.main([str(self.worktree), ABANDONED_OPTION]), EXIT_NOT_READY)
                 self.assertTrue(self.worktree.exists())
 
     def _remove_record(self) -> None:
@@ -1219,7 +1532,7 @@ class PlanCopyTest(_KeptFileTest):
     def test_a_plan_the_original_lacks_is_copied_there_before_the_removal(self) -> None:
         self.world.write(self.worktree, PLAN_FILE, PLAN_TEXT)
         os.utime(self.worktree / PLAN_FILE, (PLAN_TIME, PLAN_TIME))
-        result = self.cleanup_world.cleanup(self.worktree, "--abandoned")
+        result = self.cleanup_world.cleanup(self.worktree, ABANDONED_OPTION)
         copy = self.world.original / PLAN_FILE
 
         self.assertEqual(result.returncode, EXIT_DONE, result.stderr)
@@ -1230,7 +1543,7 @@ class PlanCopyTest(_KeptFileTest):
 
     def test_a_plan_in_a_new_subfolder_is_copied_with_its_folders(self) -> None:
         self.world.write(self.worktree, NESTED_PLAN_FILE, PLAN_TEXT)
-        result = self.cleanup_world.cleanup(self.worktree, "--abandoned")
+        result = self.cleanup_world.cleanup(self.worktree, ABANDONED_OPTION)
 
         self.assertEqual(result.returncode, EXIT_DONE, result.stderr)
         self.assertEqual((self.world.original / NESTED_PLAN_FILE).read_text(encoding="utf-8"), PLAN_TEXT)
@@ -1249,7 +1562,7 @@ class PlanCopyTest(_KeptFileTest):
     def test_a_plan_the_original_holds_equal_is_a_copy(self) -> None:
         self.world.write(self.world.original, PLAN_FILE, PLAN_TEXT)
         self.world.write(self.worktree, PLAN_FILE, PLAN_TEXT)
-        result = self.cleanup_world.cleanup(self.worktree, "--abandoned")
+        result = self.cleanup_world.cleanup(self.worktree, ABANDONED_OPTION)
 
         self.assertEqual(result.returncode, EXIT_DONE, result.stderr)
         self.assertFalse(self.worktree.exists())
