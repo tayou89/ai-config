@@ -26,17 +26,19 @@ from shell_command import (
     GH_HOST_VARIABLE,
     GH_REPOSITORY_VARIABLE,
     GIT_EXECUTABLES,
-    INSTALLED_PROGRAM_FOLDERS,
     LAST_ARGUMENT_NAME,
     LITERAL_TEXT_PROGRAM,
     NAME_REFERENCE_KEY,
     OPTION_END,
     OPTION_PREFIX,
     ORIGIN_SEPARATOR,
+    READING_PROGRAMS,
+    RG_PROGRAM,
     SEARCH_PATH_ARRAY,
     SECURE_COPY_PROGRAM,
     SET_NAME,
     SET_OPTION_NAME_LETTER,
+    SORT_PROGRAM,
     SYSTEM_PROGRAM_FOLDERS,
     CommandCall,
     ExpansionLimitError,
@@ -50,8 +52,10 @@ from shell_command import (
     list_git_config_changes,
     parse_git_command,
     read_embedded_tool,
+    read_installed_program_name,
     read_set_options,
     split_ssh_command,
+    writes_through_option,
 )
 
 _READING_GIT_SUBCOMMANDS = frozenset(
@@ -160,8 +164,6 @@ _APPLY_SUBCOMMAND = "apply"
 _APPLY_SUMMARY_OPTIONS = frozenset({"--stat", "--numstat", "--summary", "--check"})
 _APPLY_WRITING_OPTIONS = ("--apply", "--build-fake-ancestor")
 _LISTING_BRANCH_OPTIONS = frozenset({"--show-current", "--list", "-l", "-a", "--all", "-r", "--remotes", "-v", "-vv"})
-_RG_PROGRAM = "rg"
-_RG_PROGRAM_OPTIONS = ("--pre",)
 WORKTREE_SUBCOMMAND = "worktree"
 SESSION_WRITES_NAME = "session_writes.py"
 CLEANUP_SCRIPT_NAME = "worktree-cleanup.py"
@@ -170,86 +172,10 @@ _CLEANUP_PREVIEW_WORD_LIMIT = 2
 JOBS_NAME = "jobs"
 _JOBS_LISTING_LETTERS = frozenset("lnprs")
 _REPORT_COMMAND = "report"
-_READING_PROGRAMS = frozenset(
-    {
-        "[",
-        "[[",
-        "b2sum",
-        "basename",
-        "break",
-        "case",
-        "cat",
-        "cd",
-        "cksum",
-        "cmp",
-        "column",
-        "comm",
-        "continue",
-        "cut",
-        "date",
-        "declare",
-        "df",
-        "diff",
-        "dirname",
-        "du",
-        "echo",
-        "egrep",
-        "exit",
-        "export",
-        "false",
-        "fgrep",
-        "file",
-        "for",
-        "getopts",
-        "grep",
-        "head",
-        "jq",
-        "local",
-        "ls",
-        "mapfile",
-        "md5",
-        "md5sum",
-        "nl",
-        "od",
-        "pgrep",
-        "popd",
-        "printf",
-        "ps",
-        "pushd",
-        "pwd",
-        "read",
-        "readarray",
-        "readlink",
-        "readonly",
-        "realpath",
-        "return",
-        "rg",
-        "select",
-        "seq",
-        "sha1sum",
-        "sha224sum",
-        "sha256sum",
-        "sha384sum",
-        "sha512sum",
-        "shasum",
-        "shift",
-        "sleep",
-        "stat",
-        "tail",
-        "test",
-        "tr",
-        "true",
-        "typeset",
-        "uname",
-        "unset",
-        "wc",
-        "which",
-    },
-)
+_SHOWN_SHELL_CHANGES = "(changes {names} in the shell)"
+_SHOWN_ANY_NAME = "a variable named only when the line runs"
 FIND_PROGRAM = "find"
 _FIND_WRITING_ACTIONS = frozenset({"-delete", "-rm", "-fprint", "-fprint0", "-fprintf", "-fls"})
-_SORT_PROGRAM = "sort"
-_SORT_OUTPUT_OPTIONS = ("-o", "--output")
 _SED_PROGRAMS = frozenset({"sed", "gsed"})
 _SED_READING_OPTIONS = frozenset({"-n", "-E", "-r", "--quiet", "--silent"})
 _SED_ADDRESS = r"(?:\d+|\$|/(?:[^/\\\n]|\\.)*/)"
@@ -599,10 +525,8 @@ def is_reading_call(call: CommandCall) -> bool:
         return _is_reading_git(git_command.subcommand, git_command.arguments, git_command.global_options)
     elif program == FIND_PROGRAM:
         return not any(argument in _FIND_WRITING_ACTIONS for argument in arguments)
-    elif program == _SORT_PROGRAM:
-        return not any(argument.startswith(_SORT_OUTPUT_OPTIONS) for argument in arguments)
-    elif program == _RG_PROGRAM:
-        return not any(argument.startswith(_RG_PROGRAM_OPTIONS) for argument in arguments)
+    elif program in (SORT_PROGRAM, RG_PROGRAM):
+        return not writes_through_option(program, arguments)
     elif program == _UGREP_PROGRAM:
         return not any(map(_is_ugrep_program_option, arguments))
     elif program in _SED_PROGRAMS:
@@ -618,7 +542,7 @@ def is_reading_call(call: CommandCall) -> bool:
     elif program == JOBS_NAME:
         return is_jobs_listing(call)
     else:
-        return program in _READING_PROGRAMS
+        return program in READING_PROGRAMS
 
 
 def is_cleanup_preview(call: CommandCall) -> bool:
@@ -686,7 +610,7 @@ def _read_reading_name(call: CommandCall) -> str:
     """The program a call runs, for the reader test, reading Claude Code's own program under a tool's name as that
     tool, as `read_embedded_tool` describes."""
     if call.argv:
-        return read_embedded_tool(call.argv[0], call.assignments) or _read_program_name(call.argv[0])
+        return read_embedded_tool(call.argv[0], call.assignments) or read_installed_program_name(call.argv[0])
     else:
         return ""
 
@@ -697,14 +621,6 @@ def _is_ugrep_program_option(argument: str) -> bool:
     return argument.startswith(_UGREP_CONFIG_PREFIX) or (
         argument.startswith(OPTION_PREFIX) and any(part in argument for part in _UGREP_PROGRAM_OPTION_PARTS)
     )
-
-
-def _read_program_name(word: str) -> str:
-    """A program's bare name; a path counts only in the system's own program folders, since a local script can carry
-    a reading program's name."""
-    folder, name = os.path.split(word)
-
-    return name if not folder or folder in INSTALLED_PROGRAM_FOLDERS else ""
 
 
 def _is_reading_gh(call: CommandCall, arguments: list[str]) -> bool:
@@ -978,12 +894,14 @@ def is_variable_change(call: CommandCall, name: str) -> bool:
     through a reference (`declare -n`) whose target the line does not show, or a program that is not a known reader
     given its name, which may set it for the programs it starts. Showing it (`declare -p`, `printf` without
     `-v`) or searching for it does not (review of the code, 2026-12-06), nor a value a builtin gives another name, as
-    in `export BODY='use $ORCA_TERMINAL_HANDLE'` (2026-12-14)."""
+    in `export BODY='use $ORCA_TERMINAL_HANDLE'` (2026-12-14). Math, a `${name:=value}`, or a zsh builtin that
+    sets it in the shell changes it too, while one that sets a name known only when the line runs counts only where a
+    builtin binding such a name does, as for Orca's routing (plan-command-reading-tighten, 2026-12-27)."""
     program = read_program(call)
     words = call.argv[1:]
     mentions = any(name in word for word in words)
 
-    if any(assigned == name for assigned, _ in call.assignments):
+    if any(assigned == name for assigned, _ in call.assignments) or name in call.shell_changes:
         return True
     elif program in _LOOP_PROGRAMS:
         return any(name in word for word in words[:1])
@@ -991,6 +909,18 @@ def is_variable_change(call: CommandCall, name: str) -> bool:
         return _binds_unknown_reference(call, program) or _binds_name(program, words, name)
     else:
         return mentions and not is_reading_call(call)
+
+
+def show_call_words(call: CommandCall) -> str:
+    """The call's words as the user reads them; a call with no words that stands for variables the command before it
+    changes in its shell through math, a `${name:=value}`, or a zsh builtin shows them by name, and one that only
+    sets variables or redirects stays empty, as before (review of the code, 2026-12-27)."""
+    changed = [_SHOWN_ANY_NAME if name == NAME_REFERENCE_KEY else name for name in sorted(call.shell_changes)]
+
+    if call.argv or not changed:
+        return " ".join(call.argv)
+    else:
+        return _SHOWN_SHELL_CHANGES.format(names=", ".join(changed))
 
 
 def is_orca_rerouted(calls: Sequence[CommandCall]) -> bool:
@@ -1017,7 +947,8 @@ def _may_change_routing(call: CommandCall) -> bool:
     shell runs itself that binds one by name, binds a name known only when the line runs, or runs eval or source code
     the hook could not read."""
     binds_routing = any(is_variable_change(call, name) for name in ORCA_ROUTING_VARIABLES)
-    changes_in_shell = binds_routing or _binds_unknown_name(call) or call.runs_unread_code
+    binds_unknown = _binds_unknown_name(call) or NAME_REFERENCE_KEY in call.shell_changes
+    changes_in_shell = binds_routing or binds_unknown or call.runs_unread_code
 
     return is_routing_assigned(call) or (_is_shell_own_call(call) and changes_in_shell)
 
@@ -1097,7 +1028,7 @@ def _keeps_codex_name_unrun(call: CommandCall, line: Sequence[CommandCall] | Non
     folders, since `/tmp/mv` may be anything, and only when every word is known before the line runs and no variable
     makes it run another program, set on it or earlier in the line, `PATH` included, which picks the program a bare
     name runs. A copy read out of a word, whose line is unknown, never counts (checklist review, 2026-12-21)."""
-    program = _read_program_name(call.argv[0]) if call.argv else ""
+    program = read_installed_program_name(call.argv[0]) if call.argv else ""
     set_names = {*(name for name, _ in call.assignments), *call.line_variables}
     runs_program = bool(set_names & _SEARCH_PATH_NAMES) or any(map(_is_program_running_variable, set_names))
     hides_words = call.dynamic_name or bool(call.dynamic_words) or call.unknown_arguments or call.runs_unread_code
@@ -1112,7 +1043,7 @@ def _keeps_codex_name_unrun(call: CommandCall, line: Sequence[CommandCall] | Non
 def _leaves_files_named(call: CommandCall) -> bool:
     """A call that cannot make a file or a link, so it cannot make the place a copy writes lead elsewhere; a reader
     that writes a redirection's file can (second review of the code, 2026-12-22)."""
-    program = _read_program_name(call.argv[0]) if call.argv else ""
+    program = read_installed_program_name(call.argv[0]) if call.argv else ""
     writes = call.writes_file or bool(call.dynamic_write_targets)
 
     return not writes and (is_reading_call(call) or (program in _NAME_KEEPING_PROGRAMS and not call.dynamic_name))
@@ -1531,14 +1462,15 @@ def _is_plain_codex_command(options: list[str], command: list[str]) -> bool:
 
 
 def list_assigned_names(call: CommandCall) -> list[str]:
-    """The variables a call sets, before its program or through `export` and its kin."""
+    """The variables a call sets, before its program, through `export` and its kin, or in the shell through math,
+    a `${name:=value}`, or a zsh builtin (plan-command-reading-tighten, 2026-12-27)."""
     exported = (
         [word.split(VALUE_SEPARATOR, 1)[0] for word in list_operands(call)]
         if read_program(call) in _EXPORT_PROGRAMS
         else []
     )
 
-    return [*(name for name, _ in call.assignments), *exported]
+    return [*(name for name, _ in call.assignments), *exported, *sorted(call.shell_changes)]
 
 
 def is_uncertain_call(call: CommandCall) -> bool:
@@ -1636,7 +1568,7 @@ def may_trust_gh_help(call: CommandCall, calls: Sequence[CommandCall]) -> bool:
     `printf -v HOME … && gh x --help`, `/tmp/gh x --help`, `cp … gh/extensions/gh-x … && gh x --help`,
     `ssh host 'gh x --help'`)."""
     others = [other for other in calls if other is not call]
-    is_installed_gh = bool(call.argv) and _read_program_name(call.argv[0]) in GH_EXECUTABLES
+    is_installed_gh = bool(call.argv) and read_installed_program_name(call.argv[0]) in GH_EXECUTABLES
 
     return (
         is_installed_gh
@@ -1755,7 +1687,7 @@ def _may_write_unlisted(call: CommandCall) -> bool:
     counts by its name only as installed, since `./install` is a local script, and a call whose words are known only
     when it runs, as `xargs cp` gets them, may write anywhere (review of the code, 2026-12-27)."""
     written = call.argv[0] if call.argv else ""
-    program = _read_program_name(written).casefold()
+    program = read_installed_program_name(written).casefold()
     git_command = parse_git_command(call.argv, call.cwd) if program else None
     is_git_patch = (
         git_command is not None

@@ -629,6 +629,7 @@ def _judge_command(command: str, cwd: str | None, guess: str | None, identity: _
     write and nothing can be guessed."""
     calls = _mark_lookup_changes(expand_shell_command(command, cwd, _get_config_directory(), cwd_guess=guess))
     placed = _place_calls(calls)
+    moved = [call for call in calls if call not in placed]
     is_uncertain = any(is_uncertain_call(call) for call in calls)
     fallback = _judge_uncertain_command(command, cwd, identity) if is_uncertain else _NO_VERDICT
 
@@ -636,11 +637,21 @@ def _judge_command(command: str, cwd: str | None, guess: str | None, identity: _
         [
             *(_judge_call(call, identity) for call in placed),
             *(_judge_hidden_folder(call, identity) for call in placed),
+            *(_keep_refusals(_judge_call(call, identity)) for call in moved),
+            *(_keep_refusals(_judge_hidden_folder(call, identity)) for call in moved),
             fallback,
             _judge_hidden_writes(calls),
             _judge_orca_routing(command, calls),
         ],
     )
+
+
+def _keep_refusals(verdict: _Verdict) -> _Verdict:
+    """The refusals of an Orca call read as acting here, kept on a line that changes where Orca acts, since the hook
+    reads both shells' readings of a line together and one of them may leave the call here (review of plan v2,
+    2026-12-27, after `X[${a:-"}"]=1 ORCA_ENVIRONMENT=laptop; : }; orca worktree rm …` was asked instead of
+    refused)."""
+    return _Verdict(verdict.deny, [], [])
 
 
 def _place_calls(calls: list[CommandCall]) -> list[CommandCall]:

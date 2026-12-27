@@ -85,6 +85,7 @@ try:
         read_inline_code,
         read_interpreter,
         read_program,
+        show_call_words,
     )
     from dialog_relay import DialogCheck
     from hook_failure import (
@@ -2231,14 +2232,14 @@ def _find_config_change(
         if _names_protected_part(target)
     ]
     hidden = [
-        Finding(Decision.ASK, _HIDDEN_CONFIG_REASON.format(command=_describe(call)))
+        Finding(Decision.ASK, _HIDDEN_CONFIG_REASON.format(command=show_call_words(call)))
         for call in calls
         if any(map(_names_protected_part, _list_hidden_targets(call)))
         or (is_substituted and any(map(_names_protected_part, call.list_written_files())))
         or (bool(_list_hidden_targets(call)) and names_settings)
     ]
     inline = [
-        Finding(Decision.ASK, _INLINE_CONFIG_REASON.format(command=_describe(call)))
+        Finding(Decision.ASK, _INLINE_CONFIG_REASON.format(command=show_call_words(call)))
         for call in calls
         for code in [_read_given_code(call)]
         if _names_installed_settings(code) and _INLINE_WRITE_PATTERN.search(code)
@@ -2611,7 +2612,7 @@ def _find_settings_command(calls: Sequence[CommandCall]) -> list[Finding]:
     """Commands that change settings without naming a settings file: a crontab, the agents' own settings, tool
     servers, and plugins, and the app's stored preferences."""
     return [
-        Finding(Decision.ASK, _SETTINGS_COMMAND_REASON.format(command=_describe(call)))
+        Finding(Decision.ASK, _SETTINGS_COMMAND_REASON.format(command=show_call_words(call)))
         for call in calls
         if _is_settings_command(call)
     ]
@@ -2649,9 +2650,9 @@ def _find_orca_change(calls: Sequence[CommandCall]) -> list[Finding]:
             and not _is_orca_read(words)
             and not (keeps_environment and _is_guarded_orca_message(call))
         ):
-            findings.append(Finding(Decision.ASK, _choose_orca_reason(words).format(command=_describe(call))))
+            findings.append(Finding(Decision.ASK, _choose_orca_reason(words).format(command=show_call_words(call))))
         elif any(header in argument.casefold() for argument in call.argv for header in _ORCA_HOOK_HEADERS):
-            findings.append(Finding(Decision.ASK, _ORCA_HOOK_REASON.format(command=_describe(call))))
+            findings.append(Finding(Decision.ASK, _ORCA_HOOK_REASON.format(command=show_call_words(call))))
     return findings
 
 
@@ -3010,7 +3011,7 @@ def _find_deletion(
 
     return [
         *(
-            Finding(Decision.ASK, _DELETION_REASON.format(command=_describe(call)))
+            Finding(Decision.ASK, _DELETION_REASON.format(command=show_call_words(call)))
             for call in calls
             if _is_deletion(call) and not _deletes_only_under(call, exempt_roots)
         ),
@@ -3301,14 +3302,14 @@ def _find_install_or_merge(calls: Sequence[CommandCall]) -> list[Finding]:
         )
 
         if is_asked_install or is_asked_auto_install:
-            findings.append(Finding(Decision.ASK, _INSTALL_REASON.format(command=_describe(call))))
+            findings.append(Finding(Decision.ASK, _INSTALL_REASON.format(command=show_call_words(call))))
         elif (
             merge_index >= 0
             and not _is_other_repository(call.cwd)
             and not _asks_for_help_only(call.argv[merge_index + 1 :])
             and _changes_safety_files(call, merge_index)
         ):
-            findings.append(Finding(Decision.ASK, _MERGE_REASON.format(command=_describe(call))))
+            findings.append(Finding(Decision.ASK, _MERGE_REASON.format(command=show_call_words(call))))
     return findings
 
 
@@ -3419,7 +3420,7 @@ def _find_git_risk(calls: Sequence[CommandCall]) -> list[Finding]:
         )
 
         if is_risky or may_move_git_subcommand(call):
-            findings.append(Finding(Decision.ASK, _GIT_REASON.format(command=_describe(call))))
+            findings.append(Finding(Decision.ASK, _GIT_REASON.format(command=show_call_words(call))))
     return findings
 
 
@@ -3689,11 +3690,11 @@ def _find_gh_write(command: str, calls: Sequence[CommandCall]) -> list[Finding]:
             and words[1] in _GH_SKILL_WRITES
             and _has_pair(call.argv, _GH_USER_SCOPE)
         ):
-            findings.append(Finding(Decision.DENY, _GH_SKILL_REASON.format(command=_describe(call))))
+            findings.append(Finding(Decision.DENY, _GH_SKILL_REASON.format(command=show_call_words(call))))
         elif is_gh and _is_asked_gh(call, calls, words, rerun, line):
             findings.append(Finding(Decision.ASK, _describe_gh_ask(call, rerun)))
         elif hands_gh_over(call, calls):
-            findings.append(Finding(Decision.ASK, _GH_HANDED_REASON.format(command=_describe(call))))
+            findings.append(Finding(Decision.ASK, _GH_HANDED_REASON.format(command=show_call_words(call))))
     return findings
 
 
@@ -3737,7 +3738,7 @@ def _names_passed_gh_command(command: tuple[str, ...]) -> bool:
 
 
 def _describe_gh_ask(call: CommandCall, rerun: RerunCallJudgment | None) -> str:
-    reason = _GH_REASON.format(command=_describe(call))
+    reason = _GH_REASON.format(command=show_call_words(call))
 
     if rerun is None:
         return reason
@@ -3816,7 +3817,7 @@ def _read_option_value(arguments: Sequence[str], index: int) -> str | None:
 
 def _find_agent_launch(calls: Sequence[CommandCall]) -> list[Finding]:
     return [
-        Finding(Decision.ASK, _AGENT_REASON.format(command=_describe(call)))
+        Finding(Decision.ASK, _AGENT_REASON.format(command=show_call_words(call)))
         for call in calls
         if _is_risky_agent_launch(call) or bool(set(list_assigned_names(call)) & _AGENT_RISKY_VARIABLES)
     ]
@@ -3853,12 +3854,12 @@ def _names_agent_package(word: str) -> bool:
 
 def _find_process_stop(calls: Sequence[CommandCall]) -> list[Finding]:
     stopped = [
-        Finding(Decision.ASK, _PROCESS_REASON.format(command=_describe(call)))
+        Finding(Decision.ASK, _PROCESS_REASON.format(command=show_call_words(call)))
         for call in calls
         if _stops_many_processes(call)
     ]
     services = [
-        Finding(Decision.ASK, _SERVICE_REASON.format(command=_describe(call)))
+        Finding(Decision.ASK, _SERVICE_REASON.format(command=show_call_words(call)))
         for call in calls
         if _stops_services(call)
     ]
@@ -3894,7 +3895,7 @@ def _find_unreadable_program(calls: Sequence[CommandCall]) -> list[Finding]:
     """Programs whose work this guard cannot read (review of plan v3, 2026-11-29); containment only, since a program
     that runs other code stays open until the operating system confines the session."""
     return [
-        Finding(Decision.ASK, reason.format(command=_describe(call)))
+        Finding(Decision.ASK, reason.format(command=show_call_words(call)))
         for call in calls
         for reason in _list_program_reasons(call)
     ]
@@ -4227,7 +4228,7 @@ def _find_secret_use(
             for path in call.input_files
             if is_secret_file(path, call.cwd, not is_remote(call))
         ),
-        *(_describe(call) for call in calls if uses_secret(call)),
+        *(show_call_words(call) for call in calls if uses_secret(call)),
         *([command] if names_secret_variable(command) else []),
     ]
 
@@ -4243,7 +4244,7 @@ def _find_outward_send(calls: Sequence[CommandCall], command: str) -> list[Findi
     is_fed = bool(_PIPED_SSH_PATTERN.search(command)) or any(call.input_files for call in calls)
 
     return [
-        Finding(Decision.ASK, _SEND_REASON.format(command=_describe(call)))
+        Finding(Decision.ASK, _SEND_REASON.format(command=show_call_words(call)))
         for call in calls
         if _sends_outward(call, known_hosts, is_fed)
     ]
@@ -4475,12 +4476,12 @@ def _find_unread_inner(calls: Sequence[CommandCall], command: str) -> list[Findi
     comes from a file (review of the code, 2026-11-30)."""
     is_redirected = any(call.input_files for call in calls)
     nested = [
-        _NESTED_REASON.format(command=_describe(call))
+        _NESTED_REASON.format(command=show_call_words(call))
         for call in calls
         if _count_inner_levels(call) >= INNER_DEPTH and (read_runner_words(call) or list_remote_texts(call))
     ]
     unread = [
-        _REMOTE_INPUT_REASON.format(command=_describe(call))
+        _REMOTE_INPUT_REASON.format(command=show_call_words(call))
         for call in calls
         if read_program(call) == _SSH_PROGRAM
         and reads_remote_program_input(read_remote_command(call))
@@ -4491,7 +4492,9 @@ def _find_unread_inner(calls: Sequence[CommandCall], command: str) -> list[Findi
 
 
 def _find_deploy(calls: Sequence[CommandCall]) -> list[Finding]:
-    return [Finding(Decision.ASK, _DEPLOY_REASON.format(command=_describe(call))) for call in calls if _deploys(call)]
+    return [
+        Finding(Decision.ASK, _DEPLOY_REASON.format(command=show_call_words(call))) for call in calls if _deploys(call)
+    ]
 
 
 def _deploys(call: CommandCall) -> bool:
@@ -4573,8 +4576,8 @@ def _find_external_code(calls: Sequence[CommandCall], command: str) -> list[Find
     project, and a shell or interpreter that runs another program's output, which the guard cannot read; one given
     its own script or code reads its input as data (review of the code, 2026-11-30)."""
     downloaded = [command] if _DOWNLOAD_SUBSTITUTION_PATTERN.search(command) else []
-    installs = [_describe(call) for call in calls if _installs_globally(call) or _runs_web_script(call)]
-    piped = [_describe(call) for call in calls if call.hides_stdin and reads_program_from_stdin(call)]
+    installs = [show_call_words(call) for call in calls if _installs_globally(call) or _runs_web_script(call)]
+    piped = [show_call_words(call) for call in calls if call.hides_stdin and reads_program_from_stdin(call)]
 
     return [
         *(Finding(Decision.ASK, _EXTERNAL_CODE_REASON.format(command=text)) for text in [*downloaded, *installs]),
@@ -4620,7 +4623,7 @@ def _find_inline_send(calls: Sequence[CommandCall]) -> list[Finding]:
     sends data out, and code that starts other programs, whose commands the guard cannot read; the config and deletion
     checks read the same code for their own words (review of the code, 2026-11-30)."""
     return [
-        Finding(Decision.ASK, reason.format(command=_describe(call)))
+        Finding(Decision.ASK, reason.format(command=show_call_words(call)))
         for call in calls
         for reason in _list_inline_reasons(call)
     ]
@@ -4811,7 +4814,11 @@ def _list_filter_off_options(folder: str) -> list[str] | None:
 
 
 def _find_disk_erase(calls: Sequence[CommandCall]) -> list[Finding]:
-    return [Finding(Decision.ASK, _DISK_REASON.format(command=_describe(call))) for call in calls if _erases_disk(call)]
+    return [
+        Finding(Decision.ASK, _DISK_REASON.format(command=show_call_words(call)))
+        for call in calls
+        if _erases_disk(call)
+    ]
 
 
 def _erases_disk(call: CommandCall) -> bool:
@@ -4857,7 +4864,7 @@ def _find_sensitive_browsing(
     addresses = _list_tool_addresses(tool_input, "") if tool_name.startswith(_BROWSER_PREFIXES) else []
     named = [tool_name] if any(map(_is_sensitive_address, addresses)) else []
     programs = [
-        _describe(call)
+        show_call_words(call)
         for call in calls
         if (read_program(call) in _BROWSER_PROGRAMS and _is_sensitive_browser_call(call, call.input_files))
         or (
@@ -4921,7 +4928,7 @@ def _find_windows_risk(calls: Sequence[CommandCall]) -> list[Finding]:
     POSIX reading cannot follow since it drops their backslashes: their command words are read from the raw text,
     so the commands sent to a known machine meet the same checks (user decision, 2026-11-30)."""
     reasons = [
-        _WINDOWS_REASON.format(command=_describe(call))
+        _WINDOWS_REASON.format(command=show_call_words(call))
         for call in calls
         if _is_risky_windows_text(_read_windows_text(call))
     ]
@@ -4984,7 +4991,7 @@ def _sends_from_windows(words: Sequence[str]) -> bool:
 
 def _find_app_control(calls: Sequence[CommandCall]) -> list[Finding]:
     return [
-        Finding(Decision.ASK, _APP_CONTROL_REASON.format(command=_describe(call)))
+        Finding(Decision.ASK, _APP_CONTROL_REASON.format(command=show_call_words(call)))
         for call in calls
         if _controls_apps(call)
     ]
@@ -5012,7 +5019,7 @@ def _controls_apps(call: CommandCall) -> bool:
 
 def _find_security_change(calls: Sequence[CommandCall]) -> list[Finding]:
     return [
-        Finding(Decision.ASK, _SECURITY_SETTING_REASON.format(command=_describe(call)))
+        Finding(Decision.ASK, _SECURITY_SETTING_REASON.format(command=show_call_words(call)))
         for call in calls
         if _changes_security_settings(call)
     ]
@@ -5102,10 +5109,6 @@ def _is_safety_file(path: str) -> bool:
         or path.startswith(_SAFETY_FOLDERS)
         or (name.endswith(_PYTHON_SUFFIX) and name[: -len(_PYTHON_SUFFIX)] in _SAFETY_SCRIPTS)
     )
-
-
-def _describe(call: CommandCall) -> str:
-    return " ".join(call.argv)
 
 
 def _resolve(path: str) -> str:
