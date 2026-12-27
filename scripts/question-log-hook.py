@@ -20,7 +20,6 @@ from __future__ import annotations
 
 import datetime
 import json
-import re
 import sys
 from typing import Any
 
@@ -33,7 +32,7 @@ _POST_TOOL_USE = "PostToolUse"
 _STOP = "Stop"
 _USER_PROMPT_SUBMIT = "UserPromptSubmit"
 _WRAP_UP_TOOL = "mcp__ccd_turn__wrap_up"
-_QUESTION_TOOL = "AskUserQuestion"
+_QUESTION_TOOL = question_log.QUESTION_TOOL
 _QUESTION_TOOLS = (_QUESTION_TOOL, _WRAP_UP_TOOL)
 _TOOL_NAME_KEY = "tool_name"
 _HOOK_OUTPUT_KEY = "hookSpecificOutput"
@@ -42,9 +41,6 @@ _NOTICE_PREFIX = "[PAST ANSWERS]"
 _CHANNEL_DIALOG = "question dialog"
 _CHANNEL_BOX = "next-step box"
 _CHANNEL_CLOSING = "closing message"
-_CLOSING_TAIL_LIMIT = 900
-_QUESTION_PATTERN = re.compile(r"\?|까요|주세요|주십시오|할지|실지")
-_PARAGRAPH_BREAK = re.compile(r"\n\s*\n")
 
 
 def main() -> int:
@@ -108,13 +104,10 @@ def _record_shown_question(hook_input: dict[str, Any], session: str, transcript:
 
 
 def _record_closing_question(message: str, session: str, transcript: str) -> None:
-    paragraphs = [
-        paragraph for paragraph in _PARAGRAPH_BREAK.split(message[-_CLOSING_TAIL_LIMIT:]) if paragraph.strip()
-    ]
-    asking = [paragraph for paragraph in paragraphs if _QUESTION_PATTERN.search(paragraph)]
+    asking = question_log.read_asking_paragraphs(message)
 
     if asking:
-        question_log.add_question(session, _CHANNEL_CLOSING, "\n\n".join(asking), transcript)
+        question_log.add_question(session, _CHANNEL_CLOSING, asking, transcript)
 
 
 def _record_user_input(prompt: str, session: str) -> dict[str, Any] | None:
@@ -149,12 +142,7 @@ def _make_context(text: str) -> dict[str, Any] | None:
 
 
 def _read_question(hook_input: dict[str, Any]) -> str:
-    tool_input = hook_input.get("tool_input") or {}
-
-    if hook_input.get(_TOOL_NAME_KEY) == _QUESTION_TOOL:
-        return "\n".join(_to_text(question.get("question")) for question in tool_input.get("questions") or [])
-    else:
-        return _to_text(tool_input.get("ask"))
+    return question_log.read_box_question(_to_text(hook_input.get(_TOOL_NAME_KEY)), hook_input.get("tool_input") or {})
 
 
 def _read_dialog_answer(response: object) -> str:
