@@ -325,10 +325,14 @@ class RunResult:
 
 @dataclass(frozen=True)
 class StepResult:
+    """output is what the installer wrote to standard output, where its result line is, and errors what it wrote to
+    standard error, kept apart so a warning written last cannot take that line's place."""
+
     exit_code: int | None
     timed_out: bool
     output: str
     group_empty: bool = True
+    errors: str = ""
 
 
 @dataclass(frozen=True)
@@ -467,8 +471,11 @@ class ScheduledRun:
         self._state[RUNNING_KEY] = {RUN_ID_KEY: run_id, AT_KEY: now_text(), **describe_run_place(PROC)}
         write_state(self._paths.state, self._state)
         step = run_step(make_installer_arguments(self._paths), make_environment(environment, self._paths.home, run_id))
-        self._state[OUTPUT_KEY] = step.output.strip().splitlines()[-OUTPUT_LINES_KEPT:]
-        print(step.output, end="" if step.output.endswith("\n") else "\n")
+        text = join_step_output(step)
+
+        self._state[OUTPUT_KEY] = text.splitlines()[-OUTPUT_LINES_KEPT:]
+        if text:
+            print(text)
         self._take_result(step)
         self._state[RUNNING_KEY] = None
 
@@ -686,7 +693,7 @@ def run_step(arguments: Sequence[str], environment: Mapping[str, str]) -> StepRe
         list(arguments),
         stdin=subprocess.DEVNULL,
         stdout=subprocess.PIPE,
-        stderr=subprocess.STDOUT,
+        stderr=subprocess.PIPE,
         text=True,
         encoding="utf-8",
         errors="replace",
@@ -695,13 +702,14 @@ def run_step(arguments: Sequence[str], environment: Mapping[str, str]) -> StepRe
     )
 
     try:
-        output, _ = process.communicate(timeout=INSTALL_SECONDS)
+        output, errors = process.communicate(timeout=INSTALL_SECONDS)
     except subprocess.TimeoutExpired:
         is_empty = end_process_group(process, END_GRACE_SECONDS)
+        output, errors = read_remaining_output(process)
 
-        return StepResult(None, True, read_remaining_output(process), is_empty)
+        return StepResult(None, True, output, is_empty, errors)
     else:
-        return StepResult(process.returncode, False, output)
+        return StepResult(process.returncode, False, output, errors=errors)
 
 
 def end_process_group(process: subprocess.Popen[str], grace_seconds: float) -> bool:
@@ -752,18 +760,25 @@ def is_group_signalable(group: int) -> bool:
         return True
 
 
-def read_remaining_output(process: subprocess.Popen[str]) -> str:
+def read_remaining_output(process: subprocess.Popen[str]) -> tuple[str, str]:
     try:
-        output, _ = process.communicate(timeout=REAP_SECONDS)
+        output, errors = process.communicate(timeout=REAP_SECONDS)
     except subprocess.TimeoutExpired:
-        return ""
+        return "", ""
     else:
-        return output
+        return output, errors
+
+
+def join_step_output(step: StepResult) -> str:
+    """Both channels for a person, standard error last, where an installer says why it stopped."""
+    return "\n".join(part.strip() for part in (step.output, step.errors) if part.strip())
 
 
 def read_run_result(output: str) -> RunResult | None:
-    """Only the last line counts; an action the job does not know, or a field of the wrong type, reads as no result."""
-    lines = output.strip().splitlines()
+    """Only the last line of standard output counts, split at newlines only, since JSON written with ensure_ascii=False
+    keeps U+2028, U+2029, and U+0085 as they are and splitlines() would split it there (#207); an action the job does
+    not know, or a field of the wrong type, reads as no result."""
+    lines = [line for line in output.split("\n") if line.strip()]
 
     try:
         document = json.loads(lines[-1]) if lines else None
