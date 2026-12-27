@@ -58,6 +58,7 @@ NOT_EXECUTABLE_MODE = 0o644
 CHECK_RAN_MARK = "check-ran"
 REFUSING_HOOK = "#!/bin/sh\necho the original checkout's check ran >&2\nexit 1\n"
 MARKING_HOOK = f"#!/bin/sh\ntouch {CHECK_RAN_MARK}\n"
+PLAIN_HOOK_TEXT = "#!/bin/sh\n"
 SCRIPT_HOOK = "another tool's hook"
 LINK_HOOK = "a link to a marked file"
 BROKEN_LINK_HOOK = "a broken link"
@@ -232,6 +233,7 @@ class StubCommands:
         self.included_git_config: dict = {}
         self.git_config_exit = 0
         self.worktree_list_exit = 0
+        self.git_common_dir_exit = 0
         self.git_common_dir = codex_config.parent.parent / "checkout-git"
         self.worktrees: list[Path] = []
         self.worktree_hooks: dict = {}
@@ -280,7 +282,9 @@ class StubCommands:
         elif command[:1] == ["git"] and command[3:4] == ["check-ignore"]:
             return subprocess.CompletedProcess([], 1 if command[-1] in self.unignored else 0, stdout="", stderr="")
         elif command[:1] == ["git"] and command[3:] == ["rev-parse", "--path-format=absolute", "--git-common-dir"]:
-            return self._answer(f"{self.git_common_dir}\n")
+            return subprocess.CompletedProcess(
+                [], self.git_common_dir_exit, stdout=f"{self.git_common_dir}\n", stderr=""
+            )
         elif command[:1] == ["git"] and command[3:] == ["rev-parse", "--path-format=absolute", "--git-path", "hooks"]:
             return self._answer(f"{self.worktree_hooks.get(command[2], self.git_common_dir / 'hooks')}\n")
         elif command[:1] == ["git"] and command[3:] == ["worktree", "list", "--porcelain"]:
@@ -2105,11 +2109,73 @@ class InstallerTest(unittest.TestCase):
                 self.assertFalse(self._find_commit_hook_link().exists())
 
     def test_commit_check_stops_when_git_cannot_read_its_settings(self):
-        self._commands.git_config_exit = 3
+        for name in ("git_config_exit", "git_common_dir_exit"):
+            with self.subTest(name), mock.patch.object(self._commands, name, 3):
+                with self.assertRaises(install.InstallError):
+                    self._run_installer(apply=True).check_conflicts()
+                self.assertFalse(self._find_commit_hook_link().exists())
 
-        with self.assertRaises(install.InstallError):
-            self._run_installer(apply=True).check_conflicts()
-        self.assertFalse(self._find_commit_hook_link().exists())
+    def test_commit_check_reads_only_whole_settings_entries(self):
+        """Output Git ends otherwise than in whole entries is unread, not unset (Carbon review of #227, 2026-12-27)."""
+        whole = "local\0file:.git/config\0.githooks\0"
+        cases = {
+            "whole": (whole, [install.HooksPath("local", "file:.git/config", ".githooks")]),
+            "a missing field": ("local\0file:.git/config\0", None),
+            "lines": ("local\tfile:.git/config\t.githooks\n", None),
+            "an unended entry": (whole[:-1], None),
+            "a cut second entry": (f"{whole}global", None),
+        }
+
+        for name, (stdout, expected) in cases.items():
+            with self.subTest(name):
+                run = mock.Mock(return_value=subprocess.CompletedProcess([], 0, stdout=stdout, stderr=""))
+
+                self.assertEqual(install.read_hooks_paths(run, Path("checkout")), expected)
+
+    def test_commit_check_writes_the_link_before_removing_the_old_setting(self):
+        """So a commit meanwhile runs one check or the other, and a dry run touches neither (Carbon review,
+        2026-12-27)."""
+        checkout = self._run_installer(apply=False)._checkout
+        link = self._find_commit_hook_link()
+        value = str(checkout / install.COMMIT_HOOKS_DIRECTORY)
+        run = self._commands.run
+        link_at_removal: list[bool] = []
+
+        def record(arguments: Sequence[str], timeout: float | None = None) -> subprocess.CompletedProcess[str]:
+            if list(arguments)[3:6] == ["config", "--local", "--unset-all"]:
+                link_at_removal.append(is_executable(link))
+            return run(arguments, timeout)
+
+        self._commands.git_config = {install.HOOKS_PATH_KEY: value}
+        dry_run = self._run_installer(apply=False)
+        self.assertFalse(link.exists())
+        self.assertEqual(self._commands.git_config, {install.HOOKS_PATH_KEY: value})
+        with mock.patch.object(self._commands, "run", record):
+            self._run_installer(apply=True)
+        self.assertEqual(link_at_removal, [True])
+        self.assertEqual(len([change for change in dry_run._changes if str(link) in change]), 1)
+
+    def test_commit_check_names_hooks_the_old_setting_hid(self):
+        """Removing core.hooksPath lets Git run every other hook in the shared folder (Carbon review, 2026-12-27)."""
+        checkout = self._run_installer(apply=False)._checkout
+        hooks = self._find_commit_hook_link().parent
+
+        hooks.mkdir(parents=True)
+        write_hook(hooks / "post-checkout", PLAIN_HOOK_TEXT)
+        write_hook(hooks / "pre-push.sample", PLAIN_HOOK_TEXT)
+        (hooks / "commit-msg").write_text(PLAIN_HOOK_TEXT, encoding="utf-8")
+        self._commands.git_config = {install.HOOKS_PATH_KEY: str(checkout / install.COMMIT_HOOKS_DIRECTORY)}
+        dry_run = self._run_installer(apply=False)
+        applied = self._run_installer(apply=True)
+        again = self._run_installer(apply=False)
+
+        for installer in (dry_run, applied):
+            self.assertEqual(len(installer._commit_check_problems), 1)
+            self.assertIn("post-checkout", installer._commit_check_problems[0])
+            self.assertNotIn("sample", installer._commit_check_problems[0])
+            self.assertNotIn("commit-msg", installer._commit_check_problems[0])
+            self.assertNotIn(install.COMMIT_HOOK_NAME, installer._commit_check_problems[0])
+        self.assertEqual(again._commit_check_problems, [])
 
     def test_commit_check_names_a_worktree_whose_git_skips_the_link(self):
         root = Path(self._directory.name)
@@ -2139,7 +2205,7 @@ class InstallerTest(unittest.TestCase):
 
         hooks.mkdir(parents=True)
         for name in (install.COMMIT_HOOK_NAME, "commit-msg"):
-            write_hook(hooks / name, "#!/bin/sh\n")
+            write_hook(hooks / name, PLAIN_HOOK_TEXT)
         with mock.patch.object(install, "REPOSITORY_ROOT", repository):
             installer._find_unlinked_repository_hooks()
         self.assertEqual(len(installer._commit_check_problems), 1)
@@ -3580,7 +3646,7 @@ class MakeExecutableTest(unittest.TestCase):
         with tempfile.TemporaryDirectory() as directory:
             path = Path(directory) / "hook"
 
-            path.write_text("#!/bin/sh\n", encoding="utf-8")
+            path.write_text(PLAIN_HOOK_TEXT, encoding="utf-8")
             for mode, expected in ((0o644, 0o755), (0o600, 0o700), (0o640, 0o750)):
                 with self.subTest(oct(mode)):
                     path.chmod(mode)
