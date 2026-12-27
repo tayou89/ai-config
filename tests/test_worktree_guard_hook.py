@@ -332,6 +332,25 @@ class WorktreeGuardHookTest(unittest.TestCase):
             with self.subTest(command=command):
                 self.assertEqual(self.bash(command, self.worktree), expected)
 
+    def test_a_mode_given_to_mkdir_and_a_quoted_tilde_are_judged_where_they_land(self) -> None:
+        """`-m`'s value is a mode, not a folder made where the call runs (follow-up of 2026-12-06), and a quoted `~` is
+        a folder of that name where the call runs as well as the home folder (follow-up of 2026-12-23)."""
+        cases = [
+            (f"mkdir -p -m 700 {self.worktree}/private", self.original, PASS),
+            (f"mkdir -pm 700 {self.worktree}/private", self.original, PASS),
+            ("mkdir -m 700 made", self.original, DENY),
+            ("mkdir -m 7$X made", self.original, DENY),
+            (f"mkdir {self.worktree}/private -m 700", self.original, DENY),
+            ("touch '~'", self.original, DENY),
+            ("echo x > '~/notes.txt'", self.original, DENY),
+            ("touch '~'", self.worktree, PASS),
+            ("cp '~/notes.txt' ~/notes.txt", self.original, PASS),
+        ]
+
+        for command, cwd, expected in cases:
+            with self.subTest(command=command):
+                self.assertEqual(self.bash(command, cwd), expected)
+
     def test_a_folder_or_value_the_shells_read_otherwise_keeps_the_write_judged(self) -> None:
         """Forms the shells read otherwise than the words suggest leave the write judged where it may land: a folder
         word zsh's `autocd` may enter, a `cd` from it that may fail, a `~` bash keeps as a name, a variable `sudo`

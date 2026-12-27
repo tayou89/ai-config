@@ -1069,10 +1069,13 @@ INTERACTIVE_OPTION = "interactive"
 POSIX_OPTION = "posix"
 OPTION_NAME_SEPARATORS = ("-", "_")
 STARTUP_ORIGIN_PREFIX = "startup "
-EVERY_OPERAND_WRITERS = frozenset({"rm", "rmdir", "unlink", "mv", "touch", "mkdir", "truncate"})
+FOLDER_MAKER_PROGRAM = "mkdir"
+EVERY_OPERAND_WRITERS = frozenset({"rm", "rmdir", "unlink", "mv", "touch", FOLDER_MAKER_PROGRAM, "truncate"})
 SECURE_COPY_PROGRAM = "scp"
 DESTINATION_WRITERS = frozenset({"cp", "ln", "install", "rsync", SECURE_COPY_PROGRAM})
-TEXTLESS_WRITERS = frozenset({"rm", "rmdir", "unlink", "touch", "mkdir"})
+TEXTLESS_WRITERS = frozenset({"rm", "rmdir", "unlink", "touch", FOLDER_MAKER_PROGRAM})
+FOLDER_MODE_LETTER = "m"
+FOLDER_MODE_OPTION = "--mode"
 TARGET_FOLDER_PROGRAMS = frozenset({"cp", "mv", "ln", "install"})
 TARGET_FOLDER_OPTION = "--target-directory"
 TARGET_FOLDER_LETTER = "t"
@@ -2086,10 +2089,10 @@ class SimpleCommand:
     the values each `name=(...)` gives an array, and whether `+=` adds them to those it has, and `subshell_inputs` the
     commands around each `( )` it runs in: the part of a pipe before the `(`, and the command holding the
     redirections after the `)`, which `closes_subshell` marks. `hides_code` marks code the hook cannot read ahead,
-    such as what the qualifiers of a glob run. `closes_compound` marks a command after which the next word starts a
-    command: one that ends with a `[[ ]]` test or the `(( ))` of a `for`, and in zsh one that ends with a `}`, as in
-    `if [[ -n $x ]] { git push }`, and zsh's `repeat` with its count, which `repeats_next` marks, as in
-    `repeat 2 git push` (checked in bash 3.2 and zsh 5.9, 2026-12-03)."""
+    such as what the qualifiers of a glob run, which `hides_qualifier_code` marks. `closes_compound` marks a command
+    after which the next word starts a command: one that ends with a `[[ ]]` test or the `(( ))` of a `for`, and in
+    zsh one that ends with a `}`, as in `if [[ -n $x ]] { git push }`, and zsh's `repeat` with its count, which
+    `repeats_next` marks, as in `repeat 2 git push` (checked in bash 3.2 and zsh 5.9, 2026-12-03)."""
 
     words: list[Word] = field(default_factory=list)
     heredocs: list[Word] = field(default_factory=list)
@@ -2111,6 +2114,7 @@ class SimpleCommand:
     array_values: list[tuple[str, list[Word], bool]] = field(default_factory=list)
     closes_subshell: bool = False
     hides_code: bool = False
+    hides_qualifier_code: bool = False
     closes_compound: bool = False
     repeats_next: bool = False
     subshell_inputs: dict[int, tuple[SimpleCommand | None, SimpleCommand]] = field(
@@ -2163,6 +2167,11 @@ class CommandCall:
     file it cannot read, cut short, or a file the line may change first.
     `rereads_unknown_value` marks a call whose code is a value the shell
     reads again as math, which the hook cannot show to be a number.
+    `runs_qualifier_code` marks unread code that the qualifiers of a zsh glob
+    may run, as for an unquoted `( -type p -o -type s )` among the words, which
+    bash refuses and zsh parses as file name pattern syntax, not as words a
+    program gets (`bash -n` and `zsh -f -n`, 2026-12-28; follow-up of
+    2026-12-22).
     `process_lineage` numbers the processes the call runs in below the line's
     own shell, one for each program another process runs, such as a script
     run as a program or `sh -c`: a variable the call changes reaches only
@@ -2176,6 +2185,10 @@ class CommandCall:
     runs, such as the ssh settings, a program's file, or rsync's popt
     settings, so none of its names counts as another computer's (review of
     the code, 2026-12-17).
+    `tilde_folder_words` holds the positions of words whose leading `~` the
+    line quotes, or one bash and zsh read apart, as in `touch '~'`, which
+    may name a folder of that name where the call runs rather than the home
+    folder (follow-up of 2026-12-23).
     `literal_words` holds the positions of words whose every part known only
     when the line runs is a quoted here-document's text a lone `cat` prints,
     as `"$(cat <<'EOF' … EOF)"`, which the line itself writes (follow-up of
@@ -2201,7 +2214,9 @@ class CommandCall:
     approximates_stdin: bool = False
     runs_unread_code: bool = False
     rereads_unknown_value: bool = False
+    runs_qualifier_code: bool = False
     dynamic_words: frozenset[int] = frozenset()
+    tilde_folder_words: frozenset[int] = frozenset()
     uncounted_words: frozenset[int] = frozenset()
     dynamic_write_targets: frozenset[int] = frozenset()
     rereads_text: bool = False
@@ -2231,9 +2246,11 @@ class CommandCall:
     def list_written_files(self) -> list[str]:
         """The files the call writes: its redirections, the operands of `tee`, the files in-place editors edit, and
         the files an `apply_patch` program's patch changes."""
+        written_places = [(index, self.argv[index]) for index in self._list_written_word_indices()]
+
         return [
             *self.write_targets,
-            *(self.argv[index] for index in self._list_written_word_indices()),
+            *self._list_tilde_folder_readings(written_places),
             *(path for patch_file in self.read_patch_files() for path in patch_file.list_paths()),
         ]
 
@@ -2279,15 +2296,15 @@ class CommandCall:
         """The files the call may leave new text in: the changed files apart from what a command only removes, creates
         empty, or makes a folder of, and from what `mv` moves away, none of which holds code the line can run."""
         program = self.read_program_name()
-        operands = self._list_operand_words()
+        operands = self._list_written_operand_places()
         moves = (program == MOVE_PROGRAM or self.removes_rsync_sources()) and not self._names_target_folder()
 
         if program in TEXTLESS_WRITERS:
             filled = []
         elif moves:
-            filled = operands[-1:]
+            filled = self._list_tilde_folder_readings(operands[-1:])
         else:
-            filled = operands
+            filled = self._list_tilde_folder_readings(operands)
         return [path for path in [*self.list_written_files(), *self._list_own_files(), *filled] if path]
 
     def read_program_name(self) -> str:
@@ -2361,24 +2378,70 @@ class CommandCall:
     def _list_own_rsync_readings(self) -> list[RsyncWords]:
         return self.list_rsync_readings() if self.read_program_name() == RSYNC_PROGRAM else []
 
+    def _list_tilde_folder_readings(self, places: Iterable[tuple[int | None, str]]) -> list[str]:
+        """Each word whose leading `~` the line quotes, or bash and zsh read apart, also read as a folder of that name
+        where the call runs, as `touch '~'` makes `./~` (bash 3.2 and zsh 5.9, 2026-12-28), besides the home folder
+        each reader expands it to, so a check judges both places (follow-up of 2026-12-23, after `touch '~'` in an
+        original checkout passed as a write to the home folder). A word is judged by its place in `argv`, so
+        `cp '~/a' ~/a` writes only the home folder's `a`; a word without a place reads so when no plain word has its
+        text (review of the code, 2026-12-28)."""
+        plain_texts = {word for index, word in enumerate(self.argv) if index not in self.tilde_folder_words}
+        folder_texts = {self.argv[index] for index in self.tilde_folder_words if index < len(self.argv)} - plain_texts
+
+        return [
+            reading
+            for index, word in places
+            for reading in _list_tilde_readings(
+                word, word in folder_texts if index is None else index in self.tilde_folder_words
+            )
+        ]
+
     def _list_operand_words(self) -> list[str]:
-        """The operands file commands change, as the line writes them; rsync's and scp's read as each reads its
-        options, so `rsync a/ b/ --exclude x` copies to `b/` and `scp x -- -y` to `-y` (rsync's options.c and
-        OpenSSH's scp.c, read 2026-12-16), and every word that is no option for an rsync or scp from outside the system
-        folders, which may be another program under that name (review of the code, 2026-12-16)."""
+        return self._list_tilde_folder_readings(self._list_written_operand_places())
+
+    def _list_written_operand_places(self) -> list[tuple[int | None, str]]:
+        """The operands file commands change, as the line writes them, each with its place in `argv`; rsync's and
+        scp's read as each reads its options, so `rsync a/ b/ --exclude x` copies to `b/` and `scp x -- -y` to `-y`
+        (rsync's options.c and OpenSSH's scp.c, read 2026-12-16), and every word that is no option for an rsync or scp
+        from outside the system folders, which may be another program under that name (review of the code,
+        2026-12-16). Those operands and the folders `-t` names come without a place, since the program's own reading
+        gives them."""
         program = self.read_program_name()
-        operands = [argument for argument in self.argv[1:] if not argument.startswith(OPTION_PREFIX)]
+        operands: list[tuple[int | None, str]] = [
+            (index, word) for index, word in enumerate(self.argv) if index and not word.startswith(OPTION_PREFIX)
+        ]
 
         if program in REMOTE_COPY_PROGRAMS:
-            return self._list_copy_operands(operands)
+            return [(None, word) for word in self._list_copy_operands([word for _, word in operands])]
+        elif program == FOLDER_MAKER_PROGRAM:
+            return self._list_folder_maker_operands()
         elif program in TARGET_FOLDER_PROGRAMS and self._names_target_folder():
-            return [*operands, *self._list_target_folder_values()]
+            return [*operands, *((None, folder) for folder in self._list_target_folder_values())]
         elif program in EVERY_OPERAND_WRITERS:
             return operands
         elif program in DESTINATION_WRITERS and operands:
             return [operands[-1]]
         else:
             return []
+
+    def _list_folder_maker_operands(self) -> list[tuple[int | None, str]]:
+        """mkdir's operands without the mode an option gives before the first operand, as `-m 700`, `-pm 700`, or
+        `--mode 700`, read so only for the installed mkdir with no word known only when the line runs that may hold an
+        option, and only before any such word that may split into more words, as `-m 7$X` may give `-m 700 pwned`
+        (follow-up of 2026-12-06, after `mkdir -p -m 700 <folder>` was refused for writing `700`; reviews of the plan
+        and the code, 2026-12-28). This Mac's mkdir stops reading options at the first operand, so `mkdir a -m 755`
+        makes `a`, `-m`, and `755` (checked 2026-12-28), while GNU mkdir reads options anywhere, so a mode word after
+        an operand still counts as one, the stricter of the two readings."""
+        reads_modes = self._runs_installed_program(FOLDER_MAKER_PROGRAM) and not self.may_hide_options()
+        first_split = min(self.uncounted_words, default=len(self.argv))
+        word_places = _find_folder_mode_places(self.argv[1:]) if reads_modes else frozenset()
+        mode_places = {place + 1 for place in word_places if place + 1 < first_split}
+
+        return [
+            (index, word)
+            for index, word in enumerate(self.argv)
+            if index and index not in mode_places and not word.startswith(OPTION_PREFIX)
+        ]
 
     def _list_copy_operand_lists(self) -> list[list[str]]:
         """An rsync or scp call's operands in each way the program may read its words."""
@@ -2611,6 +2674,7 @@ class CommandCall:
         the text a reader returned rather than its position; an rsync or scp target counts in the place it names on
         this computer too."""
         dynamic_words = [self.argv[index] for index in self.dynamic_words]
+        dynamic_readings = self._list_tilde_folder_readings((index, self.argv[index]) for index in self.dynamic_words)
         dynamic_targets = (self.write_targets[index] for index in self.dynamic_write_targets)
         copies = self.read_program_name() in REMOTE_COPY_PROGRAMS
         scheme = self._read_copy_scheme()
@@ -2618,7 +2682,7 @@ class CommandCall:
             [place_copy_operand(word, scheme, _is_never_elsewhere) for word in dynamic_words] if copies else []
         )
 
-        return text in {*dynamic_words, *dynamic_targets, *(place for place in dynamic_places if place is not None)}
+        return text in {*dynamic_readings, *dynamic_targets, *(place for place in dynamic_places if place is not None)}
 
     def _read_patch_text(self) -> str:
         if len(self.argv) == _PATCH_PROGRAM_WORDS:
@@ -4256,7 +4320,7 @@ class _Lexer:
             self._index += 1
         self._math_texts.extend(_find_qualifier_subscripts(qualifiers))
         if not GLOB_QUALIFIER_CODE_CHARACTERS.isdisjoint(qualifiers):
-            self._add_hidden_code(f"({group})")
+            self._add_hidden_qualifier_code(f"({group})")
         return plain
 
     def _walk_glob_group(self) -> tuple[str, bool]:
@@ -4299,6 +4363,12 @@ class _Lexer:
     def _add_hidden_code(self, text: str) -> None:
         """Code the hook cannot read ahead, as a command of its own among those the line runs."""
         self._add_subshell_commands([SimpleCommand(words=[Word(text, True, "")], hides_code=True)])
+
+    def _add_hidden_qualifier_code(self, text: str) -> None:
+        """Code a glob's qualifiers run, which the hook cannot read ahead, as a command of its own."""
+        hidden = SimpleCommand(words=[Word(text, True, "")], hides_code=True, hides_qualifier_code=True)
+
+        self._add_subshell_commands([hidden])
 
     def _is_at_reserved_brace(self, current: SimpleCommand, brace: str) -> bool:
         """`{` and `}` are reserved words only where a command starts, which is also right after another reserved
@@ -5722,8 +5792,9 @@ class CommandExpander:
         each name it finds, and the values zsh's `$~name` or `${~name}` reads as a glob; the replay of the 23,627
         commands of the week before 2026-12-02 refused no line for it (2026-12-03)."""
         arguments = [self._resolve_word(word, state) for word in command.words]
+        calls = self._make_unread_call(arguments, state)
 
-        return self._make_unread_call(arguments, state)
+        return [dataclasses.replace(call, runs_qualifier_code=command.hides_qualifier_code) for call in calls]
 
     def _expand_repeat_count(self, command: SimpleCommand, state: _ExpansionState) -> list[CommandCall]:
         """zsh's `repeat` and its count run no command themselves, but zsh reads the count as math, as it does the
@@ -8060,6 +8131,9 @@ class CommandExpander:
             uncounted_words=frozenset(index for index, argument in enumerate(arguments) if not argument.count_known),
             forwarded_words=frozenset(index for index, argument in enumerate(arguments) if argument.forwarded),
             literal_words=frozenset(index for index, argument in enumerate(arguments) if argument.literal_text),
+            tilde_folder_words=frozenset(
+                index for index, argument in enumerate(arguments) if _may_name_tilde(argument)
+            ),
             cwd_candidates=state.cwd_candidates if state.cwd is None else (),
             cwd_guesses=() if _list_folders(state) else state.cwd_guesses,
             line_variables=_list_line_variables(state),
@@ -9689,15 +9763,28 @@ def _add_write_targets(call: CommandCall, targets: list[_Argument], cwd: str | N
     """Add a command's redirection targets to a call it runs, keeping which of them are known only when it runs. The
     shell opens them before the command runs, so a call in another folder, as after a `cd` inside `bash -c`, gets
     the relative ones joined to the folder the command started in."""
+    readings = [
+        (target, text) for target in targets for text in _list_tilde_readings(target.text, _may_name_tilde(target))
+    ]
     start = len(call.write_targets)
-    dynamic = {start + offset for offset, target in enumerate(targets) if target.dynamic}
-    texts = [_join_write_target(cwd, target.text) if call.cwd != cwd else target.text for target in targets]
+    dynamic = {start + offset for offset, (target, _) in enumerate(readings) if target.dynamic}
+    texts = [_join_write_target(cwd, text) if call.cwd != cwd else text for _, text in readings]
 
     return dataclasses.replace(
         call,
         write_targets=[*call.write_targets, *texts],
         dynamic_write_targets=call.dynamic_write_targets | dynamic,
     )
+
+
+def _may_name_tilde(argument: _Argument) -> bool:
+    return argument.quotes_tilde or argument.unsure_tilde
+
+
+def _list_tilde_readings(text: str, may_name_folder: bool) -> list[str]:
+    """A word as the guards read it, and also as a folder named `~` where the call runs when the line quotes its
+    leading `~` or the shells read it apart."""
+    return [text, os.path.join(os.curdir, text)] if may_name_folder else [text]
 
 
 def _add_input_files(call: CommandCall, sources: list[_Argument], cwd: str | None) -> CommandCall:
@@ -12613,6 +12700,33 @@ def _is_at_loop_list(words: list[Word]) -> bool:
 
 def _is_name(text: str | None) -> bool:
     return text is not None and NAME_PATTERN.fullmatch(text) is not None
+
+
+def _find_folder_mode_places(words: list[str]) -> frozenset[int]:
+    """Where the separate words mkdir mode options take stand among the options before the first operand, `--`, or a
+    lone `-`."""
+    places: set[int] = set()
+    index = 0
+
+    while index < len(words) and _is_folder_maker_option(words[index]):
+        if _takes_separate_mode(words[index]):
+            places.add(index + 1)
+            index += 2
+        else:
+            index += 1
+    return frozenset(places)
+
+
+def _is_folder_maker_option(word: str) -> bool:
+    return word.startswith(OPTION_PREFIX) and word not in (OPTION_END, OPTION_PREFIX)
+
+
+def _takes_separate_mode(word: str) -> bool:
+    """`--mode`, or a short bundle whose first `m` is its last letter, as `-m` and `-pm`; `-m700` holds its mode."""
+    letters = word[len(OPTION_PREFIX) :]
+    is_short = not word.startswith(LONG_OPTION_PREFIX)
+
+    return word == FOLDER_MODE_OPTION or (is_short and letters.find(FOLDER_MODE_LETTER) == len(letters) - 1)
 
 
 def _find_qualifier_subscripts(qualifiers: str) -> list[str]:

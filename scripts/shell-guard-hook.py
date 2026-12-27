@@ -103,6 +103,7 @@ from typing import Any
 from command_calls import add_inner_calls, hands_gh_over
 from command_reading import (
     GhLine,
+    gives_only_display_settings,
     hands_codex_over,
     is_codex_run_start,
     is_remote,
@@ -410,6 +411,13 @@ HIDDEN_SUBCOMMAND_REASON = (
 UNREAD_CODE_REASON = (
     "This command runs shell code the guard cannot read before it runs, so it could commit or push past the checks: "
     "{command}{origin}. Write the commands out, or save the code to a file in one call and run that file in the next."
+)
+QUALIFIER_CODE_REASON = (
+    "This command holds an unquoted ( ) group in or among its words, which zsh reads as file name pattern syntax "
+    "rather than plain words, and bash, outside ${{ }} and its extended patterns, refuses as a syntax error; a zsh "
+    "qualifier there (e or +, or a $ or ` expansion that may give one) can run code the guard cannot read ahead, so "
+    "it could commit or push past the checks: {command}{origin}. To pass parentheses to a program such as find, quote "
+    "them: '(' and ')', or \\( and \\)."
 )
 UNREAD_MATH_REASON = (
     "This command reads a value again as math, where a subscript runs the commands in it, and the guard cannot "
@@ -973,12 +981,17 @@ def find_unread_code_reasons(calls: list[CommandCall]) -> list[str]:
     """Refuse shell code the hook cannot read before it runs, as from a variable, a pipe whose text it cannot work out,
     or a file the line changes in ways it cannot follow, since that code could commit or push past every check. A
     value read again as math gets a reason that shows how to keep only its digits (plan-parser-math-values,
-    2026-12-05)."""
-    return [
-        describe_call(UNREAD_MATH_REASON if call.rereads_unknown_value else UNREAD_CODE_REASON, call)
-        for call in calls
-        if call.runs_unread_code
-    ]
+    2026-12-05), and an unquoted ( ) group one that shows how to quote the parentheses (follow-up of 2026-12-22)."""
+    return [describe_call(_choose_unread_code_reason(call), call) for call in calls if call.runs_unread_code]
+
+
+def _choose_unread_code_reason(call: CommandCall) -> str:
+    if call.rereads_unknown_value:
+        return UNREAD_MATH_REASON
+    elif call.runs_qualifier_code:
+        return QUALIFIER_CODE_REASON
+    else:
+        return UNREAD_CODE_REASON
 
 
 def find_hidden_subcommand_reasons(calls: list[CommandCall]) -> list[str]:
@@ -1116,10 +1129,16 @@ def list_git_config_file_writes(calls: list[CommandCall]) -> list[CommandCall]:
 
 
 def changes_git_settings(git_command: GitCommand) -> bool:
+    """A `git config` write, settings from the environment, or a `-c` setting other than how Git prints: a `-c` lasts
+    only for its own call, so only one that may run a program, such as `core.pager` or `core.fsmonitor`, can change
+    the settings a later push reads (follow-up of 2026-12-07, after `git -c core.quotepath=false status` beside a push
+    was refused as a settings change)."""
     is_config_write = git_command.subcommand == GIT_CONFIG_SUBCOMMAND and bool(
         list_git_config_changes(git_command.arguments),
     )
-    gives_settings = CONFIG_OPTION in git_command.global_options or gives_config_environment(git_command)
+    has_config_option = CONFIG_OPTION in git_command.global_options
+    gives_program_settings = has_config_option and not gives_only_display_settings(git_command)
+    gives_settings = gives_program_settings or gives_config_environment(git_command)
 
     return is_config_write or gives_settings
 

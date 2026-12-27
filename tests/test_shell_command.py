@@ -1924,6 +1924,62 @@ class WrittenFilesTest(unittest.TestCase):
 
         self.assertIn((["cat"], ["in"]), [(call.argv, call.input_files) for call in calls])
 
+    def test_mkdir_changes_its_folders_and_not_the_mode_it_gives_them(self) -> None:
+        """The value of `-m` is a mode, not a folder (follow-up of 2026-12-06, after `mkdir -p -m 700 <folder>` was read
+        as making `700` where it ran); after an operand, GNU mkdir still reads `-m`, and macOS mkdir makes `-m` and
+        its value as folders, so the value stays a folder there."""
+        cases = {
+            "mkdir -p -m 700 /x/a": ["/x/a"],
+            "mkdir -pm 700 b": ["b"],
+            "mkdir -m700 -p c": ["c"],
+            "mkdir --mode 700 d": ["d"],
+            "mkdir --mode=700 e": ["e"],
+            "mkdir -mp f": ["f"],
+            "mkdir g -m 700": ["g", "700"],
+            "mkdir -m 700 -m 755 h": ["h"],
+            "mkdir - i": ["i"],
+            "mkdir -- -m 700": ["700"],
+            "mkdir -m $X j": ["$X", "j"],
+            "mkdir -m 7$X o": ["7$X", "o"],
+            "mkdir -m 700 a$Y p": ["a$Y", "p"],
+            "./mkdir -m /x/k l": ["/x/k", "l"],
+            "PATH=./bin mkdir -m /x/m n": ["/x/m", "n"],
+        }
+
+        for command, expected in cases.items():
+            with self.subTest(command=command):
+                calls = expand_shell_command(command, WORK_DIRECTORY, NO_CONFIG_DIRECTORY)
+
+                self.assertEqual(calls[0].list_changed_files(), expected)
+
+    def test_a_quoted_tilde_is_also_read_as_a_folder_named_tilde(self) -> None:
+        """bash 3.2 and zsh 5.9 keep a quoted leading `~` as a name, so `touch '~'` makes `./~` where it runs, besides
+        the home folder the guards read it as, while an unquoted `~` names only the home folder, judged by each word's
+        own place (follow-up of 2026-12-23; review of the code, 2026-12-28)."""
+        cases = {
+            "touch '~'": ["~", "./~"],
+            'rm -rf "~/a"': ["~/a", "./~/a"],
+            "echo x > '~/b'": ["~/b", "./~/b"],
+            "touch ~": ["~"],
+            "cp '~/a' ~/a": ["~/a"],
+            "cp ~/a '~/a'": ["~/a", "./~/a"],
+        }
+
+        for command, expected in cases.items():
+            with self.subTest(command=command):
+                calls = expand_shell_command(command, WORK_DIRECTORY, NO_CONFIG_DIRECTORY)
+
+                self.assertEqual(calls[0].list_changed_files(), expected)
+
+    def test_a_quoted_tilde_keeps_both_readings_where_a_move_fills_and_text_is_unknown(self) -> None:
+        """The file `mv` fills and a word known only when the line runs count in both places a quoted `~` may name
+        (review of the plan, 2026-12-28)."""
+        move = expand_shell_command("mv a.sh '~/run.sh'", WORK_DIRECTORY, NO_CONFIG_DIRECTORY)[0]
+        touch = expand_shell_command('touch "~/$X"', WORK_DIRECTORY, NO_CONFIG_DIRECTORY)[0]
+
+        self.assertEqual(move.list_filled_files(), ["~/run.sh", "./~/run.sh"])
+        self.assertTrue(all(map(touch.is_dynamic_text, touch.list_changed_files())))
+
 
 class RemoteCopyOperandTest(unittest.TestCase):
     """rsync and scp targets read with each program's options, and placed by the folder guard: a target on another
@@ -2845,6 +2901,27 @@ class UnreadCodeTest(unittest.TestCase):
                 )
 
                 self.assertEqual(found, (is_unread, shows_commit))
+
+    def test_code_a_glob_qualifier_runs_is_marked_apart(self) -> None:
+        """An unquoted `( … )` among the words is syntax bash refuses and zsh parses as a file name pattern, whose
+        qualifiers may run code (`e`, `+`, `$`, or a backquote), so the guard can tell how to pass the parentheses as
+        words instead (follow-up of 2026-12-22)."""
+        cases = {
+            "find . -maxdepth 2 ( -type p -o -type s ) -print": (True, True),
+            "find . -maxdepth 2 '(' -type p -o -type s ')' -print": (False, False),
+            "find . \\( -type p \\) -print": (False, False),
+            'eval "$X"': (True, False),
+        }
+
+        for command, expected in cases.items():
+            with self.subTest(command=command):
+                calls = expand_shell_command(command, str(self.folder), NO_CONFIG_DIRECTORY)
+                found = (
+                    any(call.runs_unread_code for call in calls),
+                    any(call.runs_qualifier_code for call in calls),
+                )
+
+                self.assertEqual(found, expected)
 
     def test_a_text_a_shell_rejects_may_have_run_none_of_its_line(self) -> None:
         """bash and zsh run none of the line a syntax error stops, so a value the text gives there may not hold after
