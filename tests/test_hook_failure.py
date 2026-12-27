@@ -48,6 +48,7 @@ UNREADABLE_INPUTS = (
 # every adopted hook needs an entry, so a new one cannot skip the test.
 JUDGMENT_PARTS = {
     "back-reference-hook.py": "_make_output",
+    "browser-tab-hook.py": "_make_output",
     "bypass-guard-hook.py": "judge",
     "design-page-guard-hook.py": "_make_output",
     "main-session-hook.py": "_make_hook_output",

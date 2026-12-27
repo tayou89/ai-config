@@ -283,6 +283,12 @@
             "command": "python3 \"$HOME/.claude/scripts/pipe-status-hook.py\"",
             "timeout": 10,
             "onFailure": "continue"
+          },
+          {
+            "type": "command",
+            "command": "python3 \"$HOME/.claude/scripts/browser-tab-hook.py\"",
+            "timeout": 10,
+            "onFailure": "continue"
           }
         ]
       },

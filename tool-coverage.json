@@ -717,6 +717,20 @@
       "on_failure": {
         "PostToolUse": "own error: prints it and exits 0; failed run: default"
       }
+    },
+    "browser-tab-hook.py": {
+      "entry": "run_hook",
+      "events": [
+        "PreToolUse"
+      ],
+      "inputs": [
+        "tool_input.command"
+      ],
+      "environment": [],
+      "state": "None.",
+      "on_failure": {
+        "PreToolUse": "own error: exits 1; failed run: continue"
+      }
     }
   },
   "features": [
@@ -1783,6 +1797,39 @@
           "path": "*",
           "status": "missing",
           "reason": "Not in the first group connected to Codex (plan of 2026-12-01); each later check gets its own plan."
+        }
+      ]
+    },
+    {
+      "id": "browser-tabs.refuse",
+      "entry": "browser-tab-hook.py",
+      "action": "block",
+      "summary": "Refuses a direct Orca browser tab create or close, other than its help, and names orca-browser-tabs.py, which records the tabs a session opened.",
+      "restrictions": {
+        "codex": [
+          "codex-review-read-only"
+        ],
+        "agy": [
+          "gemini-review-read-only"
+        ]
+      },
+      "rows": [
+        {
+          "environment": "claude-code",
+          "path": "PreToolUse Bash, Monitor, terminal connector",
+          "status": "applied",
+          "evidence": {
+            "kind": "suite",
+            "tests": [
+              "tests/test_browser_tab_hook.py::BrowserTabHookTest"
+            ]
+          }
+        },
+        {
+          "environment": "codex-macos",
+          "path": "*",
+          "status": "missing",
+          "reason": "Not in the first group connected to Codex (plan of 2026-12-01); each later check gets its own plan, and Codex runs only read-only reviews since the subscription ended (2026-12-11)."
         }
       ]
     },
