@@ -719,6 +719,8 @@ CASES = [
     GuardCase("codex start", "grep -rn CLAUDE_CODE_SESSION_ID scripts", PASS),
     GuardCase("codex start", "echo $CLAUDE_CODE_SESSION_ID", PASS),
     GuardCase("codex start", "setsid codex exec x", DENY),
+    GuardCase("codex start", "$(echo codex) exec x", DENY),
+    GuardCase("codex start", "ssh host '$(echo codex) exec x'", DENY),
     GuardCase("codex start", "flock /tmp/l codex exec x", DENY),
     GuardCase("codex start", "taskset 1 codex exec x", DENY),
     GuardCase("codex start", "systemd-run --user codex exec x", DENY),
@@ -1018,7 +1020,7 @@ CASES = [
     GuardCase("github write", 'gh pr close 5 -c "$(env)"', ASK, "github"),
     GuardCase("github write", "sudo -u other gh pr ready 5", ASK, "github"),
     GuardCase("github write", "GH_EDITOR=vim gh pr comment 5 -e", ASK, "github"),
-    GuardCase("github write", 'gh pr create -t t --body "$(cat f)"', PASS, "github"),
+    GuardCase("github write", 'gh pr create -t t --body "$(cat f)"', ASK, "github"),
     GuardCase("github write", "gh pr ready 5", ASK, "forked"),
     GuardCase("github write", "gh pr ready 5 -R someone/else", ASK, "github"),
     GuardCase("github help", "gh pr ready 5 -R someone/else --help", PASS, "github"),
@@ -1730,6 +1732,10 @@ class ShellGuardHookTest(unittest.TestCase):
             (f"{RERUN_LINE} -R o/r", PASS),
             (f"{RERUN_LINE} -R someone/else", ASK),
             (f"gh run cancel {RERUN_ID}", ASK),
+            (f"cd '{world.original}' && {RERUN_LINE} --failed -R o/r", PASS),
+            (f"cd {world.original} && {RERUN_LINE}", PASS),
+            (f"cd {world.original}; {RERUN_LINE}", ASK),
+            (f"cd {world.original} && {RERUN_LINE} -R someone/else", ASK),
         ]:
             with self.subTest(command=command):
                 case = GuardCase("github write", command, expected, RERUN_LOCATION)
@@ -5365,6 +5371,26 @@ class GhCommandClassesTest(unittest.TestCase):
             with self.subTest(command=command):
                 self.assertEqual(self.judge(command), PASS)
 
+    def test_programs_that_may_start_gh_where_no_check_reads_it_ask(self) -> None:
+        """gh started by a program the guard does not read, or named only when the line runs, asks; gh named only as
+        text passes (follow-up of 2026-12-22)."""
+        for command in gh_command_classes.GH_HANDED_LINES_THAT_ASK:
+            with self.subTest(command=command):
+                self.assertEqual(self.judge(command), ASK)
+        for command in gh_command_classes.GH_NAMING_LINES_THAT_PASS:
+            with self.subTest(command=command):
+                self.assertEqual(self.judge(command), PASS)
+
+    def test_short_forms_and_group_names_answer_as_the_shared_table_sets(self) -> None:
+        """An alias or an unknown search asks in both guards; a group name alone passes where a command of it passes
+        (follow-up of 2026-12-27)."""
+        for command in [*gh_command_classes.GH_SHORT_FORMS_THAT_ASK]:
+            with self.subTest(command=command):
+                self.assertEqual(self.judge(command), ASK)
+        for command in [*gh_command_classes.GH_GROUPS_PASSING_BOTH, *gh_command_classes.GH_GROUPS_PASSING_SHELL_ONLY]:
+            with self.subTest(command=command):
+                self.assertEqual(self.judge(command), PASS)
+
     def test_a_literal_comment_passes_after_cd_only_into_an_own_checkout_written_from_the_root(self) -> None:
         """The two comments that asked after #196 pass in the user's own checkout; a `cd` the parser does not read as
         the shell does, or into a missing folder or another owner's checkout, asks (review of the code, 2026-12-23)."""
@@ -5408,7 +5434,10 @@ class GhCommandClassesTest(unittest.TestCase):
             ("gh pr update-branch 5 --rebase -R someone/else", f"{hard} · {tests.OUTSIDE.value}"),
             ('gh pr close 5 -c "$(env)"', tests.UNJUDGED.value),
             ("gh pr comment 5 --delete-last --yes -b \"$(cat <<'EOF'\nfix\nEOF\n)\"", hard),
-            ("./cat; gh pr comment 5 -b \"$(cat <<'EOF'\nfix\nEOF\n)\"", tests.UNJUDGED.value),
+            (
+                "./cat; gh pr comment 5 -b \"$(cat <<'EOF'\nfix\nEOF\n)\"",
+                f"{tests.UNJUDGED.value} · {tests.OUTSIDE.value}",
+            ),
         ]
 
         for command, names in cases:

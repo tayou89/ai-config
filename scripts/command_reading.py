@@ -11,7 +11,7 @@ import os
 import re
 import shutil
 import stat
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -19,6 +19,8 @@ from orca_calls import ORCA_ROUTING_VARIABLES, is_orca_call, is_routing_assigned
 from remote_hosts import SSH_PROGRAM
 from shell_command import (
     ANY_SHELL_BUILTIN_NAMES,
+    DESTINATION_WRITERS,
+    EVERY_OPERAND_WRITERS,
     GH_ACCOUNT_VARIABLES,
     GH_EXECUTABLES,
     GH_HOST_VARIABLE,
@@ -86,6 +88,7 @@ _SAFE_GIT_CONFIG_PREFIXES = ("core.quotepath", "color.")
 _GIT_CONFIG_OPTION = "-c"
 _GIT_LOCATION_VARIABLES = frozenset({"GIT_DIR", "GIT_WORK_TREE", "GIT_INDEX_FILE", "GIT_COMMON_DIR"})
 _GIT_CONFIG_VARIABLE_PREFIX = "GIT_CONFIG"
+_GIT_CONFIG_VALUE_PREFIX = "GIT_CONFIG_VALUE_"
 _PROGRAM_RUNNING_VARIABLES = frozenset(
     {
         "BROWSER",
@@ -364,6 +367,38 @@ _GIT_SUBMODULE_READINGS = frozenset({_GIT_SUBMODULE_DEFAULT_ACTION, "summary"})
 _GIT_FOLDER_NAME = ".git"
 _REPOSITORY_SETTING = re.compile(r"(?:remote|url|include|includeif)(?:\..+)?", re.IGNORECASE)
 _UNPLACED_WRITERS = frozenset({"tar", "bsdtar", "gtar", "unzip", "ditto", "cpio", "pax", "7z", "7za", "7zz"})
+_LISTED_WRITERS = EVERY_OPERAND_WRITERS | DESTINATION_WRITERS
+_GIT_PATCH_APPLIERS = frozenset({_APPLY_SUBCOMMAND, "am"})
+# Shell commands that run no other code and write no file, which `is_reading_call` does not list; the others, such as
+# `jobs -x`, `let`, `set -x`, `trap`, and `fc`, may run code (review of the code, 2026-12-27).
+_SILENT_SHELL_BUILTINS = frozenset(
+    {
+        ":",
+        "alias",
+        "bg",
+        "dirs",
+        "disown",
+        "exit",
+        "fg",
+        "hash",
+        "kill",
+        "return",
+        "setopt",
+        "shift",
+        "shopt",
+        "times",
+        "type",
+        "ulimit",
+        "umask",
+        "unalias",
+        "unsetopt",
+        "wait",
+        "whence",
+        "where",
+    },
+)
+# `env` with no word only prints the environment, as in `-c "$(env)"`.
+_ENVIRONMENT_PRINTER = "env"
 _FOLDER_MERGING_PROGRAM = "ditto"
 _TAR_PROGRAM = "tar"
 _PROGRAM_SEARCH_VARIABLE = "PATH"
@@ -475,6 +510,41 @@ _REFERENCE_LETTER = "n"
 _COMMAND_SEPARATORS = re.compile(r"[;&|()\n]+")
 _CODE_STRING_PATTERN = re.compile(r"""(['"])([^'"\n]{1,4096})\1""")
 _MAX_CODEX_READING_DEPTH = 8
+# Programs that run the command their words or a text they get name, whose commands the parser does not read as calls
+# of their own: as another user, in a container, a terminal session, a new session or under a lock, for each input
+# item, at a later time, or through AppleScript (their manual pages, read 2026-12-27).
+_GH_STARTERS = frozenset(
+    {
+        "at",
+        "awk",
+        "batch",
+        "caffeinate",
+        "chroot",
+        "docker",
+        "expect",
+        "flock",
+        "gawk",
+        "ionice",
+        "launchctl",
+        "mawk",
+        "nawk",
+        "nice",
+        "osascript",
+        "parallel",
+        "podman",
+        "runuser",
+        "sandbox-exec",
+        "screen",
+        "script",
+        "setsid",
+        "stdbuf",
+        "su",
+        "tmux",
+        "unbuffer",
+    },
+)
+# Starters that read the commands they run from their input (at(1)).
+_INPUT_COMMAND_READERS = frozenset({"at", "batch"})
 _ASSIGNMENT_OPERATORS = frozenset({"=", "+=", ":="})
 _OPENING_BRACKETS = "[({"
 _ASSIGNMENT_WORD = re.compile(r"[A-Za-z_][A-Za-z0-9_]*\+?=")
@@ -737,9 +807,12 @@ def is_git_clean_dry_run(arguments: Sequence[str]) -> bool:
 
 def _is_apply_summary(arguments: Sequence[str]) -> bool:
     """`--stat`, `--numstat`, `--summary`, and `--check` turn applying off unless `--apply` turns it back on, and
-    `--build-fake-ancestor` writes an index file (git apply documentation, Git 2.54)."""
-    return any(argument in _APPLY_SUMMARY_OPTIONS for argument in arguments) and not any(
-        argument.startswith(_APPLY_WRITING_OPTIONS) for argument in arguments
+    `--build-fake-ancestor` writes an index file (git apply documentation, Git 2.54); after `--` every word is a patch
+    file, as `git apply -- --check` names one (review of the code, 2026-12-27)."""
+    options = list(arguments[: arguments.index(OPTION_END)] if OPTION_END in arguments else arguments)
+
+    return any(option in _APPLY_SUMMARY_OPTIONS for option in options) and not any(
+        option.startswith(_APPLY_WRITING_OPTIONS) for option in options
     )
 
 
@@ -829,8 +902,75 @@ def hands_codex_over(call: CommandCall, line: Sequence[CommandCall]) -> bool:
     as a word, an option's value, or the first word of a command in a text it may hand a shell, as `setsid codex`,
     `npm exec --call='codex exec'`, and `tmux new 'codex exec'` do; the guard cannot list every program that runs
     another (review of the code, 2026-12-06). `line` holds every call of the line, which a copy that keeps Codex's
-    name needs, since another call there may make the place it writes a link (review of the code, 2026-12-21)."""
-    return _hands_codex_over(call, 0, line)
+    name needs, since another call there may make the place it writes a link (review of the code, 2026-12-21). A
+    program named only when the line runs counts as Codex when another call of the line gives Codex's name, as
+    `$(echo codex) exec x` does (follow-up of 2026-12-17)."""
+    return _hands_over(call, 0, line, _CODEX_START) or _may_be_named_by_line(call, line, _CODEX_START)
+
+
+def may_hand_gh_over(call: CommandCall, line: Sequence[CommandCall]) -> bool:
+    """Whether a call that is not gh itself may start gh where no gh check reads it, read as `hands_codex_over` reads
+    Codex's start but only where a program is known to run what it gets (follow-up of 2026-12-22): a program of
+    `_GH_STARTERS` given gh's name as a word or in a command text, as `script -q /dev/null gh …`, `runuser -u other
+    -- gh …`, `docker exec c gh …`, and `tmux new 'gh …'` do, on this computer or one ssh reaches; the code an
+    interpreter runs, as `python3 -c 'os.system("gh …")'` and `subprocess.run(["gh", …])`; a variable that makes a
+    program run another set to a gh command; and a program named only when the line runs where another call gives
+    gh's name, as `"$(which gh)" …` and `read x <<< gh; $x …` do, each read whatever else the call does. Any other
+    program's words are left to the gh checks, since a word `gh` or a note naming a gh command is common there
+    (30-day replay, 2026-12-27). gh itself counts only for a command a variable makes it run, as
+    `GH_BROWSER='gh repo delete x --yes' gh pr view 5 --web` gives; ssh and package runners hand their commands on as
+    calls of their own (`command_calls.hands_gh_over`)."""
+    program = read_program(call).casefold()
+    commands = [value for name, value in call.assignments if _is_program_running_variable(name)]
+    code_strings = [text.casefold() for text in list_code_strings(call)]
+    runs_code = any(_is_gh_word(text) for text in code_strings) or any(
+        _names_program(text, 0, _GH_START) for text in code_strings if _may_hold_command(text)
+    )
+    runs_bound = _binds_program_running_variable(call) and any(
+        _names_program(text, 0, _GH_START) for text in _list_bound_command_texts(call)
+    )
+    runs_started = program in _GH_STARTERS and (
+        _hands_over(call, 0, line, _GH_START)
+        or (program in _INPUT_COMMAND_READERS and any(_names_program(text, 0, _GH_START) for text in call.stdin_texts))
+    )
+
+    if _is_gh_program_call(call):
+        return any(_names_program(value, 0, _GH_START) for value in commands)
+    else:
+        return runs_code or runs_bound or runs_started or _may_be_named_by_line(call, line, _GH_START)
+
+
+def _list_bound_command_texts(call: CommandCall) -> list[str]:
+    """The texts a call may bind to a variable that makes a program run another: the values of such variables set on it
+    or by `export NAME=value`, and any word or input holding a command text, which `printf -v` or `read` may bind;
+    other assignments' values, such as `GH_CONFIG_DIR=…/gh` or Git's `GIT_CONFIG_GLOBAL` file, name no command (30-day
+    replay, 2026-12-27), while a `GIT_CONFIG_VALUE_<n>` may set `core.editor` (review of the code, 2026-12-27)."""
+    assigned = [value for name, value in call.assignments if _binds_command_text(name)]
+    exports = [word.partition(VALUE_SEPARATOR) for word in call.argv[1:] if _ASSIGNMENT_WORD.match(word)]
+    exported = [value for name, _, value in exports if _binds_command_text(name.rstrip(_APPEND_MARK))]
+    texts = [word for word in call.argv[1:] if not _ASSIGNMENT_WORD.match(word) and _may_hold_command(word)]
+
+    return [*assigned, *exported, *texts, *call.stdin_texts]
+
+
+def _binds_command_text(name: str) -> bool:
+    return name in _PROGRAM_RUNNING_VARIABLES or name.startswith(_GIT_CONFIG_VALUE_PREFIX)
+
+
+def _may_be_named_by_line(call: CommandCall, line: Sequence[CommandCall], program: _StartedProgram) -> bool:
+    """Whether a program named only when the line runs may be the given one: another call of the line has its name as
+    a word or in its input, which a command substitution may print or `read` may bind (`echo codex`, `which gh`,
+    `read x <<< gh`)."""
+    names = any(
+        other is not call
+        and (
+            any(map(program.is_word, other.argv[1:]))
+            or any(program.is_word(word) for text in other.stdin_texts for word in text.split())
+        )
+        for other in line
+    )
+
+    return call.dynamic_name and names
 
 
 def is_variable_change(call: CommandCall, name: str) -> bool:
@@ -924,10 +1064,10 @@ def _is_codex_program(word: str) -> bool:
     )
 
 
-def _hands_codex_over(call: CommandCall, depth: int, line: Sequence[CommandCall] | None) -> bool:
-    """Whether a call hands Codex's name to a program that may run it. At the top level every word naming Codex is
-    read again, since a program the guard does not know may hand any of them to a shell (`mywrapper 'a;codex'`); in a
-    text read again, a word that was not quoted there is a word of that text, as the prose a message, a commit message,
+def _hands_over(call: CommandCall, depth: int, line: Sequence[CommandCall] | None, program: _StartedProgram) -> bool:
+    """Whether a call hands a program's name to a program that may run it, written for Codex, the first program read so.
+    At the top level every word naming the program is read again, since a program the guard does not know may hand
+    any of them to a shell (`mywrapper 'a;codex'`); in a text read again, a word that was not quoted there is a word of that text, as the prose a message, a commit message,
     or a pull request holds is (`Fix: stop Codex misreads`), so only a word that may hold a command text is (2026-12-17,
     after such texts were refused). The strings in the code an interpreter gets are read apart from the shell's
     grammar, which takes Python's `1 << 2` for a here-document and JavaScript's `#field` for a comment and so hid the
@@ -939,15 +1079,14 @@ def _hands_codex_over(call: CommandCall, depth: int, line: Sequence[CommandCall]
     line_runs_program = read_program(call) in _VARIABLE_READING_PROGRAMS and any(
         map(_is_program_running_variable, call.line_variables)
     )
-    is_other = (bool(call.argv) and not _is_codex_call(call)) or binds_runner
+    is_other = (bool(call.argv) and not program.is_call(call)) or binds_runner
     words = _list_top_words(call) if depth == 0 else [word for word in call.argv[1:] if _may_hold_command(word)]
     bound_texts = call.stdin_texts if binds_runner else []
     code_texts = [text.casefold() for text in [*list_code_strings(call), *bound_texts] if _may_hold_command(text)]
-    is_passed = not binds_runner and not line_runs_program and (
-        is_reading_call(call) or _keeps_codex_name_unrun(call, line)
-    )
+    keeps_name = program is _CODEX_START and _keeps_codex_name_unrun(call, line)
+    is_passed = not binds_runner and not line_runs_program and (is_reading_call(call) or keeps_name)
 
-    return is_other and not is_passed and any(_names_codex(word, depth) for word in [*words, *code_texts])
+    return is_other and not is_passed and any(_names_program(word, depth, program) for word in [*words, *code_texts])
 
 
 def _keeps_codex_name_unrun(call: CommandCall, line: Sequence[CommandCall] | None) -> bool:
@@ -1158,62 +1297,66 @@ def _list_local_words(call: CommandCall) -> list[str]:
     return call.argv[1 : len(call.argv) - len(remote)]
 
 
-def _names_codex(word: str, depth: int) -> bool:
-    """Whether a word, or an option's value, may start Codex as a command text a program hands a shell: read by the
-    shell's grammar, it runs Codex or hands Codex's name to another program, so a quoted pattern such as
+def _names_program(word: str, depth: int, program: _StartedProgram) -> bool:
+    """Whether a word, or an option's value, may start the program as a command text a program hands a shell: read by
+    the shell's grammar, it runs the program or hands its name to another program, so a quoted pattern such as
     `grep -vE '^(claude|codex)$'` starts nothing (2026-12-17, after a listing over ssh was refused for it) while
     `"$(codex exec x)"` does."""
     value = word.partition(VALUE_SEPARATOR)[2] if word.startswith(OPTION_PREFIX) else word
 
-    return _CODEX_PROGRAM in value.casefold() and _runs_codex(value, depth + 1)
+    return program.is_named(value) and _runs_program(value, depth + 1, program)
 
 
-def _runs_codex(text: str, depth: int) -> bool:
-    """Whether a command text starts Codex. A text read again more than `_MAX_CODEX_READING_DEPTH` times, as one a
-    line's `printf -v` builds from itself can be, counts as starting Codex when it names it, so the reading always
+def _runs_program(text: str, depth: int, program: _StartedProgram) -> bool:
+    """Whether a command text starts the program. A text read again more than `_MAX_CODEX_READING_DEPTH` times, as
+    one a line's `printf -v` builds from itself can be, counts as starting it when it names it, so the reading always
     ends and lets no deeper text through (review of the code, 2026-12-17)."""
     if depth > _MAX_CODEX_READING_DEPTH:
-        return _CODEX_PROGRAM in text.casefold()
+        return program.is_named(text)
     else:
-        return _reads_codex_start(text, depth)
+        return _reads_program_start(text, depth, program)
 
 
-def _reads_codex_start(text: str, depth: int) -> bool:
+def _reads_program_start(text: str, depth: int, program: _StartedProgram) -> bool:
     """A text past the parser's limits is split at the shell's separators instead. The values a text gives an array,
-    as `cmd=("codex exec x")` in Python reads to the shell, are read again as `_starts_codex_call` reads a value an
+    as `cmd=("codex exec x")` in Python reads to the shell, are read again as `_starts_program_call` reads a value an
     assignment gives (review of the code, 2026-12-17)."""
     try:
         calls = expand_bare_command(text)
     except ExpansionLimitError:
-        return any(map(_starts_with_codex, _COMMAND_SEPARATORS.split(text)))
+        return any(program.starts(part) for part in _COMMAND_SEPARATORS.split(text))
     else:
-        values = [value for value in list_array_value_texts(text) if _CODEX_PROGRAM in value.casefold()]
+        values = [value for value in list_array_value_texts(text) if program.is_named(value)]
 
-        return any(_starts_codex_call(call, depth) for call in calls) or _runs_command_value(values, depth)
+        return any(_starts_program_call(call, depth, program) for call in calls) or _runs_command_value(
+            values, depth, program
+        )
 
 
-def _starts_codex_call(call: CommandCall, depth: int) -> bool:
-    """Whether a call read from a command text starts Codex. A program word holding a blank came from quotes, as the
-    command text another language hands a shell does (`os.system("codex exec x")` in `python3 -c`), and so did a
-    value naming Codex that an assignment gives with a blank, as `cmd="cd /tmp && codex exec x"` before
+def _starts_program_call(call: CommandCall, depth: int, program: _StartedProgram) -> bool:
+    """Whether a call read from a command text starts the program. A program word holding a blank came from quotes, as
+    the command text another language hands a shell does (`os.system("codex exec x")` in `python3 -c`), and so did a
+    value naming it that an assignment gives with a blank, as `cmd="cd /tmp && codex exec x"` before
     `os.system(cmd)` does, also written `cmd = "..."` or `cmd = ["..."]` as other languages assign, so each is read
     again as one, its opening brackets left out (review of plan v1 and of the code, 2026-12-17). The program's name
     counts as written, as before 2026-12-17, so a text that starts with the capitalized name, as a message's subject
     may, starts nothing (2026-12-17, after such a message was refused)."""
-    program = call.argv[0] if call.argv else ""
+    word = call.argv[0] if call.argv else ""
     given = call.argv[2:] if call.argv[1:2] and call.argv[1] in _ASSIGNMENT_OPERATORS else []
     assigned = [value for _, value in call.assignments]
-    values = [value for value in [*assigned, *given] if _CODEX_PROGRAM in value.casefold()]
+    values = [value for value in [*assigned, *given] if program.is_named(value)]
 
     return (
-        _is_codex_program(program)
-        or _runs_command_value([program, *values], depth)
-        or _hands_codex_over(call, depth, None)
+        program.is_word(word)
+        or _runs_command_value([word, *values], depth, program)
+        or _hands_over(call, depth, None, program)
     )
 
 
-def _runs_command_value(words: list[str], depth: int) -> bool:
-    return any(_runs_codex(word.lstrip(_OPENING_BRACKETS), depth + 1) for word in words if _may_hold_command(word))
+def _runs_command_value(words: list[str], depth: int, program: _StartedProgram) -> bool:
+    return any(
+        _runs_program(word.lstrip(_OPENING_BRACKETS), depth + 1, program) for word in words if _may_hold_command(word)
+    )
 
 
 def _may_hold_command(word: str) -> bool:
@@ -1223,11 +1366,41 @@ def _may_hold_command(word: str) -> bool:
     return any(map(str.isspace, word)) or _COMMAND_SEPARATORS.search(word) is not None
 
 
-def _starts_with_codex(command: str) -> bool:
+def _starts_with_program(command: str, is_word: Callable[[str], bool]) -> bool:
     words = [word.strip(QUOTES) for word in command.split()]
     first = next((word for word in words if not _ASSIGNMENT_WORD.match(word)), "")
 
-    return _is_codex_program(first)
+    return is_word(first)
+
+
+def _is_gh_word(word: str) -> bool:
+    """A word that runs gh when a shell reads it as a program: gh by its bare name or a path to it."""
+    return os.path.basename(word) in GH_EXECUTABLES
+
+
+def _is_gh_program_call(call: CommandCall) -> bool:
+    return bool(call.argv) and read_program(call).casefold() in GH_EXECUTABLES
+
+
+@dataclass(frozen=True)
+class _StartedProgram:
+    """A program whose start the guards look for in the words and texts other programs get: `name_pattern` finds its
+    name in a lower-case text, `is_call` tells a call that runs it, and `is_word` a word that names it as a program."""
+
+    name_pattern: re.Pattern[str]
+    is_call: Callable[[CommandCall], bool]
+    is_word: Callable[[str], bool]
+
+    def is_named(self, text: str) -> bool:
+        return self.name_pattern.search(text.casefold()) is not None
+
+    def starts(self, command: str) -> bool:
+        return _starts_with_program(command, self.is_word)
+
+
+_CODEX_START = _StartedProgram(re.compile(re.escape(_CODEX_PROGRAM)), _is_codex_call, _is_codex_program)
+# gh's name as a word of its own, so a word such as `github` is not read again (follow-up of 2026-12-22).
+_GH_START = _StartedProgram(re.compile(r"(?<![a-z0-9_.-])gh(?![a-z0-9_-])"), _is_gh_program_call, _is_gh_word)
 
 
 def _binds_unknown_reference(call: CommandCall, program: str) -> bool:
@@ -1575,6 +1748,32 @@ def moves_gh_repository(calls: Sequence[CommandCall]) -> bool:
     )
 
 
+def _may_write_unlisted(call: CommandCall) -> bool:
+    """Whether a call may write files the parser does not list: any program but a known reader, a file command whose
+    writes the parser lists, Git and gh, whose changes to repositories `_changes_repositories` reads, and the shell's
+    commands that run nothing; `git apply` and `git am` write files a patch names, unless only checking it. A program
+    counts by its name only as installed, since `./install` is a local script, and a call whose words are known only
+    when it runs, as `xargs cp` gets them, may write anywhere (review of the code, 2026-12-27)."""
+    written = call.argv[0] if call.argv else ""
+    program = _read_program_name(written).casefold()
+    git_command = parse_git_command(call.argv, call.cwd) if program else None
+    is_git_patch = (
+        git_command is not None
+        and git_command.subcommand in _GIT_PATCH_APPLIERS
+        and not (git_command.subcommand == _APPLY_SUBCOMMAND and _is_apply_summary(git_command.arguments))
+    )
+    hides_targets = call.dynamic_name or call.unknown_arguments or bool(call.uncounted_words)
+    is_listed = not hides_targets and (
+        program in _LISTED_WRITERS
+        or program in GH_EXECUTABLES
+        or (git_command is not None and not is_git_patch)
+        or written in _SILENT_SHELL_BUILTINS
+        or call.argv == [_ENVIRONMENT_PRINTER]
+    )
+
+    return bool(call.argv) and not is_listed and not is_reading_call(call)
+
+
 def _changes_repositories(call: CommandCall) -> bool:
     git_command = parse_git_command(call.argv, call.cwd)
     remote_words = git_command.arguments if git_command is not None else []
@@ -1609,9 +1808,10 @@ def _changes_repository_settings(arguments: list[str]) -> bool:
 
 def _may_fill_folders(call: CommandCall, folders: list[str | None]) -> bool:
     """Programs that may write where the parser lists no place, such as an archive's members, count in any use, since
-    their places are unknown, and so does code the guard cannot read. Writers the parser does not list at all, as
-    `curl -o` or `git apply`, are outside this check (checklist review, 2026-12-22)."""
-    if read_program(call).casefold() in _UNPLACED_WRITERS or call.runs_unread_code:
+    their places are unknown, and so does code the guard cannot read (checklist review, 2026-12-22), and every
+    program whose writes the parser does not list, as `curl -o`, `git apply`, `npm install`, `make`, or a script
+    do (follow-up of 2026-12-22, after `curl -o .git/config … && gh pr ready 5` passed the shell guard)."""
+    if read_program(call).casefold() in _UNPLACED_WRITERS or call.runs_unread_code or _may_write_unlisted(call):
         return True
     else:
         places = [
