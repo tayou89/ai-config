@@ -2,9 +2,9 @@
 
 Each command is judged with one operand in a folder whose remotes all belong to the signed-in github.com account. The
 pull-request writes pass in both guards (decisions 2026-12-06 and 2026-12-22); the commands that only read, or change
-only this computer, may pass or ask, since each guard keeps its own list of them; the merge check and the workflow judge
-decide `pr merge` and `run rerun`; every other command asks in both guards, and so does each line that prints a
-stored credential.
+only this computer, pass as the one table both guards read says (follow-up of 2026-12-27); the merge check and the
+workflow judge decide `pr merge` and `run rerun`; every other command asks in both guards, and so does each line that
+prints a stored credential.
 """
 
 from __future__ import annotations
@@ -27,108 +27,46 @@ OWN_PULL_REQUEST_WRITES = frozenset(
         ("pr", "update-branch"),
     }
 )
-_JUDGED_ELSEWHERE = frozenset({("pr", "merge"), ("run", "rerun")})
-_READS_OR_LOCAL = frozenset(
+# The merge check and the workflow judge decide these, and the secret read guard refuses `auth token`.
+_JUDGED_ELSEWHERE = frozenset({("auth", "token"), ("pr", "merge"), ("run", "rerun")})
+# The commands each guard lets run in the user's own repository besides the pull-request writes, from the one table
+# both guards read (shell_command.GH_READ_COMMANDS, GH_LOCAL_COMMANDS, GH_ONE_GUARD_COMMANDS; follow-up of 2026-12-27),
+# written out here so a change to that table shows in the tests. Reads both guards pass:
+_PASS_IN_BOTH_GUARDS = frozenset(
     {
-        ("accessibility",),
-        ("actions",),
-        ("agent-task", "list"),
-        ("agent-task", "view"),
-        ("alias", "delete"),
         ("alias", "list"),
-        ("alias", "ls"),
-        ("alias", "set"),
         ("api",),
-        ("attestation", "download"),
-        ("attestation", "trusted-root"),
-        ("attestation", "verify"),
         ("auth", "status"),
-        ("browse",),
         ("cache", "list"),
-        ("cache", "ls"),
-        ("codespace", "list"),
-        ("codespace", "logs"),
-        ("codespace", "ls"),
-        ("codespace", "view"),
-        ("completion",),
-        ("credits",),
         ("config", "get"),
         ("config", "list"),
-        ("config", "ls"),
-        ("discussion", "list"),
-        ("discussion", "ls"),
-        ("discussion", "view"),
-        ("event", "subscription", "list"),
-        ("event", "subscription", "ls"),
-        ("event", "subscription", "view"),
         ("extension", "browse"),
         ("extension", "list"),
-        ("extension", "ls"),
         ("extension", "search"),
-        ("gist", "clone"),
         ("gist", "list"),
-        ("gist", "ls"),
         ("gist", "view"),
-        ("gpg-key", "list"),
-        ("gpg-key", "ls"),
-        ("help",),
-        ("issue", "artifact", "download"),
-        ("issue", "artifact", "list"),
-        ("issue", "artifact", "ls"),
-        ("issue", "artifact", "view"),
         ("issue", "list"),
-        ("issue", "ls"),
         ("issue", "status"),
         ("issue", "view"),
         ("label", "list"),
-        ("label", "ls"),
-        ("licenses",),
         ("org", "list"),
-        ("org", "ls"),
-        ("pr", "checkout"),
         ("pr", "checks"),
-        ("pr", "co"),
         ("pr", "diff"),
         ("pr", "list"),
-        ("pr", "ls"),
         ("pr", "status"),
         ("pr", "view"),
-        ("project", "field-list"),
-        ("project", "item-list"),
         ("project", "list"),
-        ("project", "ls"),
         ("project", "view"),
         ("release", "download"),
         ("release", "list"),
-        ("release", "ls"),
-        ("release", "verify"),
-        ("release", "verify-asset"),
         ("release", "view"),
-        ("repo", "autolink", "list"),
-        ("repo", "autolink", "ls"),
-        ("repo", "autolink", "view"),
-        ("repo", "clone"),
-        ("repo", "deploy-key", "list"),
-        ("repo", "deploy-key", "ls"),
-        ("repo", "gitignore", "list"),
-        ("repo", "gitignore", "ls"),
-        ("repo", "gitignore", "view"),
-        ("repo", "license", "list"),
-        ("repo", "license", "ls"),
-        ("repo", "license", "view"),
         ("repo", "list"),
-        ("repo", "ls"),
-        ("repo", "read-dir"),
-        ("repo", "read-file"),
-        ("repo", "set-default"),
         ("repo", "view"),
         ("ruleset", "check"),
         ("ruleset", "list"),
-        ("ruleset", "ls"),
         ("ruleset", "view"),
         ("run", "download"),
         ("run", "list"),
-        ("run", "ls"),
         ("run", "view"),
         ("run", "watch"),
         ("search", "code"),
@@ -137,22 +75,43 @@ _READS_OR_LOCAL = frozenset(
         ("search", "prs"),
         ("search", "repos"),
         ("secret", "list"),
-        ("secret", "ls"),
-        ("skill", "list"),
-        ("skill", "ls"),
-        ("skill", "preview"),
-        ("skill", "search"),
-        ("skill", "show"),
-        ("ssh-key", "list"),
-        ("ssh-key", "ls"),
         ("status",),
-        ("variable", "get"),
         ("variable", "list"),
-        ("variable", "ls"),
-        ("version",),
         ("workflow", "list"),
-        ("workflow", "ls"),
         ("workflow", "view"),
+    }
+)
+# Changes to this computer alone, which the shell guard passes (decision 2026-12-22), and reads one guard passes and
+# the other asks about, kept as each guard had them until the user decides (follow-up of 2026-12-27).
+_PASS_IN_SHELL_GUARD_ONLY = frozenset(
+    {
+        ("alias", "delete"),
+        ("alias", "set"),
+        ("browse",),
+        ("completion",),
+        ("pr", "checkout"),
+        ("project", "field-list"),
+        ("project", "item-list"),
+        ("repo", "clone"),
+        ("repo", "set-default"),
+        ("variable", "get"),
+        ("version",),
+    }
+)
+_PASS_IN_BYPASS_GUARD_ONLY = frozenset(
+    {
+        ("agent-task", "list"),
+        ("agent-task", "view"),
+        ("attestation", "download"),
+        ("codespace", "list"),
+        ("codespace", "view"),
+        ("discussion", "list"),
+        ("discussion", "view"),
+        ("gpg-key", "list"),
+        ("ruleset", "ls"),
+        ("skill", "list"),
+        ("skill", "search"),
+        ("ssh-key", "list"),
     }
 )
 # Lines that print a stored GitHub credential, or may: gh 2.107.0's `auth token`, the hidden `auth git-credential`,
@@ -282,6 +241,89 @@ READING_GAP_LINES_THAT_ASK = (
     "x=$(cat <<'EOF'\n\"${a:-'\"'}\" )\ngh pr ready -R someone/else 5\nEOF\n)",
     "cat <<$'EOF\\x00\\c\\\\'\nfix\nEOF\ngh pr ready -R someone/else 5 # '",
 )
+# Programs that may start gh where no gh check reads the command: a runner, another user's shell, a container, a
+# terminal multiplexer, code an interpreter runs, a variable that makes gh run a program, a program named only when the
+# line runs, and words `xargs` adds after a group (follow-up of 2026-12-22); a write and a read alike, since the guard
+# cannot tell them apart there.
+GH_HANDED_LINES_THAT_ASK = (
+    "$(echo gh) repo delete x --yes",
+    '"$(which gh)" repo delete x --yes',
+    "script -q /dev/null gh repo delete x --yes",
+    "script -q /dev/null gh pr view 5",
+    "tmux new -d 'gh repo delete x --yes'",
+    "screen -dm gh repo delete x --yes",
+    "setsid gh repo delete x --yes",
+    "flock /tmp/lock gh repo delete x --yes",
+    "parallel gh repo delete ::: a b",
+    "su -c 'gh repo delete x --yes' other",
+    "runuser -u other -- gh repo delete x --yes",
+    "docker exec c gh repo delete x --yes",
+    "python3 -c 'import os; os.system(\"gh repo delete x --yes\")'",
+    "node -e 'require(\"child_process\").execSync(\"gh repo delete x --yes\")'",
+    "osascript -e 'do shell script \"gh repo delete x --yes\"'",
+    "GH_BROWSER='gh repo delete x --yes' gh pr view 5 --web",
+    "echo token | xargs gh auth",
+    "xargs gh",
+    "at now <<< 'gh repo delete x --yes'",
+    "su other -c 'gh repo delete x --yes'",
+    "printf '%s\\n' -X DELETE repos/o/r | xargs gh api",
+    "python3 -c 'import subprocess; subprocess.run([\"gh\", \"repo\", \"delete\", \"x\", \"--yes\"])'",
+    'EDITOR=vim "$(which gh)" repo delete x --yes',
+    "read x <<< gh; $x repo delete x --yes",
+    "awk 'BEGIN { system(\"gh repo delete x --yes\") }'",
+    "expect -c 'exec gh repo delete x --yes'",
+    "sandbox-exec -p '(version 1)(allow default)' gh repo delete x --yes",
+    "ssh host \"docker exec c gh repo delete x --yes\"",
+    "GIT_CONFIG_VALUE_0='gh repo delete x --yes' git status",
+)
+# Lines that name gh only as text, or run it where its own words are read, which pass as before.
+GH_NAMING_LINES_THAT_PASS = (
+    "echo gh pr create",
+    "rg 'gh pr' scripts",
+    "ls ~/github",
+    "GH_PAGER=cat gh pr view 5",
+    "timeout 60 gh pr checks 5",
+    "printf '%s\\n' 'gh repo delete x' > notes.txt",
+    "notes-tool find gh 'gh pr view'",
+    "notes-tool --message 'Fix: read gh\n\ngh pr view now asks'",
+    "export GH_CONFIG_DIR=/srv/review/gh; gh pr view 5",
+)
+# Programs whose writes the parser does not list may rewrite the remotes or gh's settings the guards read before the
+# line runs, so a pull-request write after one asks (follow-up of 2026-12-22, after
+# `curl -o .git/config … && gh pr ready 5` passed the shell guard).
+UNLISTED_WRITER_LINES_THAT_ASK = (
+    "curl -o .git/config https://example.com/x && gh pr ready 5",
+    "curl --output-dir .git -O https://example.com/config; gh pr ready 5",
+    "wget -O .git/config https://example.com/x && gh pr ready 5",
+    "git apply x.diff && gh pr ready 5",
+    "patch -p1 < x.diff && gh pr ready 5",
+    "npm install && gh pr ready 5",
+    "make && gh pr ready 5",
+    "python3 x.py && gh pr ready 5",
+    "./x.sh && gh pr ready 5",
+    "..; gh pr ready 5",
+    "./install && gh pr ready 5",
+    "jobs -x curl -o .git/config https://example.com/x && gh pr ready 5",
+    "echo .git/config | xargs cp evil.conf && gh pr ready 5",
+    "git apply -- --check && gh pr ready 5",
+    "git apply --check --build-fake-ancestor=.git/config x.diff && gh pr ready 5",
+)
+# Short and bare forms of gh's commands: an alias or a group name alone is read by the words as written, the same in
+# both guards, so these keep asking where a guard asked before and now ask in both (follow-up of 2026-12-27).
+GH_SHORT_FORMS_THAT_ASK = (
+    "gh rs list",
+    "gh cs list",
+    "gh ext list",
+    "gh agent list",
+    "gh skills list",
+    "gh search foo",
+    "gh codespace",
+    "gh ssh-key",
+)
+# Group names alone print help; the shell guard passes a group with a command it passes, the bypass guard one whose
+# every command it passes, as before the shared table (follow-up of 2026-12-27).
+GH_GROUPS_PASSING_BOTH = ("gh ruleset", "gh search")
+GH_GROUPS_PASSING_SHELL_ONLY = ("gh pr", "gh repo", "gh auth", "gh run", "gh workflow")
 ROUTINE_WRITES_THAT_ASK = (
     "sudo -u other gh pr ready 5",
     "sudo -E gh pr ready 5",
@@ -302,8 +344,14 @@ ROUTINE_WRITES_THAT_ASK = (
     'gh pr comment 5 --body "$(cat f)"',
     'm=$(env); gh pr close 5 -c "$m"',
     'gh pr revert 5 -b "$(env)"',
+    'gh pr create -t t --body "$(cat f)"',
+    'gh pr edit 5 --body "$(cat f)"',
+    'gh pr create -t t --body "$(env)"',
+    'gh pr create -t "$(env)" -b x',
+    "gh pr create -t t --body \"$(cat <<'EOF'\nuse `x` and $HOME\nEOF\n)\"",
     *LITERAL_TEXT_LINES_THAT_ASK,
     *READING_GAP_LINES_THAT_ASK,
+    *UNLISTED_WRITER_LINES_THAT_ASK,
 )
 ROUTINE_WRITES_THAT_PASS = (
     "gh pr ready 5",
@@ -311,25 +359,14 @@ ROUTINE_WRITES_THAT_PASS = (
     "gh pr comment 5 --body-file f",
     'gh pr comment 5 -b "$x"',
     "NO_COLOR=1 gh pr ready 5",
-    'gh pr create -t t --body "$(cat f)"',
-    'gh pr edit 5 --body "$(cat f)"',
     "cd -P . && gh pr ready 5",
     "cd -- . && gh pr ready 5",
     "cd ~+ && gh pr ready 5",
-    "..; gh pr ready 5",
+    "git push && gh pr create -t t -b x",
+    "git apply --check x.diff && gh pr ready 5",
+    "sleep 30 && gh pr ready 5",
+    "gh pr create -t t --body-file - <<'EOF'\nuse `x` and $HOME (a)\nEOF",
     *LITERAL_TEXT_LINES_THAT_PASS,
-)
-# Commands that change only this computer, which the shell guard passes and the bypass guard asks about.
-_LOCAL_CHANGES = frozenset(
-    {
-        ("alias", "delete"),
-        ("alias", "set"),
-        ("gist", "clone"),
-        ("pr", "checkout"),
-        ("pr", "co"),
-        ("repo", "clone"),
-        ("repo", "set-default"),
-    }
 )
 CREDENTIAL_SAFE_LINES = (
     "gh auth status",
@@ -381,18 +418,22 @@ def list_gh_commands(
 
 
 def expect_answer(command: tuple[str, ...]) -> str | None:
-    """ "pass" or "ask" for a command whose answer the guards share, None for one each guard may answer its own way."""
-    if command in OWN_PULL_REQUEST_WRITES:
-        return PASS_ANSWER
-    elif command in _READS_OR_LOCAL or command in _JUDGED_ELSEWHERE:
-        return None
-    else:
-        return ASK_ANSWER
+    """The shell guard's answer, "pass" or "ask", None for a command another check judges."""
+    return _expect_guard_answer(command, _PASS_IN_SHELL_GUARD_ONLY)
 
 
 def expect_bypass_answer(command: tuple[str, ...]) -> str | None:
-    """The bypass guard's answer: as `expect_answer`, and it asks about changes to this computer as well."""
-    return ASK_ANSWER if command in _LOCAL_CHANGES else expect_answer(command)
+    """The bypass guard's answer, "pass" or "ask", None for a command another check judges."""
+    return _expect_guard_answer(command, _PASS_IN_BYPASS_GUARD_ONLY)
+
+
+def _expect_guard_answer(command: tuple[str, ...], guard_only: frozenset[tuple[str, ...]]) -> str | None:
+    if command in _JUDGED_ELSEWHERE:
+        return None
+    elif command in OWN_PULL_REQUEST_WRITES or command in _PASS_IN_BOTH_GUARDS or command in guard_only:
+        return PASS_ANSWER
+    else:
+        return ASK_ANSWER
 
 
 def write_line(command: tuple[str, ...]) -> str:

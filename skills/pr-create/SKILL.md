@@ -75,14 +75,14 @@ models, cases not handled.>
 
 ## 4. Show Body Before Creating
 
-In a repository whose recorded workflow is the guarded pull request, create and update the task's pull request without showing the body first, and merge it as `git-commit` section 1 describes (user decision, 2026-11-13). The shell guard and the bypass guard let the task's routine pull-request commands in the user's own repository run without a question (`gh pr create`, `edit`, `comment`, `ready`, `close`, `reopen`, `revert`, `update-branch`; decision 2026-12-22); they still ask when the command names another owner's repository or the folder's remotes include one, deletes a comment (`--delete-last`), deletes the local branch (`close -d` without `-R`), rebases (`update-branch --rebase`), runs on another computer, through a package runner, or as another user, follows a change of gh's settings, token, or a program it runs in the same line, or, other than `create` and `edit`, publishes a command's output (pass the text as `--body-file -` with a here-document whose delimiter is quoted, as `<<'EOF'`, which takes any text, or give `--body`, `--comment`, or `--title` a `"$(cat <<'EOF' … EOF)"` whose delimiter is a plain name quoted with `'`, `"`, or `\` and whose text holds no quote, backtick, backslash, or `$`, and parentheses only balanced and none after a `#` that starts a word or line, in a line that otherwise runs only gh, `head`, `tail`, or `cd` to one existing folder written from `/`), and when they cannot read its options. Elsewhere, show the drafted title and body to the user before `gh pr create` and get explicit approval, and do not merge: pull requests are externally visible and editing after creation is awkward.
+In a repository whose recorded workflow is the guarded pull request, create and update the task's pull request without showing the body first, and merge it as `git-commit` section 1 describes (user decision, 2026-11-13). The shell guard and the bypass guard let the task's routine pull-request commands in the user's own repository run without a question (`gh pr create`, `edit`, `comment`, `ready`, `close`, `reopen`, `revert`, `update-branch`; decision 2026-12-22); they still ask when the command names another owner's repository or the folder's remotes include one, deletes a comment (`--delete-last`), deletes the local branch (`close -d` without `-R`), rebases (`update-branch --rebase`), runs on another computer, through a package runner, or as another user, follows a change of gh's settings, token, or a program it runs in the same line, or a program whose writes they cannot list (a download, a patch, a build, or a script), runs through another program that starts it, or publishes a command's output (pass the text as `--body-file -` with a here-document whose delimiter is quoted, as `<<'EOF'`, which takes any text, or give `--body`, `--comment`, or `--title` a `"$(cat <<'EOF' … EOF)"` whose delimiter is a plain name quoted with `'`, `"`, or `\` and whose text holds no quote, backtick, backslash, or `$`, and parentheses only balanced and none after a `#` that starts a word or line, in a line that otherwise runs only gh, `head`, `tail`, or `cd` to one existing folder written from `/`), and when they cannot read its options. Elsewhere, show the drafted title and body to the user before `gh pr create` and get explicit approval, and do not merge: pull requests are externally visible and editing after creation is awkward.
 
 ## 5. Run gh pr create
 
-Use HEREDOC to preserve markdown formatting:
+Pass the body on standard input with a quoted here-document, which keeps the Markdown as written and takes any text, backticks and `$` included, so the guards let it through (2026-12-27):
 
 ```bash
-gh pr create --title "<title>" --body "$(cat <<'EOF'
+gh pr create --title "<title>" --body-file - <<'EOF'
 <opening sentences>
 
 **할 일:** ...
@@ -109,7 +109,6 @@ gh pr create --title "<title>" --body "$(cat <<'EOF'
 
 </details>
 EOF
-)"
 ```
 
 Flags:

@@ -174,7 +174,16 @@ DEBUG_SWITCHES = frozenset({DEBUG_SWITCH, "-d"})
 FAILED_SWITCH = "--failed"
 OPTION_PREFIX = "-"
 ID_PATTERN = re.compile(r"[1-9][0-9]*")
-PLAIN_RERUN_LINE = re.compile(r"[ \t]*(?:gh|/[A-Za-z0-9_./-]+)[ \t]+run[ \t]+rerun(?:[ \t]+[A-Za-z0-9_./=-]+)*[ \t]*")
+_PLAIN_RERUN = r"(?:gh|/[A-Za-z0-9_./-]+)[ \t]+run[ \t]+rerun(?:[ \t]+[A-Za-z0-9_./=-]+)*"
+PLAIN_RERUN_LINE = re.compile(rf"[ \t]*{_PLAIN_RERUN}[ \t]*")
+# A re-run after one `cd` to a folder written from `/`, bare or in single quotes, as a script's working-folder setting
+# writes it (`cd '<worktree>' && gh run rerun …`); `&&` keeps gh from running where the line started if `cd`
+# fails, and the checkout check then reads that folder's origin (user decision, 2026-12-22: "아니 그부분은 필요한거면
+# 아얘 묻자 않아도 되"; git-asks report, 2026-12-27, where six questions came from this form).
+FOLDER_RERUN_LINE = re.compile(
+    rf"[ \t]*cd[ \t]+(?:'(?P<quoted>/[^']*)'|(?P<bare>/[A-Za-z0-9_./@+-]*))[ \t]*&&[ \t]*(?P<rerun>{_PLAIN_RERUN})[ \t]*"
+)
+_FOLDER_CHANGE_PROGRAM = "cd"
 GITHUB_TARGET_VARIABLES = ("GH_REPO", "GH_HOST")
 ASK_BEFORE_PUSH_KEY = "shellGuard.askBeforePush"
 GIT_CONFIG_UNSET_EXIT = 1
@@ -182,6 +191,12 @@ GIT_TRUE = "true"
 RUN_ID_FIELD = "run_id"
 CHECK_FAILED_REASON = "the re-run check failed: {error}"
 REFUSAL_TEXT = "배포할 수 없는 작업인지 확인하지 못한 까닭: {reasons}"
+# Six of the fourteen GitHub questions of 2026-12-26 and 27 came from a `cd` put before a re-run, by a script's
+# working-folder setting or an agent (git-asks report, 2026-12-27), so the reason names the form that is judged.
+LINE_NOT_ALONE_REASON = (
+    "the line is more than one re-run in plain words; run it alone as `gh run rerun <run> --failed --repo <owner>/<name>`, "
+    "or after one `cd` to its checkout written from `/` and `&&`, with no pipe or other command on the line"
+)
 
 
 @dataclass(frozen=True)
@@ -304,13 +319,35 @@ def _list_line_problems(command: str, calls: Sequence[CommandCall], environment:
     function, or a variable set earlier in the line changes how often, as whom, or where gh runs, which the expanded
     calls do not keep (outside review, 2026-12-01)."""
     named = [name for name in GITHUB_TARGET_VARIABLES if environment.get(name)]
+    folder_line = FOLDER_RERUN_LINE.fullmatch(command)
+    is_folder_line = folder_line is not None and _runs_rerun_in_folder(folder_line, calls)
+    is_plain_line = PLAIN_RERUN_LINE.fullmatch(command) is not None
     problems = [
-        (not PLAIN_RERUN_LINE.fullmatch(command), "the line is more than one re-run in plain words"),
-        (len(calls) != 1 or calls[0].argv != command.split(), "the shell would run other words than the line's"),
+        (not (is_plain_line or is_folder_line), LINE_NOT_ALONE_REASON),
+        (
+            is_plain_line and (len(calls) != 1 or calls[0].argv != command.split()),
+            "the shell would run other words than the line's",
+        ),
         (bool(named), f"{', '.join(named)} points gh at another repository"),
     ]
 
     return [text for applies, text in problems if applies]
+
+
+def _runs_rerun_in_folder(line: re.Match[str], calls: Sequence[CommandCall]) -> bool:
+    """Whether the parser reads a `FOLDER_RERUN_LINE` as the shell runs it: `cd` to that folder, which exists and
+    steps up through no `..`, which a shell that follows links resolves after the link while the parser drops both,
+    then the re-run's words in it, and nothing else (review of the code, 2026-12-27)."""
+    folder = line.group("quoted") if line.group("quoted") is not None else line.group("bare")
+    words = [[_FOLDER_CHANGE_PROGRAM, folder], line.group("rerun").split()]
+
+    return (
+        PARENT_FOLDER not in Path(folder).parts
+        and os.path.isdir(folder)
+        and [call.argv for call in calls] == words
+        and calls[1].cwd is not None
+        and os.path.normpath(calls[1].cwd) == os.path.normpath(folder)
+    )
 
 
 def _read_rerun_target(arguments: Sequence[str]) -> _RerunTarget:

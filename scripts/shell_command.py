@@ -1520,12 +1520,22 @@ RUNNER_ORIGIN_PREFIX = "runner "
 # passed).
 USER_SWITCHING_WRAPPERS = frozenset({"sudo", "doas"})
 USER_ORIGIN_PREFIX = "user "
-# The pull-request writes that asked in a guard before 2026-12-22; one of them keeps asking when a word holds a
-# command's output (`-c "$(env)"`), since gh publishes it, while `create` and `edit` passed with such words before,
-# as the pull-request skill writes their body through a here-document (check of the pull request, 2026-12-22). A body
-# file (`--body-file`) passes.
+# The pull-request writes that ask when a word holds a command's output (`-c "$(env)"`), since gh publishes it; a
+# quoted here-document's text passes as `_holds_command_output` reads it, and a body file (`--body-file`) passes.
+# `create` and `edit` passed with such words until 2026-12-27, as the pull-request skill wrote their body through a
+# here-document (check of the pull request, 2026-12-22), and ask with them now, as they did in the bypass guard
+# (follow-up of 2026-12-27, after `gh pr create --body "$(env)"` passed the shell guard).
 _GH_WRITES_NEEDING_KNOWN_WORDS = frozenset(
-    {("pr", "close"), ("pr", "comment"), ("pr", "ready"), ("pr", "reopen"), ("pr", "revert"), ("pr", "update-branch")}
+    {
+        ("pr", "close"),
+        ("pr", "comment"),
+        ("pr", "create"),
+        ("pr", "edit"),
+        ("pr", "ready"),
+        ("pr", "reopen"),
+        ("pr", "revert"),
+        ("pr", "update-branch"),
+    },
 )
 # The options of those writes whose value gh publishes as written, unlike a file name it reads (gh 2.107.0 help).
 _GH_TEXT_OPTIONS = frozenset({"-b", "--body", "-c", "--comment", "-t", "--title"})
@@ -1790,6 +1800,104 @@ GH_SUBCOMMANDS: dict[tuple[str, ...], frozenset[str]] = {
     ("ssh-key",): frozenset({"add", "delete", "list", "ls"}),
     ("variable",): frozenset({"delete", "get", "list", "ls", "remove", "set"}),
     ("workflow",): frozenset({"disable", "enable", "list", "ls", "run", "view"}),
+}
+
+
+class GhGuard(str, Enum):
+    """The two guards that judge gh calls: the shell guard in every mode of Claude Code and in Codex, the bypass guard
+    in bypass mode, where it watches beside the app's own check."""
+
+    SHELL = "shell"
+    BYPASS = "bypass"
+
+
+# The gh 2.107.0 commands both guards let through, by their full command path: each reads GitHub, prints this
+# computer's gh settings, or saves what it reads in this folder, and none changes a repository, an account, or a
+# setting (one table for both guards, follow-up of 2026-12-22).
+GH_READ_COMMANDS: frozenset[tuple[str, ...]] = frozenset(
+    {
+        ("alias", "list"),
+        ("auth", "status"),
+        ("cache", "list"),
+        ("config", "get"),
+        ("config", "list"),
+        ("extension", "browse"),
+        ("extension", "list"),
+        ("extension", "search"),
+        ("gist", "list"),
+        ("gist", "view"),
+        ("issue", "list"),
+        ("issue", "status"),
+        ("issue", "view"),
+        ("label", "list"),
+        ("org", "list"),
+        ("pr", "checks"),
+        ("pr", "diff"),
+        ("pr", "list"),
+        ("pr", "status"),
+        ("pr", "view"),
+        ("project", "list"),
+        ("project", "view"),
+        ("release", "download"),
+        ("release", "list"),
+        ("release", "view"),
+        ("repo", "list"),
+        ("repo", "view"),
+        ("ruleset", "check"),
+        ("ruleset", "list"),
+        ("ruleset", "view"),
+        ("run", "download"),
+        ("run", "list"),
+        ("run", "view"),
+        ("run", "watch"),
+        ("search", "code"),
+        ("search", "commits"),
+        ("search", "issues"),
+        ("search", "prs"),
+        ("search", "repos"),
+        ("secret", "list"),
+        ("status",),
+        ("variable", "list"),
+        ("workflow", "list"),
+        ("workflow", "view"),
+    }
+)
+# Commands that change only this computer, which the shell guard lets through while the bypass guard asks, as it asks
+# before other changes Claude Code's own check would have asked about (decision 2026-12-22).
+GH_LOCAL_COMMANDS: frozenset[tuple[str, ...]] = frozenset(
+    {("alias", "delete"), ("alias", "set"), ("pr", "checkout"), ("repo", "clone"), ("repo", "set-default")}
+)
+# Commands one guard lets through while the other asks, kept as each guard had them until the user decides whether
+# both let them through, which would stop a question (decision 2026-12-20; follow-up of 2026-12-27). The shell guard's
+# `auth token` prints a credential, which the secret read guard refuses on its own.
+GH_ONE_GUARD_COMMANDS: dict[GhGuard, frozenset[tuple[str, ...]]] = {
+    GhGuard.SHELL: frozenset(
+        {
+            ("auth", "token"),
+            ("browse",),
+            ("completion",),
+            ("project", "field-list"),
+            ("project", "item-list"),
+            ("variable", "get"),
+            ("version",),
+        }
+    ),
+    GhGuard.BYPASS: frozenset(
+        {
+            ("agent-task", "list"),
+            ("agent-task", "view"),
+            ("attestation", "download"),
+            ("codespace", "list"),
+            ("codespace", "view"),
+            ("discussion", "list"),
+            ("discussion", "view"),
+            ("gpg-key", "list"),
+            ("ruleset", "ls"),
+            ("skill", "list"),
+            ("skill", "search"),
+            ("ssh-key", "list"),
+        }
+    ),
 }
 _CREDENTIAL_FILE_MESSAGE = "this line runs a credential file as shell code, which the hook cannot follow without showing its values; load it with the program's own option, such as node --env-file or uv run --env-file, or ask the user to run the line"
 _SECRET_CODE_MESSAGE = "this line runs a secret-looking variable's value as a command, a script, or math the shell reads again, which the hook cannot follow without showing the value; write the command out, or ask the user to run the line"
@@ -8360,6 +8468,30 @@ def is_gh_settings_file(path: str) -> bool:
     folder, name = os.path.split(path)
 
     return name in _GH_CONFIG_FILE_NAMES and os.path.basename(folder) == _GH_CONFIG_FOLDER_NAME
+
+
+def is_passed_gh_command(command: tuple[str, ...], guard: GhGuard) -> bool:
+    """Whether a guard lets a gh command path through by the shared table: a listed command, a top-level command such
+    as `status` whatever words follow it, or a group alone, which prints its help, where the shell guard passes a group
+    with any command it passes and the bypass guard one whose every command it passes, as each guard did before the
+    table (follow-up of 2026-12-27)."""
+    passed = _list_passed_gh_commands(guard)
+    subcommands = GH_SUBCOMMANDS.get(command)
+
+    if command[:1] and command[:1] not in GH_SUBCOMMANDS:
+        return command[:1] in passed
+    elif subcommands is None:
+        return command in passed
+    elif guard == GhGuard.SHELL:
+        return any((*command, name) in passed for name in subcommands)
+    else:
+        return all((*command, name) in passed for name in subcommands)
+
+
+def _list_passed_gh_commands(guard: GhGuard) -> frozenset[tuple[str, ...]]:
+    local = GH_LOCAL_COMMANDS if guard == GhGuard.SHELL else frozenset()
+
+    return GH_READ_COMMANDS | local | GH_ONE_GUARD_COMMANDS[guard]
 
 
 def read_gh_commands(call: CommandCall) -> list[tuple[str, ...]]:

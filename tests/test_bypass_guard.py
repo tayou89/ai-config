@@ -1317,6 +1317,8 @@ class GitHubTest(GuardTestCase):
         for command, reason in (
             ("gh run rerun 1", "could not read the run"),
             ("while true; do gh run rerun 1; done", "plain words"),
+            ("cd / && gh run rerun 1", "could not read the run"),
+            ("cd /; gh run rerun 1", "plain words"),
         ):
             with self.subTest(command=command):
                 output = self.judge("Bash", {"command": command}, None, BYPASS)
@@ -3139,6 +3141,33 @@ class ReplayFixReviewTest(GuardTestCase):
             [
                 *[(line, ASK) for line in gh_command_classes.ROUTINE_WRITES_THAT_ASK],
                 *[(line, PASS) for line in gh_command_classes.ROUTINE_WRITES_THAT_PASS],
+            ],
+            checkout,
+        )
+
+    def test_programs_that_may_start_gh_where_no_check_reads_it_ask(self) -> None:
+        """The same lines as in the shell guard's test (follow-up of 2026-12-22)."""
+        checkout = self.make_own_checkout()
+
+        self.check_commands(
+            [
+                *[(line, ASK) for line in gh_command_classes.GH_HANDED_LINES_THAT_ASK],
+                *[(line, PASS) for line in gh_command_classes.GH_NAMING_LINES_THAT_PASS],
+            ],
+            checkout,
+        )
+
+    def test_short_forms_and_group_names_answer_as_the_shared_table_sets(self) -> None:
+        """The shell guard's lines, a group passing only where every command of it passes, and `--` before the
+        command word, after which gh reads no command (follow-up of 2026-12-27)."""
+        checkout = self.make_own_checkout()
+
+        self.check_commands(
+            [
+                *[(line, ASK) for line in gh_command_classes.GH_SHORT_FORMS_THAT_ASK],
+                *[(line, PASS) for line in gh_command_classes.GH_GROUPS_PASSING_BOTH],
+                *[(line, ASK) for line in gh_command_classes.GH_GROUPS_PASSING_SHELL_ONLY],
+                ("gh -- repo delete x --yes", ASK),
             ],
             checkout,
         )

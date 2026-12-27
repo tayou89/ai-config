@@ -49,6 +49,7 @@ try:
         URL_PATTERN,
         expand_calls,
         expand_command,
+        hands_gh_over,
         list_remote_texts,
         read_remote_command,
         read_runner_words,
@@ -129,9 +130,9 @@ try:
     from secret_text import mask_command_text
     from shell_command import (
         ENV_NAME,
+        GH_COMMAND_ALIASES,
         GH_EXECUTABLES,
         GH_HELP_COMMAND,
-        GH_SUBCOMMANDS,
         GLOB_PATTERN,
         ORIGIN_SEPARATOR,
         SECURE_COPY_VALUE_LETTERS,
@@ -139,12 +140,14 @@ try:
         SSH_VALUE_LETTERS,
         TEMP_DIRECTORY_VARIABLE,
         CommandCall,
+        GhGuard,
         GitCommand,
         SecretCodeError,
         find_script_index,
         is_gh_help_call,
         is_known_app_launcher,
         is_own_pull_request_write,
+        is_passed_gh_command,
         listens_to_own_repository,
         parse_git_command,
         read_embedded_tool,
@@ -447,9 +450,6 @@ _GIT_RISKY_CONFIG_KEY = re.compile(
     r"|remote\..*|url\..*|include\.path|includeif\..*|clean\.requireforce|.*\.(cmd|command)|pager\..*)$"
 )
 _GH_GLOBAL_VALUE_OPTIONS = frozenset({"-R", "--repo", "--hostname"})
-_GH_READ_ACTIONS = frozenset({"view", "list", "status", "diff", "checks", "search", "watch", "download", "browse"})
-_GH_PASSED_COMMANDS = frozenset({("auth", "status"), ("alias", "list"), ("config", "get"), ("config", "list")})
-_GH_PASSED_GROUPS = frozenset({"ruleset", "search", "status"})
 _GH_API = "api"
 _GH_VERSION_COMMAND = "version"
 _GH_VERSION_OPTION = "--version"
@@ -1728,6 +1728,7 @@ _APP_CONTROL_REASON = "다른 앱을 움직이는 스크립트(AppleScript, 단�
 _SECURITY_SETTING_REASON = "이 컴퓨터의 보안·개인정보·계정·네트워크·공유 설정을 바꾸는 일이라 여쭙니다: {command}"
 _GIT_REASON = "작업을 버리거나, 이미 올린 기록을 고쳐 쓰거나(대신 기본 가지를 합쳐 주세요), Git이 돌리는 프로그램을 바꾸는 Git 명령이라 여쭙니다: {command}"
 _GH_REASON = "읽기와, 내 저장소에서 변경 요청(PR)을 만들기·고치기·댓글 달기·검토 준비로 바꾸기·닫기·다시 열기·되돌리기·최신으로 맞추기 말고 GitHub에서 무언가를 하는 명령이라 여쭙니다: {command}"
+_GH_HANDED_REASON = "gh를 다른 프로그램에 넘겨 실행하게 할 수 있어, 그 gh 명령을 읽지 못해 여쭙니다: {command}"
 _GH_SKILL_REASON = "설치된 설정에 스킬을 넣는 일은 설정 저장소를 거쳐야 해서 `gh skill`은 막았습니다: {command}"
 _AGENT_REASON = "다른 설정으로, 또는 확인 장치나 권한 확인 없이 에이전트를 띄우는 일이라 여쭙니다: {command}"
 _APP_REASON = "확인 없는 모드에서는 앱이 이것을 묻지 않아 이 장치가 대신 여쭙니다: {tool}"
@@ -3671,7 +3672,8 @@ def _run_git(folder: str | None, arguments: list[str], environment: dict[str, st
 
 
 def _find_gh_write(command: str, calls: Sequence[CommandCall]) -> list[Finding]:
-    """A `gh skill` write to the user scope is refused; other gh calls ask as `_is_asked_gh` judges them."""
+    """A `gh skill` write to the user scope is refused; other gh calls ask as `_is_asked_gh` judges them, and so does a
+    program that may start gh where no gh check reads it (follow-up of 2026-12-22)."""
     reruns = {id(item.call): item for item in judge_rerun_calls(command, calls, os.environ)}
     line = read_gh_line(calls)
     findings = []
@@ -3690,6 +3692,8 @@ def _find_gh_write(command: str, calls: Sequence[CommandCall]) -> list[Finding]:
             findings.append(Finding(Decision.DENY, _GH_SKILL_REASON.format(command=_describe(call))))
         elif is_gh and _is_asked_gh(call, calls, words, rerun, line):
             findings.append(Finding(Decision.ASK, _describe_gh_ask(call, rerun)))
+        elif hands_gh_over(call, calls):
+            findings.append(Finding(Decision.ASK, _GH_HANDED_REASON.format(command=_describe(call))))
     return findings
 
 
@@ -3712,7 +3716,11 @@ def _is_asked_gh(
     is_passed = (
         (trusts_line and listens_to_own_repository(call, os.environ))
         or is_own_pull_request_write(call, os.environ, moves_target, line.changes_gh(), line.trusts_literal_text)
-        or (_is_passed_gh(words, call.argv[1:]) and all(map(_names_passed_gh_command, read_gh_commands(call))))
+        or (
+            not call.unknown_arguments
+            and _is_passed_gh(words, call.argv[1:])
+            and all(map(_names_passed_gh_command, read_gh_commands(call)))
+        )
         or (rerun is not None and rerun.judgment.allowed)
     )
 
@@ -3720,22 +3728,12 @@ def _is_asked_gh(
 
 
 def _names_passed_gh_command(command: tuple[str, ...]) -> bool:
-    """Whether one way gh may read the command words names a command the read list passes, a read action gh 2.107.0
-    has in that group, so an option whose value gh may take or leave, as in `-c view delete`, or a command that hands
-    its words on, such as `copilot` or an extension, does not pass as a read (review of the code, 2026-12-22, after
-    `gh copilot view` and `gh codespace -c view delete` passed)."""
-    subcommands = GH_SUBCOMMANDS.get(command[:1])
-
-    if not command or command[0] in (_GH_API, _GH_VERSION_COMMAND):
-        return True
-    elif subcommands is None:
-        return command[0] in _GH_PASSED_GROUPS
-    elif command[0] in _GH_PASSED_GROUPS:
-        return len(command) == 1 or command[1] in subcommands
-    else:
-        is_read = len(command) > 1 and (command[1] in _GH_READ_ACTIONS or command[:2] in _GH_PASSED_COMMANDS)
-
-        return is_read and command[1] in subcommands
+    """Whether one way gh may read the command words names a command the shared table lets this guard run, so an
+    option whose value gh may take or leave, as in `-c view delete`, or a command that hands its words on, such as
+    `copilot` or an extension, does not pass as a read (review of the code, 2026-12-22, after `gh copilot view` and
+    `gh codespace -c view delete` passed; one table for both guards, follow-up of 2026-12-27). The API and the version
+    are judged by `_is_passed_gh`."""
+    return not command or command[0] in (_GH_API, _GH_VERSION_COMMAND) or is_passed_gh_command(command, GhGuard.BYPASS)
 
 
 def _describe_gh_ask(call: CommandCall, rerun: RerunCallJudgment | None) -> str:
@@ -3763,18 +3761,22 @@ def _list_words(arguments: Sequence[str], value_options: frozenset[str]) -> list
 
 
 def _is_passed_gh(words: Sequence[str], arguments: Sequence[str]) -> bool:
-    if words[:1] == [GH_HELP_COMMAND]:
+    if words[:1] == [GH_HELP_COMMAND] or _ends_options_before_command(words, arguments):
         return False
     elif words == [_GH_VERSION_COMMAND] or (not words and list(arguments) == [_GH_VERSION_OPTION]):
         return True
     elif words[:1] == [_GH_API]:
         return _is_reading_gh_api(words, arguments)
-    elif words[:1] and words[0] in _GH_PASSED_GROUPS:
-        return True
-    elif len(words) >= 2:
-        return words[1] in _GH_READ_ACTIONS or (words[0], words[1]) in _GH_PASSED_COMMANDS
     else:
-        return False
+        return bool(words) and words[0] not in GH_COMMAND_ALIASES and words[0] != _GH_VERSION_COMMAND
+
+
+def _ends_options_before_command(words: Sequence[str], arguments: Sequence[str]) -> bool:
+    """`--` before the command word makes gh read no command, so the line's words are not read (review of the code,
+    2026-12-27)."""
+    options = arguments[: arguments.index(words[0])] if words else arguments
+
+    return _OPTION_END in options
 
 
 def _is_reading_gh_api(words: Sequence[str], arguments: Sequence[str]) -> bool:
