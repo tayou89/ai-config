@@ -59,7 +59,14 @@ from enum import Enum
 from pathlib import Path
 from typing import Any, BinaryIO
 
-from command_reading import CLEANUP_SCRIPT_NAME, JOBS_NAME, is_cleanup_preview, is_jobs_listing
+from command_reading import (
+    CLEANUP_SCRIPT_NAME,
+    JOBS_NAME,
+    gives_only_display_settings,
+    is_cleanup_preview,
+    is_display_git_setting,
+    is_jobs_listing,
+)
 from folder_owner import FROM_OPTION, TAKE_COMMAND, find_linked_worktree
 from folder_owner import main as run_folder_owner
 from orca_calls import is_orca_call, writes_no_folder
@@ -214,7 +221,6 @@ _TREE_KEEPING_GIT_OPTIONS = {
 }
 _PATHSPEC_SEPARATOR = "--"
 _PROGRAM_RUNNING_GIT_OPTIONS = ("--output", "--ext-diff", "--textconv")
-_SAFE_GIT_CONFIG_PREFIXES = ("core.quotepath", "color.")
 _GIT_ENVIRONMENT_PREFIX = "GIT_"
 _SAFE_GIT_VARIABLES = frozenset({"GIT_INDEX_FILE", "GIT_CONFIG_COUNT", "GIT_CONFIG_NOSYSTEM"})
 _GIT_CONFIG_KEY_PATTERN = re.compile(r"GIT_CONFIG_KEY_\d+")
@@ -2072,7 +2078,7 @@ def _is_tree_keeping_git(git_command: GitCommand) -> bool:
     """Read and index subcommands, with only options that cannot touch the working tree or run another program."""
     subcommand = git_command.subcommand
     arguments = git_command.arguments
-    is_safe_config = all(key.startswith(_SAFE_GIT_CONFIG_PREFIXES) for key in git_command.config_values)
+    is_safe_config = gives_only_display_settings(git_command)
     runs_program = any(argument.startswith(_PROGRAM_RUNNING_GIT_OPTIONS) for argument in arguments)
 
     if subcommand in _TREE_KEEPING_GIT_OPTIONS:
@@ -2222,7 +2228,7 @@ def _is_git_environment_safe(call: CommandCall) -> bool:
         and not _GIT_CONFIG_VALUE_PATTERN.fullmatch(name)
     ]
 
-    return not unsafe and all(key.startswith(_SAFE_GIT_CONFIG_PREFIXES) for key in config_keys)
+    return not unsafe and all(map(is_display_git_setting, config_keys))
 
 
 def _split_variable(argument: str) -> tuple[str, str]:

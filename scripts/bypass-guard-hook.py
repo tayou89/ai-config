@@ -100,6 +100,7 @@ try:
         judge_checks,
         run_hook,
     )
+    from orca_calls import is_orca_call
     from patch_files import PATCH_TOOL, PatchFile, PatchFileKind, read_patch
     from remote_hosts import (
         IPV6_BRACKETS,
@@ -2663,13 +2664,14 @@ def _read_orca_words(call: CommandCall) -> list[str] | None:
 
 
 def _find_orca_start(call: CommandCall) -> int | None:
-    """Where the words given to Orca's command line start, whether it runs as `orca` or through the app's own script
-    entry."""
+    """Where the words given to Orca's command line start, whether it runs under a name its install gives it (`orca`,
+    `orca-ide`, `orca-dev`, as `is_orca_call` reads them) or through the app's own script entry; `orca-ide terminal
+    close` once passed where `orca terminal close` asked (follow-up of 2026-12-12)."""
     entries = [
         index for index, word in enumerate(call.argv) if _ORCA_APP_MARK in word and word.endswith(_ORCA_CLI_ENTRY)
     ]
 
-    if read_program(call) == _ORCA_PROGRAM:
+    if is_orca_call(call):
         return 1
     elif entries:
         return entries[0] + 1

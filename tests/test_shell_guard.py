@@ -110,6 +110,30 @@ find () {
 \tcommand find ${1+"$@"}
 }
 """
+# Claude Code's grep wrapper as its shell snapshot writes it (2.1.357, read 2026-12-28), cut to the forms the guard
+# reads: local and unset builtins, case patterns, [[ ]] tests, `jobs -Z` in a subshell, `set --`, and its own program
+# under ARGV0 or `exec -a`.
+GREP_WRAPPER_SNAPSHOT = r"""function grep {
+  local _cc_a _cc_s || return 2
+  \builtin unset _cc_a _cc_s || return 2
+  local +i _cc_a _cc_s
+  case abc in ?[!a]*) _cc_s=y ;; esac
+  [[ -n ${_cc_s:-} ]] || \builtin return 2
+  for _cc_a in ${1+"$@"}; do
+    case "$_cc_a" in -*-pager*|-[Zz]*) if [[ -n ${ZSH_VERSION:-} ]]; then ( ! \builtin jobs -Z \_ 2>/dev/null; command grep ${1+"$@"} || \builtin return "$(( $? > 127 ? 2 : $? ))" ); else command grep ${1+"$@"}; fi; return ;; esac
+  done
+  if [[ -x @CLAUDE@ ]]; then
+    if [[ . -ef @HOME@ ]]; then set -- '--exclude-dir=/Library/Group Containers' ${1+"$@"}; fi
+    if [[ -n ${ZSH_VERSION:-} || -n ${ZSH_EVAL_CONTEXT:-} ]]; then
+      ( ! \builtin jobs -Z \_ 2>/dev/null; if local +r -x BUN_ENABLE_CRASH_REPORTING 2>/dev/null; then BUN_ENABLE_CRASH_REPORTING=0; fi; ARGV0=ugrep @CLAUDE@ -G --ignore-files --hidden -I ${1+"$@"} || \builtin return "$(( $? > 127 ? 2 : $? ))" )
+    else
+      (exec -a ugrep @CLAUDE@ -G --ignore-files --hidden -I ${1+"$@"})
+    fi
+  else
+    command grep ${1+"$@"}
+  fi
+}
+"""
 PRIVATE_KEY_TEXT = "-----BEGIN PRIVATE KEY-----\nMIIfake\n-----END PRIVATE KEY-----\n"
 CERTIFICATE_TEXT = "-----BEGIN CERTIFICATE-----\nMIIfake\n-----END CERTIFICATE-----\n"
 NPM_TOKEN_TEXT = "//registry.npmjs.org/:_authToken=npm_fake\n"
@@ -410,6 +434,9 @@ CASES = [
     GuardCase("unread code", "echo q1(P:$'\\')':e:'git commit -m x':)", DENY),
     GuardCase("unread code", "echo ${zz:-q*(e:'git commit -m x':)}", DENY),
     GuardCase("unread code", "setopt globsubst; y='q*(e:git commit -m x:)'; echo $y", DENY),
+    GuardCase("unread code", "find . -maxdepth 2 ( -type p -o -type s ) -print", DENY),
+    GuardCase("unread code", "find . -maxdepth 2 '(' -type p -o -type s ')' -print", PASS),
+    GuardCase("unread code", "find . -maxdepth 2 \\( -type p -o -type s \\) -print", PASS),
     GuardCase("alias elsewhere", "git --git-dir={secrets}/.git zz", DENY),
     GuardCase("alias elsewhere", "GIT_DIR={secrets}/.git git zz", DENY),
     GuardCase("alias elsewhere", "git -c include.path={secrets}/config zz", DENY),
@@ -542,6 +569,16 @@ CASES = [
     GuardCase("push", "git -c remote.origin.mirror=true push", ASK, "pushing"),
     GuardCase("push", "git -c remote.origin.push=refs/heads/*:refs/heads/* push", DENY, "pushing"),
     GuardCase("push", "git -c 'remote.origin.push=refs/heads/*:refs/heads/*' push", ASK, "pushing"),
+    GuardCase("push", "git -c core.quotepath=false status && git push", PASS, "pushing"),
+    GuardCase("push", "git -c core.quotePath=false diff --stat && git push origin main", PASS, "pushing"),
+    GuardCase("push", "git -c color.ui=never log -1 && git push", PASS, "pushing"),
+    GuardCase("push", "git -c core.pager=cat log -1 && git push", DENY, "pushing"),
+    GuardCase("push", "git -c core.quotepath=false -c user.name=x status && git push", DENY, "pushing"),
+    GuardCase("push", "git -c core.quotepath=false config color.ui never && git push", DENY, "pushing"),
+    GuardCase("push", "git -c color.$X status && git push", DENY, "pushing"),
+    GuardCase("push", "git -c color.ui=$X status && git push", DENY, "pushing"),
+    GuardCase("push", "git -c color.ui=$X -c color.ui=never status && git push", DENY, "pushing"),
+    GuardCase("push", "git -c core.quotepathx=false status && git push", DENY, "pushing"),
     GuardCase("push", "git push -- origin main", PASS, "pushing"),
     GuardCase("production", "NODE_ENV=production node server.js", ASK),
     GuardCase("production", "export NODE_ENV=production && npm start", ASK),
@@ -850,6 +887,25 @@ CASES = [
     GuardCase("codex start", "rg codex scripts", PASS),
     GuardCase("codex start", "echo codex", PASS),
     GuardCase("codex start", "git log --grep codex", PASS),
+    GuardCase("codex start", "gh search code 'claude|codex'", PASS),
+    GuardCase("codex start", "gh search code 'claude|codex' --owner someone --limit 20", PASS),
+    GuardCase("codex start", "gh search repos codex --json name", PASS),
+    GuardCase("codex start", "gh search code codex --web", DENY),
+    GuardCase("codex start", "gh search code codex -w", DENY),
+    GuardCase("codex start", "gh search code codex $OPTIONS", DENY),
+    GuardCase("codex start", "gh search code codex && codex exec x", DENY),
+    GuardCase("codex start", "PATH=./bin gh search code codex", DENY),
+    GuardCase("codex start", "GH_CONFIG_DIR=./gh gh search code codex", DENY),
+    GuardCase("codex start", "HOME=./h gh search code codex", DENY),
+    GuardCase("codex start", "GH_PATH=./bin gh search code codex", DENY),
+    GuardCase("codex start", "DYLD_INSERT_LIBRARIES=./x.dylib gh search code codex", DENY),
+    GuardCase("codex start", "hash -p ./gh gh; gh search code codex", DENY),
+    GuardCase("codex start", "declare -n v=PATH; v=./bin; gh search code codex", DENY),
+    GuardCase("codex start", "cp x ~/.config/gh/config.yml; gh search code codex", DENY),
+    GuardCase("codex start", "sudo -u other gh search code 'claude|codex'", DENY),
+    GuardCase("codex start", "tmux new \"cp x ~/.config/gh/config.yml; gh search code 'claude|codex'\"", DENY),
+    GuardCase("codex start", "mkdir -p bin && ln -sf $(which codex) bin/apply_patch", PASS),
+    GuardCase("codex start", "gh codex search", DENY),
     GuardCase("codex start", "printf '%s\\n' CLAUDE_CODE_SESSION_ID", PASS),
     GuardCase("codex start", "declare -p CLAUDE_CODE_SESSION_ID", PASS),
     GuardCase("codex start", "export NOTE='CLAUDE_CODE_SESSION_ID stays as it is'", PASS),
@@ -1657,6 +1713,55 @@ class ShellGuardHookTest(unittest.TestCase):
 
                 self.assertEqual(decision, expected, reason)
                 self.assertEqual("n=${n%%[!0123456789]*}" in reason, shows_digits, reason)
+
+    def test_grep_inside_scripts_reads_through_claude_codes_grep_wrapper(self) -> None:
+        """grep inside a script, a loop, a substitution, or xargs runs Claude Code's snapshot wrapper, which reads as
+        grep (regression of 2026-12-07, when the guard refused it as code it could not read; this trimmed wrapper of
+        today's Claude Code passes at every commit tested back to 2026-12-01, so that refusal stays unexplained); the
+        wrapper is checked to be read, since a plain grep passes too (review of the code, 2026-12-28)."""
+        snapshot = self.fixture.config_directory / "shell-snapshots" / "snapshot-zsh-grep.sh"
+        claude = self.fixture.root / "bin" / "claude"
+        text = GREP_WRAPPER_SNAPSHOT.replace("@CLAUDE@", str(claude)).replace("@HOME@", str(self.fixture.root))
+        commands = [
+            "bash -c 'grep -rn TODO scripts | head -5'",
+            'sh -c "grep -c x a.txt"',
+            "zsh -c 'grep -n x a.txt'",
+            'for f in a.txt; do grep -n x "$f"; done',
+            "n=$(grep -c x a.txt); echo $n",
+            "printf '%s\\n' a.txt | xargs grep -n x",
+            "grep -rn x . | head -3",
+        ]
+
+        snapshot.write_text(text, encoding="utf-8")
+        self.addCleanup(snapshot.unlink)
+        wrapped = shell_command.expand_shell_command(
+            "grep -n x a.txt", str(self.fixture.root), self.fixture.config_directory
+        )
+
+        self.assertIn(str(claude), [call.argv[0] for call in wrapped if call.argv])
+        for command in commands:
+            with self.subTest(command=command):
+                decision, reason = self.fixture.run_hook(GuardCase("unread code", command, PASS))
+
+                self.assertEqual(decision, PASS, reason)
+
+    def test_a_glob_qualifier_group_gets_a_reason_to_quote_its_parentheses(self) -> None:
+        """An unquoted `( … )` among the words, as a find test group written as it reads, is syntax bash refuses and
+        zsh parses as a file name pattern, whose qualifiers may run code, so it stays refused with how to pass the
+        parentheses as words, while other code the guard cannot read keeps its own reason (follow-up of 2026-12-22)."""
+        quoting = "quote them: '(' and ')'"
+        cases = [
+            ("find . -maxdepth 2 ( -type p -o -type s ) -print", True),
+            ("echo q*(e:'git commit -m x':)", True),
+            ('eval "$X"', False),
+        ]
+
+        for command, names_quoting in cases:
+            with self.subTest(command=command):
+                decision, reason = self.fixture.run_hook(GuardCase("unread code", command, DENY))
+
+                self.assertEqual(decision, DENY, reason)
+                self.assertEqual(quoting in reason, names_quoting, reason)
 
     def test_a_claude_start_in_orca_gives_the_brief_and_surface_reasons_apart(self) -> None:
         """Each check names its own fault, so a broken brief check cannot hide behind a missing surface."""

@@ -69,7 +69,10 @@ PENDING_TAKE_NOTE = "was asked to take the folder"
 PENDING_GUESSED_NOTE = "was asked to run where it may write in this folder"
 GUESSED_WRITE_NOTE = "named this folder and may have written in it"
 LEFT_FILE = "left.txt"
+IDLE_STATE = "idle"
 RESUMED_SESSION = "3f2b9c1e-0d4a-4b7e-9f10-2a3b4c5d6e7f"
+# A desktop-app session whose conversation id has Claude Code's shape, as the tab reopening tool takes it.
+REOPENED = Session("local_reopen0006", "6a7b8c9d-1e2f-4a3b-8c4d-5e6f7a8b9c0d", "다시 여는 세션")
 OTHER_CALL = "call-other"
 SETTLED_GAPS_FILE_NAME = "claude-owner-gaps-settled.jsonl"
 POST_TOOL_USE_FAILURE = "PostToolUseFailure"
@@ -548,7 +551,7 @@ class OwnerGuardTest(unittest.TestCase):
         self.world.write_brief(OWNER, OTHER)
         with working_process(WORKING_PROGRAM, self.worktree, child_terminal) as child:
             self.assertEqual(self.world.bash(OTHER, command, self.world.root), ASK)
-            running = self.world.write_running_session(OWNER.cli, "idle", child.pid)
+            running = self.world.write_running_session(OWNER.cli, IDLE_STATE, child.pid)
             self.assertEqual(self.world.bash(OTHER, command, self.world.root), PASS)
             self.assertEqual(self.world.bash(THIRD, command, self.world.root), ASK)
             self.world.write_running_session(OWNER.cli, "busy", child.pid)
@@ -556,7 +559,7 @@ class OwnerGuardTest(unittest.TestCase):
             running.write_text("{not json", encoding=ENCODING)
             self.assertEqual(self.world.bash(OTHER, command, self.world.root), ASK)
         with working_process(BACKGROUND_PROGRAM, self.worktree, child_terminal) as child:
-            self.world.write_running_session(OWNER.cli, "idle", child.pid)
+            self.world.write_running_session(OWNER.cli, IDLE_STATE, child.pid)
             self.assertEqual(self.world.bash(OTHER, command, self.world.root), ASK)
 
     def test_a_parent_closes_its_finished_childs_tab_beside_claude_codes_own_helpers(self) -> None:
@@ -573,13 +576,13 @@ class OwnerGuardTest(unittest.TestCase):
             with self.subTest(folder=folder):
                 self.world.show_terminals([terminal_row(child_terminal, folder, agent="claude")])
                 with started_working_process(claude_with(CLAUDE_HELPERS), folder, child_terminal) as child:
-                    self.world.write_running_session(OWNER.cli, "idle", child.pid)
+                    self.world.write_running_session(OWNER.cli, IDLE_STATE, child.pid)
                     self.assertEqual(self.world.bash(OTHER, command, self.world.root), PASS)
                     self.assertEqual(self.world.bash(THIRD, command, self.world.root), ASK)
         unregistered = claude_with([*CLAUDE_HELPERS, UNREGISTERED_SERVER_HELPER])
 
         with started_working_process(unregistered, self.worktree, child_terminal) as child:
-            self.world.write_running_session(OWNER.cli, "idle", child.pid)
+            self.world.write_running_session(OWNER.cli, IDLE_STATE, child.pid)
             self.assertEqual(self.world.bash(OTHER, command, self.world.root), ASK)
 
     def test_a_program_a_finished_child_started_through_a_shell_is_asked_about(self) -> None:
@@ -595,7 +598,7 @@ class OwnerGuardTest(unittest.TestCase):
 
         with started_working_process(stand_in, self.world.original, child_terminal) as child:
             wait_for_grandchild(child.pid)
-            self.world.write_running_session(OWNER.cli, "idle", child.pid)
+            self.world.write_running_session(OWNER.cli, IDLE_STATE, child.pid)
             self.assertEqual(self.world.bash(OTHER, command, self.world.root), ASK)
 
     def test_a_tab_whose_claude_code_is_mid_turn_is_not_closed(self) -> None:
@@ -636,7 +639,7 @@ class OwnerGuardTest(unittest.TestCase):
 
                 write_transcript(self.world.config_directory, OWNER.cli, json.dumps(entry) + "\n")
                 with working_process(WORKING_PROGRAM, self.world.original, child_terminal) as child:
-                    self.world.write_running_session(OWNER.cli, "idle", child.pid)
+                    self.world.write_running_session(OWNER.cli, IDLE_STATE, child.pid)
                     self.assertEqual(self.world.bash(OTHER, command, self.world.root), ASK)
 
     def write_chain(self, *sessions: str) -> None:
@@ -661,7 +664,7 @@ class OwnerGuardTest(unittest.TestCase):
 
         self.world.show_terminals([terminal_row(handle, self.world.original, agent="claude")])
         with started_working_process(claude_with([SLEEP_GUARD_HELPER]), self.world.original, handle) as child:
-            self.world.write_running_session(OWNER.cli, "idle", child.pid)
+            self.world.write_running_session(OWNER.cli, IDLE_STATE, child.pid)
             return self.world.bash(caller, f"orca terminal close --terminal {handle}", self.world.root)
 
     def test_the_top_session_closes_a_finished_tab_below_a_closed_tab_it_started(self) -> None:
@@ -711,7 +714,7 @@ class OwnerGuardTest(unittest.TestCase):
             with self.subTest(status=status):
                 self.world.write_running_session(OTHER.cli, status)
                 self.assertEqual(self.close_finished_tab(TERMINAL), ASK)
-        broken = self.world.write_running_session(OTHER.cli, "idle")
+        broken = self.world.write_running_session(OTHER.cli, IDLE_STATE)
         broken.write_text("{not json", encoding=ENCODING)
         self.assertEqual(self.close_finished_tab(TERMINAL), ASK)
         broken.unlink()
@@ -727,7 +730,7 @@ class OwnerGuardTest(unittest.TestCase):
         record.chmod(0o600)
         self.write_chain(OWNER.cli, OTHER.cli, THIRD.cli, TERMINAL.cli)
         self.assertEqual(self.close_finished_tab(TERMINAL), PASS)
-        self.world.write_running_session(THIRD.cli, "idle")
+        self.world.write_running_session(THIRD.cli, IDLE_STATE)
         self.assertEqual(self.close_finished_tab(TERMINAL), ASK)
 
     def test_each_closing_condition_holds_below_the_top_sessions_tabs(self) -> None:
@@ -751,7 +754,7 @@ class OwnerGuardTest(unittest.TestCase):
                 self.world.show_terminals([row])
                 self.write_chain(*chain)
                 with started_working_process(stand_in, self.world.original, handle) as child:
-                    self.world.write_running_session(OWNER.cli, "idle", child.pid)
+                    self.world.write_running_session(OWNER.cli, IDLE_STATE, child.pid)
                     append_entry(self.world.config_directory, OWNER.cli, queued_notice)
                     append_entry(self.world.config_directory, OWNER.cli, make_teammate_entry())
                     self.assertEqual(self.world.bash(TERMINAL, command, self.world.root), PASS)
@@ -764,7 +767,7 @@ class OwnerGuardTest(unittest.TestCase):
                     for status, expected in (("busy", DENY), ("waiting", DENY), ("shell", DENY), ("ready", ASK)):
                         self.world.write_running_session(OWNER.cli, status, child.pid)
                         self.assertEqual(self.world.bash(TERMINAL, command, self.world.root), expected)
-                    self.world.write_running_session(OWNER.cli, "idle", child.pid)
+                    self.world.write_running_session(OWNER.cli, IDLE_STATE, child.pid)
                     (self.world.original / "AGENTS.md").write_text(ROLE_RULES, encoding=ENCODING)
                     self.world.show_terminals([{**row, "title": ROLE_TITLE}])
                     self.assertEqual(self.world.bash(TERMINAL, command, self.world.root), ASK)
@@ -774,10 +777,12 @@ class OwnerGuardTest(unittest.TestCase):
                     with started_working_process(program, self.world.original, handle) as outer:
                         below = wait_for_grandchild(outer.pid) if program is not unregistered else outer.pid
 
-                        self.world.write_running_session(OWNER.cli, "idle", below if program is runner else outer.pid)
+                        self.world.write_running_session(
+                            OWNER.cli, IDLE_STATE, below if program is runner else outer.pid
+                        )
                         self.assertEqual(self.world.bash(TERMINAL, command, self.world.root), ASK)
                 with working_process(BACKGROUND_PROGRAM, self.world.original, handle) as child:
-                    self.world.write_running_session(OWNER.cli, "idle", child.pid)
+                    self.world.write_running_session(OWNER.cli, IDLE_STATE, child.pid)
                     self.assertEqual(self.world.bash(TERMINAL, command, self.world.root), ASK)
 
     def test_a_chain_that_breaks_loops_runs_long_or_passes_another_master_is_asked_about(self) -> None:
@@ -854,8 +859,8 @@ class OwnerGuardTest(unittest.TestCase):
             started_working_process(stand_in, self.world.original, below) as second,
         ):
             self.world.write_running_session(OWNER.cli, "busy", first.pid)
-            self.world.write_running_session(OTHER.cli, "idle", second.pid)
-            self.world.write_running_session(THIRD.cli, "idle").write_text("{not json", encoding=ENCODING)
+            self.world.write_running_session(OTHER.cli, IDLE_STATE, second.pid)
+            self.world.write_running_session(THIRD.cli, IDLE_STATE).write_text("{not json", encoding=ENCODING)
             self.assertEqual(self.world.bash(TERMINAL, command, self.world.root), DENY)
 
     def test_a_finished_child_the_user_wrote_in_or_with_mail_waiting_or_in_a_role_tab_is_asked_about(self) -> None:
@@ -879,7 +884,7 @@ class OwnerGuardTest(unittest.TestCase):
 
         self.world.show_terminals([terminal_row(child_terminal, self.world.original, agent="claude")])
         with started_working_process(claude_with([SLEEP_GUARD_HELPER]), self.world.original, child_terminal) as child:
-            self.world.write_running_session(OWNER.cli, "idle", child.pid)
+            self.world.write_running_session(OWNER.cli, IDLE_STATE, child.pid)
             for number, (entries, expected) in enumerate(cases):
                 with self.subTest(case=number):
                     self.world.write_brief(OWNER, OTHER)
@@ -909,7 +914,7 @@ class OwnerGuardTest(unittest.TestCase):
         with started_working_process(runner, self.world.original, child_terminal) as outer:
             claude = wait_for_grandchild(outer.pid)
 
-            self.world.write_running_session(OWNER.cli, "idle", claude)
+            self.world.write_running_session(OWNER.cli, IDLE_STATE, claude)
             self.assertEqual(self.world.bash(OTHER, command, self.world.root), ASK)
 
     def test_a_servers_words_name_its_program_and_operands_never_a_launcher_alone(self) -> None:
@@ -985,10 +990,10 @@ class OwnerGuardTest(unittest.TestCase):
 
         ended.wait()
         self.assertEqual(self.world.bash(OTHER, reopen, self.world.root), PASS)
-        left = self.world.write_running_session(RESUMED_SESSION, "idle", ended.pid)
+        left = self.world.write_running_session(RESUMED_SESSION, IDLE_STATE, ended.pid)
         self.assertEqual(self.world.bash(OTHER, reopen, self.world.root), PASS)
         left.unlink()
-        running = self.world.write_running_session(RESUMED_SESSION, "idle")
+        running = self.world.write_running_session(RESUMED_SESSION, IDLE_STATE)
         self.assertEqual(self.world.bash(OTHER, reopen, self.world.root), DENY)
         running.write_text("{not json", encoding=ENCODING)
         self.assertEqual(self.world.bash(OTHER, reopen, self.world.root), ASK)
@@ -1553,6 +1558,56 @@ class OwnerClaimTest(unittest.TestCase):
         self.assertEqual(self.world.read_owner_cli(self.worktree), OWNER.cli)
         self.assertFalse(gaps.exists() and gaps.read_text(encoding=ENCODING).strip())
 
+    def test_reopening_the_conversation_that_owned_a_left_folder_neither_asks_nor_takes_it(self) -> None:
+        """The tab reopening tool opens the folder's own owner again there, under its own guards, and refuses a
+        conversation still running, so another session's reopen is no write of its own; an owner still open or running
+        again under a new process, another conversation, words known only when the line runs, other options, a
+        variable set on the line, a Python or a copy of the tool elsewhere, and a write beside it keep the folder the
+        guard's (follow-up of 2026-12-11; review of the plan, 2026-12-28)."""
+        reopen = f"python3 {SCRIPTS_DIRECTORY / 'tab-revive.py'} reopen"
+        folder = shlex.quote(str(self.worktree))
+        passing = [
+            (f"{reopen} {REOPENED.cli} --cwd {folder} --no-bypass --model opus --effort high", self.world.root),
+            (f"{reopen} {REOPENED.cli.upper()}", self.worktree),
+        ]
+        kept = [
+            (f"{reopen} {RESUMED_SESSION} --cwd {folder} --no-bypass --model opus --effort high", self.world.root),
+            (f"{reopen} {RESUMED_SESSION}", self.worktree),
+            (f"{reopen} $(cat id) --cwd {folder}", self.world.root),
+            (f"{reopen} {REOPENED.cli} $OPTIONS --cwd {folder}", self.world.root),
+            (f"python3 ./tab-revive.py reopen {REOPENED.cli}", self.worktree),
+            (f"{reopen} {REOPENED.cli} --bypass", self.worktree),
+            (f"{reopen} {REOPENED.cli} --b", self.worktree),
+            (f"{reopen} {REOPENED.cli} --cwd=x", self.worktree),
+            (f"TAB_REVIVE_STATE_DIR={folder} {reopen} {REOPENED.cli}", self.world.root),
+            (f"PYTHONPATH=./lib {reopen} {REOPENED.cli}", self.worktree),
+            (f"./bin/{reopen} {REOPENED.cli}", self.worktree),
+            (f"sudo -u other {reopen} {REOPENED.cli}", self.worktree),
+            (f"{reopen} {REOPENED.cli} > {folder}/{LEFT_FILE}", self.world.root),
+        ]
+
+        self.world.write_owner(self.worktree, REOPENED)
+        self.world.write_app_record(REOPENED)
+        self.world.write(self.worktree, LEFT_FILE, "left behind\n")
+        self.assertEqual(self.world.bash(OTHER, passing[1][0], self.worktree), DENY)
+        self.world.archive(REOPENED)
+        for command, cwd in passing:
+            with self.subTest(command=command):
+                self.assertEqual(self.world.bash(OTHER, command, cwd), PASS)
+        self.assertEqual(self.world.read_owner_cli(self.worktree), REOPENED.cli)
+        self._check_running_owner_stays_refused(passing[1][0])
+        for command, cwd in kept:
+            with self.subTest(command=command):
+                self.assertNotEqual(self.world.bash(OTHER, command, cwd), PASS)
+
+    def _check_running_owner_stays_refused(self, command: str) -> None:
+        running = self.world.write_running_session(REOPENED.cli, IDLE_STATE)
+
+        try:
+            self.assertNotEqual(self.world.bash(OTHER, command, self.worktree), PASS)
+        finally:
+            running.unlink(missing_ok=True)
+
     def test_a_program_naming_a_clean_folder_whose_owner_left_neither_asks_nor_takes_it(self) -> None:
         command = f"python3 -c \"print(open('{self.worktree}/README.md').read())\""
 
@@ -1582,6 +1637,46 @@ class OwnerClaimTest(unittest.TestCase):
             with self.subTest(command=command):
                 self.assertEqual(self.world.bash(OTHER, command, self.worktree), PASS)
         self.assertEqual(self.world.read_owner_cli(self.worktree), OWNER.cli)
+
+    def test_reflog_lists_read_and_its_other_actions_write(self) -> None:
+        """`git reflog` with no action, a reading action, or only options and their numbers shows the log; any other
+        first word may expire, delete, drop, or write entries, and a git from elsewhere, a variable set on the line, or
+        an option that places Git's programs may run anything (follow-up of 2026-12-06; reviews of the plan and the
+        code, 2026-12-28)."""
+        reads = [
+            "git reflog",
+            "git reflog -n 5",
+            "git reflog -12 --date=iso",
+            "git reflog show HEAD",
+            "git reflog list",
+            "git reflog exists refs/heads/main",
+        ]
+        writes = [
+            "git reflog expire --expire=now --all",
+            "git reflog delete HEAD@{1}",
+            "git reflog drop main",
+            "git reflog write main HEAD HEAD x",
+            "git reflog HEAD",
+            "git -c core.pager=x reflog",
+            "git reflog $ACTION",
+            "git reflog show $X",
+            "printf 'expire\\n' | xargs git reflog",
+            "./git reflog",
+            "git --exec-path=./x reflog",
+            "PAGE=x git --config-env=core.pager=PAGE reflog",
+            "export GIT_PAGER=x; git reflog",
+            "GIT_EXEC_PATH=./x git reflog",
+            "hash -p ./g git; git reflog",
+            "git -c color.ui=$X -c color.ui=never reflog",
+        ]
+
+        self.world.write_owner(self.worktree, OWNER)
+        for command in reads:
+            with self.subTest(command=command):
+                self.assertEqual(self.world.bash(OTHER, command, self.worktree), PASS)
+        for command in writes:
+            with self.subTest(command=command):
+                self.assertEqual(self.world.bash(OTHER, command, self.worktree), DENY)
 
     def test_git_config_writes_still_count_as_writes(self) -> None:
         self.world.write_owner(self.worktree, OWNER)

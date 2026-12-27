@@ -24,8 +24,10 @@ from shell_command import (
     GH_ACCOUNT_VARIABLES,
     GH_EXECUTABLES,
     GH_HOST_VARIABLE,
+    GH_READ_COMMANDS,
     GH_REPOSITORY_VARIABLE,
     GIT_EXECUTABLES,
+    HASHED_PROGRAM_PREFIX,
     LAST_ARGUMENT_NAME,
     LITERAL_TEXT_PROGRAM,
     NAME_REFERENCE_KEY,
@@ -42,6 +44,7 @@ from shell_command import (
     SYSTEM_PROGRAM_FOLDERS,
     CommandCall,
     ExpansionLimitError,
+    GitCommand,
     changes_gh_default_repository,
     expand_bare_command,
     find_script_index,
@@ -52,6 +55,7 @@ from shell_command import (
     list_git_config_changes,
     parse_git_command,
     read_embedded_tool,
+    read_gh_commands,
     read_installed_program_name,
     read_set_options,
     split_ssh_command,
@@ -88,7 +92,8 @@ _TRASH_OPTIONS = frozenset({"-d", "--directory", "-f", "--force", "-r", "-R", "-
 _GIO_PROGRAM = "gio"
 _GIO_TRASH_ACTION = "trash"
 _GIO_TRASH_OPTIONS = frozenset({"-f", "--force"})
-_SAFE_GIT_CONFIG_PREFIXES = ("core.quotepath", "color.")
+_DISPLAY_GIT_SETTING_PATTERN = re.compile(r"core\.quotepath|color(?:\.[a-z0-9-]+)+", re.IGNORECASE)
+_DISPLAY_GIT_VALUE_PATTERN = re.compile(r"[\w #.,-]*")
 _GIT_CONFIG_OPTION = "-c"
 _GIT_LOCATION_VARIABLES = frozenset({"GIT_DIR", "GIT_WORK_TREE", "GIT_INDEX_FILE", "GIT_COMMON_DIR"})
 _GIT_CONFIG_VARIABLE_PREFIX = "GIT_CONFIG"
@@ -154,6 +159,9 @@ _CONFIG_KEY_SEPARATOR = "."
 _OPTIONS_END = "--"
 _STASH_SUBCOMMAND = "stash"
 _STASH_READ_ACTIONS = frozenset({"list", "show"})
+_REFLOG_SUBCOMMAND = "reflog"
+_REFLOG_READ_ACTIONS = frozenset({"show", "list", "exists"})
+_GIT_PROGRAM_PLACE_OPTIONS = ("--config-env", "--exec-path")
 _CLEAN_SUBCOMMAND = "clean"
 _CLEAN_DRY_RUN_LETTER = "n"
 _CLEAN_INTERACTIVE_LETTER = "i"
@@ -220,6 +228,9 @@ _LONG_OPTION_PREFIX = "--"
 _SINGLE_SWITCH_LENGTH = 2
 _GH_PROGRAM = "gh"
 _GH_VERSION_CALLS = (("--version",), ("version",))
+_GH_SEARCH_GROUP = "search"
+_GH_WEB_LETTER = "w"
+_GH_WEB_OPTION = "--web"
 _READING_GH_COMMANDS = {
     "pr": frozenset({"view", "list", "checks", "status", "diff"}),
     "run": frozenset({"view", "list", "watch"}),
@@ -522,7 +533,7 @@ def is_reading_call(call: CommandCall) -> bool:
     elif writes_index >= 0:
         return call.argv[writes_index + 1 : writes_index + 2] == [_REPORT_COMMAND]
     elif git_command is not None:
-        return _is_reading_git(git_command.subcommand, git_command.arguments, git_command.global_options)
+        return _is_reading_git(git_command, call)
     elif program == FIND_PROGRAM:
         return not any(argument in _FIND_WRITING_ACTIONS for argument in arguments)
     elif program in (SORT_PROGRAM, RG_PROGRAM):
@@ -641,11 +652,11 @@ def _names_reading_gh_command(call: CommandCall, reading: list[int]) -> bool:
     return is_known and len(words) == 2 and words[1] in _READING_GH_COMMANDS.get(words[0], frozenset())
 
 
-def _is_reading_git(subcommand: str, arguments: list[str], global_options: list[str]) -> bool:
+def _is_reading_git(git_command: GitCommand, call: CommandCall) -> bool:
     """Read-only subcommands without options that run a program, and Git options without configuration, which may
     name a program (a pager, a diff driver); a configuration Git reads from the environment makes the call writing."""
-    keys = [_read_git_config_key(global_options, index) for index in range(len(global_options))]
-    has_configuration = any(key is not None and not key.startswith(_SAFE_GIT_CONFIG_PREFIXES) for key in keys)
+    subcommand, arguments = git_command.subcommand, git_command.arguments
+    has_configuration = not gives_only_display_settings(git_command)
     runs_program = any(argument.startswith(_PROGRAM_RUNNING_GIT_OPTIONS) for argument in arguments)
 
     if has_configuration or runs_program:
@@ -658,12 +669,57 @@ def _is_reading_git(subcommand: str, arguments: list[str], global_options: list[
         return is_reading_git_config(arguments)
     elif subcommand == _STASH_SUBCOMMAND:
         return bool(arguments[:1]) and arguments[0] in _STASH_READ_ACTIONS
+    elif subcommand == _REFLOG_SUBCOMMAND:
+        return _is_plain_git_call(call, git_command) and _is_reflog_listing(arguments)
     elif subcommand == _CLEAN_SUBCOMMAND:
         return is_git_clean_dry_run(arguments)
     elif subcommand == _APPLY_SUBCOMMAND:
         return _is_apply_summary(arguments)
     else:
         return subcommand in _READING_GIT_SUBCOMMANDS
+
+
+def gives_only_display_settings(git_command: GitCommand) -> bool:
+    """Whether every `-c` setting a git call gives only changes how Git prints, which runs no program and lasts only
+    for that call, with a key and value written out in plain words, since `color.$X` or `color.ui=$X` may bring
+    another `-c` when the line runs (review of the plan, 2026-12-28)."""
+    global_options = git_command.global_options
+    settings = (_read_git_config_setting(global_options, index) for index in range(len(global_options)))
+
+    return all(
+        is_display_git_setting(key) and _DISPLAY_GIT_VALUE_PATTERN.fullmatch(value) is not None
+        for key, value in (setting for setting in settings if setting is not None)
+    )
+
+
+def is_display_git_setting(key: str) -> bool:
+    """`core.quotepath` or a key of the `color` section, the settings that only change how Git prints."""
+    return _DISPLAY_GIT_SETTING_PATTERN.fullmatch(key) is not None
+
+
+def _is_plain_git_call(call: CommandCall, git_command: GitCommand) -> bool:
+    """Whether the installed git runs with every word known before the line runs and nothing on the call or the line
+    that may pick another git or a program it runs: no variable set there, as `GIT_EXEC_PATH`, a loader's, or a
+    hashed path, and no `--config-env` or `--exec-path`, since `xargs git reflog` or `git reflog $X` may get
+    `expire` and a git from elsewhere may do anything (reviews of the plan and the code, 2026-12-28). Only a reflog
+    reads so for now; the other reading subcommands keep their wider reading until a change of their own."""
+    program = read_installed_program_name(call.argv[0]) if call.argv else ""
+    set_names = {*(name for name, _ in call.assignments), *(call.line_variables - {LAST_ARGUMENT_NAME})}
+    places_program = any(option.startswith(_GIT_PROGRAM_PLACE_OPTIONS) for option in git_command.global_options)
+
+    return program in GIT_EXECUTABLES and call.knows_every_word() and not set_names and not places_program
+
+
+def _is_reflog_listing(arguments: Sequence[str]) -> bool:
+    """`git reflog` with a reading action (`show`, `list`, `exists`), or with no words or only options and the
+    numbers they take, as in `git reflog -n 5` or `git reflog -12 --date=iso`, which run `show`; any other first
+    word may be an action that rewrites the reflog, such as `expire`, `delete`, `drop`, or `write` (`git reflog
+    -h`, Git 2.54, read 2026-12-28; follow-up of 2026-12-06, after `git -C <folder> reflog -12 --date=iso` was read
+    as a write)."""
+    is_reading_action = bool(arguments[:1]) and arguments[0] in _REFLOG_READ_ACTIONS
+    is_options_only = all(argument.startswith(OPTION_PREFIX) or argument.isdigit() for argument in arguments)
+
+    return is_reading_action or is_options_only
 
 
 def is_reading_git_config(arguments: Sequence[str]) -> bool:
@@ -732,16 +788,21 @@ def _is_apply_summary(arguments: Sequence[str]) -> bool:
     )
 
 
-def _read_git_config_key(global_options: list[str], index: int) -> str | None:
-    """The key a `-c key=value` or `-ckey=value` global option sets at this position, or None for another option."""
+def _read_git_config_setting(global_options: list[str], index: int) -> tuple[str, str] | None:
+    """The key and value a `-c key=value` or `-ckey=value` global option sets at this position, or None for another
+    option; every option counts, so a key given twice is read twice, as Git reads the last value while the line may
+    give an earlier one other words (review of the code, 2026-12-28)."""
     option = global_options[index]
 
     if option == _GIT_CONFIG_OPTION and index + 1 < len(global_options):
-        return global_options[index + 1].split(VALUE_SEPARATOR, 1)[0].lower()
+        setting = global_options[index + 1]
     elif option.startswith(_GIT_CONFIG_OPTION) and len(option) > len(_GIT_CONFIG_OPTION):
-        return option[len(_GIT_CONFIG_OPTION) :].split(VALUE_SEPARATOR, 1)[0].lower()
+        setting = option[len(_GIT_CONFIG_OPTION) :]
     else:
         return None
+    key, _, value = setting.partition(VALUE_SEPARATOR)
+
+    return key.lower(), value
 
 
 def _is_print_only_sed(call: CommandCall) -> bool:
@@ -1015,7 +1076,8 @@ def _hands_over(call: CommandCall, depth: int, line: Sequence[CommandCall] | Non
     bound_texts = call.stdin_texts if binds_runner else []
     code_texts = [text.casefold() for text in [*list_code_strings(call), *bound_texts] if _may_hold_command(text)]
     keeps_name = program is _CODEX_START and _keeps_codex_name_unrun(call, line)
-    is_passed = not binds_runner and not line_runs_program and (is_reading_call(call) or keeps_name)
+    is_searching = program is _CODEX_START and depth == 0 and _is_plain_gh_search(call, line)
+    is_passed = not binds_runner and not line_runs_program and (is_reading_call(call) or keeps_name or is_searching)
 
     return is_other and not is_passed and any(_names_program(word, depth, program) for word in [*words, *code_texts])
 
@@ -1038,6 +1100,48 @@ def _keeps_codex_name_unrun(call: CommandCall, line: Sequence[CommandCall] | Non
     )
 
     return not hides_words and not runs_program and is_alone and _keeps_name(call, program, call.argv[1:])
+
+
+def _is_plain_gh_search(call: CommandCall, line: Sequence[CommandCall] | None) -> bool:
+    """Whether a call is the installed gh searching GitHub, as `gh search code 'claude|codex'`, which sends its words
+    to GitHub as a query and starts no program they name: no extension can take a built-in command's name (`gh help
+    extension`, gh 2.107.0, read 2026-12-28), every way gh may read the words is a search the shared gh table lets
+    through, no word known only when the line runs may hold an option, no `--web` opens a browser, and it runs on the
+    line itself, not on another computer or as another user or through a wrapper, with no variable, hashed path, or
+    settings file on the line that picks another gh or a program gh runs, as `sets_gh_program` and
+    `moves_gh_account` read them for the gh writes (follow-up of 2026-12-17, after that search was refused as a Codex
+    start; reviews of the plan and the code, 2026-12-28). Only a call of the line itself is read so, since a text
+    read again has no line to check (`_hands_over`)."""
+    program = read_installed_program_name(call.argv[0]) if call.argv else ""
+    commands = read_gh_commands(call) if program in GH_EXECUTABLES else []
+    is_search = bool(commands) and all(
+        command[:1] == (_GH_SEARCH_GROUP,) and command in GH_READ_COMMANDS for command in commands
+    )
+
+    return (
+        is_search
+        and not call.origin
+        and not call.may_hide_options()
+        and not any(map(_opens_gh_browser, call.argv[1:]))
+        and not _changes_gh_lookup(call, line)
+    )
+
+
+def _changes_gh_lookup(call: CommandCall, line: Sequence[CommandCall] | None) -> bool:
+    """Whether the line may make a gh call run another gh or program, or read other settings, read only for a gh
+    search, since the settings check reads every call's written files (30-day replay, 2026-12-28, after an `ln` to
+    `apply_patch` beside it was refused)."""
+    set_names = {*(name for name, _ in call.assignments), *call.line_variables}
+    hashes_program = any(name.startswith(HASHED_PROGRAM_PREFIX) for name in set_names)
+
+    return sets_gh_program(call) or hashes_program or moves_gh_account(line if line is not None else [call])
+
+
+def _opens_gh_browser(word: str) -> bool:
+    """`--web`, or a short bundle holding `w`, read the strict way, since a value letter before it would take it."""
+    is_short_bundle = word.startswith(OPTION_PREFIX) and not word.startswith(_LONG_OPTION_PREFIX)
+
+    return word.startswith(_GH_WEB_OPTION) or (is_short_bundle and _GH_WEB_LETTER in word)
 
 
 def _leaves_files_named(call: CommandCall) -> bool:

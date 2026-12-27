@@ -142,6 +142,7 @@ from path_listing import list_matching_paths
 from project_rules import list_role_titles
 from remote_hosts import SSH_PROGRAM, is_other_computer
 from session_lineage import (
+    CLAUDE_SESSION_ID_PATTERN,
     CLI_SESSION_VARIABLE,
     HOST_SESSION_VARIABLE,
     BriefLinks,
@@ -167,6 +168,7 @@ from shell_command import (
     find_literal_folder,
     find_script_index,
     parse_git_command,
+    read_installed_program_name,
 )
 from tool_calls import COMMAND_KEY, FILE_PATH_KEYS, SHELL_TOOLS, TERMINAL_TOOL, read_call_folder
 from workflow_policy import (
@@ -214,6 +216,12 @@ _CWD_KEY = "cwd"
 _TOOL_USE_KEY = "tool_use_id"
 _SESSION_ARGUMENT = "session"
 _SCRIPTS_DIRECTORY = Path(__file__).resolve().parent
+_TAB_REVIVE_SCRIPT_NAME = "tab-revive.py"
+_TAB_REVIVE_SCRIPT = _SCRIPTS_DIRECTORY / _TAB_REVIVE_SCRIPT_NAME
+_TAB_REVIVE_REOPEN = "reopen"
+_TAB_REVIVE_OPTIONS_START = 2
+_TAB_REVIVE_NO_BYPASS = "--no-bypass"
+_TAB_REVIVE_VALUE_OPTIONS = frozenset({"--model", "--effort", "--cwd", "--worktree"})
 _ENCODING = "utf-8"
 _PENDING_ADDS_DIRECTORY = Path("folder-owner") / "pending-adds"
 _PENDING_PATTERN = "*.json"
@@ -1258,12 +1266,84 @@ def _list_program_uses(call: CommandCall, written_paths: list[Path], what: str) 
     counts instead."""
     launch_folder = _read_launch_folder(call)
     work_dirs = [Path(launch_folder)] if launch_folder is not None else _list_work_dirs(call)
-    known = [*_list_folder_uses(written_paths, what), *_list_folder_uses(work_dirs, what, False)]
+    reopened = _read_reopened_session(call)
+    work_dir_uses = _skip_reopened_owner_folders(_list_folder_uses(work_dirs, what, False), reopened)
+    known = [*_list_folder_uses(written_paths, what), *work_dir_uses]
     known_worktrees = [use.worktree for use in known]
-    named = _list_folder_uses(_list_named_paths(call), what)
+    named_paths = [path for path in _list_named_paths(call) if reopened is None or path != _TAB_REVIVE_SCRIPT]
+    named = _skip_reopened_owner_folders(_list_folder_uses(named_paths, what), reopened)
     guessed = [dataclasses.replace(use, is_guessed=True) for use in named if use.worktree not in known_worktrees]
 
     return [*known, *guessed]
+
+
+def _read_reopened_session(call: CommandCall) -> str | None:
+    """The conversation the installed `tab-revive.py reopen <conversation id>` opens again, None for any other call:
+    one with other words than the options that only say how to open it (so not `--bypass`, which widens what the
+    reopened conversation may do, nor `--b`, which argparse reads as it), a word known only when the line runs, a
+    variable set on the line (the tool's own `TAB_REVIVE_*` settings, Python's, or the search path), a Python from
+    outside the system folders, or a run on another computer, as another user, or through a wrapper (reviews of the
+    plan and the code, 2026-12-28). Running the installed tool writes nothing in the folder it is installed in, which
+    is a task worktree only while its own tests run there."""
+    index = _find_installed_script(call, _TAB_REVIVE_SCRIPT_NAME)
+    is_installed_start = index == 0 or (index == 1 and read_installed_program_name(call.argv[0]) != "")
+    arguments = call.argv[index + 1 :] if index >= 0 else []
+    is_plain = not (call.origin or call.assignments or call.line_variables or call.runs_unread_code)
+    is_reopen = (
+        is_installed_start
+        and is_plain
+        and call.knows_every_word()
+        and arguments[:1] == [_TAB_REVIVE_REOPEN]
+        and len(arguments) >= _TAB_REVIVE_OPTIONS_START
+        and _has_plain_reopen_options(arguments[_TAB_REVIVE_OPTIONS_START:])
+    )
+
+    return arguments[1].lower() if is_reopen and CLAUDE_SESSION_ID_PATTERN.fullmatch(arguments[1]) else None
+
+
+def _has_plain_reopen_options(words: list[str]) -> bool:
+    """Only `--no-bypass` and the options that name a model, an effort, or a folder, each written in full with a value
+    that is no option (`tab-revive.py reopen --help`)."""
+    index = 0
+
+    while index < len(words):
+        value = words[index + 1] if index + 1 < len(words) else OPTION_PREFIX
+
+        if words[index] == _TAB_REVIVE_NO_BYPASS:
+            index += 1
+        elif words[index] in _TAB_REVIVE_VALUE_OPTIONS and not value.startswith(OPTION_PREFIX):
+            index += 2
+        else:
+            return False
+    return True
+
+
+def _skip_reopened_owner_folders(uses: list[_FolderUse], session_id: str | None) -> list[_FolderUse]:
+    """Uses of a folder whose recorded owner is the conversation a reopen opens again, and has left, are no writes of
+    this session: the reopened conversation runs there as that owner, under its own guards, and the reopen refuses a
+    conversation still running; an owner still open keeps the folder refused (follow-up of 2026-12-11, after two
+    reopens of a closed tab in its own folder asked to take that folder over)."""
+    return [use for use in uses if session_id is None or not _is_left_by(use.worktree, session_id)]
+
+
+def _is_left_by(worktree: LinkedWorktree, session_id: str) -> bool:
+    """Whether the folder's recorded owner is this conversation, its record says it left, and it runs nowhere now,
+    since a conversation reopened earlier under a new process keeps the old record until it writes there (review of
+    the plan, 2026-12-28)."""
+    owner = read_owner(worktree)
+
+    if owner is not None and (owner.owner.cli_session or "").lower() == session_id:
+        return read_owner_state(owner) == OwnerState.GONE and not _runs_anywhere(session_id)
+    else:
+        return False
+
+
+def _runs_anywhere(session_id: str) -> bool:
+    """True also when the running conversations cannot be read, so the folder stays refused."""
+    try:
+        return find_running_session(session_id) is not None or bool(list_session_processes(session_id))
+    except (OSError, CommandError):
+        return True
 
 
 def _read_launch_folder(call: CommandCall) -> str | None:
