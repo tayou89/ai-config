@@ -19,7 +19,14 @@ sys.path.insert(0, str(REPOSITORY_ROOT / "scripts"))
 
 import plain_words  # noqa: E402
 import time_budget
-from program_inputs import PEER_HEADER, PEER_NOTE
+from program_inputs import (
+    APP_CONTEXT_BLOCK,
+    ORCA_NOTICE,
+    PEER_HEADER,
+    PEER_NOTE,
+    make_desktop_entry,
+    make_queued_entry,
+)
 
 WRAP_UP_TOOL = "mcp__ccd_turn__wrap_up"
 QUESTION_TOOL = "AskUserQuestion"
@@ -273,6 +280,34 @@ class PlainWordsHookTest(unittest.TestCase):
         transcript = self._write_transcript([_user("<pasted_content id=1>비밀 읽기 장치를 고쳐</pasted_content>")])
 
         self.assertNotIn("비밀 읽기 장치", self._run_stop(FAILED_CLOSING, transcript)["reason"])
+
+    def test_words_typed_during_a_turn_are_the_users(self) -> None:
+        """What the user types while a turn runs reaches the transcript only as a queued command attachment, so its
+        words were listed as names the user never wrote (follow-up row from 2026-12-08); Orca's notice with a session's
+        own `/rename` joined to it, queued the same way, is not the user's."""
+        typed = self._write_transcript([_user("고쳐 줘"), make_queued_entry("비밀 읽기 장치를 고쳐")])
+        joined = self._write_transcript([_user("고쳐 줘"), make_queued_entry(f"{ORCA_NOTICE}\n/rename 비밀 읽기 장치")])
+
+        self.assertNotIn("비밀 읽기 장치", self._run_stop(FAILED_CLOSING, typed)["reason"])
+        self.assertIn("비밀 읽기 장치", self._run_stop(FAILED_CLOSING, joined)["reason"])
+
+    def test_desktop_prompts_open_turns_and_words_beside_notes_and_results_are_the_users(self) -> None:
+        """The desktop app puts a reminder part before the user's message, so the whole entry read as a folded notice
+        and no turn opened there (re-review 2026-12-27: 1,388 turns in 790 transcripts), leaving an earlier turn's
+        search counted; the user's words after the app's artifact note, and those typed into a permission dialog
+        beside a tool's result, are names the user wrote."""
+        searched = _assistant("", [_tool_use("Bash", {"command": "python3 scripts/past-answers.py find 규칙"})])
+        later_turn = self._write_transcript([_user("고쳐 줘"), searched, make_desktop_entry("다음도 해 줘")])
+        dialog_words = {"type": "text", "text": "비밀 읽기 장치는 왜 묻지?"}
+        result = {"type": "tool_result", "tool_use_id": "toolu_1", "content": "거절됨"}
+        noted = make_desktop_entry(f"{APP_CONTEXT_BLOCK}\n\n비밀 읽기 장치를 고쳐")
+        in_dialog = self._write_transcript(
+            [_user("고쳐 줘"), {**_user(""), "message": {"role": "user", "content": [result, dialog_words]}}]
+        )
+
+        self.assertEqual(self._run_stop(FAILED_CLOSING, later_turn)["decision"], "block")
+        self.assertNotIn("비밀 읽기 장치", self._run_stop(FAILED_CLOSING, self._write_transcript([noted]))["reason"])
+        self.assertNotIn("비밀 읽기 장치", self._run_stop(FAILED_CLOSING, in_dialog)["reason"])
 
     def test_program_notice_opens_a_turn_but_is_not_the_users_words(self) -> None:
         searched = _assistant("", [_tool_use("Bash", {"command": "python3 scripts/past-answers.py find 규칙"})])
