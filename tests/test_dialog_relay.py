@@ -373,7 +373,7 @@ class GuardRecordTest(TranscriptCase):
     def test_the_worktree_guard_notes_no_gap_for_a_dialog_nobody_sees(self) -> None:
         guard = load_script("worktree-guard-hook")
         verdict = guard._Verdict([], ["take the folder?"], [], offered_gaps=[("worktree", ["gap"])])
-        call = guard._PendingCall("toolu_1", None)
+        call = guard._PendingCall("toolu_1", None, lambda: guard.CallReference("toolu_1", "transcript.jsonl"))
 
         for is_shown, calls in [(True, 1), (False, 0)]:
             with (
@@ -385,6 +385,23 @@ class GuardRecordTest(TranscriptCase):
 
                 self.assertEqual(decision["hookSpecificOutput"]["permissionDecision"], "ask")
                 self.assertEqual((offer.call_count, pending.call_count), (calls, calls))
+
+    def test_the_worktree_guard_refuses_a_gap_dialog_it_cannot_keep_with_its_call(self) -> None:
+        """The commit counts a gap dialog only by its call's transcript, so one kept without it would be refused after
+        the user approved it (follow-up of 2026-12-11)."""
+        guard = load_script("worktree-guard-hook")
+        verdict = guard._Verdict([], ["accept the gaps?"], [], offered_gaps=[("worktree", ["gap"])])
+        call = guard._PendingCall("toolu_1", None, lambda: None)
+
+        with (
+            mock.patch.object(guard, "offer_gaps") as offer,
+            mock.patch.object(guard, "_add_pending_gaps") as pending,
+        ):
+            decision = guard._settle_verdict(verdict, lambda: None, call, lambda: True)
+
+        self.assertEqual(decision["hookSpecificOutput"]["permissionDecision"], "deny")
+        self.assertIn("no call id", decision["hookSpecificOutput"]["permissionDecisionReason"])
+        self.assertEqual((offer.call_count, pending.call_count), (0, 0))
 
     def test_the_bypass_guard_logs_a_relayed_ask_as_relayed(self) -> None:
         guard = load_script("bypass-guard-hook")

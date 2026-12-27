@@ -17,6 +17,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import time
 import unittest
 from collections.abc import Callable
 from contextlib import redirect_stderr, redirect_stdout
@@ -24,6 +25,7 @@ from pathlib import Path
 from typing import Any
 from unittest import mock
 
+from owner_world import CALL_RAN, HOOK_REFUSAL, USER_REFUSAL, write_result_line
 from workflow_world import BASE, SCRIPTS_DIRECTORY, WorkflowWorld, load_script
 
 workflow_policy = load_script("workflow_policy")
@@ -34,6 +36,7 @@ pr_merge = load_script("pr-merge")
 local_integrate = load_script("local-integrate")
 path_listing = importlib.import_module("path_listing")
 session_writes = importlib.import_module("session_writes")
+session_lineage = importlib.import_module("session_lineage")
 
 WORKTREE_GUARD = SCRIPTS_DIRECTORY / "worktree-guard-hook.py"
 SHELL_GUARD = SCRIPTS_DIRECTORY / "shell-guard-hook.py"
@@ -57,6 +60,8 @@ GIT_SETTINGS = ("-c", "user.name=Test", "-c", "user.email=test@example.com", "-c
 GIT_FAILURE = subprocess.CompletedProcess([], 128, stdout="", stderr="fatal")
 BLOB_FAILURE = subprocess.CompletedProcess([], 128, stdout=b"", stderr=b"fatal")
 RESTORE_FROM_HEAD = ("--source=HEAD", "--staged", "--worktree")
+OFFER_CALL = session_lineage.CallReference("toolu_offer", "offer-transcript.jsonl")
+APPROVAL_EXPIRED_SECONDS = 31 * 60
 
 
 def has_object(repository: Path, name: str | None) -> bool:
@@ -429,7 +434,7 @@ class ShellGuardFailureTest(unittest.TestCase):
             offers = session_writes.get_record_directory() / SESSION_ID / "offered-includes.jsonl"
             judgment = shell_guard.judge(INCLUDE_COMMAND, str(self.original), SESSION_ID)
             was_written = offers.exists()
-            output = shell_guard.store_offers(judgment, SESSION_ID, lambda: True)
+            output = shell_guard.store_offers(judgment, SESSION_ID, lambda: True, lambda: OFFER_CALL)
 
             self.assertTrue(offers.exists())
         self.assertFalse(was_written)
@@ -444,7 +449,7 @@ class ShellGuardFailureTest(unittest.TestCase):
         with mock.patch.dict(os.environ, environment):
             offers = session_writes.get_record_directory() / SESSION_ID / "offered-includes.jsonl"
             judgment = shell_guard.judge(INCLUDE_COMMAND, str(self.original), SESSION_ID)
-            output = shell_guard.store_offers(judgment, SESSION_ID, lambda: False)
+            output = shell_guard.store_offers(judgment, SESSION_ID, lambda: False, lambda: OFFER_CALL)
 
             self.assertFalse(offers.exists())
         self.assertEqual(output["hookSpecificOutput"]["permissionDecision"], ASK)
@@ -462,7 +467,7 @@ class ShellGuardFailureTest(unittest.TestCase):
             was_stored = has_object(self.original, blob)
 
             (self.original / "README.md").write_text("a later change\n", encoding="utf-8")
-            shell_guard.store_offers(judgment, SESSION_ID, lambda: True)
+            shell_guard.store_offers(judgment, SESSION_ID, lambda: True, lambda: OFFER_CALL)
         self.assertFalse(was_stored)
         self.assertTrue(has_object(self.original, blob))
 
@@ -495,10 +500,24 @@ class ShellGuardFailureTest(unittest.TestCase):
         with mock.patch.dict(os.environ, environment):
             judgment = shell_guard.judge(INCLUDE_COMMAND, str(self.original), SESSION_ID)
             (self.original / ".gitattributes").write_text("README.md text\n", encoding="utf-8")
-            output = shell_guard.store_offers(judgment, SESSION_ID, lambda: True)
+            output = shell_guard.store_offers(judgment, SESSION_ID, lambda: True, lambda: OFFER_CALL)
         self.assertEqual(judgment.output["hookSpecificOutput"]["permissionDecision"], ASK)
         self.assertEqual(output["hookSpecificOutput"]["permissionDecision"], DENY)
         self.assertIn("than the guard judged", output["hookSpecificOutput"]["permissionDecisionReason"])
+
+    def test_an_include_dialog_that_cannot_be_kept_with_its_call_is_refused(self) -> None:
+        """The wrapper counts a dialog only by its call's transcript, so a dialog kept without it would be refused
+        after the user approved it; the guard refuses at once instead."""
+        environment = {"CLAUDE_CONFIG_DIR": str(self.guard.config_directory)}
+
+        with mock.patch.dict(os.environ, environment):
+            offers = session_writes.get_record_directory() / SESSION_ID / "offered-includes.jsonl"
+            judgment = shell_guard.judge(INCLUDE_COMMAND, str(self.original), SESSION_ID)
+            output = shell_guard.store_offers(judgment, SESSION_ID, lambda: True, lambda: None)
+
+            self.assertFalse(offers.exists())
+        self.assertEqual(output["hookSpecificOutput"]["permissionDecision"], DENY)
+        self.assertIn("no call id", output["hookSpecificOutput"]["permissionDecisionReason"])
 
     def test_a_dialog_record_that_cannot_be_written_refuses_the_call(self) -> None:
         environment = {"CLAUDE_CONFIG_DIR": str(self.guard.config_directory)}
@@ -509,7 +528,7 @@ class ShellGuardFailureTest(unittest.TestCase):
             mock.patch.object(shell_guard, "add_include_offer", side_effect=failure),
         ):
             judgment = shell_guard.judge(INCLUDE_COMMAND, str(self.original), SESSION_ID)
-            output = shell_guard.store_offers(judgment, SESSION_ID, lambda: True)
+            output = shell_guard.store_offers(judgment, SESSION_ID, lambda: True, lambda: OFFER_CALL)
         self.assertEqual(output["hookSpecificOutput"]["permissionDecision"], DENY)
         self.assertIn("the record folder is full", output["hookSpecificOutput"]["permissionDecisionReason"])
 
@@ -834,9 +853,152 @@ class IncludeRecordTest(unittest.TestCase):
         self.repository = root / "repository"
         run_git(root, "init", "-q", str(self.repository))
         (self.repository / NOTES).write_text("typed by a person\n", encoding=ENCODING)
+        self.transcript = root / "transcript.jsonl"
+        self.transcript.touch()
+        self.call = session_lineage.CallReference("toolu_running", str(self.transcript))
+
+    def turn_down(self, call_id: str, decision: dict[str, str]) -> session_lineage.CallReference:
+        """A call whose result line says its permission step turned it down before it ran."""
+        write_result_line(self.transcript, call_id, decision)
+        return session_lineage.CallReference(call_id, str(self.transcript))
+
+    def test_a_dialog_whose_call_was_turned_down_counts_as_none(self) -> None:
+        """Another hook's refusal kept the dialog from the user, and the user's no declined it, so neither lets the
+        wrapper commit its lines when it runs where the guard did not see it (follow-up of 2026-12-11)."""
+        for name, decision in {"another hook": HOOK_REFUSAL, "the user": USER_REFUSAL}.items():
+            with self.subTest(refused_by=name):
+                refused = self.turn_down(f"toolu_refused_by_{name.replace(' ', '_')}", decision)
+
+                session_writes.add_include_offer(SESSION_ID, str(self.repository), [NOTES], refused)
+                with self.assertRaises(session_writes.IncludeUnshownError):
+                    session_writes.approve_include(SESSION_ID, str(self.repository), [NOTES])
+
+    def test_a_declined_dialog_lets_no_older_dialog_stand_in(self) -> None:
+        """A dialog whose call ended, as when its approval lapsed, does not stand in for a newer one the user declined
+        (review, 2026-12-27)."""
+        older = session_lineage.CallReference("toolu_older", str(self.transcript))
+        declined = self.turn_down("toolu_no", USER_REFUSAL)
+
+        session_writes.add_include_offer(SESSION_ID, str(self.repository), [NOTES], older)
+        write_result_line(self.transcript, older.call_id, CALL_RAN)
+        session_writes.add_include_offer(SESSION_ID, str(self.repository), [NOTES], declined)
+        with self.assertRaises(session_writes.IncludeUnshownError):
+            session_writes.approve_include(SESSION_ID, str(self.repository), [NOTES])
+
+    def test_a_dialog_counts_once_and_a_retry_passes_on_its_approval_until_it_lapses(self) -> None:
+        """The guard lets a retry of the same contents through for half an hour without a dialog, so the wrapper takes
+        the approval it made from the dialog; once that lapses, the used dialog counts as none, even while its call
+        has no result, as one moved to the background has none."""
+        offered = session_writes.add_include_offer(SESSION_ID, str(self.repository), [NOTES], self.call)
+        approved = session_writes.approve_include(SESSION_ID, str(self.repository), [NOTES])
+        later = time.time() + APPROVAL_EXPIRED_SECONDS
+        unshown = session_writes.IncludeUnshownError
+
+        self.assertEqual(approved, offered)
+        self.assertEqual(session_writes.approve_include(SESSION_ID, str(self.repository), [NOTES]), approved)
+        with mock.patch.object(session_writes.time, "time", return_value=later), self.assertRaises(unshown):
+            session_writes.approve_include(SESSION_ID, str(self.repository), [NOTES])
+        write_result_line(self.transcript, self.call.call_id, CALL_RAN)
+        self.assertEqual(session_writes.approve_include(SESSION_ID, str(self.repository), [NOTES]), approved)
+
+    def test_a_retry_passes_on_a_recent_approval_after_a_newer_dialog_for_the_same_contents_was_declined(self) -> None:
+        """The guard lets such a retry through without a dialog, on the approval the user gave for these contents, so
+        the wrapper does too; once that approval lapses, the declined dialog counts as none."""
+        later = time.time() + APPROVAL_EXPIRED_SECONDS
+        approved = session_writes.add_include_offer(SESSION_ID, str(self.repository), [NOTES], self.call)
+        declined = self.turn_down("toolu_no", USER_REFUSAL)
+
+        session_writes.approve_include(SESSION_ID, str(self.repository), [NOTES])
+        session_writes.add_include_offer(SESSION_ID, str(self.repository), [NOTES], declined)
+        self.assertEqual(session_writes.approve_include(SESSION_ID, str(self.repository), [NOTES]), approved)
+        with mock.patch.object(session_writes.time, "time", return_value=later):
+            self.assertRaises(
+                session_writes.IncludeUnshownError,
+                session_writes.approve_include,
+                SESSION_ID,
+                str(self.repository),
+                [NOTES],
+            )
+
+    def test_one_call_commits_each_set_of_files_its_dialogs_showed(self) -> None:
+        """A command may run the wrapper once per set of files, each with a dialog of its own for the same call."""
+        other = "other.txt"
+        later = time.time() + APPROVAL_EXPIRED_SECONDS
+
+        (self.repository / other).write_text("typed too\n", encoding=ENCODING)
+        for paths in [[NOTES], [other]]:
+            session_writes.add_include_offer(SESSION_ID, str(self.repository), paths, self.call)
+        for paths in [[NOTES], [other]]:
+            with self.subTest(paths=paths):
+                self.assertTrue(session_writes.approve_include(SESSION_ID, str(self.repository), paths))
+                with mock.patch.object(session_writes.time, "time", return_value=later):
+                    self.assertRaises(
+                        session_writes.IncludeUnshownError,
+                        session_writes.approve_include,
+                        SESSION_ID,
+                        str(self.repository),
+                        paths,
+                    )
+
+    def test_a_newer_dialog_whose_call_cannot_be_read_lets_no_older_one_stand_in(self) -> None:
+        gone = session_lineage.CallReference("toolu_gone", str(self.transcript.parent / "gone.jsonl"))
+
+        session_writes.add_include_offer(SESSION_ID, str(self.repository), [NOTES], self.call)
+        session_writes.add_include_offer(SESSION_ID, str(self.repository), [NOTES], gone)
+        with self.assertRaises(session_writes.IncludeUnshownError):
+            session_writes.approve_include(SESSION_ID, str(self.repository), [NOTES])
+
+    def test_contents_approved_before_a_newer_dialog_still_need_that_dialog(self) -> None:
+        """As before dialogs kept their call, the newest dialog decides: contents an earlier dialog showed, put back
+        after a newer dialog showed others, are refused as changed."""
+        first = (self.repository / NOTES).read_text(encoding=ENCODING)
+        newer = session_lineage.CallReference("toolu_newer", str(self.transcript))
+
+        session_writes.add_include_offer(SESSION_ID, str(self.repository), [NOTES], self.call)
+        session_writes.approve_include(SESSION_ID, str(self.repository), [NOTES])
+        (self.repository / NOTES).write_text(f"{first}and more\n", encoding=ENCODING)
+        session_writes.add_include_offer(SESSION_ID, str(self.repository), [NOTES], newer)
+        (self.repository / NOTES).write_text(first, encoding=ENCODING)
+        with self.assertRaises(session_writes.IncludeChangedError):
+            session_writes.approve_include(SESSION_ID, str(self.repository), [NOTES])
+
+    def test_an_approval_of_more_files_does_not_cover_fewer(self) -> None:
+        other = "other.txt"
+
+        (self.repository / other).write_text("typed too\n", encoding=ENCODING)
+        session_writes.add_include_offer(SESSION_ID, str(self.repository), [NOTES, other], self.call)
+        session_writes.approve_include(SESSION_ID, str(self.repository), [NOTES, other])
+        with self.assertRaises(session_writes.IncludeUnshownError):
+            session_writes.approve_include(SESSION_ID, str(self.repository), [NOTES])
+
+    def test_a_newest_dialog_naming_its_call_in_damaged_fields_does_not_fall_back(self) -> None:
+        offers = session_writes.get_record_directory() / SESSION_ID / "offered-includes.jsonl"
+
+        session_writes.add_include_offer(SESSION_ID, str(self.repository), [NOTES], self.call)
+        entry = json.loads(offers.read_text(encoding=ENCODING).splitlines()[-1])
+
+        with offers.open("a", encoding=ENCODING) as file:
+            file.write(json.dumps({**entry, "call": 1}) + "\n")
+        with self.assertRaises(session_writes.IncludeRecordError):
+            session_writes.approve_include(SESSION_ID, str(self.repository), [NOTES])
+
+    def test_a_dialog_kept_without_its_call_or_with_an_unreadable_transcript_counts_as_none(self) -> None:
+        """A dialog kept before dialogs kept their call, or one whose transcript is gone, may have been turned down."""
+        offers = session_writes.get_record_directory() / SESSION_ID / "offered-includes.jsonl"
+        gone = session_lineage.CallReference("toolu_gone", str(self.transcript.parent / "gone.jsonl"))
+
+        session_writes.add_include_offer(SESSION_ID, str(self.repository), [NOTES], gone)
+        with self.assertRaises(session_writes.IncludeUnshownError):
+            session_writes.approve_include(SESSION_ID, str(self.repository), [NOTES])
+        entry = json.loads(offers.read_text(encoding=ENCODING).splitlines()[-1])
+
+        with offers.open("a", encoding=ENCODING) as file:
+            file.write(json.dumps({"root": entry["root"], "blobs": entry["blobs"], "time": entry["time"]}) + "\n")
+        with self.assertRaises(session_writes.IncludeUnshownError):
+            session_writes.approve_include(SESSION_ID, str(self.repository), [NOTES])
 
     def test_a_session_without_a_record_keeps_its_dialog_and_its_approval(self) -> None:
-        offered = session_writes.add_include_offer(SESSION_ID, str(self.repository), [NOTES])
+        offered = session_writes.add_include_offer(SESSION_ID, str(self.repository), [NOTES], self.call)
         approved = session_writes.approve_include(SESSION_ID, str(self.repository), [NOTES])
 
         self.assertEqual(approved, offered)
@@ -847,7 +1009,7 @@ class IncludeRecordTest(unittest.TestCase):
             session_writes.approve_include(SESSION_ID, str(self.repository), [NOTES])
 
     def test_a_file_changed_after_its_dialog_is_refused(self) -> None:
-        session_writes.add_include_offer(SESSION_ID, str(self.repository), [NOTES])
+        session_writes.add_include_offer(SESSION_ID, str(self.repository), [NOTES], self.call)
         (self.repository / NOTES).write_text("typed by a person\nand more\n", encoding=ENCODING)
         with self.assertRaises(session_writes.IncludeChangedError):
             session_writes.approve_include(SESSION_ID, str(self.repository), [NOTES])
@@ -855,12 +1017,12 @@ class IncludeRecordTest(unittest.TestCase):
     def test_a_newest_dialog_line_that_cannot_be_read_does_not_fall_back_to_an_older_dialog(self) -> None:
         offers = session_writes.get_record_directory() / SESSION_ID / "offered-includes.jsonl"
 
-        session_writes.add_include_offer(SESSION_ID, str(self.repository), [NOTES])
+        session_writes.add_include_offer(SESSION_ID, str(self.repository), [NOTES], self.call)
         with offers.open("a", encoding=ENCODING) as file:
             file.write("{broken\n")
         with self.assertRaises(session_writes.IncludeRecordError):
             session_writes.approve_include(SESSION_ID, str(self.repository), [NOTES])
-        session_writes.add_include_offer(SESSION_ID, str(self.repository), [NOTES])
+        session_writes.add_include_offer(SESSION_ID, str(self.repository), [NOTES], self.call)
         self.assertTrue(session_writes.approve_include(SESSION_ID, str(self.repository), [NOTES]))
 
     def test_a_newest_dialog_line_with_a_damaged_field_does_not_fall_back_to_an_older_dialog(self) -> None:
@@ -876,21 +1038,21 @@ class IncludeRecordTest(unittest.TestCase):
 
         for name, line in damaged.items():
             with self.subTest(name=name):
-                session_writes.add_include_offer(SESSION_ID, root, [NOTES])
+                session_writes.add_include_offer(SESSION_ID, root, [NOTES], self.call)
                 with offers.open("ab") as file:
                     file.write(line + b"\n")
                 with self.assertRaises(session_writes.IncludeRecordError):
                     session_writes.approve_include(SESSION_ID, root, [NOTES])
-                session_writes.add_include_offer(SESSION_ID, root, [NOTES])
+                session_writes.add_include_offer(SESSION_ID, root, [NOTES], self.call)
                 self.assertTrue(session_writes.approve_include(SESSION_ID, root, [NOTES]))
 
     def test_a_dialog_line_cut_off_before_its_end_lets_the_next_dialog_read(self) -> None:
         offers = session_writes.get_record_directory() / SESSION_ID / "offered-includes.jsonl"
 
-        session_writes.add_include_offer(SESSION_ID, str(self.repository), [NOTES])
+        session_writes.add_include_offer(SESSION_ID, str(self.repository), [NOTES], self.call)
         with offers.open("a", encoding=ENCODING) as file:
             file.write('{"root": "cut off')
-        session_writes.add_include_offer(SESSION_ID, str(self.repository), [NOTES])
+        session_writes.add_include_offer(SESSION_ID, str(self.repository), [NOTES], self.call)
         self.assertTrue(session_writes.approve_include(SESSION_ID, str(self.repository), [NOTES]))
 
     def test_a_record_whose_repositories_cannot_be_read_raises(self) -> None:
@@ -906,7 +1068,7 @@ class IncludeRecordTest(unittest.TestCase):
     def test_transcripts_that_cannot_be_listed_raise_rather_than_make_a_late_record_complete(self) -> None:
         projects = session_writes._get_config_directory() / "projects"
 
-        session_writes.add_include_offer(SESSION_ID, str(self.repository), [NOTES])
+        session_writes.add_include_offer(SESSION_ID, str(self.repository), [NOTES], self.call)
         projects.mkdir()
         projects.chmod(0o000)
         self.addCleanup(projects.chmod, 0o755)

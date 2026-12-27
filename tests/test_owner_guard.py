@@ -54,6 +54,7 @@ from owner_world import (
     started_working_process,
     terminal_row,
     working_process,
+    write_result_line,
     write_transcript,
 )
 from program_inputs import make_queued_entry, make_teammate_entry, make_typed_entry
@@ -109,18 +110,6 @@ GRANDCHILD_WAIT_SECONDS = 10
 GRANDCHILD_POLL_SECONDS = 0.05
 # Longer than the 256 KiB session_lineage reads of a transcript's head, so the first prompt cannot be read.
 PAST_HEAD_READ_LENGTH = 300_000
-
-
-def write_result_line(transcript: Path, call_id: str, decision: dict[str, str]) -> None:
-    """The line Claude Code writes for a call's result, with how its permission step ended."""
-    entry = {
-        "type": "user",
-        "message": {"role": "user", "content": [{"type": "tool_result", "tool_use_id": call_id, "content": ""}]},
-        "permissionDecision": decision,
-    }
-
-    with transcript.open("a", encoding=ENCODING) as stream:
-        stream.write(json.dumps(entry) + "\n")
 
 
 def write_call_line(transcript: Path, call_id: str, command: str, cwd: Path) -> None:

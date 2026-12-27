@@ -132,6 +132,19 @@ _MACHINE_ID_PATH = Path("/etc/machine-id")
 _PID_NAMESPACE_PATH = "/proc/self/ns/pid"
 _IDLE_STATUS = "idle"
 _DENIAL_AFTER_RUN_KEY = "toolDenialAfterRun"
+_HOOK_TRANSCRIPT_KEY = "transcript_path"
+_HOOK_SESSION_KEY = "session_id"
+_HOOK_AGENT_KEY = "agent_id"
+_SUBAGENTS_FOLDER = "subagents"
+_AGENT_TRANSCRIPT_PREFIX = "agent-"
+_CALL_FIELD = "call"
+_CALL_TRANSCRIPT_FIELD = "transcript"
+_TOOL_USE_RESULT_KEY = "toolUseResult"
+_BACKGROUND_TASK_KEY = "backgroundTaskId"
+_STDOUT_KEY = "stdout"
+_STDERR_KEY = "stderr"
+_INTERRUPTED_KEY = "interrupted"
+_IS_ERROR_KEY = "is_error"
 _SESSION_WORD_EDGE = "0-9A-Za-z-"
 _SHORT_RESUME_OPTION = "-r"
 DIALOG_SWITCH_VARIABLE = "SUB_SESSION_QUESTION"
@@ -165,11 +178,49 @@ class RecordedCall:
 
 @dataclass(frozen=True)
 class CallOutcome:
-    """What a transcript records of one call: whether its permission step turned it down before it ran, and the call
-    itself, None when no line holds it."""
+    """What a transcript records of one call: whether its permission step turned it down before it ran, the call
+    itself, None when no line holds it, and whether it may be over: a result of the call, whatever it says, other than
+    the one Claude Code writes as it moves a command to the background, which keeps running, or a line naming the call
+    that cannot be read, which may be its result."""
 
     turned_down: bool
     recorded: RecordedCall | None
+    may_be_over: bool = False
+
+
+@dataclass(frozen=True)
+class CallReference:
+    """One tool call as its conversation's transcript names it: the call's id and that transcript, a subagent's own for
+    its calls. A record a hook writes before a call keeps it, so whoever reads the record later can tell from the
+    transcript whether the call still runs or has ended, turned down included, which no hook can know at that step:
+    Claude Code runs a step's hooks in parallel and takes the strictest answer (hooks reference, read 2026-12-27), and
+    the user answers after them."""
+
+    call_id: str
+    transcript: str
+
+    @classmethod
+    def read_fields(cls, data: dict[str, Any]) -> CallReference | None:
+        """The call a record's fields name, or None for a record without both, such as one written before records
+        kept the call."""
+        call_id = data.get(_CALL_FIELD)
+        transcript = data.get(_CALL_TRANSCRIPT_FIELD)
+
+        if isinstance(call_id, str) and call_id and isinstance(transcript, str) and transcript:
+            return cls(call_id, transcript)
+        else:
+            return None
+
+    @classmethod
+    def has_damaged_fields(cls, data: dict[str, Any]) -> bool:
+        """Whether a record names a call in fields that do not read as one, so the record is damaged rather than one
+        written before records kept the call."""
+        is_named = _CALL_FIELD in data or _CALL_TRANSCRIPT_FIELD in data
+
+        return is_named and cls.read_fields(data) is None
+
+    def to_fields(self) -> dict[str, str]:
+        return {_CALL_FIELD: self.call_id, _CALL_TRANSCRIPT_FIELD: self.transcript}
 
 
 @dataclass(frozen=True)
@@ -413,6 +464,38 @@ def read_call_outcomes(transcript_path: str, call_ids: Collection[str]) -> dict[
         return _read_outcomes(Path(transcript_path), wanted)
     else:
         return {}
+
+
+def read_call_reference(hook_input: dict[str, Any]) -> CallReference | None:
+    """The call a hook runs for, or None when the input names no call id or no transcript that exists."""
+    call_id = hook_input.get(_TOOL_USE_ID_KEY)
+    transcript = _find_call_transcript(hook_input)
+
+    if isinstance(call_id, str) and call_id and transcript is not None:
+        return CallReference(call_id, str(transcript))
+    else:
+        return None
+
+
+def list_running_calls(calls: Iterable[CallReference]) -> set[CallReference]:
+    """The calls whose transcripts hold no result for them yet, so they may still run, each transcript read once. A
+    record a hook wrote before its call is read by a program that call runs, which finds the call running; a call
+    that ended, or was turned down in any way, has a result line whatever it says, and is left out, as is a call named
+    on a line that cannot be read or in a transcript that cannot be read. A command Claude Code moved to the
+    background keeps running after its result and gets no later one, so it counts even once it has ended, and so does
+    a call whose result never comes, such as one whose conversation stopped while its dialog waited, so a reader that
+    must not count it twice keeps what it used. Claude Code writes a transcript behind the conversation (hooks
+    reference), and writes the results of a Code Mode script's inner calls only when the script ends (transcripts read
+    2026-12-27), so a result written a moment ago, or a refusal inside a script still running, may not be there yet."""
+    groups: dict[str, set[str]] = {}
+
+    for call in calls:
+        groups.setdefault(call.transcript, set()).add(call.call_id)
+    return {
+        CallReference(call_id, transcript)
+        for transcript, call_ids in groups.items()
+        for call_id in _list_running_ids(transcript, call_ids)
+    }
 
 
 def find_running_session(session_id: str) -> RunningSession | None:
@@ -1042,6 +1125,7 @@ def _read_outcomes(path: Path, call_ids: list[str]) -> dict[str, CallOutcome]:
     longest_first = sorted(call_ids, key=len, reverse=True)
     pattern = re.compile(b"|".join(re.escape(call_id.encode(_ENCODING)) for call_id in longest_first))
     turned_down: set[str] = set()
+    over: set[str] = set()
     recorded: dict[str, RecordedCall] = {}
 
     with path.open("rb") as stream:
@@ -1050,8 +1134,57 @@ def _read_outcomes(path: Path, call_ids: list[str]) -> dict[str, CallOutcome]:
             entry = _read_json_line(line) if named else None
 
             turned_down.update(call_id for call_id in named if _is_turned_down_result(entry, call_id))
+            over.update(call_id for call_id in named if entry is None or _is_ending_result(entry, call_id))
             recorded.update(_find_new_calls(entry, named - recorded.keys()))
-    return {call_id: CallOutcome(call_id in turned_down, recorded.get(call_id)) for call_id in call_ids}
+    return {
+        call_id: CallOutcome(call_id in turned_down, recorded.get(call_id), call_id in over) for call_id in call_ids
+    }
+
+
+def _list_running_ids(transcript: str, call_ids: set[str]) -> list[str]:
+    try:
+        outcomes = read_call_outcomes(transcript, call_ids)
+    except OSError:
+        return []
+    else:
+        return [call_id for call_id, outcome in outcomes.items() if not outcome.may_be_over]
+
+
+def _find_call_transcript(hook_input: dict[str, Any]) -> Path | None:
+    """The transcript that records the hook's call, or None when it does not exist. The input's transcript path names
+    the session's own, and a subagent, which the input names by its id, keeps its calls in a transcript of its own
+    beside it (hooks reference, read 2026-12-27; a subagent's running call was in its own transcript and not in the
+    session's, checked 2026-12-27). An agent id that is not text names no transcript; where an in-process teammate,
+    which the reference also gives an agent id, keeps its calls is not checked, so it names none unless it keeps them
+    there too. An id that is not a plain name names none either."""
+    transcript_path = _read_text_field(hook_input, _HOOK_TRANSCRIPT_KEY)
+    agent = hook_input.get(_HOOK_AGENT_KEY)
+    session_id = _read_text_field(hook_input, _HOOK_SESSION_KEY)
+    main_transcript = Path(transcript_path) if transcript_path else None
+
+    if main_transcript is not None and isinstance(agent, str) and _is_name(agent) and _is_name(session_id):
+        agent_name = f"{_AGENT_TRANSCRIPT_PREFIX}{agent}{_TRANSCRIPT_SUFFIX}"
+
+        return _find_file(main_transcript.parent / session_id / _SUBAGENTS_FOLDER / agent_name)
+    elif main_transcript is not None and agent is None:
+        return _find_file(main_transcript)
+    else:
+        return None
+
+
+def _is_name(text: str) -> bool:
+    """Whether the text names one entry of a folder, so joining it to a folder stays inside that folder."""
+    return bool(text) and text not in (".", "..") and Path(text).name == text
+
+
+def _read_text_field(data: dict[str, Any], key: str) -> str:
+    value = data.get(key)
+
+    return value if isinstance(value, str) else ""
+
+
+def _find_file(path: Path) -> Path | None:
+    return path if path.is_file() else None
 
 
 def _find_new_calls(entry: Any, call_ids: set[str]) -> dict[str, RecordedCall]:
@@ -1186,17 +1319,48 @@ def _is_call_part(part: dict[str, Any], call_id: str) -> bool:
     return is_call and isinstance(part.get(_NAME_KEY), str) and isinstance(part.get(_INPUT_KEY), dict)
 
 
+def _has_result(entry: Any, call_id: str) -> bool:
+    return any(part.get(_TOOL_USE_ID_KEY) == call_id for part in _list_result_parts(entry))
+
+
+def _is_ending_result(entry: Any, call_id: str) -> bool:
+    return _has_result(entry, call_id) and not _is_background_start(entry)
+
+
+def _is_background_start(entry: Any) -> bool:
+    """The one result Claude Code writes as it moves a shell command to the background, while the command keeps
+    running: a single result part, no error, no refusal, not interrupted, with the shell's output fields and the task
+    it names (all 152 such results of 2026-12-23 to 12-27, Claude Code 2.1.350 and 2.1.351). Any other result, such as
+    a refusal or another tool's, ends the call, so a shape this misreads only asks the user again."""
+    tool_result = entry.get(_TOOL_USE_RESULT_KEY) if isinstance(entry, dict) else None
+    fields = tool_result if isinstance(tool_result, dict) else {}
+    task = fields.get(_BACKGROUND_TASK_KEY)
+    parts = _list_result_parts(entry)
+
+    return (
+        isinstance(task, str)
+        and bool(task)
+        and isinstance(fields.get(_STDOUT_KEY), str)
+        and isinstance(fields.get(_STDERR_KEY), str)
+        and fields.get(_INTERRUPTED_KEY) is False
+        and len(parts) == 1
+        and parts[0].get(_IS_ERROR_KEY) is not True
+        and not _is_rejection(entry)
+    )
+
+
 def _is_turned_down_result(entry: Any, call_id: str) -> bool:
     """A refusal Claude Code marks as coming after the call ran, as it marks the result of a script whose earlier calls
     may have run (binary read 2026-12-07), is not a call that never ran."""
-    decision = entry.get(_PERMISSION_DECISION_KEY) if isinstance(entry, dict) else None
-    is_rejected = (
-        isinstance(decision, dict)
-        and decision.get(_DECISION_KEY) == _REJECT_DECISION
-        and not entry.get(_DENIAL_AFTER_RUN_KEY)
-    )
+    is_rejected = _is_rejection(entry) and not entry.get(_DENIAL_AFTER_RUN_KEY)
 
-    return is_rejected and any(part.get(_TOOL_USE_ID_KEY) == call_id for part in _list_result_parts(entry))
+    return is_rejected and _has_result(entry, call_id)
+
+
+def _is_rejection(entry: Any) -> bool:
+    decision = entry.get(_PERMISSION_DECISION_KEY) if isinstance(entry, dict) else None
+
+    return isinstance(decision, dict) and decision.get(_DECISION_KEY) == _REJECT_DECISION
 
 
 def _read_message_text(entry: dict[str, Any]) -> str:

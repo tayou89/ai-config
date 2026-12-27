@@ -145,11 +145,13 @@ from orca_calls import (
 from secret_files import get_credential_reason, read_file_head
 from session_lineage import (
     CLI_SESSION_VARIABLE,
+    CallReference,
     find_brief_mark,
     find_session_record,
     is_archived,
     make_starter_line,
     make_top_level_line,
+    read_call_reference,
     read_session_title,
 )
 from session_writes import (
@@ -285,6 +287,12 @@ INCLUDE_UNRECORDED_REASON = (
 )
 INCLUDE_OFFER_UNKNOWN = "the dialog cannot keep what this call would commit of {paths}, since its session, repository, or index is not known before it runs"
 INCLUDE_LINES_MORE = "  … 그 밖에 {count}줄"
+INCLUDE_CALL_UNKNOWN = (
+    "the dialog for these lines cannot be kept with this call, since the hook was given no call id or no transcript "
+    "that exists, so the commit could not tell whether the user approved it; run the command again, since a new "
+    "conversation's transcript may not be written yet, and if it is refused again, the hook still finds no call id "
+    "or transcript, as for an agent whose transcript is kept elsewhere, so tell the user rather than retrying"
+)
 STORED_CONTENT_CHANGED = (
     "Git now makes other contents of {paths} than the guard judged, since their attributes or filter settings changed "
     "meanwhile; run the command again"
@@ -695,23 +703,47 @@ def make_output(payload: dict[str, Any]) -> dict[str, Any] | None:
     dialog = DialogCheck(payload)
 
     if command and session_id:
-        output = store_offers(judge(command, cwd, session_id), session_id, dialog.is_shown)
+        read_reference = functools.partial(read_call_reference, payload)
+        output = store_offers(judge(command, cwd, session_id), session_id, dialog.is_shown, read_reference)
     else:
         output = decide(command, cwd)
     return dialog.relay_unseen_ask(output)
 
 
-def store_offers(judgment: Judgment, session_id: str, is_shown: Callable[[], bool]) -> dict[str, Any] | None:
-    """Keep what each --include-unrecorded dialog shows once the answer is to ask and the dialog reaches someone, as
-    the commit wrapper commits only that; an ask nobody would see is turned down instead, so it keeps nothing. When it
-    cannot be kept, refuse, since the wrapper would refuse the approved call anyway. Codex shows no dialog, so there it
-    keeps nothing either."""
+def store_offers(
+    judgment: Judgment,
+    session_id: str,
+    is_shown: Callable[[], bool],
+    read_reference: Callable[[], CallReference | None],
+) -> dict[str, Any] | None:
+    """Keep what each --include-unrecorded dialog shows, with the call it asks about, once the answer is to ask and the
+    dialog reaches someone, as the commit wrapper commits only that; an ask nobody would see is turned down instead, so
+    it keeps nothing. Another hook may still refuse the call and the user may decline it, which ends the call, so the
+    wrapper counts the dialog only while its call runs, as the call's transcript shows (follow-up of 2026-12-11). When
+    the dialog cannot be kept, or kept with its call, refuse, since the wrapper would refuse the approved call anyway.
+    The call is read only for such a dialog. Codex shows no dialog, so there it keeps nothing either."""
     output = judgment.output
     is_asking = output is not None and output[OUTPUT_KEY][DECISION_KEY] == Decision.ASK.value
+    offers = judgment.offers if is_asking and is_shown() else []
+    call = read_reference() if offers else None
 
+    if offers and call is not None:
+        return _keep_offers(output, offers, session_id, call)
+    elif offers:
+        return make_decision(Decision.DENY, [INCLUDE_CALL_UNKNOWN])
+    else:
+        return output
+
+
+def _keep_offers(
+    output: dict[str, Any] | None,
+    offers: list[IncludeOffer],
+    session_id: str,
+    call: CallReference,
+) -> dict[str, Any] | None:
     try:
-        for offer in judgment.offers if is_asking and is_shown() else []:
-            add_include_offer(session_id, offer.root, offer.paths, store_offer(offer))
+        for offer in offers:
+            add_include_offer(session_id, offer.root, offer.paths, call, store_offer(offer))
     except SessionWritesError as error:
         return make_decision(Decision.DENY, [make_git_failure_reason("unrecorded lines").format(error=error)])
     else:
