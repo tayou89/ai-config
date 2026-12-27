@@ -132,6 +132,21 @@ class DialogPlaceTest(TranscriptCase):
                 [prompt_line("진행해 주세요", 15), prompt_line(ORCA_NOTICE, 1)],
                 DialogPlace.UNSEEN,
             ),
+            # A session types a command into its own pane, as `/effort` to change its level, so no command counts.
+            "a shell command run a minute ago": (
+                [prompt_line("<bash-input>git status</bash-input><bash-stdout></bash-stdout>", 1)],
+                DialogPlace.UNSEEN,
+            ),
+            "a session's effort command during the turn": ([queued_line("/effort", 1)], DialogPlace.UNSEEN),
+            "a slash question during the turn": ([queued_line("/tmp 폴더에 뭐 있어?", 1)], DialogPlace.UNSEEN),
+            "a session's rename joined to a notice": (
+                [queued_line(f"{ORCA_NOTICE}\n/rename 작업 이름", 1)],
+                DialogPlace.UNSEEN,
+            ),
+            "words after the desktop app's artifact note": (
+                [prompt_line('<artifact-view-context artifact="a">\n</artifact-view-context>\n\n이거 고쳐 줘', 1)],
+                DialogPlace.SEEN,
+            ),
             "a clock five minutes behind": ([prompt_line("이거 진행해 주세요", -5)], DialogPlace.SEEN),
             "a clock an hour behind": ([prompt_line("이거 진행해 주세요", -60)], DialogPlace.UNSEEN),
         }

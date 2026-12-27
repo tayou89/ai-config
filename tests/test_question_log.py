@@ -23,8 +23,14 @@ from unittest import mock
 import question_log_installed_rule
 import time_budget
 from program_inputs import (
+    APP_CONTEXT_BLOCK,
+    APP_CONTEXT_WORDS,
     ORCA_CHAT_MESSAGE,
+    ORCA_NOTICE,
+    PEER_HEADER,
+    PEER_NOTE,
     PROGRAM_PROMPTS,
+    SESSION_RENAME,
     USER_WORDS_BESIDE_PROGRAM_PROMPTS,
 )
 from secret_fakes import make_fake
@@ -40,7 +46,6 @@ BLOCKING_EXIT_CODE = 2
 INCOMPLETE_EXIT_CODE = 3
 DEPLOY_TARGET = "설정 저장소 규칙 변경 커밋과 푸시"
 DEPLOY_QUESTION = "설정 저장소 규칙 변경을 커밋하고 푸시할까요?"
-ORCA_NOTICE = "You have 1 orchestration message. Run `orca orchestration check --terminal term_1a2b`."
 USAGE_RESET_NOTICE = (
     "Your claude.ai usage limit has reset. Continue the task you were working on when the limit was reached; "
     "do not repeat work that is already complete."
@@ -119,6 +124,17 @@ PROSE_AFTER_LABELS = (
     "hotpot 123",
 )
 SLOW_TEXT_SECONDS = 1.0
+LONG_MESSAGE_LINES = 20_000
+# A started brief that quotes its own closing tag on a line, which the line-split reading takes whole (re-review
+# 2026-12-27).
+QUOTING_BRIEF = (
+    "<pasted_content>\n[STARTED BY SESSION abc]\nCheck the closing tag:\n</pasted_content>\nand fix the scanner.\n"
+    "</pasted_content>"
+)
+# The user's own prose naming the app's note tags mid-text, which stay theirs (re-review 2026-12-27).
+USER_PROSE_WITH_APP_TAGS = '여는 <artifact-view-context artifact="a"> 뒤에 닫는 </artifact-view-context> 없을 때'
+# Two Orca chat messages glued on one line, the first rule longer than its 20 dashes (review of the change, 2026-12-27).
+GLUED_ORCA_CHATS = "──── From: a ────\nhi\n" + "─" * 24 + " From: b ────\nho\n" + "─" * 20
 GLUED_PROSE = (
     "passwordless login",
     "password-protected file",
@@ -643,6 +659,29 @@ class QuestionLogTest(unittest.TestCase):
             self._submit(prompt)
         self.assertEqual([entry["kind"] for entry in self._read_observations()], ["question", "input"] * len(prompts))
 
+    def test_words_after_the_apps_artifact_note_are_an_answer_kept_without_the_note(self) -> None:
+        """The desktop app puts its note of the artifact the user is viewing before their words in the same text, so
+        such answers read as no words until 2026-12-27; the note alone is not an answer."""
+        self._show_box("표를 이렇게 바꿀까요?")
+        self.assertEqual(self._submit(APP_CONTEXT_BLOCK), {})
+        self._submit(APP_CONTEXT_WORDS)
+        entries = self._read_observations()
+
+        self.assertEqual([entry["kind"] for entry in entries], ["question", "input"])
+        self.assertEqual(entries[1]["text"], "아래 줄도 같은 모양으로 맞춰 줘")
+
+    def test_a_notice_joined_to_a_sessions_rename_is_no_answer_but_a_slash_question_is(self) -> None:
+        """A hook receives the inputs queued during a turn as one prompt joined by line breaks, so Orca's notice and a
+        session's own `/rename` got past answers attached as if the user had written (2026-12-22, a started tab); a
+        question the user starts with a folder's slash is still theirs."""
+        self._show_box("이 파일을 지울까요?")
+        self.assertEqual(self._submit(f"{ORCA_NOTICE}\n{SESSION_RENAME}"), {})
+        self._submit("/tmp 폴더에 뭐 있어?")
+        entries = self._read_observations()
+
+        self.assertEqual([entry["kind"] for entry in entries], ["question", "input"])
+        self.assertEqual(entries[1]["text"], "/tmp 폴더에 뭐 있어?")
+
     def test_program_notice_gets_no_past_answers(self) -> None:
         self._add_decision(PROGRAM_NOTICE_TARGET, "해", "approve")
 
@@ -652,7 +691,8 @@ class QuestionLogTest(unittest.TestCase):
 
     def test_recorded_program_notice_is_not_offered_as_an_answer(self) -> None:
         """Inputs recorded before the check knew a program's text stay out, also when the record cut them to their
-        first 400 characters inside the frame (review, 2026-12-22); the user's words seen after a frame stay in."""
+        first 400 characters inside the frame (review, 2026-12-22) and when a notice and a session's rename were
+        recorded joined (re-review 2026-12-27); the user's words seen after a frame stay in."""
         input_limit = _load_question_log().INPUT_LIMIT
         long_chat = ORCA_CHAT_MESSAGE.replace(
             "Subject: 목표 확정\n", "Subject: 목표 확정\n" + "긴 본문 줄입니다.\n" * 40
@@ -660,7 +700,8 @@ class QuestionLogTest(unittest.TestCase):
         long_brief = (
             '<pasted_content id="63be">\n[STARTED BY SESSION s-1]\n' + "할 일 줄\n" * 80 + '</pasted_content id="63be">'
         )
-        recorded = [prompt[:input_limit] for prompt in (*PROGRAM_INPUTS, long_chat, long_brief)]
+        joined = f"{ORCA_NOTICE}\n/rename 작업 폴더 정리"
+        recorded = [prompt[:input_limit] for prompt in (*PROGRAM_INPUTS, long_chat, long_brief, joined)]
         user_words = (f"{ORCA_CHAT_MESSAGE}\n" + "작업 폴더는 다시 보자. " * 30)[:input_limit]
 
         self._show_box("작업 폴더를 정리할까요?")
@@ -1585,6 +1626,153 @@ def _time_over_installed_rules(mask: Callable[[str], str], text: str) -> time_bu
 
 def _time_masking(mask: Callable[[str], Any], text: str) -> float:
     return time_budget.measure_processor_time(partial(mask, text)).seconds
+
+
+class QueuedMessageTest(unittest.TestCase):
+    """Claude Code joins the inputs queued during a turn with line breaks (question_log.find_queued_human_text)."""
+
+    def setUp(self) -> None:
+        self.question_log = _load_question_log()
+
+    def test_runs_of_program_input_and_a_sessions_rename_hold_no_words(self) -> None:
+        rename = SESSION_RENAME
+        program = (
+            f"{ORCA_NOTICE}\n{rename}",
+            rename,
+            f"\n{ORCA_NOTICE}\n\n{ORCA_NOTICE}\n",
+            f"{APP_CONTEXT_BLOCK}\n{ORCA_NOTICE}",
+            f"{ORCA_NOTICE}\n{APP_CONTEXT_BLOCK}",
+            '<artifact-view-context artifact="a">\n<title>x</title>\n</artifact-view-context>\n/rename 새 이름',
+            f"{PROGRAM_PROMPTS[0]}\n{rename}\n{ORCA_NOTICE}",
+            "Task (from the session that started this one):\n할 일",
+            QUOTING_BRIEF,
+            f"{ORCA_NOTICE}\r\n{rename}\r\n",
+            f"{PROGRAM_PROMPTS[0]}\r\n{ORCA_NOTICE}\r\n",
+            GLUED_ORCA_CHATS,
+            *PROGRAM_PROMPTS,
+        )
+        human = (
+            "/tmp 폴더에 뭐 있어?",
+            "/model",
+            f"{ORCA_NOTICE}\n/tmp 폴더에 뭐 있어?",
+            f"{ORCA_NOTICE}\n{rename}\n이것도 봐줘",
+            f"이거 봐줘\n{rename}",
+            APP_CONTEXT_WORDS,
+            '<artifact-view-context artifact="a">\n</artifact-view-context>\n이거 봐줘',
+            '<artifact-view-context artifact="a">\n<title>x</title>\n</artifact-view-context>\n이거 봐줘',
+            f"{ORCA_NOTICE}\n{APP_CONTEXT_WORDS}",
+            f"{ORCA_NOTICE} 그리고 이것\n{ORCA_NOTICE}",
+            f"{QUOTING_BRIEF}\n응 진행해",
+            USER_PROSE_WITH_APP_TAGS,
+            *USER_WORDS_BESIDE_PROGRAM_PROMPTS,
+        )
+
+        for text in program:
+            with self.subTest(text=text):
+                self.assertEqual(self.question_log.find_queued_human_text(text), "")
+                self.assertFalse(self.question_log.has_queued_words_beyond_commands(text))
+        for text in human:
+            with self.subTest(text=text):
+                self.assertNotEqual(self.question_log.find_queued_human_text(text), "")
+
+    def test_any_slash_command_may_be_a_sessions_own_for_the_unseen_dialog_check(self) -> None:
+        """A session types `/model` or `/effort` into its own pane to change its level (agent-usage "Model and Effort
+        for Subagents and Sessions"), so the reading that keeps a dialog open for a user who is there counts no slash command (re-review 2026-12-27)."""
+        for text in ("/effort", "/model\r\n", f"{ORCA_NOTICE}\n/effort", "/tmp 폴더에 뭐 있어?"):
+            with self.subTest(text=text):
+                self.assertFalse(self.question_log.has_queued_words_beyond_commands(text))
+        self.assertTrue(self.question_log.has_queued_words_beyond_commands(f"/effort\n{APP_CONTEXT_WORDS}"))
+
+    def test_a_brief_quoting_its_closing_tag_hides_later_words_only_from_the_unseen_dialog_check(self) -> None:
+        """Such a brief could end at any of its closing tags; following every way took time growing with the square of
+        the quotes (review of the change, 2026-12-27), so the readings that count more keep the last one and the dialog
+        check, safe counting fewer, reads the rest as the program's."""
+        message = f"{QUOTING_BRIEF}\n응 진행해"
+
+        self.assertEqual(self.question_log.find_queued_human_text(message), "응 진행해")
+        self.assertFalse(self.question_log.has_queued_words_beyond_commands(message))
+        self.assertTrue(
+            self.question_log.has_queued_words_beyond_commands(
+                "<pasted_content>[STARTED BY SESSION a]\n할 일\n</pasted_content>\n응 진행해"
+            )
+        )
+
+    def test_the_users_words_are_kept_without_the_program_input_before_them(self) -> None:
+        """A recorded input keeps its first 400 characters, so a teammate's message before the user's answer left only
+        part of that message (re-review 2026-12-27)."""
+        teammate = PROGRAM_PROMPTS[0]
+
+        self.assertEqual(self.question_log.find_queued_human_text(f"{teammate}\n응 그렇게 해줘"), "응 그렇게 해줘")
+        self.assertEqual(
+            self.question_log.find_queued_human_text(f"{teammate}\n{ORCA_NOTICE} 응 그렇게 해줘"),
+            f"{ORCA_NOTICE} 응 그렇게 해줘",
+        )
+        self.assertEqual(self.question_log.find_queued_human_text(f"{QUOTING_BRIEF}\n응 진행해"), "응 진행해")
+        self.assertEqual(self.question_log.find_queued_human_text(APP_CONTEXT_WORDS), "아래 줄도 같은 모양으로 맞춰 줘")
+        self.assertEqual(
+            self.question_log.find_queued_human_text(USER_PROSE_WITH_APP_TAGS),
+            USER_PROSE_WITH_APP_TAGS,
+        )
+
+    def test_a_long_message_is_judged_in_time_proportional_to_its_length(self) -> None:
+        """Every split of a 4,000-line paste was judged again for each line, 1.1 seconds on 2026-12-22 and growing with
+        the square of the lines; a plan's first reader took 87 seconds on 2,000 app notes and words, and the third
+        version time growing with the square of a brief's quoted closing tags (reviews, 2026-12-27). 20,000 lines of
+        words, of notices and renames, of app notes or pasted briefs before words, of program messages with words after
+        their closing mark, of a brief whose closing tags each have a command or an unclosed multi-line opening after
+        them, and an app note's opening repeated with no closing mark take a small part of the budget now."""
+        lines = "\n".join(f"붙여 넣은 기록 줄 {index}" for index in range(LONG_MESSAGE_LINES))
+        teammate = f'{PEER_HEADER}<teammate-message teammate_id="r">\n{lines}\n</teammate-message>\n\n{PEER_NOTE} 끝'
+        alternating = "\n".join(ORCA_NOTICE if index % 2 else "/rename 작업" for index in range(LONG_MESSAGE_LINES))
+        notes = "\n".join(APP_CONTEXT_BLOCK for _ in range(LONG_MESSAGE_LINES))
+        briefs = "\n".join("<pasted_content>[STARTED BY SESSION a]</pasted_content>" for _ in range(LONG_MESSAGE_LINES))
+        closings = "<pasted_content>[STARTED BY SESSION a]\n" + "\n".join(
+            "</pasted_content>\n/effort" for _ in range(LONG_MESSAGE_LINES)
+        )
+        unclosed = "<artifact-view-context " * LONG_MESSAGE_LINES
+        chat_openings = "<pasted_content>[STARTED BY SESSION a]\n" + "\n".join(
+            "</pasted_content>\n──── From: 마스터 ────" for _ in range(LONG_MESSAGE_LINES // 2)
+        )
+        note_openings = "<pasted_content>[STARTED BY SESSION a]\n" + "\n".join(
+            '</pasted_content>\n<artifact-view-context artifact="a">x' for _ in range(LONG_MESSAGE_LINES // 2)
+        )
+        messages = (
+            lines,
+            f"{ORCA_NOTICE}\n{lines}",
+            teammate,
+            alternating,
+            f"{notes}\n끝",
+            f"{briefs}\n끝",
+            f"{closings}\n끝",
+            unclosed,
+            f"{chat_openings}\n</pasted_content>\n끝",
+            f"{note_openings}\n</pasted_content>\n끝",
+        )
+
+        def judge() -> list[tuple[bool, bool]]:
+            return [
+                (
+                    self.question_log.find_queued_human_text(message) != "",
+                    self.question_log.has_queued_words_beyond_commands(message),
+                )
+                for message in messages
+            ]
+
+        self.assertEqual(
+            time_budget.run_within_processor_budget(self, judge, SLOW_TEXT_SECONDS),
+            [
+                (True, True),
+                (True, True),
+                (True, True),
+                (False, False),
+                (True, True),
+                (True, True),
+                (True, False),
+                (False, False),
+                (True, False),
+                (True, False),
+            ],
+        )
 
 
 def _load_question_log() -> ModuleType:

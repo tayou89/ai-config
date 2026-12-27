@@ -17,12 +17,19 @@ from unittest.mock import patch
 
 from owner_world import RUNNING_SESSIONS_FOLDER, UNKNOWN_ID_START
 from program_inputs import (
+    APP_CONTEXT_WORDS,
     CROSS_SESSION_MESSAGES,
     ORCA_CHAT_MESSAGE,
+    ORCA_NOTICE,
+    SESSION_RENAME,
+    SHELL_COMMAND_TEXT,
+    SHELL_INPUT_TEXT,
     TEAMMATE_MESSAGE,
     TEAMMATE_MESSAGES,
     make_desktop_entry,
     make_queued_entry,
+    make_skill_command_text,
+    make_slash_command_text,
     make_teammate_entry,
     make_typed_entry,
 )
@@ -203,6 +210,38 @@ class CallOutcomesTest(unittest.TestCase):
         with self.transcript.open("a", encoding=ENCODING) as stream:
             stream.write("\n" + json.dumps(make_typed_entry("응 그렇게 해줘")) + "\n")
         self.assertTrue(session_lineage.has_user_words(str(self.transcript)))
+
+    def test_commands_the_user_ran_and_words_after_the_apps_note_are_the_users(self) -> None:
+        """A `!` shell command and a slash command are recorded as tags rather than words, and the desktop app puts its
+        note of the artifact the user is viewing before their words, so a finished tab the user only ran commands in,
+        or wrote in while viewing an artifact, read as never written in (re-survey 2026-12-27: 282 shell commands, 40
+        slash commands, and 3 such messages). A session's own `/rename`, alone or joined to Orca's notice during a
+        turn, stays the session's; a question the user starts with a folder's slash during a turn is theirs."""
+        brief = {"type": "user", "message": {"role": "user", "content": "[STARTED BY SESSION abc]\nbrief"}}
+        caveat = {"type": "user", "isMeta": True, "message": {"role": "user", "content": "<local-command-caveat>"}}
+        sessions_own = [
+            brief,
+            caveat,
+            make_teammate_entry(make_slash_command_text("rename", "작업 이름")),
+            make_queued_entry(f"{ORCA_NOTICE}\n{SESSION_RENAME}"),
+            make_teammate_entry("<bash-stdout>On branch main</bash-stdout><bash-stderr></bash-stderr>"),
+        ]
+        users = {
+            "shell command in the desktop app": make_desktop_entry(SHELL_COMMAND_TEXT),
+            "shell command in a terminal": make_teammate_entry(SHELL_INPUT_TEXT),
+            "slash command": make_teammate_entry(make_slash_command_text("model")),
+            "skill command": make_teammate_entry(make_skill_command_text("code-plan", "계획")),
+            "slash question during a turn": make_queued_entry("/tmp 폴더에 뭐 있어?"),
+            "words after the app's note": make_typed_entry(APP_CONTEXT_WORDS),
+            "words after the app's note in its own part": make_desktop_entry(APP_CONTEXT_WORDS),
+        }
+
+        self.write(*sessions_own)
+        self.assertFalse(session_lineage.has_user_words(str(self.transcript)))
+        for name, entry in users.items():
+            with self.subTest(name=name):
+                self.write(*sessions_own, entry)
+                self.assertTrue(session_lineage.has_user_words(str(self.transcript)))
 
     def test_no_calls_read_nothing(self) -> None:
         self.assertEqual(session_lineage.read_call_outcomes(str(self.root / "missing.jsonl"), []), {})

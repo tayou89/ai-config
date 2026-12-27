@@ -181,21 +181,29 @@ def _add_entry(conversation: _Conversation, entry: dict[str, Any]) -> None:
     content = message.get("content") if isinstance(message, dict) else None
     blocks = [block for block in content if isinstance(block, dict)] if isinstance(content, list) else []
     is_main_chain = bool(entry) and not entry.get("isSidechain") and not entry.get("isMeta")
-    text = content if isinstance(content, str) else _join_texts(blocks)
-    opens_turn = (
-        entry.get(_TYPE_KEY) == _USER_TYPE
-        and not entry.get("isCompactSummary")
-        and not any(block.get(_TYPE_KEY) == "tool_result" for block in blocks)
-        and question_log.is_turn_input(text)
-    )
+    is_user_entry = entry.get(_TYPE_KEY) == _USER_TYPE and not entry.get("isCompactSummary")
+    is_prompt = is_user_entry and not any(block.get(_TYPE_KEY) == "tool_result" for block in blocks)
 
     conversation.entry_count += bool(entry)
-    if is_main_chain and opens_turn:
-        conversation.turn_calls = []
-        if question_log.is_human_text(text):
-            conversation.user_texts.append(text)
-    elif is_main_chain and entry.get(_TYPE_KEY) == _ASSISTANT_TYPE:
+    if is_main_chain and entry.get(_TYPE_KEY) == _ASSISTANT_TYPE:
         _add_assistant_blocks(conversation, blocks)
+    elif is_main_chain:
+        texts = question_log.list_content_texts(content) if is_user_entry else []
+
+        _add_user_texts(conversation, texts, is_prompt, question_log.list_queued_prompt_texts(entry))
+
+
+def _add_user_texts(conversation: _Conversation, texts: list[str], is_prompt: bool, queued_texts: list[str]) -> None:
+    """A prompt with a part that opens a turn opens one, each part judged apart, since the desktop app puts a reminder
+    part of its own before the user's message (re-review 2026-12-27: no turn opened in the desktop app); the user's
+    words count from a prompt's parts, from what they typed into a permission dialog beside a tool's result, and from
+    a message queued during a turn, which opens no turn."""
+    human_texts = [question_log.remove_app_context(text) for text in texts if question_log.is_human_text(text)]
+    queued_words = [question_log.find_queued_human_text(text) for text in queued_texts]
+
+    if is_prompt and any(question_log.is_turn_input(text) for text in texts):
+        conversation.turn_calls = []
+    conversation.user_texts.extend([*human_texts, *(words for words in queued_words if words)])
 
 
 def _add_assistant_blocks(conversation: _Conversation, blocks: list[dict[str, Any]]) -> None:
@@ -206,10 +214,6 @@ def _add_assistant_blocks(conversation: _Conversation, blocks: list[dict[str, An
             conversation.assistant_texts.append(_to_text(block.get(_TEXT_KEY)))
         elif block.get(_TYPE_KEY) == "tool_use":
             conversation.turn_calls.append((_to_text(block.get("name")), _to_input(tool_input)))
-
-
-def _join_texts(blocks: list[dict[str, Any]]) -> str:
-    return "\n".join(_to_text(block.get(_TEXT_KEY)) for block in blocks if block.get(_TYPE_KEY) == _TEXT_KEY)
 
 
 def _runs_past_answers_search(tool_name: str, tool_input: dict[str, Any]) -> bool:
