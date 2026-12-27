@@ -232,6 +232,11 @@ TERMINAL = Session(None, "cli-terminal-0005", "")
 # A terminal session whose id has the shape of Claude Code's, which a handover may name by its first characters.
 WHOLE_ID_SESSION = Session(None, "5e1c0a9b-2d4f-4b6a-8c3e-7f9a1b2c3d4e", "")
 TRANSCRIPT_FOLDER = Path("projects") / "world"
+CALL_TRANSCRIPTS_FOLDER = "call-transcripts"
+BACKGROUND_START = {"stdout": "", "stderr": "", "interrupted": False, "backgroundTaskId": "b1"}
+HOOK_REFUSAL = {"decision": "reject", "source": "hook", "reasonType": "hook", "reasonCode": "hook:PreToolUse"}
+USER_REFUSAL = {"decision": "reject", "source": "user_abort", "reasonCode": "unknown"}
+CALL_RAN = {"decision": "accept", "source": "config", "reasonCode": "rule"}
 UNKNOWN_ID_START = "0f0f0f0f"
 
 
@@ -248,6 +253,18 @@ def write_transcript(config_directory: Path, session_id: str, text: str = "") ->
 
     path.parent.mkdir(parents=True, exist_ok=True)
     path.write_text(text, encoding=ENCODING)
+
+
+def write_result_line(transcript: Path, call_id: str, decision: dict[str, str]) -> None:
+    """The line Claude Code writes for a call's result, with how its permission step ended."""
+    entry = {
+        "type": "user",
+        "message": {"role": "user", "content": [{"type": "tool_result", "tool_use_id": call_id, "content": ""}]},
+        "permissionDecision": decision,
+    }
+
+    with transcript.open("a", encoding=ENCODING) as stream:
+        stream.write(json.dumps(entry) + "\n")
 
 
 def make_twin_session_id(start: str) -> str:
@@ -402,6 +419,15 @@ class OwnerWorld:
     def write_transcript(self, session_id: str) -> None:
         write_transcript(self.config_directory, session_id)
 
+    def make_call_transcript(self, session: Session) -> Path:
+        """An empty transcript outside the config folder, as Claude Code names one in every hook input, so the guard can
+        keep a dialog with its call while no lookup by session id finds it."""
+        path = self.root / CALL_TRANSCRIPTS_FOLDER / f"{session.cli}.jsonl"
+
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.touch()
+        return path
+
     def environment(self, session: Session | None) -> dict[str, str]:
         removed = (HOST_SESSION_VARIABLE, CLI_SESSION_VARIABLE, INDEX_VARIABLE, ORCA_HANDLE_VARIABLE)
         environment = {name: value for name, value in self.world.environment.items() if name not in removed}
@@ -427,7 +453,9 @@ class OwnerWorld:
         tool_response: dict[str, Any] | None = None,
         tool_use_id: str = TOOL_USE_ID,
         transcript: Path | None = None,
+        agent_id: str | None = None,
     ) -> subprocess.CompletedProcess[str]:
+        """Run the folder guard on a call, in a subagent when `agent_id` names one."""
         payload = {
             "hook_event_name": event,
             "session_id": session.cli,
@@ -439,8 +467,9 @@ class OwnerWorld:
 
         if tool_response is not None:
             payload["tool_response"] = tool_response
-        if transcript is not None:
-            payload["transcript_path"] = str(transcript)
+        if agent_id is not None:
+            payload["agent_id"] = agent_id
+        payload["transcript_path"] = str(transcript if transcript is not None else self.make_call_transcript(session))
         return self._run_script(
             [sys.executable, str(GUARD_SCRIPT)],
             input=json.dumps(payload),
