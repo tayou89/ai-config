@@ -2,6 +2,7 @@
   "env": {
     "CLAUDE_CODE_EXPERIMENTAL_AGENT_TEAMS": "1",
     "CLAUDE_CODE_PLUGIN_DIR_WATCH": "1",
+    "IMPECCABLE_CACHE_ROOT": "~/.impeccable/hook-state",
     "REPLY_LANGUAGE": "ko",
     "SKILL_GATE": "on"
   },
