@@ -15,7 +15,7 @@ from pathlib import Path
 from typing import Any
 from unittest.mock import patch
 
-from owner_world import RUNNING_SESSIONS_FOLDER, UNKNOWN_ID_START
+from owner_world import BACKGROUND_START, RUNNING_SESSIONS_FOLDER, UNKNOWN_ID_START
 from program_inputs import (
     APP_CONTEXT_WORDS,
     CROSS_SESSION_MESSAGES,
@@ -261,6 +261,81 @@ class CallOutcomesTest(unittest.TestCase):
 
         self.write(after_run)
         self.assertFalse(self.outcomes(CALL_ID)[CALL_ID].turned_down)
+
+    def test_only_calls_without_a_result_run_and_each_transcript_is_read_once(self) -> None:
+        """A call still running has no result yet and counts; one that ended, whatever its result says, a refusal
+        marked as after the call ran included, one named on a line that cannot be read, and every call of a transcript
+        that cannot be read do not (follow-up of 2026-12-11)."""
+        after_run = {**make_result(INNER_CALL_ID, REJECTIONS[0]), "toolDenialAfterRun": True}
+        cut_line = json.dumps(make_result("toolu_cut")).rstrip("]}")
+        reference = session_lineage.CallReference
+        calls = [
+            reference(CALL_ID, str(self.transcript)),
+            reference(PLAIN_CALL_ID, str(self.transcript)),
+            reference(APPROVED_CALL_ID, str(self.transcript)),
+            reference(INNER_CALL_ID, str(self.transcript)),
+            reference("toolu_cut", str(self.transcript)),
+            reference(CALL_ID, str(self.root / "missing.jsonl")),
+        ]
+
+        self.write(make_use(PLAIN_CALL_ID, "ls"), make_result(CALL_ID, REJECTIONS[2]), make_result(APPROVED_CALL_ID))
+        with self.transcript.open("a", encoding=ENCODING) as stream:
+            stream.write(json.dumps(after_run) + "\n" + cut_line + "\n")
+        with patch.object(session_lineage, "read_call_outcomes", wraps=session_lineage.read_call_outcomes) as reads:
+            found = session_lineage.list_running_calls(calls)
+
+        self.assertEqual(found, {calls[1]})
+        self.assertEqual(reads.call_count, 2)
+
+    def test_a_command_moved_to_the_background_still_runs(self) -> None:
+        """Claude Code writes a result naming the background task as it moves a shell command there, and the command
+        keeps running; any other result naming a task ends the call, so a shape misread only asks again."""
+        error_part = {"type": "tool_result", "tool_use_id": "toolu_error", "content": "", "is_error": True}
+        stopped = {**BACKGROUND_START, "interrupted": True}
+        two_parts = [make_result(call_id)["message"]["content"][0] for call_id in ["toolu_two_parts", "toolu_other"]]
+        results = {
+            CALL_ID: {**make_result(CALL_ID), "toolUseResult": BACKGROUND_START},
+            "toolu_refused": {**make_result("toolu_refused", REJECTIONS[0]), "toolUseResult": BACKGROUND_START},
+            "toolu_stopped": {**make_result("toolu_stopped"), "toolUseResult": stopped},
+            "toolu_not_shell": {**make_result("toolu_not_shell"), "toolUseResult": {"backgroundTaskId": "b1"}},
+            "toolu_two_parts": {"type": "user", "message": {"content": two_parts}, "toolUseResult": BACKGROUND_START},
+            "toolu_error": {"type": "user", "message": {"content": [error_part]}, "toolUseResult": BACKGROUND_START},
+        }
+        calls = [session_lineage.CallReference(call_id, str(self.transcript)) for call_id in results]
+
+        self.write(*results.values())
+        self.assertEqual(session_lineage.list_running_calls(calls), {calls[0]})
+
+    def test_a_call_reference_names_the_transcript_that_records_the_call(self) -> None:
+        """A subagent keeps its calls in a transcript of its own beside the session's; a transcript that does not
+        exist, an input without a call id, and a subagent without a session id name no call."""
+        main = write_empty_transcript(self.root, SESSION_ID)
+        agent = self.root / SESSION_ID / "subagents" / "agent-a1.jsonl"
+        base = {"tool_use_id": CALL_ID, "transcript_path": str(main), "session_id": SESSION_ID}
+        reference = session_lineage.CallReference
+        read = session_lineage.read_call_reference
+
+        agent.parent.mkdir(parents=True)
+        agent.touch()
+        self.assertEqual(read(base), reference(CALL_ID, str(main)))
+        self.assertEqual(read({**base, "agent_id": "a1"}), reference(CALL_ID, str(agent)))
+        self.assertIsNone(read({**base, "agent_id": "a2"}))
+        self.assertIsNone(read({**base, "agent_id": "a1", "session_id": None}))
+        self.assertIsNone(read({**base, "agent_id": 1}))
+        self.assertIsNone(read({**base, "agent_id": "../a1"}))
+        self.assertIsNone(read({**base, "tool_use_id": None}))
+        self.assertIsNone(read({**base, "transcript_path": str(self.root / "gone")}))
+
+    def test_a_call_reference_reads_back_from_its_fields(self) -> None:
+        call = session_lineage.CallReference(CALL_ID, str(self.transcript))
+
+        self.assertEqual(session_lineage.CallReference.read_fields({"other": 1, **call.to_fields()}), call)
+        self.assertIsNone(session_lineage.CallReference.read_fields({"call": CALL_ID}))
+        self.assertIsNone(session_lineage.CallReference.read_fields({"call": 1, "transcript": "t"}))
+        self.assertTrue(session_lineage.CallReference.has_damaged_fields({"call": 1, "transcript": "t"}))
+        self.assertTrue(session_lineage.CallReference.has_damaged_fields({"call": CALL_ID}))
+        self.assertFalse(session_lineage.CallReference.has_damaged_fields({"other": 1}))
+        self.assertFalse(session_lineage.CallReference.has_damaged_fields(call.to_fields()))
 
     def test_only_a_rejected_result_of_the_same_call_counts(self) -> None:
         self.write(

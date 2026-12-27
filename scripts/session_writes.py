@@ -75,9 +75,11 @@ from own_lines import (
 from path_listing import list_matching_paths
 from session_lineage import (
     CLI_SESSION_VARIABLE,
+    CallReference,
     SessionIdError,
     complete_session_id,
     find_session_record,
+    list_running_calls,
     read_cli_session_id,
 )
 from shell_command import (
@@ -414,11 +416,13 @@ class PendingCall:
 @dataclass(frozen=True)
 class _IncludeApproval:
     """Files with their unrecorded lines, each with its content: as the shell guard's dialog showed it, or as the
-    user approved it."""
+    user approved it. `call` is the call a dialog asked about, or for an approval the call of the dialog it was taken
+    from; None for entries kept before they kept their call, and such a dialog counts as no dialog shown."""
 
     root: str
     blobs: dict[str, str | None]
     time: float
+    call: CallReference | None = None
 
 
 @dataclass(frozen=True)
@@ -917,12 +921,18 @@ def add_include_offer(
     session_id: str,
     root: str,
     paths: Sequence[str],
+    call: CallReference,
     blobs: dict[str, str | None] | None = None,
 ) -> dict[str, str | None]:
-    """Keep the files' contents as the shell guard's dialog is about to show them, and return them.
+    """Keep the files' contents as the shell guard's dialog is about to show them, with the call it asks about, and
+    return them.
 
     The guard counts the lines it lists from these contents, and the commit
     wrapper commits exactly them, so what the user approves is what lands.
+    The dialog may never reach the user, as when another hook refuses the
+    call, and the user may decline it, so the wrapper counts the dialog only
+    while the call's transcript holds no result for it: the wrapper runs
+    inside the call it asked about.
     They are the working tree's, or `blobs` when the call commits a prepared
     index (--no-stage), whose contents it commits instead. They are kept in
     a session without a record too, whose folder this makes, since such a
@@ -931,7 +941,7 @@ def add_include_offer(
     """
     offered = blobs if blobs is not None else _store_files(root, paths)
 
-    _append_include_entry(session_id, _OFFERS_FILE, root, offered)
+    _append_include_entry(session_id, _OFFERS_FILE, root, offered, call)
     return offered
 
 
@@ -973,28 +983,42 @@ def approve_include(
     """Keep that the user let this session commit these files' unrecorded lines, and return the contents approved.
 
     The commit wrapper calls it as it starts with --include-unrecorded: the
-    shell guard asks before every such call, and a call the user declines
-    never runs, so the wrapper running is the approval of what the newest
-    dialog for these files showed. The contents it commits are the working
+    shell guard asks before every such call it has no approval for, and a
+    call the user declines never runs, so the wrapper running inside the
+    call the newest dialog for these files asked about is the approval of
+    what that dialog showed. The contents it commits are the working
     tree's, or `blobs` from a prepared index. One that differs from the
-    dialog raises IncludeChangedError, since the user has not seen it, and
-    no dialog for these files raises IncludeUnshownError, as when the call
-    ran where the shell guard could not see it. An approval that already
-    covers the contents keeps its time, so a chain of retries does not
-    stretch it. The files are only named: contents that match the dialog's
-    were stored when it was shown.
+    dialog raises IncludeChangedError, since the user has not seen it. The
+    dialog counts once, while its call runs (follow-up of 2026-12-11): a
+    call another hook refused or the user declined has ended, and the
+    approval the wrapper keeps as it takes the dialog names the dialog's
+    call, so no later run takes it again. A retry passes within half an
+    hour of an approval of exactly these files and contents, as the guard
+    lets it through without a dialog; that approval keeps its time, so a
+    chain of retries does not stretch it. Anything else raises
+    IncludeUnshownError, as when the wrapper runs where the shell guard
+    could not see it. Each pass is one the check before this change passed
+    too. The files are only named: contents that match the dialog's were
+    stored when it was shown.
     """
     committed = blobs if blobs is not None else _name_files(root, paths)
     offer = _find_latest_include_offer(session_id, root, paths)
     changed = [path for path in paths if offer is not None and offer.blobs[path] != committed[path]]
+    approvals = _read_include_entries(session_id, _APPROVALS_FILE) if offer is not None and not changed else []
+    limit = time.time() - _APPROVAL_LIFETIME_SECONDS
+    is_retry = any(approval.time >= limit and _is_same_include(approval, root, committed) for approval in approvals)
 
     if offer is None:
         raise IncludeUnshownError(", ".join(paths))
     elif changed:
         raise IncludeChangedError(changed)
-    else:
-        _keep_include_approval(session_id, root, committed)
+    elif is_retry:
         return committed
+    elif _is_offer_open(offer, approvals):
+        _append_include_entry(session_id, _APPROVALS_FILE, root, committed, offer.call)
+        return committed
+    else:
+        raise IncludeUnshownError(", ".join(paths))
 
 
 def read_index_blobs(root: str, paths: Sequence[str], index_file: str | None) -> dict[str, str | None]:
@@ -1160,18 +1184,19 @@ def _is_editing_write(event: WriteEvent | UnknownWrite) -> bool:
     return isinstance(event, WriteEvent) and event.tool in _EDITING_TOOLS
 
 
-def _keep_include_approval(session_id: str, root: str, blobs: dict[str, str | None]) -> None:
-    if _find_include_approval(session_id, root, blobs) is None:
-        _append_include_entry(session_id, _APPROVALS_FILE, root, blobs)
-
-
-def _append_include_entry(session_id: str, name: str, root: str, blobs: dict[str, str | None]) -> None:
+def _append_include_entry(
+    session_id: str,
+    name: str,
+    root: str,
+    blobs: dict[str, str | None],
+    call: CallReference | None = None,
+) -> None:
     """Add a dialog's or an approval's contents to the session's folder, made now when the record hook never made it,
     so its record counts as begun now and covers no earlier write. An entry always starts a line of its own, so a
     write cut off before its line end leaves only that line unreadable and the next dialog reads."""
     now = time.time()
     directory = _open_record_directory(session_id, now)
-    entry = {_ROOT_FIELD: root, _BLOBS_FIELD: blobs, _TIME_FIELD: now}
+    entry = {_ROOT_FIELD: root, _BLOBS_FIELD: blobs, _TIME_FIELD: now, **(call.to_fields() if call is not None else {})}
     line = json.dumps(entry, ensure_ascii=False).encode(_TEXT_ENCODING) + _RECORD_LINE_END_BYTES
 
     with (directory / name).open("a+b") as file:
@@ -1232,6 +1257,26 @@ def _find_include_approval(session_id: str, root: str, blobs: dict[str, str | No
     return covering[0] if covering else None
 
 
+def _is_same_include(approval: _IncludeApproval, root: str, blobs: dict[str, str | None]) -> bool:
+    return approval.root == root and approval.blobs == blobs
+
+
+def _is_offer_open(offer: _IncludeApproval, approvals: list[_IncludeApproval]) -> bool:
+    """Whether the wrapper may take this dialog: it names its call, no approval of its files and contents was made
+    from it, which keeps that call however old, and the call is still running. One call may commit several sets of
+    files, each with a dialog of its own."""
+    call = offer.call
+
+    if call is not None:
+        is_used = any(
+            approval.call == call and _is_same_include(approval, offer.root, offer.blobs) for approval in approvals
+        )
+
+        return not is_used and call in list_running_calls([call])
+    else:
+        return False
+
+
 def _read_include_entries(session_id: str, name: str) -> list[_IncludeApproval]:
     """A session's approval entries, oldest first, without lines that do not read as one: an approval left out only
     asks the user again."""
@@ -1260,7 +1305,9 @@ def _parse_approval(line: bytes) -> _IncludeApproval | None:
 
 
 def _make_approval(entry: dict[str, Any]) -> _IncludeApproval:
-    return _IncludeApproval(entry[_ROOT_FIELD], dict(entry[_BLOBS_FIELD]), float(entry[_TIME_FIELD]))
+    call = CallReference.read_fields(entry)
+
+    return _IncludeApproval(entry[_ROOT_FIELD], dict(entry[_BLOBS_FIELD]), float(entry[_TIME_FIELD]), call)
 
 
 def _is_approval_entry(entry: Any) -> bool:
@@ -1272,6 +1319,7 @@ def _is_approval_entry(entry: Any) -> bool:
         and _is_blob_map(entry.get(_BLOBS_FIELD))
         and isinstance(moment, (int, float))
         and not isinstance(moment, bool)
+        and not CallReference.has_damaged_fields(entry)
     )
 
 

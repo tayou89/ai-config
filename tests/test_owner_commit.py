@@ -17,15 +17,20 @@ import unittest
 
 from owner_world import (
     ASK,
+    BACKGROUND_START,
     COMMIT_MESSAGE,
     GAPS_EXIT,
+    HOOK_REFUSAL,
     NOT_OWNER_EXIT,
     OTHER,
     OWNER,
     PASS,
+    USER_REFUSAL,
     OwnerWorld,
     Session,
+    write_result_line,
 )
+from program_inputs import make_typed_entry
 from workflow_world import BASE, ENCODING, SCRIPTS_DIRECTORY, load_script
 
 SHELL_GUARD_SCRIPT = SCRIPTS_DIRECTORY / "shell-guard-hook.py"
@@ -37,6 +42,11 @@ MESSAGE_EXIT = 2
 STAGING_MISMATCH_EXIT = 3
 CLOCK_STEP_SECONDS = 0.05
 folder_owner = load_script("folder_owner")
+
+
+def make_now_stamp() -> str:
+    """A transcript entry's time now, so the session counts as one someone is watching."""
+    return time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
 
 
 def identity(session: Session) -> folder_owner.SessionIdentity:
@@ -121,6 +131,42 @@ class OwnerCommitTest(unittest.TestCase):
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
         self.assertEqual(folder_owner.read_gaps(worktree), [])
 
+    def test_a_subagents_gap_dialog_is_read_in_the_subagents_own_transcript(self) -> None:
+        """A subagent's calls are in a transcript of its own beside the session's, so the dialog keeps that one, and the
+        subagent's refused dialog lets no commit through (follow-up of 2026-12-11)."""
+        worktree = folder_owner.find_linked_worktree(self.worktree)
+        transcript = self.world.make_call_transcript(OWNER)
+        subagent_transcript = transcript.parent / OWNER.cli / "subagents" / "agent-a1.jsonl"
+        accept_input = {"command": ACCEPT_COMMAND}
+
+        subagent_transcript.parent.mkdir(parents=True)
+        subagent_transcript.touch()
+        transcript.write_text(json.dumps({**make_typed_entry("go on"), "timestamp": make_now_stamp()}) + "\n", ENCODING)
+        folder_owner.add_gap(worktree, None, "Bash: ValueError: could not read the command", None)
+        self.world.write(self.worktree, NOTES, CODEX_TEXT)
+        asked = self.world.run_guard(OWNER, "Bash", accept_input, self.worktree, tool_use_id="toolu_sub", agent_id="a1")
+        running = folder_owner.list_unoffered_gaps(worktree, folder_owner.read_gaps(worktree))
+
+        write_result_line(subagent_transcript, "toolu_sub", USER_REFUSAL)
+        offered = worktree.offered_gaps_file.read_text(encoding=ENCODING)
+        refused = self.commit(OWNER, "--accept-gaps", COMMIT_MESSAGE, NOTES)
+
+        self.assertEqual(json.loads(asked.stdout)["hookSpecificOutput"]["permissionDecision"], ASK)
+        self.assertEqual(running, [])
+        self.assertIn(json.dumps(str(subagent_transcript)), offered)
+        self.assertEqual(refused.returncode, GAPS_EXIT, refused.stdout + refused.stderr)
+
+    def test_a_gap_whose_call_another_hook_refused_does_not_stop_the_commit(self) -> None:
+        """Another hook's refusal is written on the call's result line as the user's no is, so the pending gap the
+        folder guard noted before that call is moved out too (follow-up of 2026-12-11)."""
+        worktree = self.add_never_run_gap(HOOK_REFUSAL)
+
+        self.world.write(self.worktree, NOTES, CODEX_TEXT)
+        result = self.commit(OWNER, COMMIT_MESSAGE, NOTES)
+
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertEqual(folder_owner.read_gaps(worktree), [])
+
     def test_another_sessions_refused_commit_leaves_the_owners_gaps(self) -> None:
         """Moving gaps out rewrites the owner's record, which only the owner may write (review, 2026-12-08)."""
         worktree = self.add_never_run_gap()
@@ -146,6 +192,46 @@ class OwnerCommitTest(unittest.TestCase):
         self.assertEqual(later.returncode, GAPS_EXIT, later.stdout + later.stderr)
         self.assertIn("added after the dialog", later.stdout + later.stderr)
         self.assertNotIn("seen in the dialog", later.stdout + later.stderr)
+
+    def test_a_gap_dialog_turned_down_before_its_call_ran_lets_no_commit_through(self) -> None:
+        """Another hook's refusal kept the --accept-gaps dialog from the user, and the user's no declined it, so a run
+        of the wrapper the guard does not see is refused again, while the same dialog whose call ran lets it through
+        (follow-up of 2026-12-11)."""
+        worktree = folder_owner.find_linked_worktree(self.worktree)
+        transcript = self.world.make_call_transcript(OWNER)
+        accept_input = {"command": ACCEPT_COMMAND}
+
+        folder_owner.add_gap(worktree, None, "Bash: ValueError: could not read the command", None)
+        self.world.write(self.worktree, NOTES, CODEX_TEXT)
+        for name, decision in {"hook": HOOK_REFUSAL, "user": USER_REFUSAL}.items():
+            with self.subTest(refused_by=name):
+                asked = self.world.run_guard(OWNER, "Bash", accept_input, self.worktree, tool_use_id=f"toolu_{name}")
+
+                write_result_line(transcript, f"toolu_{name}", decision)
+                refused = self.commit(OWNER, "--accept-gaps", COMMIT_MESSAGE, NOTES)
+
+                self.assertEqual(json.loads(asked.stdout)["hookSpecificOutput"]["permissionDecision"], ASK)
+                self.assertEqual(refused.returncode, GAPS_EXIT, refused.stdout + refused.stderr)
+        self.world.run_guard(OWNER, "Bash", accept_input, self.worktree, tool_use_id="toolu_running")
+        accepted = self.commit(OWNER, "--accept-gaps", COMMIT_MESSAGE, NOTES)
+
+        self.assertEqual(accepted.returncode, 0, accepted.stdout + accepted.stderr)
+
+    def test_a_gap_dialog_whose_call_moved_to_the_background_lets_its_commit_through(self) -> None:
+        """Claude Code writes a result naming the background task as it moves a command there, while the wrapper in it
+        still runs, as the commit skill allows (follow-up of 2026-12-11)."""
+        worktree = folder_owner.find_linked_worktree(self.worktree)
+        transcript = self.world.make_call_transcript(OWNER)
+        part = {"type": "tool_result", "tool_use_id": "toolu_moved", "content": "Command running in background"}
+        moved = {"type": "user", "message": {"content": [part]}, "toolUseResult": BACKGROUND_START}
+
+        folder_owner.add_gap(worktree, None, "Bash: ValueError: could not read the command", None)
+        self.world.write(self.worktree, NOTES, CODEX_TEXT)
+        self.world.run_guard(OWNER, "Bash", {"command": ACCEPT_COMMAND}, self.worktree, tool_use_id="toolu_moved")
+        transcript.write_text(json.dumps(moved) + "\n", encoding=ENCODING)
+        accepted = self.commit(OWNER, "--accept-gaps", COMMIT_MESSAGE, NOTES)
+
+        self.assertEqual(accepted.returncode, 0, accepted.stdout + accepted.stderr)
 
     def test_include_unrecorded_in_a_task_worktree_needs_no_dialog(self) -> None:
         self.world.write(self.worktree, NOTES, CODEX_TEXT)
@@ -289,13 +375,14 @@ class OwnerCommitTest(unittest.TestCase):
     def commit(self, session: Session | None, *arguments: str) -> subprocess.CompletedProcess[str]:
         return self.world.run_commit(session, self.worktree, *arguments)
 
-    def add_never_run_gap(self) -> folder_owner.LinkedWorktree | None:
-        """A gap of another session's call that the user turned down before it ran, as its transcript records."""
+    def add_never_run_gap(self, decision: dict[str, str] | None = None) -> folder_owner.LinkedWorktree | None:
+        """A gap of another session's call that the user, or the given refusal, turned down before it ran, as its
+        transcript records."""
         worktree = folder_owner.find_linked_worktree(self.worktree)
         transcript = self.world.root / "other.jsonl"
         part = {"type": "tool_result", "tool_use_id": "toolu_no", "content": ""}
-        decision = {"decision": "reject", "source": "user_reject", "reasonCode": "user_reject"}
-        line = {"type": "user", "message": {"content": [part]}, "permissionDecision": decision}
+        refusal = decision or {"decision": "reject", "source": "user_reject", "reasonCode": "user_reject"}
+        line = {"type": "user", "message": {"content": [part]}, "permissionDecision": refusal}
 
         transcript.write_text(json.dumps(line) + "\n", encoding=ENCODING)
         folder_owner.add_gap(worktree, identity(OTHER), "Bash: rm -rf src", "toolu_no", str(transcript))

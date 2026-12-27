@@ -258,6 +258,15 @@ TRASH_FOLDER = "trash"
 MISSING_ROOT = "/missing-repository"
 MISSING_BLOB = "0" * 40
 VANISHED_RECORD = "another session removed this record file"
+CALL_TRANSCRIPT_NAME = "call-transcript.jsonl"
+GUARD_CALL_ID = "toolu_guard_call"
+
+
+def make_call_fields(transcript: Path) -> dict[str, str]:
+    """The call id and transcript Claude Code gives a hook, which the guard keeps with a dialog: an empty transcript
+    holds no result for the call, so it counts as the running call the wrapper runs in."""
+    transcript.touch()
+    return {"tool_use_id": GUARD_CALL_ID, "transcript_path": str(transcript)}
 
 
 def make_record_payload(
@@ -1323,6 +1332,7 @@ class GuardFixture:
         self.directory = tempfile.TemporaryDirectory()
         self.root = Path(self.directory.name)
         self.config_directory = self.root / "config"
+        self.call_transcript = self.root / CALL_TRANSCRIPT_NAME
         self.git_config = self.root / "gitconfig"
         self.gh_config_directory = self.root / "gh-config"
         self.data_directory = self.root / "data"
@@ -1447,6 +1457,7 @@ class GuardFixture:
             "tool_name": case.tool,
             "tool_input": tool_input,
             "cwd": cwd,
+            **make_call_fields(self.call_transcript),
         }
         environment = self.environment()
 
@@ -3425,6 +3436,7 @@ class SessionWritesFixture:
         self.root = Path(os.path.realpath(self.directory.name))
         self.repository = self.root / "repository"
         self.config_directory = self.root / "config"
+        self.call_transcript = self.root / CALL_TRANSCRIPT_NAME
         self.private_index = self.root / "private-index"
         self.git_config = self.root / "gitconfig"
         self.tool_uses = 0
@@ -3741,6 +3753,7 @@ class SessionWritesFixture:
             "tool_name": BASH_TOOL,
             "tool_input": {"command": command},
             "cwd": str(self.repository),
+            **make_call_fields(self.call_transcript),
         }
 
         return self._python.run(

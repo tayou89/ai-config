@@ -16,6 +16,8 @@ from pathlib import Path
 from unittest.mock import patch
 
 from owner_world import (
+    CALL_RAN,
+    HOOK_REFUSAL,
     OTHER,
     OWNER,
     PS_START,
@@ -27,6 +29,7 @@ from owner_world import (
     Session,
     ended_process_start,
     make_twin_session_id,
+    write_result_line,
 )
 from workflow_world import ENCODING, SCRIPTS_DIRECTORY, load_script
 
@@ -351,6 +354,65 @@ class FolderOwnerTest(unittest.TestCase):
 
         self.assertEqual([gap.what for gap in left], ["Bash: ValueError: later"])
         self.assertIn("seen", settled)
+
+    def test_a_gap_counts_as_shown_only_by_a_dialog_whose_call_still_runs(self) -> None:
+        """The commit runs inside the call whose dialog listed the gaps, so a dialog whose call ended, which another
+        hook's refusal or the user's no also ends, counts as not shown, and so does a line kept before the record kept
+        the call; gaps listing none read no transcript, and settling a gap removes its dialog lines of both kinds
+        (follow-up of 2026-12-11)."""
+        transcript = self.world.root / "offer-transcript.jsonl"
+        refused = folder_owner.CallReference("toolu_refused", str(transcript))
+        ended = folder_owner.CallReference("toolu_ended", str(transcript))
+        running = folder_owner.CallReference("toolu_running", str(transcript))
+        offered_file = self.worktree.offered_gaps_file
+        descriptions = ["Bash: refused dialog", "Bash: kept before calls were", "Bash: running dialog", "Bash: ended"]
+
+        for what in descriptions:
+            folder_owner.add_gap(self.worktree, identity(OTHER), what, None)
+        first, legacy, last, old = folder_owner.read_gaps(self.worktree)
+
+        write_result_line(transcript, refused.call_id, HOOK_REFUSAL)
+        write_result_line(transcript, ended.call_id, CALL_RAN)
+        folder_owner.offer_gaps(self.worktree, [first], refused)
+        folder_owner.offer_gaps(self.worktree, [old], ended)
+        with offered_file.open("a", encoding=ENCODING) as file:
+            file.write(legacy.line + "\n")
+        folder_owner.offer_gaps(self.worktree, [last], running)
+        folder_owner.offer_gaps(self.worktree, [last], running)
+        unseen = folder_owner.list_unoffered_gaps(self.worktree, [first, legacy, last, old])
+        offered_lines = offered_file.read_text(encoding=ENCODING).splitlines()
+
+        self.assertEqual([gap.what for gap in unseen], [first.what, legacy.what, old.what])
+        self.assertEqual(len(offered_lines), 4)
+        with patch.object(folder_owner, "list_running_calls", return_value=set()) as reads:
+            self.assertEqual(folder_owner.list_unoffered_gaps(self.worktree, []), [])
+        self.assertEqual(reads.call_args.args[0], [])
+        folder_owner.settle_gaps(self.worktree, [first, legacy, last, old])
+        self.assertEqual(offered_file.read_text(encoding=ENCODING) if offered_file.exists() else "", "")
+
+    def test_a_gap_dialog_line_is_kept_once_and_damaged_lines_count_as_no_dialog(self) -> None:
+        """A dialog listing a gap twice keeps one line, a line whose gap is not text or that nests too deep counts as
+        no dialog shown, and gaps no dialog listed read no transcript."""
+        transcript = self.world.root / "offer-transcript.jsonl"
+        call = folder_owner.CallReference("toolu_running", str(transcript))
+        offered_file = self.worktree.offered_gaps_file
+        damaged = [json.dumps({"gap": None, **call.to_fields()}), "[" * 100_000]
+
+        transcript.touch()
+        folder_owner.add_gap(self.worktree, identity(OTHER), "Bash: listed twice", None)
+        folder_owner.add_gap(self.worktree, identity(OTHER), "Bash: listed by a damaged line", None)
+        twice, other = folder_owner.read_gaps(self.worktree)
+
+        folder_owner.offer_gaps(self.worktree, [twice, twice], call)
+        with offered_file.open("a", encoding=ENCODING) as file:
+            file.write("\n".join(damaged) + "\n")
+        with patch.object(folder_owner, "list_running_calls", wraps=folder_owner.list_running_calls) as reads:
+            unseen = folder_owner.list_unoffered_gaps(self.worktree, [other])
+
+        self.assertEqual(len(offered_file.read_text(encoding=ENCODING).splitlines()), 3)
+        self.assertEqual(unseen, [other])
+        self.assertEqual(reads.call_args.args[0], [])
+        self.assertEqual(folder_owner.list_unoffered_gaps(self.worktree, [twice]), [])
 
     def test_one_call_is_one_gap_however_often_the_guard_fails_on_it(self) -> None:
         folder_owner.add_gap(self.worktree, identity(OTHER), "Bash: OSError: before the call", "toolu_a")

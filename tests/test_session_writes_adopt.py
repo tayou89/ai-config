@@ -29,6 +29,7 @@ from test_shell_guard import (
     RECORD_DIRECTORY_NAME,
     SCRIPTS_DIRECTORY,
     SessionWritesFixture,
+    make_call_fields,
 )
 
 SESSION_WRITES = SCRIPTS_DIRECTORY / "session_writes.py"
@@ -116,6 +117,7 @@ class TakeoverFixture(SessionWritesFixture):
             "tool_name": "Bash",
             "tool_input": {"command": command},
             "cwd": str(self.repository),
+            **make_call_fields(self.call_transcript),
         }
 
         return subprocess.run(

@@ -145,12 +145,14 @@ from session_lineage import (
     CLI_SESSION_VARIABLE,
     HOST_SESSION_VARIABLE,
     BriefLinks,
+    CallReference,
     RunningSession,
     SessionRecordError,
     find_process_session,
     find_running_session,
     has_user_words,
     list_session_processes,
+    read_call_reference,
 )
 from shell_command import (
     DESTINATION_WRITERS,
@@ -396,6 +398,12 @@ _UNPLACED_OWNER_REASON = (
     "that is; name the folder by its absolute path, or cd to its absolute path first."
 )
 _UNKNOWN_SESSION_ERROR = "this session's id is unknown, so the hook cannot tell whose folder this is"
+_UNKNOWN_DIALOG_CALL_REASON = (
+    "The dialog for these gaps cannot be kept with this call, since the hook was given no call id or no transcript "
+    "that exists, so the commit could not tell whether the user saw it. Run the command again; a new conversation's "
+    "transcript may not be written yet. If it is refused again, the hook still finds no call id or transcript, as for "
+    "an agent whose transcript is kept elsewhere, so tell the user rather than retrying."
+)
 _CLAIM_QUESTION = (
     "이 작업 폴더에는 주인 세션 기록이 없고, 아직 커밋하지 않은 바뀜이 있습니다: {root}\n"
     "이 세션({me})이 이 폴더를 맡아 써도 되면 승인해 주세요. 승인하시면 이 세션이 주인이 되어 그 바뀜도 함께 커밋할 수 있고, "
@@ -434,10 +442,12 @@ class _FolderUse:
 @dataclass(frozen=True)
 class _PendingCall:
     """The call a pending gap notes, and the transcript of the session that asks to run it, which tells whether it
-    ran."""
+    ran; `read_reference` names the call by the transcript that records it, a subagent's own, which the gaps a dialog
+    lists keep, None when the hook input names no such call, read only for such a dialog."""
 
     call_id: str | None
     transcript: str | None
+    read_reference: Callable[[], CallReference | None]
 
 
 @dataclass(frozen=True)
@@ -488,7 +498,8 @@ def decide(payload: dict[str, Any]) -> dict[str, Any] | None:
 
 def _decide_before_call(payload: dict[str, Any]) -> dict[str, Any] | None:
     identity = _make_identity_reader(payload)
-    call = _PendingCall(_read_tool_use_id(payload), _read_transcript_path(payload))
+    read_reference = functools.partial(read_call_reference, payload)
+    call = _PendingCall(_read_tool_use_id(payload), _read_transcript_path(payload), read_reference)
     dialog = DialogCheck(payload)
     verdict = judge_before_call(payload, identity)
     decision = dialog.relay_unseen_ask(_settle_verdict(verdict, identity, call, dialog.is_shown))
@@ -525,8 +536,9 @@ def _settle_verdict(
     and the claim: another session's claim refuses, and new uncommitted changes ask first. Before asking, the call is
     noted as a pending gap in every folder it takes that is not claimed yet, the ones it asks about and the ones it
     would have claimed without asking, which its step after the call settles, and the gaps the dialog lists are marked
-    offered; an ask nobody would see, Codex's included, is turned down instead (`dialog_relay`), so it notes and offers
-    nothing."""
+    offered with the call, which the commit counts only while the call runs, as its transcript shows, since another
+    hook may refuse the call and the user may decline it, which end it (follow-up of 2026-12-11); an ask nobody would
+    see, Codex's included, is turned down instead (`dialog_relay`), so it notes and offers nothing."""
     for worktree, owner, caller in verdict.refreshes:
         refresh_owner_process(worktree, owner, caller)
     current = identity() if verdict.claims and not verdict.deny and not verdict.ask else None
@@ -537,13 +549,45 @@ def _settle_verdict(
     if verdict.deny or claimed.deny:
         return _make_decision(_DENY, [*verdict.deny, *claimed.deny])
     elif verdict.ask or claimed.ask:
-        if is_shown():
-            for worktree, gaps in verdict.offered_gaps:
-                offer_gaps(worktree, gaps)
-            _add_pending_gaps([*verdict.pending, *unclaimed, *claimed.pending], identity, call)
-        return _make_decision(_ASK, [*verdict.ask, *claimed.ask])
+        questions = [*verdict.ask, *claimed.ask]
+        pending = [*verdict.pending, *unclaimed, *claimed.pending]
+
+        return _ask_before_call(verdict.offered_gaps, questions, pending, identity, call, is_shown)
     else:
         return None
+
+
+def _ask_before_call(
+    offered_gaps: list[tuple[LinkedWorktree, list[GuardGap]]],
+    questions: list[str],
+    pending: list[_FolderUse],
+    identity: _IdentityReader,
+    call: _PendingCall,
+    is_shown: Callable[[], bool],
+) -> dict[str, Any]:
+    """Ask, noting the pending gaps and the offered ones once the dialog reaches someone; a dialog listing gaps that
+    cannot be kept with its call is refused, since the commit would refuse the approved call anyway."""
+    is_seen = is_shown()
+    needs_reference = is_seen and bool(offered_gaps)
+    reference = call.read_reference() if needs_reference else None
+
+    if needs_reference and reference is None:
+        return _make_decision(_DENY, [_UNKNOWN_DIALOG_CALL_REASON])
+    else:
+        if is_seen:
+            _offer_listed_gaps(offered_gaps, reference)
+            _add_pending_gaps(pending, identity, call)
+        return _make_decision(_ASK, questions)
+
+
+def _offer_listed_gaps(
+    offered_gaps: list[tuple[LinkedWorktree, list[GuardGap]]],
+    reference: CallReference | None,
+) -> None:
+    """A dialog listing no gaps names no call to keep them with."""
+    if reference is not None:
+        for worktree, gaps in offered_gaps:
+            offer_gaps(worktree, gaps, reference)
 
 
 def _add_pending_gaps(uses: list[_FolderUse], identity: _IdentityReader, call: _PendingCall) -> None:

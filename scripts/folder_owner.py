@@ -53,11 +53,13 @@ from session_lineage import (
     APP_SESSION_PREFIX,
     CLI_SESSION_VARIABLE,
     HOST_SESSION_VARIABLE,
+    CallReference,
     SessionIdError,
     complete_recorded_session_id,
     complete_session_id,
     find_session_record,
     is_archived,
+    list_running_calls,
     read_app_session_id,
     read_cli_session_id,
     read_session_title,
@@ -103,6 +105,7 @@ _GAP_CALL_KEY = "call"
 _GAP_TRANSCRIPT_KEY = "transcript"
 _GAP_MARK_KEY = "mark"
 _GAP_SETTLED_KEY = "settledBecause"
+_OFFER_GAP_KEY = "gap"
 _STATUS_PATH_FIELDS = {"1": 8, "2": 9, "u": 10, "?": 1}
 _RENAME_STATUS = "2"
 _STATUS_SEPARATOR = "\0"
@@ -297,6 +300,17 @@ class GuardGap:
     call_id: str | None = None
     transcript: str | None = None
     mark: str | None = None
+
+
+@dataclass(frozen=True)
+class _GapOffer:
+    """One line of the record of gaps a dialog listed: `line` as read, which settling keeps or drops, `gap_line` the
+    line of the gap it listed, which settling matches, and `call` the call that dialog asked about, None for a line
+    written before the record kept the call, which counts as no dialog shown."""
+
+    line: str
+    gap_line: str
+    call: CallReference | None
 
 
 class _MarkForm(Enum):
@@ -718,18 +732,25 @@ def refresh_owner_process(worktree: LinkedWorktree, owner: FolderOwner, identity
         _run_locked(worktree, lambda: _store_if_unchanged(worktree, owner, dataclasses.replace(owner, owner=identity)))
 
 
-def offer_gaps(worktree: LinkedWorktree, gaps: Sequence[GuardGap]) -> None:
-    """Keep the gaps a dialog showed, so the commit takes in only gaps the user saw."""
-    offered = _read_offered_lines(worktree)
-    lines = [gap.line for gap in gaps if gap.line not in offered]
-
-    _run_locked(worktree, lambda: _append_lines(worktree.offered_gaps_file, lines))
+def offer_gaps(worktree: LinkedWorktree, gaps: Sequence[GuardGap], call: CallReference) -> None:
+    """Keep the gaps a dialog is about to show with the call it asks about, so the commit takes in only gaps the user
+    saw: the dialog may never reach the user, as when another hook refuses the call, and the user may decline it, so
+    list_unoffered_gaps counts it only while the call's transcript holds no result for it: the commit runs inside the
+    call it asked about (follow-up of 2026-12-11)."""
+    if gaps:
+        _run_locked(worktree, lambda: _append_new_gap_offers(worktree, gaps, call))
 
 
 def list_unoffered_gaps(worktree: LinkedWorktree, gaps: Sequence[GuardGap]) -> list[GuardGap]:
-    offered = _read_offered_lines(worktree)
+    """The gaps no dialog showed: none listed them, or every dialog that did asked about a call that is no longer
+    running, which another hook's refusal or the user's no also ends, or was kept without its call. Only the dialogs
+    that listed one of these gaps are read against their transcripts."""
+    wanted = {gap.line for gap in gaps}
+    relevant = [offer for offer in _read_gap_offers(worktree) if offer.gap_line in wanted]
+    running = list_running_calls([offer.call for offer in relevant if offer.call is not None])
+    seen = {offer.gap_line for offer in relevant if offer.call is not None and offer.call in running}
 
-    return [gap for gap in gaps if gap.line not in offered]
+    return [gap for gap in gaps if gap.line not in seen]
 
 
 def parse_owner_command(arguments: Sequence[str]) -> argparse.Namespace | None:
@@ -800,7 +821,7 @@ def _move_settled_gaps(
     gaps = read_gaps(worktree)
     kept = [gap.line for gap in gaps if gap.line not in settled_lines]
     moved = [_add_settle_reason(gap.line, (reasons or {}).get(gap.line)) for gap in gaps if gap.line in settled_lines]
-    offered = sorted(_read_offered_lines(worktree) - settled_lines)
+    offered = [offer.line for offer in _read_gap_offers(worktree) if offer.gap_line not in settled_lines]
 
     _append_lines(worktree.settled_gaps_file, moved)
     _replace_lines(worktree.gaps_file, kept)
@@ -839,11 +860,42 @@ def _try_read_owner(worktree: LinkedWorktree) -> FolderOwner | None:
         return None
 
 
-def _read_offered_lines(worktree: LinkedWorktree) -> set[str]:
+def _read_gap_offers(worktree: LinkedWorktree) -> list[_GapOffer]:
     try:
-        return set(worktree.offered_gaps_file.read_text(encoding=_ENCODING).splitlines())
+        lines = worktree.offered_gaps_file.read_text(encoding=_ENCODING).splitlines()
     except FileNotFoundError:
-        return set()
+        return []
+    else:
+        return [_parse_gap_offer(line) for line in lines if line.strip()]
+
+
+def _parse_gap_offer(line: str) -> _GapOffer:
+    """A line written before the record kept the call is the gap's own line, which still settles with it; so is a
+    damaged line, which counts as no dialog shown."""
+    try:
+        data = json.loads(line)
+    except (ValueError, RecursionError):
+        return _GapOffer(line, line, None)
+    else:
+        gap_line = data.get(_OFFER_GAP_KEY) if isinstance(data, dict) else None
+
+        if isinstance(gap_line, str) and gap_line:
+            return _GapOffer(line, gap_line, CallReference.read_fields(data))
+        else:
+            return _GapOffer(line, line, None)
+
+
+def _append_new_gap_offers(worktree: LinkedWorktree, gaps: Sequence[GuardGap], call: CallReference) -> None:
+    """Run under the folder's lock, so a dialog that lists a gap twice keeps one line."""
+    offered = {offer.gap_line for offer in _read_gap_offers(worktree) if offer.call == call}
+    lines = [_make_offer_line(line, call) for line in dict.fromkeys(gap.line for gap in gaps) if line not in offered]
+
+    if lines:
+        _append_lines(worktree.offered_gaps_file, lines)
+
+
+def _make_offer_line(gap_line: str, call: CallReference) -> str:
+    return json.dumps({_OFFER_GAP_KEY: gap_line, **call.to_fields()}, ensure_ascii=False)
 
 
 def _read_process_state(mark: ProcessMark) -> OwnerState:

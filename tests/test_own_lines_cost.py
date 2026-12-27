@@ -40,6 +40,8 @@ DIFF_SECONDS = 3.0
 HOOK_SECONDS = 10.0
 RECORDS_FILE = "feedback/2026-11.json"
 SESSION_ID = "00000000-0000-4000-8000-000000000001"
+GUARD_CALL_ID = "toolu_guard_call"
+CALL_TRANSCRIPT_NAME = "call-transcript.jsonl"
 HOOK_OUTPUT_KEY = "hookSpecificOutput"
 SHOWN_DIALOG_LINES = 8
 GIT_VARIABLE_PREFIX = "GIT_"
@@ -580,13 +582,18 @@ def make_environment(root: Path) -> dict[str, str]:
 
 def run_shell_guard(repository: Path, environment: dict[str, str]) -> dict[str, dict[str, str]]:
     command = f"cd {shlex.quote(str(repository))} && python3 ~/.claude/scripts/claude-commit.py --include-unrecorded {RECORDS_FILE} 'Fix: remask records' {RECORDS_FILE}"
+    transcript = repository.parent / CALL_TRANSCRIPT_NAME
     payload = {
         "session_id": SESSION_ID,
         "hook_event_name": "PreToolUse",
         "tool_name": "Bash",
         "tool_input": {"command": command, "description": "test"},
         "cwd": str(repository),
+        "tool_use_id": GUARD_CALL_ID,
+        "transcript_path": str(transcript),
     }
+
+    transcript.touch()
     result = subprocess.run(
         [sys.executable, str(SCRIPTS_DIRECTORY / "shell-guard-hook.py")],
         input=json.dumps(payload),
