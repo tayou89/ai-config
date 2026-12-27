@@ -575,6 +575,14 @@ ASIDE_SKILL_NAME = "aside-browser"
 EGO_SKILL_SOURCE = Path(".local") / "share" / "ego" / "ego-skills"
 CODEX_INSTALLED_STATUS = "installed"
 CODEX_PLUGIN_LINE = re.compile(r"^(\S+@\S+)\s+(not installed|installed)")
+MARKETPLACE_OPTION = "--marketplace"
+# Commands that only read another tool's state answered within 0.6 s here on 2026-12-27; one still running past its
+# limit waits on something outside this computer, as `codex plugin list` waited on Codex's remote marketplaces for over
+# 300 seconds that day and cut off the scheduled install's preview. A plugin list or a sign-in check runs only in an
+# install, inside a step's 300 or more seconds; a version read also runs in --check, which has 12 seconds after a
+# catch-up and 25 in the session-start hook, so it gets the login shell probe's 5.
+TOOL_READ_SECONDS = 30.0
+TOOL_VERSION_SECONDS = 5.0
 TOML_TOP_LEVEL_KEY = re.compile(r"^\s*([A-Za-z0-9_-]+)\s*=")
 DIFF_PREVIEW_LINES = 40
 CODEX_RULES_DIRECTORY = "rules"
@@ -1123,13 +1131,42 @@ def run_isolated_command(arguments: Sequence[str], timeout: float) -> subprocess
     """Run a command apart from this run's locks (ISOLATED_LEFT_OUT_VARIABLES), with no input and its errors dropped,
     in a process group of its own that is ended when the command runs out of time or leaves a process behind, so a
     process it started can neither hold a lock nor keep its output open."""
-    environment = {name: value for name, value in os.environ.items() if name not in ISOLATED_LEFT_OUT_VARIABLES}
+    return run_in_own_group(arguments, timeout, subprocess.DEVNULL)
+
+
+def run_read_command(arguments: Sequence[str], timeout: float | None = None) -> subprocess.CompletedProcess[str]:
+    """A command that only reads another tool's state, isolated as run_isolated_command is but keeping its errors,
+    which say why a read failed: run as run_command runs it, a process it left past its time limit would hold the
+    install lock and keep the step's process group alive, so the step would read as cut off (review, 2026-12-27).
+    Windows has no process groups to end this way, so there only the command itself is ended past its limit."""
+    if sys.platform == "win32":
+        return subprocess.run(
+            list(arguments),
+            stdin=subprocess.DEVNULL,
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            timeout=timeout,
+            env=make_isolated_environment(),
+            check=False,
+        )
+    else:
+        return run_in_own_group(arguments, timeout, subprocess.PIPE)
+
+
+def make_isolated_environment() -> dict[str, str]:
+    return {name: value for name, value in os.environ.items() if name not in ISOLATED_LEFT_OUT_VARIABLES}
+
+
+def run_in_own_group(arguments: Sequence[str], timeout: float | None, stderr: int) -> subprocess.CompletedProcess[str]:
+    environment = make_isolated_environment()
 
     with subprocess.Popen(
         list(arguments),
         stdin=subprocess.DEVNULL,
         stdout=subprocess.PIPE,
-        stderr=subprocess.DEVNULL,
+        stderr=stderr,
         text=True,
         encoding="utf-8",
         errors="replace",
@@ -1138,11 +1175,26 @@ def run_isolated_command(arguments: Sequence[str], timeout: float) -> subprocess
         env=environment,
     ) as process:
         try:
-            output, _ = process.communicate(timeout=timeout)
+            output, error_output = process.communicate(timeout=timeout)
         finally:
             if is_group_alive(process):
                 end_process_group(process, ISOLATED_END_GRACE_SECONDS, ISOLATED_END_GRACE_SECONDS)
-    return subprocess.CompletedProcess(list(arguments), process.returncode, output, "")
+    return subprocess.CompletedProcess(list(arguments), process.returncode, output, error_output or "")
+
+
+def run_within_limit(run: Runner, arguments: Sequence[str], seconds: float) -> subprocess.CompletedProcess[str]:
+    """A command past `seconds` counts as failed, so its callers' usual handling of a failed command applies."""
+    try:
+        return run(arguments, seconds)
+    except subprocess.TimeoutExpired:
+        limit = f"{seconds:.0f}" if seconds >= 1 else f"{seconds:.1f}"
+
+        return subprocess.CompletedProcess(list(arguments), TIMED_OUT_EXIT, "", f"it took longer than {limit} seconds")
+
+
+def list_plugin_marketplaces(plugins: Sequence[str]) -> list[str]:
+    """The marketplaces plugins named `name@marketplace` come from, each once, in order."""
+    return sorted({plugin.split("@", 1)[1] for plugin in plugins})
 
 
 def find_newest_snapshot(directory: Path) -> FoundSnapshot | None:
@@ -3438,20 +3490,12 @@ class Deadline:
         left = self.seconds_left()
 
         if left > 0:
-            return self._run_within(arguments, min(left, timeout) if timeout else left)
+            return run_within_limit(self._run, arguments, min(left, timeout) if timeout else left)
         else:
             return subprocess.CompletedProcess(list(arguments), TIMED_OUT_EXIT, "", "no time was left for it")
 
     def seconds_left(self) -> float:
         return max(0.0, self._end - time.monotonic())
-
-    def _run_within(self, arguments: Sequence[str], seconds: float) -> subprocess.CompletedProcess[str]:
-        try:
-            return self._run(arguments, seconds)
-        except subprocess.TimeoutExpired:
-            return subprocess.CompletedProcess(
-                list(arguments), TIMED_OUT_EXIT, "", f"it took longer than {seconds:.0f} seconds"
-            )
 
 
 def catch_up_checkout(run: Runner, checkout: Path, platform_paths: Platform) -> CheckoutMove:
@@ -3590,12 +3634,23 @@ def has_uncommitted_files(run: Runner, repository: str) -> bool:
 
 
 class Installer:
-    def __init__(self, platform_paths: Platform, options: Options, run: Runner, which: Callable[[str], object]):
+    def __init__(
+        self,
+        platform_paths: Platform,
+        options: Options,
+        run: Runner,
+        which: Callable[[str], object],
+        read_run: Runner | None = None,
+    ):
+        """`read_run` runs the commands that only read another tool's state (run_read_command in the install), `run`
+        when it is not given."""
         timestamp = datetime.datetime.now().strftime("%Y%m%d-%H%M%S")
 
         self._platform = platform_paths
         self._options = options
         self._run = run
+        self._read_run = run if read_run is None else read_run
+        self._version_reads: dict[tuple[str, ...], subprocess.CompletedProcess[str]] = {}
         self._which = which
         self._backup_name = f"{BACKUP_PREFIX}{timestamp}"
         self._changes: List[str] = []
@@ -3711,7 +3766,7 @@ class Installer:
             environment = find_coverage_environment(coverage, tool, system_name)
             entries = [entry for entry in coverage["environments"].values() if entry["tool"] == tool]
             name = entries[0]["name"]
-            version = read_tool_version(self._run, tool)
+            version = read_tool_version(self._read_tool_version, tool)
 
             if environment is None:
                 place, tested_as = UNLISTED_SYSTEM_PLACE.format(system=system_name), UNTESTED_LABEL
@@ -3738,8 +3793,20 @@ class Installer:
         for application in self._platform.application_paths:
             if not application.exists():
                 self._notes.append(f"App {application.name} is missing.")
-        if self._which("gh") and self._run(["gh", "auth", "status"]).returncode != 0:
-            self._notes.append("GitHub CLI is not signed in (`gh auth login`).")
+        if self._which("gh"):
+            self._notes.extend(self._list_github_sign_in_notes())
+
+    def _list_github_sign_in_notes(self) -> list[str]:
+        result = self._read_tool(["gh", "auth", "status"])
+
+        if result.returncode == 0:
+            return []
+        elif result.returncode == TIMED_OUT_EXIT:
+            return [
+                f"Whether GitHub CLI is signed in is unknown: `gh auth status` did not answer within {TOOL_READ_SECONDS:.0f} seconds."
+            ]
+        else:
+            return ["GitHub CLI is not signed in (`gh auth login`)."]
 
     def list_check_notes(self) -> list[str]:
         """Notes for people that the install and --check show alike, leaving the exit code and --check=json alone."""
@@ -3748,7 +3815,7 @@ class Installer:
     def list_instruction_file_notes(self) -> list[str]:
         """Why Claude Code here would not read AGENTS.md beside CLAUDE.md, which settings.json asks of it; this sees
         only the version and settings.json, so a new session's loaded files remain the proof."""
-        version = read_claude_version(self._run) if self._which(CLAUDE_COMMAND) else None
+        version = read_claude_version(self._read_tool_version) if self._which(CLAUDE_COMMAND) else None
         settings_path = self._platform.claude_home / SETTINGS_FILE
         settings = load_json(settings_path) if settings_path.exists() else {}
         plugins = read_mapping(settings.get(ENABLED_PLUGINS_KEY))
@@ -4293,7 +4360,7 @@ class Installer:
 
     def _list_codex_version_problems(self) -> list[str]:
         tested = list_codex_tested_versions(load_coverage(), self._codex_environment or "")
-        installed = read_tool_version(self._run, CODEX_TOOL)
+        installed = read_tool_version(self._read_tool_version, CODEX_TOOL)
         tested_text = ", ".join(sorted(tested))
 
         if tested == {installed}:
@@ -4313,7 +4380,7 @@ class Installer:
         shell = self._platform.login_shell
 
         try:
-            result = self._run([shell, LOGIN_SHELL_OPTION, LOGIN_SHELL_PROBE], timeout=LOGIN_SHELL_TIMEOUT_SECONDS)
+            result = self._read_run([shell, LOGIN_SHELL_OPTION, LOGIN_SHELL_PROBE], timeout=LOGIN_SHELL_TIMEOUT_SECONDS)
             works = (
                 result.returncode == CODEX_BLOCKING_EXIT
                 and result.stdout == LOGIN_SHELL_PROBE_ANSWER
@@ -4439,7 +4506,7 @@ class Installer:
             listed_plugins = self._read_json_command(["claude", "plugin", "list", "--json"])
             installed = {plugin["id"] for plugin in listed_plugins if plugin.get("scope") == USER_SCOPE}
 
-            for marketplace in sorted({plugin.split("@", 1)[1] for plugin in plugins} - known):
+            for marketplace in [name for name in list_plugin_marketplaces(plugins) if name not in known]:
                 source = self._find_marketplace_source(marketplace, settings)
                 self._run_action(["claude", "plugin", "marketplace", "add", source, "--json"])
             for plugin in plugins:
@@ -4454,7 +4521,7 @@ class Installer:
             codex_settings = load_json(CODEX_SETTINGS_PATH)
             config_path = self._platform.codex_home / CODEX_CONFIG_FILE
             config = read_text_if_exists(config_path) or ""
-            statuses = self._read_codex_plugin_statuses()
+            statuses = self._read_codex_plugin_statuses(codex_settings["plugins"])
             missing = [plugin for plugin in codex_settings["plugins"] if statuses.get(plugin) != CODEX_INSTALLED_STATUS]
 
             for name, source in codex_settings["marketplaces"].items():
@@ -4672,17 +4739,40 @@ class Installer:
         return handlers
 
     def _read_json_command(self, arguments: Sequence[str]) -> list:
-        return json.loads(run_required(self._run, arguments) or "[]")
+        return json.loads(run_required(self._read_tool, arguments) or "[]")
 
-    def _read_codex_plugin_statuses(self) -> Dict[str, str]:
-        result = self._run([CODEX_TOOL, "plugin", "list"])
+    def _read_codex_plugin_statuses(self, plugins: Sequence[str]) -> dict[str, str]:
+        """Each plugin's status from the marketplace it comes from alone, which Codex reads from its own copy: without
+        --marketplace Codex also asks its remote marketplaces, which did not answer for over 300 seconds on 2026-12-27,
+        and a marketplace not added yet lists no plugins and exits 0 (Codex 0.163.0)."""
         statuses = {}
 
-        for line in result.stdout.splitlines():
-            match = CODEX_PLUGIN_LINE.match(line)
-            if match:
-                statuses[match.group(1)] = match.group(2)
+        for marketplace in list_plugin_marketplaces(plugins):
+            listing = run_required(self._read_tool, [CODEX_TOOL, "plugin", "list", MARKETPLACE_OPTION, marketplace])
+
+            for line in listing.splitlines():
+                match = CODEX_PLUGIN_LINE.match(line)
+
+                if match:
+                    statuses[match.group(1)] = match.group(2)
         return statuses
+
+    def _read_tool(self, arguments: Sequence[str], timeout: float | None = None) -> subprocess.CompletedProcess[str]:
+        """A read of another tool's state past TOOL_READ_SECONDS fails as a failed command does, naming the limit, so a
+        tool waiting on its network cannot hold the install until an outer limit cuts it off with nothing named."""
+        return run_within_limit(self._read_run, arguments, TOOL_READ_SECONDS if timeout is None else timeout)
+
+    def _read_tool_version(
+        self,
+        arguments: Sequence[str],
+        timeout: float | None = None,
+    ) -> subprocess.CompletedProcess[str]:
+        """Read once per run, since --check reads Claude's and Codex's versions twice and has 12 seconds in all."""
+        key = tuple(arguments)
+
+        if key not in self._version_reads:
+            self._version_reads[key] = self._read_tool(arguments, TOOL_VERSION_SECONDS if timeout is None else timeout)
+        return self._version_reads[key]
 
     def _run_action(self, arguments: Sequence[str]) -> None:
         self._changes.append(f"run {' '.join(arguments)}")
@@ -4955,7 +5045,7 @@ def check_install_source(options: Options, is_copy: bool) -> None:
 
 
 def install_here(platform_paths: Platform, options: Options) -> int:
-    installer = Installer(platform_paths, options, run_command, shutil.which)
+    installer = Installer(platform_paths, options, run_command, shutil.which, run_read_command)
 
     installer.install()
     installer.print_summary()
@@ -4985,7 +5075,7 @@ def install_from_commit_copy(platform_paths: Platform, options: Options, lock_de
 def run_codex_hook_removal(platform_paths: Platform, options: Options) -> int:
     """Take our lines out of Codex's hooks.json alone; no repository file is installed, so its state does not matter."""
     with hold_install_lock(platform_paths.home, options.apply):
-        installer = Installer(platform_paths, options, run_command, shutil.which)
+        installer = Installer(platform_paths, options, run_command, shutil.which, run_read_command)
 
         installer.remove_codex_hooks()
         installer.print_changes()
@@ -5732,7 +5822,7 @@ def run_check(platform_paths: Platform, options: Options) -> int:
 
 def check_here(platform_paths: Platform, options: Options, move: CheckoutMove | None) -> int:
     checkout = [] if options.leave_checkout else find_checkout_differences(run_command, REPOSITORY_ROOT, time.time())
-    installer = Installer(platform_paths, options, run_command, shutil.which)
+    installer = Installer(platform_paths, options, run_command, shutil.which, run_read_command)
     differences = [*checkout, *list_installer_differences(installer.check())]
 
     if options.json_output:
