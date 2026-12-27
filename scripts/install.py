@@ -103,6 +103,12 @@ counts per AI tool after it, is for people and may change; programs that
 judge the result, such as a scheduled install job, read
 --check=json instead: {"differences": [{"kind": ..., "text": ...}]}, one entry
 per difference, with the kinds DifferenceKind lists, and the same exit code.
+Since an install puts the checked-out commit from a clone, the check compares
+that commit too: a check in a checkout clones its commit and runs the clone's
+own install.py, which lists the checkout's uncommitted and unpushed work from
+the folder it was cloned from, so files only on disk are never a difference.
+A program reads another install.py's JSON line from its standard output only,
+so a warning on standard error after it cannot take its place.
 
 Plugins named in settings.json and codex/settings.json are installed with
 the claude and codex commands. Sign-ins stay manual and are listed at the end.
@@ -171,7 +177,7 @@ import tempfile
 import time
 from collections import Counter
 from contextlib import AbstractContextManager, contextmanager, nullcontext, suppress
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from enum import Enum, auto
 from functools import cached_property
 from pathlib import Path, PurePath, PurePosixPath
@@ -635,9 +641,10 @@ CHECK_JSON_FLAG = "--check=json"
 CATCH_UP_SECONDS = 10.0
 CATCH_UP_LOCK_SECONDS = 3.0
 CATCH_UP_MOVE_MARGIN_SECONDS = 5.0
-# After a catch-up moved the checkout, its own newer install.py checks it within this many seconds, so the catch-up and
-# that check stay inside the hook's 25; a check's fetch of the checkout gets at most CHECK_FETCH_SECONDS of them.
-CHECK_AFTER_CATCH_UP_SECONDS = 12.0
+# A check another install.py makes for this run, the moved checkout's after a catch-up or a clone's of the checked-out
+# commit, clone included, ends within this many seconds, so the catch-up and that check stay inside the hook's 25; a
+# check's fetch of the checkout gets at most CHECK_FETCH_SECONDS of them.
+CHILD_CHECK_SECONDS = 12.0
 CHECK_FETCH_SECONDS = 8.0
 # A recorded commit must be a full commit name, SHA-1 or SHA-256, since it becomes a folder name and a Git revision.
 COMMIT_NAME = re.compile(r"[0-9a-f]{40}(?:[0-9a-f]{24})?")
@@ -1014,13 +1021,16 @@ EXIT_BY_NOTICE: dict[Notice, int] = {
 class StepResult:
     """A step an unattended run or a check started. cut_off is True when it did not end by itself and alone: it ran out
     of time, a signal ended it, or processes of its group outlived it, so it may have stopped partway or left a writer;
-    group_empty is False only when its processes outlived the attempt to end them."""
+    group_empty is False only when its processes outlived the attempt to end them. output is what it wrote to standard
+    output, where an installer writes the JSON line its caller reads, and errors what it wrote to standard error, kept
+    apart so a warning written last cannot take that line's place."""
 
     exit_code: int | None
     timed_out: bool
     output: str
     group_empty: bool = True
     cut_off: bool = False
+    errors: str = ""
 
 
 @dataclass(frozen=True)
@@ -5376,14 +5386,15 @@ def describe_put_back_problems(
 
 def read_check_entries(output: str) -> list[tuple[str, str]] | None:
     """The kind and text of each difference in a --check=json answer, its last line, or None when it is not one."""
-    lines = output.strip().splitlines()
+    return read_difference_entries(read_json_line(read_last_line(output)))
 
-    try:
-        document = json.loads(lines[-1]) if lines else None
-    except ValueError:
-        return None
-    else:
-        return read_difference_entries(document)
+
+def read_last_line(output: str) -> str:
+    """The last line that is not blank, split at newlines only: JSON written with ensure_ascii=False keeps U+2028,
+    U+2029, and U+0085 as they are, and splitlines() would split it there (#207)."""
+    lines = [line for line in output.split("\n") if line.strip()]
+
+    return lines[-1] if lines else ""
 
 
 def read_difference_entries(document: object) -> list[tuple[str, str]] | None:
@@ -5426,12 +5437,50 @@ def list_check_lines(entries: Sequence[tuple[str, str]] | None) -> tuple[str, ..
 
 
 def run_step(arguments: Sequence[str], seconds: float, lock_descriptor: int | None) -> StepResult:
+    """Windows has no process groups to end this way, and no install lock here, so there only the step itself is ended
+    past its time, as run_read_command does."""
+    if sys.platform == "win32":
+        return run_step_alone(arguments, seconds)
+    else:
+        return run_grouped_step(arguments, seconds, lock_descriptor)
+
+
+def run_step_alone(arguments: Sequence[str], seconds: float) -> StepResult:
+    try:
+        completed = subprocess.run(
+            list(arguments),
+            stdin=subprocess.DEVNULL,
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            timeout=seconds,
+            check=False,
+        )
+    except subprocess.TimeoutExpired as error:
+        return StepResult(None, True, read_timed_out_text(error.stdout), True, True, read_timed_out_text(error.stderr))
+    else:
+        return StepResult(completed.returncode, False, completed.stdout, errors=completed.stderr)
+
+
+def read_timed_out_text(value: str | bytes | None) -> str:
+    """subprocess.run hands what a timed-out command printed back as bytes on POSIX even with text=True, and as text
+    on Windows."""
+    if isinstance(value, bytes):
+        return value.decode("utf-8", errors="replace")
+    elif value is None:
+        return ""
+    else:
+        return value
+
+
+def run_grouped_step(arguments: Sequence[str], seconds: float, lock_descriptor: int | None) -> StepResult:
     """Each step runs in a process group of its own, so one past its time is ended whole, grandchildren included, and
     holds the install lock, so a writer it leaves behind keeps the next install waiting."""
     process = subprocess.Popen(
         list(arguments),
         stdout=subprocess.PIPE,
-        stderr=subprocess.STDOUT,
+        stderr=subprocess.PIPE,
         text=True,
         encoding="utf-8",
         errors="replace",
@@ -5440,24 +5489,25 @@ def run_step(arguments: Sequence[str], seconds: float, lock_descriptor: int | No
     )
 
     try:
-        output, _ = process.communicate(timeout=seconds)
+        output, errors = process.communicate(timeout=seconds)
     except subprocess.TimeoutExpired:
         is_empty = end_process_group(process, END_GRACE_SECONDS)
+        output, errors = read_remaining_output(process)
 
-        return StepResult(None, True, read_remaining_output(process), is_empty, True)
+        return StepResult(None, True, output, is_empty, True, errors)
     else:
-        return finish_step(process, output)
+        return finish_step(process, output, errors)
 
 
-def finish_step(process: subprocess.Popen[str], output: str) -> StepResult:
+def finish_step(process: subprocess.Popen[str], output: str, errors: str) -> StepResult:
     """A step a signal ended, or one whose group outlived it, may have stopped partway or left a writer, so what is
     left of its group is ended and the step counts as cut off."""
     if process.returncode < 0 or is_group_alive(process):
         is_empty = end_process_group(process, END_GRACE_SECONDS)
 
-        return StepResult(process.returncode, False, output, is_empty, True)
+        return StepResult(process.returncode, False, output, is_empty, True, errors)
     else:
-        return StepResult(process.returncode, False, output)
+        return StepResult(process.returncode, False, output, errors=errors)
 
 
 def end_process_group(process: subprocess.Popen[str], grace_seconds: float, reap_seconds: float = REAP_SECONDS) -> bool:
@@ -5515,19 +5565,24 @@ def is_group_signalable(group: int) -> bool:
         return True
 
 
-def read_remaining_output(process: subprocess.Popen[str]) -> str:
-    """A process that left the group may hold the output pipe open, so the rest is read only for a moment."""
+def read_remaining_output(process: subprocess.Popen[str]) -> tuple[str, str]:
+    """A process that left the group may hold the output pipes open, so the rest is read only for a moment."""
     try:
-        output, _ = process.communicate(timeout=REAP_SECONDS)
+        output, errors = process.communicate(timeout=REAP_SECONDS)
     except subprocess.TimeoutExpired:
-        return ""
+        return "", ""
     else:
-        return output
+        return output, errors
+
+
+def join_step_output(step: StepResult) -> str:
+    """Both channels for a person, standard error last, where an installer says why it stopped."""
+    return "\n".join(part.strip() for part in (step.output, step.errors) if part.strip())
 
 
 def describe_step(step: StepResult) -> str:
     """The last line, where the installer says why it stopped; the step's other lines are in the run's output."""
-    lines = step.output.strip().splitlines()
+    lines = join_step_output(step).splitlines()
 
     return f"{describe_ending(step)}: {lines[-1].strip()}" if lines else describe_ending(step)
 
@@ -5546,7 +5601,7 @@ def describe_ending(step: StepResult) -> str:
 def print_step(commit: str, arguments: Sequence[str], step: StepResult) -> None:
     """The job keeps the end of a run's output, so each step's last lines stay with it for a person to read."""
     print(f"== install.py {' '.join(arguments)} at {shorten_commit(commit)}: {describe_ending(step)}")
-    for line in step.output.strip().splitlines()[-STEP_OUTPUT_LINES:]:
+    for line in join_step_output(step).splitlines()[-STEP_OUTPUT_LINES:]:
         print(f"   {line}")
     sys.stdout.flush()
 
@@ -5810,18 +5865,67 @@ def check_lock_wait_left(deadline: float, path: Path, wait_seconds: float) -> No
 
 
 def run_check(platform_paths: Platform, options: Options) -> int:
+    """After a catch-up moved the checkout, its new commit is the one cloned, so that commit's own install.py judges the
+    moved files rather than the code already running here."""
     with take_install_lock_now(platform_paths.home) as lock_descriptor:
-        check_registered_entries(REPOSITORY_ROOT)
         move = catch_up_checkout(run_command, REPOSITORY_ROOT, platform_paths) if options.catch_up_checkout else None
 
-        if move is not None and move.state is CheckoutState.CAUGHT_UP:
-            return check_with_moved_code(move, options, lock_descriptor)
+        if is_upstream_copy(run_command, REPOSITORY_ROOT):
+            return run_copy_check(platform_paths, options, move)
         else:
-            return check_here(platform_paths, options, move)
+            return run_check_from_commit_copy(options, move, lock_descriptor)
 
 
-def check_here(platform_paths: Platform, options: Options, move: CheckoutMove | None) -> int:
-    checkout = [] if options.leave_checkout else find_checkout_differences(run_command, REPOSITORY_ROOT, time.time())
+def run_check_from_commit_copy(options: Options, move: CheckoutMove | None, lock_descriptor: int | None) -> int:
+    """An install puts the checked-out commit from a clone (install_from_commit_copy), so the check reads that commit
+    from a clone too: files only on disk, such as ones Git ignores or edits hidden from Git, are never installed, so
+    they are no difference. The session-start check, which catches up first, has the hook's time; one by hand has a
+    copy check's."""
+    deadline = Deadline(run_command, CHILD_CHECK_SECONDS if options.catch_up_checkout else COPY_CHECK_SECONDS)
+    commit = read_checked_out_commit(deadline.run, REPOSITORY_ROOT)
+
+    with tempfile.TemporaryDirectory(prefix=UPSTREAM_COPY_PREFIX) as directory:
+        copy = Path(directory) / REPOSITORY_ROOT.name
+
+        clone_commit(deadline.run, str(REPOSITORY_ROOT), commit, copy)
+        seconds = deadline.seconds_left()
+
+        check_time_left(seconds, commit)
+        return run_child_check(copy, commit, options, seconds, move, lock_descriptor)
+
+
+def run_copy_check(platform_paths: Platform, options: Options, move: CheckoutMove | None) -> int:
+    """A copy stands for the checkout it was cloned from: that checkout's uncommitted and unpushed work is listed, and
+    the working checkout is the recorded one or else that checkout, as when the check ran there."""
+    check_registered_entries(REPOSITORY_ROOT)
+    if options.leave_checkout:
+        return check_here(platform_paths, options, move, [])
+    else:
+        source = find_copy_source(run_command, REPOSITORY_ROOT)
+        working = resolve_checkout(None, read_checkout_record(platform_paths.claude_home), source)
+        differences = find_checkout_differences(run_command, source, time.time())
+
+        return check_here(platform_paths, replace(options, checkout=working), move, differences)
+
+
+def find_copy_source(run: Runner, copy: Path) -> Path:
+    source = read_local_origin(run, copy)
+
+    if source is not None:
+        return source
+    else:
+        raise InstallError(
+            EXIT_COMMAND_FAILED,
+            f"{copy} was cloned from a network address, so no checkout on this computer is known to check.",
+        )
+
+
+def check_here(
+    platform_paths: Platform,
+    options: Options,
+    move: CheckoutMove | None,
+    checkout: Sequence[Difference],
+) -> int:
     installer = Installer(platform_paths, options, run_command, shutil.which, run_read_command)
     differences = [*checkout, *list_installer_differences(installer.check())]
 
@@ -5835,30 +5939,53 @@ def check_here(platform_paths: Platform, options: Options, move: CheckoutMove | 
     return EXIT_DIFFERENCES_FOUND if differences else 0
 
 
-def check_with_moved_code(move: CheckoutMove, options: Options, lock_descriptor: int | None) -> int:
-    """The checkout now holds newer code than this run loaded, so the checkout's own install.py checks it, inside the
-    install lock this run holds and within CHECK_AFTER_CATCH_UP_SECONDS, rather than this run's older code comparing
-    the newer files."""
-    output_flag = CHECK_JSON_FLAG if options.json_output else CHECK_FLAG
-    arguments = [sys.executable, "-I", "-X", "utf8", str(REPOSITORY_ROOT / INSTALL_SCRIPT), output_flag]
-    step = run_step(arguments, CHECK_AFTER_CATCH_UP_SECONDS, lock_descriptor)
+def run_child_check(
+    copy: Path,
+    commit: str,
+    options: Options,
+    seconds: float,
+    move: CheckoutMove | None,
+    lock_descriptor: int | None,
+) -> int:
+    """The clone's install.py checks inside the install lock this run holds, and its answer is passed on with this
+    run's catch-up first, since the session-start hook reads the checkout's state from the first line."""
+    arguments = [sys.executable, "-I", "-X", "utf8", str(copy / INSTALL_SCRIPT), *make_child_check_flags(options)]
+    step = run_step(arguments, seconds, lock_descriptor)
 
     if options.json_output:
-        print_moved_check_json(step.output, move)
+        print_child_check_json(step.output, move)
     else:
         print_checkout_move(move)
         print(step.output, end="")
-    return judge_moved_check(step)
+    sys.stdout.flush()
+    if step.errors:
+        print(step.errors.rstrip("\n"), file=sys.stderr)
+    return judge_child_check(step, commit)
 
 
-def print_moved_check_json(output: str, move: CheckoutMove) -> None:
-    """The newer check's answer, its last line, with the catch-up added; any other answer is passed on as it is."""
-    lines = output.rstrip("\n").splitlines()
-    document = read_json_line(lines[-1]) if lines else None
+def check_time_left(seconds: float, commit: str) -> None:
+    if seconds <= 0:
+        raise InstallError(
+            EXIT_COMMAND_FAILED,
+            f"Cloning {shorten_commit(commit)} for the check used all of its time, so the check did not start.",
+        )
 
-    if isinstance(document, dict):
+
+def make_child_check_flags(options: Options) -> list[str]:
+    output_flag = CHECK_JSON_FLAG if options.json_output else CHECK_FLAG
+
+    return [output_flag, LEAVE_CHECKOUT_FLAG] if options.leave_checkout else [output_flag]
+
+
+def print_child_check_json(output: str, move: CheckoutMove | None) -> None:
+    """The clone's answer, its last line, with the catch-up added; any other answer is passed on as it is. Lines are
+    split at newlines only, as read_last_line says why."""
+    earlier, _, last = output.rstrip().rpartition("\n")
+    document = read_json_line(last)
+
+    if move is not None and isinstance(document, dict):
         document[CHECKOUT_KEY] = {STATE_KEY: move.state.value, TEXT_KEY: move.text}
-        print("\n".join([*lines[:-1], json.dumps(document, ensure_ascii=False)]))
+        print("\n".join(part for part in (earlier, json.dumps(document, ensure_ascii=False)) if part))
     else:
         print(output, end="")
 
@@ -5870,9 +5997,9 @@ def read_json_line(line: str) -> object:
         return None
 
 
-def judge_moved_check(step: StepResult) -> int:
+def judge_child_check(step: StepResult, commit: str) -> int:
     if step.cut_off:
-        print(f"The check by the moved checkout's install.py {describe_ending(step)}.", file=sys.stderr)
+        print(f"The check by the install.py of {shorten_commit(commit)} {describe_ending(step)}.", file=sys.stderr)
         return EXIT_COMMAND_FAILED
     elif step.exit_code is None:
         return EXIT_COMMAND_FAILED

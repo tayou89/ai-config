@@ -25,7 +25,7 @@ import tempfile
 import time
 import unittest
 from collections.abc import Callable, Iterator
-from contextlib import contextmanager, redirect_stderr, redirect_stdout
+from contextlib import ExitStack, contextmanager, redirect_stderr, redirect_stdout
 from pathlib import Path, PurePosixPath, PureWindowsPath
 from typing import Any, List, Sequence
 from unittest import mock
@@ -76,6 +76,22 @@ LOCAL_HOOK_COMMAND = "echo hook added on this computer"
 DROPPED_HOOK_COMMAND = 'python3 "$HOME/.claude/scripts/retired-hook.py"'
 OLD_COMMIT = "0123abc"
 STUB_COMMIT = "0123456789abcdef0123456789abcdef01234567"
+COPY_FOLDER = Path("copy")
+SOURCE_FOLDER = Path("source")
+# An answer holding a line separator, which json.dumps(ensure_ascii=False) leaves as it is and splitlines() splits at.
+SEPARATOR_ENTRY = {"differences": [{"kind": "local-only", "text": "a\u2028b"}]}
+# A child that writes its JSON answer and then a warning, each flushed, so the warning comes last in time.
+LATE_WARNING = "a late warning"
+ANSWER_THEN_WARNING = (
+    "import json, sys; "
+    "print(json.dumps({'differences': []}), flush=True); "
+    f"print({LATE_WARNING!r}, file=sys.stderr, flush=True)"
+)
+# Long enough for a child started under a full test run's load to print before its time runs out.
+CHANNELS_STEP_SECONDS = 5
+BOTH_CHANNELS_THEN_SLEEP = (
+    "import sys, time; print('out', flush=True); print('err', file=sys.stderr, flush=True); time.sleep(30)"
+)
 # A network address no server answers on (the discard port of this computer), so a fetch fails at once.
 UNREACHABLE_REMOTE = "https://127.0.0.1:9/missing.git"
 NOT_AT_TIP = "not at the tip"
@@ -2731,7 +2747,7 @@ class InstallerTest(unittest.TestCase):
         which = mock.patch.object(install.shutil, "which", find_any_command)
 
         with run, which, redirect_stdout(stdout):
-            code = install.check_here(self._platform, options, None)
+            code = install.check_here(self._platform, options, None, [])
         return code, stdout.getvalue()
 
     def test_vault_folder_setting_survives_and_is_not_reported(self):
@@ -5077,6 +5093,104 @@ class UnattendedInstallTest(unittest.TestCase):
         return install.StepResult(0, False, "")
 
 
+class CommitCopyCheckTest(unittest.TestCase):
+    def test_a_check_by_hand_has_a_copy_checks_time_and_the_session_start_check_the_hooks(self) -> None:
+        """A check by hand had no time limit, so it keeps a copy check's rather than the session-start hook's (plan
+        review, 2026-12-27)."""
+        cases = [
+            (["--check"], install.COPY_CHECK_SECONDS),
+            (["--check", "--catch-up-checkout"], install.CHILD_CHECK_SECONDS),
+        ]
+        stop = install.InstallError(install.EXIT_COMMAND_FAILED, "stopped here")
+
+        for flags, seconds in cases:
+            with self.subTest(flags=flags):
+                deadline = mock.Mock(wraps=install.Deadline)
+                commit = mock.patch.object(install, "read_checked_out_commit", side_effect=stop)
+
+                with mock.patch.object(install, "Deadline", deadline), commit, self.assertRaises(install.InstallError):
+                    install.run_check_from_commit_copy(install.parse_options(flags), None, None)
+                self.assertEqual(deadline.call_args.args[1], seconds)
+
+    def test_a_clone_that_used_all_the_time_starts_no_check(self) -> None:
+        spent = install.Deadline(install.run_command, 0)
+        child = mock.Mock()
+        patches = [
+            mock.patch.object(install, "Deadline", return_value=spent),
+            mock.patch.object(install, "read_checked_out_commit", return_value=STUB_COMMIT),
+            mock.patch.object(install, "clone_commit"),
+            mock.patch.object(install, "run_child_check", child),
+        ]
+
+        with ExitStack() as stack, self.assertRaises(install.InstallError) as raised:
+            for patch in patches:
+                stack.enter_context(patch)
+            install.run_check_from_commit_copy(install.parse_options(["--check"]), None, None)
+        self.assertEqual(raised.exception.exit_code, install.EXIT_COMMAND_FAILED)
+        child.assert_not_called()
+
+    def test_a_child_check_cut_off_says_which_commit_on_a_line_of_its_own(self) -> None:
+        step = install.StepResult(None, True, "", True, True, "partial")
+        errors = io.StringIO()
+        answer = mock.patch.object(install, "run_step", return_value=step)
+
+        with redirect_stdout(io.StringIO()), redirect_stderr(errors), answer:
+            code = install.run_child_check(COPY_FOLDER, STUB_COMMIT, install.parse_options(["--check"]), 1, None, None)
+        lines = errors.getvalue().splitlines()
+
+        self.assertEqual(code, install.EXIT_COMMAND_FAILED)
+        self.assertEqual(lines[0], "partial")
+        self.assertTrue(lines[1].startswith(f"The check by the install.py of {install.shorten_commit(STUB_COMMIT)} "))
+
+    def test_a_copy_from_a_network_address_names_no_checkout(self) -> None:
+        no_origin = mock.patch.object(install, "read_local_origin", return_value=None)
+
+        with no_origin, self.assertRaises(install.InstallError):
+            install.find_copy_source(install.run_command, COPY_FOLDER)
+        with mock.patch.object(install, "read_local_origin", return_value=SOURCE_FOLDER):
+            self.assertEqual(install.find_copy_source(install.run_command, COPY_FOLDER), SOURCE_FOLDER)
+
+    def test_a_copy_check_lists_the_source_checkouts_work_and_keeps_the_catch_up(self) -> None:
+        """A copy stands for the checkout it came from; the job's own check of a copy looks at no checkout."""
+        move = install.CheckoutMove(install.CheckoutState.APART, "Left it.")
+        found = [install.Difference(install.DifferenceKind.UNCOMMITTED, "x")]
+        cases = [
+            (["--check"], None, SOURCE_FOLDER, found),
+            (["--check"], Path("recorded"), Path("recorded"), found),
+            (["--check=json", "--leave-checkout"], None, None, []),
+        ]
+
+        for flags, recorded, working, differences in cases:
+            with self.subTest(flags=flags, recorded=recorded):
+                here = self._run_copy_check(install.parse_options(flags), recorded, move, found)
+
+                self.assertEqual(here.call_args.args[1].checkout, working)
+                self.assertEqual(here.call_args.args[2:], (move, differences))
+
+    def _run_copy_check(
+        self,
+        options: install.Options,
+        recorded: Path | None,
+        move: install.CheckoutMove,
+        found: list[install.Difference],
+    ) -> mock.Mock:
+        here = mock.Mock(return_value=0)
+        patches = [
+            mock.patch.object(install, "check_registered_entries"),
+            mock.patch.object(install, "find_copy_source", return_value=SOURCE_FOLDER),
+            mock.patch.object(install, "read_checkout_record", return_value=recorded),
+            mock.patch.object(install, "has_install_script", return_value=True),
+            mock.patch.object(install, "find_checkout_differences", return_value=found),
+            mock.patch.object(install, "check_here", here),
+        ]
+
+        with ExitStack() as stack:
+            for patch in patches:
+                stack.enter_context(patch)
+            install.run_copy_check(mock.Mock(), options, move)
+        return here
+
+
 @unittest.skipIf(sys.platform == "win32", "process groups")
 class RunStepTest(unittest.TestCase):
     """Real child processes: a step counts as ended by itself only when it exited alone (review of the code,
@@ -5116,6 +5230,43 @@ class RunStepTest(unittest.TestCase):
         self.assertTrue(step.cut_off)
         self.assertTrue(step.timed_out)
         self.assertIn("ran out of time", install.describe_ending(step))
+
+    def test_the_answer_is_read_from_standard_output_whatever_standard_error_says_last(self) -> None:
+        """The answer was the last line of both channels together, so a warning written after it hid it (follow-up,
+        2026-12-23)."""
+        step = install.run_step([sys.executable, "-c", ANSWER_THEN_WARNING], 10, None)
+
+        self.assertEqual(install.read_check_entries(step.output), [])
+        self.assertEqual(step.errors, f"{LATE_WARNING}\n")
+        self.assertTrue(install.describe_step(step).endswith(f": {LATE_WARNING}"))
+        self.assertEqual(install.join_step_output(step).splitlines()[-1], LATE_WARNING)
+
+    def test_on_windows_a_step_runs_alone_and_keeps_both_channels(self) -> None:
+        """Windows has no process groups, so the step is not asked about one (plan review, 2026-12-27)."""
+        refusal = AssertionError("asked a process group")
+        no_group = mock.patch.object(install.os, "killpg", side_effect=refusal, create=True)
+
+        with mock.patch.object(install.sys, "platform", "win32"), no_group:
+            step = install.run_step([sys.executable, "-c", ANSWER_THEN_WARNING], 10, None)
+            slow = install.run_step([sys.executable, "-c", BOTH_CHANNELS_THEN_SLEEP], CHANNELS_STEP_SECONDS, None)
+        self.assertEqual(install.read_check_entries(step.output), [])
+        self.assertEqual(step.errors, f"{LATE_WARNING}\n")
+        self.assertEqual((slow.timed_out, slow.cut_off), (True, True))
+        self.assertEqual((slow.output, slow.errors), ("out\n", "err\n"))
+
+    def test_a_step_past_its_time_keeps_both_channels(self) -> None:
+        step = install.run_step([sys.executable, "-c", BOTH_CHANNELS_THEN_SLEEP], CHANNELS_STEP_SECONDS, None)
+
+        self.assertTrue(step.timed_out)
+        self.assertEqual((step.output, step.errors), ("out\n", "err\n"))
+
+    def test_a_steps_log_lines_end_with_its_standard_error(self) -> None:
+        step = install.StepResult(4, False, "out\n", errors=f"{LATE_WARNING}\n")
+        output = io.StringIO()
+
+        with redirect_stdout(output):
+            install.print_step(STUB_COMMIT, ["--apply"], step)
+        self.assertEqual(output.getvalue().splitlines()[1:], ["   out", f"   {LATE_WARNING}"])
 
 
 def is_running(pid: int) -> bool:
@@ -5163,8 +5314,10 @@ class JudgeCheckTest(unittest.TestCase):
 
     def test_only_the_last_line_is_read(self):
         output = 'Installing...\n{"differences": [{"kind": "local-only", "text": "x"}]}\n'
+        separated = json.dumps(SEPARATOR_ENTRY, ensure_ascii=False)
 
         self.assertEqual(install.read_check_entries(output), [("local-only", "x")])
+        self.assertEqual(install.read_check_entries(separated), [("local-only", "a\u2028b")])
         self.assertIsNone(install.read_check_entries('{"differences": [{"kind": 1}]}'))
 
     def test_every_outcome_has_a_notice_and_every_notice_an_exit_code(self):
