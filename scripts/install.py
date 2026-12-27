@@ -78,7 +78,7 @@ are installed as they are, hooks it installed before and has dropped
 since are removed, and every other hook, such as one another app added,
 stays. The repository's settings.json is recorded at each install, and
 until that record exists every hook a committed settings.json held counts
-as the repository's. CLAUDE.md and the Codex AGENTS.md are merged three
+as the repository's. CLAUDE.md, from global-instructions.md, and the Codex AGENTS.md are merged three
 ways against the copy installed last time, so lines added on this computer
 survive and lines the repository removed disappear. When no earlier copy is recorded and the
 installed file differs, --first-merge says whether the differences are this
@@ -196,9 +196,12 @@ Executor = Callable[[Sequence[str], "int | None"], int]
 REPOSITORY_ROOT = Path(__file__).resolve().parent.parent
 CODEX_SOURCE_DIRECTORY = REPOSITORY_ROOT / "codex"
 CODEX_SETTINGS_PATH = CODEX_SOURCE_DIRECTORY / "settings.json"
+# A name neither tool loads as project rules, so a session in this repository reads each global file once.
+GLOBAL_INSTRUCTION_SOURCE_NAME = "global-instructions.md"
 CLAUDE_INSTRUCTION_FILE = "CLAUDE.md"
+CLAUDE_INSTRUCTION_SOURCE = REPOSITORY_ROOT / GLOBAL_INSTRUCTION_SOURCE_NAME
 CODEX_INSTRUCTION_FILE = "AGENTS.md"
-CODEX_INSTRUCTION_SOURCE = CODEX_SOURCE_DIRECTORY / "global-instructions.md"
+CODEX_INSTRUCTION_SOURCE = CODEX_SOURCE_DIRECTORY / GLOBAL_INSTRUCTION_SOURCE_NAME
 GEMINI_SOURCE_DIRECTORY = REPOSITORY_ROOT / "gemini"
 GEMINI_HOME_NAME = ".gemini"
 SETTINGS_FILE = "settings.json"
@@ -4656,7 +4659,7 @@ class Installer:
         codex_rules = sorted(list_entries(CODEX_SOURCE_DIRECTORY / CODEX_RULES_DIRECTORY))
 
         return [
-            (REPOSITORY_ROOT / CLAUDE_INSTRUCTION_FILE, claude_home / CLAUDE_INSTRUCTION_FILE, claude_home),
+            (CLAUDE_INSTRUCTION_SOURCE, claude_home / CLAUDE_INSTRUCTION_FILE, claude_home),
             (CODEX_INSTRUCTION_SOURCE, codex_home / CODEX_INSTRUCTION_FILE, codex_home),
             *((rules, codex_home / CODEX_RULES_DIRECTORY / rules.name, codex_home) for rules in codex_rules),
         ]

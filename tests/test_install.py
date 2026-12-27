@@ -2242,6 +2242,22 @@ class InstallerTest(unittest.TestCase):
 
         self.assertTrue(instruction.read_text(encoding="utf-8").endswith(LOCAL_LINE + "\n"))
 
+    def test_claude_instruction_installs_from_a_name_claude_does_not_load_here(self) -> None:
+        self._run_installer(apply=True)
+        installed = self._platform.claude_home / install.CLAUDE_INSTRUCTION_FILE
+        base = self._platform.claude_home / install.STATE_DIRECTORY / install.BASE_DIRECTORY
+
+        self.assertEqual(
+            installed.read_text(encoding="utf-8"),
+            install.CLAUDE_INSTRUCTION_SOURCE.read_text(encoding="utf-8"),
+        )
+        self.assertTrue((base / install.CLAUDE_INSTRUCTION_FILE).is_file())
+        self.assertFalse((base / install.CLAUDE_INSTRUCTION_SOURCE.name).exists())
+        self.assertFalse(
+            (install.REPOSITORY_ROOT / install.CLAUDE_INSTRUCTION_FILE).exists(),
+            "a CLAUDE.md here loads a second time as this repository's project rules",
+        )
+
     def test_unrecorded_difference_stops_until_chosen(self):
         instruction = self._platform.codex_home / "AGENTS.md"
         instruction.parent.mkdir(parents=True)

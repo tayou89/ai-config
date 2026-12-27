@@ -88,6 +88,7 @@ RELATION_WITHDRAW = "withdraw"
 RELATIONS = ("approve", "decline", "hold", "ask-back", "partial", RELATION_WITHDRAW)
 SCOPES = ("once", "way-of-working")
 PAST_ANSWERS_SCRIPT = "past-answers.py"
+QUESTION_TOOL = "AskUserQuestion"
 FIND_COMMAND = "find"
 CONTEXT_MINIMUM_SCORE = 3
 CONTEXT_LIMIT = 3
@@ -102,6 +103,9 @@ _MACHINE_PREFIXES = (
 )
 _PASTED_PREFIX = "<pasted_content"
 _STARTED_BRIEF_PREFIXES = ("[STARTED BY SESSION ", "[STARTED AS TOP-LEVEL BY SESSION ")
+_CLOSING_QUESTION_LIMIT = 900
+_QUESTION_PATTERN = re.compile(r"\?|까요|주세요|주십시오|할지|실지")
+_PARAGRAPH_BREAK = re.compile(r"\n\s*\n")
 _PASTED_BLOCK = re.compile(r"<pasted_content((?:\s[^>]*)?)>([\s\S]*)</pasted_content\1>")
 _PASTED_TAG = "<pasted_content"
 _PASTED_CLOSING_PREFIX = f"</{_PASTED_TAG[1:]}"
@@ -453,6 +457,25 @@ def is_human_text(text: str) -> bool:
     stripped = remove_app_context(text).strip()
 
     return is_turn_input(stripped) and not _is_program_input(stripped)
+
+
+def read_asking_paragraphs(message: str) -> str:
+    """The paragraphs of a closing message's last part that ask something, which the log records as its question,
+    so a hook that judges whether the user's next words answered a question about a secret reads the same text."""
+    paragraphs = [
+        paragraph for paragraph in _PARAGRAPH_BREAK.split(message[-_CLOSING_QUESTION_LIMIT:]) if paragraph.strip()
+    ]
+
+    return "\n\n".join(paragraph for paragraph in paragraphs if _QUESTION_PATTERN.search(paragraph))
+
+
+def read_box_question(tool_name: str, tool_input: dict[str, Any]) -> str:
+    """The question a dialog or a next-step box asked, which the log records, so a hook that judges whether the user's
+    next words answered a question about a secret reads the same text."""
+    if tool_name == QUESTION_TOOL:
+        return "\n".join(str(question.get("question") or "") for question in tool_input.get("questions") or [])
+    else:
+        return str(tool_input.get("ask") or "")
 
 
 def find_queued_human_text(text: str) -> str:
