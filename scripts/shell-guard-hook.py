@@ -100,7 +100,7 @@ from enum import Enum
 from pathlib import Path
 from typing import Any
 
-from command_calls import add_inner_calls
+from command_calls import add_inner_calls, hands_gh_over
 from command_reading import (
     GhLine,
     hands_codex_over,
@@ -179,12 +179,14 @@ from shell_command import (
     GH_REPOSITORY_VARIABLE,
     GH_SHORT_OPTION_LENGTH,
     GH_STANDARD_INPUT,
+    GH_SUBCOMMANDS,
     GIT_BUILTIN_COMMANDS,
     GIT_CONFIG_FILE_SUFFIXES,
     GIT_CONFIG_SUBCOMMAND,
     GIT_EXECUTABLES,
     UNKNOWN_TEXT_START,
     CommandCall,
+    GhGuard,
     GitCommand,
     PullRequestWriteRisk,
     SecretCodeError,
@@ -195,6 +197,7 @@ from shell_command import (
     is_gh_help_call,
     is_gh_settings_file,
     is_own_pull_request_write,
+    is_passed_gh_command,
     join_directory,
     list_gh_command_readings,
     list_git_config_changes,
@@ -417,30 +420,12 @@ REMOTE_ADDRESS_REASON = (
 GITHUB_WRITE_REASON = (
     "이 gh 명령은 미리 허용해 둔 명령이 아닙니다. GitHub의 내용이나 이 컴퓨터를 바꾸거나 다른 프로그램을 실행할 수 있으니, 실행하려면 승인해 주세요.\n명령: {command}{korean_origin}"
 )
+GH_HANDED_REASON = (
+    "이 명령은 gh를 다른 프로그램에 넘겨 실행하게 할 수 있어, 감시가 그 gh 명령을 읽지 못합니다. GitHub의 내용을 바꿀 수 있으니, 실행하려면 승인해 주세요. gh는 다른 프로그램을 거치지 않고 바로 실행하면 감시가 읽고 판단합니다.\n명령: {command}{korean_origin}"
+)
 GH_PROGRAM = "gh"
 GH_PULL_REQUEST_MERGE = ["pr", "merge"]
 GH_API_COMMAND = "api"
-GH_OPEN_COMMANDS = frozenset({"browse", "completion", "search", "status", "version"})
-GH_ALLOWED_SUBCOMMANDS = {
-    "alias": frozenset({"delete", "list", "set"}),
-    "auth": frozenset({"status", "token"}),
-    "cache": frozenset({"list"}),
-    "config": frozenset({"get", "list"}),
-    "extension": frozenset({"browse", "list", "search"}),
-    "gist": frozenset({"list", "view"}),
-    "issue": frozenset({"list", "status", "view"}),
-    "label": frozenset({"list"}),
-    "org": frozenset({"list"}),
-    "pr": frozenset({"checkout", "checks", "diff", "list", "merge", "status", "view"}),
-    "project": frozenset({"field-list", "item-list", "list", "view"}),
-    "release": frozenset({"download", "list", "view"}),
-    "repo": frozenset({"clone", "list", "set-default", "view"}),
-    "ruleset": frozenset({"check", "list", "view"}),
-    "run": frozenset({"download", "list", "view", "watch"}),
-    "secret": frozenset({"list"}),
-    "variable": frozenset({"get", "list"}),
-    "workflow": frozenset({"list", "view"}),
-}
 GH_READING_METHODS = frozenset({"GET", "HEAD"})
 GH_INPUT_OPTION = "--input"
 GH_INPUT_OPTIONS = frozenset({GH_INPUT_OPTION})
@@ -1214,8 +1199,13 @@ def find_github_write_reasons(command: str, calls: list[CommandCall]) -> list[st
         for call in inner_calls
         if is_asked_github_write(call, inner_calls, moves_settings, line, reruns.get(id(call)))
     ]
+    handed = [
+        label_ask([AskTest.UNJUDGED], describe_call(GH_HANDED_REASON, call))
+        for call in inner_calls
+        if hands_gh_over(call, inner_calls)
+    ]
 
-    return [describe_github_write(call, line, reruns.get(id(call))) for call in writing]
+    return [*(describe_github_write(call, line, reruns.get(id(call))) for call in writing), *handed]
 
 
 def is_asked_github_write(
@@ -1305,10 +1295,13 @@ def is_github_write(call: CommandCall, moves_settings: bool, trusts_line: bool) 
 def reads_github_write(call: CommandCall, reading: list[int], moves_settings: bool, trusts_line: bool) -> bool:
     """A writing API request, one of gh's own commands outside the list known to only read or to write what the
     pull-request flow writes, a command word known only when it runs, or a word that is neither gh's own command nor
-    an alias gh is known to have, such as an extension. The merge check judges `gh pr merge` itself."""
+    an alias gh is known to have, such as an extension. The merge check judges `gh pr merge` itself. Words that stop
+    at gh, `gh api`, or a group while words the guard cannot read follow, as `xargs gh auth` and `xargs gh api` add,
+    hide the command (follow-up of 2026-12-22; review of the code, 2026-12-27)."""
     words = [call.argv[index] for index in reading]
     is_api = words[:1] == [GH_API_COMMAND]
-    hides_command = any(call.is_dynamic_word(index) for index in (reading[:1] if is_api else reading))
+    is_cut = call.unknown_arguments and (is_api or not words or (len(words) == 1 and (words[0],) in GH_SUBCOMMANDS))
+    hides_command = is_cut or any(call.is_dynamic_word(index) for index in (reading[:1] if is_api else reading))
     is_own_command = not words or words[0] in GH_BUILTIN_COMMANDS
     is_unknown = not is_own_command and (moves_settings or read_gh_alias(words[0]) is None)
 
@@ -1323,13 +1316,10 @@ def is_allowed_own_command(call: CommandCall, words: list[str], trusts_line: boo
 
 
 def is_allowed_gh_command(words: list[str]) -> bool:
-    """gh alone or a listed command group alone prints help; anything else must be on the list."""
-    if not words or words[0] in GH_OPEN_COMMANDS:
-        return True
-    elif len(words) == 1:
-        return words[0] in GH_ALLOWED_SUBCOMMANDS
-    else:
-        return words[1] in GH_ALLOWED_SUBCOMMANDS.get(words[0], frozenset())
+    """gh alone prints help; anything else must be a command the shared table lets the shell guard run, read by the
+    words as written, so an alias such as `cs` asks (follow-up of 2026-12-27). `gh pr merge` passes here, since the
+    merge check judges it."""
+    return not words or words == GH_PULL_REQUEST_MERGE or is_passed_gh_command(tuple(words), GhGuard.SHELL)
 
 
 def is_writing_api_call(call: CommandCall, arguments: list[str]) -> bool:

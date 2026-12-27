@@ -402,6 +402,19 @@ class CommandTest(WorldTestCase):
                 self.assertEqual(len(judgments), 1)
                 self.assertTrue(judgments[0].judgment.allowed, judgments[0].judgment.reasons)
 
+    def test_allows_a_rerun_after_one_folder_change_to_its_checkout(self) -> None:
+        """A script's working-folder setting writes `cd '<folder>' && ` before the line (git-asks report, 2026-12-27);
+        the checkout check then reads that folder (user decision, 2026-12-22)."""
+        lines = [
+            f"cd {self.world.original} && {RERUN_LINE}",
+            f"cd '{self.world.original}' && {RERUN_LINE} --failed",
+            f"  cd {self.world.original}/  &&  {RERUN_LINE}",
+        ]
+
+        for line in lines:
+            with self.subTest(line=line):
+                self.assert_allowed(line)
+
     def test_reads_github_from_the_repository_server(self) -> None:
         self.judge_line(RERUN_LINE)
         api_calls = [call for call in self.world.list_gh_calls() if call[:1] == ["api"]]
@@ -418,7 +431,15 @@ class CommandTest(WorldTestCase):
         """Each of these can change how often, as whom, or where gh runs (outside and checklist reviews, 2026-12-01)."""
         lines = [
             f"{RERUN_LINE} -R https://github.com/owner/repo",
-            f"cd {self.world.original} && {RERUN_LINE}",
+            f"cd {self.world.original}; {RERUN_LINE}",
+            f"cd {self.world.original} || {RERUN_LINE}",
+            f'cd "{self.world.original}" && {RERUN_LINE}',
+            f"cd -P {self.world.original} && {RERUN_LINE}",
+            f"cd {os.path.basename(self.world.original)} && {RERUN_LINE}",
+            f"cd {self.world.original}/missing && {RERUN_LINE}",
+            f"cd {self.world.original}/.git/.. && {RERUN_LINE}",
+            f"cd {self.world.original} && cd {self.world.original} && {RERUN_LINE}",
+            f"cd {self.world.original} && {RERUN_LINE} | tail -1",
             f"GH_REPO=someone/else {RERUN_LINE}",
             f"export PATH=/tmp/elsewhere:$PATH; {RERUN_LINE}",
             f"export GIT_DIR=/tmp/elsewhere; {RERUN_LINE}",

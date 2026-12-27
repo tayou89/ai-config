@@ -24,6 +24,7 @@ from command_reading import (
     is_short_option,
     is_unplaced_path,
     join_cwd,
+    may_hand_gh_over,
     read_interpreter,
     read_program,
 )
@@ -280,6 +281,12 @@ def read_runner_words(call: CommandCall) -> list[str]:
         rest = _skip_runner_options(words, _PACKAGE_RUNNERS[runner])
 
         return _read_uv_run_command(words, rest) if runner == _UV_RUN else rest
+
+
+def hands_gh_over(call: CommandCall, line: Sequence[CommandCall]) -> bool:
+    """Whether a call may start gh where no gh check reads it, as `may_hand_gh_over` judges; a package runner's
+    command is read as a call of its own, so it is left out here."""
+    return may_hand_gh_over(call, line) and not read_runner_words(call)
 
 
 def _read_command_words(call: CommandCall) -> list[str]:
