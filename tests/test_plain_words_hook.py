@@ -21,12 +21,14 @@ import plain_words  # noqa: E402
 import time_budget
 from program_inputs import (
     APP_CONTEXT_BLOCK,
+    ORCA_CHAT_MESSAGE,
     ORCA_NOTICE,
     PEER_HEADER,
     PEER_NOTE,
     make_desktop_entry,
     make_queued_entry,
 )
+from secret_prose import MASKED_ANSWER
 
 WRAP_UP_TOOL = "mcp__ccd_turn__wrap_up"
 QUESTION_TOOL = "AskUserQuestion"
@@ -54,6 +56,14 @@ def _assistant(text: str, tool_uses: list[dict[str, Any]] | None = None) -> dict
 
 def _tool_use(name: str, tool_input: dict[str, Any]) -> dict[str, Any]:
     return {"type": "tool_use", "id": "toolu_1", "name": name, "input": tool_input}
+
+
+def _listed_names(notice: str) -> str:
+    return notice.split("never wrote: ", 1)[1].split(". ", 1)[0]
+
+
+def _quoted_inputs(notice: str) -> str:
+    return notice.split("oldest first: ", 1)[1].split(". A question", 1)[0]
 
 
 class PlainWordsHookTest(unittest.TestCase):
@@ -161,13 +171,189 @@ class PlainWordsHookTest(unittest.TestCase):
         self.assertIn("가려 읽기 도구", context)
         self.assertIn("비밀 읽기 장치", context)
 
+    def test_notices_quote_the_users_last_inputs_and_the_settled_route(self) -> None:
+        lean = "응 목표 문장 넓혀줘 그리고 취업용과 대학원용은 별도로 만드는게 나을것 같기도 하고"
+        transcript = self._write_transcript(
+            [
+                _user("첫 요청"),
+                _user("이력서 정리해 줘"),
+                _user(lean),
+                _user("<task-notification>끝남</task-notification>"),
+                _user("Stop hook feedback: 이어서 써 주세요"),
+                _user("이름은 영어로 해 줘"),
+                _assistant("확인했습니다.", [_tool_use("Bash", {"command": "git status"})]),
+            ]
+        )
+        context = self._search_context(transcript, "이력서")
+        reason = self._run_stop(FAILED_CLOSING, transcript)["reason"]
+        quotes = f'time unknown "이력서 정리해 줘"; time unknown "{lean}"; time unknown "이름은 영어로 해 줘"'
+
+        for text in (context, reason):
+            self.assertIn(f"The user's last inputs, oldest first: {quotes}", text)
+            self.assertNotIn("첫 요청", text)
+            self.assertNotIn("task-notification", text)
+            self.assertNotIn("Stop hook feedback", text)
+            self.assertIn("a confirmed past answer for the same target, conditions, cost, audience, and effect", text)
+            self.assertIn("even against an earlier decision of theirs, unless test (1), (2), or (3) of", text)
+            self.assertIn("it changes those tests or stops an ask", text)
+            self.assertIn("departs from a recorded goal those words do not explicitly change", text)
+        self.assertIn("none is needed for a choice", context)
+        self.assertIn("restate only the question in everyday words", reason)
+        self.assertIn("stands as written", reason)
+        self.assertIn("withdraw the question and go ahead in this turn, reporting its undo", reason)
+
+    def test_input_quotes_carry_their_time(self) -> None:
+        entry = {**_user("따로 만드는 게 나을 것 같기도"), "timestamp": "2026-12-23T09:37:23.123Z"}
+        transcript = self._write_transcript([entry])
+        context = self._search_context(transcript, "이력서")
+
+        self.assertIn('2026-12-23 09:37 UTC "따로 만드는 게 나을 것 같기도"', context)
+
+    def test_input_time_without_utc_mark_has_no_zone(self) -> None:
+        entry = {**_user("따로 만드는 게 나을 것 같기도"), "timestamp": "2026-12-23T18:37:23+09:00"}
+        transcript = self._write_transcript([entry])
+        context = self._search_context(transcript, "이력서")
+
+        self.assertIn('2026-12-23 18:37 "따로 만드는 게 나을 것 같기도"', context)
+
+    def test_input_time_reads_utc_offsets_and_unknown_text(self) -> None:
+        cases = {
+            "2026-12-23T09:37:23+00:00": '2026-12-23 09:37 UTC "말"',
+            "sixteen characters or more": 'time unknown "말"',
+        }
+
+        for timestamp, quote in cases.items():
+            with self.subTest(timestamp=timestamp):
+                transcript = self._write_transcript([{**_user("말"), "timestamp": timestamp}])
+                context = self._search_context(transcript, "말")
+
+                self.assertIn(quote, context)
+
+    def test_long_inputs_keep_their_end(self) -> None:
+        text = "이력서를 조금 더 다듬어 주세요. " * 30 + "따로 만드는 게 나을 것 같기도"
+        transcript = self._write_transcript([_user(text)])
+        context = self._search_context(transcript, "이력서")
+
+        self.assertIn('"…', context)
+        self.assertIn('따로 만드는 게 나을 것 같기도"', context)
+        self.assertNotIn(text.strip(), context)
+
+    def test_inputs_are_masked_before_they_are_cut(self) -> None:
+        secret = "hunter2abc"
+        tail = f"{secret}로 바꿨어요 "
+        text = "앞의 말 " * 40 + "비밀번호를 " + tail + "가" * (200 - len(tail))
+        transcript = self._write_transcript([_user(text)])
+        context = self._search_context(transcript, "비밀번호")
+
+        self.assertNotIn(secret, context)
+        self.assertIn("[masked]", context)
+        self.assertIn("바꿨어요", context)
+
+    def test_answer_to_a_secret_question_is_masked_whole(self) -> None:
+        transcript = self._write_transcript([_assistant("새 비밀번호를 알려 주세요."), _user("hunter2abc")])
+        context = self._search_context(transcript, "비밀번호")
+
+        self.assertNotIn("hunter2abc", context)
+        self.assertIn(MASKED_ANSWER, context)
+
+    def test_answer_to_a_secret_asked_in_a_box_is_masked_whole(self) -> None:
+        box = _tool_use(WRAP_UP_TOOL, {"recap": "설정을 바꿨습니다.", "ask": "새 비밀번호를 알려 주세요."})
+        transcript = self._write_transcript([_assistant("", [box]), _user("hunter2abc")])
+        context = self._search_context(transcript, "비밀번호")
+
+        self.assertNotIn("hunter2abc", context)
+        self.assertIn(MASKED_ANSWER, context)
+
+    def test_secret_asked_in_a_box_before_a_plain_closing_message_masks_the_answer(self) -> None:
+        """The desktop app draws the box before the closing message, so a closing message that does not repeat the
+        box's question must not clear it: an outside review found the answer quoted whole in that case."""
+        box = _tool_use(WRAP_UP_TOOL, {"recap": "설정을 바꿨습니다.", "ask": "새 비밀번호를 알려 주세요."})
+        closing = _assistant("위 상자에 적어 주시면 반영하겠습니다.")
+        transcript = self._write_transcript([_assistant("", [box]), closing, _user("hunter2abc")])
+        context = self._search_context(transcript, "비밀번호")
+
+        self.assertNotIn("hunter2abc", context)
+        self.assertIn(MASKED_ANSWER, context)
+
+    def test_report_that_mentions_a_secret_word_leaves_the_answer_quoted(self) -> None:
+        transcript = self._write_transcript(
+            [_assistant("비밀번호 가리기 규칙을 고쳤습니다."), _user("다음 일로 넘어가 줘")]
+        )
+        context = self._search_context(transcript, "규칙")
+
+        self.assertIn('"다음 일로 넘어가 줘"', context)
+
+    def test_quote_starts_where_the_users_words_follow_a_program_message(self) -> None:
+        transcript = self._write_transcript([_user(f"{ORCA_CHAT_MESSAGE}\n이 메시지 답해 줘")])
+        context = self._search_context(transcript, "메시지")
+        quoted = _quoted_inputs(context)
+
+        self.assertIn('"이 메시지 답해 줘"', quoted)
+        self.assertNotIn("그게 맞긴해", quoted)
+
+    def test_secret_words_early_in_a_long_message_leave_the_answer_quoted(self) -> None:
+        message = (
+            "어제는 비밀번호를 알려 주세요라고 적었습니다. "
+            + "진행 상황을 정리했습니다. " * 120
+            + "다음 단계로 갈까요?"
+        )
+        transcript = self._write_transcript([_assistant(message), _user("따로 만드는 게 나을 것 같기도")])
+        context = self._search_context(transcript, "이력서")
+
+        self.assertIn('"따로 만드는 게 나을 것 같기도"', context)
+
+    def test_inputs_say_none_without_user_words(self) -> None:
+        transcript = self._write_transcript([_assistant("시작합니다.", [_tool_use("Bash", {"command": "git status"})])])
+        context = self._search_context(transcript, "이력서")
+        reason = self._run_stop(FAILED_CLOSING, transcript)["reason"]
+
+        for text in (context, reason):
+            self.assertIn("The user's last inputs, oldest first: none typed in this session", text)
+
+    def test_quotes_hold_only_the_users_own_words(self) -> None:
+        """A relayed session's message, a program's notice, and the desktop app's note are not the user's words, so a
+        notice never offers them as a choice the user made (check of 2026-12-27 for words read as a decision)."""
+        teammate_block = '<teammate-message teammate_id="r">\n따로 만드는 게 나을 것 같기도 하고\n</teammate-message>'
+        transcript = self._write_transcript(
+            [
+                _user("이력서는 하나로 둬"),
+                _user(f"{PEER_HEADER}{teammate_block}\n\n{PEER_NOTE}"),
+                _user(ORCA_NOTICE),
+                make_desktop_entry(f"{APP_CONTEXT_BLOCK}\n\n다음도 해 줘"),
+                make_queued_entry("이름은 영어로 해 줘"),
+            ]
+        )
+        context = self._search_context(transcript, "이력서")
+        quoted = _quoted_inputs(context)
+
+        self.assertIn('"이력서는 하나로 둬"', quoted)
+        self.assertIn('"다음도 해 줘"', quoted)
+        self.assertIn('"이름은 영어로 해 줘"', quoted)
+        self.assertNotIn("따로 만드는", quoted)
+        self.assertNotIn("orchestration", quoted)
+        self.assertNotIn(APP_CONTEXT_BLOCK[:20], quoted)
+
+    def test_settled_route_leaves_out_torn_musing_and_asking_words(self) -> None:
+        """Of 111 hedged inputs read on 2026-12-27, some said the user was still torn, mused, or asked the session's
+        view while leaning toward an option, and the user decided only after hearing it, so the route that goes
+        ahead names them as not settling a choice."""
+        torn = "이렇게 할지 저렇게 할지 고민되네"
+        transcript = self._write_transcript([_user(torn)])
+        context = self._search_context(transcript, "고민")
+        reason = self._run_stop(FAILED_CLOSING, transcript)["reason"]
+        excluded = "not words that say they are still torn, muse, or ask your view, even while leaning toward an option"
+
+        for text in (context, reason):
+            self.assertIn(f'"{torn}"', text)
+            self.assertIn(f"the user's own statements on that matter ({excluded})", text)
+
     def test_names_the_user_wrote_are_not_listed(self) -> None:
         transcript = self._write_transcript(
             [_user("가려 읽기 도구로 바꿔 줘"), _assistant("가려 읽기 도구를 고쳤습니다.")]
         )
         output = self._run_post({"command": "python3 scripts/past-answers.py find 도구"}, transcript)
 
-        self.assertNotIn("가려 읽기 도구", output[HOOK_OUTPUT_KEY]["additionalContext"])
+        self.assertNotIn("가려 읽기 도구", _listed_names(output[HOOK_OUTPUT_KEY]["additionalContext"]))
 
     def test_other_commands_get_no_notice(self) -> None:
         transcript = self._write_transcript([_user("상태 알려 줘")])
@@ -279,7 +465,7 @@ class PlainWordsHookTest(unittest.TestCase):
     def test_pasted_text_counts_as_the_users_words(self) -> None:
         transcript = self._write_transcript([_user("<pasted_content id=1>비밀 읽기 장치를 고쳐</pasted_content>")])
 
-        self.assertNotIn("비밀 읽기 장치", self._run_stop(FAILED_CLOSING, transcript)["reason"])
+        self.assertNotIn("비밀 읽기 장치", _listed_names(self._run_stop(FAILED_CLOSING, transcript)["reason"]))
 
     def test_words_typed_during_a_turn_are_the_users(self) -> None:
         """What the user types while a turn runs reaches the transcript only as a queued command attachment, so its
@@ -288,7 +474,7 @@ class PlainWordsHookTest(unittest.TestCase):
         typed = self._write_transcript([_user("고쳐 줘"), make_queued_entry("비밀 읽기 장치를 고쳐")])
         joined = self._write_transcript([_user("고쳐 줘"), make_queued_entry(f"{ORCA_NOTICE}\n/rename 비밀 읽기 장치")])
 
-        self.assertNotIn("비밀 읽기 장치", self._run_stop(FAILED_CLOSING, typed)["reason"])
+        self.assertNotIn("비밀 읽기 장치", _listed_names(self._run_stop(FAILED_CLOSING, typed)["reason"]))
         self.assertIn("비밀 읽기 장치", self._run_stop(FAILED_CLOSING, joined)["reason"])
 
     def test_desktop_prompts_open_turns_and_words_beside_notes_and_results_are_the_users(self) -> None:
@@ -304,10 +490,11 @@ class PlainWordsHookTest(unittest.TestCase):
         in_dialog = self._write_transcript(
             [_user("고쳐 줘"), {**_user(""), "message": {"role": "user", "content": [result, dialog_words]}}]
         )
+        noted_reason = self._run_stop(FAILED_CLOSING, self._write_transcript([noted]))["reason"]
 
         self.assertEqual(self._run_stop(FAILED_CLOSING, later_turn)["decision"], "block")
-        self.assertNotIn("비밀 읽기 장치", self._run_stop(FAILED_CLOSING, self._write_transcript([noted]))["reason"])
-        self.assertNotIn("비밀 읽기 장치", self._run_stop(FAILED_CLOSING, in_dialog)["reason"])
+        self.assertNotIn("비밀 읽기 장치", _listed_names(noted_reason))
+        self.assertNotIn("비밀 읽기 장치", _listed_names(self._run_stop(FAILED_CLOSING, in_dialog)["reason"]))
 
     def test_program_notice_opens_a_turn_but_is_not_the_users_words(self) -> None:
         searched = _assistant("", [_tool_use("Bash", {"command": "python3 scripts/past-answers.py find 규칙"})])
@@ -355,6 +542,11 @@ class PlainWordsHookTest(unittest.TestCase):
         hook_input = {"hook_event_name": PRE_TOOL_USE, "tool_name": tool_name, "tool_input": tool_input}
 
         return self._run(hook_input)
+
+    def _search_context(self, transcript: str, words: str) -> str:
+        search = self._run_post({"command": f"python3 scripts/past-answers.py find {words}"}, transcript)
+
+        return str(search[HOOK_OUTPUT_KEY]["additionalContext"])
 
     def _run_post(self, tool_input: dict[str, Any], transcript: str) -> Any:
         hook_input = {
