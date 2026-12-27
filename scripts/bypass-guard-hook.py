@@ -21,6 +21,7 @@ import os
 import re
 import shlex
 import shutil
+import stat
 import subprocess
 import sys
 import time
@@ -2950,26 +2951,23 @@ def _is_in_hooks_folder(path: str) -> bool:
         return False
     elif _is_under_any(path, [_resolve(hooks)]):
         return True
-    elif _names_linked_hooks_folder(path):
-        return _is_commit_hook_linked(hooks) and _is_in_linked_hooks_folder(path, folder)
     else:
-        return False
-
-
-def _names_linked_hooks_folder(path: str) -> bool:
-    """Only a path through a .githooks folder can be in it, so other writes cost no more Git calls or reads."""
-    return _LINKED_HOOKS_FOLDER in [part.casefold() for part in Path(path).parts]
+        return _is_commit_hook_linked(hooks) and _is_in_linked_hooks_folder(path, folder)
 
 
 def _is_commit_hook_linked(hooks: str) -> bool:
-    """Read no further than a hook's start and never from a pipe or folder; a hook there that cannot be read may be
-    the link, so it counts as one and the write is asked about."""
+    """Read no further than a hook's start and never from a pipe or folder; a hook there, or a hooks folder, that
+    cannot be read may hold the link, so it counts as one and the write is asked about. Only a missing hook is no
+    link: os.path.isfile took an unreadable hooks folder for that (Carbon review of #227, 2026-12-27)."""
     hook = os.path.join(hooks, _LINKED_HOOK_NAME)
 
     try:
-        start = read_file_head(hook) if os.path.isfile(hook) else None
+        is_file = stat.S_ISREG(os.stat(hook).st_mode)
+        start = read_file_head(hook) if is_file else None
 
         return start is not None and _COMMIT_HOOK_MARK in start.decode(_ENCODING, errors="replace")
+    except (FileNotFoundError, NotADirectoryError):
+        return False
     except OSError:
         return True
 

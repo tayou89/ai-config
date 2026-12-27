@@ -761,6 +761,8 @@ PATH_FORMAT_OPTION = "--path-format=absolute"
 READ_BITS = stat.S_IRUSR | stat.S_IRGRP | stat.S_IROTH
 READ_TO_EXECUTE_SHIFT = 2
 EMPTY_VALUE = "(empty)"
+HOOKS_PATH_FIELD_COUNT = 3
+SAMPLE_HOOK_SUFFIX = ".sample"
 PRUNABLE_WORKTREE_FIELD = "prunable"
 WORKTREE_FIELD = "worktree"
 MANUAL_STEPS = (
@@ -2994,13 +2996,18 @@ def make_executable(path: Path) -> None:
 def read_hooks_paths(run: Runner, checkout: Path) -> list[HooksPath] | None:
     """Every core.hooksPath Git reads in the checkout with the scope and file that set it, or None when Git cannot read
     its settings: `--get` shows only the value that wins, so one in another scope would take over unseen once the local
-    one is gone (review, 2026-12-08). Read with -z, since Git quotes a file name that is not plain ASCII otherwise."""
+    one is gone (review, 2026-12-08). Read with -z, since Git quotes a file name that is not plain ASCII otherwise.
+    Output that is not whole entries counts as unread, not as no setting (Carbon review of #227, 2026-12-27)."""
     lookup = ["git", "-C", str(checkout), "config", "-z", "--show-scope", "--show-origin", "--get-all", HOOKS_PATH_KEY]
     result = run(lookup)
     fields = result.stdout.split(GIT_NULL_SEPARATOR)[:-1]
+    is_whole = bool(fields) and result.stdout.endswith(GIT_NULL_SEPARATOR) and len(fields) % HOOKS_PATH_FIELD_COUNT == 0
 
-    if result.returncode == 0:
-        return [HooksPath(*fields[index : index + 3]) for index in range(0, len(fields) - 2, 3)]
+    if result.returncode == 0 and is_whole:
+        return [
+            HooksPath(*fields[index : index + HOOKS_PATH_FIELD_COUNT])
+            for index in range(0, len(fields), HOOKS_PATH_FIELD_COUNT)
+        ]
     elif result.returncode == GIT_CONFIG_UNSET_EXIT:
         return []
     else:
@@ -3791,19 +3798,24 @@ class Installer:
         writes anything: Git would skip the link, and removing the old value then would leave no check at all."""
         hooks_paths = read_hooks_paths(self._run, checkout)
         common = self._read_git_path(checkout, "--git-common-dir")
-        hook = Path(common) / GIT_HOOKS_DIRECTORY / COMMIT_HOOK_NAME
-        current = read_commit_hook_text(hook) if common else None
-        foreign = [
-            f"{path.value or EMPTY_VALUE} ({path.scope}, {path.origin})"
-            for path in hooks_paths or []
-            if not is_old_hooks_path(checkout, Path(common), path)
-        ]
 
         if hooks_paths is None or not common:
             self._conflicts.append(
                 f"Git could not read the settings of {checkout}, so its commit check was not linked."
             )
-        elif foreign:
+        else:
+            self._link_readable_commit_hook(checkout, Path(common), hooks_paths)
+
+    def _link_readable_commit_hook(self, checkout: Path, common: Path, hooks_paths: list[HooksPath]) -> None:
+        hook = common / GIT_HOOKS_DIRECTORY / COMMIT_HOOK_NAME
+        current = read_commit_hook_text(hook)
+        foreign = [
+            f"{path.value or EMPTY_VALUE} ({path.scope}, {path.origin})"
+            for path in hooks_paths
+            if not is_old_hooks_path(checkout, common, path)
+        ]
+
+        if foreign:
             self._conflicts.append(
                 f"Git's {HOOKS_PATH_KEY} is set to {', '.join(foreign)}, so Git would skip {hook}, the link to the commit check; remove that setting, then run the install again.",
             )
@@ -3819,10 +3831,28 @@ class Installer:
         """A dry run that would remove the old value cannot ask the worktrees yet, since they still run the old folder."""
         if is_old_path_set:
             self._run_action(["git", "-C", str(checkout), "config", "--local", "--unset-all", HOOKS_PATH_KEY])
+            self._name_uncovered_hooks(hooks)
             if self._options.apply:
                 self._find_unlinked_worktrees(checkout, hooks)
         else:
             self._find_unlinked_worktrees(checkout, hooks)
+
+    def _name_uncovered_hooks(self, hooks: Path) -> None:
+        """The old core.hooksPath hid every hook in the shared folder, so removing it lets Git run any other one left
+        there by an earlier tool (Carbon review of #227, 2026-12-27); named in the same run, dry or not."""
+        uncovered = sorted(
+            entry.name
+            for entry in list_entries(hooks)
+            if entry.name != COMMIT_HOOK_NAME
+            and not entry.name.endswith(SAMPLE_HOOK_SUFFIX)
+            and entry.is_file()
+            and os.access(entry, os.X_OK)
+        )
+
+        if uncovered:
+            self._commit_check_problems.append(
+                f"Git will also run {', '.join(uncovered)} from {hooks} once {HOOKS_PATH_KEY} is removed, which hid them until now; remove them there if nothing needs them.",
+            )
 
     def _write_commit_hook(self, hook: Path, current: str | None) -> None:
         if current != COMMIT_HOOK_TEXT or not os.access(hook, os.X_OK):

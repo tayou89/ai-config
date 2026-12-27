@@ -204,6 +204,7 @@ from session_writes import (
     store_text,
 )
 from workflow_policy import (
+    GIT_LOCATION_VARIABLES,
     POLICY_FILE,
     GitReadError,
     PolicyError,
@@ -214,6 +215,14 @@ from workflow_policy import (
 )
 
 PRIVATE_INDEX_VARIABLE = "GIT_INDEX_FILE"
+REDIRECTING_GIT_VARIABLES = (*GIT_LOCATION_VARIABLES, "GIT_COMMON_DIR", "GIT_CONFIG")
+HOOKS_PATH_KEY = "core.hooksPath"
+OUTSIDE_HOOKS_SCOPES = frozenset({"command", "global", "system"})
+CONFIG_UNSET_EXIT = 1
+SCOPED_ENTRY_FIELD_COUNT = 3
+REDIRECTED_GIT_MESSAGE = "FAIL: {names} would point Git at another working tree, Git folder, or settings file, so another folder's commit check, or none, would run; nothing was committed.\nResolve: unset them and commit from the worktree itself."
+HIDDEN_HOOKS_MESSAGE = "FAIL: Git takes {key} from outside the repository's own settings ({scope}, {origin}), which would hide the commit check, so nothing was committed.\nResolve: unset the variables that give it for this run; a setting in the user's or the computer's Git settings is theirs, so ask the user before changing it (a repository that needs its own hooks folder sets it with git config --local)."
+UNREAD_HOOKS_MESSAGE = "FAIL: Git could not read its {key} settings, so whether the commit check would run is not known and nothing was committed.\n{error}"
 PRIVATE_INDEX_PREFIX = "claude-commit-index-"
 HEAD_REVISION = "HEAD"
 UNDO_REFLOG_MESSAGE = "claude-commit: undo a commit built on a moved HEAD"
@@ -665,6 +674,41 @@ def check_object_name(expected_head_argument: str) -> None:
             f"FAIL: {EXPECT_HEAD_OPTION} takes the sha `git rev-parse HEAD` printed when the index was built, not {expected_head_argument}",
             EXIT_USAGE,
         )
+
+
+def check_git_location_variables() -> None:
+    names = [name for name in REDIRECTING_GIT_VARIABLES if name in os.environ]
+
+    if names:
+        fail(REDIRECTED_GIT_MESSAGE.format(names=", ".join(names)), EXIT_USAGE)
+
+
+def check_hooks_path_scopes() -> None:
+    """Judge the value Git uses, the last one it reads, by scope rather than by which variable swapped a settings file
+    in, since tests isolate Git with such files and HOME or XDG_CONFIG_HOME swap them too; a core.hooksPath in the
+    repository's own settings is the install's to judge, and settings Git cannot read count as hiding the check
+    (Carbon reviews, 2026-12-27)."""
+    lookup = ["config", "-z", "--show-scope", "--show-origin", "--get-all", HOOKS_PATH_KEY]
+    result = run_git(lookup, capture_output=True)
+    fields = result.stdout.split(PATH_LIST_SEPARATOR)[:-1]
+    is_unset = result.returncode == CONFIG_UNSET_EXIT and not result.stdout
+    is_whole = result.stdout.endswith(PATH_LIST_SEPARATOR) and len(fields) % SCOPED_ENTRY_FIELD_COUNT == 0
+    is_readable = is_unset or (result.returncode == 0 and is_whole)
+    winning = fields[-SCOPED_ENTRY_FIELD_COUNT:]
+
+    if not is_readable:
+        fail(UNREAD_HOOKS_MESSAGE.format(key=HOOKS_PATH_KEY, error=result.stderr.strip()), EXIT_GIT_ERROR)
+    elif winning and winning[0] in OUTSIDE_HOOKS_SCOPES:
+        fail(HIDDEN_HOOKS_MESSAGE.format(key=HOOKS_PATH_KEY, scope=winning[0], origin=winning[1]), EXIT_USAGE)
+
+
+def check_git_environment() -> None:
+    """Git runs the commit hook from the top of the working tree it is given and looks for it in the Git folder it is
+    given, GIT_CONFIG blinds git config alone to the settings git commit reads, and a core.hooksPath from outside the
+    repository hides the hook, so each would run another folder's commit check or none (Carbon reviews of #227,
+    2026-12-27)."""
+    check_git_location_variables()
+    check_hooks_path_scopes()
 
 
 def check_private_index_arguments(expected_head_argument: str | None, files: Sequence[str]) -> None:
@@ -1796,6 +1840,7 @@ def run_commit(argv: list[str]) -> None:
     files = arguments.files
 
     print_header()
+    check_git_environment()
     check_workflow_recorded()
     check_folder_owner(arguments.accept_gaps)
     settle_seen_gaps()
