@@ -1017,6 +1017,26 @@ class OwnerGuardTest(unittest.TestCase):
             with self.subTest(command=command):
                 self.assertEqual(self.world.bash(OTHER, command, self.world.root), DENY)
 
+    def test_a_line_that_changes_where_orca_acts_keeps_the_refusals_its_calls_meet_here(self) -> None:
+        """Math or a `${name:=value}` reaches Orca only when the name is already exported, and the hook reads a line
+        both ways bash and zsh may, where one reading may leave the call here, so the call is still judged here as
+        well as asked about whole, and a refusal it meets stays (reviews of the plan, 2026-12-27)."""
+        folder = f"path:{self.worktree}"
+        commands = [
+            f"(( ORCA_ENVIRONMENT = 1 )); orca worktree rm --worktree '{folder}'",
+            f": ${{ORCA_ENVIRONMENT:=laptop}}; orca worktree rm --worktree '{folder}'",
+            f"(( $V = 1 )); orca worktree rm --worktree '{folder}'",
+            f"(( a[0], ORCA_ENVIRONMENT[1] = 2 )); orca worktree rm --worktree '{folder}'",
+            f'X[${{a:-"}}"]=1 ORCA_ENVIRONMENT=laptop; : }}; orca worktree rm --worktree \'{folder}\'',
+            f"ORCA_ENVIRONMENT=laptop orca worktree rm --worktree '{folder}'",
+        ]
+        listing = "(( ORCA_ENVIRONMENT = 1 )); orca terminal list --json"
+
+        for command in commands:
+            with self.subTest(command=command):
+                self.assertEqual(self.world.bash(OTHER, command, self.world.root), DENY)
+        self.assertEqual(self.world.bash(OTHER, listing, self.world.root), ASK)
+
     def test_trashing_caches_in_another_sessions_folder_passes(self) -> None:
         """Caches that tools make again change nothing a session keeps, so moving them to the Trash is not a use of
         the folder (decision 2026-12-06: "그런건 알아서 하면되는거 아닌가?"); deleting them for good stays judged, since

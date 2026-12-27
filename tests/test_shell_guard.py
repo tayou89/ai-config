@@ -484,6 +484,9 @@ CASES = [
     GuardCase("push", "gpf", ASK, "pushing"),
     GuardCase("push", "ggp", DENY, "pushing"),
     GuardCase("push", "git push --force origin main", ASK, "pushing"),
+    GuardCase("push", "=git push --force origin main", ASK, "pushing"),
+    GuardCase("push", "X[${a:-\"}\"]=1 git push --force origin main", ASK, "pushing"),
+    GuardCase("push", "cd /tmp && cd ~- && git push origin main", DENY, "pushing"),
     GuardCase("push", "[[ -n a # '\n]]\ngit push --force origin main\n# ' ]]", ASK, "pushing"),
     GuardCase("push", "[[ -n x ]]&&git push --force origin main", ASK, "pushing"),
     GuardCase("push", ": $(( $(git push --force origin main) ))", ASK, "pushing"),
@@ -704,6 +707,9 @@ CASES = [
     GuardCase("codex start", "read CLAUDE_CODE_SESSION_ID", DENY),
     GuardCase("codex start", "printf -v CLAUDE_CODE_SESSION_ID x", DENY),
     GuardCase("codex start", "for CLAUDE_CODE_SESSION_ID in a; do :; done", DENY),
+    GuardCase("codex start", "(( CLAUDE_CODE_SESSION_ID = 1 ))", DENY),
+    GuardCase("codex start", "zformat -f CLAUDE_CODE_SESSION_ID x a:1", DENY),
+    GuardCase("codex start", "(( $k = 1 ))", PASS),
     GuardCase("codex start", "codex --version", PASS),
     GuardCase("codex start", "codex --help", PASS),
     GuardCase("codex start", "codex exec --help", PASS),
@@ -1411,8 +1417,14 @@ class GuardFixture:
         (location / "config" / "id_rsa").write_text(PRIVATE_KEY_TEXT)
 
     def environment(self) -> dict[str, str]:
+        """The test's own settings, with the folders of the app launchers the parser reads as scripts left off the
+        search path, so a case reads the same on a computer with Orca installed as on the check's runner without it;
+        `BareLauncherGuardTest` reads a launcher (plan-command-reading-tighten, 2026-12-27)."""
         environment = dict(os.environ)
+        launcher_folders = {os.path.dirname(path) for path in shell_command._KNOWN_APP_LAUNCHERS}
+        search_path = environment.get("PATH", "").split(os.pathsep)
 
+        environment["PATH"] = os.pathsep.join(entry for entry in search_path if entry not in launcher_folders)
         environment.pop(SESSION_VARIABLE, None)
         environment.pop(HOST_SESSION_VARIABLE, None)
         environment.update({
@@ -4614,6 +4626,8 @@ class SessionWritesTest(unittest.TestCase):
 
 shell_command = importlib.import_module("shell_command")
 shell_guard_module = load_script("shell-guard-hook")
+STAND_IN_LAUNCHER_TEXT = '#!/bin/bash\nexec "${ORCA_CLI_COMMAND:-/bin/echo}" "$@"\n'
+STAND_IN_LAUNCHER_MODE = 0o755
 secret_guard_module = load_script("secret-read-guard-hook")
 FILE_WRITING_COMMANDS = (
     "echo a > f",
@@ -5264,6 +5278,46 @@ def print_table() -> None:
     print("\n".join(rows))
     print(f"\n{len(CASES) - failures}/{len(CASES)} cases match. Hook run time per call: "
           f"median {sorted(durations)[len(durations) // 2] * 1000:.0f} ms, max {max(durations) * 1000:.0f} ms.")
+
+
+class BareLauncherGuardTest(unittest.TestCase):
+    """An app launcher the search path finds for its bare name is read as its path is, so a line that changes the
+    program it runs is refused by either name while a plain call passes. A stand-in launcher takes the place of
+    Orca's, so this shows how the guard reads a launcher, not what Orca's own launcher text runs
+    (plan-command-reading-tighten, 2026-12-27)."""
+
+    def setUp(self) -> None:
+        folder = tempfile.TemporaryDirectory()
+        launcher = Path(os.path.realpath(folder.name)) / "orca"
+        patchers = [
+            mock.patch.dict(os.environ, {"PATH": str(launcher.parent)}),
+            mock.patch.object(shell_command, "_KNOWN_APP_LAUNCHERS", (str(launcher),)),
+        ]
+
+        self.addCleanup(folder.cleanup)
+        launcher.write_text(STAND_IN_LAUNCHER_TEXT)
+        launcher.chmod(STAND_IN_LAUNCHER_MODE)
+        for patcher in patchers:
+            patcher.start()
+            self.addCleanup(patcher.stop)
+        self.cwd = str(launcher.parent)
+
+    def judge(self, command: str) -> str:
+        output = shell_guard_module.judge(command, self.cwd, None).output
+
+        return str(output["hookSpecificOutput"]["permissionDecision"]) if output else PASS
+
+    def test_a_line_that_changes_the_program_the_launcher_runs_is_refused_by_its_bare_name(self) -> None:
+        for command in [
+            "export ORCA_CLI_COMMAND=/usr/bin/git; orca commit -m x",
+            "export ORCA_CLI_COMMAND=/usr/bin/git; (( $V = 1 )); orca commit -m x",
+            "export ORCA_CLI_COMMAND=/usr/bin/git; zformat -f $N x a:1; orca commit -m x",
+        ]:
+            with self.subTest(command=command):
+                self.assertEqual(self.judge(command), DENY)
+
+    def test_a_plain_call_of_the_launcher_passes(self) -> None:
+        self.assertEqual(self.judge("orca terminal list"), PASS)
 
 
 class GhHelpSettingsTest(unittest.TestCase):

@@ -111,6 +111,7 @@ from command_reading import (
     may_trust_gh_help,
     moves_gh_repository,
     read_gh_line,
+    show_call_words,
 )
 from commit_arguments import CommitArguments, CommitArgumentsError, parse_commit_arguments
 from dialog_relay import DialogCheck
@@ -169,6 +170,7 @@ from session_writes import (
     store_include_contents,
 )
 from shell_command import (
+    DYNAMIC_PLACEHOLDER,
     GH_ADDRESS_SCHEME_PATTERN,
     GH_BUILTIN_COMMANDS,
     GH_CONFIG_VARIABLES,
@@ -184,6 +186,7 @@ from shell_command import (
     GIT_CONFIG_FILE_SUFFIXES,
     GIT_CONFIG_SUBCOMMAND,
     GIT_EXECUTABLES,
+    NAME_REFERENCE_KEY,
     UNKNOWN_TEXT_START,
     CommandCall,
     GhGuard,
@@ -1793,9 +1796,15 @@ def find_git_environment_names(calls: list[CommandCall]) -> list[str]:
 
 
 def list_call_assignments(call: CommandCall) -> list[tuple[str, str]]:
+    """The variables a call sets with their values: before its program, through `export` or a task runner, and in the
+    shell through math, a `${name:=value}`, or a zsh builtin, whose values only the run knows
+    (plan-command-reading-tighten, 2026-12-27)."""
     name = os.path.basename(call.argv[0]) if call.argv else ""
+    changed = [
+        (variable, DYNAMIC_PLACEHOLDER) for variable in sorted(call.shell_changes) if variable != NAME_REFERENCE_KEY
+    ]
 
-    return call.assignments + list_command_assignments(name, call.argv[1:])
+    return call.assignments + list_command_assignments(name, call.argv[1:]) + changed
 
 
 def find_push_reasons(git_commands: list[tuple[CommandCall, GitCommand]], environment_names: list[str]) -> list[str]:
@@ -2373,7 +2382,7 @@ def is_config_true(value: str) -> bool:
 
 
 def show_command(call: CommandCall) -> str:
-    text = " ".join(call.argv)
+    text = show_call_words(call)
 
     if len(text) > MAX_SHOWN_COMMAND_LENGTH:
         return text[:MAX_SHOWN_COMMAND_LENGTH] + "..."

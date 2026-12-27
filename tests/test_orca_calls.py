@@ -558,6 +558,36 @@ class OrcaRoutingTest(unittest.TestCase):
             with self.subTest(command=command):
                 self.assertTrue(self.is_rerouted(command))
 
+    def test_math_parameters_and_zsh_builtins_that_set_a_routing_variable_reroute(self) -> None:
+        """An exported routing variable changed by math, a `${name:=value}`, a subscript, or a zsh builtin reaches
+        Orca as an assignment would, and so does one whose name only the run knows; these shapes passed as no
+        change before (follow-up of 2026-12-14; plan-command-reading-tighten, 2026-12-27)."""
+        commands = [
+            "a[ORCA_ENVIRONMENT=2]=3; orca terminal list",
+            "a+=([ORCA_ENVIRONMENT=1]=2); orca terminal list",
+            "(( ORCA_ENVIRONMENT = 1 )); orca terminal list",
+            ": ${ORCA_ENVIRONMENT:=mac}; orca terminal list",
+            "echo $(( ORCA_ENVIRONMENT = 1 )); orca terminal list",
+            "echo ${a[ORCA_ENVIRONMENT=1]}; orca terminal list",
+            "[[ ORCA_ENVIRONMENT=1 -eq 1 ]]; orca terminal list",
+            "x=$(cat f); (( x )); orca terminal list",
+            "(( $V = 1 )); orca terminal list",
+            "P=ORCA; (( ${P}_ENVIRONMENT = 1 )); orca terminal list",
+            "(( ORCA_ENVIRONMENT ||= 1 )); orca terminal list",
+            "cat <<EOF\n${ORCA_ENVIRONMENT:=mac}\nEOF\norca terminal list",
+            "zformat -f ORCA_ENVIRONMENT mac a:1; orca terminal list",
+            "zstyle -s ':c' s ORCA_ENVIRONMENT; orca terminal list",
+            "zmodload zsh/datetime; strftime -s ORCA_ENVIRONMENT '%Y' 0; orca terminal list",
+        ]
+        reading = ["(( a == b )); orca terminal list", "echo $((n+1)); orca terminal list"]
+
+        for command in commands:
+            with self.subTest(command=command):
+                self.assertTrue(self.is_rerouted(command))
+        for command in reading:
+            with self.subTest(command=command):
+                self.assertFalse(self.is_rerouted(command))
+
     def test_a_change_inside_another_process_reaches_only_the_orca_calls_it_runs(self) -> None:
         """On the Mac, Orca's command is a bash script that starts Orca under a name known only when it runs, with the
         line's words, so the guard read the message text as a change and asked on every such line; a change inside

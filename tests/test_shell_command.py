@@ -49,8 +49,10 @@ from shell_command import (  # noqa: E402
     DATE_NUMBER_CONVERSIONS,
     DATE_OPTIONS,
     DYNAMIC_PLACEHOLDER,
+    LAST_ARGUMENT_NAME,
     MAX_SCRIPT_BYTES,
     MAX_SYNTAX_CHECKS,
+    NAME_REFERENCE_KEY,
     SSH_VALUE_LETTERS,
     SYNTAX_CHECK_SECONDS,
     USER_ID_NUMBER_LETTERS,
@@ -86,6 +88,7 @@ VALUE_CHAIN_LENGTH = 10
 LONG_LINE_COMMANDS = 5000
 SMALL_COMMAND_LIMIT = 10
 LAUNCHER_TEXT = b'#!/bin/bash\nexec "$CLI" "$@"\n'
+REMOVE_PROGRAM = "/bin/rm"
 TEMP_FOLDER = os.environ.get("TMPDIR", "/tmp").rstrip("/")
 GH_ALIAS_LIST_TEXT = "co: pr checkout\nml: |-\n    pr\n    merge\nq: 'pr view'\n"
 HOSTILE_INPUT = "a[$(mark)]\n*\n\u0663 \u06f1 \u0967 \uff11\nInf 1e+06\n"
@@ -801,7 +804,7 @@ DYNAMIC_WORD_CASES: dict[str, tuple[str, bool]] = {
 }
 WRITE_PLACE_CASES: dict[str, tuple[str, list[str], str | None]] = {
     "pushd keeps PWD": ("pushd /tmp >/dev/null && echo x > $PWD/a", ["/tmp/a"], "/tmp"),
-    "OLDPWD is known only when it runs": ("cd /tmp && echo > $OLDPWD/a", ["$OLDPWD/a"], "/tmp"),
+    "OLDPWD is the folder a cd left": ("cd /tmp && echo > $OLDPWD/a", [f"{OTHER_WORK_DIRECTORY}/a"], "/tmp"),
     "a PWD the line sets": ("PWD=/x; echo > $PWD/a", ["/x/a"], OTHER_WORK_DIRECTORY),
     "a cd in a subshell does not last": ("(cd /tmp); echo > a", ["a"], OTHER_WORK_DIRECTORY),
     "zsh runs the last part of a pipe in the shell": ("echo | cd /tmp; echo x > a", ["a"], "/tmp"),
@@ -1733,7 +1736,7 @@ class MathAndParameterReadingTest(unittest.TestCase):
             with self.subTest(name, command=command):
                 calls = expand_shell_command(command, WORK_DIRECTORY, NO_CONFIG_DIRECTORY)
 
-                self.assertEqual([call.argv[0] for call in calls], expected)
+                self.assertEqual([call.argv[0] for call in calls if not call.shell_changes], expected)
 
     def test_a_parameter_ends_where_the_shell_ends_it(self) -> None:
         """Bash and zsh end `${ }` past quoted and escaped braces, and read single quotes inside double quotes,
@@ -2485,7 +2488,7 @@ class PositionalParameterTest(unittest.TestCase):
             with self.subTest(command=command):
                 calls = expand_shell_command(command, WORK_DIRECTORY, NO_CONFIG_DIRECTORY)
 
-                self.assertIn(DYNAMIC_PLACEHOLDER, next(call.argv for call in calls if call.argv[0] == "git")[1])
+                self.assertIn(DYNAMIC_PLACEHOLDER, next(call.argv for call in calls if call.argv[:1] == ["git"])[1])
 
     def test_a_folder_the_path_decides_is_each_folder_it_may_be(self) -> None:
         """After an `&&`, `||`, or `if` that may or may not `cd`, each later call runs in every folder the line may be
@@ -3043,6 +3046,201 @@ class UnreadCodeTest(unittest.TestCase):
                     calls = expand_shell_command(command, str(self.folder), NO_CONFIG_DIRECTORY)
 
                     self.assertTrue(any(call.dynamic_name for call in calls))
+
+    def test_a_known_app_launcher_run_by_its_bare_name_is_read_as_by_its_path(self) -> None:
+        """The search path finds the launcher for its bare name, so a line that changes what it runs has it read as
+        the script it is, as its path would, while a plain call stays one call (follow-up of 2026-12-17, after
+        `export ORCA_CLI_COMMAND=/usr/bin/git; orca commit -m x` passed by name; plan-command-reading-tighten)."""
+        launcher = self.folder / "orca"
+        other = self.folder / "other.sh"
+        environment = {"PATH": str(self.folder), "HOME": str(self.folder.parent)}
+        known_launchers = {"_KNOWN_APP_LAUNCHERS": (str(launcher),)}
+        changing = [
+            "export CLI=/bin/rm; orca -rf x",
+            "zformat -f CLI /bin/rm a:1; export CLI; orca -rf x",
+            "zstyle -s ':c' s CLI; export CLI; orca -rf x",
+            "zmodload zsh/datetime; strftime -s CLI '%Y' 0; export CLI; orca -rf x",
+            f"cp {other} {launcher}; orca -rf x",
+            f"curl -o {launcher} https://example.com/x; orca -rf x",
+            f"curl -o{launcher} https://example.com/x; orca -rf x",
+            f"cp {other} {self.folder / 'ORCA'}; orca -rf x",
+            f"tar -xf a.tar -C {self.folder}; orca -rf x",
+            f'cp {other} "{self.folder}/${{UNSET:-orca}}"; orca -rf x',
+            f"sort -o {launcher} {other}; orca -rf x",
+            f"DYLD_INSERT_LIBRARIES={other} ls {launcher}; orca -rf x",
+            f"{self.folder / 'ls'} {launcher}; orca -rf x",
+        ]
+        reading = [
+            f"ls -l {launcher}; orca -rf x",
+            f"cat {launcher} && orca -rf x",
+            "git -C ~ status; orca -rf x",
+            "find ~ -maxdepth 1; orca -rf x",
+        ]
+
+        launcher.write_bytes(LAUNCHER_TEXT)
+        launcher.chmod(PROGRAM_MODE)
+        other.write_bytes(LAUNCHER_TEXT)
+        with mock.patch.dict(expand_shell_command.__globals__, known_launchers):
+            plain = expand_shell_command("orca -rf x", str(self.folder), NO_CONFIG_DIRECTORY, environment)
+            for command in changing:
+                with self.subTest(command=command):
+                    calls = expand_shell_command(command, str(self.folder), NO_CONFIG_DIRECTORY, environment)
+
+                    self.assertTrue(any(_is_launcher_read(call) for call in calls))
+            for command in reading:
+                with self.subTest(command=command):
+                    calls = expand_shell_command(command, str(self.folder), NO_CONFIG_DIRECTORY, environment)
+
+                    self.assertFalse(any(_is_launcher_read(call) for call in calls))
+
+        self.assertEqual([call.argv for call in plain], [["orca", "-rf", "x"]])
+        self.assertFalse(any(call.dynamic_name or call.runs_unread_code for call in plain))
+
+
+def _is_launcher_read(call: CommandCall) -> bool:
+    return call.dynamic_name or call.runs_unread_code or call.argv[:1] == [REMOVE_PROGRAM]
+
+
+def read_shell_changes(command: str) -> set[str]:
+    calls = expand_shell_command(command, WORK_DIRECTORY, NO_CONFIG_DIRECTORY)
+
+    return {name for call in calls for name in call.shell_changes}
+
+
+class ShellChangesTest(unittest.TestCase):
+    """Math, a `${name:=value}`, and zsh builtins set variables in the shell without an assignment word, so the line
+    records the names they set on a call of their own, which the guards that read variables see
+    (plan-command-reading-tighten, 2026-12-27)."""
+
+    def test_math_parameters_and_zsh_builtins_record_the_names_they_set(self) -> None:
+        commands = [
+            "(( ROUTE = 1 ))",
+            "(( ROUTE ||= 1 ))",
+            "(( ROUTE **= 2 ))",
+            "(( ROUTE[a[0]] = 1 ))",
+            "(( a[0], ROUTE[1] = 2 ))",
+            "(( a[b[0]] = 1, ROUTE = 2 ))",
+            "echo $(( ROUTE++ ))",
+            "(( --ROUTE ))",
+            "for (( ROUTE=0; ROUTE<1; ROUTE++ )); do :; done",
+            "let ROUTE=1",
+            "[[ ROUTE=1 -eq 1 ]]",
+            "echo ${x:(ROUTE=1)}",
+            'a+=([ROUTE=1]="2")',
+            "a[ROUTE=2]=3",
+            ": ${ROUTE:=mac}",
+            ": ${ROUTE::=mac}",
+            "cat <<EOF\n${ROUTE:=mac}\nEOF",
+            "zformat -f ROUTE '%a' a:1",
+            "zstyle -s ':c' s ROUTE",
+            "zmodload zsh/datetime; strftime -s ROUTE '%Y' 0",
+            "zparseopts -A ROUTE a:",
+        ]
+
+        for command in commands:
+            with self.subTest(command=command):
+                self.assertIn("ROUTE", read_shell_changes(command))
+
+    def test_a_name_known_only_when_the_line_runs_may_be_any(self) -> None:
+        commands = [
+            "(( $V = 1 ))",
+            "(( ${V} = 1 ))",
+            "(( ${P}_ROUTE = 1 ))",
+            "(( $(echo ROUTE) = 1 ))",
+            "(( `echo ROUTE` = 1 ))",
+            "(( ${V}++ ))",
+            "(( ++$V ))",
+        ]
+
+        for command in commands:
+            with self.subTest(command=command):
+                self.assertIn(NAME_REFERENCE_KEY, read_shell_changes(command))
+
+    def test_math_and_words_that_only_read_record_nothing(self) -> None:
+        commands = [
+            "(( a == b || c <= d ))",
+            "(( $a <= 2 ))",
+            "[[ $a == $b ]]",
+            "echo $((n+1))",
+            "x=$(( x + 1 ))",
+            "echo $(( ${#arr[@]} - 1 ))",
+            "arr=([a-z]*.txt)",
+            'b=([1]=x [2]="y")',
+        ]
+
+        for command in commands:
+            with self.subTest(command=command):
+                self.assertEqual(read_shell_changes(command), set())
+        self.assertEqual(read_shell_changes("(( count = count + 1 )) && false"), {"count"})
+
+    def test_a_name_known_only_when_the_line_runs_keeps_the_values_the_line_set(self) -> None:
+        """Math or a builtin that sets a name only the run knows changes no value the hook keeps, so a file or a
+        program the line named before stays known (review of plan v2, 2026-12-27, after every value went unknown and
+        let a secret read pass)."""
+        for change in ["(( $V = 1 ))", "zformat -f $N x a:1", "zstyle -s ':c' s $N"]:
+            command = f"F=/work/secret; {change}; cat \"$F\""
+
+            with self.subTest(command=command):
+                calls = expand_shell_command(command, WORK_DIRECTORY, NO_CONFIG_DIRECTORY)
+
+                self.assertIn(["cat", "/work/secret"], [call.argv for call in calls])
+                self.assertIn(NAME_REFERENCE_KEY, read_shell_changes(command))
+
+    def test_math_through_a_name_leaves_the_names_it_spells_unsure(self) -> None:
+        """`V=V; (( $V = 1 ))` sets `V` itself, so a name an expanded math target spells keeps its value only as one
+        it may hold (checked in bash 3.2 and zsh 5.9; review of the code, 2026-12-27)."""
+        for change in ["(( $V = 1 ))", "(( $V++ ))", "(( ${V}++ ))"]:
+            command = f'V=V; {change}; git push origin "$V"'
+
+            with self.subTest(command=command):
+                calls = expand_shell_command(command, WORK_DIRECTORY, NO_CONFIG_DIRECTORY)
+                push = next(call for call in calls if call.argv[:2] == ["git", "push"])
+
+                self.assertTrue(push.is_dynamic_word(3))
+
+    def test_a_subscript_bash_takes_whole_hides_no_command(self) -> None:
+        """bash reads an assignment's subscript up to its closing bracket before quotes, so `"` inside it opens no
+        string there, while zsh reads the quote (checked in bash 3.2 and zsh 5.9, 2026-12-27)."""
+        for command in [
+            'X[${a:-"}"]=1 git push',
+            'A=1 X[${a:-"}"]=1 git push',
+            'X[${a:-"}"]\\\n=1 git push',
+            'X\\\n[${a:-"}"]=1 git push',
+            r"""X[$(: $'\'')${a:-"}"$(: \')]=1 git push""",
+            "X[$(echo # '\n)${a:-\"}\"$(echo # '\n)]=1 git push",
+        ]:
+            with self.subTest(command=command):
+                calls = expand_shell_command(command, WORK_DIRECTORY, NO_CONFIG_DIRECTORY)
+
+                self.assertIn(["git", "push"], [call.argv for call in calls])
+
+    def test_an_equals_word_names_the_program_the_search_path_finds(self) -> None:
+        """zsh runs `=name` as the file the search path finds for the name, quotes and variables in it included
+        (checked in zsh 5.9, 2026-12-27)."""
+        with tempfile.TemporaryDirectory() as folder:
+            program = Path(folder) / "tool"
+            environment = {"PATH": folder}
+
+            program.write_bytes(b"#!/bin/sh\n")
+            program.chmod(PROGRAM_MODE)
+            for command in ["=tool x", '=t"o"ol x', "T=tool; =$T x"]:
+                with self.subTest(command=command):
+                    calls = expand_shell_command(command, folder, NO_CONFIG_DIRECTORY, environment)
+
+                    self.assertIn([str(program), "x"], [call.argv for call in calls])
+
+    def test_the_folder_before_is_the_one_a_cd_left(self) -> None:
+        """`~-` and `$OLDPWD` name the folder the last `cd` left, kept apart from the variables the line sets, while
+        the reading that knows it only when the line runs stays (review of the plan, 2026-12-27)."""
+        with tempfile.TemporaryDirectory() as folder:
+            for command in ["cd /tmp && cd ~- && git status", 'cd /tmp && cd "$OLDPWD" && git status']:
+                with self.subTest(command=command):
+                    calls = expand_shell_command(command, folder, NO_CONFIG_DIRECTORY)
+                    git_calls = [call for call in calls if call.argv[:1] == ["git"]]
+
+                    self.assertIn(folder, [call.cwd for call in git_calls])
+                    self.assertEqual(len(git_calls), 2)
+                    self.assertEqual({name for call in calls for name in call.line_variables}, {LAST_ARGUMENT_NAME})
 
 
 class GitSettingsFilesTest(unittest.TestCase):
