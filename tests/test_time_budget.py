@@ -77,6 +77,12 @@ WAITING_LIMIT_TESTS = {
     ("test_install.py", "ClaudeShellSnapshotTest.test_a_snapshot_that_runs_too_long_is_not_checked_and_is_ended"): (
         "a 0.5 s timeout against a 10 s limit"
     ),
+    ("test_install.py", "DeadlineTest.test_a_real_command_past_the_limit_counts_as_failed"): (
+        "a 0.5 s limit against a 10 s limit"
+    ),
+    ("test_install.py", "ReadCommandTest.test_a_process_left_past_the_limit_is_ended"): (
+        "a 1 s timeout against a 10 s limit"
+    ),
     (
         "test_outside_review_run.py",
         "MaskedOutputTest.test_a_program_holding_the_output_open_fails_the_run_after_the_wait",

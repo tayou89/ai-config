@@ -238,21 +238,32 @@ class StubCommands:
         self.excludes_file: str | None = None
         self.unignored: set = set()
         self.committed_settings: dict = {}
+        self.slow_commands: list[list[str]] = []
+        self.slow_timeouts: list[float | None] = []
+        self.failing_commands: dict[str, str] = {}
         self._codex_config = codex_config
         self._marketplaces = [{"name": plugin.split("@", 1)[1]} for plugin in plugins]
         self._plugins = [{"id": plugin, "scope": "user"} for plugin in plugins]
-        self._codex_plugins = "\n".join(f"{plugin}  installed, enabled  1.0" for plugin in codex_settings["plugins"])
+        self.codex_plugins: list[str] = list(codex_settings["plugins"])
 
     def run(self, arguments: Sequence[str], timeout: float | None = None) -> "subprocess.CompletedProcess[str]":
         command = list(arguments)
+        line = " ".join(command)
 
         self.calls.append(command)
-        if command[:4] == ["claude", "plugin", "marketplace", "list"]:
+        if command in self.slow_commands:
+            self.slow_timeouts.append(timeout)
+            raise make_slow_command_error(command, timeout)
+        elif line in self.failing_commands:
+            return subprocess.CompletedProcess(command, 2, stdout="", stderr=self.failing_commands[line])
+        elif command[:4] == ["claude", "plugin", "marketplace", "list"]:
             return self._answer(json.dumps(self._marketplaces))
         elif command[:3] == ["claude", "plugin", "list"]:
             return self._answer(json.dumps(self._plugins))
+        elif command[:4] == ["codex", "plugin", "list", install.MARKETPLACE_OPTION]:
+            return self._answer_codex_plugins(command[4])
         elif command[:3] == ["codex", "plugin", "list"]:
-            return self._answer(self._codex_plugins)
+            raise AssertionError("`codex plugin list` without --marketplace also asks Codex's remote marketplaces")
         elif command == [install.CLAUDE_COMMAND, install.VERSION_OPTION] and self.claude_version_error:
             raise self.claude_version_error
         elif command == [install.CLAUDE_COMMAND, install.VERSION_OPTION]:
@@ -307,6 +318,13 @@ class StubCommands:
     def _answer(self, stdout: str) -> "subprocess.CompletedProcess[str]":
         return subprocess.CompletedProcess([], 0, stdout=stdout, stderr="")
 
+    def _answer_codex_plugins(self, marketplace: str) -> subprocess.CompletedProcess[str]:
+        """As codex-cli 0.163.0 prints one marketplace's plugins, and a line in place of the table when it has none."""
+        plugins = [plugin for plugin in self.codex_plugins if plugin.split("@", 1)[1] == marketplace]
+        table = "\n".join(f"{plugin}  installed, enabled  1.0" for plugin in plugins)
+
+        return self._answer(table if plugins else f"No plugins found in marketplace `{marketplace}`.\n")
+
     def _answer_worktree_list(self, checkout: str) -> subprocess.CompletedProcess[str]:
         listing = "".join(f"worktree {path}\n\n" for path in [checkout, *self.worktrees])
 
@@ -338,6 +356,15 @@ class StubCommands:
 
 def find_any_command(command: str) -> str:
     return f"/usr/bin/{command}"
+
+
+def make_slow_command_error(command: list[str], timeout: float | None) -> Exception:
+    """A command that never answers: given a time limit it runs out of time, and given none it would wait for good,
+    which a test reads as a failure rather than hanging."""
+    if timeout is None:
+        return AssertionError(f"{command} was run with no time limit")
+    else:
+        return subprocess.TimeoutExpired(command, timeout)
 
 
 def list_check_sections(platform: Any, commands: StubCommands) -> dict[str, Any]:
@@ -1726,6 +1753,138 @@ class InstallerTest(unittest.TestCase):
 
                 self.assertEqual(any("support is turned off" in note for note in notes), warned)
 
+    def test_codex_plugins_are_read_from_their_own_marketplaces_only(self):
+        """Without --marketplace Codex also asks its remote marketplaces, which did not answer for over 300 seconds on
+        2026-12-27 and cut off the scheduled install's preview."""
+        codex_settings = json.loads(install.CODEX_SETTINGS_PATH.read_text(encoding="utf-8"))
+        marketplaces = install.list_plugin_marketplaces(codex_settings["plugins"])
+        installer = self._run_installer(apply=False)
+        reads = [call for call in self._commands.calls if call[:3] == ["codex", "plugin", "list"]]
+
+        self.assertEqual(
+            reads, [["codex", "plugin", "list", install.MARKETPLACE_OPTION, name] for name in marketplaces]
+        )
+        self.assertFalse(any(change.startswith("run codex plugin add") for change in installer._changes))
+
+    def test_a_marketplace_listing_no_plugins_plans_adding_them(self):
+        """A marketplace Codex has not added lists no plugins the same way and exits 0, also in a Codex folder that never
+        signed in (codex-cli 0.163.0, 2026-12-27)."""
+        self._commands.codex_plugins = []
+        installer = self._run_installer(apply=False)
+
+        self.assertIn("run codex plugin marketplace upgrade", installer._changes)
+        self.assertIn("run codex plugin add taste-skill@taste-skill", installer._changes)
+
+    def test_plugin_statuses_are_read_once_per_marketplace(self):
+        self._commands.codex_plugins = ["b@first"]
+        installer = self._run_installer(apply=False)
+        statuses = installer._read_codex_plugin_statuses(["c@second", "b@first", "a@first"])
+        reads = [
+            call[4]
+            for call in self._commands.calls
+            if call[:4] == ["codex", "plugin", "list", install.MARKETPLACE_OPTION]
+        ]
+
+        self.assertEqual(statuses, {"b@first": install.CODEX_INSTALLED_STATUS})
+        self.assertEqual(reads[-2:], ["first", "second"])
+
+    def test_plugin_statuses_tell_installed_from_not_installed(self):
+        listing = "PLUGIN  STATUS  VERSION  SOURCE\na@m  installed, enabled  1.0  x\nb@m  not installed  1.0  x\n"
+        options = install.Options(apply=False, prune=False, allow_dirty=True, first_merge="", leave_checkout=True)
+
+        def read(arguments: Sequence[str], timeout: float | None = None) -> subprocess.CompletedProcess[str]:
+            return subprocess.CompletedProcess(list(arguments), 0, stdout=listing, stderr="")
+
+        installer = install.Installer(self._platform, options, self._commands.run, find_any_command, read)
+
+        self.assertEqual(
+            installer._read_codex_plugin_statuses(["a@m", "b@m"]),
+            {"a@m": install.CODEX_INSTALLED_STATUS, "b@m": "not installed"},
+        )
+
+    def test_reads_of_other_tools_go_through_the_read_runner(self):
+        writes: list[list[str]] = []
+        options = install.Options(apply=False, prune=False, allow_dirty=True, first_merge="")
+
+        def run_writes(arguments: Sequence[str], timeout: float | None = None) -> subprocess.CompletedProcess[str]:
+            writes.append(list(arguments))
+            return self._commands.run(arguments, timeout)
+
+        installer = install.Installer(self._platform, options, run_writes, find_any_command, self._commands.run)
+
+        with redirect_stdout(io.StringIO()):
+            installer.install()
+        reads = [command for command in self._commands.calls if command not in writes]
+
+        self.assertIn([install.CLAUDE_COMMAND, install.VERSION_OPTION], reads)
+        self.assertIn([install.CODEX_TOOL, "plugin", "list", install.MARKETPLACE_OPTION, "taste-skill"], reads)
+        self.assertIn(["gh", "auth", "status"], reads)
+        self.assertFalse(
+            [command for command in writes if command[-1] == install.VERSION_OPTION or "list" in command[:3]]
+        )
+
+    def test_a_codex_plugin_list_that_fails_stops_the_install_naming_it(self):
+        """Guessing `not installed` from a failed read would run plugin commands on a Codex that cannot list them."""
+        command = f"codex plugin list {install.MARKETPLACE_OPTION} taste-skill"
+        self._commands.failing_commands = {command: "error: unexpected argument '--marketplace' found"}
+
+        with self.assertRaises(install.InstallError) as caught:
+            self._run_installer(apply=False)
+        self.assertEqual(caught.exception.exit_code, install.EXIT_COMMAND_FAILED)
+        self.assertIn(f"`{command}` failed: error: unexpected argument", str(caught.exception))
+
+    def test_a_plugin_list_that_does_not_answer_stops_the_install_naming_it(self):
+        commands = (
+            ["claude", "plugin", "marketplace", "list", "--json"],
+            ["claude", "plugin", "list", "--json"],
+            ["codex", "plugin", "list", install.MARKETPLACE_OPTION, "taste-skill"],
+        )
+
+        for command in commands:
+            with self.subTest(command=command):
+                self._commands.slow_commands = [command]
+                with self.assertRaises(install.InstallError) as caught:
+                    self._run_installer(apply=False)
+                self.assertEqual(caught.exception.exit_code, install.EXIT_COMMAND_FAILED)
+                self.assertIn(f"`{' '.join(command)}` failed: it took longer than 30 seconds", str(caught.exception))
+
+    def test_a_github_sign_in_check_that_does_not_answer_is_named_unknown(self):
+        self._commands.slow_commands = [["gh", "auth", "status"]]
+        notes = self._run_installer(apply=False)._notes
+
+        self.assertIn(
+            "Whether GitHub CLI is signed in is unknown: `gh auth status` did not answer within 30 seconds.",
+            notes,
+        )
+        self.assertFalse(any("is not signed in" in note for note in notes))
+
+    def test_a_claude_version_read_that_does_not_answer_is_a_note(self):
+        self._commands.slow_commands = [[install.CLAUDE_COMMAND, install.VERSION_OPTION]]
+        installer = self._run_installer(apply=False)
+
+        self.assertTrue(any("version could not be read" in note for note in installer._notes))
+        self.assertEqual(set(self._commands.slow_timeouts), {install.TOOL_VERSION_SECONDS})
+
+    def test_hook_coverage_shows_a_version_read_that_does_not_answer_as_unknown(self):
+        self._commands.slow_commands = [[install.CODEX_TOOL, install.VERSION_OPTION]]
+        options = install.Options(apply=False, prune=False, allow_dirty=True, first_merge="", check=True)
+        installer = install.Installer(self._platform, options, self._commands.run, find_any_command)
+        summaries = " ".join(summary for summary, _ in installer.list_hook_coverage())
+
+        self.assertIn(install.UNKNOWN_VERSION, summaries)
+        self.assertEqual(set(self._commands.slow_timeouts), {install.TOOL_VERSION_SECONDS})
+
+    def test_each_version_is_read_once_per_run(self):
+        """--check reads Claude's and Codex's versions twice and has 12 seconds in all after a catch-up."""
+        options = install.Options(apply=False, prune=False, allow_dirty=True, first_merge="", check=True)
+        installer = install.Installer(self._platform, options, self._commands.run, find_any_command)
+
+        installer.list_hook_coverage()
+        installer.list_instruction_file_notes()
+        installer.list_hook_coverage()
+        self.assertEqual(self._commands.calls.count([install.CODEX_TOOL, install.VERSION_OPTION]), 1)
+        self.assertEqual(self._commands.calls.count([install.CLAUDE_COMMAND, install.VERSION_OPTION]), 1)
+
     def test_failed_version_lookup_is_a_note(self):
         self._commands.claude_version_error = OSError("no claude")
         installer = self._run_installer(apply=False)
@@ -2915,6 +3074,16 @@ class CodexHooksInstallTest(unittest.TestCase):
         self.assertIn("Codex's version could not be read", lines[0])
         self.assertIn("is slow to start", lines[1])
         self.assertEqual(self._commands.shell_timeout, install.LOGIN_SHELL_TIMEOUT_SECONDS)
+
+    def test_check_lists_a_codex_version_read_that_does_not_answer_as_unread(self) -> None:
+        self._run()
+        self._trust_our_lines()
+        self._commands.slow_commands = [[install.CODEX_TOOL, install.VERSION_OPTION]]
+        lines = self._check()[install.CODEX_HOOKS_SECTION]
+
+        self.assertEqual(len(lines), 1, lines)
+        self.assertIn("Codex's version could not be read", lines[0])
+        self.assertEqual(set(self._commands.slow_timeouts), {install.TOOL_VERSION_SECONDS})
 
     def test_linux_takes_our_lines_out(self) -> None:
         self._run()
@@ -4789,6 +4958,16 @@ class UnattendedInstallTest(unittest.TestCase):
         self.assertIn("ran out of time", result.text)
         self.assertEqual(len(self._steps), 4)
 
+    def test_a_preview_stopped_by_a_read_past_its_limit_names_it_and_leaves_no_writer_mark(self):
+        failure = "`codex plugin list --marketplace taste-skill` failed: it took longer than 30 seconds"
+        self._answers = [self._passed(), install.StepResult(install.EXIT_COMMAND_FAILED, False, f"{failure}\n")]
+        result = self._run()
+
+        self.assertEqual(result.outcome, install.Outcome.NEEDS_PERSON)
+        self.assertFalse(result.writers_unknown)
+        self.assertIn(failure, result.text)
+        self.assertTrue(self._record.exists())
+
     def test_a_put_back_cut_off_says_so(self):
         self._answers = [
             self._passed(),
@@ -4940,6 +5119,79 @@ class DeadlineTest(unittest.TestCase):
 
         self.assertEqual(deadline.run(["git", "fetch"]).returncode, install.TIMED_OUT_EXIT)
         self.assertEqual(started, [])
+
+    def test_a_real_command_past_the_limit_counts_as_failed(self):
+        started = time.monotonic()
+        result = install.Deadline(install.run_command, 0.5).run([sys.executable, "-c", "import time; time.sleep(30)"])
+
+        self.assertEqual(result.returncode, install.TIMED_OUT_EXIT)
+        self.assertLess(time.monotonic() - started, 10)
+
+
+@unittest.skipIf(sys.platform == "win32", "process groups are ended with killpg, which Windows lacks")
+class ReadCommandTest(unittest.TestCase):
+    """A read of another tool's state runs apart from the install's locks and run mark, and a process it leaves past
+    its limit is ended with it, so the install step's process group is empty when the step ends (review, 2026-12-27)."""
+
+    LEAVING_SCRIPT = (
+        '"$1" -c \'import time; time.sleep(30)\' &\necho $! > "$2"\n"$1" -c \'import time; time.sleep(30)\'\n'
+    )
+    STEP_CODE = (
+        "import subprocess, sys\n"
+        "sys.path.insert(0, sys.argv[1])\n"
+        "import install\n"
+        "try:\n"
+        "    install.run_read_command(['/bin/sh', '-c', sys.argv[2], 'sh', sys.executable, sys.argv[3]], 1.0)\n"
+        "except subprocess.TimeoutExpired:\n"
+        "    sys.exit(install.EXIT_COMMAND_FAILED)\n"
+    )
+
+    def test_a_process_left_past_the_limit_is_ended(self):
+        with tempfile.TemporaryDirectory() as directory:
+            record = Path(directory) / "pid"
+            started = time.monotonic()
+
+            with self.assertRaises(subprocess.TimeoutExpired):
+                install.run_read_command(["/bin/sh", "-c", self.LEAVING_SCRIPT, "sh", sys.executable, str(record)], 1.0)
+            left = int(record.read_text(encoding="utf-8"))
+        self.assertLess(time.monotonic() - started, 10)
+        self.assertFalse(is_running(left))
+
+    def test_a_step_whose_read_ran_out_of_time_is_not_cut_off(self):
+        """Run as run_command runs it, the read's grandchild stayed in the step's group, so the step read as cut off."""
+        with tempfile.TemporaryDirectory() as directory:
+            record = Path(directory) / "pid"
+            arguments = [str(INSTALL_SCRIPT.parent), self.LEAVING_SCRIPT, str(record)]
+            step = install.run_step([sys.executable, "-c", self.STEP_CODE, *arguments], 20, None)
+            left = int(record.read_text(encoding="utf-8"))
+        self.assertEqual((step.exit_code, step.cut_off, step.group_empty), (install.EXIT_COMMAND_FAILED, False, True))
+        self.assertFalse(is_running(left))
+
+    def test_a_read_gets_no_lock_or_run_mark_and_keeps_its_errors(self):
+        with tempfile.TemporaryDirectory() as directory, (Path(directory) / "lock").open("a", encoding="utf-8") as held:
+            descriptor = held.fileno()
+            names = " ".join(f"${{{name}:-none}}" for name in sorted(install.ISOLATED_LEFT_OUT_VARIABLES))
+            marks = dict.fromkeys(install.ISOLATED_LEFT_OUT_VARIABLES, str(descriptor))
+            script = (
+                f"echo {names}\n{{ : >&{descriptor}; }} 2>/dev/null && echo open || echo closed\necho why >&2\nexit 3\n"
+            )
+
+            os.set_inheritable(descriptor, True)
+            with mock.patch.dict(os.environ, marks):
+                result = install.run_read_command(["/bin/sh", "-c", script], 5.0)
+        self.assertEqual(result.stdout.split(), ["none"] * len(marks) + ["closed"])
+        self.assertEqual((result.stderr, result.returncode), ("why\n", 3))
+
+    def test_every_install_gives_reads_this_runner(self):
+        tree = ast.parse(INSTALL_SCRIPT.read_text(encoding="utf-8"))
+        calls = [
+            node
+            for node in ast.walk(tree)
+            if isinstance(node, ast.Call) and isinstance(node.func, ast.Name) and node.func.id == "Installer"
+        ]
+        runners = [ast.unparse(call.args[-1]) if len(call.args) == 5 else None for call in calls]
+
+        self.assertEqual(runners, ["run_read_command"] * 3)
 
 
 @unittest.skipIf(sys.platform == "win32", "the install lock uses fcntl, which Windows lacks")
