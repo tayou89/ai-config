@@ -52,6 +52,26 @@ workflow:
 A team workflow follows rules of its own that this tool cannot read, so it
 removes none of its worktrees.
 
+A worktree with no branch checked out (a detached HEAD) has no branch to
+delete and no pull request to find, so ancestry alone proves it: it is
+removed only when every commit it holds or held is already in the base the
+workflow reads (origin's base in a pull-request repository, the local base
+otherwise): its checked-out commit, both commits of each line of its HEAD
+log (read from the file, which must exist and read whole), its ORIG_HEAD,
+and what its own refs name (refs/worktree/, refs/bisect/, refs/rewritten/),
+all of which go with the folder. Git must be in the middle of no rebase,
+merge, bisect, cherry-pick, or revert there, and no session may own it that
+may still run (claude-owner.json, read through folder_owner.py), other than
+the calling one; a folder nobody claimed yet waits an hour after its HEAD
+last moved, since a tool or a session before its first write leaves no
+owner. A squash-merged commit, which the base's history lacks, keeps it,
+and so does --abandoned, since no branch would keep its commits (master's
+decision, 2026-12-27, before the user confirmed it, on the user's answer of
+2026-12-06 that harmless, reversible cleanup is not asked). Its restore
+list line names the command that makes the folder again at that commit.
+A locked worktree (git worktree lock), with or without a branch, is kept
+before anything changes.
+
 Ignored files under the worktree's top claude-plans/ folder, where code-plan
 keeps plans and a session in a worktree sometimes writes them, are copied to
 the same place in the original checkout before the removal, so a plan
@@ -133,6 +153,7 @@ import shlex
 import shutil
 import stat
 import sys
+import time
 from collections.abc import Sequence
 from dataclasses import dataclass
 from enum import Enum, auto
@@ -140,6 +161,16 @@ from pathlib import Path
 from typing import Any, BinaryIO
 
 from cache_folders import CACHE_TAG_FILE, is_cache_tag
+from folder_owner import (
+    LinkedWorktree,
+    OwnerFileError,
+    OwnerState,
+    SessionIdentity,
+    find_linked_worktree,
+    read_current_identity,
+    read_owner,
+    read_owner_state,
+)
 from integration_commands import (
     BRANCH_REF_PREFIX,
     ENCODING,
@@ -233,6 +264,43 @@ REMOTE_DELETION_NOTE = (
     "Left {branch} on {remote}, since deleting a remote branch is asked about first; to delete it, run: {command}"
 )
 REMOTE_RESTORE_NOTE = "The line below brings {branch} back on {remote} if the session deletes it there with: {command}"
+DETACHED_ABANDONED_PROBLEM = "the worktree has no branch checked out, so --abandoned, which keeps a task's branches, would keep none of its commits; check out a branch there first (git switch -c <name>)"
+DETACHED_OUTSIDE_PROBLEM = "the worktree has no branch checked out, and {count} commit(s) it holds or once held, such as {commit}, are not in {base}; without a branch the folder goes only once every commit it held is there, and a squash merge does not count. Keep a commit worth keeping with git branch <name> <commit> and bring it into {base}, or leave the folder"
+DETACHED_NO_REFLOG_PROBLEM = "the worktree has no branch checked out and no record of the commits its HEAD held, so nothing shows they are all in {base}"
+DETACHED_RECENT_PROBLEM = "the worktree has no branch checked out, no session is recorded as its owner, and its HEAD last moved less than an hour ago, so a session or tool may have just made it"
+LOCKED_PROBLEM = (
+    "the worktree is locked (git worktree lock), so its owner asked Git to keep it; unlock it first if it may go"
+)
+DETACHED_OPERATION_PROBLEM = "Git is in the middle of a rebase, merge, bisect, cherry-pick, or revert there ({entries}), whose state would go with the folder"
+DETACHED_OWNER_PROBLEM = "the session {owner} owns it and may still work there"
+DETACHED_RESTORE_NOTE = "Worktree cleanup is about to remove {worktree}, which had no branch checked out; every commit it held is in {base}. To bring the folder back, run: {command}"
+DETACHED_REMOVED_NOTE = "Deleted no branch: the worktree had none checked out, and every commit it held is in {base}."
+_OPERATION_ENTRIES = (
+    "rebase-merge",
+    "rebase-apply",
+    "MERGE_HEAD",
+    "CHERRY_PICK_HEAD",
+    "REVERT_HEAD",
+    "sequencer",
+    "BISECT_START",
+)
+_WORKTREE_REFS_ARGUMENTS = (
+    "for-each-ref",
+    "--format=%(objectname)",
+    "refs/worktree/",
+    "refs/bisect/",
+    "refs/rewritten/",
+)
+_HEAD_REFLOG_PATH = Path("logs") / "HEAD"
+_HEAD_LOG_NAME = "the worktree's HEAD log"
+_ORIG_HEAD_FILE = "ORIG_HEAD"
+_LOCKED_FILE = "locked"
+_REFLOG_LINE = re.compile(
+    rb"([0-9a-f]{40}|[0-9a-f]{64}) ([0-9a-f]{40}|[0-9a-f]{64}) [^\0\r\n\t<>]*<[^\0\r\n\t<>]*> (\d+) [+-]\d{4}(?:\t[^\0\r\n]*)?"
+)
+_COMMIT_LINE = re.compile(rb"([0-9a-f]{40}|[0-9a-f]{64})\s*")
+_ZERO_COMMIT = re.compile(r"0+")
+_UNOWNED_QUIET_SECONDS = 3600
 
 
 class _PlanPlace(Enum):
@@ -255,6 +323,14 @@ class Integration:
 NO_INTEGRATION = Integration([])
 
 
+@dataclass(frozen=True)
+class _HeadMove:
+    """One line of a worktree's HEAD log: the commits HEAD moved from and to, and when (seconds since the epoch)."""
+
+    commits: list[str]
+    moved_at: int
+
+
 def main(arguments: Sequence[str]) -> int:
     options = parse_options(arguments)
 
@@ -267,7 +343,8 @@ def main(arguments: Sequence[str]) -> int:
         tip = git(worktree, "rev-parse", "HEAD")
         # The file check runs last, so its comparison of copies with the original checkout sits just before removal.
         problems = [
-            *list_branch_problems(branch, policy.base),
+            *list_branch_problems(worktree, branch, policy.base, options.abandoned),
+            *list_lock_problems(worktree),
             *list_process_problems(worktree),
             *list_orca_problems(worktree),
         ]
@@ -344,14 +421,26 @@ def read_cleanup_policy(original: Path) -> WorkflowPolicy:
         return policy
 
 
-def list_branch_problems(branch: str, base: str) -> list[str]:
-    """The base branch is never removed, even when its last commit is its own ancestor (review, 2026-12-05)."""
+def list_branch_problems(worktree: Path, branch: str, base: str, abandoned: bool) -> list[str]:
+    """The base branch is never removed, even when its last commit is its own ancestor (review, 2026-12-05). A worktree
+    without a branch is judged further here, since nothing else marks it as in use: a rebase or bisect shows as one."""
     if branch == base:
         return [f"the worktree has the base branch {base} checked out, which this tool never removes"]
     elif branch:
         return []
+    elif abandoned:
+        return [DETACHED_ABANDONED_PROBLEM]
     else:
-        return ["the worktree has no branch checked out, so nothing shows where its commits are kept"]
+        return _list_detached_use_problems(worktree)
+
+
+def list_lock_problems(worktree: Path) -> list[str]:
+    """Git refuses to remove a locked worktree only after the restore list and plan copies are written, so the lock is
+    a reason to keep, found before anything changes (review, 2026-12-27)."""
+    if _has_git_entry(_read_linked(worktree).git_directory / _LOCKED_FILE):
+        return [LOCKED_PROBLEM]
+    else:
+        return []
 
 
 def list_file_problems(worktree: Path, original: Path, patterns: Sequence[str]) -> list[str]:
@@ -418,6 +507,8 @@ def read_integration(
 
     if stale:
         return Integration(stale)
+    elif not branch:
+        return Integration(_list_detached_commit_problems(worktree, original, policy, tip))
     elif is_ancestor_checked(original, tip, _read_integrated_ref(policy)):
         return NO_INTEGRATION
     elif policy.mode == WorkflowMode.PULL_REQUEST:
@@ -519,6 +610,78 @@ def _read_integrated_ref(policy: WorkflowPolicy) -> str:
         return BRANCH_REF_PREFIX + policy.base
 
 
+def _list_detached_commit_problems(worktree: Path, original: Path, policy: WorkflowPolicy, tip: str) -> list[str]:
+    """Ancestry is the only proof without a branch: no branch names a pull request, and a commit the HEAD moved away
+    from, which only that HEAD's log or ORIG_HEAD still names, or one only a ref of this worktree's own names
+    (refs/worktree/, refs/bisect/, refs/rewritten/), would go with the folder (master's decision, 2026-12-27)."""
+    linked = _read_linked(worktree)
+    moves = _read_head_moves(linked.git_directory)
+
+    if any(move.commits for move in moves):
+        held = _list_held_commits(worktree, linked.git_directory, moves, tip)
+        outside = git(original, "rev-list", *held, "--not", _read_integrated_ref(policy)).split()
+
+        return _describe_outside_commits(outside, policy)
+    else:
+        return [DETACHED_NO_REFLOG_PROBLEM.format(base=_label_base(policy))]
+
+
+def _list_held_commits(worktree: Path, git_directory: Path, moves: Sequence[_HeadMove], tip: str) -> list[str]:
+    logged = [commit for move in moves for commit in move.commits]
+    own_refs = git(worktree, *_WORKTREE_REFS_ARGUMENTS).split()
+
+    return list(dict.fromkeys([tip, *logged, *_read_orig_head(git_directory), *own_refs]))
+
+
+def _describe_outside_commits(outside: Sequence[str], policy: WorkflowPolicy) -> list[str]:
+    if outside:
+        return [DETACHED_OUTSIDE_PROBLEM.format(count=len(outside), commit=outside[0][:12], base=_label_base(policy))]
+    else:
+        return []
+
+
+def _read_head_moves(git_directory: Path) -> list[_HeadMove]:
+    """The worktree's HEAD log read as Git writes it, both commits of each line, empty when there is none. Git's own
+    reader may take an unreadable log or a damaged line as no entries, and its %H leaves out the commit HEAD moved from
+    (review, 2026-12-27), so the file is read here and a line in another shape stops the tool."""
+    path = git_directory / _HEAD_REFLOG_PATH
+    text = _read_record(path, _HEAD_LOG_NAME)
+    lines = text.removesuffix(LINE_END).split(LINE_END) if text else []
+
+    return [_parse_head_move(line, path) for line in lines]
+
+
+def _parse_head_move(line: bytes, path: Path) -> _HeadMove:
+    match = _REFLOG_LINE.fullmatch(line)
+
+    if match is None:
+        raise CommandError(f"{_HEAD_LOG_NAME} {path} holds a line this tool cannot read, so nothing was removed")
+    else:
+        commits = [commit.decode(ENCODING) for commit in (match[1], match[2])]
+
+        return _HeadMove([commit for commit in commits if not _ZERO_COMMIT.fullmatch(commit)], int(match[3]))
+
+
+def _read_orig_head(git_directory: Path) -> list[str]:
+    path = git_directory / _ORIG_HEAD_FILE
+    text = _read_record(path, _ORIG_HEAD_FILE)
+    match = _COMMIT_LINE.fullmatch(text)
+
+    if not text:
+        return []
+    elif match is None:
+        raise CommandError(f"{_ORIG_HEAD_FILE} {path} does not hold a commit, so nothing was removed")
+    else:
+        return [match[1].decode(ENCODING)]
+
+
+def _label_base(policy: WorkflowPolicy) -> str:
+    if policy.mode == WorkflowMode.PULL_REQUEST:
+        return f"{REMOTE}/{policy.base}"
+    else:
+        return policy.base
+
+
 def _read_remote_tip(original: Path, ref: str) -> str:
     """The commit origin has at `ref`, or "" when origin has no such ref; raises CommandError when origin cannot be
     read."""
@@ -540,7 +703,7 @@ def remove(
         _copy_plans(worktree, original)
         _remove_worktree(worktree, original)
         print(f"Kept the branch {branch} at {tip[:12]}, since the task was abandoned.")
-    else:
+    elif branch:
         remote_problem = _find_remote_branch_problem(original, policy, branch, tip)
         lines = _list_restore_lines(worktree, original, branch, tip, pull_number, remote_problem)
         restore = write_restore_list(original, lines)
@@ -551,6 +714,21 @@ def remove(
         delete_local_branch(original, branch, tip)
         print(f"Deleted the local branch {branch}, whose last commit {tip[:12]} is integrated.")
         _offer_remote_branch_deletion(original, branch, tip, remote_problem)
+    else:
+        _remove_detached_worktree(worktree, original, policy, tip)
+
+
+def _remove_detached_worktree(worktree: Path, original: Path, policy: WorkflowPolicy, tip: str) -> None:
+    """Only the folder goes: its commits are in the base, and the restore list names the command that makes it again."""
+    base = _label_base(policy)
+    command = shlex.join(["git", "-C", str(original), "worktree", "add", "--detach", str(worktree), tip])
+    note = DETACHED_RESTORE_NOTE.format(worktree=worktree, base=base, command=command)
+    restore = write_restore_list(original, [_RESTORE_COMMENT + note])
+
+    print(f"Restore list: {restore}")
+    _copy_plans(worktree, original)
+    _remove_worktree(worktree, original)
+    print(DETACHED_REMOVED_NOTE.format(base=base))
 
 
 def _copy_plans(worktree: Path, original: Path) -> None:
@@ -729,6 +907,64 @@ def _format_remote_deletion(original: Path, branch: str, tip: str) -> str:
     ref = BRANCH_REF_PREFIX + branch
 
     return shlex.join(["git", "-C", str(original), "push", f"--force-with-lease={ref}:{tip}", REMOTE, f":{ref}"])
+
+
+def _list_detached_use_problems(worktree: Path) -> list[str]:
+    linked = _read_linked(worktree)
+
+    return [*_list_operation_problems(linked.git_directory), *_list_owner_problems(linked)]
+
+
+def _read_linked(worktree: Path) -> LinkedWorktree:
+    """The worktree's own Git folder; the original checkout was refused before, so a worktree is always found."""
+    linked = find_linked_worktree(worktree)
+
+    if linked is None:
+        raise CommandError(f"{worktree} is not a linked worktree, so nothing was removed")
+    else:
+        return linked
+
+
+def _list_operation_problems(git_directory: Path) -> list[str]:
+    found = [name for name in _OPERATION_ENTRIES if _has_git_entry(git_directory / name)]
+
+    if found:
+        return [DETACHED_OPERATION_PROBLEM.format(entries=", ".join(found))]
+    else:
+        return []
+
+
+def _list_owner_problems(linked: LinkedWorktree) -> list[str]:
+    """The owner keeps the folder while it may still run, as the worktree guard keeps an open session's folder; the
+    calling session may remove its own. A folder nobody claimed yet, as a tool or a session before its first write
+    leaves it, waits an hour after its HEAD last moved, as branch_sweep.py waits an hour on a branch without commits of
+    its own. A record that cannot be read is a failed lookup (exit 4), as elsewhere in this tool."""
+    try:
+        owner = read_owner(linked)
+
+        if owner is None:
+            return _list_recent_move_problems(linked.git_directory)
+        elif _is_calling_session(owner.owner) or read_owner_state(owner) == OwnerState.GONE:
+            return []
+        else:
+            return [DETACHED_OWNER_PROBLEM.format(owner=owner.describe())]
+    except OwnerFileError as error:
+        raise CommandError(f"could not read who owns {linked.root} ({error}), so nothing was removed") from error
+
+
+def _list_recent_move_problems(git_directory: Path) -> list[str]:
+    moves = _read_head_moves(git_directory)
+
+    if moves and time.time() - max(move.moved_at for move in moves) < _UNOWNED_QUIET_SECONDS:
+        return [DETACHED_RECENT_PROBLEM]
+    else:
+        return []
+
+
+def _is_calling_session(owner: SessionIdentity) -> bool:
+    identity = read_current_identity()
+
+    return identity is not None and owner.is_same(identity)
 
 
 def _check_plan_source(descriptor: int, worktree: Path, name: str) -> None:
@@ -993,6 +1229,14 @@ def _list_plan_folders(original: Path, name: str) -> list[Path]:
     return [original / parent for parent in reversed(list(Path(name).parents)[:-1])]
 
 
+def _has_git_entry(path: Path) -> bool:
+    """An entry in a worktree's Git folder that cannot be checked is a failed lookup (exit 4), not an absent one."""
+    try:
+        return _has_path_entry(path)
+    except OSError as error:
+        raise CommandError(f"could not check {path} ({error.strerror}), so nothing was removed") from error
+
+
 def _has_path_entry(path: Path) -> bool:
     """Only a missing entry means the place is free; os.path.lexists would also read a folder it may not search, or a
     failing disk, as nothing there."""
@@ -1027,7 +1271,7 @@ def _list_disposable_files(worktree: Path, ignored: Sequence[bytes]) -> set[byte
 
 def _read_fingerprints(record: Path) -> dict[bytes, set[str]]:
     """Listed hashes by path; a line in another shape, such as one sha256sum escapes, vouches for nothing."""
-    lines = _read_record(record).split(LINE_END)
+    lines = _read_record(record, RECORD_NAME).split(LINE_END)
     fingerprints: dict[bytes, set[str]] = {}
 
     for match in filter(None, map(DISPOSABLE_RECORD_LINE.fullmatch, lines)):
@@ -1035,24 +1279,24 @@ def _read_fingerprints(record: Path) -> dict[bytes, set[str]]:
     return fingerprints
 
 
-def _read_record(record: Path) -> bytes:
+def _read_record(record: Path, name: str) -> bytes:
     """Opened without following a link and without waiting on a pipe, and read only as an ordinary file with one
-    name, so a record shared with another Git folder vouches for nothing here."""
+    name, so a record shared with another Git folder vouches for nothing here; a missing record reads as empty."""
     try:
         with open(record, "rb", opener=_open_record) as opened:
-            _check_single_name_file(opened.fileno(), record)
+            _check_single_name_file(opened.fileno(), record, name)
             return opened.read()
     except FileNotFoundError:
         return b""
     except OSError as error:
-        raise CommandError(f"could not read {RECORD_NAME} {record}: {error}") from error
+        raise CommandError(f"could not read {name} {record}: {error}") from error
 
 
-def _check_single_name_file(descriptor: int, record: Path) -> None:
+def _check_single_name_file(descriptor: int, record: Path, name: str) -> None:
     details = os.fstat(descriptor)
 
     if not stat.S_ISREG(details.st_mode) or details.st_nlink != 1:
-        raise CommandError(f"{RECORD_NAME} {record} is not an ordinary file with one name")
+        raise CommandError(f"{name} {record} is not an ordinary file with one name")
 
 
 def _open_record(path: str, flags: int) -> int:

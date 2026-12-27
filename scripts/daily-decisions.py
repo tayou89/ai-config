@@ -2,7 +2,7 @@
 """Find the decisions recorded in the notes folders and not yet reported, for the morning decision report.
 
 Each morning a scheduled run on the main computer writes one note of the decisions every project recorded since the
-last report and sends each project master its section (decisions-and-collaboration "Handling decision status",
+last report and sends each project master its section (report-writing "Notes folders",
 decision 2026-12-07); the run follows daily-decisions-brief.md beside this file. This tool decides which recorded items
 are new, so the run neither repeats nor drops one; the run judges which of them are decisions and writes the note.
 
