@@ -409,6 +409,21 @@ class PhoneNumbersTest(unittest.TestCase):
         self.assertEqual(mask_line(f'  "{STORE_PHONE}"\n'), f'  "{PHONE_MASK}"\n')
         self.assertEqual(mask_line(f'  {{"tel": "{STORE_PHONE}"}}\n'), f'  {{"tel": "{PHONE_MASK}"}}\n')
 
+    def test_a_type_key_holding_no_text_names_no_kind(self) -> None:
+        """A tool's JSON result may hold "type" as an object or a list, which once stopped the re-masking of old
+        records with an unhashable-type error (first re-mask run after the merge, 2026-12-28)."""
+        for kind in ({"name": "store"}, ["image"], 3, None):
+            record = {"type": kind, "source": {"tel": STORE_PHONE}}
+            lines = [json.dumps(record), "[" * 70 + json.dumps(record) + "]" * 70]
+
+            for line in lines:
+                with self.subTest(kind=kind, depth=len(line) - len(json.dumps(record))):
+                    masked = mask_phone_line(line)
+
+                    self.assertEqual(masked.numbers, 1)
+                    self.assertNotIn(STORE_PHONE, masked.text)
+                    self.assertIsInstance(json.loads(masked.text), (list, dict))
+
     def test_a_json_line_nested_too_deep_stays_valid_and_leaves_no_number(self) -> None:
         """Past the shared masking's depth a value is checked by the same rules without recursion: a number under a
         phone field's name at the limit or past it, stored without its zero, or in a line too deep for the reader."""

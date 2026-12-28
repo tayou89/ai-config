@@ -391,7 +391,7 @@ def _mask_deep_value(value: Any, field: _Field) -> _Masked:
                 pending.extend(
                     (child, _read_child_field(str(name), item_field))
                     for name, child in item.items()
-                    if not _is_encoded(item.get(_TYPE_KEY), str(name), child)
+                    if not _is_encoded(_read_kind(item), str(name), child)
                 )
         elif _is_stored_number(item_field, item):
             return _Masked(DEEP_MASK, 1)
@@ -423,7 +423,7 @@ def _split_json_text(value: str) -> _JsonText:
 
 
 def _mask_object(value: dict[str, Any], field: _Field, depth: int) -> _Masked:
-    kind = value.get(_TYPE_KEY)
+    kind = _read_kind(value)
     keys = [mask_phone_text(str(name)) for name in value]
     names = _make_unique_names([key.text for key in keys], [not key.numbers for key in keys])
     entries = [
@@ -462,7 +462,15 @@ def _make_unique_names(names: list[str], kept: list[bool]) -> list[str]:
     return unique
 
 
-def _is_encoded(kind: Any, name: str, item: Any) -> bool:
+def _read_kind(value: dict[str, Any]) -> str | None:
+    """A record's kind is its "type" text; a "type" key holding any other value, such as an object in a tool's JSON
+    result, names no kind."""
+    kind = value.get(_TYPE_KEY)
+
+    return kind if isinstance(kind, str) else None
+
+
+def _is_encoded(kind: str | None, name: str, item: Any) -> bool:
     if (kind, name) in _ENCODED_SOURCES:
         return isinstance(item, dict) and item.get(_TYPE_KEY) == _BASE64_TYPE
     else:
