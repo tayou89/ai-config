@@ -291,6 +291,131 @@ class WorktreeGuardHookTest(unittest.TestCase):
             with self.subTest(command=command):
                 self.assertEqual(self.bash(command, cwd), expected)
 
+    def test_words_a_file_command_gets_from_xargs_are_judged_as_hidden_writes(self) -> None:
+        """A file command `xargs` gives words the line does not show, and a `find` that removes what it finds, may
+        change any file under the folder they work in, so they are refused where that is the original checkout, while
+        reading programs, other folders, and folders Git ignores still pass, as do words put where `{}` stands. Words
+        from xargs that name the checkout from a call running elsewhere stay open, as `rm "$x"` there does (follow-up of
+        2026-12-17: `echo README.md | xargs rm` and `find . -delete` passed there; review of the plan, 2026-12-28)."""
+        original = self.original
+        outside = self.world.root
+        cases = [
+            ("echo README.md | xargs rm", original, DENY),
+            ("echo README.md | xargs touch", original, DENY),
+            ("echo README.md | xargs -n1 cp /tmp/x", original, DENY),
+            ("echo README.md | xargs tee", original, DENY),
+            ("echo README.md | xargs mkdir", original, DENY),
+            ("echo README.md | xargs ln -s /tmp/x", original, DENY),
+            ("echo README.md | xargs perl -pi -e 's/a/b/'", original, DENY),
+            ("git ls-files | xargs sed -i '' s/a/b/", original, DENY),
+            ("echo a | xargs -0 rm", original, DENY),
+            ("echo x | xargs rm --", original, DENY),
+            ("echo a | xargs sudo rm", original, DENY),
+            ("echo reset --hard | xargs git", original, DENY),
+            ("git ls-files | xargs git log", original, DENY),
+            ("cd -; echo README.md | xargs rm", original, DENY),
+            ("xargs rm < list.txt", original, DENY),
+            ("find . -name x -delete", original, DENY),
+            ("find -L . -type f -delete", original, DENY),
+            ("find -f sub -delete", original, DENY),
+            ("find -follow . -delete", original, DENY),
+            ("find '~' -delete", original, DENY),
+            ("gfind . -delete", original, DENY),
+            ("bfs . -delete", original, DENY),
+            (f"find {original} -name x -delete", outside, DENY),
+            (f"find -Lx {original} -delete", outside, DENY),
+            (f"find -f{original} -delete", outside, DENY),
+            (f"find -- {original} -delete", outside, DENY),
+            (f"find -O3 {original} -delete", outside, DENY),
+            (f"find -D stat {original} -delete", outside, DENY),
+            (f"find {original} -exec rm {{}} +", outside, DENY),
+            (f"find {original} -execdir rm {{}} +", outside, DENY),
+            (f"find {original} -exec sh -c 'rm \"$1\"' _ {{}} \\;", outside, DENY),
+            (f"find {self.world.root}/link -delete", outside, DENY),
+            (f"cd {original} && echo README.md | xargs rm", outside, DENY),
+            ("echo a | xargs echo", original, PASS),
+            ("ls | xargs cat", original, PASS),
+            ("git ls-files | xargs grep -n foo", original, PASS),
+            ("git ls-files | xargs git log --", original, PASS),
+            ("git ls-files | xargs sed -n 1p --", original, PASS),
+            ("ls | xargs -I{} cp {} /tmp/backup/", original, PASS),
+            ("echo x | xargs -n1 sh -c 'cp \"$1\" /tmp/b' _", original, PASS),
+            ("find . -name '*.py' -exec sed -n 1p {} +", original, PASS),
+            ("find . -name '*.md' -exec cp {} /tmp/backup/ \\;", original, PASS),
+            ("find . -name '*.py' | xargs wc -l", original, PASS),
+            ("find . -name x", original, PASS),
+            ("find claude-plans -name x -delete", original, PASS),
+            ("cd claude-plans && echo x | xargs rm", original, PASS),
+            ("echo x | xargs rm", outside, PASS),
+            (f"find {outside}/elsewhere -delete", original, PASS),
+        ]
+
+        (original / "sub").mkdir()
+        (self.world.root / "link").symlink_to(original / "sub")
+        for command, cwd, expected in cases:
+            with self.subTest(command=command):
+                self.assertEqual(self.bash(command, cwd), expected)
+
+    def test_options_folders_and_links_that_move_hidden_writes_are_followed(self) -> None:
+        """Words an option before `--` may take, a second word, an `xargs` grouping option or an outer `xargs`, a
+        `watch` that joins its words, folders `bfs` reads among its expression, `-execdir` folders, Git run on found
+        folders, a `cd` inside `-exec`, and a link in the checkout leading out of it keep hidden writes judged where they
+        land, while a found name written under another folder still passes (review of the code, 2026-12-28)."""
+        original = self.original
+        outside = self.world.root
+        cases = [
+            ("echo --output=README.md | xargs git log -S --", original, DENY),
+            ("echo x | xargs git grep -e --", original, DENY),
+            ("echo x | xargs perl -I --", original, DENY),
+            ("echo x | xargs ssh -l --", original, DENY),
+            ("echo x | xargs sed -i '' --", original, DENY),
+            ("echo x | xargs perl -pi --", original, DENY),
+            ("echo x | xargs sed -n --", original, DENY),
+            ("echo README.md | xargs -I{} -L1 rm", original, DENY),
+            ("echo README.md | xargs watch rm", original, DENY),
+            ("echo README.md | xargs xargs -a /tmp/one -I{} rm", original, DENY),
+            ('rm ext-link/"$x"', original, DENY),
+            ('rm ignored-link/"$x"', original, DENY),
+            ("find ext-link -delete", original, DENY),
+            ("find ignored-link -delete", original, DENY),
+            (f"bfs -delete {original}", outside, DENY),
+            (f"bfs -S dfs {original} -delete", outside, DENY),
+            (f"find {original} -execdir rm README.md \\;", outside, DENY),
+            (f"find {original} -execdir git reset --hard \\;", outside, DENY),
+            (f"find {original} -exec git -C {{}} reset --hard \\;", outside, DENY),
+            (f"find {original} -exec sh -c 'echo \"$1\" | xargs rm' _ {{}} \\;", outside, DENY),
+            (f'find {original.name} -exec sh -c \'f=$(realpath "$1"); cd /tmp; rm "$f"\' _ {{}} \\;', outside, DENY),
+            (f"find {original} -exec sh -c 'find /tmp/other -exec rm \"$1\" \\;' _ {{}} \\;", outside, DENY),
+            ("echo x | xargs sed -n 1p --", original, PASS),
+            ('find . -exec sh -c \'cp "$1" "/tmp/backup/$(basename "$1")"\' _ {} \\;', original, PASS),
+            (f"find -f{outside}/elsewhere -delete", original, PASS),
+        ]
+
+        (original / "claude-plans").mkdir()
+        (outside / "outside").mkdir()
+        (original / "ext-link").symlink_to(outside / "outside")
+        (original / "ignored-link").symlink_to(original / "claude-plans")
+        for command, cwd, expected in cases:
+            with self.subTest(command=command):
+                self.assertEqual(self.bash(command, cwd), expected)
+
+    def test_copies_run_as_another_user_are_judged_as_reaching_this_computer(self) -> None:
+        """`sudo` and `doas` make rsync and scp read another user's ssh settings, which may send a name back to this
+        computer, so their targets in this checkout count as writes here (follow-up of 2026-12-16)."""
+        original = self.original
+        cases = [
+            f"sudo rsync -a /tmp/x/ {OTHER_ALIAS}:{original}/copy/",
+            f"sudo -u root rsync -a /tmp/x/ {OTHER_ALIAS}:{original}/copy/",
+            f"doas rsync -a /tmp/x/ {OTHER_ALIAS}:{original}/copy/",
+            f"sudo scp /tmp/x {OTHER_ALIAS}:{original}/copy",
+        ]
+
+        write_fake_ssh(self.world.root / "bin")
+        for command in cases:
+            with self.subTest(command=command):
+                self.assertEqual(self.bash(command, self.world.root), DENY)
+        self.assertEqual(self.bash(f"rsync -a /tmp/x/ {OTHER_ALIAS}:{original}/copy/", self.world.root), PASS)
+
     def test_a_login_that_looks_like_an_option_reaches_ssh_after_the_option_end(self) -> None:
         """The other-computer check asks ssh about a target such as `scp://-Eprobe.log@new-macbook/x` with `--` before
         the login, which the real OpenSSH then refuses without writing the file, as test_remote_hosts's

@@ -7,6 +7,7 @@ helpers from bypass-guard-hook.py so the secret read guard reads calls the same 
 
 from __future__ import annotations
 
+import dataclasses
 import os
 import re
 import shutil
@@ -20,7 +21,11 @@ from remote_hosts import SSH_PROGRAM
 from shell_command import (
     ANY_SHELL_BUILTIN_NAMES,
     DESTINATION_WRITERS,
+    DYNAMIC_PLACEHOLDER,
     EVERY_OPERAND_WRITERS,
+    FIND_PROGRAM,
+    FIND_PROGRAMS,
+    FIND_REMOVING_ACTIONS,
     GH_ACCOUNT_VARIABLES,
     GH_EXECUTABLES,
     GH_HOST_VARIABLE,
@@ -28,6 +33,7 @@ from shell_command import (
     GH_REPOSITORY_VARIABLE,
     GIT_EXECUTABLES,
     HASHED_PROGRAM_PREFIX,
+    IN_PLACE_EDITORS,
     LAST_ARGUMENT_NAME,
     LITERAL_TEXT_PROGRAM,
     NAME_REFERENCE_KEY,
@@ -42,6 +48,7 @@ from shell_command import (
     SET_OPTION_NAME_LETTER,
     SORT_PROGRAM,
     SYSTEM_PROGRAM_FOLDERS,
+    TEE_PROGRAM,
     CommandCall,
     ExpansionLimitError,
     GitCommand,
@@ -50,11 +57,13 @@ from shell_command import (
     find_script_index,
     is_gh_help_call,
     is_gh_settings_file,
+    is_relative_path,
     list_array_value_texts,
     list_gh_command_readings,
     list_git_config_changes,
     parse_git_command,
     read_embedded_tool,
+    read_find_words,
     read_gh_commands,
     read_installed_program_name,
     read_set_options,
@@ -182,8 +191,11 @@ _JOBS_LISTING_LETTERS = frozenset("lnprs")
 _REPORT_COMMAND = "report"
 _SHOWN_SHELL_CHANGES = "(changes {names} in the shell)"
 _SHOWN_ANY_NAME = "a variable named only when the line runs"
-FIND_PROGRAM = "find"
-_FIND_WRITING_ACTIONS = frozenset({"-delete", "-rm", "-fprint", "-fprint0", "-fprintf", "-fls"})
+_FIND_WRITING_ACTIONS = FIND_REMOVING_ACTIONS | frozenset({"-fprint", "-fprint0", "-fprintf", "-fls"})
+# The programs whose writes the original checkout's guard reads from their words, so words `xargs` adds may name a
+# file they change, or be an option that makes them write, as `sed -i` and `ssh -E` are; Git's are its own below.
+_WORD_JUDGED_WRITERS = EVERY_OPERAND_WRITERS | DESTINATION_WRITERS | IN_PLACE_EDITORS | {TEE_PROGRAM, SSH_PROGRAM}
+_ADDED_WORDS = ("added-word", "second-added-word")
 _SED_PROGRAMS = frozenset({"sed", "gsed"})
 _SED_READING_OPTIONS = frozenset({"-n", "-E", "-r", "--quiet", "--silent"})
 _SED_ADDRESS = r"(?:\d+|\$|/(?:[^/\\\n]|\\.)*/)"
@@ -1587,6 +1599,61 @@ def is_uncertain_call(call: CommandCall) -> bool:
     hides_place = call.hides_words or call.unknown_arguments or call.runs_unread_code or call.cwd is None
 
     return may_write and (hides_place or moves_git)
+
+
+def list_unseen_write_places(call: CommandCall) -> list[str]:
+    """Where a call may change files the line does not name, each as a path whose part known only when it runs is
+    `DYNAMIC_PLACEHOLDER`: anywhere in its folder for a program that writes what its words name when `xargs` adds
+    words after them, under each folder find starts from when it removes what it finds, and there too for a command
+    `find -exec` runs that writes a file known only when it runs (follow-up of 2026-12-17: `echo README.md | xargs rm`
+    and `find . -delete` passed in a read-only original checkout; review of the plan, 2026-12-28)."""
+    program = read_embedded_tool(call.argv[0], call.assignments) if call.argv else ""
+    program = program or call.read_program_name()
+    writes_added = call.appends_words and _may_write_added_words(call, program)
+    removes_found = program in FIND_PROGRAMS and _removes_found_files(call.argv[1:])
+    added = [DYNAMIC_PLACEHOLDER] if writes_added else []
+    found = call.list_found_places() if removes_found else []
+    under = list(call.found_under) if _may_write_found_files(call, program, writes_added or removes_found) else []
+
+    return [*added, *found, *under]
+
+
+def _may_write_added_words(call: CommandCall, program: str) -> bool:
+    """Whether words added after a call's own may make it write: as expressions to find, and to Git or a program that
+    writes what its words name unless its last word `--` keeps them from being options, which a word before it that
+    may be an option needing a value can take as that value instead (`git log -S --`, `perl -I --`), and two more
+    words, such as a script and a file for `sed -i '' --`, write nothing (review of the code, 2026-12-28)."""
+    added = [*call.argv, *_ADDED_WORDS]
+    probe = dataclasses.replace(call, argv=added, appends_words=False, unknown_arguments=False)
+    ends_options = len(call.argv) > 2 and call.argv[-1] == OPTION_END and not call.argv[-2].startswith(OPTION_PREFIX)
+
+    if program in FIND_PROGRAMS:
+        return True
+    elif program in GIT_EXECUTABLES:
+        return not (ends_options and is_reading_call(probe))
+    elif program in _WORD_JUDGED_WRITERS:
+        return not ends_options or any(word in probe.list_changed_files() for word in _ADDED_WORDS)
+    else:
+        return False
+
+
+def _may_write_found_files(call: CommandCall, program: str, writes_unseen: bool) -> bool:
+    """Whether a command `find` runs for the files it finds may write them, or files beside them when `-execdir` runs
+    it in their folders: a name it writes with no folder of its own before its part known only when it runs, unlike
+    `cp "$1" "/tmp/backup/$1"`, a Git call that is not only reading with such a word or there, or words or found files
+    it writes unseen (review of the code, 2026-12-28)."""
+    changed = [path for path in call.list_changed_files() if is_relative_path(path)]
+    names_found = any(map(call.is_dynamic_text, changed)) or (call.runs_in_found_folders and bool(changed))
+    uses_found = call.runs_in_found_folders or bool(call.dynamic_words)
+    git_writes = program in GIT_EXECUTABLES and uses_found and not is_reading_call(call)
+
+    return bool(call.found_under) and (writes_unseen or names_found or git_writes)
+
+
+def _removes_found_files(words: Sequence[str]) -> bool:
+    expression = words[read_find_words(words).expression_start :]
+
+    return not FIND_REMOVING_ACTIONS.isdisjoint(expression)
 
 
 def _is_program_running_variable(name: str) -> bool:

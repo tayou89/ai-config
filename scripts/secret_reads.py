@@ -23,7 +23,6 @@ from pathlib import Path
 from urllib.parse import unquote, urlparse
 
 from command_reading import (
-    FIND_PROGRAM,
     LINE_BREAK,
     RUN_TIME_PREFIX,
     SSH_FAMILY,
@@ -72,6 +71,10 @@ from secret_text import (
 from shell_command import (
     FIND_EXEC_ACTIONS,
     FIND_EXEC_TERMINATORS,
+    FIND_GROUP_OPEN,
+    FIND_LEADING_OPTIONS,
+    FIND_NEGATIONS,
+    FIND_PROGRAM,
     LONG_OPTION_PREFIX,
     LOOP_KEYWORDS,
     OPTION_END,
@@ -82,6 +85,7 @@ from shell_command import (
     parse_git_command,
     prints_gh_credential,
     split_ssh_command,
+    starts_find_expression,
 )
 from skill_gate_records import get_config_directory
 
@@ -157,7 +161,6 @@ _NO_MATCH_PATTERN = r"(?!)"
 _FIND_PATTERN_TESTS = frozenset(
     {"-name", "-iname", "-path", "-ipath", "-wholename", "-iwholename", "-regex", "-iregex"}
 )
-_FIND_NEGATIONS = frozenset({"-not", "!"})
 _FIND_PRUNE = "-prune"
 _SECRET_PRINTING_ACTIONS = (
     ("op", "read"),
@@ -553,10 +556,8 @@ class _FindWordKind(str, Enum):
     UNKNOWN = "U"
 
 
-_FIND_GROUP_OPEN = "("
 _FIND_LIST_WORD = ","
 _FIND_AND_WORDS = frozenset({"-a", "-and"})
-_FIND_LEADING_OPTIONS = frozenset({"-H", "-L", "-P", "-E", "-X", "-d", "-s", "-x"})
 _FIND_VALUE_WORDS = frozenset(
     {
         "-type",
@@ -593,11 +594,11 @@ _FIND_VALUE_WORDS = frozenset(
 )
 _FIND_WORD_KINDS = {
     **dict.fromkeys(_FIND_BARE_WORDS, _FindWordKind.OTHER),
-    **dict.fromkeys(_FIND_NEGATIONS, _FindWordKind.NEGATION),
+    **dict.fromkeys(FIND_NEGATIONS, _FindWordKind.NEGATION),
     **dict.fromkeys(_FIND_AND_WORDS, _FindWordKind.AND),
     **dict.fromkeys(_FIND_OR_WORDS, _FindWordKind.OR),
     _FIND_PRUNE: _FindWordKind.PRUNE,
-    _FIND_GROUP_OPEN: _FindWordKind.GROUP_OPEN,
+    FIND_GROUP_OPEN: _FindWordKind.GROUP_OPEN,
     _FIND_GROUP_CLOSE: _FindWordKind.GROUP_CLOSE,
     _FIND_LIST_WORD: _FindWordKind.LIST,
 }
@@ -1363,16 +1364,12 @@ def _read_find_kinds(words: list[str]) -> list[tuple[_FindWordKind, int]]:
 
 
 def _find_expression_start(words: list[str]) -> int:
-    options_end = next((index for index, word in enumerate(words) if word not in _FIND_LEADING_OPTIONS), len(words))
+    options_end = next((index for index, word in enumerate(words) if word not in FIND_LEADING_OPTIONS), len(words))
 
     return next(
-        (index for index in range(options_end, len(words)) if _starts_find_expression(words[index])),
+        (index for index in range(options_end, len(words)) if starts_find_expression(words[index])),
         len(words),
     )
-
-
-def _starts_find_expression(word: str) -> bool:
-    return word.startswith(OPTION_PREFIX) or word in _FIND_NEGATIONS or word == _FIND_GROUP_OPEN
 
 
 def _read_find_word(words: list[str], index: int) -> tuple[_FindWordKind, int]:

@@ -59,7 +59,6 @@ try:
     )
     from command_reading import (
         CODE_INTERPRETERS,
-        FIND_PROGRAM,
         REMOTE_ORIGIN_PREFIX,
         RUN_TIME_FOLDER,
         RUN_TIME_PREFIX,
@@ -132,6 +131,8 @@ try:
     from secret_text import mask_command_text
     from shell_command import (
         ENV_NAME,
+        FIND_PROGRAM,
+        FIND_REMOVING_ACTIONS,
         GH_COMMAND_ALIASES,
         GH_EXECUTABLES,
         GH_HELP_COMMAND,
@@ -305,7 +306,6 @@ _TRUNCATE_PROGRAM = "truncate"
 _GROWING_SIZE_PREFIX = "+"
 _TRUNCATE_SIZE_OPTION = "-s"
 _TRUNCATE_LONG_SIZE_OPTION = "--size"
-_FIND_DELETE_ACTIONS = frozenset({"-delete", "-rm"})
 _RSYNC_DELETE_PREFIXES = ("--del", "--remov")
 _MOVING_PROGRAMS = _DELETE_PROGRAMS | frozenset({"mv", "trash", "trash-put"})
 _CODE_OPTIONS = frozenset({"-c", "-e", "-m", "--eval", "--command"})
@@ -3257,7 +3257,7 @@ def _is_deletion(call: CommandCall) -> bool:
     elif program == _TRUNCATE_PROGRAM:
         return not _read_truncate_size(arguments).startswith(_GROWING_SIZE_PREFIX)
     elif tool == FIND_PROGRAM:
-        return any(argument in _FIND_DELETE_ACTIONS for argument in arguments)
+        return any(argument in FIND_REMOVING_ACTIONS for argument in arguments)
     elif program == "rsync":
         return any(argument.startswith(_RSYNC_DELETE_PREFIXES) for argument in arguments)
     elif read_interpreter(call) in CODE_INTERPRETERS:
