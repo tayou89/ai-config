@@ -24,11 +24,17 @@ MAPPED_ALIAS = "mapped-alias"
 ROUTED_ALIAS = "routed-alias"
 ROUTED_USER = "localadmin"
 SSH_ASKED_FILE = "ssh-asked"
+# A file name a test passes as ssh's log option inside a login, to show no ssh writes it.
+SSH_LOG_FILE_NAME = "probe.log"
+_SSH_ARGUMENTS_FILE = "ssh-arguments"
+_ARGUMENT_SEPARATOR = "\t"
 _ENCODING = "utf-8"
 _RSYNC_SHELL_VARIABLE = "RSYNC_RSH"
 _FAKE_SSH = f"""#!/bin/sh
 for word in "$@"; do last="$word"; done
 printf '%s\\n' "$last" >> "$(dirname "$0")/{SSH_ASKED_FILE}"
+printf '%s{_ARGUMENT_SEPARATOR}' "$@" >> "$(dirname "$0")/{_SSH_ARGUMENTS_FILE}"
+printf '\\n' >> "$(dirname "$0")/{_SSH_ARGUMENTS_FILE}"
 case "$last" in
   {ROUTED_USER}@{ROUTED_ALIAS}) printf 'user {ROUTED_USER}\\nhostname 127.0.0.1\\n' ;;
   {OTHER_ALIAS}|*@{OTHER_ALIAS}|{ROUTED_ALIAS}|*@{ROUTED_ALIAS}) printf 'user someone\\nhostname {OTHER_ADDRESS}\\n' ;;
@@ -55,6 +61,13 @@ class FakeSsh:
         asked = self.bin / SSH_ASKED_FILE
 
         return asked.read_text(encoding=_ENCODING).splitlines() if asked.exists() else []
+
+    def list_arguments(self) -> list[list[str]]:
+        """Every word ssh got, one list per run, so a test sees what the guard passed before the destination."""
+        arguments = self.bin / _SSH_ARGUMENTS_FILE
+        lines = arguments.read_text(encoding=_ENCODING).splitlines() if arguments.exists() else []
+
+        return [line.split(_ARGUMENT_SEPARATOR)[:-1] for line in lines]
 
 
 def use_fake_ssh(case: unittest.TestCase, forget_answers: Callable[[], None]) -> FakeSsh:

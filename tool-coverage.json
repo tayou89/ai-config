@@ -346,6 +346,10 @@
         "HOME",
         "SUB_SESSION_QUESTION",
         "XDG_CONFIG_HOME",
+        "XDG_DATA_HOME",
+        "XDG_RUNTIME_DIR",
+        "HOMEBREW_PREFIX",
+        "RSYNC_CONNECT_PROG",
         "TMPDIR"
       ],
       "state": "Reads Git state; appends to its log, without command text or paths, what it would answer in every permission mode, or, once it enforces in Claude Code, its questions, refusals (a question no one would see logged as relayed), judging errors, and code tool calls with the calls inside them.",

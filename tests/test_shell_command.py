@@ -75,6 +75,7 @@ from shell_command import (  # noqa: E402
     parse_git_command,
     read_gh_alias,
     read_git_alias,
+    read_ssh_words,
     split_rsync_words,
     split_ssh_command,
     split_ssh_words,
@@ -2021,7 +2022,7 @@ class RemoteCopyOperandTest(unittest.TestCase):
     def test_a_remote_shell_that_may_lead_elsewhere_keeps_the_target_here(self) -> None:
         """Only plain ssh keeps the user's ssh settings: another program, options that pick other settings, quoting
         rsync splits by rules of its own, and an `RSYNC_RSH` the line sets and exports all count every machine as this
-        computer (review of the plan, 2026-12-16)."""
+        computer, as does a library ssh would load here (reviews of the plan, 2026-12-16, and the code, 2026-12-28)."""
         cases = [
             (f"rsync -e 'ssh -p 2222' a {OTHER_ALIAS}:/srv/x", []),
             (f"rsync -avze 'ssh -p 2222' a {OTHER_ALIAS}:/srv/x", []),
@@ -2029,6 +2030,9 @@ class RemoteCopyOperandTest(unittest.TestCase):
             (f"RSYNC_RSH=ssh rsync a {OTHER_ALIAS}:/srv/x", []),
             (f"rsync -e 'ssh -o HostName=127.0.0.1' a {OTHER_ALIAS}:/srv/x", ["/srv/x"]),
             (f"rsync -e 'ssh -P tag' a {OTHER_ALIAS}:/srv/x", ["/srv/x"]),
+            (f"rsync -e 'ssh -p' a {OTHER_ALIAS}:/srv/x", ["/srv/x"]),
+            (f"rsync -e 'ssh -vF' a {OTHER_ALIAS}:/srv/x", ["/srv/x"]),
+            (f"rsync -e 'ssh -I /tmp/x.so' a {OTHER_ALIAS}:/srv/x", ["/srv/x"]),
             (f"rsync -e /tmp/evil/ssh a {OTHER_ALIAS}:/srv/x", ["/srv/x"]),
             (f'rsync -e \'ssh -E "/tmp/x\\" -o HostName=127.0.0.1"\' a {OTHER_ALIAS}:/srv/x', ["/srv/x"]),
             (f"RSYNC_RSH='ssh -F cfg' rsync a {OTHER_ALIAS}:/srv/x", ["/srv/x"]),
@@ -2210,6 +2214,100 @@ class RemoteCopyOperandTest(unittest.TestCase):
             with self.subTest(command=command):
                 self.assertEqual(self.place(command), expected)
 
+    def test_words_known_only_at_run_time_count_where_options_are_read(self) -> None:
+        """ssh, scp, and sftp look for options up to the first operand, ssh also after its machine up to the first word
+        of its command, and rsync wherever a word is not an option's value; there a word known only when the line runs
+        that may start with `-` may be an option, while a value an option takes and a pattern with a written start may
+        not, and a word the shell may split may bring options anywhere before the last place (follow-up of
+        2026-12-17; review of the plan, 2026-12-28)."""
+        ssh_cases = [
+            ('ssh "$o" host uptime', True),
+            ('ssh host "$o" uptime', True),
+            ("ssh $UNSET_OPTIONS host uptime", True),
+            ('ssh -v"$x" host', True),
+            ("ssh host -p $UNSET_PORT", True),
+            ("ssh -p {22,-oProxyCommand=x} host", True),
+            ('ssh host uptime "$o"', False),
+            ('ssh -p "$port" host uptime', False),
+            ('ssh -- "$h" uptime', False),
+            ('scp "$o" a host:b', True),
+            ("scp *.zip host:b", True),
+            ('scp a "$o" host:b', False),
+            ("scp build/*.zip host:b", False),
+            ('scp -P "$port" a host:b', False),
+        ]
+        rsync_cases = [
+            ('rsync -a "$src/" ./d', True),
+            ("rsync -a --exclude $UNSET_PATTERN ./s ./d", True),
+            ('rsync -a --exclude "$p" ./s ./d', False),
+            ("rsync -a ./s ./d --exclude $UNSET_PATTERN", True),
+            ('rsync -a -- "$src/" ./d', False),
+            ('rsync -a --exclude -- "$src/" ./d', True),
+            ("rsync -a build/*.txt ./d", False),
+            ("rsync -a ./s ./d", False),
+        ]
+
+        for command, expected in ssh_cases:
+            with self.subTest(command=command):
+                self.assertEqual(self.read(command).may_hide_ssh_options(), expected)
+        for command, expected in rsync_cases:
+            with self.subTest(command=command):
+                self.assertEqual(self.read(command).may_hide_rsync_options(), expected)
+
+    def test_an_option_left_waiting_for_its_value_is_seen(self) -> None:
+        """An option at the end of an rsync remote shell takes the machine rsync adds as its value, so the guards read
+        it apart from a shell whose options are whole (review of the plan, 2026-12-28)."""
+        cases = [
+            (["-p"], True),
+            (["-qF"], True),
+            (["-p", "22"], False),
+            (["-v"], False),
+            (["-p22", "--", "-p"], False),
+            ([], False),
+        ]
+
+        for words, expected in cases:
+            with self.subTest(words=words):
+                self.assertEqual(bool(read_ssh_words(words, SSH_VALUE_LETTERS)[2]), expected)
+
+    def test_rsync_remote_shells_keep_the_splits_that_fail(self) -> None:
+        """A remote shell rsync 3 or openrsync cannot split, as on a quote left open, stays as None, so a guard can ask
+        about it, while the ssh words the folder guard reads leave it out as before (follow-up of 2026-12-17)."""
+        plain = self.read(f"rsync -e 'ssh -p 2222' a {OTHER_ALIAS}:b")
+        open_quote = self.read(f"rsync -e 'ssh -o \"x' a {OTHER_ALIAS}:b")
+
+        self.assertEqual(plain.list_rsync_shell_splits(), [["ssh", "-p", "2222"], ["ssh", "-p", "2222"]])
+        self.assertIn(None, open_quote.list_rsync_shell_splits())
+        self.assertEqual(self.read("scp a b").list_rsync_shell_splits(), [])
+
+    def test_popt_settings_in_a_system_folder_count_like_the_users(self) -> None:
+        """rsync 3 also takes options from every file in the system's popt folders (popt's poptconfig.c), which a test
+        cannot write, so the folders are a test folder here: a file there that names rsync, one that cannot be read,
+        and a folder that cannot be listed keep the call from being read for sure, as `~/.popt` does (follow-up of
+        2026-12-17); the folder is named from the home folder, as Homebrew's `~/.linuxbrew/etc/popt.d` is (review of
+        the code, 2026-12-28). The places are set in the parser's own globals, since another test module may load it
+        again under the same name (full test run, 2026-12-28)."""
+        folder = Path(self.home) / "popt.d"
+        settings = folder / "extra"
+        popt_places = {"_POPT_SETTING_FILES": (), "_POPT_SETTING_FOLDERS": ("~/popt.d",)}
+        test_places = mock.patch.dict(split_rsync_words.__globals__, popt_places)
+        command = f"rsync -a ./ {OTHER_ALIAS}:x/"
+
+        folder.mkdir()
+        self.addCleanup(settings.chmod, 0o644)
+        self.addCleanup(folder.chmod, 0o755)
+        with test_places:
+            self.assertTrue(self.read(command).keeps_host_lookup())
+            settings.write_text("rsync alias -a -a --write-batch=README.md\n", encoding="utf-8")
+            self.assertFalse(self.read(command).keeps_host_lookup())
+            settings.write_text("other alias -a -a\n", encoding="utf-8")
+            self.assertTrue(self.read(command).keeps_host_lookup())
+            settings.chmod(0)
+            self.assertFalse(self.read(command).keeps_host_lookup())
+            settings.chmod(0o644)
+            folder.chmod(0)
+            self.assertFalse(self.read(command).keeps_host_lookup())
+
     def test_the_line_records_the_variables_it_sets(self) -> None:
         cases = {
             "X=1; echo": {"X"},
@@ -2281,6 +2379,19 @@ class RsyncWordTest(unittest.TestCase):
 
                 self.assertEqual((reading.options, reading.operands, reading.is_read), expected)
         self.assertFalse(split_rsync_words(["--e", "x", "a"]).is_read)
+
+    def test_the_words_options_take_as_values_are_marked(self) -> None:
+        """The positions of the words an option takes as its value, which cannot be options themselves (follow-up of
+        2026-12-17)."""
+        cases = [
+            (["-a", "--exclude", "x", "-B", "512", "--log-file=l", "s", "d"], (2, 4)),
+            (["-e", "ssh", "s", "d"], (1,)),
+            (["s", "d"], ()),
+        ]
+
+        for words, expected in cases:
+            with self.subTest(words=words):
+                self.assertEqual(split_rsync_words(words).value_positions, expected)
 
 
 class FieldSplittingTest(unittest.TestCase):

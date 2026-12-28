@@ -56,6 +56,7 @@ OBSERVING_LINE = "_ENFORCING = False"
 RERUN_REFUSAL = rerun_module.describe_refusal(rerun_module.RerunJudgment(allowed=False, reasons=()))
 ENFORCING_LINE = "_ENFORCING = True"
 SECRET_WORD = "secret-looking-word"
+HOMEBREW_PREFIX_VARIABLE = "HOMEBREW_PREFIX"
 INSTALLED_PROGRAMS = ("orca",)
 PROGRAM_MODE = 0o755
 FIND_WRAPPER_SNAPSHOT = """unalias find 2>/dev/null || true
@@ -891,6 +892,144 @@ class AskedPathTest(GuardTestCase):
             ],
             self.world.other,
         )
+
+    def test_service_environment_settings_and_program_folders_are_asked_about(self) -> None:
+        """The user service manager's settings and units and the variables it gives every service, under ~/.config,
+        ~/.local/share, or the XDG folders, are asked about wherever a write may land in them, and Homebrew's folders,
+        whose programs every project runs, where a write is seen, inline code naming them in any letter case or joined
+        on included; a path only given to a program the guard cannot tell reads or writes leaves Homebrew's folders
+        alone, known or not (follow-ups of 2026-12-08 and 2026-12-17; reviews of the plan and the code, 2026-12-28)."""
+        xdg = self.world.root / "xdg"
+        data = self.world.root / "data"
+        runtime = self.world.root / "runtime"
+        prefix = self.world.root / "brew"
+        home = self.world.home
+        variables = {
+            "XDG_CONFIG_HOME": str(xdg),
+            "XDG_DATA_HOME": str(data),
+            "XDG_RUNTIME_DIR": str(runtime),
+            HOMEBREW_PREFIX_VARIABLE: f"{prefix}/",
+        }
+
+        with mock.patch.dict(os.environ, variables):
+            self.check_commands(
+                [
+                    ("echo PYTHONPATH=/x > ~/.config/environment.d/10-x.conf", ASK),
+                    ("echo '[Manager]' > ~/.config/systemd/user.conf", ASK),
+                    ("mkdir -p ~/.config/systemd/user.conf.d", ASK),
+                    ("echo x > ~/.config/systemd/user/a.service", ASK),
+                    ("echo x > ~/.local/share/systemd/user/a.service", ASK),
+                    (f"echo x > {xdg}/environment.d/10-x.conf", ASK),
+                    (f"echo x > {xdg}/systemd/user/a.service", ASK),
+                    (f"echo x > {xdg}/autostart/a.desktop", ASK),
+                    (f"echo x > {data}/systemd/user/a.service", ASK),
+                    (f"echo x > {runtime}/systemd/transient/a.service", ASK),
+                    ('echo x > "$UNSET_FOLDER/systemd/user/a.service"', ASK),
+                    ('echo x > "$UNSET_FOLDER/systemd/user.conf.d/a.conf"', ASK),
+                    ("echo x > /opt/homebrew/bin/gh", ASK),
+                    ("cp notes.txt /opt/homebrew/lib/node_modules/x.js", ASK),
+                    ("ln -sf ./gh /usr/local/bin/gh", ASK),
+                    ("echo x > /home/linuxbrew/.linuxbrew/bin/gh", ASK),
+                    ("echo x > ~/.linuxbrew/bin/gh", ASK),
+                    (f"echo x > {prefix}/bin/gh", ASK),
+                    ('echo x > "$UNSET_FOLDER/opt/homebrew/bin/gh"', ASK),
+                    ('cp notes.txt "$UNSET_FOLDER/opt/homebrew/bin/gh"', ASK),
+                    ("python3 -c \"open('/home/u/.config/environment.d/a.conf', 'w').write('x')\"", ASK),
+                    ("python3 -c \"open('/opt/homebrew/bin/node', 'w').write('x')\"", ASK),
+                    ("python3 -c \"open('/OPT/HOMEBREW/bin/node', 'w').write('x')\"", ASK),
+                    ("python3 -c \"from pathlib import Path; (Path('/opt/homebrew') / 'bin').write_text('x')\"", ASK),
+                    ("python3 -c \"import os; open(os.path.join('/usr/local', 'bin', 'x'), 'w').write('x')\"", ASK),
+                    (f"python3 -c \"open('{prefix}/bin/gh', 'w').write('x')\"", ASK),
+                    ("python3 -c \"open('/opt/homebrew-notes.txt', 'w').write('x')\"", PASS),
+                    ("python3 -c \"print(open('/opt/homebrew/etc/popt').read())\"", PASS),
+                    ("echo x > ~/.config/other/settings.conf", PASS),
+                    ("cat /opt/homebrew/etc/popt", PASS),
+                    ("ls /usr/local/bin", PASS),
+                    ("uv venv --python /opt/homebrew/bin/python3", PASS),
+                    ('uv venv --python "$UNSET_FOLDER/opt/homebrew/bin/python3"', PASS),
+                    ("clang -I /opt/homebrew/include -L /opt/homebrew/lib main.c", PASS),
+                    ('clang -I "$UNSET_FOLDER/usr/local/include" main.c', PASS),
+                    ("/opt/homebrew/bin/gh pr list", PASS),
+                ],
+                self.world.other,
+            )
+        self.check_tools(
+            [
+                ("Write", {"file_path": "/opt/homebrew/bin/node", "content": "x"}, ASK),
+                ("Write", {"file_path": str(home / ".config" / "environment.d" / "x.conf"), "content": "x"}, ASK),
+                ("Write", {"file_path": str(home / ".config" / "other.conf"), "content": "x"}, PASS),
+            ]
+        )
+        for setting in ("/", "relative"):
+            with self.subTest(setting=setting), mock.patch.dict(os.environ, {HOMEBREW_PREFIX_VARIABLE: setting}):
+                self.check_commands(
+                    [
+                        ("python3 -c \"open('a.txt', 'w').write('https://example.com')\"", PASS),
+                        ("python3 -c \"open('relative/bin/node', 'w').write('x')\"", PASS),
+                        (f"echo x > {os.path.join(os.getcwd(), 'relative', 'bin', 'gh')}", PASS),
+                    ],
+                    self.world.other,
+                )
+
+    def test_commands_that_change_what_services_inherit_are_asked_about(self) -> None:
+        """The service managers' environment and unit actions, the activation environment tool, and bus calls to the
+        same methods change the variables every later scheduled job or service gets, which can make it load other code,
+        or what starts; reading them passes, with systemctl's options read as its option reader reads them and help
+        counted only where the program takes it as an option (follow-up of 2026-12-08; reviews of the plan and the
+        code, 2026-12-28)."""
+        self.check_commands(
+            [
+                ("systemctl --user set-environment PYTHONPATH=/x", ASK),
+                ("systemctl --user unset-environment PYTHONPATH", ASK),
+                ("systemctl --user import-environment", ASK),
+                ("systemctl --user import-environment PATH", ASK),
+                ("systemctl -H host --user set-environment X=1", ASK),
+                ("systemctl -qH host --user set-environment X=1", ASK),
+                ("systemctl --ho host --user set-environment X=1", ASK),
+                ("systemctl --kill-who all --user set-environment X=1", ASK),
+                ("systemctl --legend no --user set-environment X=1", ASK),
+                ("systemctl -C foo set-environment X=1", ASK),
+                ("systemctl --message -h --user set-environment X=1", ASK),
+                ("systemctl -p -h --user set-environment X=1", ASK),
+                ("systemctl --property --help --user set-environment X=1", ASK),
+                ("systemctl --user set-environment X=1 --help", ASK),
+                ("systemctl -- set-environment X=1", ASK),
+                ("systemctl --user set-property auto-install.service Environment=LD_PRELOAD=/x", ASK),
+                ("systemctl --user edit auto-install.service", ASK),
+                ("systemctl --user link /tmp/x.service", ASK),
+                ("systemctl --user enable x.service", ASK),
+                ("dbus-update-activation-environment --systemd PYTHONPATH", ASK),
+                ("dbus-update-activation-environment --all", ASK),
+                ("dbus-update-activation-environment --systemd PYTHONPATH=/x --help", ASK),
+                ("dbus-update-activation-environment -h", ASK),
+                ("dbus-update-activation-environment -- --help", ASK),
+                ("busctl --user call org.freedesktop.systemd1 / org.freedesktop.systemd1.Manager SetEnvironment", ASK),
+                ("dbus-send --session / org.freedesktop.systemd1.Manager.UnsetEnvironment array:string:X", ASK),
+                ("busctl --user call org.freedesktop.systemd1 / org.freedesktop.systemd1.Manager EnableUnitFiles", ASK),
+                ("busctl call org.freedesktop.systemd1 / org.freedesktop.systemd1.Manager SetUnitProperties", ASK),
+                ("gdbus call --session -m org.freedesktop.systemd1.Manager.StartTransientUnit", ASK),
+                ("launchctl setenv PYTHONPATH /x", ASK),
+                ("launchctl unsetenv PYTHONPATH", ASK),
+                ("launchctl config user path /x:/usr/bin", ASK),
+                ("launchctl setenv PYTHONPATH /x --help", ASK),
+                ("systemctl --user show-environment", PASS),
+                ("systemctl --user status auto-install.timer", PASS),
+                ("systemctl --user daemon-reload", PASS),
+                ("dbus-update-activation-environment --help", PASS),
+                ("dbus-update-activation-environment --version", PASS),
+                ("busctl --user status", PASS),
+                ("launchctl help setenv", PASS),
+                ("launchctl help config", PASS),
+                ("systemctl --help set-environment", PASS),
+                ("systemctl -qh --user set-environment X=1", PASS),
+                ("systemctl help edit", PASS),
+                ("systemctl -H link --user status foo", PASS),
+            ],
+            self.world.other,
+        )
+        reason = self.judge("Bash", {"command": "launchctl setenv X 1"}, self.world.other, BYPASS)[OUTPUT_KEY]
+
+        self.assertIn(guard._SETTINGS_COMMAND_REASON.split(":")[0], reason[guard._REASON_KEY])
 
 
 class DeletionTest(GuardTestCase):
@@ -2210,6 +2349,174 @@ class OutwardTest(GuardTestCase):
             self.world.other,
         )
 
+    def test_rsync_remote_shells_are_judged_as_ssh_is(self) -> None:
+        """rsync's remote shell, given with -e, --rsh, or RSYNC_RSH, is split as rsync 3 and openrsync split it and
+        judged as a direct ssh call: another settings file or machine on the way, a way back, settings that run a
+        command, a program other than an installed ssh, text known only when the line runs, a shell rsync cannot
+        split, and one the line sets before the call are asked, as are a search path that may find another ssh, a
+        program rsync runs to reach a daemon, and a command it runs on the other machine; plain options pass
+        (follow-up of 2026-12-17; checked on 635e934, where each asked form but the last two groups passed)."""
+        ssh = self.world.home / ".ssh"
+
+        ssh.mkdir()
+        (ssh / "config").write_text("Host laptop\n  HostName 100.64.0.5\n", encoding=ENCODING)
+        self.check_commands(
+            [
+                ("rsync -av -e 'ssh -Fother.conf' build/ laptop:/srv/", ASK),
+                ("rsync -av -e 'ssh -qF other.conf' build/ laptop:/srv/", ASK),
+                ("rsync -av -e 'ssh -J jump' build/ laptop:/srv/", ASK),
+                ("rsync -av -e 'ssh -Jjump' build/ laptop:/srv/", ASK),
+                ("rsync -av -e 'ssh -R 8080:localhost:80' build/ laptop:/srv/", ASK),
+                ("rsync -av -e $'ssh\t-J\tjump' build/ laptop:/srv/", ASK),
+                ("rsync -av -e 'ssh -o \"ProxyCommand nc %h %p\"' build/ laptop:/srv/", ASK),
+                ("rsync -av -e 'ssh -S /tmp/socket' build/ laptop:/srv/", ASK),
+                ("rsync -av -e 'ssh other' build/ laptop:/srv/", ASK),
+                ("rsync -av -e 'ssh -o \"ProxyCommand=x' build/ laptop:/srv/", ASK),
+                ("rsync -av -e '' build/ laptop:/srv/", ASK),
+                ('rsync -av -e "ssh -p$PORT_UNSET" build/ laptop:/srv/', ASK),
+                ("rsync -av -e ./ssh build/ laptop:/srv/", ASK),
+                ("rsync -av -e /tmp/x/ssh build/ laptop:/srv/", ASK),
+                ("RSYNC_RSH='ssh -o ProxyCommand=x' rsync -av build/ laptop:/srv/", ASK),
+                ("RSYNC_RSH='ssh -J jump' rsync -av build/ laptop:/srv/", ASK),
+                ("export RSYNC_RSH='ssh -oProxyCommand=x'; rsync -av build/ laptop:/srv/", ASK),
+                ("declare -n R=RSYNC_RSH; R=ssh; rsync -av build/ laptop:/srv/", ASK),
+                ("rsync -av -e 'bash -c x' build/ laptop:/srv/", ASK),
+                ("rsync -av -e ./relay build/ laptop:/srv/", ASK),
+                ('rsync -av -e "$X" build/ laptop:/srv/', ASK),
+                ("PATH=/tmp/x:$PATH rsync -av build/ laptop:/srv/", ASK),
+                ("RSYNC_CONNECT_PROG='nc %H 873' rsync rsync://laptop/x ./y", ASK),
+                ("rsync --rsync-path='sudo rsync' -av build/ laptop:/srv/", ASK),
+                ("rsync --rsync-path='$(id)/rsync' -av build/ laptop:/srv/", ASK),
+                ("rsync --rsync-path=/tmp/x/rsync -av build/ laptop:/srv/", ASK),
+                ("rsync -av -e 'ssh -qF' build/ laptop:/srv/", ASK),
+                ("rsync -av -e 'ssh -p' build/ laptop:/srv/", ASK),
+                ("rsync -av build/ laptop:/srv/", PASS),
+                ("rsync -av -e ssh build/ laptop:/srv/", PASS),
+                ("rsync -av -e /usr/bin/ssh build/ laptop:/srv/", PASS),
+                ("rsync -av -e 'ssh -p 2222 -i ~/.ssh/id_test' build/ laptop:/srv/", PASS),
+                ("RSYNC_RSH='ssh -p 2222' rsync -av build/ laptop:/srv/", PASS),
+                ("rsync -av --rsync-path=/usr/local/bin/rsync build/ laptop:/srv/", PASS),
+            ],
+            self.world.other,
+        )
+        with mock.patch.dict(os.environ, {"RSYNC_RSH": "ssh -o ProxyCommand=x"}):
+            self.assertEqual(self.bash("rsync -av build/ laptop:/srv/", self.world.other), ASK)
+        with mock.patch.dict(os.environ, {"RSYNC_CONNECT_PROG": "nc %H 873"}):
+            self.assertEqual(self.bash("rsync -av build/ laptop:/srv/", self.world.other), ASK)
+
+    def test_words_known_only_at_run_time_may_be_copy_or_ssh_options(self) -> None:
+        """A word known only when the line runs may be an option that runs a program, such as -oProxyCommand=…, where
+        the program looks for an option: anywhere for rsync, up to the first operand for scp and sftp, and up to the
+        first word of the remote command for ssh, which reads options after the machine too; a value an option takes,
+        a pattern with a written start, and an ssh call that only prints its settings pass, while a value written
+        against its letter that may be empty, a brace expansion in an option, and a pattern that may match nothing
+        before an option move the words and ask (follow-up of 2026-12-17; reviews of the plan and the code,
+        2026-12-28)."""
+        ssh = self.world.home / ".ssh"
+
+        ssh.mkdir()
+        (ssh / "config").write_text("Host laptop\n", encoding=ENCODING)
+        self.check_commands(
+            [
+                ('scp "$o" notes.txt laptop:/tmp/', ASK),
+                ('read o; scp "$o" notes.txt laptop:/tmp/', ASK),
+                ("scp *.txt laptop:/tmp/", ASK),
+                ('sftp "$o" laptop', ASK),
+                ('ssh "$o" laptop uptime', ASK),
+                ('ssh laptop "$o" uptime', ASK),
+                ("ssh $UNSET_OPTIONS laptop uptime", ASK),
+                ('ssh -o "Local${k}=evil" laptop uptime', ASK),
+                ('scp -o "Proxy${k}=evil" a laptop:/tmp/', ASK),
+                ('read o; rsync -av "$o" build/ laptop:/srv/', ASK),
+                ('rsync -av "$src/" ./dst/', ASK),
+                ("ssh laptop -p $UNSET_PORT", ASK),
+                ("ssh -p {22,-oProxyCommand=x} laptop uptime", ASK),
+                ('ssh -l"$UNSET_NAME" laptop laptop -oProxyCommand=evil', ASK),
+                ('scp -P"$UNSET_PORT" 22 -oProxyCommand=evil notes.txt laptop:/tmp/', ASK),
+                ('sftp -i"$UNSET_KEY" laptop -b batch.txt laptop', ASK),
+                ('rsync -T"$UNSET_FOLDER" -- -e ./evil build/ laptop:/srv/', ASK),
+                ("ssh -{p22,oProxyCommand=evil} laptop uptime", ASK),
+                ("ssh -v{p22,oProxyCommand=evil} laptop uptime", ASK),
+                ("ssh -o{ProxyCommand=evil,Port=22} laptop uptime", ASK),
+                ("scp -q{P22,Fevil.conf} notes.txt laptop:/tmp/", ASK),
+                ("rsync -a{B512,e./evil} build/ laptop:/srv/", ASK),
+                ("rsync --{archive,rsh=./evil} build/ laptop:/srv/", ASK),
+                ("shopt -s nullglob; scp build/*.none -oProxyCommand=evil notes.txt laptop:/tmp/", ASK),
+                ("shopt -s nullglob; ssh build/*.none laptop -oProxyCommand=evil", ASK),
+                ("rsync -av build/ laptop:/srv/ --exclude $UNSET_PATTERN", ASK),
+                ('rsync -av -- "$src/" ./dst/', PASS),
+                ('scp notes.txt "$f" laptop:/tmp/', PASS),
+                ("scp build/*.zip laptop:/tmp/", PASS),
+                ("ssh laptop ls *.txt -l", PASS),
+                ('scp -P "$port" a laptop:/tmp/', PASS),
+                ('ssh -p "$port" laptop uptime', PASS),
+                ('ssh laptop uptime "$X"', PASS),
+                ('ssh -- "$h" uptime', PASS),
+                ('ssh -G "$j" </dev/null', PASS),
+                ('rsync -av --exclude "$pat" build/ laptop:/srv/', PASS),
+                ("rsync -av build/*.txt laptop:/srv/", PASS),
+                ("rsync -av --exclude={a,b} build/ laptop:/srv/", PASS),
+                ("scp notes.txt laptop:/tmp/", PASS),
+                ("sftp laptop", PASS),
+            ],
+            self.world.other,
+        )
+
+    def test_options_that_load_code_or_reach_further_are_asked_about(self) -> None:
+        """ssh's shared connection socket, input and output passed on to another machine, and a library this computer
+        loads, by letter or setting, and sftp's batch file, whose `!` lines run here (ssh(1), sftp(1); follow-up of
+        2026-12-17)."""
+        ssh = self.world.home / ".ssh"
+
+        ssh.mkdir()
+        (ssh / "config").write_text("Host laptop\n", encoding=ENCODING)
+        self.check_commands(
+            [
+                ("ssh -S /tmp/socket laptop uptime", ASK),
+                ("ssh -o ControlPath=/tmp/socket laptop uptime", ASK),
+                ("ssh -W other:22 laptop", ASK),
+                ("ssh -I /tmp/x/lib.so laptop uptime", ASK),
+                ("ssh -o PKCS11Provider=/tmp/x/lib.so laptop uptime", ASK),
+                ("ssh -o SecurityKeyProvider=/tmp/x/lib.so laptop uptime", ASK),
+                ("scp -o ControlPath=/tmp/socket a laptop:/tmp/", ASK),
+                ("sftp -b batch.txt laptop", ASK),
+                ("sftp laptop <<< '!id'", ASK),
+                ("echo '!id' | sftp laptop", ASK),
+                ("sftp laptop < batch.txt", ASK),
+                ("ssh -o ConnectTimeout=5 laptop uptime", PASS),
+                ("sftp -P 2222 laptop", PASS),
+            ],
+            self.world.other,
+        )
+
+    def test_settings_it_cannot_read_make_every_connection_ask(self) -> None:
+        """An Include whose file this account cannot read made the send check fail, which asked; now every ssh, scp,
+        sftp, and rsync call is asked without the failure, this computer's names too, since the unread settings may
+        send any name elsewhere, and ssh itself refuses such settings (follow-up of 2026-12-17; review of the plan,
+        2026-12-28)."""
+        ssh = self.world.home / ".ssh"
+        hidden = ssh / "hidden.conf"
+
+        ssh.mkdir()
+        (ssh / "config").write_text("Host laptop\nInclude hidden.conf\n", encoding=ENCODING)
+        hidden.write_text("Host buildbox\n", encoding=ENCODING)
+        hidden.chmod(0)
+        self.addCleanup(hidden.chmod, 0o600)
+        self.check_commands(
+            [
+                ("rsync -av build/ laptop:/srv/", ASK),
+                ("scp notes.txt buildbox:/tmp/", ASK),
+                ("echo hi | ssh laptop 'cat > /tmp/x'", ASK),
+                ("ssh laptop uptime", ASK),
+                ("rsync -av build/ localhost:/srv/", ASK),
+                ("rsync -av ./a/ ./b/", ASK),
+                ("ssh localhost uptime", ASK),
+                ("ssh -G laptop", ASK),
+                ("ls ~/.ssh", PASS),
+            ],
+            self.world.other,
+        )
+
 
 class DeployAndOutsideCodeTest(GuardTestCase):
     def test_deploys_and_cloud_changes_are_asked_about(self) -> None:
@@ -2404,6 +2711,8 @@ class DeployAndOutsideCodeTest(GuardTestCase):
                 ("docker compose down -v", ASK),
                 ("systemctl status nginx", PASS),
                 ("systemctl --user stop app", ASK),
+                ("systemctl -H host stop app", ASK),
+                ("systemctl -qH host stop app", ASK),
                 ("shutdown -h now", ASK),
             ]
         )
