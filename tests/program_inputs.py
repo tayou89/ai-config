@@ -39,6 +39,9 @@ ORCA_CHAT_MESSAGE = (
     '[Reply: orca orchestration reply --id msg_1 --from orca_session_id:s-1 --body "..."]\n'
     "────────────────────────────────────────────────────────────"
 )
+# Orca's inbox in text form, a header line before each message's indented subject and body (shape seen in this
+# master's transcript and the code review, 2026-12-28; the words are made up).
+ORCA_INBOX_TEXT = "msg_5c03a1b2c3d4 status from term_96dc1a2b-3c4d\n  경계 조사 끝\n  **법정구역정보**를 받으려면 가입이 필요합니다.\n"
 ORCA_RESTART_NOTICE = "Orca restarted. Resume the original unfinished user task with existing commitments and authorization. Check what's completed or still running before repeating actions. Recover needed interrupted work, re-ask only necessary unanswered questions, and continue until done or genuinely blocked."
 T3_RESUME_NOTICE = "Continue where you left off. Your last turn was cut short, so a command or other action it started may have finished or may still be running. Before you repeat one that changes state, confirm it did not take effect and is not still running; if you cannot tell, say so instead of repeating it."
 STARTED_TASK = (
