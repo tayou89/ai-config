@@ -554,6 +554,8 @@ class PhoneNumbersTest(unittest.TestCase):
             f'"{STORE_PHONE}", "{make_phone("1599", "2000")}", "{make_phone("1600", "2000")}"',
             f"TELNO: {STORE_PHONE}, see {make_phone('1588', '2000')}/{make_phone('1588', '2114')}",
             f"{STORE_PHONE} / 노드 번호 {make_phone('1580', '1610')}",
+            f'"{STORE_PHONE}", "노드 번호 {make_phone("1580", "1610")}", "라인 번호 {make_phone("1580", "1610")}"',
+            f'"{STORE_PHONE}", "{STORE_PHONE}", "{make_phone("1599", "2000")}", "{make_phone("1600", "2000")}"',
         ]
 
         for text in texts:
