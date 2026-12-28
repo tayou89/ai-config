@@ -547,10 +547,21 @@ class PhoneNumbersTest(unittest.TestCase):
                 self.assertGreaterEqual(masked_line.numbers, 1)
 
     def test_masking_twice_changes_nothing_more(self) -> None:
-        once = mask(f"{STORE_PHONE} {MOBILE_PHONE}")
+        """A mark names a phone in English, which once made a range beside it read as a number on the second run
+        over old review records (2026-12-29)."""
+        texts = [
+            f"{STORE_PHONE} {MOBILE_PHONE}",
+            f'"{STORE_PHONE}", "{make_phone("1599", "2000")}", "{make_phone("1600", "2000")}"',
+            f"TELNO: {STORE_PHONE}, see {make_phone('1588', '2000')}/{make_phone('1588', '2114')}",
+            f"{STORE_PHONE} / 노드 번호 {make_phone('1580', '1610')}",
+        ]
 
-        self.assertEqual(mask(once), once)
-        self.assertEqual(count(once), 0)
+        for text in texts:
+            with self.subTest(text[-9:]):
+                once = mask(text)
+
+                self.assertEqual(mask(once), once)
+                self.assertEqual(count(once), 0)
 
 
 if __name__ == "__main__":

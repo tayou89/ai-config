@@ -646,12 +646,13 @@ def _find_numbers(text: str, field: _Field) -> Iterator[_Span]:
 def _is_range(found: re.Match[str], text: str) -> bool:
     """A pair next to words of lines, pages, units, or years, a rising pair joined by an en or em dash, or a close
     rising pair, with no phone word near it on its own line ("support phone number given on the page: 1588-…" is a number); a line written into JSON text ends
-    with an escape, so the line before or after never counts."""
+    with an escape, so the line before or after never counts. A mark left by an earlier masking names no phone, so
+    masking a text again masks nothing more."""
     first, second = int(found.group(_FIRST_GROUP)), int(found.group(_SECOND_GROUP))
     start, end = found.span(_NUMBER_GROUP)
     before = _cut_line_start(text[max(0, start - _RANGE_CONTEXT) : start])
     after = _cut_line_end(text[end : end + _RANGE_CONTEXT])
-    line_before = _cut_line_start(text[max(0, start - _PHONE_WORD_CONTEXT) : start])
+    line_before = _cut_line_start(text[max(0, start - _PHONE_WORD_CONTEXT) : start]).replace(PHONE_MASK, "")
     has_range_words = _RANGE_WORDS_BEFORE.search(before) is not None or _RANGE_WORDS_AFTER.match(after) is not None
     has_phone_words = _PHONE_WORDS.search(line_before) is not None or _PHONE_WORDS_AFTER.match(after) is not None
     is_typeset = text[found.end(_FIRST_GROUP)] in _RANGE_DASHES
