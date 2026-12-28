@@ -59,6 +59,7 @@ from shell_command import (  # noqa: E402
     CommandCall,
     CommandExpander,
     ExpansionLimitError,
+    FindWords,
     GhAliasReadError,
     GitAliasLookupError,
     GitCommand,
@@ -73,6 +74,7 @@ from shell_command import (  # noqa: E402
     expand_shell_command,
     list_gh_command_readings,
     parse_git_command,
+    read_find_words,
     read_gh_alias,
     read_git_alias,
     read_ssh_words,
@@ -2047,6 +2049,25 @@ class RemoteCopyOperandTest(unittest.TestCase):
             with self.subTest(command=command):
                 self.assertEqual(self.place(command), expected)
 
+    def test_a_copy_or_ssh_run_as_another_user_keeps_the_target_here(self) -> None:
+        """`sudo` and `doas` run the copy with another user's ssh settings, which may lead a name back to this
+        computer, so every machine counts as this computer and ssh's remote command is read here too (follow-up of
+        2026-12-16)."""
+        cases = [
+            f"sudo rsync -a a {OTHER_ALIAS}:/srv/x",
+            f"sudo -u root rsync -a a {OTHER_ALIAS}:/srv/x",
+            f"doas rsync -a a {OTHER_ALIAS}:/srv/x",
+            f"sudo scp a {OTHER_ALIAS}:/srv/x",
+        ]
+
+        for command in cases:
+            with self.subTest(command=command):
+                self.assertEqual(self.place(command), ["/srv/x"])
+        self.assertTrue(self.read(f"sudo ssh {OTHER_ALIAS} touch /srv/x").runs_as_another_user())
+        self.assertFalse(self.read(f"sudo ssh {OTHER_ALIAS} touch /srv/x").keeps_host_lookup())
+        self.assertTrue(self.read(f"ssh {OTHER_ALIAS} touch /srv/x").keeps_host_lookup())
+        self.assertFalse(self.read(f"rsync -a a {OTHER_ALIAS}:/srv/x").runs_as_another_user())
+
     def test_an_inherited_remote_shell_counts_too(self) -> None:
         with mock.patch.dict(os.environ, {"RSYNC_RSH": "ssh -o HostName=127.0.0.1"}):
             self.assertEqual(self.place(f"rsync a {OTHER_ALIAS}:/srv/x"), ["/srv/x"])
@@ -2410,6 +2431,84 @@ class FieldSplittingTest(unittest.TestCase):
 
         self.assertEqual((calls[1].assignments, calls[-1].argv), ([("D", "a b")], ["echo", "a", "b"]))
         self.assertEqual(calls[-1].write_targets, ["a b"])
+
+
+class FindWordsTest(unittest.TestCase):
+    """find's starting folders and expression as macOS find's getopt("EHLPXdf:sx") and GNU find read them, and the
+    words `xargs` adds or `find -exec` fills in, which the original checkout's guard judges (review of the plan,
+    2026-12-28)."""
+
+    def test_starting_folders_follow_the_options_find_reads_first(self) -> None:
+        cases = [
+            ([".", "-delete"], ((0, "."),), 1),
+            (["-L", "a", "b", "-name", "x"], ((1, "a"), (2, "b")), 3),
+            (["-Lx", "a", "-delete"], ((1, "a"),), 2),
+            (["-f", "a", "b", "-delete"], ((1, "a"), (2, "b")), 3),
+            (["-fa", "-delete"], ((0, "a"), (None, ".")), 1),
+            (["-f/a", "-delete"], ((0, "/a"),), 1),
+            (["--", "a", "-delete"], ((1, "a"),), 2),
+            (["-O3", "a"], ((1, "a"),), 2),
+            (["-D", "stat", "a", "-delete"], ((2, "a"),), 3),
+            (["-name", "x", "-delete"], (), 0),
+            (["!", "-name", "x"], (), 0),
+            (["-delete"], (), 0),
+        ]
+
+        for words, starts, expression in cases:
+            with self.subTest(words=words):
+                self.assertEqual(read_find_words(words), FindWords(starts, expression))
+
+    def test_found_places_lie_under_each_starting_folder(self) -> None:
+        cases = {
+            "find a b -delete": [f"a/{DYNAMIC_PLACEHOLDER}", f"b/{DYNAMIC_PLACEHOLDER}"],
+            "find -delete": [f"./{DYNAMIC_PLACEHOLDER}"],
+            "find '~' -delete": [f"~/{DYNAMIC_PLACEHOLDER}", f"./~/{DYNAMIC_PLACEHOLDER}"],
+            "bfs -delete a": [f"a/{DYNAMIC_PLACEHOLDER}"],
+            "bfs -S dfs a -exec rm {} + -delete": [f"dfs/{DYNAMIC_PLACEHOLDER}", f"a/{DYNAMIC_PLACEHOLDER}"],
+            "find -delete a": [f"./{DYNAMIC_PLACEHOLDER}"],
+        }
+
+        for command, places in cases.items():
+            with self.subTest(command=command):
+                call = expand_shell_command(command, WORK_DIRECTORY, NO_CONFIG_DIRECTORY)[0]
+
+                self.assertEqual(call.list_found_places(), places)
+
+    def test_only_words_xargs_adds_after_a_command_count_as_added(self) -> None:
+        """A command given words where `{}` stands, by `xargs -I` or `find -exec`, sees them as words known only when
+        the line runs, and one a shell runs gets them as its arguments, so neither has words added after its own, unless
+        a later grouping option makes GNU xargs add them again, an outer `xargs` adds them, or `watch` joins them into
+        its code (review of the code, 2026-12-28)."""
+        cases = {
+            "echo a | xargs rm": True,
+            "echo a | xargs sudo rm": True,
+            "echo a | xargs -I{} rm {}": False,
+            "echo a | xargs -I{} -L1 rm {}": True,
+            "echo a | xargs -L1 -I{} rm {}": False,
+            "echo a | xargs xargs -I{} rm {}": True,
+            "echo a | xargs watch rm": True,
+            "echo a | xargs sh -c 'rm b'": False,
+            "find . -exec rm {} +": False,
+        }
+
+        for command, appends in cases.items():
+            with self.subTest(command=command):
+                calls = expand_shell_command(command, WORK_DIRECTORY, NO_CONFIG_DIRECTORY)
+                removal = next(call for call in calls if call.argv[0] == "rm")
+
+                self.assertEqual(removal.appends_words, appends)
+
+    def test_a_command_find_runs_knows_where_its_files_lie(self) -> None:
+        """From the folder find runs in, with an outer find's places kept, and whether it runs in their folders
+        (review of the code, 2026-12-28)."""
+        command = "find a -exec sh -c 'cd /tmp; find b -execdir rm \"$1\" \\;' _ {} \\;"
+        calls = expand_shell_command(command, WORK_DIRECTORY, NO_CONFIG_DIRECTORY)
+        removal = next(call for call in calls if call.argv[0] == "rm")
+        expected = (f"{WORK_DIRECTORY}/a/{DYNAMIC_PLACEHOLDER}", f"/tmp/b/{DYNAMIC_PLACEHOLDER}")
+
+        self.assertEqual(removal.found_under, expected)
+        self.assertTrue(removal.runs_in_found_folders)
+        self.assertFalse(calls[1].runs_in_found_folders)
 
 
 class DynamicWordTest(unittest.TestCase):

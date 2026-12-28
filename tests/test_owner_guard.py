@@ -1385,6 +1385,25 @@ class OwnerClaimTest(unittest.TestCase):
         self.assertEqual(self.world.decide(OTHER, "Write", self.write_input, self.world.root), ASK)
         self.assertEqual(self.world.read_owner_cli(self.worktree), OTHER.cli)
 
+    def test_xargs_file_commands_claim_free_folders_and_ask_in_changed_ones(self) -> None:
+        """A file command `xargs` gives words may change any file in its folder, so it claims a clean free folder and
+        asks in a free one with changes, as `rm "$x"` does, and in one whose owner left with changes it asks without
+        taking it, as a program that may write there does (review of the code, 2026-12-28)."""
+        command = "echo x | xargs rm"
+        free = self.world.add_worktree("free")
+        changed = self.world.add_worktree("changed")
+        left = self.world.add_worktree("left")
+
+        self.world.write(changed, LEFT_FILE, "left behind\n")
+        self.world.write_owner(left, OWNER)
+        self.world.archive(OWNER)
+        self.world.write(left, LEFT_FILE, "left behind\n")
+        self.assertEqual(self.world.bash(OTHER, command, free), PASS)
+        self.assertEqual(self.world.read_owner_cli(free), OTHER.cli)
+        self.assertEqual(self.world.bash(OTHER, command, changed), ASK)
+        self.assertEqual(self.world.bash(OTHER, command, left), ASK)
+        self.assertEqual(self.world.read_owner_cli(left), OWNER.cli)
+
     def test_a_program_naming_a_folder_whose_owner_left_changes_asks_without_taking_it(self) -> None:
         command = f"python3 -c \"open('{self.worktree}/x.txt', 'w').write('x')\""
         gaps = self.world.git_directory(self.worktree) / GAPS_FILE_NAME
@@ -1967,12 +1986,28 @@ class ReviewedBypassTest(unittest.TestCase):
             (f"ssh {OTHER_ALIAS} {{-v,-o}} HostName=127.0.0.1 rm -rf {self.folder}/README.md", DENY),
             (f"ssh {OTHER_ALIAS} rm -rf {self.folder}/*", DENY),
             (f"cd /tmp && ssh {OTHER_ALIAS} ls {self.folder} | grep x", PASS),
+            (f"sudo ssh {OTHER_ALIAS} ls {self.folder}", DENY),
+            (f"sudo scp /tmp/a {OTHER_ALIAS}:{self.folder}/a", DENY),
+            (f"doas rsync -a /tmp/x/ {OTHER_ALIAS}:{self.folder}/a", DENY),
         ]
 
         write_fake_ssh(self.world.root / "bin")
         for command, expected in commands:
             with self.subTest(command=command):
                 self.assertEqual(self.world.bash(OTHER, command, self.world.root), expected)
+
+    def test_file_commands_given_words_by_xargs_use_the_folder_they_run_in(self) -> None:
+        """A file command `xargs` adds words to may change any file in the folder it runs in, so after a `cd` into
+        another session's worktree it is refused there, also after a relative one, while one in this session's own
+        folder passes (reviews of the plan and the code, 2026-12-28)."""
+        folder = shlex.quote(str(self.folder))
+        name = shlex.quote(self.worktree.name)
+        parent = self.worktree.parent
+
+        self.assertEqual(self.world.bash(OTHER, f"cd {folder} && echo x | xargs rm", self.world.root), DENY)
+        self.assertEqual(self.world.bash(OTHER, f"cd {name} && echo x | xargs rm", parent), DENY)
+        self.assertEqual(self.world.bash(OTHER, f"cd {folder} && echo x | xargs cat", self.world.root), PASS)
+        self.assertEqual(self.world.bash(OWNER, f"cd {folder} && echo x | xargs rm", self.world.root), PASS)
 
     def test_calls_the_guard_cannot_read_for_sure_still_use_this_folder(self) -> None:
         """An ssh option that a word known only when the line runs may hold, and an ssh, rsync, or scp from outside the

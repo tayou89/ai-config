@@ -77,6 +77,7 @@ from command_reading import (
     is_uncertain_call,
     is_unplaced_path,
     join_folder,
+    list_unseen_write_places,
     names_action,
     read_program,
 )
@@ -774,9 +775,10 @@ def _list_relative_written_paths(call: CommandCall) -> list[str]:
 
 
 def _judge_hidden_writes(calls: list[CommandCall]) -> _Verdict:
-    """A call that writes a file named by a word known only when it runs is refused where that file may land in an
-    original checkout that stays read-only, judged by that call alone, so another call that only reads there is not.
-    A folder Git ignores stays writable, since Git cannot take back any file inside an ignored folder."""
+    """A call that writes a file named by a word known only when it runs, or that may change files the line does not
+    name at all, as a file command given words by `xargs` or a `find -delete` does, is refused where that file may
+    land in an original checkout that stays read-only, judged by that call alone, so another call that only reads there
+    is not. A folder Git ignores stays writable, since Git cannot take back any file inside an ignored folder."""
     folders = [found for call in calls for found in _list_hidden_write_folders(call)]
     reasons = [reason for folder in folders for reason in _list_hidden_file_reasons(Path(folder))]
 
@@ -784,13 +786,17 @@ def _judge_hidden_writes(calls: list[CommandCall]) -> _Verdict:
 
 
 def _list_hidden_write_folders(call: CommandCall) -> list[str]:
-    """Where the files a call writes under names known only when it runs may land: under the literal part of each
-    name, from the call's folder or each folder it most likely runs in."""
-    paths = [path for path in _list_written_paths(call) if call.is_dynamic_text(path)]
+    """Where the files a call writes under names known only when it runs, or changes without the line naming them,
+    may land: under the literal part of each name, from the call's folder or each folder it most likely runs in, both
+    as written and past symbolic links, so a link into an original checkout's folder counts (review of the plan,
+    2026-12-28: `find /tmp/link -delete` passed) and a link in one still does when it leads out of it or into a
+    folder Git ignores, since the call may change the link itself (review of the code, 2026-12-28)."""
+    written = [path for path in _list_written_paths(call) if call.is_dynamic_text(path)]
+    paths = [*written, *list_unseen_write_places(call)]
     places: list[str | None] = [call.cwd] if call.cwd else [*call.cwd_guesses] or [None]
-    folders = [find_literal_folder(path, place) for path in paths for place in places]
+    found = [folder for path in paths for place in places if (folder := find_literal_folder(path, place)) is not None]
 
-    return [found for found in folders if found is not None]
+    return list(dict.fromkeys([*found, *(str(_resolve(folder)) for folder in found)]))
 
 
 def _judge_call(call: CommandCall, identity: _IdentityReader) -> _Verdict:
@@ -2128,11 +2134,14 @@ def _require_identity(identity: _IdentityReader) -> SessionIdentity:
 
 
 def _is_file_command(call: CommandCall) -> bool:
-    """File commands and in-place editors change only the files they name, which the written paths already hold."""
+    """File commands and in-place editors change only the files they name, which the written paths already hold,
+    unless `xargs` adds words the line does not show (review of the plan, 2026-12-28: `cd -; echo README.md | xargs
+    rm` passed in an original checkout, as it did after a `cd` into another session's worktree)."""
     program = _read_call_program(call)
     is_in_place = program in IN_PLACE_EDITORS and bool(call.list_written_files())
+    is_writer = program in EVERY_OPERAND_WRITERS or program in DESTINATION_WRITERS or program == TEE_PROGRAM
 
-    return program in EVERY_OPERAND_WRITERS or program in DESTINATION_WRITERS or program == TEE_PROGRAM or is_in_place
+    return not call.appends_words and (is_writer or is_in_place)
 
 
 def _sets_session_identity(call: CommandCall) -> bool:

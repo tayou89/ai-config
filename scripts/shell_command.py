@@ -623,7 +623,10 @@ EXEC_PROGRAM_NAME_OPTION = "-a"
 PROGRAM_NAME_VARIABLE = "ARGV0"
 CLAUDE_CODE_LINK = "~/.local/bin/claude"
 CLAUDE_CODE_VERSIONS = "~/.local/share/claude/versions"
-EMBEDDED_TOOLS = {"bfs": "find", "ugrep": "ugrep"}
+FIND_PROGRAM = "find"
+GNU_FIND_PROGRAM = "gfind"
+BFS_PROGRAM = "bfs"
+EMBEDDED_TOOLS = {BFS_PROGRAM: FIND_PROGRAM, "ugrep": "ugrep"}
 WRAPPER_OPTIONS_WITH_ARGUMENT = {
     DASH_MODIFIER: frozenset(),
     "nohup": frozenset(),
@@ -668,13 +671,28 @@ XARGS_REPLACE_OPTIONS = ("-I", "-J")
 XARGS_DEFAULT_REPLACE_OPTIONS = frozenset({"-i", "--replace"})
 XARGS_SHORT_DEFAULT_REPLACE_OPTION = "-i"
 XARGS_LONG_REPLACE_PREFIX = "--replace="
+XARGS_GROUPING_OPTIONS = ("-L", "-l", "-n", "--max-lines", "--max-args")
 XARGS_DEFAULT_REPLACEMENT = "{}"
 XARGS_DEFAULT_COMMAND = "echo"
 WATCH_OPTIONS_WITH_ARGUMENT = frozenset({"-n", "--interval", "-q", "--equexit"})
 WATCH_EXEC_OPTIONS = frozenset({"-x", "--exec"})
 FIND_EXEC_ACTIONS = frozenset({"-exec", "-execdir", "-ok", "-okdir"})
+FIND_FOLDER_EXEC_ACTIONS = frozenset({"-execdir", "-okdir"})
 FIND_EXEC_TERMINATORS = frozenset({";", "+"})
 FIND_REPLACEMENT = "{}"
+# GNU find as Homebrew installs it, and bfs, which takes find's words (bfs(1), read 2026-12-28).
+FIND_PROGRAMS = frozenset({FIND_PROGRAM, GNU_FIND_PROGRAM, BFS_PROGRAM})
+_FIND_LATER_OPERATORS = frozenset({")", ","})
+FIND_REMOVING_ACTIONS = frozenset({"-delete", "-rm"})
+FIND_NEGATIONS = frozenset({"-not", "!"})
+FIND_GROUP_OPEN = "("
+# The letters macOS find reads before its starting folders, `getopt("EHLPXdf:sx")` in find/main.c, GNU find's `-H -L
+# -P` among them, and `-f`, which takes a starting folder; GNU find also reads `-D <options>` and `-O<level>` there
+# (find(1) of macOS and GNU findutils, read 2026-12-28).
+_FIND_LEADING_LETTERS = frozenset("EHLPXdsx")
+_FIND_START_LETTER = "f"
+_FIND_DEBUG_OPTION = "-D"
+_FIND_LEVEL_PREFIX = "-O"
 POPD_NAME = "popd"
 PUSHD_NAME = "pushd"
 CHDIR_NAME = "chdir"
@@ -1446,6 +1464,7 @@ _PERL_PROGRAM_OPTIONS = frozenset({"e", "E"})
 _PERL_OPTIONS_WITH_ARGUMENT = _PERL_PROGRAM_OPTIONS | frozenset({"I", "M", "m"})
 _OPTION_VALUE_SEPARATOR = "="
 OPTION_PREFIX = "-"
+FIND_LEADING_OPTIONS = frozenset(f"{OPTION_PREFIX}{letter}" for letter in _FIND_LEADING_LETTERS)
 PWD_VARIABLE = "PWD"
 OLDPWD_VARIABLE = "OLDPWD"
 LAST_ARGUMENT_NAME = "_"
@@ -2184,6 +2203,13 @@ class CommandCall:
     bash refuses and zsh parses as file name pattern syntax, not as words a
     program gets (`bash -n` and `zsh -f -n`, 2026-12-28; follow-up of
     2026-12-22).
+    `appends_words` marks a call that `xargs` adds the words it reads to, after
+    its own, which `unknown_arguments` alone does not tell from words put
+    where a replacement text such as `{}` stands; `found_under` holds the
+    places the files lie that a `find` running the call found, for a
+    command its `-exec` or kin runs, from the folder find ran in; and
+    `runs_in_found_folders` marks one that `-execdir` or `-okdir` runs in
+    the folder of each of them (review of the code, 2026-12-28).
     `process_lineage` numbers the processes the call runs in below the line's
     own shell, one for each program another process runs, such as a script
     run as a program or `sh -c`: a variable the call changes reaches only
@@ -2219,6 +2245,9 @@ class CommandCall:
     dynamic_name: bool
     unknown_arguments: bool
     origin: str
+    appends_words: bool = False
+    found_under: tuple[str, ...] = ()
+    runs_in_found_folders: bool = False
     write_targets: list[str] = field(default_factory=list)
     input_files: list[str] = field(default_factory=list)
     stdin_texts: list[str] = field(default_factory=list)
@@ -2357,6 +2386,17 @@ class CommandCall:
         else:
             return []
 
+    def list_found_places(self) -> list[str]:
+        """Where a find call's files lie: under each folder it starts from, or the current one with none, as a path
+        whose part known only when it runs is `DYNAMIC_PLACEHOLDER`, and under a folder named `~` too for a quoted
+        `~` the shell leaves as it is."""
+        words = read_find_words(self.argv[1:])
+        later = self._list_later_bfs_starts(words.expression_start) if self._runs_bfs() else []
+        starts = [*words.starts, *later] or [(None, os.curdir)]
+
+        return [place for index, start in starts for place in self._list_start_places(index, start)]
+
+
     def count_remote_command_words(self, is_elsewhere: HostJudge) -> int:
         """How many words at the end of an ssh call form the command it runs on another computer, whose paths are that
         computer's. None count unless ssh leaves the machine to the user's ssh settings (`keeps_host_lookup`) and
@@ -2379,19 +2419,25 @@ class CommandCall:
     def keeps_host_lookup(self) -> bool:
         """Whether an ssh, scp, or rsync call leaves the machine it reaches to the user's ssh settings and starts no
         program of the line's choosing here: an installed ssh, by its bare name on a line that leaves the search path
-        as it is or from a system folder, given only options that leave the machine to those settings and no word
-        known only when the line runs that may hold one, or a copy as `_may_place_elsewhere` reads it; False for any
-        other program (review of the code, 2026-12-16 and 2026-12-17)."""
+        as it is or from a system folder, run as the user, given only options that leave the machine to those settings
+        and no word known only when the line runs that may hold one, or a copy as `_may_place_elsewhere` reads it;
+        False for any other program (review of the code, 2026-12-16 and 2026-12-17)."""
         if self.read_program_name() == SSH_PROGRAM:
             letters = {letter for letter, _ in split_ssh_command(self.argv[1:]).options}
 
             return (
                 self._runs_installed_program(SSH_PROGRAM)
+                and not self.runs_as_another_user()
                 and not self.may_hide_options()
                 and letters <= _PLAIN_SSH_LETTERS
             )
         else:
             return self._may_place_elsewhere()
+    def runs_as_another_user(self) -> bool:
+        """Whether a wrapper runs the call as another user (`sudo`, `doas`), whose ssh settings, home folder, and
+        gh account are that user's rather than those the guards read: `sudo rsync` reads root's ssh settings, which
+        may lead a name back to this computer (follow-up of 2026-12-16)."""
+        return any(part.startswith(USER_ORIGIN_PREFIX) for part in self.origin.split(ORIGIN_SEPARATOR))
 
     def may_hide_options(self) -> bool:
         """Whether a word known only when the line runs may be or hold an option, or bring more words, so the program
@@ -2650,11 +2696,13 @@ class CommandCall:
 
     def _may_place_elsewhere(self) -> bool:
         """Whether an rsync or scp call's targets may be judged by the machines they name: the program comes by its
-        bare name or from a system folder, every option is read as the program reads it, and none may send a name
-        elsewhere than the user's ssh settings say (review of the code, 2026-12-16)."""
+        bare name or from a system folder, runs as the user, whose ssh settings the lookup reads, every option is read
+        as the program reads it, and none may send a name elsewhere than the user's ssh settings say (review of the
+        code, 2026-12-16; follow-up of 2026-12-16 for `sudo`)."""
         return (
             self.read_program_name() in REMOTE_COPY_PROGRAMS
             and self._runs_installed_program(self.read_program_name())
+            and not self.runs_as_another_user()
             and self._reads_copy_words()
             and not self._changes_host_lookup()
         )
@@ -2794,6 +2842,37 @@ class CommandCall:
     def _feeds_exact_text(self) -> bool:
         return not self.hides_stdin and not self.approximates_stdin and not self.input_files
 
+    def _runs_bfs(self) -> bool:
+        return (
+            self.read_program_name() == BFS_PROGRAM
+            or read_embedded_tool(self.argv[0], self.assignments) == FIND_PROGRAM
+        )
+
+    def _list_later_bfs_starts(self, expression_start: int) -> list[tuple[int | None, str]]:
+        """bfs takes folders among its expression too, as in `bfs -delete folder`, so there every word that is not an
+        option, an operator, or part of a command `-exec` runs may be one, an option's value included (review of the
+        code, 2026-12-28)."""
+        words = self.argv[1:]
+        starts: list[tuple[int | None, str]] = []
+        in_command = False
+
+        for index in range(expression_start, len(words)):
+            word = words[index]
+
+            if in_command:
+                in_command = word not in FIND_EXEC_TERMINATORS
+            elif word in FIND_EXEC_ACTIONS:
+                in_command = True
+            elif not starts_find_expression(word) and word not in _FIND_LATER_OPERATORS:
+                starts.append((index, word))
+        return starts
+
+    def _list_start_places(self, index: int | None, start: str) -> list[str]:
+        place = os.path.join(start, DYNAMIC_PLACEHOLDER)
+        names_tilde_folder = index is not None and index + 1 in self.tilde_folder_words
+
+        return [place, os.path.join(os.curdir, place)] if names_tilde_folder else [place]
+
     def _list_written_word_indices(self) -> list[int]:
         """The positions in `argv` of the files the program writes: `tee` operands and the files edited in place."""
         program = self.read_program_name()
@@ -2844,6 +2923,15 @@ class SshCommand:
     destination: str
     destination_index: int | None
     command_words: tuple[str, ...]
+
+
+@dataclass(frozen=True)
+class FindWords:
+    """A find call's words as macOS and GNU find read them: each folder it starts from, with its position among the
+    words, and where its expression starts."""
+
+    starts: tuple[tuple[int | None, str], ...]
+    expression_start: int
 
 
 @dataclass
@@ -3320,6 +3408,9 @@ class _ExpansionState:
     origin: str
     unknown_arguments: bool
     environment: Mapping[str, str]
+    appends_words: bool = False
+    found_under: tuple[str, ...] = ()
+    runs_in_found_folders: bool = False
     command_variables: dict[str, _Argument] = field(default_factory=dict)
     functions: dict[str, tuple[_FunctionDefinition, ...]] = field(default_factory=dict)
     positional: _PositionalParameters = field(default_factory=_PositionalParameters)
@@ -3438,6 +3529,7 @@ class _ExpansionState:
             variables=variables,
             aliases=dict(self.aliases),
             process_lineage=(*self.process_lineage, next(_PROCESS_NUMBERS)),
+            appends_words=False,
             command_variables={},
             functions=dict(self.functions),
             positional=_PositionalParameters(),
@@ -5363,7 +5455,7 @@ class CommandExpander:
             PRINT_NAME: self._expand_variable_reader,
             ENV_NAME: self._expand_env,
             "xargs": self._expand_xargs,
-            "find": self._expand_find,
+            **dict.fromkeys(FIND_PROGRAMS, self._expand_find),
             "watch": self._expand_watch,
             EVAL_NAME: self._expand_eval,
             ALIAS_BUILTIN: self._expand_alias_definition,
@@ -6861,11 +6953,13 @@ class CommandExpander:
         stdin_texts: list[_Argument],
         state: _ExpansionState,
     ) -> list[CommandCall]:
-        """xargs runs the command once for each group of words it reads, a count known only when it runs."""
+        """xargs runs the command once for each group of words it reads, a count known only when it runs; words an
+        outer `xargs` adds reach the command through this one too (review of the code, 2026-12-28)."""
         end = _find_options_end(arguments, XARGS_OPTIONS_WITH_ARGUMENT)
-        child = dataclasses.replace(state, unknown_arguments=True)
         default_command = [_Argument(XARGS_DEFAULT_COMMAND, False, False, XARGS_DEFAULT_COMMAND)]
         replacement = _read_xargs_replacement(arguments[1:end])
+        appends = state.appends_words or not replacement or _cancels_xargs_replacement(arguments[1:end])
+        child = dataclasses.replace(state, unknown_arguments=True, appends_words=appends)
         rest = _mark_replaced_words(arguments[_skip_option_end(arguments, end) :], replacement) or default_command
 
         with self._repeats.enter():
@@ -6879,9 +6973,11 @@ class CommandExpander:
         stdin_texts: list[_Argument],
         state: _ExpansionState,
     ) -> list[CommandCall]:
-        """`-exec` and its kin run their command once for each file found."""
+        """`-exec` and its kin run their command once for each file found, under the folders find starts from, which
+        `-execdir` and `-okdir` run it in, and an outer find's places stay (review of the code, 2026-12-28)."""
         calls = [self._make_call(arguments, assignments, state)]
-        child = dataclasses.replace(state, unknown_arguments=True)
+        places = list(dict.fromkeys([*state.found_under, *_anchor_found_places(calls[0].list_found_places(), state)]))
+        child = dataclasses.replace(state, unknown_arguments=True, found_under=tuple(places))
         index = 1
 
         while index < len(arguments):
@@ -6893,9 +6989,11 @@ class CommandExpander:
                 ]
                 end = terminators[0] if terminators else len(arguments)
                 command = _mark_replaced_words(arguments[index + 1 : end], FIND_REPLACEMENT)
+                in_found = child.runs_in_found_folders or arguments[index].text in FIND_FOLDER_EXEC_ACTIONS
+                action_child = dataclasses.replace(child, runs_in_found_folders=in_found)
 
                 with self._repeats.enter():
-                    calls.extend(self._expand_arguments(command, [], [], child, False))
+                    calls.extend(self._expand_arguments(command, [], [], action_child, False))
                 index = end
             index += 1
         return calls
@@ -6907,7 +7005,8 @@ class CommandExpander:
         stdin_texts: list[_Argument],
         state: _ExpansionState,
     ) -> list[CommandCall]:
-        """watch runs its command again and again until it is stopped."""
+        """watch runs its command again and again until it is stopped; without `-x` it joins its words, those `xargs`
+        adds included, into code a shell runs (review of the code, 2026-12-28)."""
         end = _find_options_end(arguments, WATCH_OPTIONS_WITH_ARGUMENT)
         exec_mode = any(argument.text in WATCH_EXEC_OPTIONS for argument in arguments[1:end])
         rest = arguments[_skip_option_end(arguments, end):]
@@ -6917,7 +7016,8 @@ class CommandExpander:
                 calls = self._expand_arguments(rest, assignments, [], state, False)
             else:
                 text = " ".join(argument.text for argument in rest)
-                calls = self._expand_text(text, state.enter_process("watch", "watch"))
+                inner = dataclasses.replace(state.enter_process("watch", "watch"), appends_words=state.appends_words)
+                calls = self._expand_text(text, inner)
         return calls
 
     def _expand_shell(
@@ -8238,6 +8338,9 @@ class CommandExpander:
             dynamic_name=bool(arguments) and arguments[0].dynamic,
             unknown_arguments=state.unknown_arguments,
             origin=state.origin,
+            appends_words=state.appends_words,
+            found_under=state.found_under,
+            runs_in_found_folders=state.runs_in_found_folders,
             process_lineage=state.process_lineage,
             stdin_texts=[_hide_secret_assignments(text.text) for text in stdin_texts],
             hides_stdin=any(text.dynamic for text in stdin_texts),
@@ -8925,9 +9028,8 @@ def is_own_pull_request_write(
     return (
         is_listed
         and not line_changes_gh
-        and not any(
-            part.startswith((RUNNER_ORIGIN_PREFIX, USER_ORIGIN_PREFIX)) for part in call.origin.split(ORIGIN_SEPARATOR)
-        )
+        and not call.runs_as_another_user()
+        and not any(part.startswith(RUNNER_ORIGIN_PREFIX) for part in call.origin.split(ORIGIN_SEPARATOR))
         and _reads_gh_settings_here(environment)
         and not list_pull_request_write_risks(call, trusts_literal_text)
         and not writes_other_repository(call, environment, line_moves_repository)
@@ -10374,27 +10476,111 @@ def _escape_heredoc_quotes(body: str) -> str:
     return HEREDOC_QUOTE_PATTERN.sub(lambda match: HEREDOC_QUOTE_ESCAPES.get(match.group(), match.group()), body)
 
 
+def read_find_words(words: Sequence[str]) -> FindWords:
+    """The folders find starts from and where its expression starts, after the options it reads first, bundled as
+    getopt allows, `-f` with its folder, and `--`, which ends them (review of the plan, 2026-12-28: `find -Lx`,
+    `find -f/folder`, and `find -- folder` were read as starting from the current folder)."""
+    starts: list[tuple[int | None, str]] = []
+    index = 0
+
+    while index < len(words) and _is_find_leading_word(words[index]):
+        given, index = _read_find_leading_word(words, index)
+        starts.extend(given)
+    index += 1 if words[index : index + 1] == [OPTION_END] else 0
+    end = next((place for place in range(index, len(words)) if starts_find_expression(words[place])), len(words))
+
+    return FindWords((*starts, *((place, words[place]) for place in range(index, end))), end)
+
+
+def starts_find_expression(word: str) -> bool:
+    return word.startswith(OPTION_PREFIX) or word in FIND_NEGATIONS or word == FIND_GROUP_OPEN
+
+
+def _is_find_leading_word(word: str) -> bool:
+    letters = word[len(OPTION_PREFIX) :]
+    before_start = letters.partition(_FIND_START_LETTER)[0]
+    is_letters = word.startswith(OPTION_PREFIX) and bool(letters) and set(before_start) <= _FIND_LEADING_LETTERS
+    is_level = word.startswith(_FIND_LEVEL_PREFIX) and word != _FIND_LEVEL_PREFIX
+
+    return word == _FIND_DEBUG_OPTION or is_level or is_letters
+
+
+def _read_find_leading_word(words: Sequence[str], index: int) -> tuple[list[tuple[int | None, str]], int]:
+    """The starting folder a leading option gives, if any, and the position after the words it takes; a word such as
+    `-follow` gives macOS find the folder `ollow` and GNU find an expression from the current folder, so both count,
+    while one holding `/` names no GNU expression."""
+    word = words[index]
+    _, has_start, attached = word[len(OPTION_PREFIX) :].partition(_FIND_START_LETTER)
+
+    if word == _FIND_DEBUG_OPTION:
+        return [], index + 2
+    elif word.startswith(_FIND_LEVEL_PREFIX) or not has_start:
+        return [], index + 1
+    elif attached:
+        return [(index, attached), *([] if os.sep in attached else [(None, os.curdir)])], index + 1
+    else:
+        return [(index + 1, words[index + 1])] if index + 1 < len(words) else [], index + 2
+
+
+def _anchor_found_places(places: list[str], state: _ExpansionState) -> list[str]:
+    """Where find's files lie from each folder the shell may be in, so a command find runs that moves elsewhere first
+    still has them where find looked (review of the code, 2026-12-28: `cd /tmp` in `-exec sh -c` moved them)."""
+    folders: tuple[str | None, ...] = _list_guessed_folders(state) or (None,)
+
+    return [_anchor_found_place(place, folder) for place in places for folder in folders]
+
+
+def _anchor_found_place(place: str, folder: str | None) -> str:
+    if folder is not None and is_relative_path(place):
+        return os.path.join(folder, place)
+    else:
+        return place
+
+
 def _read_xargs_replacement(options: list[_Argument]) -> str:
     """The text xargs replaces with each input in its command, "" when it adds the input as words instead."""
-    replacement = ""
+    replacements = [_read_replacement_option(text, value) for text, value in _list_xargs_options(options)]
+
+    return next((replacement for replacement in reversed(replacements) if replacement is not None), "")
+
+
+def _cancels_xargs_replacement(options: list[_Argument]) -> bool:
+    """Whether an option that groups lines or words follows the last one that sets a replacement text: GNU xargs uses
+    the last of them and adds the input as words again, apart from `-n1` (Linux manual page xargs(1), read
+    2026-12-28), which counts here too, while macOS xargs keeps the replacement (review of the code, 2026-12-28)."""
+    texts = [text for text, _ in _list_xargs_options(options)]
+    replacing = [index for index, text in enumerate(texts) if _read_replacement_option(text, "") is not None]
+
+    return bool(replacing) and any(text.startswith(XARGS_GROUPING_OPTIONS) for text in texts[replacing[-1] + 1 :])
+
+
+def _list_xargs_options(options: list[_Argument]) -> list[tuple[str, str]]:
+    """Each option xargs reads, with the word after it, its value when it takes one."""
+    pairs: list[tuple[str, str]] = []
     index = 0
 
     while index < len(options):
         text = options[index].text
-        value = options[index + 1].text if index + 1 < len(options) else ""
 
-        if text in XARGS_REPLACE_OPTIONS:
-            replacement = value
-        elif text.startswith(XARGS_REPLACE_OPTIONS):
-            replacement = text[2:]
-        elif text in XARGS_DEFAULT_REPLACE_OPTIONS:
-            replacement = XARGS_DEFAULT_REPLACEMENT
-        elif text.startswith(XARGS_SHORT_DEFAULT_REPLACE_OPTION):
-            replacement = text[2:]
-        elif text.startswith(XARGS_LONG_REPLACE_PREFIX):
-            replacement = text[len(XARGS_LONG_REPLACE_PREFIX) :]
+        pairs.append((text, options[index + 1].text if index + 1 < len(options) else ""))
         index += 2 if text in XARGS_OPTIONS_WITH_ARGUMENT else 1
-    return replacement
+    return pairs
+
+
+def _read_replacement_option(text: str, value: str) -> str | None:
+    """The replacement text an xargs option sets, or None for an option that sets none."""
+    if text in XARGS_REPLACE_OPTIONS:
+        return value
+    elif text.startswith(XARGS_REPLACE_OPTIONS):
+        return text[2:]
+    elif text in XARGS_DEFAULT_REPLACE_OPTIONS:
+        return XARGS_DEFAULT_REPLACEMENT
+    elif text.startswith(XARGS_SHORT_DEFAULT_REPLACE_OPTION):
+        return text[2:]
+    elif text.startswith(XARGS_LONG_REPLACE_PREFIX):
+        return text[len(XARGS_LONG_REPLACE_PREFIX) :]
+    else:
+        return None
 
 
 def _forget_read_ahead_values(argument: _Argument) -> _Argument:
