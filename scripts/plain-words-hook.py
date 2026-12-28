@@ -29,6 +29,18 @@ hedged sentence, and a continuation that offered only restating the question
 kept it asked. Telling a question and its
 names apart is in `plain_words.py`, which reads plain text so other tools'
 hooks can use it.
+
+Both of those come when a decision is asked, from names in the session's own
+replies, so on 2026-12-28 a master that relayed a subagent's report asked for
+a sign-up in the report's terms, which no reply had used yet, and answered the
+user's three "what is it, why is it needed" questions only in the part asked
+(plan-relay-plain-words). So before the reply is written, a report that
+reaches the session (a subagent's finished-task notice or another session's
+message as a prompt, an Agent tool's result, or an Orca inbox read in a shell)
+gets a notice with the names in it the user never wrote, and a user's
+what-or-why question about a word of the last reply they had not used, or one
+that asks again, gets a notice to open with the basic picture. A subagent's
+own calls get no report notice, since it does not talk to the user.
 """
 
 from __future__ import annotations
@@ -50,6 +62,16 @@ FAILURE_POLICY = FailurePolicy.notice("plain-words-hook")
 _PRE_TOOL_USE = "PreToolUse"
 _POST_TOOL_USE = "PostToolUse"
 _STOP = "Stop"
+_USER_PROMPT_SUBMIT = "UserPromptSubmit"
+_AGENT_TOOLS = frozenset({"Agent", "Task"})
+_ORCA_PROGRAM = "orca"
+_ORCA_GROUP = "orchestration"
+_ORCA_READS = frozenset({"inbox", "check"})
+_ORCA_RESULT_KEY = "result"
+_ORCA_MESSAGES_KEY = "messages"
+_ORCA_MESSAGE_FIELDS = ("subject", "body")
+_STDOUT_KEY = "stdout"
+_CONTENT_KEY = "content"
 _WRAP_UP_TOOL = "mcp__ccd_turn__wrap_up"
 _QUESTION_TOOL = question_log.QUESTION_TOOL
 _HOOK_OUTPUT_KEY = "hookSpecificOutput"
@@ -87,6 +109,12 @@ _ENCODING = "utf-8"
 _USER_TYPE = "user"
 _ASSISTANT_TYPE = "assistant"
 _RECENT_MESSAGES = 5
+_RECENT_REPORTS = 3
+_ATTACHMENT_TYPE = "attachment"
+_NOTIFICATION_MODE = "task-notification"
+_AGENT_DONE = "completed"
+_AGENT_ID_KEY = "agentId"
+_ORCA_TEXT_HEADER = re.compile(r"(?m)^msg_[0-9a-f]+ \S+ from \S+[^\S\n]*$")
 _ITEM_SENTENCE = "Each item the user decides reads on its own when it says what the thing is in words about their work, why it is asked now (the request it came from), and what a yes and a no change"
 _SETTLED_RULE = '`decisions-and-collaboration` "Handling decision status"'
 _SETTLED_CASE = 'a choice that the user\'s own statements on that matter (not words that say they are still torn, muse, or ask your view, even while leaning toward an option) or a confirmed past answer for the same target, conditions, cost, audience, and effect already make, even against an earlier decision of theirs, unless test (1), (2), or (3) of `collaboration-core` "Tools and permissions" holds for a step, it changes those tests or stops an ask, or it departs from a recorded goal those words do not explicitly change'
@@ -94,6 +122,10 @@ _RECENT_INPUTS = 3
 _INPUT_QUOTE_LIMIT = 200
 _SEARCH_NOTICE = f"{_NOTICE_PREFIX} The user's last inputs, oldest first: {{inputs}}. A question to the user may follow this search; none is needed for {_SETTLED_CASE}, which goes ahead with its undo reported ({_SETTLED_RULE}). {_ITEM_SENTENCE}; names this conversation used that the user never wrote: {{names}}."
 _CLOSING_REASON = f"{_NOTICE_PREFIX} This closing message asks the user to decide, in a turn that ran no past-answers search and showed no next-step box or question dialog. Past answers that share its words:\n{{answers}}\nThe user's last inputs, oldest first: {{inputs}}.\n{_ITEM_SENTENCE}; names this conversation used that the user never wrote: {{names}}. A short follow-up can restate only the question in everyday words, say in one line that it stands as written, or, for {_SETTLED_CASE}, withdraw the question and go ahead in this turn, reporting its undo ({_RULE_NAME}; {_SETTLED_RULE})."
+_RELAY_NOTICE = f"{_NOTICE_PREFIX} Only this session read this report from a subagent or another session; names in it the user never wrote: {{names}}. A reply that passes any of it on says what each thing is and why their work needs it, starting from what the user already knows ({_RULE_NAME})."
+_QUESTION_NOTICE = f"{_NOTICE_PREFIX} The user asks what or why about {{subject}}, a sign that reply may not have read on its own for them. The answer opens with the basic picture, what it is and why their work needs it, from what they already know, then the point asked ({_RULE_NAME})."
+_ASKED_WORDS_SUBJECT = "words of the last reply they had not used: {words}"
+_ASKED_AGAIN_SUBJECT = "the last reply again"
 _NO_NAMES = "none found"
 _NO_INPUTS = "none typed in this session"
 _UNKNOWN_TIME = "time unknown"
@@ -113,11 +145,25 @@ class _Conversation:
     box_questions: list[str] = field(default_factory=list)
     closing_question: str = ""
     turn_calls: list[tuple[str, dict[str, Any]]] = field(default_factory=list)
+    reply_texts: list[str] = field(default_factory=list)
+    previous_reply_texts: list[str] = field(default_factory=list)
+    report_texts: list[str] = field(default_factory=list)
 
     def is_secret_asked(self) -> bool:
         """Judged on the text the question log records, so the user's next words are quoted only as a mark, as that
         log keeps them."""
         return any(asks_for_secret(question) for question in [*self.box_questions, self.closing_question] if question)
+
+    def read_reply_before(self, prompt: str) -> tuple[str, list[str]]:
+        """The reply the prompt answers and the user's words before it. Claude Code may write the prompt to the
+        transcript before this hook reads it: a last input equal to the prompt with no reply after it is the prompt
+        itself, while one a reply followed is an earlier input the user sent again."""
+        words = _join_words(question_log.remove_app_context(prompt))
+
+        if self.user_texts and not self.reply_texts and _join_words(self.user_texts[-1]) == words:
+            return "\n".join(self.previous_reply_texts), self.user_texts[:-1]
+        else:
+            return "\n".join(self.reply_texts), self.user_texts
 
     def is_checked_before_asking(self) -> bool:
         return any(
@@ -142,18 +188,148 @@ def _make_output(hook_input: dict[str, Any]) -> dict[str, Any] | None:
         return _make_search_notice(_read_conversation(transcript))
     elif event == _STOP and not hook_input.get("stop_hook_active"):
         return _make_closing_decision(_to_text(hook_input.get("last_assistant_message")), transcript)
+    elif event == _USER_PROMPT_SUBMIT:
+        return _make_prompt_notice(_to_text(hook_input.get("prompt")), transcript)
+    elif event == _POST_TOOL_USE and not hook_input.get("agent_id"):
+        reports = _list_tool_reports(tool_name, tool_input, hook_input.get("tool_response"))
+
+        return _make_relay_notice(_POST_TOOL_USE, reports, transcript) if reports else None
     else:
         return None
 
 
+def _make_prompt_notice(prompt: str, transcript: str) -> dict[str, Any] | None:
+    is_human = question_log.is_human_text(prompt)
+    reports = [] if is_human else plain_words.list_relayed_reports(prompt)
+
+    if reports:
+        return _make_relay_notice(_USER_PROMPT_SUBMIT, reports, transcript)
+    elif is_human and plain_words.asks_what_or_why(prompt):
+        return _make_question_notice(prompt, transcript)
+    else:
+        return None
+
+
+def _make_relay_notice(event: str, reports: list[str], transcript: str) -> dict[str, Any]:
+    conversation = _read_conversation(transcript)
+    masked = [question_log.mask_secrets(report) for report in reports]
+    names = plain_words.list_unshared_opening_names(masked, conversation.user_texts, _MAXIMUM_LISTED)
+
+    return _make_context_output(event, _RELAY_NOTICE.format(names=", ".join(names) or _NO_NAMES))
+
+
+def _make_question_notice(prompt: str, transcript: str) -> dict[str, Any] | None:
+    """The prompt and the reply are masked before their words are cut apart, since a cut piece of a secret no longer
+    carries what lets the masker find it."""
+    reply, earlier_texts = _read_conversation(transcript).read_reply_before(prompt)
+    subject = _read_question_subject(question_log.mask_secrets(prompt), question_log.mask_secrets(reply), earlier_texts)
+
+    if subject:
+        return _make_context_output(_USER_PROMPT_SUBMIT, _QUESTION_NOTICE.format(subject=subject))
+    else:
+        return None
+
+
+def _make_context_output(event: str, notice: str) -> dict[str, Any]:
+    return {_HOOK_OUTPUT_KEY: {_HOOK_EVENT_KEY: event, _ADDITIONAL_CONTEXT_KEY: question_log.mask_secrets(notice)}}
+
+
+def _read_question_subject(prompt: str, reply: str, earlier_texts: list[str]) -> str:
+    words = plain_words.list_asked_words(prompt, reply, earlier_texts)
+
+    if words:
+        return _ASKED_WORDS_SUBJECT.format(words=", ".join(words[:_MAXIMUM_LISTED]))
+    elif reply and plain_words.is_asked_again(prompt):
+        return _ASKED_AGAIN_SUBJECT
+    else:
+        return ""
+
+
+def _list_tool_reports(tool_name: str, tool_input: dict[str, Any], response: object) -> list[str]:
+    if tool_name in _AGENT_TOOLS:
+        texts = ["\n".join(_list_response_texts(response)).strip()]
+    elif tool_name in tool_calls.SHELL_TOOLS and _reads_orca_inbox(tool_input):
+        texts = _list_orca_message_texts(response)
+    else:
+        texts = []
+
+    return [text for text in texts if text]
+
+
+def _list_response_texts(value: object) -> list[str]:
+    """The text an Agent tool returned, a string or content blocks, as Claude Code passes its result to the hook."""
+    if isinstance(value, str):
+        return [value]
+    elif isinstance(value, list):
+        return [text for item in value for text in _list_response_texts(item)]
+    elif isinstance(value, dict) and _CONTENT_KEY in value:
+        return _list_response_texts(value[_CONTENT_KEY])
+    elif isinstance(value, dict) and isinstance(value.get(_TEXT_KEY), str):
+        return [value[_TEXT_KEY]]
+    else:
+        return []
+
+
+def _reads_orca_inbox(tool_input: dict[str, Any]) -> bool:
+    command = tool_calls.read_command(tool_input)
+
+    return _ORCA_PROGRAM in command and any(
+        Path(call.argv[0]).name == _ORCA_PROGRAM and _ORCA_GROUP in call.argv and bool(_ORCA_READS & set(call.argv))
+        for call in tool_calls.list_line_calls(command, None)
+        if call.argv
+    )
+
+
+def _list_orca_message_texts(response: object) -> list[str]:
+    """Orca prints its inbox as JSON with `--json`, `{"ok": true, "result": {"messages": [{"subject", "body", ...}]}}`,
+    and otherwise as text, a `msg_<id> <kind> from <terminal>` line before each message's indented subject and body,
+    the form Orca's own notice asks for (196 of 231 check calls in a week's transcripts, review of the code,
+    2026-12-28); other output has no message."""
+    stdout = response.get(_STDOUT_KEY) if isinstance(response, dict) else response
+    text = stdout if isinstance(stdout, str) else ""
+    messages = _read_orca_json_messages(text)
+
+    if messages is not None:
+        return [
+            message[name]
+            for message in messages
+            if isinstance(message, dict)
+            for name in _ORCA_MESSAGE_FIELDS
+            if isinstance(message.get(name), str)
+        ]
+    elif _ORCA_TEXT_HEADER.search(text):
+        return [
+            part.strip()
+            for part in _ORCA_TEXT_HEADER.split(plain_words.ORCA_REPLY_LINE.sub("", text))[1:]
+            if part.strip()
+        ]
+    else:
+        return []
+
+
+def _read_orca_json_messages(text: str) -> list[Any] | None:
+    try:
+        parsed = json.loads(text)
+    except json.JSONDecodeError:
+        parsed = None
+    result = parsed.get(_ORCA_RESULT_KEY) if isinstance(parsed, dict) else None
+    messages = result.get(_ORCA_MESSAGES_KEY) if isinstance(result, dict) else None
+
+    return messages if isinstance(messages, list) else None
+
+
 def _make_search_notice(conversation: _Conversation) -> dict[str, Any]:
-    recent = [question_log.mask_secrets(text) for text in conversation.assistant_texts[-_RECENT_MESSAGES:]]
-    names = plain_words.list_unshared_names(recent, conversation.user_texts, _MAXIMUM_LISTED)
+    """The names of the reports since the user's last words lead, from each report's opening, before those of the
+    recent replies, since on 2026-12-28 the notice before a question about a relayed report listed only older names
+    from replies."""
+    reports = [question_log.mask_secrets(text) for text in conversation.report_texts[-_RECENT_REPORTS:]]
+    replies = [question_log.mask_secrets(text) for text in conversation.assistant_texts[-_RECENT_MESSAGES:]]
+    report_names = plain_words.list_unshared_opening_names(reports, conversation.user_texts, _MAXIMUM_LISTED)
+    reply_names = plain_words.list_unshared_names(replies, conversation.user_texts, _MAXIMUM_LISTED)
+    names = list(dict.fromkeys([*report_names, *reply_names]))[:_MAXIMUM_LISTED]
     notice = _SEARCH_NOTICE.format(inputs=_join_recent_inputs(conversation), names=", ".join(names) or _NO_NAMES)
 
-    return {
-        _HOOK_OUTPUT_KEY: {_HOOK_EVENT_KEY: _POST_TOOL_USE, _ADDITIONAL_CONTEXT_KEY: question_log.mask_secrets(notice)}
-    }
+    return _make_context_output(_POST_TOOL_USE, notice)
 
 
 def _join_recent_inputs(conversation: _Conversation) -> str:
@@ -212,7 +388,7 @@ def _read_conversation(transcript: str) -> _Conversation:
                 _add_entry(conversation, entry or {})
     if unreadable:
         raise ValueError(
-            f"{unreadable} transcript lines are not JSON, so whether this turn searched past answers is unknown"
+            f"{unreadable} transcript lines are not JSON, so the conversation this check reads is incomplete"
         )
     else:
         return conversation
@@ -241,8 +417,50 @@ def _add_entry(conversation: _Conversation, entry: dict[str, Any]) -> None:
     elif is_main_chain:
         texts = question_log.list_content_texts(content) if is_user_entry else []
         queued_texts = question_log.list_queued_prompt_texts(entry)
+        relayed_texts = [*texts, *queued_texts, *_list_queued_notification_texts(entry)]
+        reports = [*_list_agent_results(entry), *_list_relayed_reports(relayed_texts)]
 
         _add_user_texts(conversation, texts, is_prompt, queued_texts, _to_text(entry.get("timestamp")))
+        conversation.report_texts.extend(reports)
+
+
+def _list_queued_notification_texts(entry: dict[str, Any]) -> list[str]:
+    """A finished-task notice that reached a running turn, which Claude Code records only as a queued command in
+    task-notification mode (94 of 355 subagent results in 11 transcripts, review of the code, 2026-12-28); the
+    question log reads the prompt mode of the same attachment."""
+    attachment = entry.get(_ATTACHMENT_TYPE)
+
+    if (
+        isinstance(attachment, dict)
+        and entry.get(_TYPE_KEY) == _ATTACHMENT_TYPE
+        and attachment.get(_TYPE_KEY) == question_log.QUEUED_COMMAND_TYPE
+        and attachment.get("commandMode") == _NOTIFICATION_MODE
+    ):
+        return question_log.list_content_texts(attachment.get("prompt"))
+    else:
+        return []
+
+
+def _list_agent_results(entry: dict[str, Any]) -> list[str]:
+    """The text an Agent call returned, which Claude Code keeps in the entry's tool result even when the call ran
+    inside a script and the message shows nothing; none for a call started in the background or a teammate, whose
+    result arrives later as a finished-task notice."""
+    result = entry.get("toolUseResult")
+
+    if isinstance(result, dict) and result.get("status") == _AGENT_DONE and _AGENT_ID_KEY in result:
+        return [text for text in ["\n".join(_list_response_texts(result)).strip()] if text]
+    else:
+        return []
+
+
+def _list_relayed_reports(texts: list[str]) -> list[str]:
+    """A text holding the user's own words beside a relayed frame is theirs, as the question log reads it."""
+    return [
+        report
+        for text in texts
+        if not question_log.is_human_text(text)
+        for report in plain_words.list_relayed_reports(text)
+    ]
 
 
 def _add_user_texts(
@@ -273,6 +491,9 @@ def _add_user_texts(
     if human_texts or queued_words:
         conversation.box_questions = []
         conversation.closing_question = ""
+        conversation.previous_reply_texts = conversation.reply_texts
+        conversation.reply_texts = []
+        conversation.report_texts = []
 
 
 def _add_assistant_blocks(conversation: _Conversation, blocks: list[dict[str, Any]]) -> None:
@@ -282,11 +503,13 @@ def _add_assistant_blocks(conversation: _Conversation, blocks: list[dict[str, An
 
         if block.get(_TYPE_KEY) == _TEXT_KEY:
             conversation.assistant_texts.append(_to_text(block.get(_TEXT_KEY)))
+            conversation.reply_texts.append(conversation.assistant_texts[-1])
             conversation.closing_question = question_log.read_asking_paragraphs(conversation.assistant_texts[-1])
         elif block.get(_TYPE_KEY) == "tool_use":
             conversation.turn_calls.append((tool_name, tool_input))
             if tool_name in _QUESTION_TOOLS:
                 conversation.box_questions.append(question_log.read_box_question(tool_name, tool_input))
+                conversation.reply_texts.append(conversation.box_questions[-1])
 
 
 def _runs_past_answers_search(tool_name: str, tool_input: dict[str, Any]) -> bool:
@@ -358,6 +581,10 @@ def _read_box_fields(tool_name: str, tool_input: dict[str, Any]) -> list[str]:
 
 def _asks_decision(tool_name: str, tool_input: dict[str, Any]) -> bool:
     return tool_name == _WRAP_UP_TOOL and bool(_to_text(tool_input.get(_ASK_FIELD)).strip())
+
+
+def _join_words(text: str) -> str:
+    return " ".join(text.split())
 
 
 def _to_input(value: object) -> dict[str, Any]:

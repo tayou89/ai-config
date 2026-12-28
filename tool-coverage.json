@@ -458,12 +458,16 @@
       "events": [
         "PostToolUse",
         "PreToolUse",
-        "Stop"
+        "Stop",
+        "UserPromptSubmit"
       ],
       "inputs": [
         "hook_event_name",
         "tool_name",
         "tool_input",
+        "tool_response",
+        "agent_id",
+        "prompt",
         "last_assistant_message",
         "transcript_path",
         "stop_hook_active"
@@ -473,7 +477,8 @@
       "on_failure": {
         "PostToolUse": "own error: exits 1; failed run: default",
         "PreToolUse": "own error: exits 1; failed run: continue",
-        "Stop": "own error: exits 1; failed run: default"
+        "Stop": "own error: exits 1; failed run: default",
+        "UserPromptSubmit": "own error: exits 1; failed run: default"
       }
     },
     "start-session-hook.py": {
@@ -1901,7 +1906,7 @@
       "id": "plain-words.checks",
       "entry": "plain-words-hook.py",
       "action": "answer-check",
-      "summary": "Checks plain words in decision questions and continues a closing message that asks a decision without the past-answers search.",
+      "summary": "Checks plain words in decision questions, continues a closing message that asks a decision without the past-answers search, and notices relayed reports and what-or-why questions about the last reply.",
       "restrictions": {
         "codex": [],
         "agy": [
@@ -1911,7 +1916,7 @@
       "rows": [
         {
           "environment": "claude-code",
-          "path": "PreToolUse app interface tools; PostToolUse shell; Stop",
+          "path": "PreToolUse app interface tools; PostToolUse shell and agent results; Stop; UserPromptSubmit",
           "status": "applied",
           "evidence": {
             "kind": "suite",

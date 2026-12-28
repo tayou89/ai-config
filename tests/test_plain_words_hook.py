@@ -20,14 +20,21 @@ sys.path.insert(0, str(REPOSITORY_ROOT / "scripts"))
 import plain_words  # noqa: E402
 import time_budget
 from program_inputs import (
+    AGENT_MESSAGE,
     APP_CONTEXT_BLOCK,
+    CROSS_SESSION_MESSAGES,
     ORCA_CHAT_MESSAGE,
+    ORCA_INBOX_TEXT,
     ORCA_NOTICE,
     PEER_HEADER,
     PEER_NOTE,
+    T3_RELAY,
+    TEAMMATE_MESSAGE,
+    USER_WORDS_BESIDE_PROGRAM_PROMPTS,
     make_desktop_entry,
     make_queued_entry,
 )
+from secret_fakes import make_fake
 from secret_prose import MASKED_ANSWER
 
 WRAP_UP_TOOL = "mcp__ccd_turn__wrap_up"
@@ -35,6 +42,7 @@ QUESTION_TOOL = "AskUserQuestion"
 PRE_TOOL_USE = "PreToolUse"
 HOOK_OUTPUT_KEY = "hookSpecificOutput"
 NOTICE_PREFIX = "[PLAIN WORDS]"
+RELAY_NOTICE_START = "Only this session read this report"
 DENY = "deny"
 SLOW_SECONDS = 1.0
 FAILED_CLOSING = """**아직 답을 기다리는 것**: 규칙 글 다섯 줄이 맞는지 확인 부탁드립니다.
@@ -537,6 +545,241 @@ class PlainWordsHookTest(unittest.TestCase):
         self.assertEqual(completed.returncode, 1)
         self.assertEqual(completed.stdout.strip(), "")
         self.assertIsNone(self._run_stop(FAILED_CLOSING, self._write_transcript([])))
+
+    def test_relayed_report_gets_a_notice_with_its_names(self) -> None:
+        transcript = self._write_transcript([_user("전국 가게를 넣어 줘"), _assistant("조사를 맡겼습니다.")])
+        prompt = (
+            "<task-notification>\n<task-id>a1</task-id>\n<status>completed</status>\n"
+            '<summary>Agent "boundary research" finished</summary>\n'
+            "<result>추천 자료는 브이월드의 ‘법정구역정보’입니다.\n\n**넣기 검사**를 바꿉니다.</result>\n"
+            "</task-notification>"
+        )
+        context = self._prompt_context(prompt, transcript)
+
+        self.assertIn(RELAY_NOTICE_START, context)
+        self.assertIn("법정구역정보", _listed_names(context))
+        self.assertIn("넣기 검사", _listed_names(context))
+        self.assertNotIn("boundary research", context)
+
+    def test_messages_from_other_sessions_get_the_report_notice(self) -> None:
+        transcript = self._write_transcript([_user("고쳐 줘")])
+
+        for prompt in (AGENT_MESSAGE, TEAMMATE_MESSAGE, ORCA_CHAT_MESSAGE):
+            with self.subTest(prompt=prompt[:30]):
+                context = self._prompt_context(prompt, transcript)
+
+                self.assertIn(RELAY_NOTICE_START, context)
+                self.assertNotIn("other Claude session", _listed_names(context))
+
+    def test_agent_result_gets_the_report_notice_outside_subagents(self) -> None:
+        transcript = self._write_transcript([_user("조사해 줘")])
+        response = {"content": [{"type": "text", "text": "**경계 자료**를 받으려면 가입이 필요합니다."}]}
+        output = self._run_tool("Agent", {"prompt": "조사"}, response, transcript)
+
+        self.assertIn("경계 자료", _listed_names(output[HOOK_OUTPUT_KEY]["additionalContext"]))
+        self.assertEqual(output[HOOK_OUTPUT_KEY]["hookEventName"], "PostToolUse")
+        self.assertIsNone(self._run_tool("Agent", {"prompt": "조사"}, response, transcript, agent_id="a1"))
+        self.assertIsNone(self._run_tool("Agent", {"prompt": "조사"}, {"content": []}, transcript))
+        launched = {"status": "async_launched", "agentId": "a1", "description": "조사", "prompt": "**경계 자료** 조사"}
+
+        self.assertIsNone(self._run_tool("Agent", {"prompt": "조사"}, launched, transcript))
+
+    def test_orca_inbox_read_gets_the_report_notice(self) -> None:
+        transcript = self._write_transcript([_user("조사해 줘")])
+        inbox = {
+            "ok": True,
+            "result": {"messages": [{"id": "msg_1", "subject": "보고", "body": "**위치 검사**를 바꿨습니다."}]},
+        }
+        command = {"command": "orca orchestration inbox --terminal term_1 --json"}
+        output = self._run_tool("Bash", command, {"stdout": json.dumps(inbox, ensure_ascii=False)}, transcript)
+
+        self.assertIn("위치 검사", _listed_names(output[HOOK_OUTPUT_KEY]["additionalContext"]))
+        self.assertIsNone(self._run_tool("Bash", command, {"stdout": "orca: no messages"}, transcript))
+        self.assertIsNone(
+            self._run_tool("Bash", {"command": "git status"}, {"stdout": json.dumps(inbox)}, transcript),
+        )
+
+    def test_question_about_a_word_of_the_last_reply_gets_a_notice(self) -> None:
+        reply = _assistant("**경계 파일**이 있어야 합니다. 브이월드(VWorld)에 가입해도 될까요?")
+        before = [_user("전국 가게를 넣어 줘"), reply]
+
+        for prompt, word in (("경계파일은 뭔데?", "경계파일"), ("브이월드는 왜 필요한거야?", "브이월드")):
+            for entries in (before, [*before, _user(prompt)]):
+                with self.subTest(prompt=prompt, written=len(entries)):
+                    context = self._prompt_context(prompt, self._write_transcript(entries))
+
+                    self.assertIn("basic picture", context)
+                    self.assertIn(f"they had not used: {word}", context)
+
+    def test_search_notice_lists_a_relayed_reports_names_first(self) -> None:
+        report = (
+            "<task-notification>\n<result>추천 자료는 ‘법정구역정보’입니다. 'Vworld 도형'을 받습니다. `notes/boundary-20261228.md`</result>\n"
+            "</task-notification>"
+        )
+        transcript = self._write_transcript(
+            [_user("전국 가게를 넣어 줘"), _assistant("**옛 저장장치**를 정리했습니다."), _user(report)]
+        )
+        names = _listed_names(self._search_context(transcript, "가입"))
+
+        self.assertIn("법정구역정보", names)
+        self.assertIn("Vworld 도형", names)
+        self.assertLess(names.index("법정구역정보"), names.index("옛 저장장치"))
+        self.assertNotIn("boundary", names)
+
+    def test_question_about_a_word_of_the_last_question_box_gets_a_notice(self) -> None:
+        box = {"questions": [{"question": "경계파일을 받으려고 가입해도 될까요?", "header": "가입", "options": []}]}
+        entries = [_user("전국 가게를 넣어 줘"), _assistant("", [_tool_use(QUESTION_TOOL, box)])]
+        context = self._prompt_context("경계파일은 뭔데?", self._write_transcript(entries))
+
+        self.assertIn("they had not used: 경계파일", context)
+
+    def test_search_notice_reads_reports_that_reach_a_running_turn(self) -> None:
+        notice = "<task-notification>\n<result>‘법정구역정보’를 씁니다.</result>\n</task-notification>"
+        queued = {
+            "type": "attachment",
+            "attachment": {"type": "queued_command", "commandMode": "task-notification", "prompt": notice},
+        }
+        agent_call = _assistant("", [_tool_use("Agent", {"prompt": "조사"})])
+        agent_result = {
+            "type": "user",
+            "message": {"role": "user", "content": [{"type": "tool_result", "tool_use_id": "call-1", "content": ""}]},
+            "toolUseResult": {
+                "status": "completed",
+                "agentId": "a1",
+                "content": [{"type": "text", "text": "**구역의 도형**을 받습니다."}],
+            },
+        }
+        launched = {
+            **agent_result,
+            "toolUseResult": {"status": "async_launched", "agentId": "a1", "prompt": "**구역의 도형** 조사"},
+        }
+        before = [_user("전국 가게를 넣어 줘"), _assistant("**옛 저장장치**를 정리했습니다.")]
+
+        for entries, name in (
+            ([*before, queued], "법정구역정보"),
+            ([*before, agent_call, agent_result], "구역의 도형"),
+        ):
+            with self.subTest(name=name):
+                names = _listed_names(self._search_context(self._write_transcript(entries), "가입"))
+
+                self.assertLess(names.index(name), names.index("옛 저장장치"))
+        names = _listed_names(self._search_context(self._write_transcript([*before, agent_call, launched]), "가입"))
+
+        self.assertNotIn("구역의 도형", names)
+
+    def test_report_notice_reads_names_from_a_long_reports_opening(self) -> None:
+        report = "**법정구역정보**를 추천합니다.\n" + "세부 내용입니다. " * 600 + "\n**마지막 항목**"
+        prompt = f"<task-notification>\n<result>{report}</result>\n</task-notification>"
+        context = self._prompt_context(prompt, self._write_transcript([_user("조사해 줘")]))
+
+        self.assertIn("법정구역정보", _listed_names(context))
+
+    def test_report_notice_leaves_out_frame_headers(self) -> None:
+        transcript = self._write_transcript([_user("고쳐 줘")])
+        frame_words = ("map-pin-reviewer", "yellow", "uds:peer.sock", "bypass", "a1b2c3d4", "delegated-task")
+
+        for prompt in (TEAMMATE_MESSAGE, CROSS_SESSION_MESSAGES, AGENT_MESSAGE, T3_RELAY):
+            with self.subTest(prompt=prompt[:30]):
+                names = _listed_names(self._prompt_context(prompt, transcript))
+
+                for word in frame_words:
+                    self.assertNotIn(word, names)
+
+    def test_users_words_beside_a_frame_get_no_report_notice(self) -> None:
+        transcript = self._write_transcript([_user("고쳐 줘"), _assistant("확인했습니다.")])
+
+        for prompt in USER_WORDS_BESIDE_PROGRAM_PROMPTS:
+            with self.subTest(prompt=prompt[:30]):
+                output = self._run_prompt(prompt, transcript)
+                context = "" if output is None else str(output[HOOK_OUTPUT_KEY]["additionalContext"])
+
+                self.assertNotIn(RELAY_NOTICE_START, context)
+
+    def test_question_notice_keeps_a_secret_masked(self) -> None:
+        fake = make_fake(44, 3)
+        key = "sk-ant-api03-" + fake
+        entries = [_user("설정해 줘"), _assistant(f"{key} 값을 넣었습니다.")]
+        output = self._run_prompt(f"{key} 이거 왜 안돼?", self._write_transcript(entries))
+        context = "" if output is None else str(output[HOOK_OUTPUT_KEY]["additionalContext"])
+
+        for piece in ("api03", fake[:8], fake[-8:]):
+            self.assertNotIn(piece, context)
+
+    def test_orca_inbox_text_output_gets_the_report_notice(self) -> None:
+        transcript = self._write_transcript([_user("조사해 줘")])
+        command = {"command": "orca orchestration check --terminal term_1"}
+        output = self._run_tool("Bash", command, {"stdout": ORCA_INBOX_TEXT}, transcript)
+
+        self.assertIn("법정구역정보", _listed_names(output[HOOK_OUTPUT_KEY]["additionalContext"]))
+        self.assertNotIn("term_96dc", output[HOOK_OUTPUT_KEY]["additionalContext"])
+        self.assertIsNone(self._run_tool("Bash", command, {"stdout": "No messages."}, transcript))
+
+    def test_question_sent_again_is_read_against_the_last_reply(self) -> None:
+        entries = [
+            _user("전국 가게를 넣어 줘"),
+            _assistant("브이월드 자료를 씁니다."),
+            _user("브이월드는 왜 필요한거야?"),
+            _assistant("동네 경계를 받는 곳입니다."),
+        ]
+
+        self.assertIsNone(self._run_prompt("브이월드는 왜 필요한거야?", self._write_transcript(entries)))
+
+    def test_asked_words_lose_one_particle_at_a_time(self) -> None:
+        words = plain_words.list_asked_words("측량성과는 뭔데?", "측량성과의 국외 반출을 막습니다.", [])
+
+        self.assertEqual(words, ["측량성과"])
+
+    def test_question_asked_again_gets_a_notice(self) -> None:
+        entries = [_user("가입해 줘"), _assistant("브이월드는 로그인한 회원에게만 파일을 줘서 가입이 필요합니다.")]
+        context = self._prompt_context(
+            "아니 그러니까 왜 가입이 필요한거냐고 묻는거잖아", self._write_transcript(entries)
+        )
+
+        self.assertIn("the last reply again", context)
+
+    def test_other_prompts_get_no_notice(self) -> None:
+        entries = [_user("브이월드 자료를 쓰자"), _assistant("브이월드 자료를 받았습니다. 지도에 넣었습니다.")]
+        transcript = self._write_transcript(entries)
+
+        for prompt in (
+            "고마워",
+            "브이월드는 왜 필요한거야?",
+            "왜 이렇게 느려?",
+            "Stop hook feedback: 왜?",
+            "지도에 넣었다니 좋네 그런데 오늘 이상하게 이 탭이 계속 느린데 왜 그럴까?",
+        ):
+            with self.subTest(prompt=prompt):
+                self.assertIsNone(self._run_prompt(prompt, transcript))
+
+    def _prompt_context(self, prompt: str, transcript: str) -> str:
+        output = self._run_prompt(prompt, transcript)[HOOK_OUTPUT_KEY]
+
+        self.assertEqual(output["hookEventName"], "UserPromptSubmit")
+        return str(output["additionalContext"])
+
+    def _run_prompt(self, prompt: str, transcript: str) -> Any:
+        hook_input = {"hook_event_name": "UserPromptSubmit", "prompt": prompt, "transcript_path": transcript}
+
+        return self._run(hook_input)
+
+    def _run_tool(
+        self,
+        tool_name: str,
+        tool_input: dict[str, Any],
+        tool_response: Any,
+        transcript: str,
+        agent_id: str = "",
+    ) -> Any:
+        hook_input = {
+            "hook_event_name": "PostToolUse",
+            "tool_name": tool_name,
+            "tool_input": tool_input,
+            "tool_response": tool_response,
+            "transcript_path": transcript,
+            **({"agent_id": agent_id} if agent_id else {}),
+        }
+
+        return self._run(hook_input)
 
     def _run_pre(self, tool_name: str, tool_input: dict[str, Any]) -> Any:
         hook_input = {"hook_event_name": PRE_TOOL_USE, "tool_name": tool_name, "tool_input": tool_input}
