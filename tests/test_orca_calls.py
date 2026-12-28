@@ -369,6 +369,40 @@ class ReopenedSessionTest(unittest.TestCase):
                 self.assertEqual(self.reopened(command), [RESUMED_SESSION])
                 self.assertEqual(self.lookups, [])
 
+    def test_a_reopening_names_the_options_it_gives(self) -> None:
+        """Each option that sets how the conversation runs counts in either spelling, and a call that is no reopening
+        gives none, so the shell guard checks only reopenings (follow-up of 2026-12-11)."""
+        resume = f"--resume {RESUMED_SESSION}"
+        cases = [
+            (f"claude {resume}", orca_calls.ReopenOptions(False, False, False)),
+            (f"claude --model opus --effort high {resume}", orca_calls.ReopenOptions(False, True, True)),
+            (f"claude --model=opus --effort=high -r {RESUMED_SESSION}", orca_calls.ReopenOptions(False, True, True)),
+            (
+                f"claude --dangerously-skip-permissions --effort xhigh {resume}",
+                orca_calls.ReopenOptions(True, False, True),
+            ),
+            (f"claude --model= --effort '' {resume}", orca_calls.ReopenOptions(False, False, False)),
+            (f"claude --model ' ' --effort=high {resume}", orca_calls.ReopenOptions(False, False, True)),
+            (f"claude --model opus --model= --effort high {resume}", orca_calls.ReopenOptions(False, False, True)),
+            (f"claude --model opus --effort high --effort '' {resume}", orca_calls.ReopenOptions(False, True, False)),
+            ("claude 'Do x'", None),
+        ]
+
+        for claude, expected in cases:
+            command = f'orca terminal create --command "{claude}"'
+            call = orca_calls.expand_command(command, "/work", environment={})[0]
+
+            with self.subTest(command=command):
+                self.assertEqual(orca_calls.find_reopen_options(call), expected)
+        self.assertIsNone(orca_calls.find_reopen_options(orca_calls.expand_command("orca terminal list", "/w")[0]))
+
+    def test_a_reopening_misses_the_bypass_switch_only_for_a_caller_in_bypass_mode(self) -> None:
+        given = orca_calls.ReopenOptions(has_bypass=False, has_model=True, has_effort=False)
+
+        self.assertEqual(given.list_missing(needs_bypass=False), ["--effort"])
+        self.assertEqual(given.list_missing(needs_bypass=True), ["--effort", "--dangerously-skip-permissions"])
+        self.assertEqual(orca_calls.ReopenOptions(True, True, True).list_missing(needs_bypass=True), [])
+
     def test_a_workspace_that_runs_elsewhere_or_cannot_be_told_raises(self) -> None:
         """A workspace over SSH opens the terminal on that computer, whose running conversations this one cannot
         list (review, 2026-12-07)."""

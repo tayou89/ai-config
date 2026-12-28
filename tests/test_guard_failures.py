@@ -358,6 +358,7 @@ class ShellGuardFailureTest(unittest.TestCase):
         cases = {
             "find_production_reasons": "운영 모드 검사",
             "find_session_start_reasons": "세션 시작 검사",
+            "find_reopen_option_reasons": "다시 열기 옵션 검사",
             "find_surface_reasons": "탭 종류 검사",
         }
 

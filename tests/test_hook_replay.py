@@ -377,6 +377,19 @@ class GuardAnswerTest(unittest.TestCase):
 
         self._assert_same_answers(SHELL_GUARD, calls, [PASS, DENY])
 
+    def test_the_shell_guard_judges_each_call_in_its_permission_mode(self) -> None:
+        """A reopening without the bypass switch is refused only from a session in bypass mode, so the replay must pass
+        the mode on, with a session id and without one (reviews of the plan and the code, 2026-12-29)."""
+        conversation = "0f9a5c2e-1b3d-4e5f-8a7b-9c0d1e2f3a4b"
+        reopen = f"orca terminal create --command 'claude --model opus --effort high --resume {conversation}'"
+        calls = [
+            make_call({COMMAND: reopen}, self.worktree, "default"),
+            make_call({COMMAND: reopen}, self.worktree, BYPASS_MODE),
+            {**make_call({COMMAND: reopen}, self.worktree, BYPASS_MODE), "session_id": ""},
+        ]
+
+        self._assert_same_answers(SHELL_GUARD, calls, [PASS, DENY, DENY])
+
     def test_the_worktree_guard_answers_as_its_hook_and_claims_nothing(self) -> None:
         """The tool reports the claim its hook would make and leaves the folder unclaimed; the hook, run after it,
         claims it."""

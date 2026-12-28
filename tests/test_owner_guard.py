@@ -863,6 +863,31 @@ class OwnerGuardTest(unittest.TestCase):
             self.world.write_running_session(THIRD.cli, IDLE_STATE).write_text("{not json", encoding=ENCODING)
             self.assertEqual(self.world.bash(TERMINAL, command, self.world.root), DENY)
 
+    def test_a_closed_tabs_own_state_that_cannot_be_read_never_weakens_a_refusal(self) -> None:
+        """A close of two tabs, one in the middle of a turn and one whose own session state cannot be read, is refused,
+        and the unreadable one alone is still asked about, in the caller's own task worktree too (follow-up of
+        2026-12-22: the second plan review of the descendant closes found the unreadable state asked first)."""
+        busy = self.terminal("busy")
+        broken = self.terminal("broken")
+        stand_in = claude_with([SLEEP_GUARD_HELPER])
+        rows = [terminal_row(handle, self.world.original, agent="claude") for handle in (busy, broken)]
+        command = f"orca terminal close --worktree 'path:{self.world.original}' --all"
+
+        self.world.show_terminals(rows)
+        with (
+            started_working_process(stand_in, self.world.original, busy) as first,
+            started_working_process(stand_in, self.world.original, broken) as second,
+        ):
+            self.world.write_running_session(OWNER.cli, "busy", first.pid)
+            state = self.world.write_running_session(OTHER.cli, IDLE_STATE, second.pid)
+            state.write_text("{not json", encoding=ENCODING)
+            self.assertEqual(self.world.bash(THIRD, command, self.world.root), DENY)
+        self.world.show_terminals([terminal_row(broken, self.worktree, agent="claude")])
+        with started_working_process(stand_in, self.worktree, broken) as only:
+            self.world.write_running_session(THIRD.cli, IDLE_STATE, only.pid).write_text("{not json", encoding=ENCODING)
+            self.assertEqual(self.world.bash(THIRD, f"orca terminal close --terminal {broken}", self.world.root), ASK)
+            self.assertEqual(self.world.bash(OWNER, f"orca terminal close --terminal {broken}", self.worktree), ASK)
+
     def test_a_finished_child_the_user_wrote_in_or_with_mail_waiting_or_in_a_role_tab_is_asked_about(self) -> None:
         """The user approved closing a finished task tab without a question only when the user never wrote in it, no
         message waits for it, and it is no role tab (dialog survey, 2026-12-17, the question answered on

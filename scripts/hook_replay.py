@@ -139,6 +139,7 @@ _BLOCK_KEY = "decision"
 _BLOCK_REASON_KEY = "reason"
 _BLOCK_EXIT = 2
 _SHELL_GUARD = "shell-guard-hook.py"
+_READ_PERMISSION_MODE = "read_permission_mode"
 _WORKTREE_GUARD = "worktree-guard-hook.py"
 _BYPASS_GUARD = "bypass-guard-hook.py"
 _SCRIPT_SUFFIX = ".py"
@@ -259,9 +260,13 @@ class _ShellGuard(Protocol):
 
     def read_tool_command(self, payload: dict[str, Any]) -> tuple[str, str | None]: ...
 
-    def judge(self, command: str, cwd: str | None, session_id: str | None) -> _ShellJudgment: ...
+    def judge(
+        self, command: str, cwd: str | None, session_id: str | None, permission_mode: str | None = None
+    ) -> _ShellJudgment: ...
 
-    def decide(self, command: str, cwd: str | None) -> dict[str, Any] | None: ...
+    def decide(
+        self, command: str, cwd: str | None, session_id: str | None = None, permission_mode: str | None = None
+    ) -> dict[str, Any] | None: ...
 
 
 class _WorktreeVerdict(Protocol):
@@ -1075,18 +1080,22 @@ def _make_refused_result(call: ReplayCall) -> dict[str, Any]:
 
 
 def _answer_shell_guard(guard: _ShellGuard, skipped_path: Path, payload: dict[str, Any]) -> dict[str, Any] | None:
-    """The shell guard's answer as its hook gives it, without keeping what an --include-unrecorded dialog shows."""
+    """The shell guard's answer as its hook gives it, without keeping what an --include-unrecorded dialog shows, with
+    the call's permission mode where the guard reads one; a guard from before it did (a base tree) is judged without
+    (review of the plan, 2026-12-29: the replay judged every reopen as from no mode)."""
     command, cwd = guard.read_tool_command(payload)
     session_id = payload.get(guard.SESSION_KEY) or None
+    read_mode = getattr(guard, _READ_PERMISSION_MODE, None)
+    mode_arguments = {_MODE_KEY: read_mode(payload)} if read_mode is not None else {}
 
     if command and session_id:
-        judgment = guard.judge(command, cwd, session_id)
+        judgment = guard.judge(command, cwd, session_id, **mode_arguments)
         is_offering = judgment.output is not None and bool(judgment.offers) and _is_asking(judgment.output)
 
         _write_skipped(skipped_path, [SideEffect.STORE_OFFERS] if is_offering else [])
         return judgment.output
     else:
-        return guard.decide(command, cwd)
+        return guard.decide(command, cwd, **mode_arguments)
 
 
 def _answer_worktree_guard(
