@@ -168,7 +168,7 @@ _METADATA_KEY_WORDS = frozenset(
 _KEY_WORD_SPLIT = re.compile(r"[_\s-]+")
 _KOREAN_UNIT_END = rf"(?=$|[^가-힣]|(?:{_KOREAN_PARTICLES})(?![가-힣]))"
 _RANGE_WORDS_AFTER = re.compile(
-    rf"[ \t]?(?:줄|행|년|쪽|페이지|번째|[만천억]?원|명|건|개|회|자|글자|바이트|초|분|시간(?![ \t]*:)){_KOREAN_UNIT_END}"
+    rf"`?[ \t]?(?:줄|행|년|쪽|페이지|번째|[만천억]?원|명|건|개|회|자|글자|바이트|초|분|시간(?![ \t]*:)){_KOREAN_UNIT_END}"
     r"|[ \t]?(?:lines?|pages?|px|ms|kb|mb|gb|bytes?|chars?|tokens?)(?![A-Za-z])"
     r"|s(?![A-Za-z가-힣/-])",
     re.IGNORECASE,
@@ -180,6 +180,8 @@ _PHONE_WORDS = re.compile(
 _PHONE_WORDS_AFTER = re.compile(
     r"[ \t]*(?:\((?:유료|무료)|\(?(?:\d번|고객|대표|문의|상담|콜센터|ARS(?![A-Za-z])))", re.IGNORECASE
 )
+# An en or em dash is the typesetting mark for a range of numbers, not a separator printed in phone numbers.
+_RANGE_DASHES = "\u2013\u2014"
 _RANGE_CONTEXT = 36
 _PHONE_WORD_CONTEXT = 48
 _CLOSE_RANGE_LIMIT = 1000
@@ -642,8 +644,8 @@ def _find_numbers(text: str, field: _Field) -> Iterator[_Span]:
 
 
 def _is_range(found: re.Match[str], text: str) -> bool:
-    """A pair next to words of lines, pages, units, or years, or a close rising pair, with no phone word near it on
-    its own line ("support phone number given on the page: 1588-…" is a number); a line written into JSON text ends
+    """A pair next to words of lines, pages, units, or years, a rising pair joined by an en or em dash, or a close
+    rising pair, with no phone word near it on its own line ("support phone number given on the page: 1588-…" is a number); a line written into JSON text ends
     with an escape, so the line before or after never counts."""
     first, second = int(found.group(_FIRST_GROUP)), int(found.group(_SECOND_GROUP))
     start, end = found.span(_NUMBER_GROUP)
@@ -652,9 +654,10 @@ def _is_range(found: re.Match[str], text: str) -> bool:
     line_before = _cut_line_start(text[max(0, start - _PHONE_WORD_CONTEXT) : start])
     has_range_words = _RANGE_WORDS_BEFORE.search(before) is not None or _RANGE_WORDS_AFTER.match(after) is not None
     has_phone_words = _PHONE_WORDS.search(line_before) is not None or _PHONE_WORDS_AFTER.match(after) is not None
+    is_typeset = text[found.end(_FIRST_GROUP)] in _RANGE_DASHES
     is_close = first < second < first + _CLOSE_RANGE_LIMIT
 
-    return not has_phone_words and ((has_range_words and first <= second) or is_close)
+    return not has_phone_words and (((has_range_words or is_typeset) and first <= second) or is_close)
 
 
 def _cut_line_start(text: str) -> str:
