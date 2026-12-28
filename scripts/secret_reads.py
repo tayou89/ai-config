@@ -58,6 +58,7 @@ from secret_paths import (
     is_within_denied_rule,
     judge_file_name,
     list_credential_stores,
+    list_resolved_stores,
     names_denied_folder,
     read_file_bytes,
     resolve_path,
@@ -967,7 +968,7 @@ def _may_be_credential_store(path: str) -> bool:
     """Whether what can be read of a path in an unknown folder matches an end of a store's path that tells it apart,
     from a part that holds a name rather than only a wildcard."""
     end = path.removeprefix(RUN_TIME_PREFIX).casefold()
-    resolved = [resolve_path(store).casefold() for store in list_credential_stores()]
+    resolved = list_resolved_stores()
     folders = [f"{store}{WHOLE_FOLDER_SUFFIX}" for store in resolved if _is_store_folder(store)]
     whole = [store.removesuffix(WHOLE_FOLDER_SUFFIX) for store in resolved if store.endswith(WHOLE_FOLDER_SUFFIX)]
 

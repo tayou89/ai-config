@@ -364,6 +364,23 @@ class CredentialStoreTest(unittest.TestCase):
 
         self.assertEqual(read_rules, {f"{READ_RULE_PREFIX}{store})" for store in stores})
 
+    def test_the_stores_are_resolved_once_for_each_home_folder(self) -> None:
+        """A long shell line judged each path against every store resolved again, 125,852 resolutions in one judgment
+        (2026-12-29); they are now resolved once while the home folder and the store list stay the same, and anew
+        for another home folder."""
+        with tempfile.TemporaryDirectory() as first, tempfile.TemporaryDirectory() as second:
+            secret_paths.clear_resolved_stores()
+            with mock.patch.dict(os.environ, {"HOME": first}):
+                found = [secret_paths.is_credential_store(f"{first}/notes-{index}.txt") for index in range(MANY_PATHS)]
+
+                self.assertFalse(any(found))
+                self.assertTrue(secret_paths.is_credential_store(f"{first}/.netrc"))
+            with mock.patch.dict(os.environ, {"HOME": second}):
+                self.assertFalse(secret_paths.is_credential_store(f"{first}/.netrc"))
+                self.assertTrue(secret_paths.is_credential_store(f"{second}/.netrc"))
+        self.assertEqual(secret_paths._compile_resolved_stores.cache_info().misses, 2)
+        secret_paths.clear_resolved_stores()
+
 
 class ComputerDenyRuleTest(unittest.TestCase):
     """A read deny rule in this computer's own settings.json counts as a store, so the shell cannot show what the read
