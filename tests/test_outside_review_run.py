@@ -5,6 +5,7 @@ from __future__ import annotations
 import errno
 import importlib.util
 import io
+import json
 import os
 import signal
 import subprocess
@@ -22,7 +23,7 @@ from typing import TYPE_CHECKING, Any, BinaryIO, TextIO
 from unittest import mock
 
 import time_budget
-from secret_fakes import CAPTURE_ADDRESS, CAPTURE_ID, FAKE
+from secret_fakes import CAPTURE_ADDRESS, CAPTURE_ID, FAKE, STORE_PHONE, make_phone
 
 if TYPE_CHECKING:
     from typing import Self
@@ -551,7 +552,7 @@ class MaskedOutputTest(unittest.TestCase):
         self.assertEqual(log.count(masking.MASK_PREFIX), LINE_COUNT)
 
     def test_a_line_the_masking_cannot_judge_is_left_out(self) -> None:
-        with mock.patch.object(runner, "mask_record_text", side_effect=ValueError):
+        with mock.patch.object(runner, "mask_review_output_line", side_effect=ValueError):
             returncode, answer, log = self.run_to_files(self.make_program())
 
         self.assertEqual(returncode, 0)
@@ -631,6 +632,39 @@ class MaskedOutputTest(unittest.TestCase):
             runner.check_brief_text(f"Budget reservation: x\nsee {CAPTURE_ADDRESS}")
         runner.check_brief_text("Budget reservation: x\nsee the saved capture file")
 
+    def test_a_brief_holding_a_phone_number_is_refused(self) -> None:
+        with self.assertRaises(ValueError):
+            runner.check_brief_text(f"Budget reservation: x\nthe store's number {STORE_PHONE}")
+        runner.check_brief_text("Budget reservation: x\nnumbers shaped 02-XXX-XXXX, see PR #200 and 2026-12-28")
+
+    def test_the_reviewer_s_lines_are_written_without_phone_numbers_when_they_arrive_in_pieces(self) -> None:
+        target = io.StringIO()
+        lines = runner.MaskedLines(target, frozenset())
+        representative = make_phone("1588", "1234", separator="")
+        event = json.dumps({"type": "item", "text": f"문의-{STORE_PHONE}", "result": {"tel": int(representative)}})
+        data = f'read {{"TELNO":"{STORE_PHONE.replace("-", "")}"}} and {STORE_PHONE}\n{event}\n'.encode()
+
+        for start in range(0, len(data), 5):
+            lines.add(data[start : start + 5])
+        lines.finish()
+        first, second = target.getvalue().splitlines()
+
+        self.assertNotIn(STORE_PHONE[3:], target.getvalue())
+        self.assertNotIn(STORE_PHONE.replace("-", "")[3:], target.getvalue())
+        self.assertNotIn(representative, target.getvalue())
+        self.assertTrue(first.startswith('read {"TELNO":"'))
+        self.assertEqual(json.loads(second)["type"], "item")
+
+    def test_a_codex_brief_holding_a_phone_number_takes_no_reservation_and_writes_nothing(self) -> None:
+        with tempfile.TemporaryDirectory() as folder:
+            brief = Path(folder) / "review-brief-x.md"
+            brief.write_text(f"Budget reservation: x\nthe store's number {STORE_PHONE}", encoding="utf-8")
+            with mock.patch.object(runner.budget, "start_run") as start, self.assertRaises(ValueError):
+                runner.run_review(brief, Path(folder), runner.CODEX_REVIEWER)
+
+            start.assert_not_called()
+            self.assertEqual([path.name for path in Path(folder).iterdir()], [brief.name])
+
     def test_a_codex_brief_holding_a_capture_address_takes_no_reservation_and_writes_nothing(self) -> None:
         with tempfile.TemporaryDirectory() as folder:
             brief = Path(folder) / "review-brief-x.md"
@@ -688,7 +722,7 @@ class MaskedOutputTest(unittest.TestCase):
             with (
                 mock.patch.object(runner.budget, "start_run", return_value=reservation),
                 mock.patch.object(runner.budget, "abandon_run") as abandon,
-                mock.patch.object(runner, "mask_record_text", side_effect=TypeError("unexpected")),
+                mock.patch.object(runner, "mask_review_output_line", side_effect=TypeError("unexpected")),
                 redirect_stdout(io.StringIO()),
                 redirect_stderr(io.StringIO()) as errors,
             ):

@@ -27,7 +27,7 @@ ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT / "skills" / "outside-review"))
 
 import gemini_review as gemini
-from secret_fakes import CAPTURE_ADDRESS, CAPTURE_ID, FAKE
+from secret_fakes import CAPTURE_ADDRESS, CAPTURE_ID, FAKE, STORE_PHONE, make_phone
 from test_outside_review_run import open_on_full_disk, runner
 
 AGENT_SOURCE = ROOT / "gemini" / "config" / "agents" / f"{gemini.AGENT}.md"
@@ -1662,6 +1662,24 @@ class GeminiRunTest(unittest.TestCase):
         self.assertNotIn(FAKE, written)
         self.assertTrue(self.answer.read_text(encoding="utf-8").startswith("see https://www."))
 
+    def test_the_answer_and_the_log_reach_the_notes_folder_without_phone_numbers(self) -> None:
+        representative = make_phone("1588", "1234", separator="")
+        self.stream = [
+            refused_read_line(f"read {STORE_PHONE}"),
+            json.dumps({"event": "step_update", "step_update": {"state": "DONE", "tel": int(representative)}}),
+            result_line("SUCCESS", f"the store's number is {STORE_PHONE}"),
+        ]
+        self.agy_errors = f"warning {STORE_PHONE}\n"
+        returncode, _ = self.run_main()
+        written = self.answer.read_text(encoding="utf-8") + self.log.read_text(encoding="utf-8")
+        event = next(line for line in self.log.read_text(encoding="utf-8").split("\n") if '"tel"' in line)
+
+        self.assertEqual(returncode, 0)
+        self.assertNotIn(STORE_PHONE[3:], written)
+        self.assertNotIn(representative, written)
+        self.assertTrue(json.loads(event)["step_update"]["tel"].startswith("<masked"))
+        self.assertTrue(self.answer.read_text(encoding="utf-8").startswith("the store's number is <masked"))
+
     def test_a_write_that_fails_after_gemini_ran_keeps_the_files_and_says_so(self) -> None:
         with mock.patch.object(runner, "write_masked", side_effect=OSError(28, "No space left on device")):
             returncode, errors = self.run_main()
@@ -1701,6 +1719,15 @@ class GeminiRunTest(unittest.TestCase):
 
         self.assertEqual(returncode, runner.REFUSED_EXIT)
         self.assertIn("capture address", errors)
+        self.assertEqual(self.calls, [])
+        self.assertEqual(sorted(path.name for path in self.notes.iterdir()), [self.brief.name])
+
+    def test_a_brief_holding_a_phone_number_starts_nothing(self) -> None:
+        self.brief.write_text(f"Review {self.root}/app.py; the store's number is {STORE_PHONE}", encoding="utf-8")
+        returncode, errors = self.run_main()
+
+        self.assertEqual(returncode, runner.REFUSED_EXIT)
+        self.assertIn("phone number", errors)
         self.assertEqual(self.calls, [])
         self.assertEqual(sorted(path.name for path in self.notes.iterdir()), [self.brief.name])
 

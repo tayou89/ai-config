@@ -13,7 +13,7 @@ from pathlib import Path
 from typing import Any
 from unittest import mock
 
-from secret_fakes import CAPTURE_ADDRESS, CAPTURE_ID, DESIGN_LINK, FAKE, make_fake
+from secret_fakes import CAPTURE_ADDRESS, CAPTURE_ID, DESIGN_LINK, FAKE, MOBILE_PHONE, STORE_PHONE, make_fake
 from test_outside_review_run import load_module
 
 REPOSITORY_ROOT = Path(__file__).resolve().parent.parent
@@ -23,6 +23,7 @@ SECRET_VARIABLE = "API_TOKEN"
 MASK_START = "<masked secret: "
 
 transcript_text = load_module(TRANSCRIPT_SCRIPT, "transcript_text")
+PHONE_MASK = transcript_text.mask_review_text(STORE_PHONE, frozenset())
 
 
 def make_entry(kind: str, content: Any) -> str:
@@ -137,14 +138,36 @@ class TranscriptTextTest(unittest.TestCase):
             transcript_text.check_paths_apart(str(self.source), str(self.target))
         self.assertEqual(self.source.read_bytes(), original)
 
+    def test_phone_numbers_never_reach_the_text_or_the_copy(self) -> None:
+        """A tool result quoting a public-data response carries a store's number without separators after its field
+        name; the text and the copy both mask it, and the copy stays valid JSON (2026-12-28)."""
+        response = json.dumps({"TELNO": STORE_PHONE.replace("-", ""), "BPLC_NM": "가게"}, ensure_ascii=False)
+        tool_call = {"type": "tool_use", "name": "Bash", "input": {"command": f"grep '{STORE_PHONE}' rows.json"}}
+        lines = [
+            make_entry("assistant", [tool_call]),
+            make_entry("user", [{"type": "tool_result", "content": f"{response}\n{MOBILE_PHONE}"}]),
+            make_entry("assistant", [{"type": "text", "text": f"The store's number {STORE_PHONE} is gone."}]),
+        ]
+        self.source.write_text("\n".join(lines) + "\n", encoding=ENCODING)
+        transcript_text.convert_transcript(str(self.source), str(self.target))
+        text = self.target.read_text(encoding=ENCODING)
+        copy_lines = (self.folder / "transcript.masked.jsonl").read_text(encoding=ENCODING).splitlines()
+
+        for written in (text, *copy_lines):
+            self.assertNotIn(STORE_PHONE[3:], written)
+            self.assertNotIn(STORE_PHONE.replace("-", "")[3:], written)
+            self.assertNotIn(MOBILE_PHONE[4:], written)
+        self.assertEqual(text.count(PHONE_MASK), 2)
+        self.assertEqual("\n".join(copy_lines).count(PHONE_MASK), 4)
+        self.assertIn("가게", json.loads(copy_lines[1])["message"]["content"][0]["content"])
+
     def test_the_installed_command_finds_the_shared_rules_beside_the_skills(self) -> None:
         """Runs as the skill's instructions run it, from a copy laid out as the install lays out the Claude folder."""
         installed = self.folder / ".claude"
         script = installed / "skills" / "outside-review" / TRANSCRIPT_SCRIPT.name
 
         shutil.copytree(REPOSITORY_ROOT / "scripts", installed / "scripts")
-        script.parent.mkdir(parents=True)
-        shutil.copy2(TRANSCRIPT_SCRIPT, script)
+        shutil.copytree(TRANSCRIPT_SCRIPT.parent, script.parent)
         finished = subprocess.run(
             [sys.executable, "-I", str(script), str(self.source), str(self.target)],
             capture_output=True,
