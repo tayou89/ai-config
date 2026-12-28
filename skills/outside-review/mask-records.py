@@ -3,8 +3,8 @@ them still hold.
 
 The review tools mask capture addresses as they write (2026-12-23), and phone numbers from 2026-12-28; records written
 earlier, such as conversation texts and review logs in the notes and work-data folders, still hold them. This finds,
-under each folder given, the regular text files that hold one and masks only those values, with the same functions the
-tools use, so a JSON line stays one valid JSON line and no other text changes. Phone numbers are masked only in what
+under each folder given, the regular text files that hold one, or reads each record file given by itself, and masks only
+those values, with the same functions the tools use, so a JSON line stays one valid JSON line and no other text changes. Phone numbers are masked only in what
 the tools wrote for or from a reviewer (conversation texts and their masked copies, the reviewers' answers and logs),
 the records that carried store numbers from tool results to another vendor, so a report or rule that names a public
 office's number on purpose keeps it. Bytes that are not UTF-8, as in a record cut into fixed-size chunks, stay as
@@ -14,7 +14,7 @@ a failure. A file is written through a temporary
 file in its own folder and a rename, keeping its permissions and line endings, so no unmasked copy is kept. It prints
 counts only, never a value. Without --apply it changes nothing and prints what it would change.
 
-Usage: mask-records.py [--apply] <folder> [<folder> ...]
+Usage: mask-records.py [--apply] <folder or record file> [<folder or record file> ...]
 """
 
 import argparse
@@ -84,8 +84,8 @@ class RecordMask:
 
 
 @dataclass
-class FolderTotals:
-    folder: Path
+class TargetTotals:
+    target: Path
     files: int = 0
     addresses: int = 0
     phone_numbers: int = 0
@@ -99,7 +99,7 @@ class FolderTotals:
         return WRITE_FAILED_REASON in self.skipped or CHANGED_REASON in self.skipped
 
 
-def list_candidate_files(folder: Path, totals: FolderTotals) -> Iterator[Path]:
+def list_candidate_files(folder: Path, totals: TargetTotals) -> Iterator[Path]:
     """A link to a folder is never entered, and is named and counted as a link to a file is; a folder that cannot be
     read is counted as a failure rather than passed over."""
 
@@ -150,10 +150,13 @@ def replace_file(path: Path, text: str, state: FileState) -> bool:
         raise
 
 
-def mask_folder(folder: Path, is_applied: bool, now: float) -> FolderTotals:
-    totals = FolderTotals(folder)
+def mask_target(target: Path, is_applied: bool, now: float) -> TargetTotals:
+    """A folder is walked for its record files; a record file given by itself is masked alone, so a project can mask
+    one record without the others beside it."""
+    totals = TargetTotals(target)
+    paths = list_candidate_files(target, totals) if is_plain_folder(target) else iter([target])
 
-    for path in list_candidate_files(folder, totals):
+    for path in paths:
         try:
             mask_file(path, is_applied, now, totals)
         except OSError:
@@ -161,7 +164,7 @@ def mask_folder(folder: Path, is_applied: bool, now: float) -> FolderTotals:
     return totals
 
 
-def mask_file(path: Path, is_applied: bool, now: float, totals: FolderTotals) -> None:
+def mask_file(path: Path, is_applied: bool, now: float, totals: TargetTotals) -> None:
     """A link or a special file such as a pipe is never opened, so the walk neither leaves the folder nor waits on
     one."""
     details = path.lstat()
@@ -177,7 +180,7 @@ def mask_file(path: Path, is_applied: bool, now: float, totals: FolderTotals) ->
         mask_regular_file(path, is_applied, totals)
 
 
-def mask_regular_file(path: Path, is_applied: bool, totals: FolderTotals) -> None:
+def mask_regular_file(path: Path, is_applied: bool, totals: TargetTotals) -> None:
     state = read_state(path)
     masked = mask_record(path, read_text(path))
 
@@ -222,11 +225,11 @@ def make_verb(is_applied: bool) -> str:
     return "masked" if is_applied else "to mask"
 
 
-def describe_totals(totals: FolderTotals, is_applied: bool) -> str:
+def describe_totals(totals: TargetTotals, is_applied: bool) -> str:
     verb = make_verb(is_applied) + ("" if is_applied else DRY_RUN_NOTE)
     skipped = "".join(f", {count} skipped ({reason})" for reason, count in sorted(totals.skipped.items()))
 
-    return f"{totals.folder}: {totals.files} files, {describe_counts(totals.addresses, totals.phone_numbers)} {verb}{skipped}"
+    return f"{totals.target}: {totals.files} files, {describe_counts(totals.addresses, totals.phone_numbers)} {verb}{skipped}"
 
 
 def is_reviewer_record(path: Path, text: str) -> bool:
@@ -251,19 +254,45 @@ def is_plain_file(path: Path) -> bool:
     return path.is_file() and not path.is_symlink()
 
 
-def check_folders(folders: list[Path]) -> None:
-    """A folder given as a link is refused too, since the walk would follow it."""
-    refused = [str(folder) for folder in folders if folder.is_symlink() or not folder.is_dir()]
+def is_plain_folder(path: Path) -> bool:
+    """A link to a folder is not one, so the walk never leaves the folder it was given."""
+    return stat.S_ISDIR(read_mode(path))
+
+
+def check_targets(targets: list[Path]) -> None:
+    """A folder or file given as a link is refused too, since the walk would follow it, and so is a file whose name
+    no record has, as the walk passes it over."""
+    refused = [str(target) for target in targets if not is_target(target)]
 
     if refused:
-        raise ValueError(f"Not a folder: {', '.join(refused)}")
+        raise ValueError(f"Not a folder or a record file: {', '.join(refused)}")
+
+
+def is_target(path: Path) -> bool:
+    mode = read_mode(path)
+
+    return stat.S_ISDIR(mode) or (stat.S_ISREG(mode) and path.suffix in RECORD_SUFFIXES)
+
+
+def read_mode(path: Path) -> int:
+    """A path that cannot be read, or whose folder cannot be, reads as nothing there, so it is refused or skipped
+    rather than stopping the run; a link is read as a link, never followed."""
+    try:
+        return path.lstat().st_mode
+    except OSError:
+        return 0
 
 
 def parse_arguments(argv: list[str]) -> argparse.Namespace:
     parser = argparse.ArgumentParser(description="Mask capture addresses and phone numbers left in review records.")
 
     parser.add_argument("--apply", action="store_true", help="write the masked files; without it nothing changes")
-    parser.add_argument("folders", nargs="+", type=Path, help="folders to look through, links not followed")
+    parser.add_argument(
+        "targets",
+        nargs="+",
+        type=Path,
+        help="folders to look through and record files to mask alone, links not followed",
+    )
     return parser.parse_args(argv)
 
 
@@ -272,15 +301,15 @@ def main(argv: list[str]) -> int:
     now = time.time()
 
     try:
-        check_folders(arguments.folders)
+        check_targets(arguments.targets)
     except ValueError as error:
         print(f"mask-records: {error}", file=sys.stderr)
         return REFUSED_EXIT
     else:
-        totals = [mask_folder(folder, arguments.apply, now) for folder in arguments.folders]
+        totals = [mask_target(target, arguments.apply, now) for target in arguments.targets]
 
-        print("\n".join(describe_totals(folder_totals, arguments.apply) for folder_totals in totals))
-        return FAILED_EXIT if any(folder_totals.has_failure() for folder_totals in totals) else 0
+        print("\n".join(describe_totals(target_totals, arguments.apply) for target_totals in totals))
+        return FAILED_EXIT if any(target_totals.has_failure() for target_totals in totals) else 0
 
 
 if __name__ == "__main__":
