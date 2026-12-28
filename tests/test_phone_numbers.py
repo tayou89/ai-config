@@ -111,6 +111,9 @@ READABLE_TEXTS = {
     "item number before a range": "#02 1500-1600 and 02 1500-3000원",
     "spaced dash before a short range": "02 100 - 2000",
     "product name": "iPhone16: 1500-2000만원",
+    "line ranges joined by en dashes": "600, 1550\u20132900, 3140",
+    "range joined by an em dash": "1600\u20142700",
+    "code-quoted line range before a unit": "(`1850-5080`줄)",
 }
 
 
@@ -408,6 +411,18 @@ class PhoneNumbersTest(unittest.TestCase):
         self.assertEqual(mask_line(f"not json {STORE_PHONE}"), f"not json {PHONE_MASK}")
         self.assertEqual(mask_line(f'  "{STORE_PHONE}"\n'), f'  "{PHONE_MASK}"\n')
         self.assertEqual(mask_line(f'  {{"tel": "{STORE_PHONE}"}}\n'), f'  {{"tel": "{PHONE_MASK}"}}\n')
+
+    def test_a_dash_of_ranges_keeps_a_phone_word_or_a_falling_pair_masked(self) -> None:
+        """An en dash marks a rising range, so it leaves the pair readable only with no phone word near it and the
+        second part above the first (old review records, 2026-12-28)."""
+        texts = [
+            "대표전화 " + make_phone("1588", "2000", separator="\u2013"),
+            "see " + make_phone("1588", "1234", separator="\u2013"),
+        ]
+
+        for text in texts:
+            with self.subTest(text[:4]):
+                self.assertEqual(count(text), 1)
 
     def test_a_type_key_holding_no_text_names_no_kind(self) -> None:
         """A tool's JSON result may hold "type" as an object or a list, which once stopped the re-masking of old
