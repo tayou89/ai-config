@@ -260,7 +260,9 @@ SPLIT_POSITIONAL_LISTS = frozenset(
     }
 )
 GLOB_PATTERN = re.compile(r"[*?\[]")
-EXPANDING_PATTERN = re.compile(r"[*?]|\[[^\]]+\]|\{[^{}]*(?:,|\.\.)[^{}]*\}")
+_BRACE_EXPANSION = r"\{[^{}]*(?:,|\.\.)[^{}]*\}"
+EXPANDING_PATTERN = re.compile(rf"[*?]|\[[^\]]+\]|{_BRACE_EXPANSION}")
+_BRACE_PATTERN = re.compile(_BRACE_EXPANSION)
 FIELD_SEPARATOR_VARIABLE = "IFS"
 POSITIONAL_ARRAY_NAME = "argv"
 POSITIONAL_ASSIGNMENT_PATTERN = re.compile(r"^(?:argv(?:\[[^\]]*\])?|[0-9]+)\+?=")
@@ -1086,8 +1088,15 @@ RSYNC_REMOVE_OPTIONS = frozenset({"--remove-source-files", "--remove-sent-files"
 REMOTE_COPY_PROGRAMS = frozenset({RSYNC_PROGRAM, SECURE_COPY_PROGRAM})
 SSH_VALUE_LETTERS = "BDEFIJLOPQRSWbceilmopw"
 SECURE_COPY_VALUE_LETTERS = "DFJMPSXcilo"
+SFTP_VALUE_LETTERS = "BbcDFiJloPRSsX"
+_SFTP_PROGRAM = "sftp"
+_SSH_FAMILY_VALUE_LETTERS = {
+    SSH_PROGRAM: SSH_VALUE_LETTERS,
+    SECURE_COPY_PROGRAM: SECURE_COPY_VALUE_LETTERS,
+    _SFTP_PROGRAM: SFTP_VALUE_LETTERS,
+}
 SSH_LOG_LETTER = "E"
-_PLAIN_SSH_LETTERS = frozenset("46AaCfGgKkNnqsTtVvXxYyBbceIimp")
+_PLAIN_SSH_LETTERS = frozenset("46AaCfGgKkNnqsTtVvXxYyBbceimp")
 _PLAIN_SECURE_COPY_LETTERS = frozenset("12346ABCOTdpqrsvPcil")
 _SECURE_COPY_SERVER_LETTERS = frozenset("ft")
 INSTALLED_PROGRAM_FOLDERS = frozenset({"/bin", "/sbin", "/usr/bin", "/usr/sbin", "/usr/local/bin", "/opt/homebrew/bin"})
@@ -1097,8 +1106,11 @@ _REMOTE_SHELL_SEPARATOR = " "
 _OPENRSYNC_SHELL_SEPARATORS = frozenset(" \t\n\v\f\r")
 _SEARCH_PATH_NAMES = frozenset({SEARCH_PATH_VARIABLE, SEARCH_PATH_ARRAY, NAME_REFERENCE_KEY})
 _OPTION_ALIAS_HOME_NAMES = frozenset({HOME_VARIABLE, NAME_REFERENCE_KEY})
-_POPT_SETTING_FILES = ("/etc/popt", "/usr/local/etc/popt", "/opt/homebrew/etc/popt", "~/.popt")
-_POPT_SETTING_FOLDERS = ("/etc/popt.d", "/usr/local/etc/popt.d", "/opt/homebrew/etc/popt.d")
+# The folders Homebrew installs into: /usr/local on an Intel Mac, /opt/homebrew on Apple silicon, and Linuxbrew's
+# shared and per-user folders (Homebrew's installation docs).
+HOMEBREW_FOLDERS = ("/usr/local", "/opt/homebrew", "/home/linuxbrew/.linuxbrew", "~/.linuxbrew")
+_POPT_SETTING_FILES = ("/etc/popt", *(folder + "/etc/popt" for folder in HOMEBREW_FOLDERS), "~/.popt")
+_POPT_SETTING_FOLDERS = ("/etc/popt.d", *(folder + "/etc/popt.d" for folder in HOMEBREW_FOLDERS))
 _RSYNC_SHELL_OPTIONS = frozenset({"-e", "--rsh"})
 _RSYNC_SHELL_VARIABLE = "RSYNC_RSH"
 _POSIX_ORDER_NAMES = frozenset({"POSIXLY_CORRECT", "POSIX_ME_HARDER", NAME_REFERENCE_KEY})
@@ -2332,6 +2344,19 @@ class CommandCall:
         else:
             return [split_rsync_words(words)]
 
+    def list_rsync_shell_splits(self) -> list[list[str] | None]:
+        """The words of each remote shell an rsync call is given, `-e`, `--rsh`, or `RSYNC_RSH`, as rsync 3 and as
+        openrsync split it, since a guard cannot tell which rsync runs, with None for a split that fails, as on a quote
+        left open; none for another program (follow-up of 2026-12-17)."""
+        if self.read_program_name() == RSYNC_PROGRAM:
+            return [
+                split(shell)
+                for shell in self._list_rsync_shells()
+                for split in (_split_remote_shell, _split_openrsync_shell)
+            ]
+        else:
+            return []
+
     def count_remote_command_words(self, is_elsewhere: HostJudge) -> int:
         """How many words at the end of an ssh call form the command it runs on another computer, whose paths are that
         computer's. None count unless ssh leaves the machine to the user's ssh settings (`keeps_host_lookup`) and
@@ -2374,6 +2399,90 @@ class CommandCall:
         hidden = (self.argv[index] for index in self.dynamic_words if index < len(self.argv))
 
         return self.dynamic_name or self.unknown_arguments or any(map(_may_hide_option, hidden))
+
+    def may_hide_ssh_options(self) -> bool:
+        """Whether a word known only when the line runs may be read as an option where ssh, scp, or sftp looks for one:
+        each word not taken as an option's value, up to and with the first operand, and for ssh after its machine too,
+        up to and with the first word of its command, unless `--` ends them (ssh.c and scp.c, read 2026-12-16), so a
+        quoted value as in `-p "$port"` and a pattern with a written start as in `build/*.zip` do not count; a value
+        that may become several words, as `-p $port` or a brace expansion, moves the words after it into those places,
+        and so may a pattern that matches nothing (follow-up of 2026-12-17; reviews of the plan and the code,
+        2026-12-28)."""
+        program = self.read_program_name()
+        value_letters = _SSH_FAMILY_VALUE_LETTERS.get(program, SSH_VALUE_LETTERS)
+        places, value_places = _list_ssh_option_places(self.argv[1:], value_letters, program == SSH_PROGRAM)
+        positions = [index + 1 for index in places]
+        values = [index + 1 for index in value_places]
+
+        return self._may_hide_options_at(positions, values, value_letters) or self._may_move_into_options(
+            positions, value_letters
+        )
+
+    def may_hide_rsync_options(self) -> bool:
+        """Whether a word known only when the line runs may be read as an option where rsync looks for one, which is
+        every word before `--` that no way rsync may read the call takes as an option's value, since rsync reads options
+        among its operands too, or may become several words in an option's value (follow-up of 2026-12-17; review of the
+        plan, 2026-12-28)."""
+        readings = [set(reading.value_positions) for reading in self.list_rsync_readings()]
+        taken = set.union(*readings)
+        values = set.intersection(*readings)
+        end = next(
+            (index for index, word in enumerate(self.argv[1:]) if word == OPTION_END and index not in taken),
+            len(self.argv) - 1,
+        )
+        positions = [index + 1 for index in range(end) if index not in values]
+        taken_values = [index + 1 for index in sorted(taken) if index < end]
+
+        return self._may_hide_options_at(positions, taken_values, _RSYNC_VALUE_LETTERS)
+
+    def may_set_variable(self, name: str) -> bool:
+        """Whether the call, or the line before it, may set the variable: on the call, by an assignment, `export`, or
+        `read` the line runs, or through a name reference, which may set any."""
+        names = self._list_set_variables()
+
+        return name in names or NAME_REFERENCE_KEY in names
+
+    def may_set_rsync_shell(self) -> bool:
+        """Whether the line sets `RSYNC_RSH` before the call, or a name reference that may set any variable, which an
+        `export` passes on to rsync with a value the call does not show (review of the plan, 2026-12-16)."""
+        return not self.line_variables.isdisjoint({_RSYNC_SHELL_VARIABLE, NAME_REFERENCE_KEY})
+
+    def may_change_search_path(self) -> bool:
+        """Whether PATH, or zsh's `path`, may differ for the call from the shell's own: set on the call or by the line,
+        or through a name reference, which may set any variable; or whether a `hash` the line runs may tie a program's
+        name to another file (review of the code, 2026-12-17)."""
+        names = self._list_set_variables()
+
+        return not names.isdisjoint(_SEARCH_PATH_NAMES) or any(name.startswith(HASHED_PROGRAM_PREFIX) for name in names)
+
+    def _may_hide_options_at(self, positions: Sequence[int], values: Sequence[int], value_letters: str) -> bool:
+        """Whether a word known only when the line runs may be an option at one of `positions` in `argv`, or may split
+        into several words before the last of them or in one of the option values at `values`, which may hold options
+        and move the words after it; a program name known only then and words another program adds count too."""
+        last = max(positions, default=0)
+        hidden = self.dynamic_words | self.uncounted_words
+        may_split = any(index <= last and UNKNOWN_TEXT_START in self.argv[index] for index in self.uncounted_words)
+        may_spread = any(index in self.uncounted_words for index in values)
+        may_start = any(_may_start_option(self.argv[index], value_letters) for index in positions if index in hidden)
+
+        return self.dynamic_name or self.unknown_arguments or may_split or may_spread or may_start
+
+    def _may_move_into_options(self, positions: Sequence[int], value_letters: str) -> bool:
+        """Whether a pattern of file names at one of `positions` in `argv` may match nothing, as bash's `nullglob` and
+        zsh's `(N)` make it, while a word after it is or may be an option: the words after it then move forward, so
+        that word may land where ssh and its kin read options, which they stop reading at the first operand (review of
+        the code, 2026-12-28)."""
+        hidden = self.dynamic_words | self.uncounted_words
+        first = min(
+            (index for index in positions if index in self.uncounted_words and GLOB_PATTERN.search(self.argv[index])),
+            default=len(self.argv),
+        )
+
+        return any(
+            word.startswith(OPTION_PREFIX) or (index in hidden and _may_start_option(word, value_letters))
+            for index, word in enumerate(self.argv)
+            if index > first
+        )
 
     def _list_own_rsync_readings(self) -> list[RsyncWords]:
         return self.list_rsync_readings() if self.read_program_name() == RSYNC_PROGRAM else []
@@ -2470,15 +2579,14 @@ class CommandCall:
     def _list_ssh_word_lists(self) -> list[list[str]]:
         """The words after the program's name of each ssh the call runs on this computer: itself, or rsync's remote
         shells, split as rsync splits them."""
-        program = self.read_program_name()
-        shells = [words for shell in self._list_rsync_shells() for words in _list_remote_shell_splits(shell)]
-
-        if program == SSH_PROGRAM:
+        if self.read_program_name() == SSH_PROGRAM:
             return [self.argv[1:]]
-        elif program == RSYNC_PROGRAM:
-            return [words[1:] for words in shells if words and os.path.basename(words[0]) == SSH_PROGRAM]
         else:
-            return []
+            return [
+                words[1:]
+                for words in self.list_rsync_shell_splits()
+                if words and os.path.basename(words[0]) == SSH_PROGRAM
+            ]
 
     def _place_operand(self, word: str, is_elsewhere: HostJudge) -> list[str]:
         """Where an operand lands on this computer: an rsync or scp target where `_place_copy_target` places it; other
@@ -2591,14 +2699,13 @@ class CommandCall:
         the line may change, which picks the ssh rsync starts by name (scp(1), rsync(1); review of the plan and the code,
         2026-12-16 and 2026-12-17)."""
         copy_options = split_ssh_words(self.argv[1:], SECURE_COPY_VALUE_LETTERS)[0]
-        sets_shell = not self.line_variables.isdisjoint({_RSYNC_SHELL_VARIABLE, NAME_REFERENCE_KEY})
 
         if self.read_program_name() == SECURE_COPY_PROGRAM:
             return not _PLAIN_SECURE_COPY_LETTERS.issuperset(letter for letter, _ in copy_options)
         else:
             return (
-                sets_shell
-                or self._may_change_search_path()
+                self.may_set_rsync_shell()
+                or self.may_change_search_path()
                 or not all(map(_is_plain_ssh_shell, self._list_rsync_shells()))
             )
 
@@ -2608,15 +2715,7 @@ class CommandCall:
         by that name first (review of the code, 2026-12-17)."""
         written = self.argv[0]
 
-        return _is_system_program(written, name) and (written != name or not self._may_change_search_path())
-
-    def _may_change_search_path(self) -> bool:
-        """Whether PATH, or zsh's `path`, may differ for the call from the shell's own: set on the call or by the line,
-        or through a name reference, which may set any variable; or whether a `hash` the line runs may tie a program's
-        name to another file (review of the code, 2026-12-17)."""
-        names = self._list_set_variables()
-
-        return not names.isdisjoint(_SEARCH_PATH_NAMES) or any(name.startswith(HASHED_PROGRAM_PREFIX) for name in names)
+        return _is_system_program(written, name) and (written != name or not self.may_change_search_path())
 
     def _may_read_option_aliases(self) -> bool:
         """Whether rsync may take options the line does not show from popt settings, which rsync 3 reads as a client
@@ -2713,11 +2812,27 @@ class CommandCall:
 @dataclass(frozen=True)
 class RsyncWords:
     """rsync's words in one way rsync may read them: its options, a long one under each full name its start may stand
-    for, with their values; its operands; and whether every option was read for sure."""
+    for, with their values; its operands; whether every option was read for sure; and the positions of the words an
+    option took as its value."""
 
     options: tuple[tuple[str, str], ...]
     operands: tuple[str, ...]
     is_read: bool
+    value_positions: tuple[int, ...] = ()
+
+
+@dataclass(frozen=True)
+class _SshWordWalk:
+    """Where OpenSSH's option reader stopped in a list of words: the options with their values, the positions of the
+    option words and of the values they took, where the words after the options start, whether a first operand
+    stopped it rather than `--` or the end, and the letter still waiting for its value at the end, or ""."""
+
+    options: list[tuple[str, str]]
+    positions: list[int]
+    values: list[int]
+    rest_start: int
+    has_operand: bool
+    pending: str
 
 
 @dataclass(frozen=True)
@@ -12028,21 +12143,42 @@ def _is_short_option(text: str) -> bool:
 def split_ssh_words(arguments: Sequence[str], value_letters: str) -> tuple[list[tuple[str, str]], list[str]]:
     """The options, each letter with its value, and the words from the first operand on, as ssh and its kin read
     them: OpenSSH's option reader stops at the first operand or at `--` (ssh.c and scp.c, read 2026-12-16)."""
+    options, rest, _ = read_ssh_words(arguments, value_letters)
+
+    return options, rest
+
+
+def read_ssh_words(arguments: Sequence[str], value_letters: str) -> tuple[list[tuple[str, str]], list[str], str]:
+    """`split_ssh_words` with the letter still waiting for its value at the end, or "" when none waits, which then
+    takes the next word a program adds, as rsync adds the machine after its remote shell, so `-e 'ssh -p'` reads the
+    machine as the port and the word after it as the machine (ssh.c; review of the plan, 2026-12-28)."""
+    walk = _walk_ssh_words(arguments, value_letters)
+
+    return walk.options, list(arguments[walk.rest_start :]), walk.pending
+
+
+def _walk_ssh_words(arguments: Sequence[str], value_letters: str) -> _SshWordWalk:
+    """One pass of OpenSSH's option reader over `arguments`, up to the first operand or `--` (ssh.c and scp.c, read
+    2026-12-16), for the readers that need its options, their places, or where it stopped."""
     options: list[tuple[str, str]] = []
+    positions: list[int] = []
+    values: list[int] = []
     pending = ""
 
     for index, argument in enumerate(arguments):
         if pending:
             options.append((pending, argument))
+            values.append(index)
             pending = ""
         elif argument == OPTION_END:
-            return options, list(arguments[index + 1 :])
+            return _SshWordWalk(options, positions, values, index + 1, False, "")
         elif _is_short_option(argument):
             group, pending = _read_option_group(argument[1:], value_letters)
             options.extend(group)
+            positions.append(index)
         else:
-            return options, list(arguments[index:])
-    return options, []
+            return _SshWordWalk(options, positions, values, index, True, "")
+    return _SshWordWalk(options, positions, values, len(arguments), False, pending)
 
 
 def _read_option_group(letters: str, value_letters: str) -> tuple[list[tuple[str, str]], str]:
@@ -12057,6 +12193,31 @@ def _read_option_group(letters: str, value_letters: str) -> tuple[list[tuple[str
         return [*flags, (letters[position], value)], ""
     else:
         return flags, letters[position]
+
+
+def _list_ssh_option_places(
+    arguments: Sequence[str],
+    value_letters: str,
+    reads_after_operand: bool,
+) -> tuple[list[int], list[int]]:
+    """The positions among `arguments` where ssh or one of its kin looks for an option, and those of the words it takes
+    as option values: each word not taken as a value, up to and with the first operand, which ends them as `--` does,
+    and when `reads_after_operand`, as for ssh's machine, again after it up to and with the first word of its command,
+    unless `--` came before the machine (ssh.c and scp.c, read 2026-12-16), as `split_ssh_command` reads them."""
+    walk = _walk_ssh_words(arguments, value_letters)
+    operand = walk.rest_start
+    later, later_values = (
+        _list_ssh_option_places(arguments[operand + 1 :], value_letters, False)
+        if walk.has_operand and reads_after_operand
+        else ([], [])
+    )
+    shifted = [operand + 1 + place for place in later]
+    shifted_values = [operand + 1 + place for place in later_values]
+
+    if walk.has_operand:
+        return [*walk.positions, operand, *shifted], [*walk.values, *shifted_values]
+    else:
+        return walk.positions, walk.values
 
 
 def split_ssh_command(arguments: Sequence[str]) -> SshCommand:
@@ -12081,30 +12242,45 @@ def split_rsync_words(words: Sequence[str], keeps_posix_order: bool = False) -> 
     and some do not, leaves the call not read for sure (review of the code, 2026-12-16)."""
     options: list[tuple[str, str]] = []
     operands: list[str] = []
+    value_positions: list[int] = []
     is_read = True
-    remaining = iter(words)
+    remaining = iter(enumerate(words))
 
-    for word in remaining:
+    for _, word in remaining:
         if operands and keeps_posix_order:
             operands.append(word)
         elif word == OPTION_END:
-            operands.extend(remaining)
+            operands.extend(rest for _, rest in remaining)
         elif word.startswith(LONG_OPTION_PREFIX):
             written, separator, value = word.partition(_OPTION_VALUE_SEPARATOR)
             names = _list_rsync_option_names(written)
             takes_values = {name in _RSYNC_VALUE_OPTIONS for name in names}
-            option_value = next(remaining, "") if takes_values == {True} and not separator else value
+            option_value = (
+                _take_option_value(remaining, value_positions) if takes_values == {True} and not separator else value
+            )
 
             is_read = is_read and len(takes_values) == 1
             options.extend((name, option_value) for name in names or [written])
         elif _is_short_option(word):
             group, pending = _read_option_group(word[1:], _RSYNC_VALUE_LETTERS)
-            letters = [*group, *([(pending, next(remaining, ""))] if pending else [])]
+            letters = [*group, *([(pending, _take_option_value(remaining, value_positions))] if pending else [])]
 
             options.extend((OPTION_PREFIX + letter, value) for letter, value in letters)
         else:
             operands.append(word)
-    return RsyncWords(tuple(options), tuple(operands), is_read)
+    return RsyncWords(tuple(options), tuple(operands), is_read, tuple(value_positions))
+
+
+def _take_option_value(remaining: Iterator[tuple[int, str]], value_positions: list[int]) -> str:
+    """The next word, which an option takes as its value, with its position added to `value_positions`; "" when no
+    word is left."""
+    taken = next(remaining, None)
+
+    if taken is None:
+        return ""
+    else:
+        value_positions.append(taken[0])
+        return taken[1]
 
 
 def _list_rsync_option_names(written: str) -> list[str]:
@@ -12130,19 +12306,52 @@ def _may_hide_option(word: str) -> bool:
     )
 
 
+def _may_start_option(word: str, value_letters: str) -> bool:
+    """Whether a word known only when the line runs may be read as an option of the run's choosing, or move the words
+    after it: it starts with unknown text, a pattern of file names, or a brace expansion, which may become words that
+    start with `-` (bash(1)); it is an option whose name holds some, for a group of letters before the first that takes
+    a value (follow-up of 2026-12-17); it is a group of letters with a brace expansion anywhere, or a long option with
+    one that starts before its `=`, whose words may each have other letters, names, or values, as
+    `-{p22,oProxyCommand=x}` gives `-p22 -oProxyCommand=x`, while `--exclude={a,b}` only repeats the option; or its
+    letters end in one that takes a value given only as unknown text, which may be empty, so that letter takes the next
+    word and the words after it move, as `-l"$EMPTY"` does (reviews of the code, 2026-12-28)."""
+    text = word.replace(DYNAMIC_PLACEHOLDER, "")
+    brace = _BRACE_PATTERN.search(text)
+
+    if word.startswith(LONG_OPTION_PREFIX):
+        name, value = word.partition(_OPTION_VALUE_SEPARATOR)[0], ""
+        spreads = brace is not None and brace.start() < len(text.partition(_OPTION_VALUE_SEPARATOR)[0])
+    elif word.startswith(OPTION_PREFIX):
+        letters = word[len(OPTION_PREFIX) :]
+        position = next((index for index, letter in enumerate(letters) if letter in value_letters), len(letters))
+        name, value = letters[:position], letters[position + 1 :]
+        spreads = brace is not None
+    else:
+        name, value, spreads = "", "", False
+    return (
+        word.startswith(UNKNOWN_TEXT_START)
+        or EXPANDING_PATTERN.match(word) is not None
+        or UNKNOWN_TEXT_START in name
+        or EXPANDING_PATTERN.search(name) is not None
+        or spreads
+        or value.startswith(UNKNOWN_TEXT_START)
+    )
+
+
 def _is_plain_ssh_shell(text: str) -> bool:
     """Whether an rsync remote shell is ssh itself, by its bare name or from a system folder, given only options that
-    leave the machine to the user's ssh settings, and written without quotes or backslashes, which rsync and openrsync
+    leave the machine to the user's ssh settings and none still waiting for its value, which would take the machine
+    rsync adds (review of the plan, 2026-12-28), and written without quotes or backslashes, which rsync and openrsync
     may split by rules of their own, and with no blank but spaces, since openrsync also splits at tabs and line ends
     where rsync 3 does not (rsync(1), ssh(1), openrsync's fargs.c; review of the plan and the code, 2026-12-16 and
     2026-12-17)."""
     words = _split_remote_shell(text) or []
-    options, operands = split_ssh_words(words[1:], SSH_VALUE_LETTERS)
+    options, operands, pending = read_ssh_words(words[1:], SSH_VALUE_LETTERS)
     letters = {letter for letter, _ in options}
     is_ssh = bool(words) and _is_system_program(words[0], SSH_PROGRAM)
     is_plain_text = _SHELL_QUOTING_CHARACTERS.isdisjoint(text) and text.isprintable()
 
-    return is_ssh and not operands and letters <= _PLAIN_SSH_LETTERS and is_plain_text
+    return is_ssh and not operands and letters <= _PLAIN_SSH_LETTERS and is_plain_text and not pending
 
 
 def _split_remote_shell(text: str) -> list[str] | None:
@@ -12215,14 +12424,6 @@ def _split_openrsync_shell(text: str) -> list[str] | None:
     return [*words, *(["".join(characters[start:])] if len(characters) > start else [])]
 
 
-def _list_remote_shell_splits(text: str) -> list[list[str]]:
-    """An rsync remote shell's words as rsync 3 and as openrsync split them, since the guard cannot tell which rsync
-    runs; a shell either refuses is left out, as it starts nothing."""
-    splits = [_split_remote_shell(text), _split_openrsync_shell(text)]
-
-    return [words for words in splits if words]
-
-
 def _is_system_program(written: str, name: str) -> bool:
     """Whether a program comes by its bare name, which the shell finds on PATH, or from a system folder, rather than
     from a file the line may have put in place of the real one (review of the code, 2026-12-16)."""
@@ -12234,7 +12435,7 @@ def _has_rsync_option_aliases() -> bool:
     names the program (popt's poptconfig.c): the system's files and folders where popt may look and the user's
     `~/.popt`; one that cannot be read counts, since it may."""
     try:
-        folders = [folder for folder in _POPT_SETTING_FOLDERS if os.path.isdir(folder)]
+        folders = [folder for folder in map(os.path.expanduser, _POPT_SETTING_FOLDERS) if os.path.isdir(folder)]
         paths = [
             *map(os.path.expanduser, _POPT_SETTING_FILES),
             *(os.path.join(folder, name) for folder in folders for name in sorted(os.listdir(folder))),

@@ -136,8 +136,10 @@ try:
         GH_EXECUTABLES,
         GH_HELP_COMMAND,
         GLOB_PATTERN,
+        HOMEBREW_FOLDERS,
         ORIGIN_SEPARATOR,
         SECURE_COPY_VALUE_LETTERS,
+        SFTP_VALUE_LETTERS,
         SHEBANG,
         SSH_VALUE_LETTERS,
         TEMP_DIRECTORY_VARIABLE,
@@ -154,6 +156,8 @@ try:
         parse_git_command,
         read_embedded_tool,
         read_gh_commands,
+        read_installed_program_name,
+        read_ssh_words,
         split_ssh_command,
         split_ssh_words,
         writes_other_repository,
@@ -249,7 +253,16 @@ _ASKED_HOME_PATHS = (
     "~/.gitconfig",
     "~/.config/git",
     "~/Library/LaunchAgents",
+    # The user service manager's units and its own settings, whose DefaultEnvironment and ManagerEnvironment reach every
+    # service it starts (systemd-user.conf(5)), and the variables it gives them (environment.d(5); follow-up of
+    # 2026-12-08); the folders inside are listed too, since a write under a folder only the run decides is matched by
+    # the last two parts of an asked path.
+    "~/.config/systemd",
     "~/.config/systemd/user",
+    "~/.config/systemd/user.conf",
+    "~/.config/systemd/user.conf.d",
+    "~/.config/environment.d",
+    "~/.local/share/systemd",
     # What the scheduled install runs as claude and codex: the commands and the folders their links lead to (master's
     # decision and review of the code, 2026-12-17).
     "~/.local/bin",
@@ -261,6 +274,8 @@ _ASKED_HOME_PATHS = (
     "~/.ssh/authorized_keys",
     "~/.ssh/config",
 )
+# Names the folder Homebrew installs into when it is another than those `HOMEBREW_FOLDERS` lists.
+_HOMEBREW_PREFIX_VARIABLE = "HOMEBREW_PREFIX"
 _PROJECT_CONFIG_NAME = ".claude"
 _WORKTREES_FOLDER = "worktrees"
 _PROJECT_MCP_FILE = ".mcp.json"
@@ -502,9 +517,87 @@ _EXIT_WORKTREE_TOOL = "ExitWorktree"
 _DISCARD_KEY = "discard_changes"
 _CRONTAB_PROGRAM = "crontab"
 _CRONTAB_LIST_OPTION = "-l"
+_SERVICE_PROGRAM = "systemctl"
+_LAUNCHD_PROGRAM = "launchctl"
+# The actions that change the variables a service manager gives every job or service it starts later, or what starts:
+# the user manager's environment and a unit's properties, and the edits, links, and enables that write units without
+# naming their folder (systemctl(1)), and launchd's environment (launchctl(1); `config` sets the PATH and umask of every
+# later service).
+_SERVICE_ENVIRONMENT_ACTIONS: dict[str, frozenset[str]] = {
+    _SERVICE_PROGRAM: frozenset(
+        {
+            "set-environment",
+            "unset-environment",
+            "import-environment",
+            "set-property",
+            "edit",
+            "link",
+            "enable",
+            "reenable",
+            "add-wants",
+            "add-requires",
+            "preset",
+            "preset-all",
+        }
+    ),
+    _LAUNCHD_PROGRAM: frozenset({"setenv", "unsetenv", "config"}),
+}
+# systemctl's options that take a value, as its letters and its long names, so a value such as `-H link` is not read as
+# the action (systemctl(1); `--kill-who` is an older name of `--kill-whom`, review of the code, 2026-12-28).
+_SYSTEMCTL_VALUE_LETTERS = "CHMPnopst"
+_SYSTEMCTL_VALUE_OPTIONS = frozenset(
+    {
+        "--capsule",
+        "--host",
+        "--machine",
+        "--type",
+        "--property",
+        "--signal",
+        "--output",
+        "--lines",
+        "--root",
+        "--image",
+        "--state",
+        "--kill-who",
+        "--kill-whom",
+        "--kill-value",
+        "--what",
+        "--job-mode",
+        "--timestamp",
+        "--drop-in",
+        "--preset-mode",
+        "--message",
+        "--when",
+        "--legend",
+        "--reboot-argument",
+        "--boot-loader-entry",
+        "--boot-loader-menu",
+        "--image-policy",
+        "--check-inhibitors",
+    }
+)
+_ACTIVATION_ENVIRONMENT_PROGRAM = "dbus-update-activation-environment"
+# General D-Bus callers reach the same environments through the managers' methods: SetEnvironment, UnsetEnvironment,
+# and UnsetAndSetEnvironment of systemd's manager, and UpdateActivationEnvironment of the bus itself; and what starts
+# through the manager's methods behind systemctl's set-property, enable, reenable, link, preset, preset-all, add-wants,
+# and add-requires, and transient units (org.freedesktop.systemd1(5); review of the code, 2026-12-28). Each is matched
+# as part of a word, so ReenableUnitFiles, EnableUnitFilesWithFlags, and PresetUnitFilesWithMode count too.
+_BUS_CALL_PROGRAMS = frozenset({"busctl", "gdbus", "dbus-send"})
+_BUS_CHANGE_METHODS = (
+    "setenvironment",
+    "updateactivationenvironment",
+    "setunitproperties",
+    "starttransientunit",
+    "enableunitfiles",
+    "linkunitfiles",
+    "presetunitfiles",
+    "presetallunitfiles",
+    "adddependencyunitfiles",
+)
 _AGENT_SETTING_GROUPS = frozenset({"config", "mcp", "plugin", "plugins"})
 _SETTING_READ_ACTIONS = frozenset({"list", "get", "show", "details", "validate", "help"})
 _HELP_OPTIONS = frozenset({_LONG_HELP_OPTION, "-h"})
+_ACTIVATION_READ_OPTIONS = frozenset({_LONG_HELP_OPTION, _VERSION_OPTION})
 _MCP_ADD_WORDS = ("mcp", "add")
 _ADDED_COMMAND_OFFSET = len(_MCP_ADD_WORDS) + 1
 _ORCA_PROGRAM = "orca"
@@ -694,8 +787,14 @@ _ORCA_OUTWARD_GROUPS = frozenset(
 _DEFAULTS_PROGRAM = "defaults"
 _DEFAULTS_WRITES = frozenset({"write", "delete", "import", "rename"})
 _APP_DOMAIN_MARK = "com.anthropic"
-_XDG_CONFIG_VARIABLE = "XDG_CONFIG_HOME"
-_GIT_SETTINGS_FOLDER = "git"
+# The asked folders that live under the XDG base folders when they are set: Git's settings, the user service manager's
+# units and settings, the variables it gives services, and the programs a desktop session starts (systemd.unit(5),
+# environment.d(5), the XDG autostart specification); its units under the data and runtime folders too.
+_XDG_ASKED_FOLDERS: dict[str, tuple[str, ...]] = {
+    "XDG_CONFIG_HOME": ("git", "systemd", "environment.d", "autostart"),
+    "XDG_DATA_HOME": ("systemd",),
+    "XDG_RUNTIME_DIR": ("systemd",),
+}
 _GIT_CONFIG_SUBCOMMAND = "config"
 _MIN_SECRET_VALUE_LENGTH = 8
 _FILE_PATTERN_START = re.compile(r"[*?\[{]")
@@ -738,7 +837,7 @@ _QUOTE_REMOVAL = str.maketrans("", "", _QUOTE_CHARACTERS)
 _HOME_VARIABLE_PATTERN = re.compile(r"^\$(?:HOME|\{HOME\})(?=/)")
 _HOME_MARK = "~"
 _NAMED_SETTINGS_PATTERN = re.compile(
-    r"claude-hook-plugin|claude_desktop_config|CLAUDE_CONFIG_DIR|ai-config-install|\.local/(?:bin|share/claude)\b|\.codex/packages\b",
+    r"claude-hook-plugin|claude_desktop_config|CLAUDE_CONFIG_DIR|ai-config-install|\.local/(?:bin|share/claude|share/systemd)\b|\.codex/packages\b|\.config/(?:systemd|environment\.d)\b",
     re.IGNORECASE,
 )
 _UNREAD_PATH_CHARACTERS = frozenset("$\x60*?[{")
@@ -1191,11 +1290,14 @@ _SECURE_COPY_PROGRAMS = frozenset({_SCP_PROGRAM, _SFTP_PROGRAM})
 _SSH_FAMILY = frozenset({_SSH_PROGRAM, _SCP_PROGRAM, _SFTP_PROGRAM})
 _CONNECTING_PROGRAMS = frozenset({*_SSH_FAMILY, _RSYNC_PROGRAM})
 _STDIN_OPERAND = "-"
-_SFTP_VALUE_LETTERS = "BbcDFiJloPRSsX"
-_SSH_ASKED_LETTERS = frozenset({"R", "F", "J"})
+# Opening this computer to the other side, another settings file, a machine on the way, a shared connection's socket,
+# input and output passed on to another machine, and a library this computer loads (ssh(1)).
+_SSH_ASKED_LETTERS = frozenset({"R", "F", "J", "S", "W", "I"})
 _SSH_PRINT_SETTINGS_LETTER = "G"
 _SSH_PRINT_SETTINGS_OPTION = f"{_OPTION_PREFIX}{_SSH_PRINT_SETTINGS_LETTER}"
 _SECURE_COPY_ASKED_LETTERS = frozenset({"F", "S", "D", "J"})
+# sftp's batch file may run commands here with `!` (sftp(1)).
+_SFTP_ASKED_LETTERS = _SECURE_COPY_ASKED_LETTERS | {"b"}
 _SSH_SETTING_LETTER = "o"
 _SSH_RISKY_SETTINGS = frozenset(
     {
@@ -1207,13 +1309,19 @@ _SSH_RISKY_SETTINGS = frozenset(
         "remotecommand",
         "hostname",
         "proxyjump",
+        "controlpath",
+        "pkcs11provider",
+        "securitykeyprovider",
     }
 )
 _RSYNC_SHELL_OPTIONS = ("-e", "--rsh")
 _RSYNC_CONFIG_OPTION = "-F"
+# rsync runs this program here to reach a daemon, and the command --rsync-path names on the other machine (rsync(1)).
+_RSYNC_CONNECT_VARIABLE = "RSYNC_CONNECT_PROG"
+_RSYNC_PATH_OPTION = "--rsync-path"
 _SSH_HOST_KEYS = frozenset({"host", "hostname"})
 _HOST_PATTERN_MARKS = ("*", "?", "!")
-_PIPED_SSH_PATTERN = re.compile(r"\|\s*(?:\S*/)?ssh\b")
+_PIPED_SSH_FAMILY_PATTERN = re.compile(r"\|\s*(?:\S*/)?s(?:sh|ftp)\b")
 _PYTHON_PROGRAMS = frozenset({"python", "python3"})
 _HTTP_SERVER_MODULE = "http.server"
 _HTTP_SERVER_BIND_OPTIONS = ("-b", "--bind")
@@ -1473,7 +1581,6 @@ _DOCKER_ERASING_ACTIONS = (
 )
 _COMPOSE_DOWN_ACTIONS = (("docker", "compose", "down"), ("docker-compose", "down"))
 _COMPOSE_VOLUME_OPTIONS = frozenset({"-v", "--volumes"})
-_SERVICE_PROGRAM = "systemctl"
 _SERVICE_STOPPING_ACTIONS = frozenset(
     {"stop", "disable", "mask", "kill", "isolate", "poweroff", "reboot", "halt", "suspend", "hibernate"}
 )
@@ -1679,13 +1786,11 @@ _SKILL_COMMAND_NOTE = " 스킬을 불러올 때 돌리는 명령이라 확인 �
 _CONFIG_REASON = "이 컴퓨터에 설치된 Claude·Codex 설정과 검사 장치는 설정 저장소를 고친 뒤 설치로만 바꿉니다. 직접 고치는 것은 막았습니다: {target}"
 _POSSIBLE_CONFIG_REASON = "읽기만 하는지 알 수 없는 프로그램이 설치된 설정을 가리켜 여쭙니다: {target}"
 _HIDDEN_CONFIG_REASON = "실행할 때에야 정해지는 이름으로 설치된 설정에 쓸 수 있는 명령이라 여쭙니다: {command}"
-_SETTINGS_COMMAND_REASON = (
-    "예약 작업, 에이전트가 쓰는 도구 연결이나 플러그인, 앱에 저장된 설정을 바꾸는 명령이라 여쭙니다: {command}"
-)
+_SETTINGS_COMMAND_REASON = "예약 작업이나 서비스의 정의와 그것이 물려받는 환경 변수, 에이전트가 쓰는 도구 연결이나 플러그인, 앱에 저장된 설정을 바꾸는 명령이라 여쭙니다: {command}"
 _CONTAINING_REASON = "설치된 설정이나 검사 장치가 든 폴더를 바꾸는 일이라 여쭙니다: {target}"
 _CONTAINING_DENY_REASON = "설치된 설정이나 검사 장치가 든 폴더를 지우거나 옮기는 것은 막았습니다. 이것들은 설정 저장소를 고친 뒤 설치로만 바꿉니다: {target}"
 _PATTERN_REASON = "설치된 설정과 겹칠 수 있는 파일 이름 패턴(* 같은)으로 쓰는 일이라 여쭙니다: {target}"
-_INLINE_CONFIG_REASON = "명령 안에 바로 적은 코드가 설치된 설정을 가리키고 파일을 바꿀 수 있어 여쭙니다: {command}"
+_INLINE_CONFIG_REASON = "명령 안에 바로 적은 코드가 설치된 설정이나 프로그램 폴더(Homebrew 등)를 가리키고 파일을 바꿀 수 있어 여쭙니다: {command}"
 _LINK_REASON = (
     "설치된 설정이나 그것이 든 폴더로 가는 링크를 만들면 나중 쓰기가 검사 없이 닿을 수 있어 여쭙니다: {target}"
 )
@@ -1702,7 +1807,7 @@ _RUNNER_REASON = "다른 명령을 따로 또는 나중에 돌리는 프로그�
 _WINDOWS_PROGRAM_REASON = "Linux에서 띄우는 Windows 프로그램은 이 장치가 읽는 범위 밖에서 움직여 여쭙니다: {command}"
 _PROGRAM_CASE_REASON = "대문자가 섞인 프로그램 이름은 소문자 이름의 프로그램을 돌릴 수 있는데, 이 장치는 소문자로만 읽어 여쭙니다: {command}"
 _MISSING_SCRIPT_REASON = "검사할 때 아직 없거나, 어느 폴더에 있는지 모르거나, 다른 컴퓨터에 있거나, 폴더째 실행하는 스크립트(같은 명령이 만드는 것 등)는 미리 읽을 수 없어 여쭙니다: {command}"
-_ASKED_PATH_REASON = "프로젝트 설정, Git 내부 폴더, 셸 시작 파일, 저절로 시작하는 프로그램, 예약 작업, Orca 설정을 바꾸는 일이라 여쭙니다: {target}"
+_ASKED_PATH_REASON = "프로젝트 설정, Git 내부 폴더, 셸 시작 파일, 저절로 시작하는 프로그램, 예약 작업과 서비스가 물려받는 환경, Orca 설정, 모든 프로젝트가 쓰는 프로그램 폴더(Homebrew 등)를 바꾸는 일이라 여쭙니다: {target}"
 _UNPLACED_WRITE_REASON = (
     "실행할 때에야 정해지는 폴더에 쓰는 일이라, 셸 시작 파일이나 설정 폴더 안일 수도 있어 여쭙니다: {target}"
 )
@@ -1761,6 +1866,24 @@ class _Targets(NamedTuple):
 
     written: list[str]
     possible: list[str]
+
+
+class _PlaceRoots(NamedTuple):
+    """The resolved folders that tell the kinds of place apart in the log, listed once per decision, since resolving
+    them for each target made a command naming dozens of paths take over a minute (replay, 2026-12-28)."""
+
+    installed: list[str]
+    asked: list[str]
+    scratch: list[str]
+    home: list[str]
+
+
+class _OptionWords(NamedTuple):
+    """A program's operands, and the options given before the first of them apart, since a program run with
+    POSIXLY_CORRECT stops reading options there, so only those surely count."""
+
+    leading_options: tuple[str, ...]
+    operands: tuple[str, ...]
 
 
 class _ScriptGrammar(NamedTuple):
@@ -2188,12 +2311,12 @@ def _find_config_change(
 ) -> list[Finding]:
     """A write into installed settings, or deleting or moving a folder that holds them, is refused; a program that may
     write there, a change to a folder that holds them, a link to them, a word the guard cannot read that names them,
-    and inline code that names them and may change files are asked about, so reading them with any tool still works
-    after approval. The parser leaves only the rest of a redirection's target after a command substitution, so with
-    one in the command a written file named like an installed part is asked about too (seen 2026-11-29); so is a
-    call that writes where only the run decides, in a command that names installed settings anywhere else than as the
-    installed script that call runs, as when `read` takes the path from text it is fed, and a program the guard
-    cannot read naming an installed part in such a folder (review of the code, 2026-11-30)."""
+    and inline code that names them or Homebrew's folders and may change files are asked about, so reading them with
+    any tool still works after approval. The parser leaves only the rest of a redirection's target after a command
+    substitution, so with one in the command a written file named like an installed part is asked about too (seen
+    2026-11-29); so is a call that writes where only the run decides, in a command that names installed settings
+    anywhere else than as the installed script that call runs, as when `read` takes the path from text it is fed, and
+    a program the guard cannot read naming an installed part in such a folder (review of the code, 2026-11-30)."""
     is_substituted = bool(_SUBSTITUTION_PATTERN.search(command))
     names_settings = _names_settings_beyond_programs(command, calls, cwd)
     roots = _list_protected_roots()
@@ -2239,11 +2362,14 @@ def _find_config_change(
         or (is_substituted and any(map(_names_protected_part, call.list_written_files())))
         or (bool(_list_hidden_targets(call)) and names_settings)
     ]
+    writing_code = [
+        (call, code) for call in calls for code in [_read_given_code(call)] if _INLINE_WRITE_PATTERN.search(code)
+    ]
+    program_folders = [*_list_program_folders(), *_list_program_roots()] if writing_code else []
     inline = [
         Finding(Decision.ASK, _INLINE_CONFIG_REASON.format(command=show_call_words(call)))
-        for call in calls
-        for code in [_read_given_code(call)]
-        if _names_installed_settings(code) and _INLINE_WRITE_PATTERN.search(code)
+        for call, code in writing_code
+        if _names_installed_settings(code) or _names_program_folder(code, program_folders)
     ]
 
     return denied + removed + contained + linked + patterned + asked + unplaced + hidden + inline
@@ -2473,18 +2599,41 @@ def _list_local_word_indexes(call: CommandCall) -> list[int]:
 
 
 def _list_hidden_targets(call: CommandCall) -> list[str]:
-    """Words only known when the call runs that may name where it writes: its written files always, its other words
-    on this computer unless it only reads, and, as written, each path it surely changes in a folder only the run
-    decides (review of plan v3, 2026-11-29; a copy's or move's destination by the frozen replay, ssh's command by
-    review of the code, 2026-11-30)."""
-    operands = (
-        []
-        if is_reading_call(call)
-        else [call.argv[index] for index in _list_local_word_indexes(call) if _is_hidden_word(call, index)]
-    )
-    files = [path for path in call.list_written_files() if _is_hidden_text(call, path)]
+    """Words only known when the call runs that may name where it writes: its other words on this computer unless it
+    only reads, and those `_list_hidden_writes` gives (review of plan v3, 2026-11-29; a copy's or move's destination
+    by the frozen replay, ssh's command by review of the code, 2026-11-30)."""
+    return [*_list_hidden_operands(call), *_list_hidden_writes(call)]
 
-    return [*operands, *files, *_list_unplaced_paths(_list_written_targets(call))]
+
+def _list_hidden_operands(call: CommandCall) -> list[str]:
+    """A call's words on this computer known only when it runs, unless it only reads, which it may or may not write."""
+    if is_reading_call(call):
+        return []
+    else:
+        return [call.argv[index] for index in _list_local_word_indexes(call) if _is_hidden_word(call, index)]
+
+
+def _list_hidden_writes(call: CommandCall) -> list[str]:
+    """The paths a call surely writes that are known only when it runs: its written files and operands, and, as
+    written, each path it surely changes in a folder only the run decides."""
+    files = [path for path in call.list_written_files() if _is_hidden_text(call, path)]
+    operands = [call.argv[index] for index in _list_written_operand_indexes(call) if _is_hidden_word(call, index)]
+
+    return [*files, *operands, *_list_unplaced_paths(_list_written_targets(call))]
+
+
+def _list_written_operand_indexes(call: CommandCall) -> list[int]:
+    """The positions of the operands a call surely changes, as `_list_written_targets` reads them: every operand of a
+    program that deletes, changes, or moves files, and the last of a copy or link."""
+    program = read_program(call)
+    indexes = [index for index in range(1, len(call.argv)) if not call.argv[index].startswith(_OPTION_PREFIX)]
+
+    if program == _MOVE_PROGRAM or program in _WRITING_PROGRAMS:
+        return indexes
+    elif program in _DESTINATION_ONLY_PROGRAMS:
+        return indexes[-1:]
+    else:
+        return []
 
 
 def _list_unplaced_paths(paths: Iterable[str]) -> list[str]:
@@ -2534,28 +2683,38 @@ def _find_asked_path(
     always asked, since that folder may be one of them, as `authorized_keys` in `~/.ssh` is; another path whose
     folder or start only the run decides is asked when what can be read of its end may land in one (frozen replay and
     review of the code, 2026-11-30). A folder surely written that holds one of them, as `mv ~/.local` moves
-    `~/.local/bin`, is asked too (review of the code, 2026-12-17)."""
+    `~/.local/bin`, is asked too (review of the code, 2026-12-17). Homebrew's folders count only for paths surely
+    written, since every project names its programs there as arguments (review of the plan, 2026-12-28)."""
     config_directory = _resolve(str(_read_config_directory()))
     roots = _list_asked_roots()
+    written_roots = [*roots, *_list_program_roots()]
     placed = [target for target in [*written_targets, *possible_targets] if not is_unplaced_path(target)]
     named = [
         target
         for target in placed
         if _is_under_any(target, roots)
-        or (target in written_targets and _contains_any(target, roots))
+        or (
+            target in written_targets and (_is_under_any(target, written_roots) or _contains_any(target, written_roots))
+        )
         or _is_project_config(target, config_directory)
         or _is_git_internal(target)
     ]
     hooks = [
         target for target in written_targets if target not in named and target in placed and _is_in_hooks_folder(target)
     ]
-    hidden_words = [word for call in calls for word in _list_hidden_targets(call)]
+    hidden_writes = [word for call in calls for word in _list_hidden_writes(call)]
+    hidden_operands = [word for call in calls for word in _list_hidden_operands(call)]
     unplaced_written = _list_unplaced_paths(written_targets)
     ends = _list_path_ends(roots)
+    written_ends = _list_path_ends(written_roots)
     unplaced = [
         word
-        for word in [*hidden_words, *_list_unplaced_paths(possible_targets)]
-        if word not in unplaced_written and _may_reach_asked_place(_read_visible_end(word), ends, config_directory)
+        for words, word_ends in (
+            (hidden_writes, written_ends),
+            ([*hidden_operands, *_list_unplaced_paths(possible_targets)], ends),
+        )
+        for word in words
+        if word not in unplaced_written and _may_reach_asked_place(_read_visible_end(word), word_ends, config_directory)
     ]
     asked = [Finding(Decision.ASK, _ASKED_PATH_REASON.format(target=target)) for target in [*named, *hooks, *unplaced]]
 
@@ -2601,12 +2760,44 @@ def _may_reach_asked_place(parts: Sequence[str], ends: Sequence[list[str]], conf
 
 def _list_asked_roots() -> list[str]:
     config_directory = _resolve(str(_read_config_directory()))
-    xdg_config = os.environ.get(_XDG_CONFIG_VARIABLE)
     roots = [os.path.join(config_directory, part) for part in _ASKED_CONFIG_PARTS]
     roots += [_resolve(path) for path in _ASKED_HOME_PATHS]
-    roots += [_resolve(os.path.join(xdg_config, _GIT_SETTINGS_FOLDER))] if xdg_config else []
+    roots += [
+        _resolve(os.path.join(base, folder))
+        for variable, folders in _XDG_ASKED_FOLDERS.items()
+        for base in [os.environ.get(variable)]
+        if base
+        for folder in folders
+    ]
 
     return roots
+
+
+def _list_program_roots() -> list[str]:
+    """Homebrew's folders, asked about only where the guard sees a write, since every project names their programs as
+    arguments to programs the guard cannot tell read or write, as `uv --python /opt/homebrew/bin/python3` (review of the
+    plan, 2026-12-28)."""
+    return [_resolve(folder) for folder in _list_program_folders()]
+
+
+def _list_program_folders() -> list[str]:
+    """Homebrew's folders as written, which this account can write and from which every project runs gh, node, and
+    their libraries and settings (/usr/local is Homebrew's on an Intel Mac and only the administrator's elsewhere;
+    follow-up of 2026-12-17), with `HOMEBREW_PREFIX` when it names a folder other than the root, since a relative one
+    would be read where the guard runs."""
+    prefix = os.environ.get(_HOMEBREW_PREFIX_VARIABLE, "").rstrip(os.sep)
+
+    return [*HOMEBREW_FOLDERS, *([prefix] if os.path.isabs(prefix) else [])]
+
+
+def _names_program_folder(code: str, folders: Sequence[str]) -> bool:
+    """Whether inline code names one of `folders` up to the end of a path part, in any letter case, since this Mac's
+    file system ignores case, and also where the code joins the rest on, as `Path('/opt/homebrew') / 'bin'` and
+    `os.path.join('/opt/homebrew', 'bin')` do (review of the code, 2026-12-28)."""
+    names = [re.escape(name) for name in dict.fromkeys(folder.rstrip(os.sep) for folder in folders) if name]
+    pattern = rf"(?:{'|'.join(names)})(?![\w.-])"
+
+    return bool(names) and re.search(pattern, code, re.IGNORECASE) is not None
 
 
 def _find_settings_command(calls: Sequence[CommandCall]) -> list[Finding]:
@@ -2620,7 +2811,10 @@ def _find_settings_command(calls: Sequence[CommandCall]) -> list[Finding]:
 
 
 def _is_settings_command(call: CommandCall) -> bool:
-    """Only a bare `crontab -l` reads; `defaults` counts by the app's domain, given as a name or a preferences file."""
+    """Only a bare `crontab -l` reads; `defaults` counts by the app's domain, given as a name or a preferences file;
+    the service managers' environment and unit actions, and bus calls to their environment methods, change the variables
+    every later scheduled job or service gets, which can make it load other code, or what starts (follow-up of
+    2026-12-08)."""
     program = read_program(call)
     words = list_operands(call)
 
@@ -2630,6 +2824,12 @@ def _is_settings_command(call: CommandCall) -> bool:
         return _is_agent_setting_change(words) and not _asks_for_help(call.argv[1:])
     elif program == _DEFAULTS_PROGRAM:
         return words[:1] != [] and words[0] in _DEFAULTS_WRITES and _APP_DOMAIN_MARK in "".join(words[1:2])
+    elif program in _SERVICE_ENVIRONMENT_ACTIONS:
+        return _read_service_action(call) in _SERVICE_ENVIRONMENT_ACTIONS[program] and not _asks_service_for_help(call)
+    elif program == _ACTIVATION_ENVIRONMENT_PROGRAM:
+        return _ACTIVATION_READ_OPTIONS.isdisjoint(_list_leading_options(call.argv[1:]))
+    elif program in _BUS_CALL_PROGRAMS:
+        return any(method in word.casefold() for word in call.argv[1:] for method in _BUS_CHANGE_METHODS)
     else:
         return False
 
@@ -4105,15 +4305,20 @@ def _make_record(
     try:
         decision = output[OUTPUT_KEY][DECISION_KEY] if output else _PASS_DECISION
         results = {name: _read_check_result(check) for name, check in named_checks}
-        exempt_roots = _list_exempt_roots(str(hook_input.get(_SESSION_KEY, "")))
+        place_roots = _PlaceRoots(
+            installed=_list_protected_roots(),
+            asked=[*_list_asked_roots(), *_list_program_roots()],
+            scratch=_list_exempt_roots(str(hook_input.get(_SESSION_KEY, ""))),
+            home=[_resolve(_HOME_PREFIX)],
+        )
         record = {
             **_read_call_context(hook_input),
             _RECORD_DECISION_KEY: decision,
             "checks": [name for name, result in results.items() if result],
             "errors": [name for name, result in results.items() if result is None],
             "programs": [_describe_program(call) for call in calls if call.argv],
-            "written": [_classify_target(path, exempt_roots) for path in targets.written],
-            "possible": [_classify_target(path, exempt_roots) for path in targets.possible],
+            "written": [_classify_target(path, place_roots) for path in targets.written],
+            "possible": [_classify_target(path, place_roots) for path in targets.possible],
             "hidden": sum(1 for call in calls if any(map(is_hidden, [*call.argv, *call.write_targets]))),
             "inner": _calls_inner_tools(hook_input),
         }
@@ -4156,19 +4361,17 @@ def _read_check_result(check: Check) -> list[Finding] | None:
         return None
 
 
-def _classify_target(path: str, exempt_roots: Sequence[str]) -> str:
+def _classify_target(path: str, roots: _PlaceRoots) -> str:
     """The kind of place a target is, so the log can show where the asks fall without naming any path."""
-    roots = _list_protected_roots()
-
-    if _is_under_any(path, roots):
+    if _is_under_any(path, roots.installed):
         return "installed"
-    elif _contains_any(path, roots):
+    elif _contains_any(path, roots.installed):
         return "above-installed"
-    elif _is_under_any(path, _list_asked_roots()):
+    elif _is_under_any(path, roots.asked):
         return "asked"
-    elif _is_inside_any(path, exempt_roots):
+    elif _is_inside_any(path, roots.scratch):
         return "scratch"
-    elif _is_under_any(path, [_resolve(_HOME_PREFIX)]):
+    elif _is_under_any(path, roots.home):
         return "home"
     else:
         return "other"
@@ -4240,19 +4443,22 @@ def _find_secret_use(
 def _find_outward_send(calls: Sequence[CommandCall], command: str) -> list[Finding]:
     """Sending data or files to another computer, publishing a package, and opening this computer to the internet;
     connecting to a machine the user's SSH settings name passes, and the command it runs there meets this guard's
-    other checks (user decision, 2026-11-30)."""
+    other checks (user decision, 2026-11-30). While those settings cannot be read, as when an Include names a file
+    this account cannot read, every ssh, scp, sftp, and rsync call is asked, since any name, this computer's too, may
+    lead elsewhere there (follow-up of 2026-12-17; review of the plan, 2026-12-28)."""
     connects = any(read_program(call) in _CONNECTING_PROGRAMS for call in calls)
-    known_hosts = _read_known_hosts() if connects else frozenset()
-    is_fed = bool(_PIPED_SSH_PATTERN.search(command)) or any(call.input_files for call in calls)
+    settings_hosts = _read_known_hosts() if connects else frozenset()
+    known_hosts = LOCAL_HOSTS if settings_hosts is None else settings_hosts
+    is_fed = bool(_PIPED_SSH_FAMILY_PATTERN.search(command)) or any(call.input_files for call in calls)
 
     return [
         Finding(Decision.ASK, _SEND_REASON.format(command=show_call_words(call)))
         for call in calls
-        if _sends_outward(call, known_hosts, is_fed)
+        if _sends_outward(call, known_hosts, is_fed, settings_hosts is None)
     ]
 
 
-def _sends_outward(call: CommandCall, known_hosts: frozenset[str], is_fed: bool) -> bool:
+def _sends_outward(call: CommandCall, known_hosts: frozenset[str], is_fed: bool, is_settings_unread: bool) -> bool:
     """A program another machine runs is read by its name without `.exe`, as Windows finds it."""
     program = read_windows_program(read_program(call)) if is_remote(call) else read_program(call)
     operands = list_operands(call)
@@ -4269,12 +4475,14 @@ def _sends_outward(call: CommandCall, known_hosts: frozenset[str], is_fed: bool)
         return _sends_with_httpie(operands)
     elif program == _RCLONE_PROGRAM:
         return bool(operands) and operands[0] not in _RCLONE_READ_ACTIONS
+    elif is_settings_unread and program in _CONNECTING_PROGRAMS:
+        return True
     elif program == _SSH_PROGRAM:
-        return _is_risky_ssh(call, known_hosts, is_fed)
+        return _is_risky_ssh(call, known_hosts, is_fed or bool(call.stdin_texts))
     elif program == _RSYNC_PROGRAM:
         return _is_risky_rsync(call, known_hosts)
     elif program in _SECURE_COPY_PROGRAMS:
-        return _is_risky_secure_copy(call, known_hosts)
+        return _is_risky_secure_copy(call, known_hosts, is_fed or bool(call.stdin_texts))
     else:
         return _serves_beyond_this_computer(call)
 
@@ -4345,12 +4553,16 @@ def _read_address_host(address: str) -> str:
 def _is_risky_ssh(call: CommandCall, known_hosts: frozenset[str], is_fed: bool) -> bool:
     """Opening this computer to the other side (-R), another settings file (-F), settings that run local commands
     or hide the remote command, and input fed to a machine the SSH settings do not name (user decision,
-    2026-11-30); a call that only prints its settings sends its input nowhere."""
+    2026-11-30); a call that only prints its settings sends its input nowhere. A word known only when the line runs
+    that may be such an option where ssh reads one, after the machine's name too, is asked as well (follow-up of
+    2026-12-17)."""
     command = split_ssh_command(call.argv[1:])
     host = read_ssh_host(command.destination) if command.destination else ""
-    is_fed_unknown = (is_fed or bool(call.stdin_texts)) and host not in known_hosts and not _prints_ssh_settings(call)
+    is_unknown = host not in known_hosts and not _prints_ssh_settings(call)
+    is_fed_unknown = is_fed and is_unknown
+    may_hide_options = call.may_hide_ssh_options() and not _prints_ssh_settings(call)
 
-    return _has_risky_ssh_options(command.options, _SSH_ASKED_LETTERS) or is_fed_unknown
+    return _has_risky_ssh_options(command.options, _SSH_ASKED_LETTERS) or is_fed_unknown or may_hide_options
 
 
 def _prints_ssh_settings(call: CommandCall) -> bool:
@@ -4382,29 +4594,73 @@ def _is_risky_rsync(call: CommandCall, known_hosts: frozenset[str]) -> bool:
     is_read = all(reading.is_read for reading in readings) and not call.may_hide_options()
     destinations = [word for reading in readings for word in (reading.operands[-1:] if is_read else reading.operands)]
     hosts = [read_copy_host(word, RSYNC_SCHEME) for word in destinations]
+    remote_programs = [value for name, value in options if name == _RSYNC_PATH_OPTION]
 
     return (
-        any(setting in shell.casefold() for setting in _SSH_RISKY_SETTINGS)
+        call.may_hide_rsync_options()
+        or _may_change_rsync_programs(call)
+        or any(map(_is_risky_remote_shell, call.list_rsync_shell_splits()))
+        or any(read_installed_program_name(value) != _RSYNC_PROGRAM for value in remote_programs)
+        or any(setting in shell.casefold() for setting in _SSH_RISKY_SETTINGS)
         or _RSYNC_CONFIG_OPTION in shell.split()
         or any(host and host not in known_hosts for host in hosts)
     )
 
 
-def _is_risky_secure_copy(call: CommandCall, known_hosts: frozenset[str]) -> bool:
+def _may_change_rsync_programs(call: CommandCall) -> bool:
+    """Whether the programs rsync starts may be others than the call shows: a remote shell the line sets before it, a
+    search path that may find another `ssh` first, or a program it runs to reach a daemon (rsync(1); follow-up of
+    2026-12-17)."""
+    return (
+        call.may_set_rsync_shell()
+        or call.may_change_search_path()
+        or call.may_set_variable(_RSYNC_CONNECT_VARIABLE)
+        or _RSYNC_CONNECT_VARIABLE in os.environ
+    )
+
+
+def _is_risky_remote_shell(words: Sequence[str] | None) -> bool:
+    """An rsync remote shell, given with `-e` or `RSYNC_RSH` and split as rsync splits it, judged as a direct ssh
+    call is: one either rsync cannot split, another program than an installed ssh, as scp's `-S` runs, text known
+    only when the line runs, an ssh given a machine or command of its own, and an option that runs a program or opens
+    the way back are asked (follow-up of 2026-12-17)."""
+    if words:
+        options, operands, pending = read_ssh_words(words[1:], SSH_VALUE_LETTERS)
+
+        return (
+            read_installed_program_name(words[0]) != _SSH_PROGRAM
+            or bool(operands)
+            or bool(pending)
+            or any(map(is_hidden, words))
+            or _has_risky_ssh_options(options, _SSH_ASKED_LETTERS)
+        )
+    else:
+        return True
+
+
+def _is_risky_secure_copy(call: CommandCall, known_hosts: frozenset[str], is_fed: bool) -> bool:
     """scp to a destination, and sftp to a machine, that the SSH settings do not name, and their options that pick
-    another settings file or run a local program."""
+    another settings file or run a local program; sftp given its commands as input, whose `!` lines run here as a
+    batch file's do (sftp(1); review of the plan, 2026-12-28)."""
     is_sftp = read_program(call) == _SFTP_PROGRAM
-    options, operands = split_ssh_words(call.argv[1:], _SFTP_VALUE_LETTERS if is_sftp else SECURE_COPY_VALUE_LETTERS)
+    value_letters = SFTP_VALUE_LETTERS if is_sftp else SECURE_COPY_VALUE_LETTERS
+    options, operands = split_ssh_words(call.argv[1:], value_letters)
     destination = (operands[:1] if is_sftp else operands[-1:]) or [""]
     host = read_ssh_host(destination[0], SFTP_SCHEME) if is_sftp else read_copy_host(destination[0], SECURE_COPY_SCHEME)
 
-    return _has_risky_ssh_options(options, _SECURE_COPY_ASKED_LETTERS) or (bool(host) and host not in known_hosts)
+    return (
+        call.may_hide_ssh_options()
+        or (is_sftp and is_fed)
+        or _has_risky_ssh_options(options, _SFTP_ASKED_LETTERS if is_sftp else _SECURE_COPY_ASKED_LETTERS)
+        or (bool(host) and host not in known_hosts)
+    )
 
 
 def _has_risky_ssh_options(options: Sequence[tuple[str, str]], asked_letters: frozenset[str]) -> bool:
     """An option that picks another settings file, machine on the way, or program, and an `-o` setting that runs a
     local command, read as ssh reads a settings line, so `"ProxyCommand" x` counts; an `-o` ssh would refuse counts
-    too (readconf.c, read 2026-12-16; review of the code, 2026-12-16)."""
+    too (readconf.c, read 2026-12-16; review of the code, 2026-12-16), and so does one whose name is known only when the
+    line runs (follow-up of 2026-12-17)."""
     settings = [split_ssh_setting(value) for letter, value in options if letter == _SSH_SETTING_LETTER]
     names = {words[0] for words in settings if words}
 
@@ -4412,22 +4668,28 @@ def _has_risky_ssh_options(options: Sequence[tuple[str, str]], asked_letters: fr
         any(letter in asked_letters for letter, _ in options)
         or any(words is None for words in settings)
         or bool(names & _SSH_RISKY_SETTINGS)
+        or any(map(is_hidden, names))
     )
 
 
-def _read_known_hosts() -> frozenset[str]:
+def _read_known_hosts() -> frozenset[str] | None:
     """This computer, and the machine names and addresses the user's SSH settings name, patterns left out, through
-    their Include lines."""
-    lines = list_ssh_setting_lines(SSH_CONFIG_FILE, SSH_CONFIG_FOLDER)
-    hosts = {
-        word.casefold()
-        for words in lines
-        if words[0] in _SSH_HOST_KEYS
-        for word in words[1:]
-        if not any(map(word.__contains__, _HOST_PATTERN_MARKS))
-    }
+    their Include lines; None when they cannot be read, as an included file only another account may read, which ssh
+    refuses too ("Permission denied", exit 255, this Mac, 2026-12-28), so the caller asks rather than the check failing
+    (follow-up of 2026-12-17)."""
+    try:
+        lines = list_ssh_setting_lines(SSH_CONFIG_FILE, SSH_CONFIG_FOLDER)
+        hosts = {
+            word.casefold()
+            for words in lines
+            if words[0] in _SSH_HOST_KEYS
+            for word in words[1:]
+            if not any(map(word.__contains__, _HOST_PATTERN_MARKS))
+        }
 
-    return frozenset({*LOCAL_HOSTS, *hosts})
+        return frozenset({*LOCAL_HOSTS, *hosts})
+    except OSError:
+        return None
 
 
 def _serves_beyond_this_computer(call: CommandCall) -> bool:
@@ -4845,13 +5107,85 @@ def _is_erasing_disk_action(word: str) -> bool:
 
 
 def _stops_services(call: CommandCall) -> bool:
-    """systemctl stopping, disabling, or masking a service or the computer, and the commands that shut it down."""
+    """systemctl stopping, disabling, or masking a service or the computer, and the commands that shut it down; the
+    action is read past the values systemctl's options take, as in `systemctl -H host stop x` and `systemctl -qH host
+    stop x`, and the first operand still counts too (reviews of the plan and the code, 2026-12-28)."""
     program = read_program(call)
     operands = list_operands(call)
+    actions = {*operands[:1], _read_service_action(call)}
 
     return program in _SHUTDOWN_PROGRAMS or (
-        program == _SERVICE_PROGRAM and bool(operands) and operands[0] in _SERVICE_STOPPING_ACTIONS
+        program == _SERVICE_PROGRAM and not actions.isdisjoint(_SERVICE_STOPPING_ACTIONS)
     )
+
+
+def _read_service_action(call: CommandCall) -> str:
+    """The action a service manager is given: its first word that is no option, past the values systemctl's options
+    take; "" when there is none."""
+    operands = _read_service_words(call).operands
+
+    return operands[0] if operands else ""
+
+
+def _asks_service_for_help(call: CommandCall) -> bool:
+    """systemctl given `-h` or `--help` as an option before its action, which prints its help and changes nothing;
+    launchctl has no help option, since `launchctl help` is an action of its own (launchctl(1); review of the code,
+    2026-12-28)."""
+    return not _HELP_OPTIONS.isdisjoint(_read_service_words(call).leading_options)
+
+
+def _read_service_words(call: CommandCall) -> _OptionWords:
+    """A service manager's words: systemctl's as getopt_long(3) reads them with systemctl's options, and launchctl's
+    words that are no option (systemctl(1), launchctl(1))."""
+    if read_program(call) == _SERVICE_PROGRAM:
+        return _read_getopt_words(call.argv[1:], _SYSTEMCTL_VALUE_LETTERS, _SYSTEMCTL_VALUE_OPTIONS)
+    else:
+        return _OptionWords((), tuple(_list_words(call.argv[1:], frozenset())))
+
+
+def _read_getopt_words(arguments: Sequence[str], value_letters: str, value_options: frozenset[str]) -> _OptionWords:
+    """Options and operands as getopt_long(3) reads them in GNU's order: options among the operands too, a group of
+    letters up to the first that takes a value, which takes the rest of the word or the next word, a long option's value
+    after `=` or as the next word, and `--` ending them; a long option takes the next word when a name that takes a
+    value starts with it, since getopt_long takes the start of a name and refuses one that two names share. The options
+    before the first operand stay apart, since with POSIXLY_CORRECT set the options end there."""
+    leading: list[str] = []
+    operands: list[str] = []
+    remaining = iter(arguments)
+
+    for word in remaining:
+        if word == _OPTION_END:
+            operands.extend(remaining)
+        elif word.startswith(_OPTION_PREFIX) and word != _OPTION_PREFIX:
+            names, takes_next = _read_getopt_option(word, value_letters, value_options)
+
+            leading.extend([] if operands else names)
+            if takes_next:
+                next(remaining, None)
+        else:
+            operands.append(word)
+    return _OptionWords(tuple(leading), tuple(operands))
+
+
+def _read_getopt_option(word: str, value_letters: str, value_options: frozenset[str]) -> tuple[list[str], bool]:
+    """The options one word gives, and whether the last of them takes the next word as its value."""
+    if word.startswith(_LONG_OPTION_PREFIX):
+        name, separator, _ = word.partition(_VALUE_SEPARATOR)
+        takes_value = any(option.startswith(name) for option in value_options)
+
+        return [name], takes_value and not separator
+    else:
+        letters = word[len(_OPTION_PREFIX) :]
+        position = next((index for index, letter in enumerate(letters) if letter in value_letters), len(letters))
+
+        return [_OPTION_PREFIX + letter for letter in letters[: position + 1]], position == len(letters) - 1
+
+
+def _list_leading_options(arguments: Sequence[str]) -> list[str]:
+    """The words before the first that is no option, or before `--`, which ends them: a program that reads its options
+    only there, as the review of the code (2026-12-28) reports dbus-update-activation-environment does, takes a later
+    `--help` as a variable's name and sets the variables before it, so only these count as asking it for help."""
+    return list(itertools.takewhile(lambda word: word.startswith(_OPTION_PREFIX) and word != _OPTION_END, arguments))
 
 
 def _find_sensitive_browsing(
