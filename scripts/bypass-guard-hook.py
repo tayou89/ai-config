@@ -1765,6 +1765,7 @@ _SAFETY_SCRIPTS = frozenset(
         "secret_text",
         "secret-read-guard-hook",
         "secret_reads",
+        "secret_walks",
         "session-writes-hook",
         "session_commits",
         "session_lineage",

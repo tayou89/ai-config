@@ -161,10 +161,50 @@ def _compile_resolved_stores(stores: tuple[str, ...], home: str) -> re.Pattern[s
     return re.compile("|".join(expressions) or _NO_MATCH_PATTERN)
 
 
+@functools.cache
+def _compile_own_rules(rules: tuple[str, ...], home: str) -> tuple[re.Pattern[str], ...]:
+    """`home` keys the cache only, since _expand_rule expands "~" from it."""
+    return tuple(_compile_rule(_expand_rule(rule)) for rule in rules)
+
+
 def clear_resolved_stores() -> None:
     _resolve_stores.cache_clear()
     _resolve_store_folders.cache_clear()
     _compile_resolved_stores.cache_clear()
+    _compile_own_rules.cache_clear()
+
+
+@dataclass(frozen=True)
+class PathRules:
+    """The store list and this computer's deny rules, read once for a guard that judges every file under a folder:
+    reading them for each file, and resolving each file again, took 5.7 seconds for a folder of 83,000 entries,
+    its names alone 0.3 seconds (2026-12-29)."""
+
+    stores: re.Pattern[str]
+    own_rules: tuple[re.Pattern[str], ...]
+
+    def judge(self, written: str, resolved: str, read_content: ContentReader) -> SecretFinding | None:
+        """A file judged as find_file_secret judges it, from its path as written and with its links already
+        resolved. Only the name rules read content, the head of a key or a token settings file, which are few; a
+        settings file's own content is not read, since a folder of packages holds thousands (plan v2, 2026-12-29)."""
+        targets = dict.fromkeys([written.casefold(), resolved.casefold()])
+
+        if any(pattern.fullmatch(target) for pattern in self.own_rules for target in targets):
+            return SecretFinding(written, SecretKind.STORE, DENIED_HERE_DETAIL)
+        elif resolved.lower().endswith(PUBLIC_KEY_SUFFIX):
+            return None
+        elif self.stores.match(resolved.casefold()) is not None:
+            return SecretFinding(written, SecretKind.STORE, "")
+        else:
+            named = (judge_file_name(path, read_content) for path in targets)
+
+            return next((SecretFinding(written, finding.kind, finding.detail) for finding in named if finding), None)
+
+
+def read_path_rules() -> PathRules:
+    stores, home = _read_store_key()
+
+    return PathRules(_compile_resolved_stores(stores, home), _compile_own_rules(tuple(_list_own_rules()), home))
 
 
 def list_credential_stores() -> tuple[str, ...]:

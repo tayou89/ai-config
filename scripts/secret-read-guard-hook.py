@@ -58,6 +58,7 @@ from hook_failure import (
     run_hook,
 )
 from patch_files import PATCH_TOOL, PatchFile, PatchFileKind
+from secret_paths import clear_resolved_stores
 from secret_reads import (
     list_certain_secrets,
     list_known_values,
@@ -71,6 +72,7 @@ from secret_text import (
     mask_tool_response,
     split_key,
 )
+from secret_walks import FolderRead, GlobFilter, clear_walks, list_walked_secrets
 from shell_command import PIPE_TEXT_COMMANDS, CommandCall, SecretCodeError
 from tool_calls import FILE_PATH_KEYS, SHELL_TOOLS, read_command, read_tool_patch
 
@@ -87,6 +89,18 @@ _EDIT_TOOL = "Edit"
 _NOTEBOOK_TOOL = "NotebookEdit"
 _GREP_TOOL = "Grep"
 _PATH_KEY = "path"
+_OUTPUT_MODE_KEY = "output_mode"
+_GLOB_KEY = "glob"
+_FILES_MODE = "files_with_matches"
+_COUNT_MODE = "count"
+_NAMES_ONLY_MODES = frozenset({_FILES_MODE, _COUNT_MODE})
+# The Grep tool skips these version-control folders before the call's own globs, which a later glob such as "*"
+# overrides (checked with the Grep tool on this Mac, 2026-12-29)
+_GREP_SKIPPED_FOLDERS = (".git", ".svn", ".hg", ".bzr", ".jj", ".sl")
+# Spaces, and commas outside braces, separate the Grep tool's globs, and "!" before one skips what it matches (the
+# tool's own description in Claude Code 2.1.357, and its answers on this Mac, 2026-12-29)
+_GREP_GLOB_SEPARATOR_PATTERN = re.compile(r"\s+|,(?![^{}]*\})")
+_GREP_GLOB_NEGATION = "!"
 _READ_PATH_KEYS = {**FILE_PATH_KEYS, _READ_TOOL: "file_path", "LSP": "filePath"}
 _CONNECTOR_PREFIX = "mcp__"
 _PATH_STARTS = ("/", "~/")
@@ -147,6 +161,9 @@ def _make_refusal(hook_input: dict[str, Any]) -> dict[str, Any] | None:
 
 
 def _judge_call(hook_input: dict[str, Any]) -> dict[str, Any] | None:
+    """Each call is judged afresh: the store list and the folder walks one judgment keeps are cleared first."""
+    clear_resolved_stores()
+    clear_walks()
     tool_name = str(hook_input[TOOL_NAME_KEY])
     tool_input = hook_input[TOOL_INPUT_KEY]
     cwd = hook_input.get(_CWD_KEY)
@@ -170,7 +187,7 @@ def _list_secret_reads(tool_name: str, tool_input: dict[str, Any], cwd: str | No
     elif tool_name in _READ_PATH_KEYS:
         return _list_file_tool_reads(tool_name, tool_input, cwd)
     elif tool_name == _GREP_TOOL:
-        return _describe_secrets([str(tool_input.get(_PATH_KEY) or cwd or os.getcwd())], cwd)
+        return _list_grep_reads(tool_input, cwd)
     elif tool_name.startswith(_CONNECTOR_PREFIX):
         return _describe_secrets(list(_list_input_paths(tool_input)), cwd)
     else:
@@ -193,6 +210,41 @@ def _list_file_tool_reads(tool_name: str, tool_input: dict[str, Any], cwd: str |
     is_new = tool_name == _WRITE_TOOL and not os.path.lexists(os.path.join(cwd or "", os.path.expanduser(path)))
 
     return _describe_secrets([path], cwd) if path and not is_new else []
+
+
+def _list_grep_reads(tool_input: dict[str, Any], cwd: str | None) -> list[str]:
+    """The Grep tool runs ripgrep: a search that prints lines reads every file under a folder it gets, hidden ones
+    included and the ones Git's ignore rules list left out, unless its glob keeps them, which overrides those rules
+    for the paths it matches (checked on this Mac, 2026-12-29); the modes that print names or counts show no
+    content. A mode this hook does not know counts as printing lines, and a file type keeps every file, since its
+    table is ripgrep's own."""
+    path = str(tool_input.get(_PATH_KEY) or cwd or os.getcwd())
+    mode = str(tool_input.get(_OUTPUT_MODE_KEY) or _FILES_MODE)
+    skipped = tuple((name, False) for name in _GREP_SKIPPED_FOLDERS)
+    globs = _read_grep_globs(str(tool_input.get(_GLOB_KEY) or ""))
+    full_path = os.path.join(cwd or "", os.path.expanduser(path))
+    read = FolderRead(
+        folders=(path,),
+        reads_hidden=True,
+        follows_ignore_files=True,
+        follows_links=False,
+        max_depth=None,
+        path_filter=GlobFilter((*skipped, *globs)),
+    )
+    walks = mode not in _NAMES_ONLY_MODES and os.path.isdir(full_path)
+
+    return [*_describe_secrets([path], cwd), *(list_walked_secrets(read, cwd) if walks else [])]
+
+
+def _read_grep_globs(text: str) -> tuple[tuple[str, bool], ...]:
+    """Each glob the Grep tool's glob text gives, with whether it keeps what it matches."""
+    globs = [glob for glob in _GREP_GLOB_SEPARATOR_PATTERN.split(text) if glob]
+
+    return tuple(
+        (glob.removeprefix(_GREP_GLOB_NEGATION), not glob.startswith(_GREP_GLOB_NEGATION))
+        for glob in globs
+        if glob != _GREP_GLOB_NEGATION
+    )
 
 
 def _describe_secrets(paths: list[str], cwd: str | None) -> list[str]:

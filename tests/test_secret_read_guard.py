@@ -189,6 +189,53 @@ class GuardRunTest(unittest.TestCase):
             with self.subTest(tool_input=tool_input):
                 self.assertEqual(self.judge("mcp__docs__read", tool_input), DENY)
 
+    def test_a_grep_that_prints_lines_reads_every_file_under_its_folder(self) -> None:
+        """The Grep tool's content mode shows the lines it finds in every file under the folder, hidden ones
+        included; the modes that print names or counts show none (follow-up of 2026-12-17)."""
+        clean = self.work / "clean"
+        clean.mkdir()
+        (clean / "notes.txt").write_text("plain words", encoding=ENCODING)
+        refused = [
+            {"pattern": "KEY", "output_mode": "content"},
+            {"pattern": "KEY", "path": str(self.work), "output_mode": "content"},
+            {"pattern": "KEY", "output_mode": "content", "glob": ".env"},
+            {"pattern": "KEY", "output_mode": "content", "type": "py"},
+            {"pattern": "KEY", "output_mode": "later-mode"},
+            {"pattern": "KEY", "output_mode": "content", "glob": "*.txt .env"},
+            {"pattern": "KEY", "output_mode": "content", "glob": "*.txt,.env"},
+            {"pattern": "KEY", "output_mode": "content", "glob": "!*.md"},
+            {"pattern": "KEY", "output_mode": "content", "glob": "!notes.txt"},
+        ]
+        passed = [
+            {"pattern": "KEY"},
+            {"pattern": "KEY", "output_mode": "files_with_matches"},
+            {"pattern": "KEY", "output_mode": "count"},
+            {"pattern": "KEY", "output_mode": "content", "glob": "*.txt"},
+            {"pattern": "KEY", "output_mode": "content", "glob": "*.{txt,md}"},
+            {"pattern": "KEY", "path": str(clean), "output_mode": "content"},
+            {"pattern": "KEY", "path": str(self.work / "notes.txt"), "output_mode": "content"},
+        ]
+
+        for tool_input in refused:
+            with self.subTest(tool_input=tool_input):
+                self.assertEqual(self.judge("Grep", tool_input), DENY)
+        for tool_input in passed:
+            with self.subTest(tool_input=tool_input):
+                self.assertIsNone(self.judge("Grep", tool_input))
+
+    def test_a_grep_skips_version_control_folders_unless_its_glob_keeps_them(self) -> None:
+        """The Grep tool leaves out `.git` and its kin before the call's own globs, so `*` reads them again (checked
+        with the Grep tool on this Mac, 2026-12-29)."""
+        clean = self.work / "clean"
+        (clean / ".git").mkdir(parents=True)
+        (clean / ".git" / "id_rsa").write_text("plain words", encoding=ENCODING)
+
+        self.assertIsNone(self.judge("Grep", {"pattern": "KEY", "path": str(clean), "output_mode": "content"}))
+        self.assertEqual(
+            self.judge("Grep", {"pattern": "KEY", "path": str(clean), "output_mode": "content", "glob": "*"}),
+            DENY,
+        )
+
     def test_passes_other_calls_without_an_answer(self) -> None:
         cases = [
             ("Read", {"file_path": str(self.work / "notes.txt")}),

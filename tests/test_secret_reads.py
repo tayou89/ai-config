@@ -6,6 +6,7 @@ import errno
 import functools
 import json
 import os
+import subprocess
 import sys
 import tempfile
 import unittest
@@ -30,6 +31,7 @@ secret_paths = load_script("secret_paths")
 secret_files = sys.modules["secret_files"]
 secret_reads = load_script("secret_reads")
 secret_text = load_script("secret_text")
+secret_walks = sys.modules["secret_walks"]
 command_calls = load_script("command_calls")
 shell_command = sys.modules["shell_command"]
 SETTINGS_FILE = SCRIPTS_DIRECTORY.parent / "settings.json"
@@ -53,6 +55,11 @@ OPEN_FOLDER_MODE = 0o755
 FILE_MODE = 0o600
 UNREADABLE_MODE = 0
 OPEN_FILES_FOLDER = "/dev/fd"
+LARGE_FOLDER_COUNT = 20_000
+LARGE_FOLDER_PARTS = 40
+# 20,000 files took 0.13 seconds on Python 3.9 on the reference computer (2026-12-29); reading the store list and deny
+# rules again for each file took about ten times that
+LARGE_FOLDER_SECONDS = 0.5
 _EMPTY_CONFIG = tempfile.TemporaryDirectory()
 _EMPTY_CONFIG_PATCH = mock.patch.dict(os.environ, {CONFIG_VARIABLE: _EMPTY_CONFIG.name})
 
@@ -900,11 +907,11 @@ class ShellReadTest(unittest.TestCase):
         commands = [
             "grep -r --exclude=.env KEY .",
             "grep -r --exclude .env KEY .",
-            "grep -rn --exclude-dir=.env --exclude=config.json KEY .",
+            "grep -rn --exclude=.env --exclude=config.json KEY .",
             "ggrep -r --exclude=.env KEY .",
             "ugrep -r --exclude=.env KEY .",
             "ag --ignore .env KEY",
-            "ack --ignore-dir=.env KEY",
+            "ack --ignore-file=is:.env --ignore-file=is:config.json KEY",
             "rg -g '!.env' KEY",
             "rg --glob='!.env' --glob '!config.json' KEY .",
             "ugrep -r -g '^.env,!config.json' KEY .",
@@ -1182,6 +1189,316 @@ class ShellReadTest(unittest.TestCase):
 
             self.assertEqual([secret_reads.uses_secret(call) for call in reader], [False])
             self.assertEqual([secret_reads.uses_secret(call) for call in shown], [True])
+
+
+class FolderReadTest(unittest.TestCase):
+    """A call that reads every file under a folder shows the secret files there, which no word of it names
+    (follow-up of 2026-12-17: `find . -exec cat {} +` passed in a folder holding `.env`), unless the program's own
+    rules leave them out or it shows only names."""
+
+    def setUp(self) -> None:
+        self._directory = tempfile.TemporaryDirectory()
+        self.folder = os.path.realpath(self._directory.name)
+        Path(self.folder, "sub", "deeper").mkdir(parents=True)
+        Path(self.folder, ".env").write_text(f"API_KEY={FAKE}\n", encoding=ENCODING)
+        Path(self.folder, "sub", ".env").write_text(f"API_KEY={FAKE}\n", encoding=ENCODING)
+        Path(self.folder, "notes.txt").write_text("plain words", encoding=ENCODING)
+        Path(self.folder, "sub", "deeper", "notes.txt").write_text("plain words", encoding=ENCODING)
+
+    def tearDown(self) -> None:
+        self._directory.cleanup()
+
+    def list_reads(self, command: str, folder: str | None = None) -> list[str]:
+        calls = command_calls.expand_calls("Bash", {"command": command}, folder or self.folder)
+
+        return list(secret_reads.list_secret_reads(calls))
+
+    def make_clean_folder(self) -> Path:
+        clean = Path(self.folder, "clean")
+        clean.mkdir()
+        Path(clean, "notes.txt").write_text("plain words", encoding=ENCODING)
+
+        return clean
+
+    def test_refuses_reads_of_every_file_under_a_folder_holding_a_secret(self) -> None:
+        commands = [
+            "find . -exec cat {} +",
+            "find . -type f -exec cat {} +",
+            "find sub -exec head {} +",
+            "find . -execdir cat {} +",
+            "find . -exec cp {} /dev/stdout ';'",
+            "find . -exec wc -l {} + -exec cat {} +",
+            "find . -name '*.txt' -o -exec cat {} +",
+            "find s* -exec cat {} +",
+            "find . -maxdepth 1 -exec cat {} +",
+            "grep -r KEY .",
+            "grep -r KEY",
+            "grep -R KEY sub",
+            "grep -d recurse KEY .",
+            "grep --directories recurse KEY .",
+            "grep --dir=recurse KEY .",
+            "grep -drecurse KEY .",
+            "grep -r -e KEY sub notes.txt",
+            "grep -r --exclude-dir=.env KEY .",
+            "grep -r --exclude=.env --include='.*' KEY .",
+            "grep -r KEY *",
+            "rgrep KEY .",
+            "egrep -rn KEY .",
+            "ugrep -r KEY .",
+            "rg --hidden KEY",
+            "rg -uu KEY .",
+            "rg -. KEY",
+            "rg -g '.env' KEY",
+            "rg -g '!.env' -g '*' KEY .",
+            "ag --hidden KEY",
+            "ag -u KEY .",
+            "ack KEY",
+            "ack --ignore-dir=.env KEY",
+            "diff -r . sub",
+        ]
+
+        for command in commands:
+            with self.subTest(command=command):
+                self.assertTrue(self.list_reads(command))
+
+    def test_passes_reads_that_leave_the_secrets_out_or_show_only_names(self) -> None:
+        commands = [
+            "grep -rl KEY .",
+            "grep -rc KEY .",
+            "grep -rq KEY .",
+            "grep -r --files-with-matches KEY .",
+            "grep -r --exclude=.env KEY .",
+            "grep -r --exclude='.*' KEY .",
+            "grep -r --include='*.txt' KEY .",
+            "grep -r KEY notes.txt",
+            "grep -r -e -l KEY notes.txt",
+            "grep KEY notes.txt",
+            "rg KEY",
+            "rg -l --hidden KEY .",
+            "rg --files --hidden",
+            "rg --hidden -g '!.env' KEY .",
+            "rg --hidden -g '*.txt' KEY .",
+            "git log | rg KEY",
+            "rg KEY < notes.txt",
+            "ag KEY",
+            "ack --ignore-file=is:.env KEY .",
+            "find . -name '*.txt' -exec cat {} +",
+            "find . ! -name .env -exec cat {} +",
+            "find . -not -name '.env' -exec cat {} +",
+            "find . -path '*/.env' -prune -o -exec cat {} +",
+            "find . -exec grep -l KEY {} +",
+            "find . -exec wc -l {} +",
+            "find . -exec rm {} +",
+            "find . -name '*.txt' -print",
+            "find sub/deeper -exec cat {} +",
+            "diff -rq . sub",
+            "diff -r -x .env . sub",
+            'ssh laptop "grep -r KEY ~/project"',
+        ]
+
+        for command in commands:
+            with self.subTest(command=command):
+                self.assertEqual(self.list_reads(command), [])
+
+    def test_a_grep_with_its_own_pattern_option_lets_a_dash_word_be_the_pattern(self) -> None:
+        """`-e -l` gives `-l` as the pattern, so the search prints lines, and `--` ends the options."""
+        self.assertTrue(self.list_reads("grep -r -e -l ."))
+        self.assertTrue(self.list_reads("grep -r -- -l ."))
+
+    def test_finds_a_key_by_its_head_and_a_store_by_its_place(self) -> None:
+        clean = self.make_clean_folder()
+        key_text = "-----BEGIN " + "PRIVATE KEY-----\n" + make_fake(64) + "\n"
+        Path(clean, "server.key").write_text(key_text, encoding=ENCODING)
+
+        self.assertEqual(len(self.list_reads("grep -r KEY .", str(clean))), 1)
+        Path(clean, "server.key").write_text("plain words", encoding=ENCODING)
+        self.assertEqual(self.list_reads("grep -r KEY .", str(clean)), [])
+
+    def test_a_link_counts_only_for_a_program_that_follows_it(self) -> None:
+        clean = self.make_clean_folder()
+        outside = Path(self.folder, "sub")
+        Path(clean, "linked").symlink_to(outside, target_is_directory=True)
+        Path(clean, "loop").symlink_to(clean, target_is_directory=True)
+
+        self.assertTrue(self.list_reads("grep -R KEY .", str(clean)))
+        self.assertTrue(self.list_reads("find -L . -exec cat {} +", str(clean)))
+        self.assertTrue(self.list_reads("diff -r . ../sub", str(clean)))
+        self.assertEqual(self.list_reads("grep -r KEY .", str(clean)), [])
+        self.assertEqual(self.list_reads("find . -exec cat {} +", str(clean)), [])
+
+    def test_a_linked_secret_file_counts_by_where_it_leads_for_a_program_that_opens_it(self) -> None:
+        """grep and ripgrep skip a link to a file unless told to follow links, while the program find runs opens the
+        link (checked on this Mac, 2026-12-29); judging every link by where it leads refused `rg -n KEY` across the
+        notes folder, whose links lead to settings files (7-day replay, 2026-12-29)."""
+        clean = self.make_clean_folder()
+        Path(clean, "settings-copy").symlink_to(Path(self.folder, ".env"))
+
+        self.assertTrue(self.list_reads("find . -exec cat {} +", str(clean)))
+        self.assertTrue(self.list_reads("rg -L --hidden KEY .", str(clean)))
+        self.assertTrue(self.list_reads("grep -rS KEY .", str(clean)))
+        self.assertEqual(self.list_reads("grep -r KEY .", str(clean)), [])
+        self.assertEqual(self.list_reads("rg --hidden KEY .", str(clean)), [])
+
+    def test_a_folder_reached_by_two_links_is_walked_under_each(self) -> None:
+        """A folder walked once by its identity was skipped where a second link led to it, so a glob that skipped
+        the first path hid the second (review of the code, 2026-12-29); only a link back to a folder above stops."""
+        clean = self.make_clean_folder()
+        Path(clean, "real").mkdir()
+        Path(clean, "real", ".env").write_text(f"API_KEY={FAKE}\n", encoding=ENCODING)
+        Path(clean, "zlink").symlink_to(Path(clean, "real"), target_is_directory=True)
+        Path(clean, "real", "loop").symlink_to(clean, target_is_directory=True)
+
+        self.assertTrue(self.list_reads("rg -L --hidden -g '!real/**' KEY .", str(clean)))
+        self.assertEqual(self.list_reads("rg -L --hidden -g '!real/**' -g '!zlink/**' KEY .", str(clean)), [])
+
+    def test_a_link_beyond_which_git_answers_nothing_leaves_the_ignore_rules_in_force(self) -> None:
+        """Git refuses a whole check-ignore question holding a path beyond a link, as `linked/inner/` is here, which
+        left the ignored folder asked beside it walked and its files read (review of the code, 2026-12-29)."""
+        clean = self.make_clean_folder()
+        outside = Path(self.folder, "sub", "deeper")
+        Path(outside, "inner", "innermost").mkdir(parents=True)
+        Path(clean, "package", "vendor").mkdir(parents=True)
+        Path(clean, "package", "vendor", ".env").write_text(f"API_KEY={FAKE}\n", encoding=ENCODING)
+        Path(clean, ".gitignore").write_text("vendor/\n", encoding=ENCODING)
+        Path(clean, "linked").symlink_to(outside, target_is_directory=True)
+        subprocess.run(["git", "init", "-q", str(clean)], check=True)
+
+        self.assertEqual(self.list_reads("rg -L --hidden KEY .", str(clean)), [])
+        self.assertTrue(self.list_reads("rg -L --hidden --no-ignore KEY .", str(clean)))
+
+    def test_patterns_are_matched_as_the_program_reads_them(self) -> None:
+        """find and grep read a pattern with fnmatch(3), where "\\" makes the next character plain and "[^" turns a
+        class around, which Python's fnmatch reads otherwise; an include pattern holding "/" keeps every file here,
+        and ag's depth counts the folders below the one searched (review of the code, 2026-12-29)."""
+        refused = [
+            "find . -name '\\.e*' -exec cat {} +",
+            "find . -name '[^n]*' -exec cat {} +",
+            "find . -name '[!n]*' -exec cat {} +",
+            "grep -r --include='sub/*' KEY .",
+            "grep -r --include='\\.env' KEY .",
+        ]
+
+        for command in refused:
+            with self.subTest(command=command):
+                self.assertTrue(self.list_reads(command))
+        self.assertEqual(self.list_reads("find . -name '[^.]*' -exec cat {} +"), [])
+        for command in ["find . -name '[!]' -exec cat {} +", "grep -r --include='[^]' KEY .", "rg -g '[!]' KEY ."]:
+            with self.subTest(command=command):
+                self.assertEqual(self.list_reads(command), [])
+        self.assertEqual(secret_reads._read_max_depth("ag", ["--depth", "0", "KEY"]), 1)
+        self.assertEqual(secret_reads._read_max_depth("rg", ["--max-depth", "1", "KEY"]), 1)
+
+    def test_names_ack_and_rgrep_take_are_judged_as_before(self) -> None:
+        """ack and rgrep take the pattern first, which counts for the folders they search only: counting it for the
+        words they name too would pass `ack .env notes.txt`, a change the user decides (review of the code,
+        2026-12-29)."""
+        for command in [
+            "ack .env notes.txt",
+            "ack -i .env notes.txt",
+            "rgrep .env notes.txt",
+            "rgrep -e .env notes.txt",
+        ]:
+            with self.subTest(command=command):
+                self.assertTrue(self.list_reads(command))
+
+    def test_a_search_that_reads_ignored_files_says_which_searches_skip_them(self) -> None:
+        clean = self.make_clean_folder()
+        Path(clean, ".env").write_text(f"API_KEY={FAKE}\n", encoding=ENCODING)
+
+        self.assertIn("Grep tool", " ".join(self.list_reads("grep -r KEY .", str(clean))))
+        self.assertNotIn("Grep tool", " ".join(self.list_reads("rg --hidden KEY .", str(clean))))
+
+    def test_a_pipe_named_as_a_key_is_not_opened(self) -> None:
+        """Opening a named pipe waits for a writer, which would hold the guard past its time limit."""
+        pipe = Path(self.folder, "server.key")
+        os.mkfifo(pipe)
+
+        self.assertIsNone(secret_walks._read_regular_file_start(str(pipe)))
+
+    def test_a_program_that_skips_ignored_files_skips_them_here(self) -> None:
+        """ripgrep and the Grep tool skip what Git's ignore rules list, folders included, unless a glob keeps a
+        path (checked with ripgrep on this Mac, 2026-12-29)."""
+        clean = self.make_clean_folder()
+        Path(clean, "vendor").mkdir()
+        Path(clean, "vendor", "id_rsa").write_text("plain words", encoding=ENCODING)
+        Path(clean, "id_ed25519").write_text("plain words", encoding=ENCODING)
+        Path(clean, ".gitignore").write_text("vendor/\nid_ed25519\n", encoding=ENCODING)
+        subprocess.run(["git", "init", "-q", str(clean)], check=True)
+
+        self.assertEqual(self.list_reads("rg KEY .", str(clean)), [])
+        self.assertEqual(len(self.list_reads("rg --no-ignore KEY .", str(clean))), 2)
+        self.assertEqual(len(self.list_reads("rg --no-ignore-vcs KEY .", str(clean))), 2)
+        self.assertEqual(len(self.list_reads("rg -u KEY .", str(clean))), 2)
+        globbed = self.list_reads("rg -g 'id_*' KEY .", str(clean))
+
+        self.assertTrue(globbed)
+        self.assertFalse([line for line in globbed if "vendor" in line])
+        self.assertEqual(len(self.list_reads("grep -r KEY .", str(clean))), 2)
+
+    def test_ripgrep_settings_may_turn_the_ignore_rules_off(self) -> None:
+        clean = self.make_clean_folder()
+        Path(clean, "id_ed25519").write_text("plain words", encoding=ENCODING)
+        Path(clean, ".gitignore").write_text("id_ed25519\n", encoding=ENCODING)
+        subprocess.run(["git", "init", "-q", str(clean)], check=True)
+
+        self.assertTrue(self.list_reads("RIPGREP_CONFIG_PATH=rg.conf rg KEY .", str(clean)))
+        self.assertEqual(self.list_reads("RIPGREP_CONFIG_PATH=rg.conf rg --no-config KEY .", str(clean)), [])
+
+    def test_a_folder_too_large_to_walk_or_unopened_is_refused(self) -> None:
+        clean = self.make_clean_folder()
+        locked = Path(clean, "locked")
+        locked.mkdir()
+
+        with mock.patch.object(secret_walks, "_WALK_ENTRY_LIMIT", 1):
+            self.assertTrue(self.list_reads("grep -r KEY .", str(clean)))
+        with mock.patch.object(secret_walks, "_WALK_SECONDS", 0):
+            self.assertTrue(self.list_reads("grep -r KEY .", str(clean)))
+        if os.geteuid() != 0:
+            locked.chmod(UNREADABLE_MODE)
+
+            try:
+                self.assertTrue(self.list_reads("grep -r KEY .", str(clean)))
+                self.assertEqual(self.list_reads("grep -r --exclude-dir=locked KEY .", str(clean)), [])
+            finally:
+                locked.chmod(OPEN_FOLDER_MODE)
+
+    def test_a_folder_left_unlisted_at_a_limit_leaves_the_walk_unknown(self) -> None:
+        """A limit reached while listing one folder of a level left its sibling folders unlisted, and with no folder
+        below them the walk counted as complete, so a secret file there passed (checklist review, 2026-12-29)."""
+        clean = self.make_clean_folder()
+        Path(clean, "first").mkdir()
+        Path(clean, "first", "notes.txt").write_text("plain words", encoding=ENCODING)
+        Path(clean, "second").mkdir()
+        Path(clean, "second", ".env").write_text(f"API_KEY={FAKE}\n", encoding=ENCODING)
+
+        with mock.patch.object(secret_walks, "_WALK_ENTRY_LIMIT", 3):
+            reads = self.list_reads("grep -r --exclude=notes.txt --exclude=.env KEY .", str(clean))
+
+        self.assertTrue(reads)
+
+    def test_a_large_folder_is_judged_within_its_budget(self) -> None:
+        """Judging each file of a folder with the store list and deny rules read again took 5.7 seconds for 83,000
+        entries (2026-12-29); read once for the walk, 75,000 files took 0.6 seconds."""
+        large = Path(self.folder, "large")
+
+        for index in range(LARGE_FOLDER_COUNT):
+            part = large / f"part-{index % LARGE_FOLDER_PARTS}"
+            part.mkdir(parents=True, exist_ok=True)
+            (part / f"notes-{index}.txt").touch()
+        reads = time_budget.run_within_processor_budget(
+            self,
+            functools.partial(self.list_reads, "grep -r KEY large"),
+            LARGE_FOLDER_SECONDS,
+        )
+
+        self.assertEqual(reads, [])
+
+    def test_each_judgment_walks_afresh(self) -> None:
+        clean = self.make_clean_folder()
+
+        self.assertEqual(self.list_reads("grep -r KEY .", str(clean)), [])
+        Path(clean, ".env").write_text(f"API_KEY={FAKE}\n", encoding=ENCODING)
+        self.assertTrue(self.list_reads("grep -r KEY .", str(clean)))
 
 
 if __name__ == "__main__":
