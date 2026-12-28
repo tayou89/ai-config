@@ -13,9 +13,10 @@ after `--` for Codex and as the prompt option's value for Gemini, so its text ne
 option, and the answer, log, and Gemini's file list are new files the script creates beside the
 brief, refusing a name that already exists or is a link, so the command cannot overwrite any
 other file. Codex's own command rules and connected tools (such as its browser tool) still apply
-inside the run, as in any review. The script refuses a brief that holds a design-tool capture address, and writes the
-answer and log a line at a time through the shared masking for records, which the reviewer's own reads and quotes
-would otherwise copy into the synced notes folder (2026-12-07).
+inside the run, as in any review. The script refuses a brief that holds a design-tool capture address or a phone
+number, and writes the answer and log a line at a time through the shared masking for records and the phone-number
+masking of phone_numbers.py, which the reviewer's own reads and quotes would otherwise copy into the synced notes
+folder (2026-12-07; phone numbers, 2026-12-28).
 
 Codex starts only after the budget tool marks the reservation on the brief's first line running:
 it must be this session's own unused review reservation (`agent-usage/codex-budget.py`, decision
@@ -50,8 +51,9 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "scripts"))
 
 import gemini_review as gemini
+from phone_numbers import has_phone_number, mask_review_output_line, split_record_lines
 from secret_reads import list_known_values
-from secret_text import has_capture_address, mask_record_text
+from secret_text import has_capture_address
 
 CODEX_PROGRAM = "codex"
 MODEL = "gpt-6-astra"
@@ -262,6 +264,7 @@ def check_brief_is_plain_file(brief: Path) -> None:
 def check_brief_text(brief_text: str) -> None:
     check_brief_not_empty(brief_text)
     check_brief_has_no_capture_address(brief_text)
+    check_brief_has_no_phone_number(brief_text)
 
 
 def check_brief_not_empty(brief_text: str) -> None:
@@ -274,6 +277,12 @@ def check_brief_has_no_capture_address(brief_text: str) -> None:
     of both (user decision, 2026-11-18)."""
     if has_capture_address(brief_text):
         raise ValueError("The brief holds a design-tool capture address; name the saved capture file instead.")
+
+
+def check_brief_has_no_phone_number(brief_text: str) -> None:
+    """The brief goes to another vendor, and store phone numbers are kept nowhere (user decision, 2026-12-27)."""
+    if has_phone_number(brief_text):
+        raise ValueError("The brief holds a phone number; describe it by its shape, such as 02-XXX-XXXX, instead.")
 
 
 def check_root(root: Path) -> None:
@@ -312,11 +321,11 @@ def parse_arguments(argv: list[str]) -> argparse.Namespace:
 
 
 class MaskedLines:
-    """Writes one of Codex's outputs to its file a line at a time through the shared masking for records, so a secret
-    or a design-tool capture address the reviewer read or quoted never reaches the notes folder, which syncs to the
-    other computer while a review runs (2026-12-07). After a failed write it keeps taking output without writing, so
-    Codex never blocks on a full pipe. A private key's body lines are judged one line at a time, so only its first
-    line is sure to be masked."""
+    """Writes one of Codex's outputs to its file a line at a time through the shared masking for records and the
+    phone-number masking, so a secret, a design-tool capture address, or a phone number the reviewer read or quoted
+    never reaches the notes folder, which syncs to the other computer while a review runs (2026-12-07). After a failed
+    write it keeps taking output without writing, so Codex never blocks on a full pipe. A private key's body lines
+    are judged one line at a time, so only its first line is sure to be masked."""
 
     def __init__(self, target: TextIO, known_values: frozenset[str]) -> None:
         self._target = target
@@ -359,7 +368,7 @@ def mask_line(line: str, known_values: frozenset[str]) -> str:
     rather than written as it is, since any line written unmasked would stay in the synced notes folder; any other
     error stops the run as incomplete before the line is written."""
     try:
-        return mask_record_text(line, known_values)
+        return mask_review_output_line(line, known_values)
     except (ValueError, RecursionError) as error:
         return MASKING_FAILURE_LINE.format(kind=type(error).__name__)
 
@@ -764,7 +773,7 @@ def _run_gemini(
 def write_masked(target: TextIO, text: str, known_values: frozenset[str]) -> None:
     """Gemini's answer and event stream reach this script whole, so they are masked a line at a time as Codex's are,
     before any of it is written to the synced notes folder (2026-12-23)."""
-    target.writelines(mask_line(line, known_values) for line in text.splitlines(keepends=True))
+    target.writelines(mask_line(line, known_values) for line in split_record_lines(text))
     target.flush()
 
 

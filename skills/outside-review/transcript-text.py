@@ -5,7 +5,9 @@ system reminders, and meta messages become markers that give their size and thei
 line number, so the reviewer opens that line only when it needs the detail. Thinking
 blocks are left out. Every text it writes goes through the shared secret masking for
 records, which also hides design-tool capture addresses, since the text goes to
-another vendor and stays in the work-data folder (2026-12-07). The markers' line
+another vendor and stays in the work-data folder (2026-12-07), and then through the
+phone-number masking of phone_numbers.py, since a tool's result can quote a store's
+number that the user decided to keep nowhere (2026-12-27). The markers' line
 numbers point into the copy of the transcript it writes beside the text, with the
 same lines and the same masking, so the reviewer never needs the original. Prints one JSON line with the sizes.
 Usage: transcript-text.py <transcript.jsonl> <output.md>
@@ -22,10 +24,12 @@ from collections.abc import Callable
 from pathlib import Path
 from typing import Any
 
+sys.path.insert(0, str(Path(__file__).resolve().parent))
 sys.path.insert(0, str(Path(__file__).resolve().parents[2] / 'scripts'))
 
+from phone_numbers import mask_review_record_line, mask_review_text
 from secret_reads import list_known_values
-from secret_text import MASK_MARK_PATTERN, mask_record_line, mask_record_text
+from secret_text import MASK_MARK_PATTERN
 
 CONVERSATION_TYPES = ('user', 'assistant')
 REMINDER_PATTERN = re.compile(r'<system-reminder>.*?</system-reminder>', re.DOTALL)
@@ -52,7 +56,7 @@ def parse_entry(line: str) -> Any:
 def mask_copy_line(line: str, known_values: frozenset[str]) -> str:
     """The copy keeps one valid JSON line for each line of the transcript, a line it cannot mask included."""
     try:
-        return mask_record_line(line, known_values)
+        return mask_review_record_line(line, known_values)
     except (ValueError, RecursionError):
         return MASKING_FAILURE_ENTRY
 
@@ -141,7 +145,7 @@ def convert_transcript(source: str, target: str) -> int:
         """A text the masking cannot judge, such as JSON nested deeper than Python can parse, is left out rather
         than written as it is (review of the code, 2026-12-23)."""
         try:
-            return mask_record_text(text, known_values)
+            return mask_review_text(text, known_values)
         except (ValueError, RecursionError):
             return MASKING_FAILURE_TEXT
 
