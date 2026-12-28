@@ -183,6 +183,7 @@ _PHONE_WORDS_AFTER = re.compile(
 # An en or em dash is the typesetting mark for a range of numbers, not a separator printed in phone numbers.
 _RANGE_DASHES = "\u2013\u2014"
 _RANGE_CONTEXT = 36
+_MASK_PHONE_WORD_OFFSET = PHONE_MASK.index("phone")
 _PHONE_WORD_CONTEXT = 48
 _CLOSE_RANGE_LIMIT = 1000
 _ESCAPED_LINE_END = "\\n"
@@ -652,13 +653,26 @@ def _is_range(found: re.Match[str], text: str) -> bool:
     start, end = found.span(_NUMBER_GROUP)
     before = _cut_line_start(text[max(0, start - _RANGE_CONTEXT) : start])
     after = _cut_line_end(text[end : end + _RANGE_CONTEXT])
-    line_before = _cut_line_start(text[max(0, start - _PHONE_WORD_CONTEXT) : start]).replace(PHONE_MASK, "")
+    line_before = _cut_line_start(text[max(0, start - _PHONE_WORD_CONTEXT) : start])
     has_range_words = _RANGE_WORDS_BEFORE.search(before) is not None or _RANGE_WORDS_AFTER.match(after) is not None
-    has_phone_words = _PHONE_WORDS.search(line_before) is not None or _PHONE_WORDS_AFTER.match(after) is not None
+    has_phone_words = (
+        _has_phone_word(text, start - len(line_before), start) or _PHONE_WORDS_AFTER.match(after) is not None
+    )
     is_typeset = text[found.end(_FIRST_GROUP)] in _RANGE_DASHES
     is_close = first < second < first + _CLOSE_RANGE_LIMIT
 
     return not has_phone_words and (((has_range_words or is_typeset) and first <= second) or is_close)
+
+
+def _has_phone_word(text: str, start: int, end: int) -> bool:
+    """The word in a mark left by an earlier masking names no phone, also where the context cuts the mark."""
+    return any(not _is_mask_word(text, found.start()) for found in _PHONE_WORDS.finditer(text, start, end))
+
+
+def _is_mask_word(text: str, position: int) -> bool:
+    mark_start = position - _MASK_PHONE_WORD_OFFSET
+
+    return mark_start >= 0 and text.startswith(PHONE_MASK, mark_start)
 
 
 def _cut_line_start(text: str) -> str:
