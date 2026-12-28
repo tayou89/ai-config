@@ -255,7 +255,7 @@
         ]
       },
       {
-        "matcher": "Edit|Write|NotebookEdit|Bash|Monitor|mcp__terminal__run_in_terminal",
+        "matcher": "Edit|Write|NotebookEdit|Bash|Monitor|mcp__terminal__run_in_terminal|EnterWorktree|ExitWorktree",
         "hooks": [
           {
             "type": "command",

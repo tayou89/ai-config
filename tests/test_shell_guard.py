@@ -221,6 +221,7 @@ INTEGRATION_LOCK_SPECIFICATION.loader.exec_module(integration_lock)
 EDIT_TOOL = "Edit"
 WRITE_TOOL = "Write"
 PRE_TOOL_USE = "PreToolUse"
+BYPASS_MODE = "bypassPermissions"
 POST_TOOL_USE = "PostToolUse"
 POST_TOOL_USE_FAILURE = "PostToolUseFailure"
 FOREIGN_LINES_EXIT = 8
@@ -332,6 +333,7 @@ class GuardCase:
     tool: str = BASH_TOOL
     tab_id: str = ""
     session_id: str = OWN_SESSION
+    permission_mode: str = ""
 
 
 def nest_in_runner(command: str, depth: int) -> str:
@@ -629,19 +631,51 @@ CASES = [
     ),
     GuardCase("session start", "orca terminal create --command \"claude 'Do x'\"", DENY),
     GuardCase("session start", "orca terminal create --command 'npm run dev'", PASS),
-    GuardCase("session start", f"orca terminal create --environment laptop-linux --worktree path:/w --title t --keep-open --command \"claude --plugin-dir /home/u/.orca/claude-agent-view/54750e2410c362736f11/orca-agent-view --dangerously-skip-permissions --effort xhigh --resume {RESUME_ID} '이어 엽니다'\"", PASS),
-    GuardCase("session start", f"orca terminal create --command \"claude --plugin-dir '/Users/u/Library/Application Support/orca/claude-agent-view/6de969e792c52ed046dd/orca-agent-view' --resume {RESUME_ID}\"", PASS),
+    GuardCase(
+        "session start",
+        f"orca terminal create --environment laptop-linux --worktree path:/w --title t --keep-open --command \"claude --plugin-dir /home/u/.orca/claude-agent-view/54750e2410c362736f11/orca-agent-view --dangerously-skip-permissions --model claude-opus-5-5 --effort xhigh --resume {RESUME_ID} '이어 엽니다'\"",
+        PASS,
+    ),
+    GuardCase(
+        "session start",
+        f"orca terminal create --command \"claude --plugin-dir '/Users/u/Library/Application Support/orca/claude-agent-view/6de969e792c52ed046dd/orca-agent-view' --model opus --effort high --resume {RESUME_ID}\"",
+        PASS,
+    ),
     GuardCase("session start", f"orca terminal create --command \"claude --plugin-dir /p --resume {RESUME_ID}\"", DENY),
     GuardCase("session start", f"orca terminal create --command \"claude --plugin-dir /home/u/.orca/claude-agent-view/a/orca-agent-view --resume {RESUME_ID}\"", DENY),
     GuardCase("session start", f"orca terminal create --command \"claude --plugin-dir /home/u/.orca/claude-agent-view/54750e2410c362736f11/p --resume {RESUME_ID}\"", DENY),
     GuardCase("session start", f"orca terminal create --command \"claude --plugin-dir=/home/u/.orca/claude-agent-view/../../p --resume {RESUME_ID}\"", DENY),
-    GuardCase("session start", f"orca terminal create --command 'claude --resume={RESUME_ID}'", PASS),
-    GuardCase("session start", f"orca terminal create --command 'claude -r {RESUME_ID}'", PASS),
-    GuardCase("session start", f"orca terminal create --command 'claude -r{RESUME_ID}'", PASS),
+    GuardCase(
+        "session start",
+        f"orca terminal create --command 'claude --model opus --effort high --resume={RESUME_ID}'",
+        PASS,
+    ),
+    GuardCase(
+        "session start",
+        f"orca terminal create --command 'claude --model=opus --effort high -r {RESUME_ID}'",
+        PASS,
+    ),
+    GuardCase(
+        "session start",
+        f"orca terminal create --command 'claude --model opus --effort=high -r{RESUME_ID}'",
+        PASS,
+    ),
     GuardCase("session start", f"orca terminal create --command 'claude --verbose --model opus --effort=high --resume {RESUME_ID}'", PASS),
-    GuardCase("session start", f"orca terminal create --command \"claude '이어 엽니다' --dangerously-skip-permissions --resume {RESUME_ID}\"", PASS),
-    GuardCase("session start", f"orca terminal create --command 'claude --resume {RESUME_ID.upper()}'", PASS),
-    GuardCase("session start", f"orca terminal create --command \"claude --resume {RESUME_ID} '[STARTED BY SESSION session-other]\nx'\"", PASS),
+    GuardCase(
+        "session start",
+        f"orca terminal create --command \"claude '이어 엽니다' --dangerously-skip-permissions --model opus --effort high --resume {RESUME_ID}\"",
+        PASS,
+    ),
+    GuardCase(
+        "session start",
+        f"orca terminal create --command 'claude --model opus --effort high --resume {RESUME_ID.upper()}'",
+        PASS,
+    ),
+    GuardCase(
+        "session start",
+        f"orca terminal create --command \"claude --model opus --effort high --resume {RESUME_ID} '[STARTED BY SESSION session-other]\nx'\"",
+        PASS,
+    ),
     GuardCase("session start", "orca terminal create --command 'claude --continue'", DENY),
     GuardCase("session start", "orca terminal create --command 'claude -c'", DENY),
     GuardCase("session start", "orca terminal create --command 'claude --resume'", DENY),
@@ -662,7 +696,74 @@ CASES = [
     GuardCase("session start", f"orca terminal create --command 'claude --resume {RESUME_ID} doctor'", DENY),
     GuardCase("session start", f"orca terminal create --command 'claude --resume {RESUME_ID} ok'", DENY),
     GuardCase("session start", f"orca terminal create --command './claude --resume {RESUME_ID}'", DENY),
-    GuardCase("session start", f"orca terminal create --command 'exec claude --resume {RESUME_ID}'", PASS),
+    GuardCase(
+        "session start",
+        f"orca terminal create --command 'exec claude --model opus --effort high --resume {RESUME_ID}'",
+        PASS,
+    ),
+    GuardCase("reopen options", f"orca terminal create --command 'claude --resume {RESUME_ID}'", DENY),
+    GuardCase("reopen options", f"orca terminal create --command 'claude --model opus --resume {RESUME_ID}'", DENY),
+    GuardCase("reopen options", f"orca terminal create --command 'claude --effort=high --resume {RESUME_ID}'", DENY),
+    GuardCase("reopen options", f"orca terminal create --environment laptop --command 'claude -r {RESUME_ID}'", DENY),
+    GuardCase("reopen options", f"ssh mac orca terminal create --command \"'claude --resume {RESUME_ID}'\"", DENY),
+    GuardCase(
+        "reopen options",
+        f"orca terminal create --command 'claude --model opus --effort high --resume {RESUME_ID}'",
+        PASS,
+    ),
+    GuardCase(
+        "reopen options",
+        f"orca terminal create --command 'claude --model opus --effort high --resume {RESUME_ID}'",
+        DENY,
+        permission_mode=BYPASS_MODE,
+    ),
+    GuardCase(
+        "reopen options",
+        f"orca terminal create --command 'claude --model opus --effort high --resume {RESUME_ID}'",
+        PASS,
+        permission_mode="default",
+    ),
+    GuardCase(
+        "reopen options",
+        f"orca terminal create --command 'claude --model opus --effort high --resume {RESUME_ID}'",
+        PASS,
+        permission_mode="auto",
+    ),
+    GuardCase(
+        "reopen options",
+        f"orca terminal create --command 'claude --dangerously-skip-permissions --model opus --effort high --resume {RESUME_ID}'",
+        PASS,
+        permission_mode=BYPASS_MODE,
+    ),
+    GuardCase(
+        "reopen options",
+        f"orca terminal create --command 'claude --dangerously-skip-permissions --resume {RESUME_ID}'",
+        DENY,
+        permission_mode=BYPASS_MODE,
+    ),
+    GuardCase("reopen options", "orca terminal create --command 'npm run dev'", PASS, permission_mode=BYPASS_MODE),
+    GuardCase(
+        "reopen options",
+        f"orca terminal create --command 'claude --model= --effort high --resume {RESUME_ID}'",
+        DENY,
+    ),
+    GuardCase(
+        "reopen options",
+        f"orca terminal create --command \"claude --model '' --effort high -r {RESUME_ID}\"",
+        DENY,
+    ),
+    GuardCase(
+        "reopen options",
+        f"orca terminal create --command 'claude --model opus --model= --effort high --resume {RESUME_ID}'",
+        DENY,
+    ),
+    GuardCase(
+        "reopen options",
+        f"orca terminal create --command 'claude --model opus --effort high --resume {RESUME_ID}'",
+        DENY,
+        session_id="",
+        permission_mode=BYPASS_MODE,
+    ),
     GuardCase("session start", f"orca terminal create --command 'claude --append-system-prompt --resume {RESUME_ID}'", DENY),
     GuardCase("session start", f"orca terminal create --command 'claude --resume {RESUME_ID} --append-system-prompt -- --fork-session'", DENY),
     GuardCase("session start", f"orca terminal create --command 'claude --resume {RESUME_ID} --append-system-prompt -- -c'", DENY),
@@ -1523,6 +1624,7 @@ class GuardFixture:
         tool_input = {"command": command, "description": "test", **({"tab_id": case.tab_id} if case.tab_id else {})}
         payload = {
             **({"session_id": case.session_id} if case.session_id else {}),
+            **({"permission_mode": case.permission_mode} if case.permission_mode else {}),
             "hook_event_name": PRE_TOOL_USE,
             "tool_name": case.tool,
             "tool_input": tool_input,
@@ -1791,7 +1893,10 @@ class ShellGuardHookTest(unittest.TestCase):
         cases = [
             case
             for case in CASES
-            if case.expected == DENY and case.command.startswith(TERMINAL_CREATE) and CLAUDE_PROGRAM in case.command
+            if case.group == "session start"
+            and case.expected == DENY
+            and case.command.startswith(TERMINAL_CREATE)
+            and CLAUDE_PROGRAM in case.command
         ]
 
         for case in cases:
@@ -1800,6 +1905,22 @@ class ShellGuardHookTest(unittest.TestCase):
 
                 self.assertEqual(decision, DENY, reason)
                 self.assertIn("claude --resume <id>", reason)
+
+    def test_a_reopening_without_its_options_names_the_reopen_tool(self) -> None:
+        """A hand-written reopening that drops an option is refused with the tool that keeps a tab's options, and with
+        each option it left out (follow-up of 2026-12-11)."""
+        cases = [case for case in CASES if case.group == "reopen options" and case.expected == DENY]
+
+        for case in cases:
+            with self.subTest(command=case.command, mode=case.permission_mode):
+                decision, reason = self.fixture.run_hook(case)
+
+                self.assertEqual(decision, DENY, reason)
+                self.assertIn("tab-revive.py reopen <conversation id>", reason)
+        bypass_only = f"orca terminal create --command 'claude --model opus --effort high --resume {RESUME_ID}'"
+        _, reason = self.fixture.run_hook(GuardCase("reopen options", bypass_only, DENY, permission_mode=BYPASS_MODE))
+
+        self.assertIn("without --dangerously-skip-permissions, so", reason)
 
     def test_a_gh_alias_list_that_cannot_be_read_refuses_a_word_gh_does_not_know(self) -> None:
         """An alias the list hides could run a merge, so a failed read refuses instead of passing (user decision,

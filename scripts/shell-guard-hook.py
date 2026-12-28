@@ -139,6 +139,7 @@ from orca_calls import (
     expand_command,
     find_option_items,
     find_orca_subcommands,
+    find_reopen_options,
     has_loose_dynamic_words,
     is_any_orca_command,
     is_claude_agent_id,
@@ -260,10 +261,13 @@ FAILURE_POLICY = FailurePolicy.blocking(
 )
 GIT_CHECK_FAILURE_REASON = "The shell guard could not finish its {check} check ({{error}}), so it refuses this command rather than let it through unchecked. Retry it; if it keeps failing, tell the user."
 SESSION_START_CHECK_FAILURE_REASON = UNJUDGED_LINE + "셸 감시가 세션 시작 검사를 끝내지 못했습니다({error}). 이 명령이 Orca에서 Claude 세션을 시작하지 않거나, --prompt 첫 줄에 이 세션이 시작했다고 적혀 있을 때만 승인해 주세요."
+REOPEN_CHECK_FAILURE_REASON = UNJUDGED_LINE + "셸 감시가 Orca 탭 다시 열기 옵션 검사를 끝내지 못했습니다({error}). 이 명령이 Claude 대화를 다시 열지 않거나, --model과 --effort(우회 모드 세션이면 --dangerously-skip-permissions도)를 적었을 때만 승인해 주세요."
 SURFACE_CHECK_FAILURE_REASON = UNJUDGED_LINE + "셸 감시가 Orca 탭 종류 검사를 끝내지 못했습니다({error}). 이 명령이 Orca에서 Claude 세션을 시작하지 않거나, --surface terminal로 시작할 때만 승인해 주세요."
 CODEX_START_CHECK_FAILURE_REASON = "The shell guard could not finish its Codex start check ({error}), so it refuses this command rather than let Codex start without its reservation checked. Retry it; if it keeps failing, tell the user."
 PRODUCTION_CHECK_FAILURE_REASON = UNJUDGED_LINE + "셸 감시가 운영 모드 검사를 끝내지 못했습니다({error}). 이 명령이 운영 환경이나 배포 전 시험 환경에서 애플리케이션을 띄우지 않을 때만 승인해 주세요."
 SESSION_KEY = "session_id"
+PERMISSION_MODE_KEY = "permission_mode"
+BYPASS_MODE = "bypassPermissions"
 MAX_SHOWN_INCLUDE_LINES = 8
 MAX_SHOWN_LINE_LENGTH = 160
 COMMIT_REASON = (
@@ -351,11 +355,24 @@ UNCHECKED_START_REASON = (
 TERMINAL_START_REASON = (
     "This starts Claude in an Orca terminal, where the guard cannot check a new session's brief: start a new session "
     "with orca agent launch or orca worktree create and --prompt, so its hooks know which session started it. To "
-    "reopen a conversation instead, make --command one claude call, written out word by word, that resumes it by its "
-    "full session id with no options other than --effort, --model, --dangerously-skip-permissions, --verbose, and "
-    "--plugin-dir naming the plugin folder Orca gives its tabs (claude-agent-view/<hash>/orca-agent-view in Orca's "
-    "data folder), and at most one notice that is not a single bare word, as in claude --resume <id> '<notice>'; "
-    "the guard could not show that this one only reopens a conversation: {command}{origin}."
+    "reopen a conversation instead, run python3 ~/.claude/scripts/tab-revive.py reopen <conversation id>, or make "
+    "--command one claude call, written out word by word, that resumes it by its full session id with --model and "
+    "--effort, --dangerously-skip-permissions where this session runs in permission bypass mode, no options other "
+    "than those, --verbose, and --plugin-dir naming the plugin folder Orca gives its tabs "
+    "(claude-agent-view/<hash>/orca-agent-view in Orca's data folder), and at most one notice that is not a single "
+    "bare word, as in claude --resume <id> --model <model> --effort <level> '<notice>'; the guard could not show that "
+    "this one only reopens a conversation: {command}{origin}."
+)
+REOPEN_OPTIONS_REASON = (
+    "This reopens a Claude conversation in an Orca terminal without {missing}, so it would not run as it ran before: "
+    "Claude Code keeps none of these with the conversation, so without --model and --effort it falls to the settings' "
+    "default model and level, and from a session in permission bypass mode without --dangerously-skip-permissions it "
+    "stops at permission dialogs (2026-12-11: a tab reopened so ran in auto mode). Reopen it with "
+    "python3 ~/.claude/scripts/tab-revive.py reopen <conversation id> on the computer that holds the conversation, "
+    "which uses the options a record keeps (give --cwd, --model, --effort, and --bypass or --no-bypass for a "
+    "conversation no record holds, as on the Mac, and --no-bypass to open a tab without bypass from a session in "
+    "it), or write the missing options into --command, as a terminal on another computer (--environment) needs: "
+    "{command}{origin}."
 )
 MERGE_TOOL_REASON = (
     "This repository merges pull requests through ~/.claude/scripts/pr-merge.py "
@@ -696,13 +713,14 @@ def make_output(payload: dict[str, Any]) -> dict[str, Any] | None:
     """The answer, an ask nobody would see turned down with its question (`dialog_relay`)."""
     command, cwd = read_tool_command(payload)
     session_id = payload.get(SESSION_KEY) or None
+    mode = read_permission_mode(payload)
     dialog = DialogCheck(payload)
 
     if command and session_id:
         read_reference = functools.partial(read_call_reference, payload)
-        output = store_offers(judge(command, cwd, session_id), session_id, dialog.is_shown, read_reference)
+        output = store_offers(judge(command, cwd, session_id, mode), session_id, dialog.is_shown, read_reference)
     else:
-        output = decide(command, cwd)
+        output = decide(command, cwd, permission_mode=mode)
     return dialog.relay_unseen_ask(output)
 
 
@@ -763,6 +781,13 @@ def check_stored_as_judged(offer: IncludeOffer, stored: dict[str, str | None]) -
         raise SessionWritesError(STORED_CONTENT_CHANGED.format(paths=", ".join(changed)))
 
 
+def read_permission_mode(payload: dict[str, Any]) -> str | None:
+    """The calling session's permission mode, which Claude Code sends with each call and Codex always as the default."""
+    mode = payload.get(PERMISSION_MODE_KEY)
+
+    return mode if isinstance(mode, str) else None
+
+
 def read_tool_command(payload: dict) -> tuple[str, str | None]:
     """The command a shell tool runs; any other tool runs none, such as the patch tool a Codex shell line it applies
     itself becomes (tool_protocol), whose patch text would otherwise read as commands."""
@@ -775,11 +800,16 @@ def read_tool_command(payload: dict) -> tuple[str, str | None]:
     return (command if isinstance(command, str) else ""), folder
 
 
-def decide(command: str, cwd: str | None, session_id: str | None = None) -> dict[str, Any] | None:
-    return judge(command, cwd, session_id).output if command else None
+def decide(
+    command: str,
+    cwd: str | None,
+    session_id: str | None = None,
+    permission_mode: str | None = None,
+) -> dict[str, Any] | None:
+    return judge(command, cwd, session_id, permission_mode).output if command else None
 
 
-def judge(command: str, cwd: str | None, session_id: str | None) -> Judgment:
+def judge(command: str, cwd: str | None, session_id: str | None, permission_mode: str | None = None) -> Judgment:
     """An error before the checks, such as a command too deep to follow, raises to the failure policy, except a line
     that runs a credential file or a secret-looking variable's value as code, which is refused with its own reason,
     since the guard works as meant there (plan-secret-mask-v2, 2026-12-01)."""
@@ -788,10 +818,15 @@ def judge(command: str, cwd: str | None, session_id: str | None) -> Judgment:
     except SecretCodeError as error:
         return Judgment(make_decision(Decision.DENY, [str(error)]), [])
     else:
-        return _judge_calls(command, calls, session_id)
+        return _judge_calls(command, calls, session_id, permission_mode)
 
 
-def _judge_calls(command: str, calls: list[CommandCall], session_id: str | None) -> Judgment:
+def _judge_calls(
+    command: str,
+    calls: list[CommandCall],
+    session_id: str | None,
+    permission_mode: str | None,
+) -> Judgment:
     """Run each check on its own, so a check that fails gives its own answer and keeps the others' findings."""
     offers: list[IncludeOffer] = []
     git_commands = find_git_commands(calls)
@@ -843,6 +878,15 @@ def _judge_calls(command: str, calls: list[CommandCall], session_id: str | None)
             ),
             Decision.ASK,
             SESSION_START_CHECK_FAILURE_REASON,
+        ),
+        Check(
+            functools.partial(
+                make_findings,
+                Decision.DENY,
+                functools.partial(find_reopen_option_reasons, inner_calls, permission_mode),
+            ),
+            Decision.ASK,
+            REOPEN_CHECK_FAILURE_REASON,
         ),
         Check(
             functools.partial(make_findings, Decision.DENY, functools.partial(find_surface_reasons, calls)),
@@ -2035,6 +2079,22 @@ def find_session_start_reason(call: CommandCall, session_id: str) -> str | None:
         return describe_call(TERMINAL_START_REASON, call)
     else:
         return None
+
+
+def find_reopen_option_reasons(calls: list[CommandCall], permission_mode: str | None) -> list[str]:
+    """A conversation reopened in an Orca terminal by hand runs with the options the line gives, so a reopening that
+    leaves out --model or --effort, or, from a session in permission bypass mode, the bypass switch, is refused and
+    pointed to tab-revive.py reopen (follow-up of 2026-12-11: a tab reopened without the switch ran in auto mode).
+    A session not in bypass mode is not asked to widen its tab's permissions; Codex always reports the default mode."""
+    reasons = []
+
+    for call in calls:
+        options = find_reopen_options(call)
+        missing = options.list_missing(permission_mode == BYPASS_MODE) if options is not None else []
+
+        if missing:
+            reasons.append(describe_call(REOPEN_OPTIONS_REASON, call, missing=", ".join(missing)))
+    return reasons
 
 
 def find_brief_reason(call: CommandCall, session_id: str) -> str | None:
