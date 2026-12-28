@@ -20,3 +20,13 @@ CAPTURE_ID = "-".join(_CAPTURE_HEX[start:end] for start, end in ((0, 8), (8, 12)
 CAPTURE_PATH = f"figma.com/api/mcp/asset/{CAPTURE_ID}"
 CAPTURE_ADDRESS = f"https://www.{CAPTURE_PATH}"
 DESIGN_LINK = "https://www.figma.com/design/Bq7rTm2XkLp9WzN4sVd8Hc/Board?node-id=12-34"
+
+
+def make_phone(*parts: str, separator: str = "-") -> str:
+    """A phone-shaped test value joined at run time, so the source and its diffs hold no number shape a phone check
+    would flag (the ttogallae project builds its samples the same way)."""
+    return separator.join(parts)
+
+
+STORE_PHONE = make_phone("02", "470", "1234")
+MOBILE_PHONE = make_phone("010", "2345", "6789")

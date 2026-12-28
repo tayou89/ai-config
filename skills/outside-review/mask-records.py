@@ -1,9 +1,13 @@
-"""Mask the design-tool capture addresses that review records written before the review tools masked them still hold.
+"""Mask the design-tool capture addresses and phone numbers that review records written before the review tools masked
+them still hold.
 
-The review tools mask capture addresses as they write (2026-12-23); records written earlier, such as conversation texts
-and review logs in the notes and work-data folders, still hold them. This finds, under each folder given, the regular
-text files that hold one and masks only the addresses, with the same function the tools use, so a JSON line stays one
-valid JSON line and no other text changes; bytes that are not UTF-8, as in a record cut into fixed-size chunks, stay as
+The review tools mask capture addresses as they write (2026-12-23), and phone numbers from 2026-12-28; records written
+earlier, such as conversation texts and review logs in the notes and work-data folders, still hold them. This finds,
+under each folder given, the regular text files that hold one and masks only those values, with the same functions the
+tools use, so a JSON line stays one valid JSON line and no other text changes. Phone numbers are masked only in what
+the tools wrote for or from a reviewer (conversation texts and their masked copies, the reviewers' answers and logs),
+the records that carried store numbers from tool results to another vendor, so a report or rule that names a public
+office's number on purpose keeps it. Bytes that are not UTF-8, as in a record cut into fixed-size chunks, stay as
 they are. It never follows a link and leaves alone a file changed in the last ten minutes, which a running session may
 still write, or one that changes while it is masked, naming and counting each, and counts a folder it cannot read as
 a failure. A file is written through a temporary
@@ -16,6 +20,7 @@ Usage: mask-records.py [--apply] <folder> [<folder> ...]
 import argparse
 import contextlib
 import os
+import re
 import stat
 import sys
 import tempfile
@@ -24,14 +29,27 @@ from collections.abc import Iterator
 from dataclasses import dataclass, field
 from pathlib import Path
 
+sys.path.insert(0, str(Path(__file__).resolve().parent))
 sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "scripts"))
 
+from phone_numbers import PhoneMask, mask_phone_line, mask_phone_text, split_record_lines
 from secret_text import count_capture_addresses, mask_capture_addresses
 
 ENCODING = "utf-8"
 # Keeps bytes that are not UTF-8 through the read and the write unchanged.
 UNDECODABLE_BYTES = "surrogateescape"
 RECORD_SUFFIXES = frozenset({".md", ".log", ".txt", ".jsonl", ".json"})
+# The names the review tools write: transcript-text.py's text, transcript-<topic>.md, and its masked copy; the
+# runners' answer and log, review-<topic>.md and .log, and codex-result-<topic>.md and .log.
+CONVERSATION_TEXT_PREFIX = "transcript-"
+REVIEWER_OUTPUT_PREFIXES = ("review-", "codex-result-")
+TEXT_SUFFIX = ".md"
+LOG_SUFFIX = ".log"
+MASKED_COPY_SUFFIX = ".masked.jsonl"
+LINE_RECORD_SUFFIXES = (".jsonl", LOG_SUFFIX)
+# transcript-text.py opens its text with this line, and texts written before it did open with the first entry's
+# heading ("## L3 user 2026-11-13T…"); a note someone named transcript-<topic>.md opens with neither.
+CONVERSATION_TEXT_OPENING = re.compile(r"\A\s*(?:Line numbers point into |## L\d+ )")
 RECENT_SECONDS = 600
 TEMPORARY_PREFIX = ".mask-records-"
 REFUSED_EXIT = 2
@@ -41,6 +59,7 @@ NOT_REGULAR_REASON = "not a regular file"
 RECENT_REASON = "changed in the last ten minutes"
 CHANGED_REASON = "changed while it was masked"
 WRITE_FAILED_REASON = "could not be read or written"
+DRY_RUN_NOTE = " (dry run; add --apply to write)"
 
 
 @dataclass(frozen=True)
@@ -52,11 +71,24 @@ class FileState:
     size: int
 
 
+@dataclass(frozen=True)
+class RecordMask:
+    """A record's text with its values masked, and how many of each it held."""
+
+    text: str
+    addresses: int
+    phone_numbers: int
+
+    def has_values(self) -> bool:
+        return self.addresses > 0 or self.phone_numbers > 0
+
+
 @dataclass
 class FolderTotals:
     folder: Path
     files: int = 0
     addresses: int = 0
+    phone_numbers: int = 0
     skipped: dict[str, int] = field(default_factory=dict)
 
     def add_skip(self, path: Path, reason: str) -> None:
@@ -139,7 +171,7 @@ def mask_file(path: Path, is_applied: bool, now: float, totals: FolderTotals) ->
     elif not stat.S_ISREG(details.st_mode):
         totals.add_skip(path, NOT_REGULAR_REASON)
     elif now - details.st_mtime < RECENT_SECONDS:
-        if count_capture_addresses(read_text(path)):
+        if mask_record(path, read_text(path)).has_values():
             totals.add_skip(path, RECENT_REASON)
     else:
         mask_regular_file(path, is_applied, totals)
@@ -147,23 +179,76 @@ def mask_file(path: Path, is_applied: bool, now: float, totals: FolderTotals) ->
 
 def mask_regular_file(path: Path, is_applied: bool, totals: FolderTotals) -> None:
     state = read_state(path)
-    text = read_text(path)
-    addresses = count_capture_addresses(text)
+    masked = mask_record(path, read_text(path))
 
-    if addresses:
-        if is_applied and not replace_file(path, mask_capture_addresses(text), state):
+    if masked.has_values():
+        if is_applied and not replace_file(path, masked.text, state):
             totals.add_skip(path, CHANGED_REASON)
         else:
             totals.files += 1
-            totals.addresses += addresses
-            print(f"{path}: {addresses} addresses {'masked' if is_applied else 'to mask'}")
+            totals.addresses += masked.addresses
+            totals.phone_numbers += masked.phone_numbers
+            print(f"{path}: {describe_counts(masked.addresses, masked.phone_numbers)} {make_verb(is_applied)}")
+
+
+def mask_record(path: Path, text: str) -> RecordMask:
+    """Capture addresses in every record, and phone numbers only in what the tools wrote for or from a reviewer, a
+    line at a time in a JSON-lines copy or a log, so each JSON line is masked in its parsed strings and stays valid."""
+    addresses = count_capture_addresses(text)
+    without_addresses = mask_capture_addresses(text) if addresses else text
+    masked = (
+        mask_review_phone_numbers(path, without_addresses)
+        if is_reviewer_record(path, text)
+        else PhoneMask(without_addresses, 0)
+    )
+
+    return RecordMask(masked.text, addresses, masked.numbers)
+
+
+def mask_review_phone_numbers(path: Path, text: str) -> PhoneMask:
+    if path.name.endswith(LINE_RECORD_SUFFIXES):
+        lines = [mask_phone_line(line) for line in split_record_lines(text)]
+
+        return PhoneMask("".join(line.text for line in lines), sum(line.numbers for line in lines))
+    else:
+        return mask_phone_text(text)
+
+
+def describe_counts(addresses: int, phone_numbers: int) -> str:
+    return f"{addresses} addresses, {phone_numbers} phone numbers"
+
+
+def make_verb(is_applied: bool) -> str:
+    return "masked" if is_applied else "to mask"
 
 
 def describe_totals(totals: FolderTotals, is_applied: bool) -> str:
-    verb = "masked" if is_applied else "to mask (dry run; add --apply to write)"
+    verb = make_verb(is_applied) + ("" if is_applied else DRY_RUN_NOTE)
     skipped = "".join(f", {count} skipped ({reason})" for reason, count in sorted(totals.skipped.items()))
 
-    return f"{totals.folder}: {totals.files} files, {totals.addresses} addresses {verb}{skipped}"
+    return f"{totals.folder}: {totals.files} files, {describe_counts(totals.addresses, totals.phone_numbers)} {verb}{skipped}"
+
+
+def is_reviewer_record(path: Path, text: str) -> bool:
+    """A masked copy, a conversation text written beside its masked copy or named and opened as transcript-text.py
+    writes one, a runner's log, or a runner's answer, which is written beside its log; a brief or packet has no log
+    beside it."""
+    if path.name.endswith(MASKED_COPY_SUFFIX):
+        return True
+    elif path.suffix == LOG_SUFFIX:
+        return path.name.startswith(REVIEWER_OUTPUT_PREFIXES)
+    elif path.suffix == TEXT_SUFFIX:
+        return (
+            (path.name.startswith(CONVERSATION_TEXT_PREFIX) and CONVERSATION_TEXT_OPENING.match(text) is not None)
+            or is_plain_file(path.with_suffix(MASKED_COPY_SUFFIX))
+            or (path.name.startswith(REVIEWER_OUTPUT_PREFIXES) and is_plain_file(path.with_suffix(LOG_SUFFIX)))
+        )
+    else:
+        return False
+
+
+def is_plain_file(path: Path) -> bool:
+    return path.is_file() and not path.is_symlink()
 
 
 def check_folders(folders: list[Path]) -> None:
@@ -175,7 +260,7 @@ def check_folders(folders: list[Path]) -> None:
 
 
 def parse_arguments(argv: list[str]) -> argparse.Namespace:
-    parser = argparse.ArgumentParser(description="Mask capture addresses left in review records.")
+    parser = argparse.ArgumentParser(description="Mask capture addresses and phone numbers left in review records.")
 
     parser.add_argument("--apply", action="store_true", help="write the masked files; without it nothing changes")
     parser.add_argument("folders", nargs="+", type=Path, help="folders to look through, links not followed")

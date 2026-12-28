@@ -1,4 +1,5 @@
-"""Tests for the tool that masks capture addresses left in review records written before the tools masked them."""
+"""Tests for the tool that masks capture addresses and phone numbers left in review records written before the tools
+masked them."""
 
 from __future__ import annotations
 
@@ -15,7 +16,7 @@ import unittest
 from pathlib import Path
 from unittest import mock
 
-from secret_fakes import CAPTURE_ADDRESS, CAPTURE_ID, DESIGN_LINK, FAKE
+from secret_fakes import CAPTURE_ADDRESS, CAPTURE_ID, DESIGN_LINK, FAKE, MOBILE_PHONE, STORE_PHONE, make_phone
 from test_outside_review_run import load_module
 
 REPOSITORY_ROOT = Path(__file__).resolve().parent.parent
@@ -24,6 +25,7 @@ OLD_SECONDS = 3600
 BROKEN_BYTES = b"\xea\xb0"
 
 mask_records = load_module(TOOL, "mask_records")
+PHONE_MASK = mask_records.mask_phone_text(STORE_PHONE).text
 
 
 def make_old(path: Path) -> None:
@@ -76,7 +78,7 @@ class MaskRecordsTest(unittest.TestCase):
         finished = self.run_tool(str(self.folder))
 
         self.assertEqual(finished.returncode, 0)
-        self.assertIn("2 files, 2 addresses to mask (dry run", finished.stdout)
+        self.assertIn("2 files, 2 addresses, 0 phone numbers to mask (dry run", finished.stdout)
         self.assertEqual({path: path.read_bytes() for path in self.folder.iterdir()}, before)
         self.assertNotIn(CAPTURE_ID, finished.stdout + finished.stderr)
 
@@ -86,7 +88,7 @@ class MaskRecordsTest(unittest.TestCase):
         entry = json.loads(self.lines.read_text(encoding="utf-8"))
 
         self.assertEqual(finished.returncode, 0)
-        self.assertIn("2 files, 2 addresses masked", finished.stdout)
+        self.assertIn("2 files, 2 addresses, 0 phone numbers masked", finished.stdout)
         self.assertNotIn(CAPTURE_ID, text + self.lines.read_text(encoding="utf-8") + finished.stdout)
         self.assertIn("\r\n", text)
         self.assertIn(DESIGN_LINK, text)
@@ -99,6 +101,77 @@ class MaskRecordsTest(unittest.TestCase):
             ["notes.md", "review-x.log", "transcript-x.masked.jsonl"],
         )
         self.assertIn("0 files, 0 addresses", self.run_tool(str(self.folder)).stdout)
+
+    def test_phone_numbers_are_masked_only_in_what_the_tools_wrote_for_or_from_a_reviewer(self) -> None:
+        """A report, brief, or note may name a public office's number on purpose; the conversation texts and copies,
+        and the reviewers' answers and logs, carried store numbers to another vendor (2026-12-28). A note named like a
+        conversation text but not opened like one, an answer with no log beside it, and a text beside a link stay
+        as written."""
+        result = {"type": "tool_result", "content": f'{{"TELNO":"{STORE_PHONE}"}}'}
+        stored = {"result": {"tel": int(make_phone("1588", "1234", separator=""))}, "text": "a\u2028b"}
+        conversation = self.folder / "transcript-y.md"
+        named_otherwise = self.folder / "session-y.md"
+        answers = [self.folder / "review-x.md", self.folder / "codex-result-x.md"]
+        kept = [
+            self.plain,
+            self.folder / "review-brief-x.md",
+            self.folder / "review-packet-x.md",
+            self.folder / "review-y.md",
+            self.folder / "transcripts.md",
+            self.folder / "transcript-notes.md",
+            self.folder / "session-z.md",
+        ]
+
+        self.lines.write_text(
+            json.dumps({"message": {"content": [result]}}, ensure_ascii=False)
+            + "\n"
+            + json.dumps(stored, ensure_ascii=False)
+            + "\n"
+            + '{"text": "\\ud800 \\udcea", "tel": "'
+            + STORE_PHONE
+            + '"}\n',
+            encoding="utf-8",
+        )
+        with open(self.text, "a", encoding="utf-8") as writer:
+            writer.write(f"read {STORE_PHONE}\n")
+        conversation.write_text(f"\n## L3 user 2026-12-28T01:02:03.000Z\noffice {STORE_PHONE}\n", encoding="utf-8")
+        for path in (named_otherwise, *answers, *kept):
+            path.write_text(f"office {STORE_PHONE}\n", encoding="utf-8")
+        (self.folder / "codex-result-x.log").write_text(f"{PHONE_MASK} {MOBILE_PHONE}\n", encoding="utf-8")
+        (self.folder / "session-y.masked.jsonl").write_text("{}\n", encoding="utf-8")
+        (self.folder / "session-z.masked.jsonl").symlink_to(self.folder / "session-y.masked.jsonl")
+        for path in self.folder.iterdir():
+            make_old(path)
+        dry_run = self.run_tool(str(self.folder))
+        finished = self.run_tool("--apply", str(self.folder))
+        lines = self.lines.read_text(encoding="utf-8").split("\n")
+
+        self.assertIn("7 files, 1 addresses, 9 phone numbers to mask (dry run", dry_run.stdout)
+        self.assertIn("7 files, 1 addresses, 9 phone numbers masked", finished.stdout)
+        for path in (self.lines, self.text, conversation, named_otherwise, *answers):
+            self.assertNotIn(STORE_PHONE[3:], path.read_text(encoding="utf-8"))
+        self.assertEqual(json.loads(lines[0])["message"]["content"][0]["type"], "tool_result")
+        self.assertTrue(json.loads(lines[1])["result"]["tel"].startswith("<masked"))
+        self.assertEqual(json.loads(lines[1])["text"], "a\u2028b")
+        self.assertEqual(json.loads(lines[2]), {"text": "\ud800 \udcea", "tel": PHONE_MASK})
+        self.assertEqual(
+            (self.folder / "codex-result-x.log").read_text(encoding="utf-8"), f"{PHONE_MASK} {PHONE_MASK}\n"
+        )
+        for path in kept:
+            self.assertEqual(path.read_text(encoding="utf-8"), f"office {STORE_PHONE}\n")
+        self.assertNotIn(STORE_PHONE, finished.stdout + dry_run.stdout)
+        self.assertIn("0 files, 0 addresses, 0 phone numbers", self.run_tool(str(self.folder)).stdout)
+
+    def test_a_recent_record_holding_only_a_phone_number_is_left_alone(self) -> None:
+        conversation = self.folder / "transcript-z.md"
+
+        conversation.write_text(
+            f"Line numbers point into transcript-z.masked.jsonl.\n{STORE_PHONE}\n", encoding="utf-8"
+        )
+        finished = self.run_tool("--apply", str(self.folder))
+
+        self.assertIn(STORE_PHONE, conversation.read_text(encoding="utf-8"))
+        self.assertIn("1 skipped (changed in the last ten minutes)", finished.stdout)
 
     def test_links_and_recent_files_are_left_alone(self) -> None:
         outside = tempfile.TemporaryDirectory()
@@ -114,7 +187,7 @@ class MaskRecordsTest(unittest.TestCase):
         self.assertIn(CAPTURE_ID, target.read_text(encoding="utf-8"))
         self.assertIn(CAPTURE_ID, self.text.read_text(encoding="utf-8"))
         self.assertIn(
-            "1 files, 1 addresses masked, 1 skipped (a link, not followed), 1 skipped (changed in the last ten minutes)",
+            "1 files, 1 addresses, 0 phone numbers masked, 1 skipped (a link, not followed), 1 skipped (changed in the last ten minutes)",
             finished.stdout,
         )
 
