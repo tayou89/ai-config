@@ -11,7 +11,14 @@ import unittest
 from pathlib import Path
 from unittest import mock
 
-from ssh_fakes import FAILING_ALIAS, OTHER_ALIAS, SHARED_ALIAS, write_fake_ssh
+from ssh_fakes import (
+    FAILING_ALIAS,
+    OTHER_ALIAS,
+    SHARED_ALIAS,
+    SSH_LOG_FILE_NAME,
+    FakeSsh,
+    write_fake_ssh,
+)
 from workflow_world import BASE, SCRIPTS_DIRECTORY, WorkflowWorld, load_script
 
 HOOK_SCRIPT = SCRIPTS_DIRECTORY / "worktree-guard-hook.py"
@@ -180,6 +187,7 @@ class WorktreeGuardHookTest(unittest.TestCase):
             (f"rsync -a --exclude .git ./ {OTHER_ALIAS}:Desktop/codes/settings/ai-config/", PASS),
             (f"rsync -a -e 'ssh -p 2222' ./ {OTHER_ALIAS}:Desktop/x/", PASS),
             (f"scp README.md {OTHER_ALIAS}:x", PASS),
+            (f"rsync -a -e 'ssh -p' /tmp/x/ {OTHER_ALIAS}:{original}/copy/", DENY),
             ("rsync -a /tmp/x/ ./copy/", DENY),
             (f"rsync -a /tmp/x/ localhost:{original}/copy/", DENY),
             (f"scp /tmp/x scp://localhost/{original}/copy", DENY),
@@ -263,6 +271,7 @@ class WorktreeGuardHookTest(unittest.TestCase):
             (f"ssh {OTHER_ALIAS} 'mkdir -p x' && rsync -a ./ {OTHER_ALIAS}:{relative}/ && ls", original, PASS),
             (f"rsync -a /tmp/x/ {SHARED_ALIAS}:{original}/", original, DENY),
             (f"rsync -e 'ssh -v -E README.md' -a ./ {OTHER_ALIAS}:Desktop/x/", original, DENY),
+            (f"rsync -e 'ssh -I /tmp/x.so' -a /tmp/x/ {OTHER_ALIAS}:{original}/", original, DENY),
             (f"printf x | scp -t {OTHER_ALIAS}:file", original, DENY),
             (f"rsync --server . {OTHER_ALIAS}:file", original, DENY),
             (f"ssh -E README.md {OTHER_ALIAS} uptime", original, DENY),
@@ -281,6 +290,17 @@ class WorktreeGuardHookTest(unittest.TestCase):
         for command, cwd, expected in cases:
             with self.subTest(command=command):
                 self.assertEqual(self.bash(command, cwd), expected)
+
+    def test_a_login_that_looks_like_an_option_reaches_ssh_after_the_option_end(self) -> None:
+        """The other-computer check asks ssh about a target such as `scp://-Eprobe.log@new-macbook/x` with `--` before
+        the login, which the real OpenSSH then refuses without writing the file, as test_remote_hosts's
+        OpenSshOptionEndTest shows (follow-up of 2026-12-17)."""
+        bin_folder = self.world.root / "bin"
+        fake = FakeSsh(bin_folder, Path(self.world.environment["HOME"]))
+
+        write_fake_ssh(bin_folder)
+        self.assertEqual(self.bash(f"scp README.md scp://-E{SSH_LOG_FILE_NAME}@{OTHER_ALIAS}/x", self.original), PASS)
+        self.assertIn(["-G", "--", f"-E{SSH_LOG_FILE_NAME}@{OTHER_ALIAS}"], fake.list_arguments())
 
     def test_rsync_options_from_popt_settings_count_as_unread(self) -> None:
         """rsync 3 takes options from popt settings that name it, which the line does not show, so its copy from the

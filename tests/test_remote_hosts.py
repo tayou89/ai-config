@@ -9,9 +9,11 @@ settings nor its home folder decide a result.
 from __future__ import annotations
 
 import os
+import shutil
 import socket
 import subprocess
 import sys
+import tempfile
 import time
 import unittest
 from pathlib import Path
@@ -28,6 +30,7 @@ from ssh_fakes import (
     ROUTED_ALIAS,
     ROUTED_USER,
     SHARED_ALIAS,
+    SSH_LOG_FILE_NAME,
     use_fake_ssh,
 )
 
@@ -36,6 +39,7 @@ SCRIPTS_DIRECTORY = REPOSITORY_ROOT / "scripts"
 ENCODING = "utf-8"
 SLOW_LOOKUP_SECONDS = 6.0
 LOOKUP_LIMIT_SECONDS = 5.0
+SYSTEM_SSH_PATHS = ("/usr/bin/ssh", "/bin/ssh")
 
 if str(SCRIPTS_DIRECTORY) not in sys.path:
     sys.path.insert(0, str(SCRIPTS_DIRECTORY))
@@ -287,6 +291,35 @@ class OtherComputerTest(FakeSshTestCase):
                 self.assertFalse(is_other_computer(_ssh_target(OTHER_ALIAS)))
                 self.assertFalse(self.fake.has_run())
 
+    def test_the_systems_settings_and_their_relative_includes_are_read(self) -> None:
+        """`ssh -G` reads the system's settings too, where a relative Include names a file in the system's ssh folder
+        (ssh_config(5)), which a test cannot write, so that folder is a test folder here; a `Match exec` in the file it
+        names keeps ssh from being asked, and a plain one is read (review of the code, 2026-12-17)."""
+        system = self.fake.home / "system-ssh"
+        settings = system / "ssh_config"
+        system_settings = _patch_system_ssh_settings(settings, system)
+
+        system.mkdir()
+        settings.write_text("Include extra.conf\n", encoding=ENCODING)
+        (system / "extra.conf").write_text('Match exec "true"\n', encoding=ENCODING)
+        with system_settings:
+            self.assertFalse(is_other_computer(_ssh_target(OTHER_ALIAS)))
+            self.assertFalse(self.fake.has_run())
+            (system / "extra.conf").write_text("Host other\n  Port 2222\n", encoding=ENCODING)
+            forget_machine_answers()
+            self.assertTrue(is_other_computer(_ssh_target(OTHER_ALIAS)))
+
+    def test_a_login_that_looks_like_an_option_reaches_ssh_after_the_option_end(self) -> None:
+        """A login such as `-Efile` in `scp://-Efile@host/x` would make ssh write its log to that file where the guard
+        runs if ssh read it as an option, so the guard asks `ssh -G -- <login>@<name>` (review of the code, 2026-12-16);
+        the stand-in ssh records the words it got, and `OpenSshOptionEndTest` shows OpenSSH reads no option after
+        `--` (follow-up of 2026-12-17)."""
+        target = CopyTarget(OTHER_ALIAS, "-Efile", "x", True)
+
+        self.assertEqual(read_copy_target(f"scp://-Efile@{OTHER_ALIAS}/x", SECURE_COPY_SCHEME), target)
+        self.assertTrue(is_other_computer(target))
+        self.assertEqual(self.fake.list_arguments(), [["-G", "--", f"-Efile@{OTHER_ALIAS}"]])
+
     def test_settings_that_only_name_files_are_read(self) -> None:
         """`Match host exec` names the machine `exec`, and criteria such as `final` and `localnetwork` give `ssh -G`
         the same answer as the call, so such settings are read (ssh_config(5); readconf.c, read 2026-12-16)."""
@@ -345,6 +378,36 @@ class OtherComputerTest(FakeSshTestCase):
         self.assertLess(time.monotonic() - start, LOOKUP_LIMIT_SECONDS)
 
 
+class OpenSshOptionEndTest(FakeSshTestCase):
+    def test_a_login_that_looks_like_an_option_writes_no_file_with_the_real_ssh(self) -> None:
+        """The whole lookup against the real OpenSSH, with the user's and the system's settings replaced by none: a
+        stand-in first on PATH records that it ran and runs the system's ssh with `-F /dev/null`, and a login written
+        as `-E<file>` leaves no log file where the lookup runs (OpenSSH 10.5 on this Mac ended that call with an error,
+        2026-12-28); ssh connects nowhere with `-G` (follow-up of 2026-12-17)."""
+        ssh = next((path for path in SYSTEM_SSH_PATHS if os.path.isfile(path)), None)
+
+        if ssh is None:
+            self.skipTest("this computer has no ssh in a system folder")
+        else:
+            folder = Path(tempfile.mkdtemp())
+            work = folder / "work"
+            marker = folder / "ran"
+            wrapper = folder / "bin" / "ssh"
+            system_settings = _patch_system_ssh_settings(folder / "no-system-config", folder / "no-system-folder")
+            path = mock.patch.dict(os.environ, {"PATH": f"{wrapper.parent}{os.pathsep}{os.environ['PATH']}"})
+
+            self.addCleanup(shutil.rmtree, folder)
+            work.mkdir()
+            wrapper.parent.mkdir()
+            wrapper.write_text(f'#!/bin/sh\necho ran >> "{marker}"\nexec {ssh} -F /dev/null "$@"\n', encoding=ENCODING)
+            wrapper.chmod(0o755)
+            self.addCleanup(os.chdir, os.getcwd())
+            os.chdir(work)
+            with system_settings, path:
+                is_elsewhere = is_other_computer(CopyTarget(OTHER_ALIAS, f"-E{SSH_LOG_FILE_NAME}", "x", True))
+            self.assertEqual((is_elsewhere, os.listdir(work), marker.exists()), (False, [], True))
+
+
 def _ssh_target(host: str) -> CopyTarget:
     return CopyTarget(host, "", None, True)
 
@@ -356,6 +419,15 @@ def _is_never_elsewhere(_target: CopyTarget) -> bool:
 def _wait_and_answer_elsewhere(*_: Any, **__: Any) -> list[Any]:
     time.sleep(SLOW_LOOKUP_SECONDS)
     return [(socket.AF_INET, socket.SOCK_DGRAM, 0, "", (OTHER_ADDRESS, 0))]
+
+
+def _patch_system_ssh_settings(settings_file: Path, settings_folder: Path) -> mock._patch_dict:
+    """Point the system's ssh settings at test places, in the globals the host reader's functions use, since another
+    test module may load it again under the same name, leaving `mock.patch("remote_hosts...")` on a module these
+    functions do not use (full test run, 2026-12-28)."""
+    places = {"_SYSTEM_SSH_CONFIG_FILE": str(settings_file), "_SYSTEM_SSH_CONFIG_FOLDER": str(settings_folder)}
+
+    return mock.patch.dict(is_other_computer.__globals__, places)
 
 
 if __name__ == "__main__":
