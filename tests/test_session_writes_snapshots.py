@@ -480,6 +480,68 @@ class RecordedRootTest(unittest.TestCase):
         self.assertEqual(objects, list_object_files(outer))
         self.assertEqual([(UNKNOWN_KIND, None)], [(entry.get("kind"), entry["path"]) for entry in nested_entries])
 
+    def test_a_line_whose_writes_are_named_leaves_other_recorded_repositories_out(self) -> None:
+        """A line of readers, git calls, and file commands with known words writes only in its folders and the files it
+        names, so repositories this session wrote before are not snapshotted for it, which caught other sessions'
+        writes there as overlapping (row on the write record's candidates, approved 2026-12-27); a script, a word
+        known only when it runs, or words `xargs` adds keep them."""
+        side = self.fixture.create_side_repository("side")
+        repository = str(self.fixture.repository)
+        cases = [
+            ("git status && cat README.md | rg x > found.txt", False),
+            (f"cp a.txt b.txt && git -C {repository} add b.txt", False),
+            ("mkdir -p made && cd made && touch x", False),
+            ("TZ=UTC LANG=C cp a.txt b.txt && LC_ALL=C git log -1 > log.txt", False),
+            (f"python3 write.py {LOG_FILE}", True),
+            ('rm -f "$x"', True),
+            ("echo a | xargs rm -f", True),
+            ("sed -i '' 's/a/b/' a.txt", True),
+            ("git apply p.patch && echo x > l/new.txt", True),
+            ("git checkout -- l && echo x > l/new.txt", True),
+            ("./mv a.txt b.txt", True),
+            ("cp -a a.txt b.txt && echo x > b.txt/new.txt", True),
+            ("git -c core.fsmonitor=./x add a.txt", True),
+            ("git fetch --upload-pack=./x origin", True),
+            ("git fetch --upl=./x origin", True),
+            ("git fetch origin", True),
+            ("git grep -nO./x a", True),
+            ("V=./x git --config-env=core.fsmonitor=V add a.txt", True),
+            ("EDITOR=./x git commit -q", True),
+            ("export VISUAL=./x && git tag -a v1 -m x", True),
+            ("git --exec-path=./bin fetch ../src", True),
+            ("PATH=./bin:/usr/bin cp a.txt b.txt", True),
+            ("install -l s a.txt b.txt", True),
+        ]
+
+        write_unknown_entry(self.fixture, side)
+        for command, keeps in cases:
+            with self.subTest(command=command):
+                roots = self.find_roots(command)
+
+                self.assertIn(repository, roots)
+                self.assertEqual(str(side) in roots, keeps)
+        self.assertIn(str(side), self.find_roots(f"echo x > {side}/new.txt"))
+        self.assertIn(str(side), self.find_roots(f"git push {side} HEAD:main"))
+        self.assertIn(str(side), self.find_roots(f"git archive -o {side}/x.tar HEAD"))
+        self.assertIn(str(side), self.find_roots(f"git -c core.worktree={side} checkout -f"))
+        self.assertIn(str(side), self.find_roots(f"ln -s {side} l && echo x > l/new.txt"))
+        (self.fixture.repository / "linked").symlink_to(side)
+        self.assertIn(str(side), self.find_roots("echo x > linked/new.txt"))
+        self.assertIn(str(side), self.find_roots(f"cd {side} && touch new.txt"))
+        self.assertIn(repository, self.find_roots("cp a.txt ../b.txt && git config --file ../x.cfg a.b c"))
+        self.assertEqual([], self.find_roots("git diff --text"))
+        self.assertIn(repository, self.find_roots("mkdir -p ../newdir && echo x > ../out.txt"))
+        with mock.patch.dict(os.environ, {"GIT_CONFIG_PARAMETERS": "'core.fsmonitor'='./x'"}):
+            self.assertIn(str(side), self.find_roots("cp a.txt b.txt && git status"))
+        reading = sys.modules["command_reading"]
+        self.assertLessEqual(reading.LINKLESS_WRITERS, reading.LISTED_WRITERS)
+
+    def find_roots(self, command: str) -> list[str]:
+        with mock.patch.dict(os.environ, {CONFIG_DIRECTORY_VARIABLE: str(self.fixture.config_directory)}):
+            roots: list[str] = session_writes.find_command_roots(OWN_SESSION, command, str(self.fixture.repository))
+
+        return roots
+
     def find_roots_after_recording(self, folder: Path) -> list[str]:
         """The roots of a later command run in the fixture's repository, once the record names the folder."""
         write_unknown_entry(self.fixture, folder)

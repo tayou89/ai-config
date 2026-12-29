@@ -77,10 +77,21 @@ from typing import Any, BinaryIO, TypeVar
 from command_reading import (
     CLEANUP_SCRIPT_NAME,
     JOBS_NAME,
+    LISTED_WRITERS,
+    PLACED_WRITE_GIT_SUBCOMMANDS,
+    PLAIN_CALL_VARIABLES,
+    REMOTE_READING_GIT_SUBCOMMANDS,
+    VALUE_SEPARATOR,
     gives_only_display_settings,
     is_cleanup_preview,
     is_display_git_setting,
     is_jobs_listing,
+    is_plain_git_call,
+    is_program_running_git_option,
+    is_reading_call,
+    join_folder,
+    may_make_links,
+    sets_variables,
 )
 from folder_owner import FROM_OPTION, TAKE_COMMAND, find_linked_worktree
 from folder_owner import main as run_folder_owner
@@ -94,6 +105,7 @@ from own_lines import (
     list_foreign_lines,
     make_base_content,
 )
+from patch_files import PatchError
 from path_listing import list_matching_paths
 from record_order import RecordOrder, dump_order, parse_order, try_take_order
 from session_lineage import (
@@ -110,13 +122,20 @@ from session_lineage import (
 from shell_command import (
     GH_CONFIG_VARIABLES,
     PYTHON_PATTERN,
+    TEE_PROGRAM,
     CommandCall,
     GitCommand,
     expand_shell_command,
     find_script_index,
     parse_git_command,
 )
-from workflow_policy import GitReadError, has_git_entry, has_git_location_variable, list_filter_drivers
+from workflow_policy import (
+    GitReadError,
+    has_git_entry,
+    has_git_location_variable,
+    has_session_repository_variable,
+    list_filter_drivers,
+)
 from workflow_policy import find_repository_root as find_marked_repository
 
 _CONFIG_DIRECTORY_VARIABLE = "CLAUDE_CONFIG_DIR"
@@ -124,6 +143,7 @@ _DEFAULT_CONFIG_DIRECTORY = "~/.claude"
 _RECORD_DIRECTORY_NAME = "session-writes"
 _RECORD_SUFFIX = ".jsonl"
 _PENDING_SUFFIX = ".pending.json"
+_FOLLOWED_WRITERS = LISTED_WRITERS | {TEE_PROGRAM}
 _STARTED_FILE = "started"
 _CALLS_FILE = "calls"
 _COMMITS_FILE = "commits.jsonl"
@@ -251,7 +271,6 @@ _TREE_KEEPING_GIT_OPTIONS = {
     "reset": frozenset({"-q", "--quiet", "--mixed", "--soft"}),
 }
 _PATHSPEC_SEPARATOR = "--"
-_PROGRAM_RUNNING_GIT_OPTIONS = ("--output", "--ext-diff", "--textconv")
 _GIT_ENVIRONMENT_PREFIX = "GIT_"
 _SAFE_GIT_VARIABLES = frozenset({"GIT_INDEX_FILE", "GIT_CONFIG_COUNT", "GIT_CONFIG_NOSYSTEM"})
 _GIT_CONFIG_KEY_PATTERN = re.compile(r"GIT_CONFIG_KEY_\d+")
@@ -742,7 +761,7 @@ def find_command_roots(session_id: str, command: str, cwd: str | None) -> list[s
     if calls is not None and all(map(_is_tree_keeping, calls)):
         return []
     else:
-        return _find_possible_roots(session_id, command, cwd)
+        return _find_possible_roots(session_id, command, cwd, calls)
 
 
 def has_commit_hooks(root: str) -> bool:
@@ -858,21 +877,100 @@ def _is_change_stored(before: RepositorySnapshot, after: RepositorySnapshot, pat
     return path not in before.named and path not in after.named
 
 
-def _find_possible_roots(session_id: str, command: str, cwd: str | None) -> list[str]:
-    """Repositories any command may write: its folder, folders it names, and ones this session wrote before, apart
-    from those the record does not cover (find_covered_root) and those that are no repository any more
-    (_is_recorded_root_covered).
+def _find_possible_roots(session_id: str, command: str, cwd: str | None, calls: list[CommandCall] | None) -> list[str]:
+    """Repositories a command may write, apart from those the record does not cover (find_covered_root): its folder,
+    the absolute paths it names, and, as the parser follows `cd` and relative paths, the folder each call runs in, a
+    git call's working folder, and the files each call writes. Only a line the parser cannot follow, or one with a call
+    whose folder it cannot tell, also counts the repositories this session wrote before that are still repositories
+    (_is_recorded_root_covered): a command elsewhere then snapshotted every one of them and caught other sessions'
+    writes there as overlapping, so their commits asked (approved 2026-12-27: `응 그렇게 해줘`, row on the write
+    record's candidates).
 
     A repository this session wrote whose folder is gone is left out: there is
     nothing in it to snapshot, and a call that brings it back creates it as far
     as snapshots go, like any repository a call creates.
     """
     named = [os.path.expanduser(match) for match in _ABSOLUTE_PATH_PATTERN.findall(command)]
-    candidates = [*([cwd] if cwd else []), *named]
+    placed = _list_followed_places(calls)
+    candidates = [*([cwd] if cwd else []), *named, *(placed or [])]
     roots = {root for root in map(find_covered_root, candidates) if root}
-    recorded = {root for root in _read_recorded_roots(session_id) if _is_recorded_root_covered(root)}
+    recorded = (
+        set()
+        if placed is not None
+        else {root for root in _read_recorded_roots(session_id) if _is_recorded_root_covered(root)}
+    )
 
     return sorted(roots | recorded)
+
+
+def _list_followed_places(calls: list[CommandCall] | None) -> list[str] | None:
+    """The places a line's calls may write, or None when the line cannot be followed: it could not be expanded, a call
+    runs a program whose writes its words do not name, such as a script, or its folder or a word it writes is known
+    only when it runs, or a patch a call applies cannot be read, which, like a failed expansion, only keeps the wider
+    snapshots."""
+    if calls is None or not all(map(_is_followed_call, calls)):
+        return None
+    else:
+        try:
+            return [place for call in calls for place in _list_call_places(call)]
+        except PatchError:
+            return None
+
+
+def _is_followed_call(call: CommandCall) -> bool:
+    """Whether every file a call writes is in its folder, its Git repository, or its words: a reading program, a git
+    call that keeps the working tree as it is and may run no program (`_is_followed_git_call`), or an installed file
+    command that makes or moves no link (`may_make_links`), with every word known, no code the parser cannot read,
+    no variable set on the line but those that change only how a program prints (`PLAIN_CALL_VARIABLES`), since
+    another may pick the program a name runs (`PATH`) or one it starts (`EDITOR`), and no Git variable or option
+    that points Git at another repository, the session's own included (`has_session_repository_variable`); an
+    editor's script may name other files, and a link made or moved on the line, as `ln`, `cp -R`, `git checkout`, or
+    `git apply` may, may lead a later write elsewhere before the hook can resolve it (reviews of the code,
+    2026-12-30)."""
+    git_command = parse_git_command(call.argv, call.cwd)
+    is_known = call.knows_every_word() and not call.appends_words and not call.dynamic_write_targets
+    is_read = is_known and not call.runs_unread_code
+    is_plain_environment = not sets_variables(call, PLAIN_CALL_VARIABLES)
+    is_placed = not has_session_repository_variable() and not (git_command and git_command.moves_repository())
+    is_listed = (
+        _is_followed_git_call(call, git_command)
+        if git_command is not None
+        else is_reading_call(call) or call.read_installed_name() in _FOLLOWED_WRITERS
+    )
+
+    return bool(call.cwd) and is_read and is_plain_environment and is_placed and is_listed and not may_make_links(call)
+
+
+def _is_followed_git_call(call: CommandCall, git_command: GitCommand) -> bool:
+    """A plain call of the installed git (`is_plain_git_call`) with no setting but display ones and no option that may
+    run a program, as `--upl` for `--upload-pack` or `-nO` may, that reads without reaching a remote
+    (`REMOTE_READING_GIT_SUBCOMMANDS`), or writes only where its words name
+    (`PLACED_WRITE_GIT_SUBCOMMANDS`)."""
+    runs_program = any(map(is_program_running_git_option, git_command.arguments))
+    is_plain_call = is_plain_git_call(call, git_command, PLAIN_CALL_VARIABLES)
+    is_plain = is_plain_call and gives_only_display_settings(git_command) and not runs_program
+    is_reading = is_reading_call(call) and git_command.subcommand not in REMOTE_READING_GIT_SUBCOMMANDS
+
+    return is_plain and (is_reading or git_command.subcommand in PLACED_WRITE_GIT_SUBCOMMANDS)
+
+
+def _list_call_places(call: CommandCall) -> list[str]:
+    """Where a call may write: the folder it runs in, each file it writes or changes, placed from its folder, and for a
+    git call its working folder and every word and option value it is given, placed from that folder, since Git may
+    write where one names, as `git push ../r`, `git archive -o`, `git config --file`, or `-c core.worktree=` do
+    (review of the code, 2026-12-29); a word that names no repository, as a branch, leaves only the folder's own.
+    Each place counts with `..` folded, since Git names no repository for `repo/..` while a walk up the written path
+    finds `repo`, and also with its links resolved, since a link made earlier may lead a write to another repository
+    (reviews of the code, 2026-12-30)."""
+    git_command = parse_git_command(call.argv, call.cwd)
+    folder = call.cwd or ""
+    work_dir = (git_command.work_dir if git_command else None) or folder
+    git_words = [*git_command.global_options, *git_command.arguments] if git_command else []
+    named = [join_folder(work_dir, word.split(VALUE_SEPARATOR, 1)[-1]) for word in git_words]
+    written = [join_folder(folder, path) for path in call.list_changed_files()]
+    places = [folder, *([work_dir] if git_command else []), *named, *written]
+
+    return [*map(os.path.normpath, places), *map(os.path.realpath, places)]
 
 
 def _is_recorded_root_covered(root: str) -> bool:
@@ -2887,7 +2985,7 @@ def _is_tree_keeping_git(git_command: GitCommand) -> bool:
     subcommand = git_command.subcommand
     arguments = git_command.arguments
     is_safe_config = gives_only_display_settings(git_command)
-    runs_program = any(argument.startswith(_PROGRAM_RUNNING_GIT_OPTIONS) for argument in arguments)
+    runs_program = any(map(is_program_running_git_option, arguments))
 
     if subcommand in _TREE_KEEPING_GIT_OPTIONS:
         return is_safe_config and _has_only_options(arguments, _TREE_KEEPING_GIT_OPTIONS[subcommand])
