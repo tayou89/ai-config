@@ -41,6 +41,25 @@ ORCA_UNCHECKED_STARTS = frozenset({("orchestration", "worker-start")})
 ORCA_TERMINAL_CREATE = ("terminal", "create")
 _ORCA_TERMINAL_STOPS = frozenset({("terminal", "close"), ("terminal", "stop")})
 _ORCA_TERMINAL_LIST = ("terminal", "list")
+_ORCA_TERMINAL_SHOW = ("terminal", "show")
+# Orca's answers for a handle no live terminal of the answering server holds (Orca 1.4.323 answered
+# terminal_handle_stale for two unknown handles, 2026-12-29; its message table names terminal_not_found beside it).
+_UNLISTED_NOT_GONE_ERROR = "a terminal the call names is not in this computer's list, and Orca did not say it is gone"
+_UNLISTED_HELD_ERROR = "a terminal the call names is not in this computer's list, yet a process still holds it"
+_ORCA_GONE_CODES = frozenset({"terminal_handle_stale", "terminal_not_found"})
+_ORCA_ERROR_KEY = "error"
+_ORCA_CODE_KEY = "code"
+_ORCA_AGENT_LIST = ("agent", "list")
+_ORCA_AGENTS_KEY = "agents"
+_ORCA_AGENT_PANE_KEY = "paneKey"
+# Orca's state for an agent's pane, from the hooks it installs in the agent: "state" also covers the background work the
+# agent left running, subagents, shells, and monitors, while "mainAgentState" is the agent's own turn (Orca 1.4.323,
+# 2026-12-29: three masters whose turns had ended while a subagent or a background shell ran showed "working" and
+# "done"; review, 2026-12-29: Orca's source marks background shells so). A row without the main state reads by "state".
+_ORCA_STATE_KEY = "state"
+_ORCA_MAIN_STATE_KEY = "mainAgentState"
+_ORCA_DONE_STATE = "done"
+_ORCA_PANE_SEPARATOR = ":"
 _ORCA_WORKTREE_SHOW = ("worktree", "show")
 _ORCA_TERMINAL_OPTION = "--terminal"
 _ORCA_TERMINAL_OPTIONS = frozenset({_ORCA_TERMINAL_OPTION})
@@ -74,6 +93,7 @@ _ORCA_ROW_HANDLE_KEY = "handle"
 _ORCA_ROW_TITLE_KEY = "title"
 _ORCA_ROW_FOLDER_KEY = "worktreePath"
 _ORCA_ROW_TAB_KEY = "tabId"
+_ORCA_ROW_LEAF_KEY = "leafId"
 _ORCA_ROW_CONNECTED_KEY = "connected"
 _ORCA_ROW_HOST_KEY = "executionHostId"
 _ORCA_LOCAL_HOST = "local"
@@ -795,6 +815,7 @@ class OrcaTerminal:
     tab: str | None
     is_remote: bool
     is_connected: bool
+    pane: str | None = None
 
 
 def list_terminal_holders(handles: Collection[str]) -> dict[str, set[int]]:
@@ -814,6 +835,32 @@ def list_orca_terminals(environment: str | None) -> list[OrcaTerminal]:
     arguments = [_ORCA_ENVIRONMENT_OPTION, environment] if environment else []
 
     return _list_terminals(arguments, None)
+
+
+def list_turn_ended_panes() -> set[str]:
+    """The panes whose agent Orca shows done with its own turn, whatever background work it left running, keyed as Orca
+    keys an agent's pane and `OrcaTerminal.pane` holds it (`<tabId>:<leafId>`, Orca 1.4.323, read 2026-12-29). Orca
+    marks the turn working when the prompt is sent (its hook on Claude Code's UserPromptSubmit), before the prompt
+    reaches the transcript. A pane any of whose rows shows another state, and a pane Orca does not list, as one cut from
+    a shortened list, is not among them. Raises OrcaLookupError when Orca cannot answer."""
+    result = _read_orca_result([*_ORCA_AGENT_LIST, _ORCA_JSON_SWITCH], None)
+    rows = result.get(_ORCA_AGENTS_KEY)
+
+    if isinstance(rows, list):
+        return _find_turn_ended_panes([row for row in rows if isinstance(row, dict)])
+    else:
+        raise OrcaLookupError("Orca listed no agents")
+
+
+def _find_turn_ended_panes(rows: list[dict[str, Any]]) -> set[str]:
+    panes = {row.get(_ORCA_AGENT_PANE_KEY) for row in rows}
+    unfinished = {row.get(_ORCA_AGENT_PANE_KEY) for row in rows if _read_turn_state(row) != _ORCA_DONE_STATE}
+
+    return {pane for pane in panes if isinstance(pane, str) and pane not in unfinished}
+
+
+def _read_turn_state(row: dict[str, Any]) -> object:
+    return row.get(_ORCA_MAIN_STATE_KEY, row.get(_ORCA_STATE_KEY))
 
 
 def has_unread_messages(handle: str) -> bool:
@@ -879,15 +926,56 @@ def _is_last_mention_valueless(arguments: list[str], options: frozenset[str]) ->
 
 
 def _list_named_terminals(handles: set[str], closes_tab: bool, cwd: str) -> list[OrcaTerminal]:
-    """The terminals named by handle and, when the call closes their tab, every terminal of the same tab."""
+    """The terminals named by handle and, when the call closes their tab, every terminal of the same tab. A handle
+    missing from the list names a terminal that is already gone, as when a task tab closed itself before its starter
+    closed it too (2026-12-14: that second close asked and stopped a master), once Orca says so; otherwise it may be
+    another's, and the call is asked about."""
     listed = _list_terminals([], cwd)
     missing = handles - {terminal.handle for terminal in listed}
     tabs = {terminal.tab for terminal in listed if terminal.handle in handles and terminal.tab} if closes_tab else set()
 
+    for handle in sorted(missing):
+        _check_terminal_gone(handle, cwd)
     if missing:
-        raise OrcaLookupError("a terminal the call names is not in this computer's list, so it may be another's")
+        _check_still_unlisted(missing, cwd)
+    return [terminal for terminal in listed if terminal.handle in handles or terminal.tab in tabs]
+
+
+def _check_terminal_gone(handle: str, cwd: str) -> None:
+    """Orca closes nothing for a value of `--terminal` it answers holds no live terminal: `terminal show` and
+    `terminal close` turn the value, a copied tab reference included, into a terminal the same way (getTerminalHandle
+    in terminal-selector.js, called from terminal.js and terminal-close.js), and the close ends with the same error when
+    the pane is gone (Orca 1.4.323: show answered terminal_handle_stale, "No live terminal matches … on this server",
+    for two unknown handles, read 2026-12-29); a call routed elsewhere was refused before this. A process still
+    holding the handle, as after Orca reattaches a terminal it restarted, keeps the terminal live. Raises
+    OrcaLookupError when Orca shows the terminal, as one listed after the list was read, answers anything else, or a
+    process holds the handle; CommandError when the processes cannot be listed."""
+    completed = _run_orca([*_ORCA_TERMINAL_SHOW, _ORCA_TERMINAL_OPTION, handle, _ORCA_JSON_SWITCH], cwd)
+    is_gone = completed.returncode != 0 and _read_error_code(completed.stdout) in _ORCA_GONE_CODES
+
+    if not is_gone:
+        raise OrcaLookupError(_UNLISTED_NOT_GONE_ERROR)
+    elif list_terminal_holders([handle])[handle]:
+        raise OrcaLookupError(_UNLISTED_HELD_ERROR)
+
+
+def _check_still_unlisted(handles: set[str], cwd: str) -> None:
+    """Orca answers stale for a moment while it reattaches its terminals after a restart (review, 2026-12-29: its
+    reattach wait), so a handle that the list shows again after Orca said it is gone is asked about."""
+    if handles & {terminal.handle for terminal in _list_terminals([], cwd)}:
+        raise OrcaLookupError("a terminal the call names came back into this computer's list while it was looked up")
+
+
+def _read_error_code(output: str) -> str | None:
+    try:
+        payload = json.loads(output)
+    except ValueError:
+        return None
     else:
-        return [terminal for terminal in listed if terminal.handle in handles or terminal.tab in tabs]
+        error = payload.get(_ORCA_ERROR_KEY) if isinstance(payload, dict) else None
+        code = error.get(_ORCA_CODE_KEY) if isinstance(error, dict) else None
+
+        return code if isinstance(code, str) else None
 
 
 def _list_terminals(arguments: list[str], cwd: str | None) -> list[OrcaTerminal]:
@@ -934,11 +1022,20 @@ def _read_workspace(selector: str, cwd: str | None) -> dict[str, Any]:
 def _read_orca_result(arguments: list[str], cwd: str | None) -> dict[str, Any]:
     """What Orca answers to a command run from the call's folder. Raises OrcaLookupError when Orca cannot run, fails,
     or answers anything but a result."""
-    command = [_ORCA_PROGRAM, *arguments]
+    completed = _run_orca(arguments, cwd)
+    result = _read_result(completed.stdout) if completed.returncode == 0 else None
 
+    if result is not None:
+        return result
+    else:
+        raise OrcaLookupError(f"Orca could not answer: {_describe_failure(completed)}")
+
+
+def _run_orca(arguments: list[str], cwd: str | None) -> subprocess.CompletedProcess[str]:
+    """Raises OrcaLookupError when Orca cannot run or does not answer in time."""
     try:
-        completed = subprocess.run(
-            command,
+        return subprocess.run(
+            [_ORCA_PROGRAM, *arguments],
             capture_output=True,
             text=True,
             timeout=_ORCA_TIMEOUT_SECONDS,
@@ -948,13 +1045,6 @@ def _read_orca_result(arguments: list[str], cwd: str | None) -> dict[str, Any]:
         )
     except (OSError, subprocess.TimeoutExpired) as error:
         raise OrcaLookupError(f"Orca could not answer: {error}") from error
-    else:
-        result = _read_result(completed.stdout) if completed.returncode == 0 else None
-
-        if result is not None:
-            return result
-        else:
-            raise OrcaLookupError(f"Orca could not answer: {_describe_failure(completed)}")
 
 
 def _read_result(output: str) -> dict[str, Any] | None:
@@ -985,14 +1075,18 @@ def _read_terminal(row: dict[str, Any]) -> OrcaTerminal:
     """A terminal whose connection Orca does not report counts as holding a process."""
     folder = row.get(_ORCA_ROW_FOLDER_KEY)
     title = row.get(_ORCA_ROW_TITLE_KEY)
-    tab = row.get(_ORCA_ROW_TAB_KEY)
+    listed_tab = row.get(_ORCA_ROW_TAB_KEY)
+    tab = listed_tab if isinstance(listed_tab, str) and listed_tab else None
+    leaf = row.get(_ORCA_ROW_LEAF_KEY)
     host = row.get(_ORCA_ROW_HOST_KEY)
+    has_pane = tab is not None and isinstance(leaf, str) and bool(leaf)
 
     return OrcaTerminal(
         handle=row[_ORCA_ROW_HANDLE_KEY],
         title=title if isinstance(title, str) else "",
         folder=Path(folder) if isinstance(folder, str) and folder else None,
-        tab=tab if isinstance(tab, str) and tab else None,
+        tab=tab,
         is_remote=isinstance(host, str) and host != _ORCA_LOCAL_HOST,
         is_connected=row.get(_ORCA_ROW_CONNECTED_KEY) is not False,
+        pane=f"{tab}{_ORCA_PANE_SEPARATOR}{leaf}" if has_pane else None,
     )

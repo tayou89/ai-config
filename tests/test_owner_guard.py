@@ -9,15 +9,18 @@ it holds uncommitted changes.
 
 from __future__ import annotations
 
+import contextlib
 import functools
 import json
 import os
 import shlex
 import shutil
+import signal
 import subprocess
 import sys
 import time
 import unittest
+from collections.abc import Iterator
 from pathlib import Path
 from typing import Any
 
@@ -47,6 +50,7 @@ from owner_world import (
     WORKING_PROGRAM,
     OwnerWorld,
     Session,
+    agent_row,
     brief_entry,
     ended_process_start,
     make_twin_session_id,
@@ -113,6 +117,30 @@ GRANDCHILD_WAIT_SECONDS = 10
 GRANDCHILD_POLL_SECONDS = 0.05
 # Longer than the 256 KiB session_lineage reads of a transcript's head, so the first prompt cannot be read.
 PAST_HEAD_READ_LENGTH = 300_000
+# The line Claude Code writes when a turn ends, with the background agents it leaves running counted only when there
+# are some, Claude's answer before it, and a summary written after compacting (2.1.350 transcripts, read 2026-12-29).
+TURN_END_ENTRY = {"type": "system", "subtype": "turn_duration", "durationMs": 1000, "version": "2.1.350"}
+AGENT_LEFT_ENTRY = {**TURN_END_ENTRY, "pendingBackgroundAgentCount": 1}
+OLD_TURN_END_ENTRY = {**TURN_END_ENTRY, "version": "2.1.340"}
+FINISHED_ANSWER_ENTRY = {"type": "assistant", "message": {"role": "assistant", "stop_reason": "end_turn"}}
+COMPACT_SUMMARY_ENTRY = {"type": "user", "isCompactSummary": True, "message": {"role": "user", "content": "summary"}}
+PROMPT_ENTRY = {"type": "user", "message": {"role": "user", "content": "next"}}
+DONE_STATE = "done"
+WORKING_STATE = "working"
+# Starts the script in a session of its own whose controlling terminal is the pseudo-terminal on standard input, under
+# no process on a terminal, as a terminal host does, and returns at once.
+TERMINAL_TAKER = (
+    "import fcntl, os, sys, termios\n"
+    "if os.fork() == 0:\n"
+    "    os.setsid()\n"
+    "    fcntl.ioctl(0, termios.TIOCSCTTY, 0)\n"
+    "    os.execvp('sh', ['sh', '-c', sys.argv[1]])\n"
+)
+TERMINAL_STARTED_MARK = b"started"
+TERMINAL_READ_BYTES = 1024
+HELPER_START_SECONDS = 10
+HELPER_POLL_SECONDS = 0.05
+LIST_COMMANDS = ["ps", "-axo", "args="]
 
 
 def write_call_line(transcript: Path, call_id: str, command: str, cwd: Path) -> None:
@@ -188,6 +216,79 @@ def copy_helper_program(target: Path) -> None:
     shutil.copy(SLEEP_PROGRAM, target)
     if sys.platform == MACOS_PLATFORM:
         subprocess.run([*AD_HOC_SIGNING_COMMAND, str(target)], check=True, capture_output=True)
+
+
+def write_entries(path: Path, entries: list[dict[str, Any]]) -> None:
+    """Append the transcript lines, making its folder as Claude Code does."""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with path.open("a", encoding=ENCODING) as stream:
+        stream.writelines(json.dumps(entry) + "\n" for entry in entries)
+
+
+@contextlib.contextmanager
+def terminal_session(script: str, folder: Path) -> Iterator[None]:
+    """A shell script in a pseudo-terminal of its own, without any Orca handle, as macOS shows a terminal's shell while
+    hiding its handle (Mac, 2026-12-29: login, then zsh, on one terminal device); the block begins once the script
+    writes "started" and its process id. Ending the session's group ends what the script started. A shell reading
+    commands from the terminal stays out of interactive mode, since macOS holds a killed interactive shell until its
+    prompt is read (probe, 2026-12-29)."""
+    environment = {name: value for name, value in os.environ.items() if name != ORCA_HANDLE_VARIABLE}
+    controller, device = os.openpty()
+    written = b""
+
+    try:
+        subprocess.run(
+            [sys.executable, "-c", TERMINAL_TAKER, f"echo {TERMINAL_STARTED_MARK.decode()} $$; {script}"],
+            cwd=folder,
+            env=environment,
+            stdin=device,
+            stdout=device,
+            stderr=device,
+            check=True,
+        )
+        os.close(device)
+        written = read_started_line(controller)
+        yield
+    finally:
+        with contextlib.suppress(OSError):
+            os.close(device)
+        if written:
+            with contextlib.suppress(ProcessLookupError, PermissionError):
+                os.killpg(int(written.split()[1]), signal.SIGKILL)
+        os.close(controller)
+
+
+def read_started_line(controller: int) -> bytes:
+    """The script's first line; a closed terminal reads empty on macOS and raises OSError on Linux."""
+    written = b""
+
+    while not written.endswith(b"\n"):
+        read = os.read(controller, TERMINAL_READ_BYTES)
+
+        if read:
+            written += read
+        else:
+            raise AssertionError(f"the terminal's script ended before it started: {written!r}")
+    return written
+
+
+def list_running_commands() -> set[str]:
+    listing = subprocess.run(LIST_COMMANDS, capture_output=True, text=True, check=True)
+
+    return {line.strip() for line in listing.stdout.splitlines()}
+
+
+def wait_for_program(command: list[str]) -> None:
+    """Wait until a process runs the command itself, not a shell whose script names it (review of the code, 2026-12-29),
+    failing a test that never sees it rather than reading too early."""
+    deadline = time.monotonic() + HELPER_START_SECONDS
+    line = " ".join(command)
+
+    while line not in list_running_commands():
+        if time.monotonic() > deadline:
+            raise AssertionError(f"{line} did not start")
+        else:
+            time.sleep(HELPER_POLL_SECONDS)
 
 
 class OwnerGuardTest(unittest.TestCase):
@@ -484,8 +585,8 @@ class OwnerGuardTest(unittest.TestCase):
             self.assertEqual(self.world.bash(OTHER, command, self.world.root), IDLE_SHELL_DECISION)
 
     def test_a_close_that_may_reach_another_computer_is_asked_about(self) -> None:
-        """A handle this computer's Orca does not list, and a close after the line changes where Orca acts, were let
-        through as nothing to close before (review, 2026-12-11)."""
+        """A handle this computer's Orca does not list and does not say is gone, and a close after the line changes
+        where Orca acts, were let through as nothing to close before (review, 2026-12-11)."""
         dev = self.terminal("dev")
         commands = [
             "orca terminal close --terminal term_elsewhere",
@@ -500,12 +601,56 @@ class OwnerGuardTest(unittest.TestCase):
         ]
 
         self.world.show_terminals([terminal_row(dev, self.worktree, connected=False)])
+        for handle in ("term_elsewhere", "terminal"):
+            self.world.answer_terminal_show(handle, "runtime_unavailable")
         for command in commands:
             with self.subTest(command=command):
                 self.assertEqual(self.world.bash(OTHER, command, self.world.root), ASK)
         self.assertEqual(
             self.world.bash(OTHER, f"orca terminal close --environment local --terminal {dev}", self.world.root), PASS
         )
+
+    def test_a_terminal_orca_says_is_gone_closes_without_asking(self) -> None:
+        """A task tab that closed itself after its result leaves its handle out of the list, and its starter's own close
+        of it stops nothing once Orca answers that no live terminal holds the handle (2026-12-14: such a close asked
+        and stopped a master); a handle Orca shows, as one started after the list was read, or answers anything else
+        for, is still asked about."""
+        gone = self.terminal("gone")
+        commands = [f"orca terminal close --terminal {gone}", f"orca terminal close --terminal {gone} --tab"]
+        answers = [(None, PASS), ("terminal_not_found", PASS), ("", ASK), ("runtime_unavailable", ASK)]
+
+        self.world.show_terminals([])
+        for code, expected in answers:
+            if code is not None:
+                self.world.answer_terminal_show(gone, code)
+            for command in commands:
+                with self.subTest(code=code, command=command):
+                    self.assertEqual(self.world.bash(OTHER, command, self.world.root), expected)
+
+    def test_a_terminal_where_only_a_shell_and_a_helper_rest_on_its_device_closes(self) -> None:
+        """macOS hides the handle of a terminal's shell, and the helper that shows it, such as gitstatusd, may run under
+        a shell that has ended, so the shell is found by the terminal device the helper runs on (2026-12-29: 8 of 8 Orca
+        terminals on the Mac), and a tab where it waits at its prompt closes (2026-12-11: the user asked that such empty
+        tabs be closed); a program at work on that device, a shell running a script, and a program whose parent ended
+        are asked about."""
+        lost = self.terminal("lost")
+        helper = self.world.root / HELPER_PROGRAM_NAME
+        command = f"orca terminal close --terminal {lost}"
+        helper_command = [str(helper), "60"]
+        start_helper = f"(env {ORCA_HANDLE_VARIABLE}={lost} {shlex.join(helper_command)} &)"
+        cases = [
+            ("exec sh 2>/dev/null", PASS),
+            (f"exec {shlex.join(WORKING_PROGRAM)}", ASK),
+            ("exec sh -c 'read line'", ASK),
+            (f"({shlex.join(WORKING_PROGRAM)} &); exec sh 2>/dev/null", ASK),
+        ]
+
+        copy_helper_program(helper)
+        self.world.show_terminals([terminal_row(lost, self.worktree)])
+        for rest, expected in cases:
+            with self.subTest(rest=rest), terminal_session(f"{start_helper}; {rest}", self.worktree):
+                wait_for_program(helper_command)
+                self.assertEqual(self.world.bash(OTHER, command, self.world.root), expected)
 
     def test_a_routing_name_in_another_programs_words_is_not_asked_about(self) -> None:
         """A routing variable's name in a program's argument, or in a value given to another name, changes nothing, so
@@ -620,10 +765,59 @@ class OwnerGuardTest(unittest.TestCase):
                     self.assertEqual(self.world.bash(THIRD, command, self.world.root), DENY)
             self.world.write_running_session(OWNER.cli, "ready", child.pid)
             self.assertEqual(self.world.bash(OTHER, command, self.world.root), ASK)
+            transcript = self.world.config_directory / TRANSCRIPT_FOLDER / f"{OWNER.cli}.jsonl"
+            transcript.unlink()
+            self.world.write_running_session(OWNER.cli, "busy", child.pid)
+            self.assertEqual(self.world.bash(OTHER, command, self.world.root), DENY)
         self.world.show_terminals([terminal_row(child_terminal, self.worktree, agent="claude")])
         with started_working_process(claude_with([SLEEP_GUARD_HELPER]), self.worktree, child_terminal) as child:
             self.world.write_running_session(THIRD.cli, "busy", child.pid)
             self.assertEqual(self.world.bash(OWNER, command, self.worktree), DENY)
+
+    def test_a_tab_whose_turn_ended_while_background_work_runs_is_judged_by_that_work(self) -> None:
+        """Claude Code keeps a session "busy" after its turn ends while background work it started still runs
+        (2026-12-23: such a tab, idle at its prompt with a preview server running, was refused as mid-turn), so a close
+        is asked about, as for any running program, once the transcript's last turn ended with no background agent
+        counted and Orca shows the pane's own turn done; a background agent, a turn's end from a version that does not
+        count them, a later prompt, a pane whose own turn Orca shows working, as when a turn's prompt has not reached
+        the transcript yet, and a pane Orca does not list keep the close refused. Orca shows the pane working while the
+        background work runs, its own turn done (Orca 1.4.323, 2026-12-29). The close is asked about in the caller's own
+        task worktree too (review of the code, 2026-12-29)."""
+        child_terminal = self.terminal("child")
+        command = f"orca terminal close --terminal {child_terminal}"
+        row = terminal_row(child_terminal, self.world.original, agent="claude")
+        transcript = self.world.config_directory / TRANSCRIPT_FOLDER / f"{OWNER.cli}.jsonl"
+        done = [agent_row(row, DONE_STATE, DONE_STATE)]
+        steps = [
+            ([FINISHED_ANSWER_ENTRY, AGENT_LEFT_ENTRY], done, DENY),
+            ([PROMPT_ENTRY, FINISHED_ANSWER_ENTRY, TURN_END_ENTRY], [agent_row(row, WORKING_STATE, DONE_STATE)], ASK),
+            ([], done, ASK),
+            ([], [*done, agent_row(row, WORKING_STATE, WORKING_STATE)], DENY),
+            ([COMPACT_SUMMARY_ENTRY], done, ASK),
+            ([], [agent_row(row, WORKING_STATE, WORKING_STATE)], DENY),
+            ([], [], DENY),
+            ([PROMPT_ENTRY, FINISHED_ANSWER_ENTRY, OLD_TURN_END_ENTRY], done, DENY),
+            ([PROMPT_ENTRY], done, DENY),
+        ]
+
+        self.world.write_brief(OWNER, OTHER)
+        self.world.show_terminals([row])
+        with started_working_process(claude_with([SLEEP_GUARD_HELPER]), self.world.original, child_terminal) as child:
+            self.world.write_running_session(OWNER.cli, "busy", child.pid)
+            for index, (entries, agents, expected) in enumerate(steps):
+                write_entries(transcript, entries)
+                self.world.show_agents(agents)
+                with self.subTest(step=index):
+                    self.assertEqual(self.world.bash(OTHER, command, self.world.root), expected)
+        own_row = terminal_row(child_terminal, self.worktree, agent="claude")
+        own_transcript = self.world.config_directory / TRANSCRIPT_FOLDER / f"{THIRD.cli}.jsonl"
+
+        self.world.show_terminals([own_row])
+        self.world.show_agents([agent_row(own_row, DONE_STATE, DONE_STATE)])
+        write_entries(own_transcript, [PROMPT_ENTRY, FINISHED_ANSWER_ENTRY, TURN_END_ENTRY])
+        with started_working_process(claude_with([SLEEP_GUARD_HELPER]), self.worktree, child_terminal) as child:
+            self.world.write_running_session(THIRD.cli, "busy", child.pid)
+            self.assertEqual(self.world.bash(OWNER, command, self.worktree), ASK)
 
     def test_a_finished_tab_started_to_lead_on_its_own_is_asked_about(self) -> None:
         """A session whose brief marks it as started to lead on its own, such as a new master, is not a task tab its

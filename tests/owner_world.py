@@ -66,6 +66,8 @@ rows_file = world / "orca-terminals.json"
 hosts_file = world / "orca-hosts.json"
 paths_file = world / "orca-paths.json"
 unread_file = world / "orca-unread.json"
+show_codes_file = world / "orca-show-codes.json"
+agents_file = world / "orca-agents.json"
 arguments = sys.argv[1:]
 selector = arguments[arguments.index("--worktree") + 1] if "--worktree" in arguments else "path:"
 if arguments[:2] == ["worktree", "show"] and (world / "orca-stopped").exists():
@@ -81,6 +83,19 @@ elif arguments[:2] == ["orchestration", "check"] and "--peek" in arguments:
     unread = json.loads(unread_file.read_text(encoding="utf-8")) if unread_file.exists() else []
     print(json.dumps({"ok": True, "result": {"messages": [{"id": "msg_unread"}] if handle in unread else []}}))
     sys.exit(0)
+elif arguments[:2] == ["agent", "list"] and agents_file.exists():
+    print(json.dumps({"ok": True, "result": {"agents": json.loads(agents_file.read_text(encoding="utf-8"))}}))
+    sys.exit(0)
+elif arguments[:2] == ["terminal", "show"] and rows_file.exists():
+    handle = arguments[arguments.index("--terminal") + 1]
+    rows = [row for row in json.loads(rows_file.read_text(encoding="utf-8"))["terminals"] if row["handle"] == handle]
+    codes = json.loads(show_codes_file.read_text(encoding="utf-8")) if show_codes_file.exists() else {}
+    code = codes.get(handle, "terminal_handle_stale")
+    if rows or not code:
+        print(json.dumps({"ok": True, "result": {"terminal": rows[0] if rows else {"handle": handle}}}))
+        sys.exit(0)
+    print(json.dumps({"ok": False, "error": {"code": code, "message": code}}))
+    sys.exit(1)
 elif arguments[:2] != ["terminal", "list"] or not rows_file.exists():
     sys.exit(1)
 listing = json.loads(rows_file.read_text(encoding="utf-8"))
@@ -99,6 +114,8 @@ print(json.dumps({"result": {**listing, "terminals": kept}}))
 HOSTS_FILE_NAME = "orca-hosts.json"
 PATHS_FILE_NAME = "orca-paths.json"
 UNREAD_FILE_NAME = "orca-unread.json"
+SHOW_CODES_FILE_NAME = "orca-show-codes.json"
+AGENTS_FILE_NAME = "orca-agents.json"
 STOPPED_ORCA_FILE_NAME = "orca-stopped"
 # Programs at work in a terminal run on Python rather than `sleep` or `sh`, since macOS hides the environment, and so
 # the terminal handle, of Apple-signed programs such as sleep, sh, zsh, and their copies from `ps -E` while it shows
@@ -150,7 +167,19 @@ def terminal_row(
         "orphaned": orphaned,
         "agentIdentity": agent,
         "tabId": f"pty:{handle}" if orphaned else tab or f"tab-{handle}",
+        "leafId": f"leaf-{handle}",
         "executionHostId": host,
+    }
+
+
+def agent_row(terminal: dict[str, Any], state: str, main_state: str) -> dict[str, Any]:
+    """An agent as `orca agent list --json` shows it in the terminal's pane: its state with the subagents it runs, and
+    its own turn's (Orca 1.4.323, 2026-12-29)."""
+    return {
+        "paneKey": f"{terminal['tabId']}:{terminal['leafId']}",
+        "agent": "claude",
+        "state": state,
+        "mainAgentState": main_state,
     }
 
 
@@ -370,6 +399,19 @@ class OwnerWorld:
         listing = {"terminals": rows, "totalCount": len(rows) + int(truncated), "truncated": truncated}
 
         (self.root / TERMINALS_FILE_NAME).write_text(json.dumps(listing), encoding=ENCODING)
+
+    def show_agents(self, rows: list[dict[str, Any]]) -> None:
+        """The agents the world's Orca lists; without them Orca cannot list agents."""
+        (self.root / AGENTS_FILE_NAME).write_text(json.dumps(rows), encoding=ENCODING)
+
+    def answer_terminal_show(self, handle: str, code: str) -> None:
+        """What `orca terminal show` answers for a handle the list leaves out: an error code, or, when empty, a
+        terminal, as one started after the list was read. Without an answer it says no live terminal holds the handle,
+        as Orca 1.4.323 does (2026-12-29)."""
+        path = self.root / SHOW_CODES_FILE_NAME
+        codes = json.loads(path.read_text(encoding=ENCODING)) if path.exists() else {}
+
+        path.write_text(json.dumps({**codes, handle: code}), encoding=ENCODING)
 
     def leave_unread_message(self, handle: str) -> None:
         """A message Orca holds for the terminal that its agent has not read yet."""

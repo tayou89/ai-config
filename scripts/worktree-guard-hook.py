@@ -137,6 +137,7 @@ from orca_calls import (
     list_path_words,
     list_stopped_terminals,
     list_terminal_holders,
+    list_turn_ended_panes,
     stops_terminals,
     try_expand_command,
     writes_no_folder,
@@ -154,6 +155,7 @@ from session_lineage import (
     SessionRecordError,
     find_process_session,
     find_running_session,
+    has_turn_ended,
     has_user_words,
     list_session_processes,
     read_call_reference,
@@ -875,7 +877,11 @@ def _judge_terminal_work(work: _TerminalWork, what: str) -> _Verdict:
     holding a lock and unsaved changes was closed); the others are asked about when something in them would stop, or
     when a session's state among them cannot be read."""
     working = [terminal for terminal in work.terminals if work.is_mid_turn(terminal)]
-    busy = [terminal for terminal in work.judged if work.is_busy(terminal)]
+    busy = [
+        terminal
+        for terminal in work.terminals
+        if work.is_leaving_work(terminal) or (terminal in work.judged and work.is_busy(terminal))
+    ]
 
     if working:
         return _Verdict([_STOP_WORKING_REASON.format(terminals=_describe_terminals(working), what=what)], [], [])
@@ -950,6 +956,7 @@ class _TerminalWork:
     processes: ProcessTable
     in_terminals: dict[str, set[int]]
     sessions: dict[int, RunningSession]
+    working: set[int]
     waiting: set[int]
     unread: dict[int, str]
 
@@ -967,11 +974,21 @@ class _TerminalWork:
 
     def is_mid_turn(self, terminal: OrcaTerminal) -> bool:
         """Whether a Claude Code session in the terminal is known to be at work: in a turn, which includes waiting for a
-        script's result, or waiting for a permission dialog (status files read 2026-12-17). A status this does not know,
-        as a later Claude Code may write, is neither at work nor between turns, so closing asks (review, 2026-12-21)."""
+        script's result, waiting for a permission dialog (status files read 2026-12-17), or running a background
+        subagent between turns. A status this does not know, as a later Claude Code may write, is neither at work nor
+        between turns, so closing asks (review, 2026-12-21); a session that ended its turn while only background
+        commands run is not at work either, so those commands make closing ask (2026-12-23: such a tab was refused)."""
         inside = self.in_terminals.get(terminal.handle, set())
 
-        return any(self.sessions[pid].is_working for pid in inside if pid in self.sessions)
+        return any(pid in self.working for pid in inside)
+
+    def is_leaving_work(self, terminal: OrcaTerminal) -> bool:
+        """Whether a Claude Code session in the terminal ended its turn while background work it started still runs,
+        which closing would stop, so the close is asked about in the caller's own task worktree too (review of the code,
+        2026-12-29: such a tab there would have closed unasked)."""
+        inside = self.in_terminals.get(terminal.handle, set())
+
+        return any(self.sessions[pid].is_busy for pid in inside if pid in self.sessions and pid not in self.working)
 
 
 def _read_terminal_work(call: CommandCall, identity: _IdentityReader) -> _TerminalWork:
@@ -989,15 +1006,61 @@ def _read_terminal_work(call: CommandCall, identity: _IdentityReader) -> _Termin
     judged = [terminal for terminal in terminals if terminal.folder not in own]
     holders = list_terminal_holders([terminal.handle for terminal in terminals])
     processes = read_process_table()
-    in_terminals = {handle: processes.list_tree(found) for handle, found in holders.items()}
+    in_terminals = {handle: processes.list_terminal_processes(found) for handle, found in holders.items()}
     found = _find_terminal_sessions({pid for inside in in_terminals.values() for pid in inside})
     callers = _Callers({name for name in (current.cli_session, current.app_session) if name}, current)
-    is_decided = bool(found.unread) or any(session.is_working for session in found.sessions.values())
-    finished = [] if is_decided else _list_finished_descendants(judged, in_terminals, found.sessions, callers)
+    links = BriefLinks()
+    working = _list_working_sessions(terminals, in_terminals, found.sessions, links)
+    is_decided = bool(found.unread) or bool(working)
+    finished = [] if is_decided else _list_finished_descendants(judged, in_terminals, found.sessions, callers, links)
     servers = _read_registered_servers() if finished else ()
     waiting = {pid for session in finished for pid in _list_waiting_processes(session.pid, processes, servers)}
 
-    return _TerminalWork(terminals, judged, processes, in_terminals, found.sessions, waiting, found.unread)
+    return _TerminalWork(terminals, judged, processes, in_terminals, found.sessions, working, waiting, found.unread)
+
+
+def _list_working_sessions(
+    terminals: list[OrcaTerminal],
+    in_terminals: dict[str, set[int]],
+    sessions: dict[int, RunningSession],
+    links: BriefLinks,
+) -> set[int]:
+    """The sessions known to be at work. A "busy" file also covers a session whose turn ended while a background
+    command it started still runs (2026-12-23: such a tab, idle at its prompt with a preview server running, was
+    refused as mid-turn), so a busy session counts as at work unless its transcript shows the turn ended with no
+    background agent or workflow left and Orca shows its pane done, both agent and subagents: Orca's hook marks the pane
+    working when a turn starts, before the prompt reaches the transcript, and a turn's start does not write a busy
+    file again. The transcripts are read before Orca, so a turn starting between the readings shows in Orca's (review
+    of the code, 2026-12-29). A session whose pane, transcript, or Orca's answer cannot be read stays at work."""
+    panes = {pid: terminal.pane for terminal in terminals for pid in in_terminals.get(terminal.handle, set())}
+    ended = {
+        pid
+        for pid, session in sessions.items()
+        if session.is_busy and panes.get(pid) and _has_turn_ended(session, links)
+    }
+    turn_ended_panes = _list_turn_ended_panes() if ended else set()
+
+    return {
+        pid
+        for pid, session in sessions.items()
+        if session.is_working and not (pid in ended and panes.get(pid) in turn_ended_panes)
+    }
+
+
+def _list_turn_ended_panes() -> set[str]:
+    try:
+        return list_turn_ended_panes()
+    except OrcaLookupError:
+        return set()
+
+
+def _has_turn_ended(session: RunningSession, links: BriefLinks) -> bool:
+    transcript = links.find_transcript(session.session_id)
+
+    try:
+        return transcript is not None and has_turn_ended(transcript)
+    except OSError:
+        return False
 
 
 def _list_folder_accesses(folder: Path, current: SessionIdentity) -> list[FolderAccess]:
@@ -1062,6 +1125,7 @@ def _list_finished_descendants(
     in_terminals: dict[str, set[int]],
     sessions: dict[int, RunningSession],
     callers: _Callers,
+    links: BriefLinks,
 ) -> list[RunningSession]:
     """The task tabs below the caller whose Claude Code session has finished its turn and has no message waiting for
     it, outside the project's role tabs, which the user works with directly: the conditions the user approved (dialog
@@ -1073,7 +1137,6 @@ def _list_finished_descendants(
         for pid in sorted(in_terminals.get(terminal.handle, set()))
         if pid in sessions and sessions[pid].is_idle
     ]
-    links = BriefLinks()
 
     return [session for terminal, session in found if _is_finished_descendant(terminal, session, callers, links)]
 

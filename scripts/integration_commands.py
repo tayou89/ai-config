@@ -40,6 +40,15 @@ _HELPER_COMMAND_PATTERN = re.compile(
     r"(?:\s+--[a-z][\w-]*(?:=\S+|\s+\d+)?)*\s*$"
 )
 _LOGIN_SHELL_MARK = "-"
+# The options a shell waiting at its prompt runs with: none, or only those that make it a login or interactive shell
+# (Orca 1.4.323 on the Mac starts `-/bin/zsh -l`, 2026-12-29); a shell given a script or a command runs that program.
+_PROMPT_SHELL_OPTIONS = frozenset({"-l", "-i", "-il", "-li", "--login", "--interactive"})
+# The program a terminal host starts at the head of each terminal on macOS, which starts the user's shell and waits for
+# it (Orca 1.4.323: its terminal host, then `/usr/bin/login -flpq <user> ...`, then zsh, 8 of 8 terminals,
+# 2026-12-29).
+_TERMINAL_LOGIN_PROGRAM = "login"
+# What `ps -o tty=` shows for a process with no terminal: "??" on macOS, "?" on Linux.
+_NO_TERMINAL_DEVICES = frozenset({"??", "?", ""})
 _PROCESS_FOLDER = Path("/proc")
 _ENVIRONMENT_FILE = "environ"
 _ENVIRONMENT_SEPARATOR = b"\0"
@@ -174,11 +183,13 @@ def list_worktree_users(worktree: Path) -> list[int]:
 
 @dataclass(frozen=True)
 class ProcessTable:
-    """The processes running at one moment, each with its parent, its program name, and its command line."""
+    """The processes running at one moment, each with its parent, its program name, its command line, and the terminal
+    device it runs on as `ps` shows it."""
 
     parents: dict[int, int]
     programs: dict[int, str]
     commands: dict[int, str] = field(default_factory=dict)
+    terminals: dict[int, str] = field(default_factory=dict)
 
     def list_ancestors(self, pid: int) -> list[int]:
         """The process and its ancestors, nearest first."""
@@ -196,6 +207,19 @@ class ProcessTable:
             found.update(below)
             waiting.extend(below)
         return found
+
+    def list_terminal_processes(self, holders: Collection[int]) -> set[int]:
+        """What closing a terminal ends: the processes holding its handle, the processes on the terminal devices they
+        run on whose parent runs on no terminal device, as the login a terminal host starts and a shell left behind
+        when its parent ended, and every process under them. macOS hides the handle of Apple-signed programs such as
+        login and zsh from `ps -E` while it shows a helper's, such as gitstatusd's, on the same device, under a shell
+        whose parent ended, so the terminal's own processes are found by its device (8 of 8 Orca terminals on the Mac,
+        2026-12-29). A device that a program on another device opened, as `script` or ssh does, adds none of its
+        processes, since its head's parent runs on a terminal device, so a holder there is judged as before."""
+        devices = {self.terminals[pid] for pid in holders if self._is_on_terminal(pid)}
+        heads = {pid for pid, device in self.terminals.items() if device in devices and self._is_terminal_head(pid)}
+
+        return self.list_tree({*holders, *heads})
 
     def list_busy(self, pids: Collection[int], resting: Collection[int] = ()) -> set[int]:
         """The running processes among these other than resting ones: a resident helper, one the caller names as
@@ -223,13 +247,46 @@ class ProcessTable:
         return children
 
     def _is_resting(self, pid: int, children: dict[int, list[int]], named: set[int]) -> bool:
-        is_shell = _is_shell_program(self.programs.get(pid, ""))
+        is_waiting_parent = self._is_waiting_shell(pid) or self._is_terminal_login(pid)
 
         return (
             pid in named
             or self._is_helper(pid)
-            or (is_shell and all(self._is_resting(child, children, named) for child in children.get(pid, [])))
+            or (is_waiting_parent and all(self._is_resting(child, children, named) for child in children.get(pid, [])))
         )
+
+    def _is_waiting_shell(self, pid: int) -> bool:
+        """A shell that waits on what runs under it: on a terminal, among the shells the terminal itself runs, only one
+        at its prompt, by its options, since one given a script or a command runs that program, as a script waiting in
+        `read` does (review, 2026-12-29); a shell a program started, as Claude Code starts its helpers' shells (Mac,
+        2026-12-17), or one on no terminal, by its name as before."""
+        words = self.commands.get(pid, "").split()
+        is_prompt = bool(words) and _PROMPT_SHELL_OPTIONS.issuperset(words[1:])
+
+        return _is_shell_program(self.programs.get(pid, "")) and (is_prompt or self._is_started_by_program(pid))
+
+    def _is_started_by_program(self, pid: int) -> bool:
+        """Whether the process is on no terminal, or a program other than a shell or a login stands between it and the
+        head of its terminal."""
+        for ancestor in self.list_ancestors(pid):
+            program = self.programs.get(ancestor, "")
+
+            if not self._is_on_terminal(ancestor):
+                return ancestor == pid
+            elif ancestor != pid and not (_is_shell_program(program) or _is_login_program(program)):
+                return True
+        return False
+
+    def _is_terminal_login(self, pid: int) -> bool:
+        """The login a terminal host starts at a terminal's head; one started below another program is at work."""
+        return _is_login_program(self.programs.get(pid, "")) and self._is_terminal_head(pid)
+
+    def _is_on_terminal(self, pid: int) -> bool:
+        return self.terminals.get(pid, "") not in _NO_TERMINAL_DEVICES
+
+    def _is_terminal_head(self, pid: int) -> bool:
+        """On a terminal device while its parent is on none, as a terminal host's child or one whose parent ended."""
+        return self._is_on_terminal(pid) and not self._is_on_terminal(self.parents.get(pid, 0))
 
     def _is_helper(self, pid: int) -> bool:
         program = os.path.basename(self.programs.get(pid, ""))
@@ -238,15 +295,24 @@ class ProcessTable:
         return program.startswith(_HELPER_PROGRAM_PREFIXES) or is_monitor
 
 
+@dataclass(frozen=True)
+class _ProgramRow:
+    pid: int
+    parent: int
+    terminal: str
+    program: str
+
+
 def read_process_table() -> ProcessTable:
     """Raises CommandError when the processes cannot be listed."""
-    table = [_parse_program_line(line) for line in run_required(["ps", "-axo", "pid=,ppid=,comm="]).splitlines()]
+    table = [_parse_program_line(line) for line in run_required(["ps", "-axo", "pid=,ppid=,tty=,comm="]).splitlines()]
     rows = _read_command_lines()
 
     return ProcessTable(
-        {pid: parent for pid, parent, _ in table},
-        {pid: program for pid, _, program in table},
+        {row.pid: row.parent for row in table},
+        {row.pid: row.program for row in table},
         {pid: command for pid, _, command in rows},
+        {row.pid: row.terminal for row in table},
     )
 
 
@@ -340,19 +406,26 @@ def _read_ps_variable(pattern: re.Pattern[str]) -> dict[int, str]:
     return found
 
 
-def _parse_program_line(line: str) -> tuple[int, int, str]:
-    """A `ps -o pid=,ppid=,comm=` line as the process, its parent, and its program name, which may hold spaces."""
-    fields = line.split(maxsplit=2)
+def _parse_program_line(line: str) -> _ProgramRow:
+    """A `ps -o pid=,ppid=,tty=,comm=` line as the process, its parent, its terminal device, and its program name,
+    which may hold spaces."""
+    fields = line.split(maxsplit=3)
 
-    if len(fields) == 3:
-        return _parse_process_id(fields[0]), _parse_process_id(fields[1]), fields[2]
+    if len(fields) == 4:
+        return _ProgramRow(_parse_process_id(fields[0]), _parse_process_id(fields[1]), fields[2], fields[3])
     else:
-        raise CommandError(f"a process listing holds {line!r} where a process, its parent, and its program belong")
+        raise CommandError(
+            f"a process listing holds {line!r} where a process, its parent, its terminal, and its program belong"
+        )
 
 
 def _is_shell_program(program: str) -> bool:
     """A login shell shows its name with a leading dash, and macOS shows the program's path."""
     return program.lstrip(_LOGIN_SHELL_MARK).rsplit("/", 1)[-1] in _SHELL_PROGRAMS
+
+
+def _is_login_program(program: str) -> bool:
+    return program.rsplit("/", 1)[-1] == _TERMINAL_LOGIN_PROGRAM
 
 
 def _parse_process_folders(output: str) -> list[tuple[int, Path]]:
