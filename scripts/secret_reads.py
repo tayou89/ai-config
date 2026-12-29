@@ -58,6 +58,7 @@ from secret_paths import (
     is_within_denied_rule,
     judge_file_name,
     list_credential_stores,
+    list_resolved_stores,
     names_denied_folder,
     read_file_bytes,
     resolve_path,
@@ -68,6 +69,15 @@ from secret_text import (
     list_field_spans,
     list_json_secrets,
 )
+from secret_walks import (
+    BothFilters,
+    FolderRead,
+    GlobFilter,
+    NameFilter,
+    clear_walks,
+    list_walked_secrets,
+    matches_name_glob,
+)
 from shell_command import (
     FIND_EXEC_ACTIONS,
     FIND_EXEC_TERMINATORS,
@@ -75,6 +85,7 @@ from shell_command import (
     FIND_LEADING_OPTIONS,
     FIND_NEGATIONS,
     FIND_PROGRAM,
+    FIND_PROGRAMS,
     LONG_OPTION_PREFIX,
     LOOP_KEYWORDS,
     OPTION_END,
@@ -238,24 +249,29 @@ _IN_PLACE_LETTER = "i"
 _IN_PLACE_OPTION = "--in-place"
 _OUTPUT_DEVICES = ("/dev/stdout", "/dev/stderr", "/dev/tty", "/dev/fd/1", "/dev/fd/2")
 _GREP_FAMILY = ("grep", "egrep", "fgrep", "ggrep")
-_PATTERN_FIRST_PROGRAMS = frozenset({*_GREP_FAMILY, "rg", "ag", "ugrep", "jq", "awk", "gawk", "sed", "gsed", "perl"})
+_RIPGREP_PROGRAM = "rg"
+_AG_PROGRAM = "ag"
+_UGREP_PROGRAM = "ugrep"
+_PATTERN_FIRST_PROGRAMS = frozenset(
+    {*_GREP_FAMILY, _RIPGREP_PROGRAM, _AG_PROGRAM, _UGREP_PROGRAM, "jq", "awk", "gawk", "sed", "gsed", "perl"}
+)
 _SEARCH_TEXT_OPTIONS = frozenset({"-e", "--regexp"})
 _TEXT_VALUE_OPTIONS = {
-    **dict.fromkeys((*_GREP_FAMILY, "rg", "ag", "ugrep"), _SEARCH_TEXT_OPTIONS),
+    **dict.fromkeys((*_GREP_FAMILY, _RIPGREP_PROGRAM, _AG_PROGRAM, _UGREP_PROGRAM), _SEARCH_TEXT_OPTIONS),
     **dict.fromkeys(("sed", "gsed"), frozenset({"-e", "--expression"})),
     "diff": frozenset({"--label", "-L"}),
 }
 _EXCLUDED_NAME_OPTIONS = {
-    **dict.fromkeys((*_GREP_FAMILY, "ugrep"), frozenset({"--exclude", "--exclude-dir"})),
-    "ag": frozenset({"--ignore", "--ignore-dir"}),
+    **dict.fromkeys((*_GREP_FAMILY, _UGREP_PROGRAM), frozenset({"--exclude", "--exclude-dir"})),
+    _AG_PROGRAM: frozenset({"--ignore", "--ignore-dir"}),
     "ack": frozenset({"--ignore-file", "--ignore-dir", "--ignore-directory"}),
     "diff": frozenset({"-x", "--exclude"}),
 }
 _GLOB_SHORT_OPTION = "-g"
 _GLOB_OPTION = "--glob"
 _GLOB_OPTIONS = frozenset({_GLOB_SHORT_OPTION, _GLOB_OPTION, "--iglob"})
-_GLOB_NEGATIONS = {"rg": ("!",), "ugrep": ("!", "^")}
-_GLOB_LIST_PROGRAMS = frozenset({"ugrep"})
+_GLOB_NEGATIONS = {_RIPGREP_PROGRAM: ("!",), _UGREP_PROGRAM: ("!", "^")}
+_GLOB_LIST_PROGRAMS = frozenset({_UGREP_PROGRAM})
 _GLOB_LIST_SEPARATOR = ","
 _PATTERN_LETTERS = frozenset("ef")
 _LONG_PATTERN_OPTIONS = ("--regexp", "--file", "--from-file", "--expression", "--source")
@@ -283,6 +299,99 @@ _FIND_BARE_WORDS = frozenset(
         "-quit",
     }
 )
+
+_CURRENT_FOLDER = "."
+_ACK_PROGRAM = "ack"
+_DIFF_PROGRAM = "diff"
+_RGREP_PROGRAM = "rgrep"
+_GREP_LIKE_PROGRAMS = (*_GREP_FAMILY, _RGREP_PROGRAM, _UGREP_PROGRAM)
+# ack and rgrep also take the pattern first; they count here only for the folders they search, so the words they name
+# stay judged as before (review of the code, 2026-12-29: counting them for named files too let `ack .env notes.txt`
+# pass, which goes to the user as its own change)
+_SEARCH_PATTERN_FIRST_PROGRAMS = _PATTERN_FIRST_PROGRAMS | {_ACK_PROGRAM, _RGREP_PROGRAM}
+# ripgrep, ag, ack, and rgrep search the folder they run in, or the folders they get, whole (their manuals, read
+# 2026-12-29); grep, ugrep, and diff only with their recursive options.
+_ALWAYS_WALKING_PROGRAMS = frozenset({_RIPGREP_PROGRAM, _AG_PROGRAM, _ACK_PROGRAM, _RGREP_PROGRAM})
+_INPUT_READING_SEARCHES = frozenset({_RIPGREP_PROGRAM, _AG_PROGRAM, _ACK_PROGRAM})
+_RIPGREP_SETTINGS_VARIABLE = "RIPGREP_CONFIG_PATH"
+_NO_SETTINGS_OPTION = "--no-config"
+_NO_IGNORE_OPTION = "--no-ignore"
+_NO_DEREFERENCE_OPTION = "--no-dereference"
+_ACK_NO_RECURSE_DEPTH = 1
+_GLOB_FILTER_PROGRAMS = frozenset({_RIPGREP_PROGRAM, _UGREP_PROGRAM})
+_RECURSIVE_LETTERS = {**dict.fromkeys(_GREP_LIKE_PROGRAMS, frozenset("rR")), _DIFF_PROGRAM: frozenset("r")}
+_RECURSIVE_OPTIONS = ("--recursive", "--dereference-recursive")
+_DIRECTORIES_OPTIONS = dict.fromkeys(_GREP_LIKE_PROGRAMS, frozenset({"-d", "--directories"}))
+_DIRECTORIES_LONG_OPTION = "--directories"
+_RECURSE_ACTION = "recurse"
+_NAMES_ONLY_LETTERS = {
+    **dict.fromkeys(_GREP_LIKE_PROGRAMS, frozenset("lLcq")),
+    _RIPGREP_PROGRAM: frozenset("lcq"),
+    _AG_PROGRAM: frozenset("lLcg"),
+    _ACK_PROGRAM: frozenset("lLcfg"),
+    _DIFF_PROGRAM: frozenset("q"),
+}
+_NAMES_ONLY_OPTIONS = {
+    **dict.fromkeys(
+        _GREP_LIKE_PROGRAMS,
+        frozenset({"--files-with-matches", "--files-without-match", "--count", "--quiet", "--silent"}),
+    ),
+    _RIPGREP_PROGRAM: frozenset(
+        {"--files-with-matches", "--files-without-match", "--files", "--count", "--count-matches", "--quiet"}
+    ),
+    _AG_PROGRAM: frozenset({"--files-with-matches", "--files-without-matches", "--count"}),
+    _ACK_PROGRAM: frozenset({"--files-with-matches", "--files-without-matches", "--count"}),
+    _DIFF_PROGRAM: frozenset({"--brief"}),
+}
+_UNRESTRICTED_LETTER = "u"
+_UNRESTRICTED_OPTION = "--unrestricted"
+_HIDDEN_UNRESTRICTED_COUNT = 2
+_HIDDEN_OPTION = "--hidden"
+_RIPGREP_HIDDEN_LETTERS = frozenset(".")
+_AG_UNRESTRICTED_LETTERS = frozenset(_UNRESTRICTED_LETTER)
+_AG_NO_IGNORE_LETTERS = frozenset("U")
+_AG_NO_IGNORE_OPTION = "--skip-vcs-ignores"
+_ACK_NO_RECURSE_LETTERS = frozenset("n")
+_ACK_NO_RECURSE_OPTIONS = ("--no-recurse",)
+_ACK_NAME_FILTER = "is:"
+_INCLUDE_OPTIONS = dict.fromkeys(_GREP_LIKE_PROGRAMS, frozenset({"--include"}))
+_SKIPPED_FILE_OPTIONS = {
+    **dict.fromkeys(_GREP_LIKE_PROGRAMS, frozenset({"--exclude"})),
+    _AG_PROGRAM: frozenset({"--ignore"}),
+    _ACK_PROGRAM: frozenset({"--ignore-file"}),
+    _DIFF_PROGRAM: frozenset({"-x", "--exclude"}),
+}
+_SKIPPED_FOLDER_OPTIONS = {
+    **dict.fromkeys(_GREP_LIKE_PROGRAMS, frozenset({"--exclude-dir"})),
+    _AG_PROGRAM: frozenset({"--ignore", "--ignore-dir"}),
+    _ACK_PROGRAM: frozenset({"--ignore-dir", "--ignore-directory"}),
+    _DIFF_PROGRAM: frozenset({"-x", "--exclude"}),
+}
+_LINK_LETTERS = {
+    **dict.fromkeys(_GREP_LIKE_PROGRAMS, frozenset("RS")),
+    _RIPGREP_PROGRAM: frozenset("L"),
+    _AG_PROGRAM: frozenset("f"),
+}
+_LINK_OPTIONS = {
+    **dict.fromkeys(_GREP_LIKE_PROGRAMS, ("--dereference-recursive",)),
+    _RIPGREP_PROGRAM: ("--follow",),
+    _AG_PROGRAM: ("--follow",),
+    _ACK_PROGRAM: ("--follow",),
+}
+_DEPTH_OPTIONS = {
+    _RIPGREP_PROGRAM: frozenset({"-d", "--max-depth", "--maxdepth"}),
+    _AG_PROGRAM: frozenset({"--depth"}),
+}
+# ag counts the folders it goes down, its `--depth 0` reading the folder's own files (its search_dir, which starts at
+# depth 0), one less than ripgrep's `--max-depth` (review of the code, 2026-12-29)
+_DEPTH_OFFSETS = {_AG_PROGRAM: 1}
+_ANY_NAME = "*"
+_FIND_LINK_OPTION = "-L"
+_FIND_FOLLOW_WORD = "-follow"
+_FIND_MAX_DEPTH_WORD = "-maxdepth"
+_FIND_NAME_TESTS = frozenset({"-name", "-iname"})
+_FIND_REGEX_TESTS = frozenset({"-regex", "-iregex"})
+_FIND_CASE_FOLDING_TESTS = frozenset({"-iname", "-ipath", "-iwholename", "-iregex"})
 
 
 @dataclass(frozen=True)
@@ -346,8 +455,8 @@ _UGREP_GRAMMAR = replace(
 )
 _OPTION_GRAMMARS = {
     **dict.fromkeys(_GREP_FAMILY, _GREP_GRAMMAR),
-    "ugrep": _UGREP_GRAMMAR,
-    "rg": _OptionGrammar(
+    _UGREP_PROGRAM: _UGREP_GRAMMAR,
+    _RIPGREP_PROGRAM: _OptionGrammar(
         frozenset(".0FHILNPSUVabchilnopqsuvwxz"),
         frozenset("ABCEMTdefgjmrt"),
         frozenset(
@@ -390,7 +499,7 @@ _OPTION_GRAMMARS = {
             }
         ),
     ),
-    "ag": _OptionGrammar(
+    _AG_PROGRAM: _OptionGrammar(
         frozenset("0HLQSUacfilnorstuvwz"),
         frozenset("ABCGWgmp"),
         frozenset(
@@ -722,7 +831,10 @@ def list_secret_reads(calls: Sequence[CommandCall]) -> list[str]:
     environment passes too, and the masking after the call hides its values (plan v2). A loop's list counts only when
     a program of the line shows a word known only at run time, such as the loop's variable, since a loop that moves
     or deletes the files it lists shows none of them (seven days of replayed calls, 2026-12-01), and never when every
-    call of the line keeps names only, as a size count over each match of `.gemini/*` does (2026-12-17)."""
+    call of the line keeps names only, as a size count over each match of `.gemini/*` does (2026-12-17). A call that
+    reads every file under a folder shows the secret files it would reach there (`_list_walked_reads`), walked afresh
+    for each judgment."""
+    clear_walks()
     shows_unknown = not all(map(_keeps_names_only, calls)) and any(map(_shows_unknown_word, calls))
     printed = [_describe_printing(call) for call in calls if _prints_stored_secrets(call)]
     shown = [
@@ -732,8 +844,9 @@ def list_secret_reads(calls: Sequence[CommandCall]) -> list[str]:
         for finding in _list_shown_secrets(call)
     ]
     fed = [finding.describe() for call in calls for finding in _list_fed_secrets(call)]
+    walked = [line for call in calls for line in _list_walked_reads(call)]
 
-    return [*printed, *shown, *fed]
+    return [*printed, *shown, *fed, *walked]
 
 
 def list_certain_secrets(paths: Sequence[str], cwd: str | None, is_local: bool) -> list[SecretFinding]:
@@ -967,7 +1080,7 @@ def _may_be_credential_store(path: str) -> bool:
     """Whether what can be read of a path in an unknown folder matches an end of a store's path that tells it apart,
     from a part that holds a name rather than only a wildcard."""
     end = path.removeprefix(RUN_TIME_PREFIX).casefold()
-    resolved = [resolve_path(store).casefold() for store in list_credential_stores()]
+    resolved = list_resolved_stores()
     folders = [f"{store}{WHOLE_FOLDER_SUFFIX}" for store in resolved if _is_store_folder(store)]
     whole = [store.removesuffix(WHOLE_FOLDER_SUFFIX) for store in resolved if store.endswith(WHOLE_FOLDER_SUFFIX)]
 
@@ -1096,6 +1209,411 @@ def _list_code_secrets(call: CommandCall, is_local: bool) -> list[SecretFinding]
     ends = [SecretFinding(text, SecretKind.STORE, "") for text in strings if _ends_as_code_store(text)]
 
     return [*findings, *named, *ends]
+
+
+def _list_walked_reads(call: CommandCall) -> list[str]:
+    """The secret files under the folders a call reads whole, as `grep -r`, ripgrep, and a find that runs a program
+    on what it finds do; the files it names are judged apart (`_list_shown_secrets`). A folder on another machine or
+    in one only the run decides is not walked, and a wildcard stands for the folders it matches."""
+    read = None if is_remote(call) else _read_folder_read(call)
+    folders = _list_local_folders(call, read.folders) if read is not None else ()
+
+    if read is not None and folders:
+        return list_walked_secrets(replace(read, folders=folders), call.cwd)
+    else:
+        return []
+
+
+def _list_local_folders(call: CommandCall, written: tuple[str, ...]) -> tuple[str, ...]:
+    """The folders the written ones stand for on this computer, a wildcard for each folder it matches."""
+    return tuple(
+        folder for word in written for folder in _expand_wildcards(call, word) if _is_local_folder(call, folder)
+    )
+
+
+def _is_local_folder(call: CommandCall, folder: str) -> bool:
+    full_folder = os.path.expanduser(join_cwd(call, folder))
+
+    return not is_unplaced_path(full_folder) and os.path.isdir(full_folder)
+
+
+def _read_folder_read(call: CommandCall) -> FolderRead | None:
+    """How a call reads every file under folders, or None for a call that reads none or shows only names."""
+    program = read_program(call)
+    words = call.argv[1:]
+
+    if program in FIND_PROGRAMS:
+        return _read_find_folder_read(call, words)
+    elif _shows_walked_files(program, words) and program in _GLOB_FILTER_PROGRAMS:
+        return _read_globbed_folder_read(call, program, words)
+    elif _shows_walked_files(program, words):
+        return _read_named_folder_read(call, program, words)
+    else:
+        return None
+
+
+def _shows_walked_files(program: str, words: list[str]) -> bool:
+    return _walks_folders(program, words) and not _lists_names_only(program, words)
+
+
+def _walks_folders(program: str, words: list[str]) -> bool:
+    """ripgrep, ag, ack, and rgrep search folders unless told not to; grep, ugrep, and diff only with their recursive
+    options, grep and ugrep also with `-d recurse` (their manuals)."""
+    options = _list_option_words(program, words)
+
+    if program in _ALWAYS_WALKING_PROGRAMS:
+        return True
+    elif program in _RECURSIVE_LETTERS:
+        return (
+            _has_letter(program, options, _RECURSIVE_LETTERS[program])
+            or any(_starts_long_option(word, _RECURSIVE_OPTIONS) for word in options)
+            or _RECURSE_ACTION in _list_option_values(program, words, _DIRECTORIES_OPTIONS.get(program, frozenset()))
+            or any(_gives_recurse(word) for word in options)
+        )
+    else:
+        return False
+
+
+def _gives_recurse(word: str) -> bool:
+    """A shortened `--directories=recurse`, as `--dir=recurse`, which getopt takes for the whole option."""
+    name, separator, value = word.partition(VALUE_SEPARATOR)
+
+    return bool(separator) and value == _RECURSE_ACTION and _starts_long_option(name, (_DIRECTORIES_LONG_OPTION,))
+
+
+def _lists_names_only(program: str, words: list[str]) -> bool:
+    """Whether a searching program prints only the names of the files it reads or their counts, as `grep -rl` does;
+    only whole long options count, since a shortened one may be another option."""
+    options = _list_option_words(program, words)
+    long_options = _NAMES_ONLY_OPTIONS.get(program, frozenset())
+
+    return _has_letter(program, options, _NAMES_ONLY_LETTERS.get(program, frozenset())) or any(
+        word.partition(VALUE_SEPARATOR)[0] in long_options for word in options
+    )
+
+
+def _read_globbed_folder_read(call: CommandCall, program: str, words: list[str]) -> FolderRead:
+    """ripgrep skips hidden files and what Git's ignore rules list unless told not to; `-u` once reads ignored
+    files, twice hidden ones too, a settings file `RIPGREP_CONFIG_PATH` names may say either, and a glob that keeps
+    a path overrides both for it (ripgrep's guide, "Automatic filtering" and "Manual filtering: globs"). ugrep
+    reads hidden files and no ignore file unless told (ugrep's manual)."""
+    options = _list_option_words(program, words)
+    loosened = sum(
+        _read_option_letters(program, word).count(_UNRESTRICTED_LETTER) for word in options if is_short_option(word)
+    )
+    loosened_long = sum(_starts_long_option(word, (_UNRESTRICTED_OPTION,)) for word in options)
+    globs = _list_globs(program, words)
+    is_ripgrep = program == _RIPGREP_PROGRAM
+    reads_settings = is_ripgrep and _reads_ripgrep_settings(call, options)
+    unrestricted = loosened + loosened_long
+    no_ignore = unrestricted > 0 or reads_settings or any(_is_no_ignore_option(word) for word in options)
+    hidden = (
+        unrestricted >= _HIDDEN_UNRESTRICTED_COUNT
+        or reads_settings
+        or _has_letter(program, options, _RIPGREP_HIDDEN_LETTERS)
+        or any(_starts_long_option(word, (_HIDDEN_OPTION,)) for word in options)
+    )
+    glob_filter = GlobFilter(tuple(globs))
+
+    return FolderRead(
+        folders=_list_searched_folders(call, program, words),
+        reads_hidden=not is_ripgrep or hidden,
+        follows_ignore_files=is_ripgrep and not no_ignore,
+        follows_links=_follows_links(program, options),
+        max_depth=_read_max_depth(program, words),
+        path_filter=glob_filter if is_ripgrep else BothFilters(glob_filter, _read_name_filter(program, words)),
+    )
+
+
+def _reads_ripgrep_settings(call: CommandCall, options: list[str]) -> bool:
+    """Whether ripgrep reads a settings file, which may add options the line does not show."""
+    variables = {*(name for name, _ in call.assignments), *call.line_variables}
+    is_set = _RIPGREP_SETTINGS_VARIABLE in variables or bool(os.environ.get(_RIPGREP_SETTINGS_VARIABLE))
+
+    return is_set and not any(_starts_long_option(word, (_NO_SETTINGS_OPTION,)) for word in options)
+
+
+def _is_no_ignore_option(word: str) -> bool:
+    """`--no-ignore` and each of its kinds, as `--no-ignore-vcs` and `--no-ignore-parent`, or a start of one."""
+    name = word.partition(VALUE_SEPARATOR)[0]
+
+    return name.startswith(_NO_IGNORE_OPTION) or _starts_long_option(name, (_NO_IGNORE_OPTION,))
+
+
+def _read_named_folder_read(call: CommandCall, program: str, words: list[str]) -> FolderRead:
+    """grep and diff read hidden files and no ignore file; ag skips both as ripgrep does unless `-u` or its own
+    options say otherwise (ag(1)); ack reads hidden files and no ignore file, and `-n` keeps it in the folder
+    given (ack(1))."""
+    options = _list_option_words(program, words)
+    is_ag = program == _AG_PROGRAM
+    unrestricted = is_ag and (
+        _has_letter(program, options, _AG_UNRESTRICTED_LETTERS)
+        or any(_starts_long_option(word, (_UNRESTRICTED_OPTION,)) for word in options)
+    )
+    no_ignore = (
+        unrestricted
+        or _has_letter(program, options, _AG_NO_IGNORE_LETTERS)
+        or any(_starts_long_option(word, (_AG_NO_IGNORE_OPTION,)) for word in options)
+    )
+    hidden = unrestricted or any(_starts_long_option(word, (_HIDDEN_OPTION,)) for word in options)
+    stays = program == _ACK_PROGRAM and (
+        _has_letter(program, options, _ACK_NO_RECURSE_LETTERS)
+        or any(_starts_long_option(word, _ACK_NO_RECURSE_OPTIONS) for word in options)
+    )
+
+    return FolderRead(
+        folders=_list_searched_folders(call, program, words),
+        reads_hidden=not is_ag or hidden,
+        follows_ignore_files=is_ag and not no_ignore,
+        follows_links=_follows_links(program, options),
+        max_depth=_ACK_NO_RECURSE_DEPTH if stays else _read_max_depth(program, words),
+        path_filter=_read_name_filter(program, words),
+    )
+
+
+def _read_name_filter(program: str, words: list[str]) -> NameFilter:
+    """The last names a program's include and exclude options keep or skip, in the order given. A pattern holding a
+    "/", which this reading cannot match as the program does, skips nothing here and keeps every file, so a doubt
+    reads more (review of the code, 2026-12-29); ack's other filters skip nothing here."""
+    file_options = _INCLUDE_OPTIONS.get(program, frozenset()) | _SKIPPED_FILE_OPTIONS.get(program, frozenset())
+    given = _list_ordered_option_values(program, words, file_options)
+    patterns = [
+        (_read_ack_name(value) if program == _ACK_PROGRAM else value, option in _INCLUDE_OPTIONS.get(program, ()))
+        for option, value in given
+    ]
+    folders = _list_option_values(program, words, _SKIPPED_FOLDER_OPTIONS.get(program, frozenset()))
+    file_patterns = tuple(
+        (_ANY_NAME if _PATH_SEPARATOR in pattern else pattern, is_kept)
+        for pattern, is_kept in patterns
+        if pattern and (is_kept or _PATH_SEPARATOR not in pattern)
+    )
+
+    return NameFilter(file_patterns, tuple(pattern for pattern in folders if _PATH_SEPARATOR not in pattern))
+
+
+def _read_ack_name(value: str) -> str:
+    return value.removeprefix(_ACK_NAME_FILTER) if value.startswith(_ACK_NAME_FILTER) else ""
+
+
+def _list_searched_folders(call: CommandCall, program: str, words: list[str]) -> tuple[str, ...]:
+    """The operands a searching program reads, without the pattern it takes first, or the folder it runs in when it
+    gets none; ripgrep, ag, and ack given none read their input instead when the line feeds it (their manuals)."""
+    operands = _list_operand_words(program, words)
+    gives_pattern = any(map(_may_give_pattern, words)) or program not in _SEARCH_PATTERN_FIRST_PROGRAMS
+    folders = tuple(operands if gives_pattern else operands[1:])
+    reads_input = program in _INPUT_READING_SEARCHES and bool(call.stdin_texts or call.input_files)
+
+    if folders:
+        return folders
+    elif reads_input:
+        return ()
+    else:
+        return (_CURRENT_FOLDER,)
+
+
+def _list_operand_words(program: str, words: list[str]) -> list[str]:
+    """The words that are neither options nor their values, read as the program's grammar reads them; an option it
+    does not know may take the next word and drop a folder, and a searching program left with none reads its own
+    folder, which holds the one dropped."""
+    operands: list[str] = []
+    takes_value = False
+    is_operand = False
+
+    for word in words:
+        if takes_value:
+            takes_value = False
+        elif is_operand or word == OPTION_PREFIX or not word.startswith(OPTION_PREFIX):
+            operands.append(word)
+        elif word == OPTION_END:
+            is_operand = True
+        else:
+            takes_value = _may_take_value(program, word)
+    return operands
+
+
+def _list_option_words(program: str, words: list[str]) -> list[str]:
+    """The options before "--", without the words they take as values."""
+    end = _find_option_end(words)
+
+    return [
+        word
+        for index, word in enumerate(words[:end])
+        if word.startswith(OPTION_PREFIX) and word != OPTION_PREFIX and not _takes_word_before(program, words, index)
+    ]
+
+
+def _has_letter(program: str, options: list[str], letters: frozenset[str]) -> bool:
+    """Whether a group of short options gives one of the letters, up to the first letter that takes a value."""
+    return any(not letters.isdisjoint(_read_option_letters(program, word)) for word in options if is_short_option(word))
+
+
+def _read_option_letters(program: str, word: str) -> str:
+    letters = word[1:]
+    position = _find_value_letter(program, letters)
+
+    return letters if position is None else letters[: position + 1]
+
+
+def _list_option_values(program: str, words: list[str], options: frozenset[str]) -> list[str]:
+    return [value for _, value in _list_ordered_option_values(program, words, options)]
+
+
+def _list_ordered_option_values(program: str, words: list[str], options: frozenset[str]) -> list[tuple[str, str]]:
+    """Each option given with its value, in order: the next word, the text after "=", or the text after the
+    option's letter."""
+    return [
+        _read_option_value(program, words[index], words[index + 1 : index + 2], takes_next)
+        for index, takes_next in _read_listed_option_places(program, words, options)
+        if takes_next is not None
+    ]
+
+
+def _read_option_value(program: str, word: str, rest: list[str], takes_next: bool) -> tuple[str, str]:
+    letters = word[1:] if is_short_option(word) else ""
+    position = _find_value_letter(program, letters)
+    name = word.partition(VALUE_SEPARATOR)[0]
+
+    if word.startswith(LONG_OPTION_PREFIX) or position is None:
+        return name, "".join(rest) if takes_next else word.partition(VALUE_SEPARATOR)[2]
+    else:
+        option = f"{OPTION_PREFIX}{letters[position]}"
+
+        return option, "".join(rest) if takes_next else letters[position + 1 :]
+
+
+def _list_globs(program: str, words: list[str]) -> list[tuple[str, bool]]:
+    """Every glob the glob options give, in order, with whether it keeps files; `!`, or ugrep's `^`, before one
+    skips them."""
+    values = [
+        _read_glob_value(words[index], words[index + 1 : index + 2], takes_next)
+        for index, takes_next in _read_listed_option_places(program, words, _GLOB_OPTIONS)
+        if takes_next is not None
+    ]
+    globs = [glob for value in values for glob in _split_glob_value(program, value)]
+    negations = _GLOB_NEGATIONS[program]
+
+    return [(glob[1:], False) if glob.startswith(negations) else (glob, True) for glob in globs if glob]
+
+
+def _split_glob_value(program: str, value: str) -> list[str]:
+    return value.split(_GLOB_LIST_SEPARATOR) if program in _GLOB_LIST_PROGRAMS else [value]
+
+
+def _follows_links(program: str, options: list[str]) -> bool:
+    """diff follows links unless told not to; the others only when told to."""
+    links = _LINK_OPTIONS.get(program, ())
+
+    if program == _DIFF_PROGRAM:
+        return not any(_starts_long_option(word, (_NO_DEREFERENCE_OPTION,)) for word in options)
+    else:
+        return _has_letter(program, options, _LINK_LETTERS.get(program, frozenset())) or any(
+            _starts_long_option(word, links) for word in options
+        )
+
+
+def _read_max_depth(program: str, words: list[str]) -> int | None:
+    """The deepest a program goes, the largest of the limits given, or None for none or one it cannot read."""
+    values = _list_option_values(program, words, _DEPTH_OPTIONS.get(program, frozenset()))
+    depths = [int(value) + _DEPTH_OFFSETS.get(program, 0) for value in values if value.isdigit()]
+
+    return max(depths) if depths and len(depths) == len(values) else None
+
+
+def _read_find_folder_read(call: CommandCall, words: list[str]) -> FolderRead | None:
+    """A find that runs a program showing what it gets on the files it finds reads every file its expression keeps
+    under its starting folders; the program's own words are judged as its call (`found_under`)."""
+    options_end = next((index for index, word in enumerate(words) if word not in FIND_LEADING_OPTIONS), len(words))
+    expression_start = _find_expression_start(words)
+    starts = tuple(words[options_end:expression_start]) or (_CURRENT_FOLDER,)
+    expression = words[expression_start:]
+    find_filter = _FindFilter.read(words)
+
+    if any(_shows_found_files(call, program_words) for program_words in _list_find_programs(words)):
+        return FolderRead(
+            folders=starts,
+            reads_hidden=True,
+            follows_ignore_files=False,
+            follows_links=_FIND_LINK_OPTION in words[:options_end] or _FIND_FOLLOW_WORD in expression,
+            max_depth=_read_find_max_depth(expression),
+            path_filter=find_filter,
+            reads_linked_files=True,
+        )
+    else:
+        return None
+
+
+def _list_find_programs(words: list[str]) -> list[list[str]]:
+    """The words of each program a find's `-exec` and its kin run, without the `;` or `+` that ends them."""
+    return [
+        words[index + 1 : index + _count_exec_words(words, index) - 1]
+        for index, word in enumerate(words)
+        if word in FIND_EXEC_ACTIONS
+    ]
+
+
+def _shows_found_files(call: CommandCall, program_words: list[str]) -> bool:
+    """Whether a program find runs shows the files it gets, as `_list_shown_secrets` judges a call: by what it does
+    with them, or by sending them to the terminal, as `cp {} /dev/stdout` does."""
+    program_call = replace(call, argv=program_words)
+    use = _read_program_use(program_call) if program_words else _ProgramUse.LISTS
+    is_shown = use == _ProgramUse.SHOWS or (use != _ProgramUse.LISTS and _names_output_device(program_call))
+
+    return is_shown and not _lists_names_only(read_program(program_call), program_words[1:])
+
+
+def _read_find_max_depth(expression: list[str]) -> int | None:
+    values = [expression[index + 1] for index, word in enumerate(expression[:-1]) if word == _FIND_MAX_DEPTH_WORD]
+    depths = [int(value) for value in values if value.isdigit()]
+
+    return max(depths) if depths and len(depths) == len(values) else None
+
+
+@dataclass(frozen=True)
+class _FindFilter:
+    """The pattern tests of a find expression that decide which files reach the program it runs, by the place of each
+    test's value: those `-prune -o` cuts off, which also stop the walk at a folder they match, those an odd number
+    of negations turns around, and those every file must pass, in an expression joined only by "and"
+    (`_list_find_exclusions`). A regular expression test keeps every file, since find's dialects differ from
+    Python's."""
+
+    words: tuple[str, ...]
+    pruned: frozenset[int]
+    negated: frozenset[int]
+    required: frozenset[int]
+
+    @classmethod
+    def read(cls, words: list[str]) -> _FindFilter:
+        pruned, negated, required = _read_find_filters(words)
+
+        return cls(tuple(words), frozenset(pruned), frozenset(negated), frozenset(required))
+
+    def keeps_file(self, folder: str, path: str) -> bool:
+        skipped = any(self._matches(index, folder, path, False) for index in self.pruned | self.negated)
+
+        return not skipped and all(self._matches(index, folder, path, True) for index in self.required)
+
+    def keeps_folder(self, folder: str, path: str) -> bool:
+        return not any(self._matches(index, folder, path, False) for index in self.pruned)
+
+    def overrides(self, path: str, is_folder: bool) -> bool:
+        return False
+
+    def _matches(self, index: int, folder: str, path: str, is_kept: bool) -> bool:
+        """Whether a test matches a path as find prints it, from the starting folder as written; a test this reading
+        cannot follow matches when it keeps files and not when it skips them."""
+        test = self.words[index - 1]
+        pattern = self.words[index] if index < len(self.words) else ""
+        folds_case = test in _FIND_CASE_FOLDING_TESTS
+        target = (
+            os.path.basename(path)
+            if test in _FIND_NAME_TESTS
+            else f"{folder.rstrip(_PATH_SEPARATOR)}{_PATH_SEPARATOR}{path}"
+        )
+
+        if test in _FIND_REGEX_TESTS:
+            return is_kept
+        else:
+            return matches_name_glob(pattern, target, folds_case)
 
 
 def _ends_as_code_store(text: str) -> bool:
@@ -1278,7 +1796,7 @@ def _join_glob_values(program: str, words: list[str]) -> list[str]:
 def _read_glob_words(program: str, value: str) -> list[str]:
     """A `--glob=` word for each glob a glob option's value keeps files with; ugrep takes a comma-separated list in one
     value, and `!` or its `^` before a glob skips the files it matches."""
-    globs = value.split(_GLOB_LIST_SEPARATOR) if program in _GLOB_LIST_PROGRAMS else [value]
+    globs = _split_glob_value(program, value)
 
     return [f"{_GLOB_OPTION}{VALUE_SEPARATOR}{glob}" for glob in globs if not glob.startswith(_GLOB_NEGATIONS[program])]
 
@@ -1336,6 +1854,14 @@ def _list_find_exclusions(words: list[str]) -> set[int]:
     `! ! -name X`, `! -name X -o -exec`, `( -name X -prune -o -true ) -exec`, and `-fprintf FILE ! -name X` each
     run their action on X, and so does GNU find's `,` list anywhere in it, which runs what follows it on every file
     (POSIX and GNU find; review of the code, 2026-12-17)."""
+    pruned, negated, _ = _read_find_filters(words)
+
+    return pruned | negated
+
+
+def _read_find_filters(words: list[str]) -> tuple[set[int], set[int], set[int]]:
+    """Where the patterns are that a find's expression prunes, turns around, and requires of every file that reaches
+    the first program it runs, as `_list_find_exclusions` reads them; an expression of another shape requires none."""
     kinds = _read_find_kinds(words)
     shape = "".join(kind.value for kind, _ in kinds)
     prune = None if _FindWordKind.LIST.value in shape else _FIND_PRUNE_SHAPE.match(shape)
@@ -1343,9 +1869,9 @@ def _list_find_exclusions(words: list[str]) -> set[int]:
     pruned = {value for kind, value in kinds[:prefix] if kind == _FindWordKind.PATTERN_TEST}
 
     if _FIND_UNSURE_KINDS.isdisjoint(shape[prefix:]):
-        return pruned | _list_negated_patterns(kinds[prefix:])
+        return pruned, _list_negated_patterns(kinds[prefix:]), _list_required_patterns(kinds[prefix:])
     else:
-        return pruned
+        return pruned, set(), set()
 
 
 def _read_find_kinds(words: list[str]) -> list[tuple[_FindWordKind, int]]:
@@ -1408,6 +1934,19 @@ def _list_negated_patterns(kinds: list[tuple[_FindWordKind, int]]) -> set[int]:
             excluded.add(value)
         negations = negations + 1 if kind == _FindWordKind.NEGATION else 0
     return excluded
+
+
+def _list_required_patterns(kinds: list[tuple[_FindWordKind, int]]) -> set[int]:
+    """The values of the pattern tests no negation turns around, up to the first action that runs a program."""
+    runs = next((position for position, (kind, _) in enumerate(kinds) if kind == _FindWordKind.RUN), len(kinds))
+    required: set[int] = set()
+    negations = 0
+
+    for kind, value in kinds[:runs]:
+        if kind == _FindWordKind.PATTERN_TEST and negations % 2 == 0:
+            required.add(value)
+        negations = negations + 1 if kind == _FindWordKind.NEGATION else 0
+    return required
 
 
 def _drop_listed_options(program: str, words: list[str], options: frozenset[str]) -> list[str]:
@@ -1556,7 +2095,7 @@ def _expand_wildcards(call: CommandCall, path: str) -> list[str]:
         return [path]
     elif is_remote(call) or is_unplaced_path(full_path):
         folder, separator, pattern = path.rpartition(_PATH_SEPARATOR)
-        names = [name for name in _SECRET_NAME_SAMPLES if fnmatch.fnmatchcase(name, pattern)]
+        names = [name for name in _SECRET_NAME_SAMPLES if matches_name_glob(pattern, name, False)]
 
         return [path, *(f"{folder}{separator}{name}" for name in names)]
     else:

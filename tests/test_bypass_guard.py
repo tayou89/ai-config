@@ -56,6 +56,8 @@ OBSERVING_LINE = "_ENFORCING = False"
 RERUN_REFUSAL = rerun_module.describe_refusal(rerun_module.RerunJudgment(allowed=False, reasons=()))
 ENFORCING_LINE = "_ENFORCING = True"
 SECRET_WORD = "secret-looking-word"
+MANY_WRITES = 300
+MANY_WRITE_FOLDERS = 7
 HOMEBREW_PREFIX_VARIABLE = "HOMEBREW_PREFIX"
 INSTALLED_PROGRAMS = ("orca",)
 PROGRAM_MODE = 0o755
@@ -715,6 +717,79 @@ class InstalledSettingsTest(GuardTestCase):
         )
 
 
+class JudgmentCostTest(GuardTestCase):
+    """A script that writes hundreds of files took 13 seconds to judge on this Mac, 7 of them asking Git the same
+    questions again for each file, so a loaded computer passed the guard's 30-second limit (2026-12-26 and 12-29);
+    test_guard_judgment_cost.py holds the guard's time to a budget."""
+
+    def test_a_script_writing_many_files_asks_git_once_for_each_folder(self) -> None:
+        folder = self.world.other
+        script = folder / "write-many.sh"
+        calls = self.world.root / "git-calls"
+        real_git = shutil.which("git")
+        counting_git = f'#!/bin/sh\necho "$*" >> "{calls}"\nexec "{real_git}" "$@"\n'
+        lines = [
+            f'printf "x\\n" > "out-{index % MANY_WRITE_FOLDERS}/file-{index}.txt"\n' for index in range(MANY_WRITES)
+        ]
+
+        script.write_text("".join(lines), encoding=ENCODING)
+        for index in range(MANY_WRITE_FOLDERS):
+            (folder / f"out-{index}").mkdir()
+        self.make_program(self.world.programs / "git", counting_git.encode(ENCODING))
+
+        self.assertEqual(self.bash(f"bash {script.name}", folder), PASS)
+        self.assertLessEqual(len(calls.read_text(encoding=ENCODING).splitlines()), MANY_WRITE_FOLDERS + 1)
+
+
+class GitTimeoutTest(GuardTestCase):
+    """A Git that does not answer in time says nothing about the question asked (follow-up of 2026-12-26): each check
+    reading it either fails, so its own decision asks, or reads more, and none takes the silence for Git's "no"
+    (review of the code, 2026-12-29)."""
+
+    def test_a_merge_git_does_not_place_in_time_is_not_passed(self) -> None:
+        calls = self.world.root / "top-questions"
+        real_git = shutil.which("git")
+        fake_git = f'#!/bin/sh\ncase " $* " in *" --show-toplevel "*) echo asked >> "{calls}"; exec sleep 5 ;; esac\nexec "{real_git}" "$@"\n'
+        hook_input = {
+            "hook_event_name": "PreToolUse",
+            "session_id": SESSION_ID,
+            "tool_name": "Bash",
+            "tool_input": {"command": "python3 scripts/pr-merge.py 12"},
+            "cwd": str(self.world.other),
+            "permission_mode": BYPASS,
+        }
+        listing = mock.patch.object(guard, "_list_pull_request_files", return_value=["README.md"])
+
+        InstallAndMergeTest.add_merge_scripts(self)
+        self.make_program(self.world.programs / "git", fake_git.encode(ENCODING))
+        with mock.patch.object(guard, "_GIT_TIMEOUT_SECONDS", 0.5), listing:
+            self.assertEqual(self.bash("python3 scripts/pr-merge.py --help", self.world.other), PASS)
+            judgment = guard.judge(hook_input)
+
+        self.assertNotEqual(judgment.output[OUTPUT_KEY][DECISION_KEY], PASS)
+        self.assertTrue(judgment.record["errors"])
+
+    def test_a_script_is_read_when_git_does_not_answer_for_it(self) -> None:
+        script = self.world.other / "run.sh"
+        silence = mock.patch.object(guard, "_run_git", side_effect=guard._GitUnansweredError("no answer"))
+
+        script.write_text("echo hi\n", encoding=ENCODING)
+        guard._read_uncommitted_text.cache_clear()
+        with silence:
+            self.assertEqual(guard._read_uncommitted_text(str(script)), "echo hi\n")
+
+    def test_a_pull_that_names_its_rebase_asks_git_nothing(self) -> None:
+        configured = mock.patch.object(guard, "_read_configured_pull_rebase", side_effect=AssertionError("asked Git"))
+
+        with configured:
+            self.assertEqual(
+                guard._read_pull_rebase(["--rebase=merges"], mock.sentinel.git, mock.sentinel.call), "merges"
+            )
+            self.assertEqual(guard._read_pull_rebase(["--no-rebase"], mock.sentinel.git, mock.sentinel.call), "false")
+        with configured, self.assertRaises(AssertionError):
+            guard._read_pull_rebase([], mock.sentinel.git, mock.sentinel.call)
+
+
 class AskedPathTest(GuardTestCase):
     def test_the_folder_the_install_link_runs_is_asked_about(self) -> None:
         """With core.hooksPath gone, Git runs .githooks/pre-commit only through the install's link in the shared hooks
@@ -779,6 +854,31 @@ class AskedPathTest(GuardTestCase):
         hooks.chmod(0)
         self.addCleanup(hooks.chmod, 0o755)
         self.check_tools([(*call, ASK) for call in write[:1]])
+
+    def test_a_git_that_does_not_answer_in_time_leaves_the_hooks_folder_unknown(self) -> None:
+        """A Git that does not answer in five seconds read as "not the hooks folder" let the write pass (follow-up of
+        2026-12-26); now the check fails, so the write is asked about, and the judgment asks Git each question once
+        however many paths and checks need it (2026-12-29)."""
+        calls = self.world.root / "hooks-questions"
+        real_git = shutil.which("git")
+        fake_git = f'#!/bin/sh\ncase " $* " in *" --git-path "*) echo asked >> "{calls}"; exec sleep 5 ;; esac\nexec "{real_git}" "$@"\n'
+        hook_input = {
+            "hook_event_name": "PreToolUse",
+            "session_id": SESSION_ID,
+            "tool_name": "Bash",
+            "tool_input": {"command": "echo x > src/a.py; echo y > src/b.py"},
+            "cwd": str(self.world.other),
+            "permission_mode": BYPASS,
+        }
+
+        (self.world.other / "src").mkdir()
+        self.make_program(self.world.programs / "git", fake_git.encode(ENCODING))
+        with mock.patch.object(guard, "_GIT_TIMEOUT_SECONDS", 0.5):
+            judgment = guard.judge(hook_input)
+
+        self.assertEqual(judgment.output[OUTPUT_KEY][DECISION_KEY], ASK)
+        self.assertTrue(judgment.record["errors"])
+        self.assertEqual(calls.read_text(encoding=ENCODING).split(), ["asked"])
 
     def test_settings_outside_the_installed_folder_are_asked_about(self) -> None:
         other = self.world.other
