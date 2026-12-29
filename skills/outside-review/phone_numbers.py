@@ -149,19 +149,22 @@ _PATTERNS = (
 # A run of digits standing alone, or a representative number, inside a path names a folder or a file, as the
 # second-brain notes' temporary folders did on 2026-12-29 ("/private/tmp/claude-502/s/<digits>"). Since a miss sends a
 # number to another vendor, a path is read only where its shape leaves no list of numbers or labels: a root ("/",
-# "//", "C:\\") and a folder named with a letter before the digits, or "~/", "./", "../" alone; two folders before
-# them, one of them named as files are ("claude-502", "my_notes", "plan.md"), not as words or labels ("T/F", "AM/PM");
-# two folders after them, or a file with a lower-case extension. A slash with nothing named before it ("/<number>",
-# "<number> / <number>"), a name of digits, dashes, or dots ("<number>/<number>", "2026-12-29/01"), and a phone word
-# or field name on either side ("tel/fax/<number>", "<number>/tel.no", "tel://kr/<number>") leave the number masked.
-# A backslash separates folders only after a drive letter, since JSON text writes escapes with it ("\\uac8c/").
+# "//", "file:///", "C:\\") and a folder named with a letter before the digits, or "~/", "./", "../" alone; two
+# folders before them, one of them named as files are ("claude-502", "my_notes", "plan.md"), not as words or labels
+# ("T/F", "AM/PM"); two folders after them, or a file with a lower-case extension. A slash with nothing named before
+# it ("/<number>", "<number> / <number>"), a name of digits, dashes, or dots ("<number>/<number>", "2026-12-29/01"),
+# and a phone word or field name on either side ("tel/fax/<number>", "<number>/tel.no", "sms://kr/<number>") leave
+# the number masked. A backslash separates folders only after a drive letter, since JSON text writes escapes with it
+# ("\\uac8c/").
 _PATH_CONTEXT = 160
 _PATH_CHARACTER = r"[A-Za-z0-9_.~-]"
 _PATH_SEGMENT = rf"{_PATH_CHARACTER}{{1,128}}"
 _PATH_START = r"""(?:\A|(?<=[\s"'`(\[<=:,]))"""
+# A file link writes three slashes after its scheme ("file:///Users/…"), as the notes write every link.
+_FILE_ROOT = "(?i:file):///"
 _PATH_BEFORE_PATTERN = re.compile(
     rf"{_PATH_START}(?:"
-    rf"(?P<rooted>(?:[A-Za-z]:)?/{{1,2}}(?:{_PATH_SEGMENT}/)+|[A-Za-z]:\\(?:{_PATH_SEGMENT}\\)+)"
+    rf"(?P<rooted>(?:{_FILE_ROOT}|(?:[A-Za-z]:)?/{{1,2}})(?:{_PATH_SEGMENT}/)+|[A-Za-z]:\\(?:{_PATH_SEGMENT}\\)+)"
     rf"|(?P<home>(?:~|\.{{1,2}})/(?:{_PATH_SEGMENT}/)*)"
     rf"|(?P<relative>(?:{_PATH_SEGMENT}/){{2,}})"
     rf")\Z"
@@ -176,7 +179,8 @@ _PATH_SEPARATORS = re.compile(r"[/\\]+")
 _PATH_LETTER = re.compile(r"[A-Za-z]")
 _PATH_FILE_NAME = re.compile(rf"[A-Za-z][A-Za-z0-9]*[-_]|[-_][A-Za-z]|{_PATH_EXTENSION}\Z")
 _PATH_WORD_SPLIT = re.compile(r"[._~-]+")
-_PATH_PHONE_WORDS = frozenset(f"{_FIELD_NAMES}|{_LOOSE_FIELD_NAMES}|phones|faxes|sms|ars|call|cs|h|p".split("|"))
+_EXTRA_PHONE_WORDS = "faxes|sms|ars|call|callto|cs"
+_PATH_PHONE_WORDS = frozenset(f"{_FIELD_NAMES}|{_LOOSE_FIELD_NAMES}|phones|{_EXTRA_PHONE_WORDS}|h|p".split("|"))
 _PATH_FIELD_BEFORE = re.compile(
     rf"{_NAME_BEFORE}(?:{_FIELD_NAMES}|{_LOOSE_FIELD_NAMES}){_NAME_NUMBER}{_CLOSE_QUOTE}"
     rf"(?:{_PAIR_SEPARATOR}{_OPEN_QUOTE}|[ \t]*[:=])\Z",
@@ -220,11 +224,18 @@ _PHONE_WORDS_AFTER = re.compile(
 # path a number's value.
 _PATH_WORD_CONTEXT = 24
 _PATH_WORDS_BEFORE = re.compile(
-    rf"{_PHONE_WORDS.pattern}|{_FIELD_NAMES}|(?<![A-Za-z])(?:{_LOOSE_FIELD_NAMES}|call)(?![A-Za-z])",
+    rf"{_PHONE_WORDS.pattern}|{_FIELD_NAMES}"
+    rf"|(?<![A-Za-z])(?:{_LOOSE_FIELD_NAMES}|{_EXTRA_PHONE_WORDS})(?![A-Za-z])",
     re.IGNORECASE,
 )
 # An en or em dash is the typesetting mark for a range of numbers, not a separator printed in phone numbers.
 _RANGE_DASHES = "\u2013\u2014"
+# A link to lines of a file ends in an anchor of its first and last line ("…/no-phone-archives.md#L1655-L1993"), so
+# a pair after it on its line repeating that anchor is that range, whatever words the link before the anchor holds.
+_LINE_ANCHOR_PATTERN = re.compile(
+    r"(?<=[A-Za-z0-9_.~/-])#L0*(?P<first>\d{1,6})-L?0*(?P<second>\d{1,6})(?![A-Za-z0-9_.-])"
+)
+_ANCHOR_CONTEXT = 160
 _RANGE_CONTEXT = 36
 _MASK_PHONE_WORD_OFFSET = PHONE_MASK.index("phone")
 _PHONE_WORD_CONTEXT = 48
@@ -751,20 +762,34 @@ def _is_range(found: re.Match[str], text: str) -> bool:
     """A pair next to words of lines, pages, units, or years, a rising pair joined by an en or em dash, or a close
     rising pair, with no phone word near it on its own line ("support phone number given on the page: 1588-…" is a number); a line written into JSON text ends
     with an escape, so the line before or after never counts. A mark left by an earlier masking names no phone, so
-    masking a text again masks nothing more."""
+    masking a text again masks nothing more. A rising pair repeating a line link's anchor before it on its line is
+    that range, and only phone words after the anchor count, as a file named for phones holds one."""
     first, second = int(found.group(_FIRST_GROUP)), int(found.group(_SECOND_GROUP))
     start, end = found.span(_NUMBER_GROUP)
     before = _cut_line_start(text[max(0, start - _RANGE_CONTEXT) : start])
     after = _cut_line_end(text[end : end + _RANGE_CONTEXT])
     line_before = _cut_line_start(text[max(0, start - _PHONE_WORD_CONTEXT) : start])
+    anchor_end = _find_line_anchor_end(text, start, first, second)
+    phone_word_start = max(start - len(line_before), anchor_end)
     has_range_words = _RANGE_WORDS_BEFORE.search(before) is not None or _RANGE_WORDS_AFTER.match(after) is not None
-    has_phone_words = (
-        _has_phone_word(text, start - len(line_before), start) or _PHONE_WORDS_AFTER.match(after) is not None
-    )
+    has_phone_words = _has_phone_word(text, phone_word_start, start) or _PHONE_WORDS_AFTER.match(after) is not None
     is_typeset = text[found.end(_FIRST_GROUP)] in _RANGE_DASHES
     is_close = first < second < first + _CLOSE_RANGE_LIMIT
+    is_rising = first <= second
 
-    return not has_phone_words and (((has_range_words or is_typeset) and first <= second) or is_close)
+    return not has_phone_words and is_rising and (has_range_words or is_typeset or is_close or anchor_end >= 0)
+
+
+def _find_line_anchor_end(text: str, start: int, first: int, second: int) -> int:
+    """Where the last anchor of this pair's lines ends on the line before it, or -1 with none."""
+    window_start = start - len(_cut_line_start(text[max(0, start - _ANCHOR_CONTEXT) : start]))
+    ends = [
+        anchor.end()
+        for anchor in _LINE_ANCHOR_PATTERN.finditer(text, window_start, start)
+        if (int(anchor.group(_FIRST_GROUP)), int(anchor.group(_SECOND_GROUP))) == (first, second)
+    ]
+
+    return ends[-1] if ends else -1
 
 
 def _has_phone_word(text: str, start: int, end: int) -> bool:
