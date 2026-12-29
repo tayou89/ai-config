@@ -300,6 +300,70 @@ MOTION_FILE_CASES = (
         {"file_path": "/a/a.css", "content": "/* transition: opacity 200ms */\n.a { color: red; }"},
         SCREEN_MOTION_SKILLS,
     ),
+    ("Write", {"file_path": "/a/a.md", "content": "전환(0.3초)은 처음 들어갈 때만 한다."}, MOTION_SKILLS),
+    ("Write", {"file_path": "/a/a.md", "content": "전환은 짧게, 0.2초로 줄인다."}, MOTION_SKILLS),
+    ("Write", {"file_path": "/a/a.md", "content": "등장, 퇴장 0.3초로 맞춘다."}, MOTION_SKILLS),
+    ("Write", {"file_path": "/a/a.md", "content": "+ transition-property:transform,opacity;--dur:.8s"}, MOTION_SKILLS),
+    ("Write", {"file_path": "/a/a.md", "content": "애니메이션은 부드럽게 하고, 끝까지 0.3초로 한다."}, MOTION_SKILLS),
+    ("Write", {"file_path": "/a/a.md", "content": "응답 후 0.3초 페이드로 나타난다."}, MOTION_SKILLS),
+    ("Write", {"file_path": "/a/a.md", "content": "The fade-in runs, then waits; total 400 ms."}, MOTION_SKILLS),
+    ("Write", {"file_path": "/a/a.md", "content": "Note: ✓ marks stay. The card fade-in lasts 200ms."}, MOTION_SKILLS),
+    ("Write", {"file_path": "/a/board.json", "content": '{"texts": ["0.15초 겹침 전환으로 바꾼다"]}'}, MOTION_SKILLS),
+    (
+        "Write",
+        {"file_path": "/a/a.md", "content": "화면 전환은 아래에서 위로 밀어 올리고, 0.35초 동안 한다."},
+        MOTION_SKILLS,
+    ),
+    (
+        "Write",
+        {"file_path": "/a/a.md", "content": "카드 등장은 아래에서 위로 올라오고, 길이는 0.3초로 한다."},
+        MOTION_SKILLS,
+    ),
+    ("Write", {"file_path": "/a/a.md", "content": "Slide the drawer in from the right, over 300ms."}, MOTION_SKILLS),
+    ("Write", {"file_path": "/a/a.md", "content": "Run the animation frame by frame over 300ms."}, MOTION_SKILLS),
+    (
+        "Write",
+        {"file_path": "/a/a.md", "content": "slide-in 은 아래에서 위로, 이동 거리는 크게 잡고 0.3초"},
+        MOTION_SKILLS,
+    ),
+    ("Write", {"file_path": "/a/a.md", "content": "카드가 0.3초 만에 사라지게 한다."}, MOTION_SKILLS),
+    ("Write", {"file_path": "/a/a.md", "content": "ok 200ms fade it is"}, MOTION_SKILLS),
+    ("Write", {"file_path": "/a/tokens.toml", "content": '# motion\r\n[motion]\r\nfast = "0.3s"\r\n'}, MOTION_SKILLS),
+    (
+        "Write",
+        {"file_path": "/a/a.md", "content": "The page transition should feel snappy, about 200ms."},
+        MOTION_SKILLS,
+    ),
+    ("Write", {"file_path": "/a/a.md", "content": "✓ card fade-in now 200ms"}, MOTION_SKILLS),
+    ("Write", {"file_path": "/a/a.md", "content": "✓ 바꾼 값:\n카드 페이드 0.2초"}, MOTION_SKILLS),
+    ("Write", {"file_path": "/a/a.md", "content": "전환 애니메이션 소요 시간은 0.3초로 한다."}, MOTION_SKILLS),
+    ("Write", {"file_path": "/a/a.md", "content": "페이드 평균 0.3초로 맞춘다."}, MOTION_SKILLS),
+    ("Write", {"file_path": "/a/tokens.yaml", "content": "motion:\n# fast ones\n  fast: 150ms\n"}, MOTION_SKILLS),
+    ("Write", {"file_path": "/a/tokens.yaml", "content": "# motion tokens\nspeed:\n  fast: 150ms\n"}, MOTION_SKILLS),
+    (
+        "Write",
+        {"file_path": "/a/tokens.json", "content": '{"motion": {"curves": [\n [0.2, 0, 0, 1]\n ], "fast": "150ms"}}'},
+        MOTION_SKILLS,
+    ),
+    ("Write", {"file_path": "/a/tokens.json", "content": '{\n"motion": {\n"fast": "150ms"\n}\n}'}, MOTION_SKILLS),
+    (
+        "Write",
+        {"file_path": "/a/tokens.json", "content": '{\n  "motion":\n  {\n    "fast": "150ms"\n  }\n}'},
+        MOTION_SKILLS,
+    ),
+    (
+        "Write",
+        {"file_path": "/a/tokens.json", "content": '{\n  "label": "x",\n  "motionFast": "150ms"\n}'},
+        MOTION_SKILLS,
+    ),
+    (
+        "Write",
+        {
+            "file_path": "/a/tokens.json",
+            "content": '{\n  "motion": {\n    "notes": "applies to menus",\n    "fast": "150ms"\n  }\n}',
+        },
+        MOTION_SKILLS,
+    ),
 )
 PASSING_MOTION_FILE_CASES = (
     (
@@ -374,6 +438,76 @@ PASSING_MOTION_FILE_CASES = (
     ("Write", {"file_path": "/a/a.py", "content": 'delay = "transition 5s"'}, PYTHON_SKILLS),
     ("Write", {"file_path": "/a/a.ts", "content": "const transition: StateTransition = next;"}, TYPESCRIPT_SKILLS),
     ("Write", {"file_path": "/a/a.ts", "content": "const timeout = { duration: 500 };"}, TYPESCRIPT_SKILLS),
+    (
+        "Write",
+        {
+            "file_path": "/a/INDEX.md",
+            "content": '| 움직임 길이 감지가 응답 시간("0.02~0.03초", 서버 지연)을 애니메이션 길이로 읽음 |',
+        },
+        None,
+    ),
+    ("Write", {"file_path": "/a/a.md", "content": "애니메이션이 끝나기를 기다리는 시간 제한은 5초입니다."}, None),
+    ("Write", {"file_path": "/a/a.md", "content": "The fade test timed out after 30s."}, None),
+    ("Write", {"file_path": "/a/a.md", "content": "Transition latency: 30 ms at p95."}, None),
+    ("Write", {"file_path": "/a/a.md", "content": "페이지 전환 측정 평균 412ms, p95 640ms."}, None),
+    ("Write", {"file_path": "/a/a.md", "content": "애니메이션 시험에 소요된 시간은 3.2초."}, None),
+    ("Write", {"file_path": "/a/a.md", "content": "Transition latency dropped to 30ms."}, None),
+    ("Write", {"file_path": "/a/a.md", "content": "페이드 시험은 3.2초 걸렸다."}, None),
+    ("Write", {"file_path": "/a/a.md", "content": "The animation tests ran in 12.3s."}, None),
+    ("Write", {"file_path": "/a/a.md", "content": "Reduced motion check: LCP 1.2s"}, None),
+    ("Write", {"file_path": "/a/a.md", "content": "등장인물 소개에 5초를 쓴다."}, None),
+    ("Write", {"file_path": "/a/a.md", "content": "페이드 시험은 3.2초 만에 통과했다."}, None),
+    (
+        "Write",
+        {"file_path": "/a/run.json", "content": '{"label": "reduced motion run",\n "speed": {\n  "p50": "412ms"}}'},
+        None,
+    ),
+    ("Write", {"file_path": "/a/run.json", "content": '{"label": "reduced motion run", "result": "412ms"}'}, None),
+    ("Write", {"file_path": "/a/a.md", "content": "Wait 2 animation frames and 150 ms before the capture."}, None),
+    (
+        "Write",
+        {
+            "file_path": "/a/a.md",
+            "content": "판단 도구의 시간을 시험이 움직이는 시계(JudgeClock, 1000초에서 시작)로 바꿔 끼웁니다.",
+        },
+        None,
+    ),
+    (
+        "Write",
+        {
+            "file_path": "/a/a.md",
+            "content": "점검의 예외 네 건이 모두 사라지고 새 문제는 0건, 4배 느린 처리에서도 50ms 넘는 끊김 0건입니다.",
+        },
+        None,
+    ),
+    (
+        "Write",
+        {
+            "file_path": "/a/check-e2e.txt",
+            "content": (
+                "  ✓  12 [chromium] › fade.spec.ts:3:1 › 카드가 페이드로 나타난다 (456ms)\n"
+                "  ✘  13 [chromium] › menu.spec.ts:9:1 › menu slides in (5.2s)\n"
+                "ok 3 - transition ends (12ms)\n"
+            ),
+        },
+        None,
+    ),
+    (
+        "Write",
+        {
+            "file_path": "/a/results.json",
+            "content": '{\n  "label": "reduced motion run",\n  "results": {\n    "firstPaint": "412ms"\n  }\n}',
+        },
+        None,
+    ),
+    (
+        "Write",
+        {
+            "file_path": "/a/notes.json",
+            "content": '[\n  "움직임 줄이기 설정으로 잼",\n  "  - 합치기 도구 시험: 161.7·163.6초 → 121.7·120.2초"\n]',
+        },
+        None,
+    ),
 )
 MOTION_MESSAGE_CASES = (
     (
@@ -389,6 +523,13 @@ MOTION_MESSAGE_CASES = (
 )
 PASSING_MESSAGE_CASES = (
     ("SendMessage", {"to": "x", "message": "PR을 합치고 5초 뒤 다시 확인합니다."}),
+    (
+        "SendMessage",
+        {
+            "to": "x",
+            "message": "호스팅 첫 결론: GitHub Pages 권함 — 12-20 Pro 전환으로 비공개 저장소 그대로 가능, 새 계정 없음, 이 Mac에서 서울 거점 0.02~0.03초.",
+        },
+    ),
     ("SendMessage", {"to": "x", "message": {"type": "shutdown_request"}}),
     ("Agent", {"description": "d", "prompt": "Find the files that read the config."}),
     ("mcp__ccd_session__start_session", {"title": "t", "prompt": "Fix the parser."}),
