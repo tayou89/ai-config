@@ -1781,6 +1781,7 @@ _SAFETY_SCRIPTS = frozenset(
         "workflow_rerun",
         "worktree-cleanup",
         "worktree-guard-hook",
+        "worktree_links",
     }
 )
 _FAILURE_REASON = "안전장치가 이 호출을 판단하지 못해 막았습니다: {error}"

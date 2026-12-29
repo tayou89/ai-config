@@ -829,6 +829,122 @@ class DirectCleanupTest(unittest.TestCase):
         self.world.git(self.world.original, "merge", "-q", "--ff-only", branch)
 
 
+class NotesLinkCleanupTest(unittest.TestCase):
+    """Once the work is integrated, links in notes into the worktree are pointed at the original checkout right before
+    the removal, and review records keep what they recorded (2026-12-30)."""
+
+    def setUp(self) -> None:
+        self.cleanup_world = CleanupWorld(DIRECT_POLICY)
+        self.world = self.cleanup_world.world
+        self.addCleanup(self.world.close)
+        self.worktree, _ = self.cleanup_world.make_task(0, "task-a")
+        self.notes = self.world.home / "Documents" / "session-notes" / "project"
+        self.old = f"file://{self.worktree.resolve()}/task-a.txt"
+        self.new = f"file://{self.world.original.resolve()}/task-a.txt"
+        self.text = f"See [the change]({self.old}) line 1.\n"
+        self.report = self._write_note("report.md")
+        self.answer = self._write_note("reviews/review-topic.md")
+        self._write_note("reviews/review-brief-topic.md")
+
+    def test_integrated_work_points_notes_links_at_the_original_and_leaves_review_records(self) -> None:
+        self.world.git(self.world.original, "merge", "-q", "--ff-only", "task-a")
+        result = self.cleanup_world.cleanup(self.worktree)
+
+        self.assertEqual(result.returncode, EXIT_DONE, result.stderr)
+        self.assertFalse(self.worktree.exists())
+        self.assertEqual(self.report.read_text(encoding=ENCODING), self.text.replace(self.old, self.new))
+        self.assertEqual(self.answer.read_text(encoding=ENCODING), self.text)
+        self.assertIn("Pointed 1 notes link(s) in 1 file(s)", result.stdout)
+
+    def test_a_file_the_base_holds_counts_even_when_the_checkout_lacks_it_on_disk(self) -> None:
+        self.world.git(self.world.original, "merge", "-q", "--ff-only", "task-a")
+        (self.world.original / "task-a.txt").unlink()
+        self.world.git(self.world.original, "update-index", "--assume-unchanged", "task-a.txt")
+        result = self.cleanup_world.cleanup(self.worktree)
+
+        self.assertEqual(result.returncode, EXIT_DONE, result.stderr)
+        self.assertEqual(self.report.read_text(encoding=ENCODING), self.text.replace(self.old, self.new))
+
+    def test_a_link_to_a_file_the_base_lacks_is_left_and_listed(self) -> None:
+        missing = self._write_note("missing.md", f"[gone](file://{self.worktree.resolve()}/never-committed.txt)\n")
+        before = missing.read_text(encoding=ENCODING)
+        self.world.git(self.world.original, "merge", "-q", "--ff-only", "task-a")
+        result = self.cleanup_world.cleanup(self.worktree)
+
+        self.assertEqual(result.returncode, EXIT_DONE, result.stderr)
+        self.assertEqual(missing.read_text(encoding=ENCODING), before)
+        self.assertIn(
+            "Left 1 link(s) that name the worktree folder itself or a file the original checkout lacks", result.stdout
+        )
+
+    def test_the_check_says_what_it_would_point_and_changes_nothing(self) -> None:
+        self.world.git(self.world.original, "merge", "-q", "--ff-only", "task-a")
+        result = self.cleanup_world.cleanup(self.worktree, CHECK_OPTION)
+
+        self.assertEqual(result.returncode, EXIT_DONE, result.stderr)
+        self.assertTrue(self.worktree.exists())
+        self.assertEqual(self.report.read_text(encoding=ENCODING), self.text)
+        self.assertIn("Would point 1 notes link(s)", result.stdout)
+
+    def test_a_file_on_disk_that_leads_back_into_the_worktree_is_not_held(self) -> None:
+        self.world.git(self.world.original, "merge", "-q", "--ff-only", "task-a")
+        exclude = self.world.original / ".git" / "info" / "exclude"
+
+        with exclude.open("a", encoding=ENCODING) as opened:
+            opened.write("linked\n")
+        (self.world.original / "linked").symlink_to(self.worktree)
+        text = f"[scratch](file://{self.worktree.resolve()}/linked/.git)\n"
+        note = self._write_note("scratch-link.md", text)
+        result = self.cleanup_world.cleanup(self.worktree)
+
+        self.assertEqual(result.returncode, EXIT_DONE, result.stderr)
+        self.assertEqual(note.read_text(encoding=ENCODING), text)
+
+    def test_the_check_counts_a_plan_it_is_about_to_copy_as_held(self) -> None:
+        self.world.git(self.world.original, "merge", "-q", "--ff-only", "task-a")
+        exclude = self.world.original / ".git" / "info" / "exclude"
+        plan = "claude-plans/plan-task.md"
+
+        with exclude.open("a", encoding=ENCODING) as opened:
+            opened.write("claude-plans/\n")
+        self.world.write(self.worktree, plan, "# Plan\n")
+        note = self._write_note("plan-link.md", f"[plan](file://{self.worktree.resolve()}/{plan})\n")
+        check = self.cleanup_world.cleanup(self.worktree, CHECK_OPTION)
+        result = self.cleanup_world.cleanup(self.worktree)
+
+        self.assertEqual(check.returncode, EXIT_DONE, check.stderr)
+        self.assertIn("Would point 2 notes link(s)", check.stdout)
+        self.assertNotIn("Left", check.stdout)
+        self.assertEqual(result.returncode, EXIT_DONE, result.stderr)
+        self.assertEqual(note.read_text(encoding=ENCODING), f"[plan](file://{self.world.original.resolve()}/{plan})\n")
+
+    def test_an_abandoned_task_leaves_the_links_and_counts_them(self) -> None:
+        result = self.cleanup_world.cleanup(self.worktree, ABANDONED_OPTION)
+
+        self.assertEqual(result.returncode, EXIT_DONE, result.stderr)
+        self.assertEqual(self.report.read_text(encoding=ENCODING), self.text)
+        self.assertIn("1 notes link(s) into this abandoned worktree open nothing once it goes", result.stdout)
+        self.assertNotIn("worktree_links.py", result.stdout)
+
+    def test_a_failed_notes_change_only_warns_and_the_worktree_still_goes(self) -> None:
+        self.world.git(self.world.original, "merge", "-q", "--ff-only", "task-a")
+        self.report.parent.chmod(0o500)
+        self.addCleanup(self.report.parent.chmod, 0o755)
+        result = self.cleanup_world.cleanup(self.worktree)
+
+        self.assertEqual(result.returncode, EXIT_DONE, result.stderr)
+        self.assertFalse(self.worktree.exists())
+        self.assertEqual(self.report.read_text(encoding=ENCODING), self.text)
+        self.assertIn("Could not read or change", result.stdout)
+
+    def _write_note(self, name: str, text: str | None = None) -> Path:
+        path = self.notes / name
+
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(self.text if text is None else text, encoding=ENCODING)
+        return path
+
+
 class DetachedCleanupTest(unittest.TestCase):
     """A worktree with no branch checked out goes only when every commit it holds or held is already in the base, Git
     runs no operation there, and no session that may still run owns it (master's decision, 2026-12-27)."""
@@ -864,6 +980,21 @@ class DetachedCleanupTest(unittest.TestCase):
 
         self.assertEqual(result.returncode, EXIT_DONE, result.stderr)
         self.assertEqual((self.world.original / PLAN_FILE).read_text(encoding=ENCODING), PLAN_TEXT)
+
+    def test_notes_links_into_the_folder_point_at_the_original_before_it_goes(self) -> None:
+        worktree = self._add_detached_worktree("with-links")
+        tracked = self.world.git(worktree, "ls-files").splitlines()[0]
+        notes = self.world.home / "Documents" / "session-notes" / "project"
+        report = notes / "report.md"
+
+        notes.mkdir(parents=True)
+        report.write_text(f"[file](file://{worktree.resolve()}/{tracked})\n", encoding=ENCODING)
+        result = self.cleanup_world.cleanup(worktree)
+
+        self.assertEqual(result.returncode, EXIT_DONE, result.stderr)
+        self.assertEqual(
+            report.read_text(encoding=ENCODING), f"[file](file://{self.world.original.resolve()}/{tracked})\n"
+        )
 
     def test_a_commit_of_its_own_keeps_the_folder(self) -> None:
         worktree = self._add_detached_worktree("own-commit")
