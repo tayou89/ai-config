@@ -2709,10 +2709,12 @@ def _find_asked_path(
     folder or start only the run decides is asked when what can be read of its end may land in one (frozen replay and
     review of the code, 2026-11-30). A folder surely written that holds one of them, as `mv ~/.local` moves
     `~/.local/bin`, is asked too (review of the code, 2026-12-17). Homebrew's folders count only for paths surely
-    written, since every project names its programs there as arguments (review of the plan, 2026-12-28)."""
+    written, since every project names its programs there as arguments (review of the plan, 2026-12-28), and are
+    resolved only when something is written (2026-12-29)."""
     config_directory = _resolve(str(_read_config_directory()))
     roots = _list_asked_roots()
-    written_roots = [*roots, *_list_program_roots()]
+    hidden_writes = [word for call in calls for word in _list_hidden_writes(call)]
+    written_roots = [*roots, *(_list_program_roots() if written_targets or hidden_writes else ())]
     placed = [target for target in [*written_targets, *possible_targets] if not is_unplaced_path(target)]
     named = [
         target
@@ -2727,7 +2729,6 @@ def _find_asked_path(
     hooks = [
         target for target in written_targets if target not in named and target in placed and _is_in_hooks_folder(target)
     ]
-    hidden_writes = [word for call in calls for word in _list_hidden_writes(call)]
     hidden_operands = [word for call in calls for word in _list_hidden_operands(call)]
     unplaced_written = _list_unplaced_paths(written_targets)
     ends = _list_path_ends(roots)
@@ -2798,11 +2799,19 @@ def _list_asked_roots() -> list[str]:
     return roots
 
 
-def _list_program_roots() -> list[str]:
+def _list_program_roots() -> tuple[str, ...]:
     """Homebrew's folders, asked about only where the guard sees a write, since every project names their programs as
     arguments to programs the guard cannot tell read or write, as `uv --python /opt/homebrew/bin/python3` (review of the
     plan, 2026-12-28)."""
-    return [_resolve(folder) for folder in _list_program_folders()]
+    return _resolve_folders(tuple(map(os.path.expanduser, _list_program_folders())))
+
+
+@functools.cache
+def _resolve_folders(folders: tuple[str, ...]) -> tuple[str, ...]:
+    """The folders resolved, kept for the rest of the judgment for the same folders: on a Mac, resolving
+    `/home/linuxbrew/.linuxbrew` asks the automounter that serves /home and took 18 ms each time, and a judgment read
+    Homebrew's folders two or three times (2026-12-29)."""
+    return tuple(map(_resolve, folders))
 
 
 def _list_program_folders() -> list[str]:
@@ -4356,7 +4365,7 @@ def _make_record(
         results = {name: _read_check_result(check) for name, check in named_checks}
         place_roots = _PlaceRoots(
             installed=_list_protected_roots(),
-            asked=[*_list_asked_roots(), *_list_program_roots()],
+            asked=[*_list_asked_roots(), *(_list_program_roots() if targets.written or targets.possible else ())],
             scratch=_list_exempt_roots(str(hook_input.get(_SESSION_KEY, ""))),
             home=[_resolve(_HOME_PREFIX)],
         )
@@ -5531,7 +5540,7 @@ def _contains_any(path: str, roots: Sequence[str]) -> bool:
 
 # Kept here, after the functions it names, since each must be defined before it is listed; holding the functions
 # themselves lets a judgment clear their caches even while a test has replaced a module name with a plain function
-_JUDGMENT_CACHES = (_read_uncommitted_text, _ask_git, _run_orca)
+_JUDGMENT_CACHES = (_read_uncommitted_text, _ask_git, _run_orca, _resolve_folders)
 
 if __name__ == "__main__":
     sys.exit(main())

@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import ast
+import atexit
 import contextlib
 import functools
 import io
@@ -16,7 +17,7 @@ import subprocess
 import sys
 import tempfile
 import unittest
-from collections.abc import Callable, Sequence
+from collections.abc import Callable, Iterator, Sequence
 from pathlib import Path
 from typing import Any
 from unittest import mock
@@ -136,6 +137,95 @@ def list_loaded_modules(source: str) -> list[str]:
     return plain + named + run
 
 
+GIT_SETTINGS = "[user]\n\tname = Test\n\temail = test@example.invalid\n[init]\n\tdefaultBranch = main\n[maintenance]\n\tauto = false\n"
+SHARED_FILES = {
+    "scripts/install.py": "print('install')\n",
+    "scripts/auto-install.py": "print('auto-install')\n",
+    "scripts/hook_failure.py": "",
+    "shared-rules/a.md": "a\n",
+}
+OTHER_FILES = {"README.md": "x\n"}
+SHARED_NAME = "shared"
+OTHER_NAME = "other"
+GIT_SETTINGS_FILE = "gitconfig"
+GIT_SETTINGS_VARIABLE = "GIT_CONFIG_GLOBAL"
+GIT_NO_SYSTEM_VARIABLE = "GIT_CONFIG_NOSYSTEM"
+GIT_PROGRAM = "git"
+TIMEOUT_KEYWORD = "timeout"
+# The checks of a judgment that read Homebrew's folders: written paths, inline code that writes, and the log line
+WRITING_CHECKS = 3
+REMOTE_SUFFIX = ".git"
+
+
+class RepositoryTemplates:
+    """The two repositories every GuardWorld starts with, built once in each test process and copied into each world,
+    since building them took 14 Git runs, a fifth of a second of every test's set-up and 34 seconds of this file's
+    run on this Mac (2026-12-29). Each copy is a whole repository and its remote, with the remote's address changed to
+    the copy's own."""
+
+    _folder: tempfile.TemporaryDirectory[str] | None = None
+
+    @classmethod
+    def copy_repository(cls, root: Path, name: str) -> Path:
+        template = cls._build()
+        remote = make_remote_path(root, name)
+        checkout = root / name
+        settings = checkout / ".git" / "config"
+
+        shutil.copytree(make_remote_path(template, name), remote, symlinks=True)
+        shutil.copytree(template / name, checkout, symlinks=True)
+        text = settings.read_text(encoding=ENCODING).replace(str(make_remote_path(template, name)), str(remote))
+
+        if str(remote) in text and str(template) not in text:
+            settings.write_text(text, encoding=ENCODING)
+        else:
+            raise AssertionError(f"the copy of {name} still names the template's folders")
+        return checkout
+
+    @classmethod
+    def _build(cls) -> Path:
+        """Builds the templates on first use; the folder goes when the test process ends."""
+        if cls._folder is None:
+            folder = tempfile.TemporaryDirectory()
+            root = Path(os.path.realpath(folder.name))
+            environment = {
+                "HOME": str(root),
+                GIT_SETTINGS_VARIABLE: str(root / GIT_SETTINGS_FILE),
+                GIT_NO_SYSTEM_VARIABLE: "1",
+                "PATH": os.environ.get("PATH", ""),
+            }
+
+            atexit.register(folder.cleanup)
+            cls._folder = folder
+            (root / GIT_SETTINGS_FILE).write_text(GIT_SETTINGS, encoding=ENCODING)
+            make_repository(root, environment, SHARED_NAME, SHARED_FILES)
+            make_repository(root, environment, OTHER_NAME, OTHER_FILES)
+        return Path(os.path.realpath(cls._folder.name))
+
+
+def make_remote_path(root: Path, name: str) -> Path:
+    return root / f"{name}{REMOTE_SUFFIX}"
+
+
+def make_repository(root: Path, environment: dict[str, str], name: str, files: dict[str, str]) -> None:
+    remote = make_remote_path(root, name)
+    checkout = root / name
+
+    def git(folder: Path, *arguments: str) -> None:
+        subprocess.run([GIT_PROGRAM, "-C", str(folder), *arguments], env=environment, capture_output=True, check=True)
+
+    git(root, "init", "-q", "--bare", "-b", "main", str(remote))
+    git(root, "init", "-q", "-b", "main", str(checkout))
+    for path, text in {**files, "f.txt": "f\n"}.items():
+        (checkout / path).parent.mkdir(parents=True, exist_ok=True)
+        (checkout / path).write_text(text, encoding=ENCODING)
+    git(checkout, "add", "-A")
+    git(checkout, "commit", "-q", "-m", "Start")
+    git(checkout, "remote", "add", "origin", str(remote))
+    git(checkout, "push", "-q", "-u", "origin", "main")
+    git(checkout, "remote", "set-head", "origin", "main")
+
+
 class GuardWorld:
     """A disposable home with installed settings, a temporary folder, a session scratch folder, and two Git
     repositories with remotes: one shaped like the shared configuration, one not; Git's background upkeep is off,
@@ -158,8 +248,8 @@ class GuardWorld:
             "HOME": str(self.home),
             "CLAUDE_CONFIG_DIR": str(self.config),
             "TMPDIR": str(self.temporary),
-            "GIT_CONFIG_GLOBAL": str(self.root / "gitconfig"),
-            "GIT_CONFIG_NOSYSTEM": "1",
+            GIT_SETTINGS_VARIABLE: str(self.root / GIT_SETTINGS_FILE),
+            GIT_NO_SYSTEM_VARIABLE: "1",
             "PATH": f"{self.programs}{os.pathsep}{os.environ.get('PATH', '')}",
         }
 
@@ -168,20 +258,9 @@ class GuardWorld:
         for name in INSTALLED_PROGRAMS:
             (self.programs / name).write_text("#!/bin/sh\nexit 0\n", encoding=ENCODING)
             (self.programs / name).chmod(PROGRAM_MODE)
-        (self.root / "gitconfig").write_text(
-            "[user]\n\tname = Test\n\temail = test@example.invalid\n[init]\n\tdefaultBranch = main\n[maintenance]\n\tauto = false\n",
-            encoding=ENCODING,
-        )
-        self.shared = self.make_repository(
-            "shared",
-            {
-                "scripts/install.py": "print('install')\n",
-                "scripts/auto-install.py": "print('auto-install')\n",
-                "scripts/hook_failure.py": "",
-                "shared-rules/a.md": "a\n",
-            },
-        )
-        self.other = self.make_repository("other", {"README.md": "x\n"})
+        (self.root / GIT_SETTINGS_FILE).write_text(GIT_SETTINGS, encoding=ENCODING)
+        self.shared = RepositoryTemplates.copy_repository(self.root, SHARED_NAME)
+        self.other = RepositoryTemplates.copy_repository(self.root, OTHER_NAME)
 
     def close(self) -> None:
         self._directory.cleanup()
@@ -198,20 +277,8 @@ class GuardWorld:
         return result.stdout.strip()
 
     def make_repository(self, name: str, files: dict[str, str]) -> Path:
-        remote = self.root / f"{name}.git"
-        checkout = self.root / name
-
-        self.git(self.root, "init", "-q", "--bare", "-b", "main", str(remote))
-        self.git(self.root, "init", "-q", "-b", "main", str(checkout))
-        for path, text in {**files, "f.txt": "f\n"}.items():
-            (checkout / path).parent.mkdir(parents=True, exist_ok=True)
-            (checkout / path).write_text(text, encoding=ENCODING)
-        self.git(checkout, "add", "-A")
-        self.git(checkout, "commit", "-q", "-m", "Start")
-        self.git(checkout, "remote", "add", "origin", str(remote))
-        self.git(checkout, "push", "-q", "-u", "origin", "main")
-        self.git(checkout, "remote", "set-head", "origin", "main")
-        return checkout
+        make_repository(self.root, self.environment, name, files)
+        return self.root / name
 
     def record_checkout(self, checkout: Path) -> None:
         record = self.config / install.CHECKOUT_RECORD
@@ -252,6 +319,33 @@ class GuardTestCase(unittest.TestCase):
         self.addCleanup(scratch.stop)
         orca.start()
         self.addCleanup(orca.stop)
+
+    @contextlib.contextmanager
+    def make_git_question_late(self, question: tuple[str, ...]) -> Iterator[list[list[str]]]:
+        """The guard's own Git runs that end with `question` end at once as a run past its time limit ends, and the list
+        of those runs: a Git that slept five seconds made the tests wait ten and gave the guard's other Git runs half a
+        second, which a loaded computer could pass (follow-up of 2026-12-07). Other Git runs, such as workflow_policy's
+        own top-folder question, get Git's real answer, so the test judges the guard's silence. Each such run must
+        carry the guard's limit, checked after the block, since the guard turns an error raised inside its checks
+        into a failed check (review of the code, 2026-12-29)."""
+        real_run = subprocess.run
+        asked: list[list[str]] = []
+        limits: list[object] = []
+
+        def run(arguments: Any, *positional: Any, **keywords: Any) -> Any:
+            words = list(arguments)
+            is_question = words[:1] == [GIT_PROGRAM] and tuple(words[-len(question) :]) == question
+
+            if is_question:
+                asked.append(words)
+                limits.append(keywords.get(TIMEOUT_KEYWORD))
+                raise subprocess.TimeoutExpired(arguments, keywords.get(TIMEOUT_KEYWORD) or 0)
+            else:
+                return real_run(arguments, *positional, **keywords)
+
+        with mock.patch.object(guard.subprocess, "run", side_effect=run):
+            yield asked
+        self.assertEqual(limits, [guard._GIT_TIMEOUT_SECONDS] * len(asked), "asked Git without the guard's limit")
 
     def make_program(self, path: Path, content: bytes) -> Path:
         path.parent.mkdir(parents=True, exist_ok=True)
@@ -740,6 +834,38 @@ class JudgmentCostTest(GuardTestCase):
         self.assertEqual(self.bash(f"bash {script.name}", folder), PASS)
         self.assertLessEqual(len(calls.read_text(encoding=ENCODING).splitlines()), MANY_WRITE_FOLDERS + 1)
 
+    def test_a_judgment_resolves_each_program_folder_once(self) -> None:
+        """On a Mac, resolving `/home/linuxbrew/.linuxbrew` asks the automounter that serves /home and took 18 ms each
+        time, and a judgment of code that writes read Homebrew's folders in three checks (2026-12-29); the next
+        judgment reads them again, so a changed `HOMEBREW_PREFIX` counts, and a line that writes nothing does not
+        read them."""
+        prefix = str(self.world.root / "brew")
+        writing = (
+            "echo x > out.txt; python3 -c \"from pathlib import Path; (Path('/opt/homebrew') / 'bin').write_text('x')\""
+        )
+        folders = [os.path.expanduser(folder) for folder in guard.HOMEBREW_FOLDERS]
+        environments = [{}, {}, {HOMEBREW_PREFIX_VARIABLE: prefix}]
+        counts = []
+
+        listing = mock.patch.object(guard, "_list_program_roots", wraps=guard._list_program_roots)
+        resolving = mock.patch.object(guard, "_resolve", wraps=guard._resolve)
+
+        with listing as listed, resolving as resolve:
+            for environment in environments:
+                resolve.reset_mock()
+                with mock.patch.dict(os.environ, environment):
+                    self.assertEqual(self.bash(writing, self.world.other), ASK)
+                resolved = [call.args[0] for call in resolve.call_args_list]
+                counts.append([resolved.count(folder) for folder in [*folders, prefix]])
+            resolve.reset_mock()
+            self.assertEqual(self.bash("ls"), PASS)
+            reading = [call.args[0] for call in resolve.call_args_list]
+        once = [1] * len(folders)
+
+        self.assertGreaterEqual(listed.call_count, WRITING_CHECKS * len(environments))
+        self.assertEqual(counts, [[*once, 0], [*once, 0], [*once, 1]])
+        self.assertEqual(set(reading) & set(folders), set())
+
 
 class GitTimeoutTest(GuardTestCase):
     """A Git that does not answer in time says nothing about the question asked (follow-up of 2026-12-26): each check
@@ -747,9 +873,6 @@ class GitTimeoutTest(GuardTestCase):
     (review of the code, 2026-12-29)."""
 
     def test_a_merge_git_does_not_place_in_time_is_not_passed(self) -> None:
-        calls = self.world.root / "top-questions"
-        real_git = shutil.which("git")
-        fake_git = f'#!/bin/sh\ncase " $* " in *" --show-toplevel "*) echo asked >> "{calls}"; exec sleep 5 ;; esac\nexec "{real_git}" "$@"\n'
         hook_input = {
             "hook_event_name": "PreToolUse",
             "session_id": SESSION_ID,
@@ -761,13 +884,13 @@ class GitTimeoutTest(GuardTestCase):
         listing = mock.patch.object(guard, "_list_pull_request_files", return_value=["README.md"])
 
         InstallAndMergeTest.add_merge_scripts(self)
-        self.make_program(self.world.programs / "git", fake_git.encode(ENCODING))
-        with mock.patch.object(guard, "_GIT_TIMEOUT_SECONDS", 0.5), listing:
+        with self.make_git_question_late(guard._GIT_TOP_FOLDER_ARGUMENTS) as asked, listing:
             self.assertEqual(self.bash("python3 scripts/pr-merge.py --help", self.world.other), PASS)
             judgment = guard.judge(hook_input)
 
         self.assertNotEqual(judgment.output[OUTPUT_KEY][DECISION_KEY], PASS)
         self.assertTrue(judgment.record["errors"])
+        self.assertTrue(asked)
 
     def test_a_script_is_read_when_git_does_not_answer_for_it(self) -> None:
         script = self.world.other / "run.sh"
@@ -859,9 +982,6 @@ class AskedPathTest(GuardTestCase):
         """A Git that does not answer in five seconds read as "not the hooks folder" let the write pass (follow-up of
         2026-12-26); now the check fails, so the write is asked about, and the judgment asks Git each question once
         however many paths and checks need it (2026-12-29)."""
-        calls = self.world.root / "hooks-questions"
-        real_git = shutil.which("git")
-        fake_git = f'#!/bin/sh\ncase " $* " in *" --git-path "*) echo asked >> "{calls}"; exec sleep 5 ;; esac\nexec "{real_git}" "$@"\n'
         hook_input = {
             "hook_event_name": "PreToolUse",
             "session_id": SESSION_ID,
@@ -872,13 +992,12 @@ class AskedPathTest(GuardTestCase):
         }
 
         (self.world.other / "src").mkdir()
-        self.make_program(self.world.programs / "git", fake_git.encode(ENCODING))
-        with mock.patch.object(guard, "_GIT_TIMEOUT_SECONDS", 0.5):
+        with self.make_git_question_late(guard._GIT_HOOKS_PATH_ARGUMENTS) as asked:
             judgment = guard.judge(hook_input)
 
         self.assertEqual(judgment.output[OUTPUT_KEY][DECISION_KEY], ASK)
         self.assertTrue(judgment.record["errors"])
-        self.assertEqual(calls.read_text(encoding=ENCODING).split(), ["asked"])
+        self.assertEqual(len(asked), 1)
 
     def test_settings_outside_the_installed_folder_are_asked_about(self) -> None:
         other = self.world.other
