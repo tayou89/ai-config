@@ -129,6 +129,49 @@ class RestingProcessTest(unittest.TestCase):
         self.assertEqual(table.list_busy([20, 21], resting=[21]), {20})
         self.assertEqual(table.list_busy([10, 11]), {10, 11})
 
+    def test_a_terminals_processes_include_those_heading_the_device_its_holders_run_on(self) -> None:
+        """macOS hides the handles of login and zsh while gitstatusd shows its handle under a shell whose parent ended,
+        so a terminal's login and shells are found by the device (8 of 8 Orca terminals, 2026-12-29); a device a
+        program on another device opened adds nothing, nor does a holder on no device."""
+        parents = {10: 9, 11: 10, 12: 1, 13: 12, 20: 11, 21: 20, 22: 21, 30: 1, 40: 9}
+        programs = {9: "orca-terminal-host", 10: "/usr/bin/login", 11: "-/bin/zsh", 12: "-/bin/zsh", 13: "gitstatusd"}
+        programs.update({20: "/usr/bin/script", 21: "/bin/zsh", 22: "gitstatusd", 30: "gitstatusd", 40: "/bin/zsh"})
+        terminals = {9: "??", 10: "ttys1", 11: "ttys1", 12: "ttys1", 13: "ttys1", 20: "ttys1", 21: "ttys2", 22: "ttys2"}
+        terminals.update({30: "??", 40: "ttys3"})
+        table = integration_commands.ProcessTable(parents, programs, {}, terminals)
+
+        self.assertEqual(table.list_terminal_processes([13]), {10, 11, 12, 13, 20, 21, 22})
+        self.assertEqual(table.list_terminal_processes([22]), {22})
+        self.assertEqual(table.list_terminal_processes([30]), {30})
+
+    def test_only_a_terminals_prompt_shells_and_its_login_wait_on_what_runs_under_them(self) -> None:
+        """A shell the terminal itself runs rests only at its prompt, since one given a script runs it, as a script
+        waiting in `read` does (review, 2026-12-29); a shell a program started, as Claude Code starts its helpers'
+        shells, rests by its name as before, and login rests only at a terminal's head."""
+        parents = {10: 9, 11: 10, 13: 11, 14: 13, 15: 9, 12: 15, 20: 9, 30: 9, 31: 30}
+        programs = {9: "orca-terminal-host", 10: "/usr/bin/login", 11: "-/bin/zsh", 12: "/bin/zsh", 13: "claude"}
+        programs.update({14: "/bin/sh", 15: "/bin/zsh", 20: "/bin/zsh", 30: "/bin/zsh", 31: "/usr/bin/login"})
+        commands = {10: "/usr/bin/login -flpq user /bin/zsh", 11: "-/bin/zsh -l", 12: "/bin/zsh build.sh"}
+        commands.update({13: "claude", 14: "/bin/sh -c read -r _", 15: "/bin/zsh -l", 20: "/bin/zsh -i"})
+        commands.update({30: "zsh run.sh", 31: "login"})
+        terminals = dict.fromkeys([10, 11, 12, 13, 14, 15, 20, 30, 31], "ttys1")
+        table = integration_commands.ProcessTable(parents, programs, commands, {9: "??", **terminals})
+
+        self.assertEqual(table.list_busy([15, 12]), {15, 12})
+        self.assertEqual(table.list_busy([14, 20]), set())
+        self.assertEqual(table.list_busy([10, 11, 13, 14], resting=[13]), set())
+        self.assertEqual(table.list_busy([30, 31]), {30, 31})
+
+    def test_the_process_table_reads_each_process_terminal(self) -> None:
+        listing = (
+            "  10     1 ttys001  /usr/bin/login\n  11    10 ??       /Applications/My App.app/Contents/MacOS/My App"
+        )
+
+        with mock.patch.object(integration_commands, "run_required", side_effect=[listing, "10 1 login\n"]):
+            table = integration_commands.read_process_table()
+        self.assertEqual(table.terminals, {10: "ttys001", 11: "??"})
+        self.assertEqual(table.programs[11], "/Applications/My App.app/Contents/MacOS/My App")
+
     def test_a_terminal_whose_seen_processes_are_only_helpers_has_a_program_besides(self) -> None:
         """macOS hides an Apple-signed shell's terminal handle from `ps -E` but shows gitstatusd's, so helpers seen
         alone stand for a shell that cannot be seen (review, 2026-12-14)."""
@@ -505,6 +548,11 @@ def row(
     }
 
 
+def gone(code: str) -> subprocess.CompletedProcess[str]:
+    """Orca's answer to `terminal show` for a handle no live terminal holds, written to standard output."""
+    return subprocess.CompletedProcess([], 1, json.dumps({"ok": False, "error": {"code": code, "message": code}}), "")
+
+
 def shown(host: str, path: str | None = None) -> subprocess.CompletedProcess[str]:
     worktree = {"hostId": host, **({"path": path} if path is not None else {})}
 
@@ -789,9 +837,75 @@ class ListStoppedTerminalsTest(unittest.TestCase):
         set earlier on the line, so not finding it must not read as nothing to close (review, 2026-12-11)."""
         rows = [row("term_a")]
 
-        for command in ("orca terminal close --terminal term_remote", "orca terminal close --terminal"):
-            with self.subTest(command=command), self.assertRaises(orca_calls.OrcaLookupError):
-                self.stopped(command, listed(rows))
+        with mock.patch.object(orca_calls, "read_process_variable", return_value={}):
+            for command in ("orca terminal close --terminal term_remote", "orca terminal close --terminal"):
+                with self.subTest(command=command), self.assertRaises(orca_calls.OrcaLookupError):
+                    self.stopped(command, listed(rows))
+
+    def test_a_handle_orca_says_is_gone_names_nothing_to_close(self) -> None:
+        """A task tab that closed itself leaves its handle out of the list, and Orca closes nothing for a handle it
+        answers no live terminal holds (Orca 1.4.323, 2026-12-29); any other answer, a terminal Orca shows, or a process
+        still holding the handle keeps it unknown, as does a handle the list shows again, as while Orca reattaches its
+        terminals after a restart (review of the code, 2026-12-29)."""
+        calls = orca_calls.expand_command("orca terminal close --terminal term_gone --tab", "/work", environment={})
+        before = listed([row("term_a")])
+        cases: list[
+            tuple[
+                subprocess.CompletedProcess[str],
+                dict[int, str],
+                subprocess.CompletedProcess[str],
+                list[orca_calls.OrcaTerminal] | None,
+            ]
+        ] = [
+            (gone("terminal_handle_stale"), {}, before, []),
+            (gone("terminal_not_found"), {}, before, []),
+            (gone("terminal_handle_stale"), {}, listed([row("term_a"), row("term_gone")]), None),
+            (gone("terminal_handle_stale"), {10: "term_gone"}, before, None),
+            (gone("runtime_unavailable"), {}, before, None),
+            (subprocess.CompletedProcess([], 1, "not json", ""), {}, before, None),
+            (subprocess.CompletedProcess([], 0, '{"ok": true, "result": {"terminal": {}}}', ""), {}, before, None),
+        ]
+
+        for answer, holders, after, expected in cases:
+            with (
+                self.subTest(answer=answer.stdout, holders=holders, after=after.stdout),
+                mock.patch.object(orca_calls.subprocess, "run", side_effect=[before, answer, after]) as run,
+                mock.patch.object(orca_calls, "read_process_variable", return_value=holders),
+            ):
+                if expected is None:
+                    self.assertRaises(orca_calls.OrcaLookupError, orca_calls.list_stopped_terminals, calls[0])
+                else:
+                    self.assertEqual(orca_calls.list_stopped_terminals(calls[0]), expected)
+                    shown = run.call_args_list[1].args[0][1:5]
+
+                    self.assertEqual(shown, ["terminal", "show", "--terminal", "term_gone"])
+
+    def test_orca_shows_which_panes_ended_their_turn(self) -> None:
+        """Orca's state also covers the background work an agent left running, and its main state the agent's own turn
+        (Orca 1.4.323, 2026-12-29: masters whose turns had ended showed "working" and "done"), so a pane's turn ended
+        when its main state is done, or its state where no main state is given, in every row Orca shows for it; a
+        terminal's pane is keyed as Orca keys an agent's."""
+        agents = [
+            {"paneKey": "tab-1:leaf-1", "state": "done", "mainAgentState": "done"},
+            {"paneKey": "tab-2:leaf-2", "state": "working", "mainAgentState": "done", "workingMode": "monitoring"},
+            {"paneKey": "tab-3:leaf-3", "state": "done"},
+            {"paneKey": "tab-4:leaf-4", "state": "waiting", "mainAgentState": "waiting"},
+            {"paneKey": "tab-5:leaf-5", "state": "done", "mainAgentState": "done"},
+            {"paneKey": "tab-5:leaf-5", "state": "working", "mainAgentState": "working"},
+            {"state": "done", "mainAgentState": "done"},
+        ]
+        answer = subprocess.CompletedProcess([], 0, json.dumps({"ok": True, "result": {"agents": agents}}), "")
+        failed = subprocess.CompletedProcess([], 0, json.dumps({"ok": True, "result": {}}), "")
+        calls = orca_calls.expand_command("orca terminal close --terminal term_a", "/work", environment={})
+
+        with mock.patch.object(orca_calls.subprocess, "run", return_value=answer):
+            self.assertEqual(orca_calls.list_turn_ended_panes(), {"tab-1:leaf-1", "tab-2:leaf-2", "tab-3:leaf-3"})
+        with mock.patch.object(orca_calls.subprocess, "run", return_value=failed):
+            self.assertRaises(orca_calls.OrcaLookupError, orca_calls.list_turn_ended_panes)
+        with mock.patch.object(orca_calls.subprocess, "run", return_value=listed([{**row("term_a"), "leafId": "l"}])):
+            self.assertEqual(orca_calls.list_stopped_terminals(calls[0])[0].pane, "tab-term_a:l")
+        with mock.patch.object(orca_calls.subprocess, "run", return_value=listed([row("term_a")])):
+            self.assertIsNone(orca_calls.list_stopped_terminals(calls[0])[0].pane)
 
     def test_the_local_environment_is_this_computer(self) -> None:
         """Orca keeps the last `--environment` and runs here for `local` (Orca 1.4.283, read 2026-12-11); a pairing

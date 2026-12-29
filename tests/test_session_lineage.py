@@ -701,6 +701,68 @@ class CallOutcomesTest(unittest.TestCase):
                         folder.chmod(0o755)
 
 
+TURN_END = {"type": "system", "subtype": "turn_duration", "version": "2.1.357"}
+FINISHED_ANSWER = {"type": "assistant", "message": {"role": "assistant", "stop_reason": "end_turn"}}
+NEXT_PROMPT = {"type": "user", "message": {"role": "user", "content": "next"}}
+
+
+class TurnEndTest(unittest.TestCase):
+    """Whether a conversation's last turn ended with no background work left, by the transcript Claude Code writes
+    (2.1.350 transcripts, read 2026-12-29)."""
+
+    def setUp(self) -> None:
+        directory = tempfile.TemporaryDirectory()
+        self.addCleanup(directory.cleanup)
+        self.path = Path(directory.name) / f"{SESSION_ID}.jsonl"
+
+    def ended(self, entries: list[dict[str, Any]]) -> bool:
+        self.path.write_text("".join(json.dumps(entry) + "\n" for entry in entries), encoding=ENCODING)
+        return session_lineage.has_turn_ended(str(self.path))
+
+    def test_a_turns_end_with_nothing_counted_ends_it(self) -> None:
+        summary = {"type": "user", "isCompactSummary": True, "message": {"role": "user", "content": "summary"}}
+        side = {**FINISHED_ANSWER, "isSidechain": True}
+        hook = {"type": "system", "subtype": "stop_hook_summary"}
+        cases = [
+            ([NEXT_PROMPT, FINISHED_ANSWER, hook, TURN_END], True),
+            ([NEXT_PROMPT, TURN_END, summary, side, {"type": "attachment"}], True),
+            ([TURN_END, {**TURN_END, "pendingBackgroundAgentCount": 0}], True),
+            ([TURN_END, {**TURN_END, "pendingBackgroundAgentCount": 2}], False),
+            ([TURN_END, {**TURN_END, "pendingWorkflowCount": 1}], False),
+            ([{**TURN_END, "version": "2.1.349"}], False),
+            ([{**TURN_END, "version": "2.1.x"}], False),
+            ([{key: value for key, value in TURN_END.items() if key != "version"}], False),
+            ([TURN_END, NEXT_PROMPT], False),
+            ([TURN_END, FINISHED_ANSWER], False),
+            ([], False),
+        ]
+
+        for entries, expected in cases:
+            with self.subTest(entries=entries):
+                self.assertEqual(self.ended(entries), expected)
+
+    def test_a_turns_end_beyond_the_read_tail_or_an_unreadable_transcript_does_not_end_it(self) -> None:
+        filler = {"type": "attachment", "text": "x" * 1000}
+
+        with (
+            patch.object(session_lineage, "_TRANSCRIPT_CHUNK_BYTES", 256),
+            patch.object(session_lineage, "_TRANSCRIPT_TAIL_BYTES", 2048),
+        ):
+            self.assertFalse(self.ended([TURN_END, *[filler] * 4]))
+            self.assertTrue(self.ended([filler, TURN_END]))
+        self.path.unlink()
+        self.assertRaises(OSError, session_lineage.has_turn_ended, str(self.path))
+
+    def test_a_last_line_still_being_written_does_not_end_it(self) -> None:
+        """Claude Code may be writing the next line when the transcript is read (review of the code, 2026-12-29)."""
+        whole = json.dumps(TURN_END)
+
+        self.path.write_text(f"{whole}\n{json.dumps(NEXT_PROMPT)[:20]}", encoding=ENCODING)
+        self.assertFalse(session_lineage.has_turn_ended(str(self.path)))
+        self.path.write_text(whole, encoding=ENCODING)
+        self.assertTrue(session_lineage.has_turn_ended(str(self.path)))
+
+
 class RunningSessionTest(unittest.TestCase):
     """The files Claude Code 2.1.337 keeps in its config folder's sessions folder while a process runs a conversation,
     named after the process id (files read 2026-12-07)."""

@@ -27,6 +27,7 @@ from __future__ import annotations
 import datetime
 import functools
 import glob
+import itertools
 import json
 import os
 import re
@@ -34,7 +35,7 @@ import string
 import subprocess
 import sys
 import time
-from collections.abc import Callable, Collection, Iterable
+from collections.abc import Callable, Collection, Iterable, Iterator
 from dataclasses import dataclass, field
 from enum import Enum
 from pathlib import Path
@@ -129,6 +130,19 @@ _DOMAIN_SEPARATOR = ":"
 _MACHINE_ID_PATH = Path("/etc/machine-id")
 _PID_NAMESPACE_PATH = "/proc/self/ns/pid"
 _IDLE_STATUS = "idle"
+# The status Claude Code keeps during a turn and also, after the turn ended, while background tasks it started still
+# run (2.1.350 to 2.1.357 on the Mac, 2026-12-29: two masters had ended their turns while their files said "busy").
+_BUSY_STATUS = "busy"
+_SIDECHAIN_KEY = "isSidechain"
+_SUBTYPE_KEY = "subtype"
+_SYSTEM_TYPE = "system"
+_ASSISTANT_TYPE = "assistant"
+_TURN_END_SUBTYPE = "turn_duration"
+_PENDING_WORK_KEYS = ("pendingBackgroundAgentCount", "pendingWorkflowCount")
+_VERSION_KEY = "version"
+_VERSION_SEPARATOR = "."
+# The first version whose turn-end line counts the background work still running (2.1.350 transcripts, 2026-12-29).
+_COUNTING_VERSION = (2, 1, 350)
 _DENIAL_AFTER_RUN_KEY = "toolDenialAfterRun"
 _HOOK_TRANSCRIPT_KEY = "transcript_path"
 _HOOK_SESSION_KEY = "session_id"
@@ -224,7 +238,8 @@ class CallReference:
 @dataclass(frozen=True)
 class RunningSession:
     """A Claude Code process running a conversation now: its process id, its status, such as "idle" between turns,
-    "busy" during one, and "waiting" or "shell" at other times (files read 2026-12-07), and the conversation's id."""
+    "busy" during one or while background work it started runs after it, and "waiting" or "shell" at other times
+    (files read 2026-12-07 and 2026-12-29), and the conversation's id."""
 
     pid: int
     status: str
@@ -236,10 +251,67 @@ class RunningSession:
         return self.status == _IDLE_STATUS
 
     @property
+    def is_busy(self) -> bool:
+        """In a turn, or between turns while background work it started runs: a turn's start does not write the file
+        again while it reads busy (a master's file kept the time of its 08:46 turn through four later turns,
+        2026-12-29), so the transcript tells the two apart."""
+        return self.status == _BUSY_STATUS
+
+    @property
     def is_working(self) -> bool:
         """In a turn, at a permission dialog, or running a command the user typed; a status this does not know is
         neither this nor idle (review, 2026-12-21)."""
         return self.status in _WORKING_STATUSES
+
+
+def has_turn_ended(transcript_path: str) -> bool:
+    """Whether the conversation's last turn ended with no background agent or workflow still running, by the line
+    Claude Code writes when a turn ends, after its stop hooks (619 of 623 such lines in two masters' transcripts
+    followed the stop-hook summary, read 2026-12-29); from 2.1.350 that line holds the count of background agents and
+    workflows still running only when there are some (276 of 511 and 89 of 119 lines in two transcripts held an agent
+    count, none a zero, read 2026-12-29). A later message of the user's, another session's, or Claude's starts or
+    continues a turn, while a summary written when the conversation was compacted does not; a line from an earlier
+    version, a last line Claude Code is still writing, or none within 32 MiB, does not show the turn ended (review of
+    the code, 2026-12-29). Raises OSError when the transcript cannot be read."""
+    lines = _read_lines_backwards(transcript_path)
+    last = next(lines, b"")
+    is_half_written = last is not None and bool(last) and _read_json_line(last) is None
+    marks = (_read_line_mark(line) for line in itertools.chain([last], lines))
+
+    if is_half_written:
+        return False
+    else:
+        return next((mark for mark in marks if mark is not None), False)
+
+
+def _read_line_mark(line: bytes | None) -> bool | None:
+    return _read_turn_mark(_read_json_line(line)) if line is not None else False
+
+
+def _read_turn_mark(entry: Any) -> bool | None:
+    """True for a turn's end with nothing left running, False for a line inside a turn or an end that leaves work
+    running or cannot tell, None for a line that is neither."""
+    is_main = isinstance(entry, dict) and not entry.get(_SIDECHAIN_KEY)
+    kind = entry.get(_ENTRY_TYPE_KEY) if is_main else None
+
+    if kind == _SYSTEM_TYPE and entry.get(_SUBTYPE_KEY) == _TURN_END_SUBTYPE:
+        return _has_counted_pending_work(entry) and not any(entry.get(key) for key in _PENDING_WORK_KEYS)
+    elif kind == _ASSISTANT_TYPE or (kind == _USER_TYPE and not entry.get(_COMPACT_SUMMARY_KEY)):
+        return False
+    else:
+        return None
+
+
+def _has_counted_pending_work(entry: dict[str, Any]) -> bool:
+    """Whether the turn's end comes from a version that counts the work still running."""
+    version = entry.get(_VERSION_KEY)
+    parts = version.split(_VERSION_SEPARATOR) if isinstance(version, str) else []
+
+    return (
+        all(part.isascii() and part.isdigit() for part in parts)
+        and len(parts) == len(_COUNTING_VERSION)
+        and tuple(int(part) for part in parts) >= _COUNTING_VERSION
+    )
 
 
 class LineageSource(str, Enum):
@@ -1009,40 +1081,51 @@ def _read_words_place(transcript_path: str | None, now: float, recent_seconds: i
 def _find_user_words_recency(transcript_path: str, now: float, recent_seconds: int) -> bool | None:
     """Whether the latest of the user's words, told apart as `_holds_user_words` tells them, came within
     `recent_seconds` of now, either side, so a clock that stepped back keeps a dialog no longer than the window. The
-    transcript is read backwards a megabyte at a time, carrying a line cut at a chunk's start into the next, and stops
-    at the user's words, at an entry whose own time is older than the window (the time inside a file snapshot or a
-    tool's result is not the entry's), or at the transcript's start; None when 32 MiB hold neither. Raises OSError when
-    it cannot be read."""
+    transcript is read backwards and the reading stops at the user's words, at an entry whose own time is older than
+    the window (the time inside a file snapshot or a tool's result is not the entry's), or at the transcript's start;
+    None when 32 MiB hold neither. A line too long to parse cheaply is read only when it may hold the user's words.
+    Raises OSError when it cannot be read."""
+    for line in _read_lines_backwards(transcript_path):
+        found = _settle_words_recency(line, now, recent_seconds) if line is not None else None
+
+        if line is None or found is not None:
+            return found
+    return False
+
+
+def _settle_words_recency(line: bytes, now: float, recent_seconds: int) -> bool | None:
+    """True or False once the line holds the user's words or an entry older than the window, None when it does not."""
+    is_parsed = len(line) <= _TIMED_LINE_BYTES or any(mark in line for mark in _USER_WORDS_MARKS)
+    entry = _read_json_line(line) if is_parsed else None
+    sent_at = _read_entry_time(entry) if isinstance(entry, dict) else None
+
+    if sent_at is not None and sent_at < now - recent_seconds:
+        return False
+    elif entry is not None and _holds_user_words(entry):
+        return _is_recent(sent_at, now, recent_seconds)
+    else:
+        return None
+
+
+def _read_lines_backwards(transcript_path: str) -> Iterator[bytes | None]:
+    """The transcript's lines, the last first, read a megabyte at a time and carrying a line cut at a chunk's start
+    into the next; after 32 MiB without reaching the start it gives None once and stops, so a reader can tell a cut
+    reading from a whole one. Raises OSError when the transcript cannot be read."""
     with Path(transcript_path).open("rb") as stream:
         position = stream.seek(0, os.SEEK_END)
         end = position
         carried = b""
-        found: bool | None = None
 
-        while found is None and position > 0 and end - position < _TRANSCRIPT_TAIL_BYTES:
+        while position > 0 and end - position < _TRANSCRIPT_TAIL_BYTES:
             size = min(_TRANSCRIPT_CHUNK_BYTES, position)
 
             position -= size
             stream.seek(position)
             lines = (stream.read(size) + carried).split(_LINE_BREAK_BYTES)
             carried = lines.pop(0) if position > 0 else b""
-            found = _settle_words_recency(reversed(lines), now, recent_seconds)
-        return False if found is None and position == 0 else found
-
-
-def _settle_words_recency(lines: Iterable[bytes], now: float, recent_seconds: int) -> bool | None:
-    """True or False once the user's words or an entry older than the window settle it, None when these lines do not.
-    A line too long to parse cheaply is read only when it may hold the user's words."""
-    for line in lines:
-        is_parsed = len(line) <= _TIMED_LINE_BYTES or any(mark in line for mark in _USER_WORDS_MARKS)
-        entry = _read_json_line(line) if is_parsed else None
-        sent_at = _read_entry_time(entry) if isinstance(entry, dict) else None
-
-        if sent_at is not None and sent_at < now - recent_seconds:
-            return False
-        elif entry is not None and _holds_user_words(entry):
-            return _is_recent(sent_at, now, recent_seconds)
-    return None
+            yield from reversed(lines)
+        if position > 0:
+            yield None
 
 
 def _is_recent(sent_at: float | None, now: float, recent_seconds: int) -> bool:
