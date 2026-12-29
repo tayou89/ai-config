@@ -32,8 +32,12 @@ With --parallel-tests, as only that job passes it, the tests run one file
 per process, up to four files at once, since the job's one-process run
 neared its 30-minute limit on GitHub's three-core Mac runners; the commit
 hook keeps the one-process run (user decision, 2026-12-17: parallel tests
-only on GitHub's check). Each file runs in a process group of its own
-under a 10-minute limit, so a stuck file is named and stopped with the
+only on GitHub's check). A file with more than TESTS_PER_PART tests runs
+as several parts, each a process taking an equal run of its tests in the
+order unittest loads them, since the guard test files grow with each guard
+change and came within three minutes of the limit as one process
+(2026-12-28: 442 seconds). Each file or part runs in a process group of its
+own under a 10-minute limit, so a stuck one is named and stopped with the
 programs its tests started instead of using up the job. The files are the
 ones `unittest discover -s tests` loads, read directly from tests/, so a
 test package there stops the run rather than being left out.
@@ -46,6 +50,7 @@ Exit codes:
 from __future__ import annotations
 
 import argparse
+import ast
 import contextlib
 import json
 import os
@@ -84,11 +89,17 @@ EXIT_FAILED = 1
 TEST_FILE_PATTERN = "test*.py"
 PACKAGE_MARKER = "__init__.py"
 MAXIMUM_TEST_WORKERS = 4
+# Parts of 40 took at most 232 s on this Mac's slow cores with Python 3.9 (2026-12-29), about as slow as GitHub's
+# runner; the file with the slowest tests, 10.4 s each, would take about 420 s at 40
+TESTS_PER_PART = 40
+TEST_METHOD_PREFIX = "test"
+LOAD_TESTS_HOOK = "load_tests"
 TEST_FILE_TIMEOUT_SECONDS = 600.0
 WAIT_POLL_SECONDS = 0.05
 SECONDS_PER_MINUTE = 60.0
 SLOWEST_FILES_SHOWN = 5
-FILE_TIMES_HEADING = "Time per file, slowest first:"
+FILE_TIMES_HEADING = "Time per file or part, slowest first:"
+PART_NAME = "{name} ({number}/{count})"
 OUTPUT_SUFFIX = ".out"
 RECORD_SUFFIX = ".json"
 ENCODING = "utf-8"
@@ -99,7 +110,7 @@ import os
 import sys
 import unittest
 
-top, name, suite_pattern, record = sys.argv[1:]
+top, name, suite_pattern, record, part, parts = sys.argv[1:]
 partial = record + ".part"
 sys.path[0] = os.getcwd()
 
@@ -110,7 +121,20 @@ class OneFileLoader(unittest.TestLoader):
         return super().loadTestsFromModule(module, *args, pattern=passed, **keywords)
 
 
+def flatten(tests):
+    for test in tests:
+        if isinstance(test, unittest.TestSuite):
+            yield from flatten(test)
+        else:
+            yield test
+
+
 suite = OneFileLoader().discover(top, pattern=name, top_level_dir=top)
+index, count = int(part), int(parts)
+
+if count > 1:
+    tests = list(flatten(suite))
+    suite = unittest.TestSuite(tests[len(tests) * index // count : len(tests) * (index + 1) // count])
 result = unittest.TextTestRunner(verbosity=0, warnings=None if sys.warnoptions else "default").run(suite)
 with open(partial, "w", encoding="utf-8") as stream:
     json.dump([result.testsRun, len(result.skipped)], stream)
@@ -120,7 +144,7 @@ sys.exit(0 if result.wasSuccessful() else 1)
 LAYOUT_FAILURE = "the parallel test run reads only test files directly in tests/, so it stops at the packages {paths}"
 NO_TESTS_FAILURE = "no test ran"
 TIMED_OUT_NOTE = "{name} ran past {minutes:.0f} minutes and was stopped"
-STOPPED_NOTE = "the test run was stopped; these files were running and were stopped too: {files}"
+STOPPED_NOTE = "the test run was stopped; these files or parts were running and were stopped too: {files}"
 
 
 @dataclass(frozen=True)
@@ -130,7 +154,30 @@ class CheckOptions:
 
 
 @dataclass(frozen=True)
+class TestPart:
+    """A test file, or one of the equal runs of its tests that a large file is run in."""
+
+    path: Path
+    index: int
+    count: int
+
+    @property
+    def name(self) -> str:
+        if self.count == 1:
+            return self.path.name
+        else:
+            return PART_NAME.format(name=self.path.name, number=self.index + 1, count=self.count)
+
+    @property
+    def record_name(self) -> str:
+        return f"{self.path.name}.{self.index}"
+
+
+@dataclass(frozen=True)
 class TestFileResult:
+    """What one test file, or one part of it, ran."""
+
+    file_name: str
     name: str
     tests: int
     skipped: int
@@ -141,12 +188,12 @@ class TestFileResult:
 
 
 class TestFileProcesses:
-    """Runs one test file per process, each in a process group of its own, so that a file past its limit or a stopped
-    run also stops the programs its tests started. A file's output goes to a file rather than a pipe, so a program a
-    test leaves running cannot hold the run open; such a program outlives a file that ends by itself, since its group id
-    may already belong to another process once the file is reaped. A process is reaped under the same lock that stop()
-    holds, so stop() never signals a group whose leader is gone and whose id the system may have given to another
-    process."""
+    """Runs one test file, or one part of a file, per process, each in a process group of its own, so that a file past
+    its limit or a stopped run also stops the programs its tests started. A file's output goes to a file rather than a
+    pipe, so a program a test leaves running cannot hold the run open; such a program outlives a file that ends by
+    itself, since its group id may already belong to another process once the file is reaped. A process is reaped under
+    the same lock that stop() holds, so stop() never signals a group whose leader is gone and whose id the system may
+    have given to another process."""
 
     def __init__(self, directory: str, records: Path) -> None:
         self._directory = directory
@@ -156,33 +203,35 @@ class TestFileProcesses:
         self._running: dict[int, str] = {}
         self._stopped = False
 
-    def run(self, path: Path) -> TestFileResult:
+    def run(self, part: TestPart) -> TestFileResult:
         started = time.monotonic()
-        output = self._records / f"{path.name}{OUTPUT_SUFFIX}"
-        record = self._records / f"{path.name}{RECORD_SUFFIX}"
-        process = self._start(path, output, record)
+        output = self._records / f"{part.record_name}{OUTPUT_SUFFIX}"
+        record = self._records / f"{part.record_name}{RECORD_SUFFIX}"
+        process = self._start(part, output, record)
         code, timed_out = (None, False) if process is None else self._wait(process)
 
-        return read_test_file_result(path.name, output, record, code, timed_out, time.monotonic() - started)
+        return read_test_file_result(part, output, record, code, timed_out, time.monotonic() - started)
 
     def stop(self) -> list[str]:
-        """Stops the running files with the programs they started, keeps further files from starting, and returns the
-        names of the files it stopped."""
+        """Stops the running files or parts with the programs they started, keeps further ones from starting, and
+        returns the names of those it stopped."""
         with self._lock:
             self._stopped = True
             for group in self._running:
                 stop_process_group(group)
             return sorted(self._running.values())
 
-    def _start(self, path: Path, output: Path, record: Path) -> subprocess.Popen[bytes] | None:
+    def _start(self, part: TestPart, output: Path, record: Path) -> subprocess.Popen[bytes] | None:
         arguments = [
             sys.executable,
             "-c",
             TEST_FILE_PROGRAM,
-            str(path.parent),
-            path.name,
+            str(part.path.parent),
+            part.path.name,
             TEST_FILE_PATTERN,
             str(record),
+            str(part.index),
+            str(part.count),
         ]
 
         with self._lock:
@@ -199,7 +248,7 @@ class TestFileProcesses:
                         stderr=subprocess.STDOUT,
                         start_new_session=True,
                     )
-                self._running[process.pid] = path.name
+                self._running[process.pid] = part.name
                 return process
 
     def _wait(self, process: subprocess.Popen[bytes]) -> tuple[int | None, bool]:
@@ -317,7 +366,7 @@ def run_parallel_tests(directory: str) -> bool:
         print(LAYOUT_FAILURE.format(paths=", ".join(packages)), file=sys.stderr)
         return False
     else:
-        return run_test_files(directory, list_test_files(folder))
+        return run_test_parts(directory, list_test_parts(folder))
 
 
 def list_test_packages(folder: Path) -> list[str]:
@@ -328,6 +377,62 @@ def list_test_packages(folder: Path) -> list[str]:
     return sorted(str(candidate) for candidate in folders if (candidate / PACKAGE_MARKER).is_file())
 
 
+def list_test_parts(folder: Path) -> list[TestPart]:
+    """Each test file's parts, those with the largest share of a file first, so that a large file of quick tests run
+    as many parts does not start before a heavier part."""
+    parts = [
+        TestPart(path, index, count)
+        for path in list_test_files(folder)
+        for count in [count_test_parts(path)]
+        for index in range(count)
+    ]
+
+    return sorted(parts, key=lambda part: -part.path.stat().st_size / part.count)
+
+
+def count_test_parts(path: Path) -> int:
+    """How many parts of about TESTS_PER_PART tests a file runs in, counting the test methods its classes define
+    without importing it; the process of each part splits the tests it loads by this count, so a count that differs
+    from what unittest loads changes only the parts' sizes, and every test still runs once. A file that cannot be
+    read as Python runs whole and shows its error, and so does one with a `load_tests` hook, whose suite may run its
+    tests its own way."""
+    try:
+        tree = ast.parse(path.read_text(encoding=ENCODING))
+    except (OSError, SyntaxError, UnicodeDecodeError, ValueError):
+        return 1
+    else:
+        return 1 if has_load_tests_hook(tree) else max(1, -(-count_test_methods(tree) // TESTS_PER_PART))
+
+
+def has_load_tests_hook(tree: ast.Module) -> bool:
+    """Whether the module binds `load_tests` at its top, by a definition, an assignment, or an import."""
+    defined = [node.name for node in tree.body if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef))]
+    assigned = [
+        target.id
+        for node in tree.body
+        if isinstance(node, (ast.Assign, ast.AnnAssign))
+        for target in (node.targets if isinstance(node, ast.Assign) else [node.target])
+        if isinstance(target, ast.Name)
+    ]
+    imported = [
+        alias.asname or alias.name
+        for node in tree.body
+        if isinstance(node, (ast.Import, ast.ImportFrom))
+        for alias in node.names
+    ]
+
+    return LOAD_TESTS_HOOK in [*defined, *assigned, *imported]
+
+
+def count_test_methods(tree: ast.Module) -> int:
+    return sum(
+        isinstance(statement, (ast.FunctionDef, ast.AsyncFunctionDef)) and statement.name.startswith(TEST_METHOD_PREFIX)
+        for node in ast.walk(tree)
+        if isinstance(node, ast.ClassDef)
+        for statement in node.body
+    )
+
+
 def list_test_files(folder: Path) -> list[Path]:
     """The files `unittest discover` loads from a folder without packages, largest first so that the longest file
     is unlikely to start last."""
@@ -336,29 +441,29 @@ def list_test_files(folder: Path) -> list[Path]:
     return sorted(files, key=lambda path: (-path.stat().st_size, path.name))
 
 
-def run_test_files(directory: str, files: list[Path]) -> bool:
-    """A stop from GitHub (SIGTERM after SIGINT) counts as an interrupt, so the files it leaves running are stopped."""
-    workers = max(1, min(MAXIMUM_TEST_WORKERS, os.cpu_count() or 1, len(files)))
+def run_test_parts(directory: str, parts: list[TestPart]) -> bool:
+    """A stop from GitHub (SIGTERM after SIGINT) counts as an interrupt, so the parts it leaves running are stopped."""
+    workers = max(1, min(MAXIMUM_TEST_WORKERS, os.cpu_count() or 1, len(parts)))
     started = time.monotonic()
     earlier_handler = signal.signal(signal.SIGTERM, signal.default_int_handler)
 
     try:
-        results = run_test_files_at_once(directory, files, workers)
+        results = run_test_parts_at_once(directory, parts, workers)
     finally:
         signal.signal(signal.SIGTERM, earlier_handler)
     print(describe_test_run(results, workers, time.monotonic() - started), file=sys.stderr)
     return is_test_run_passed(results)
 
 
-def run_test_files_at_once(directory: str, files: list[Path], workers: int) -> list[TestFileResult]:
-    """Prints each failing file as it ends; on an interrupt or any error, stops the running files, names them, and
-    starts no more."""
+def run_test_parts_at_once(directory: str, parts: list[TestPart], workers: int) -> list[TestFileResult]:
+    """Prints each failing file or part as it ends; on an interrupt or any error, stops the running ones, names them,
+    and starts no more."""
     with tempfile.TemporaryDirectory() as records, ThreadPoolExecutor(max_workers=workers) as executor:
         processes = TestFileProcesses(directory, Path(records))
         results = []
 
         try:
-            futures = [executor.submit(processes.run, path) for path in files]
+            futures = [executor.submit(processes.run, part) for part in parts]
 
             for future in as_completed(futures):
                 result = future.result()
@@ -374,7 +479,7 @@ def run_test_files_at_once(directory: str, files: list[Path], workers: int) -> l
 
 
 def read_test_file_result(
-    name: str,
+    part: TestPart,
     output: Path,
     record: Path,
     code: int | None,
@@ -386,13 +491,14 @@ def read_test_file_result(
     tests, skipped = counts or NO_COUNTS
 
     return TestFileResult(
-        name=name,
+        file_name=part.path.name,
+        name=part.name,
         tests=tests,
         skipped=skipped,
         passed=code == EXIT_PASSED and counts is not None,
         timed_out=timed_out,
         seconds=seconds,
-        output=f"[{name}]\n{text}",
+        output=f"[{part.name}]\n{text}",
     )
 
 
@@ -413,7 +519,9 @@ def describe_test_run(results: list[TestFileResult], workers: int, seconds: floa
     slowest_text = ", ".join(f"{result.name} {result.seconds:.0f}s" for result in by_time[:SLOWEST_FILES_SHOWN])
     file_times = "\n".join([FILE_TIMES_HEADING, *map(describe_file_time, by_time)])
     failed = sorted(describe_failed_file(result) for result in results if not result.passed)
-    summary = f"Ran {tests} tests ({skipped} skipped) in {len(results)} files, {workers} at once, {seconds:.0f}s"
+    files = len({result.file_name for result in results})
+    parts = "" if len(results) == files else f" as {len(results)} parts"
+    summary = f"Ran {tests} tests ({skipped} skipped) in {files} files{parts}, {workers} at once, {seconds:.0f}s"
 
     if failed:
         return f"{summary}; slowest: {slowest_text}\n{file_times}\nFAILED: {', '.join(failed)}"
