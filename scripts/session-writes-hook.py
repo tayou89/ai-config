@@ -234,8 +234,9 @@ def _record_changes(session_id: str, tool_use_id: str, payload: dict[str, Any], 
     """
     is_tool_write = tool_name == payload.get(_TOOL_NAME_KEY)
     judge = functools.partial(_judge_exactness, payload) if is_tool_write else None
+    missed = [] if is_pending(session_id, tool_use_id) else _list_scopes(session_id, payload)
 
-    finish_call_record(session_id, tool_use_id, tool_name, judge)
+    finish_call_record(session_id, tool_use_id, tool_name, judge, missed)
 
 
 def _judge_exactness(

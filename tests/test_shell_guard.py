@@ -238,6 +238,7 @@ RECORD_HOOK = SCRIPTS_DIRECTORY / "session-writes-hook.py"
 SESSION_WRITES_SCRIPT = SCRIPTS_DIRECTORY / "session_writes.py"
 PRELOADED_SCRIPTS = [HOOK_SCRIPT, COMMIT_WRAPPER, RECORD_HOOK, SESSION_WRITES_SCRIPT]
 RECORD_FORMAT = 2
+RECORD_NUMBER_KEYS = frozenset({"start_order", "end_order"})
 OWN_LINES_MODULE = SCRIPTS_DIRECTORY / "own_lines.py"
 OWN_SESSION = "session-own"
 CONTEXT_COMMAND_PATCH = "*** Begin Patch\n*** Update File: a.txt\n@@\n git commit -m scripted\n-a\n+b\n*** End Patch\n"
@@ -4428,7 +4429,11 @@ class SessionWritesTest(unittest.TestCase):
         self.assertNotIn("another session", report)
 
     def test_cause_names_only_what_overlapped_my_unproven_writes(self) -> None:
-        """Another session's edit, only its command, or neither, judged by what overlaps this session's writes."""
+        """Another session's edit, only its command, or neither, judged by what overlaps this session's writes.
+
+        The other session's write copies this one's with other times, so it leaves out the record numbers,
+        which would still place it beside this one; a record without them is judged by its times.
+        """
         record = self.fixture.config_directory / RECORD_DIRECTORY_NAME / f"{OTHER_SESSION}.jsonl"
         root = str(self.fixture.repository)
         cases = (
@@ -4439,10 +4444,11 @@ class SessionWritesTest(unittest.TestCase):
 
         self.fixture.write(OWN_SESSION, LOG_FILE, MINE_1)
         own = self.fixture.read_events(OWN_SESSION)[0]
+        unnumbered = {key: value for key, value in own.items() if key not in RECORD_NUMBER_KEYS}
 
         for name, overlap, tool, expected in cases:
             with self.subTest(case=name), mock.patch.dict(os.environ, self.fixture.environment(None)):
-                other = {**own, "start": own["start"] - 200.0, "end": own["start"] + overlap, "tool": tool}
+                other = {**unnumbered, "start": own["start"] - 200.0, "end": own["start"] + overlap, "tool": tool}
 
                 record.write_text(json.dumps(other) + "\n")
                 self.assertIs(session_writes.find_contest_cause(OWN_SESSION, root, LOG_FILE), expected)

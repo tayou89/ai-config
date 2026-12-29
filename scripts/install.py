@@ -269,6 +269,7 @@ RUNTIME_SCRIPTS = (
     "workflow_policy.py",
     "bypass-guard-hook.py",
     "integration_lock.py",
+    "record_order.py",
     "folder_owner.py",
     "harmless_calls.py",
     "session_writes.py",
