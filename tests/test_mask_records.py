@@ -215,7 +215,7 @@ class MaskRecordsTest(unittest.TestCase):
 
     def test_a_file_that_changes_while_it_is_masked_is_kept_as_the_writer_left_it(self) -> None:
         with self.append_while_masking(), contextlib.redirect_stdout(io.StringIO()):
-            totals = mask_records.mask_folder(self.folder, True, time.time())
+            totals = mask_records.mask_target(self.folder, True, time.time())
 
         self.assertEqual(totals.skipped, {mask_records.CHANGED_REASON: 2})
         self.assertTrue(self.text.read_text(encoding="utf-8").endswith("written meanwhile\n"))
@@ -254,7 +254,7 @@ class MaskRecordsTest(unittest.TestCase):
                 return bool(original_replace(path, text, state))
 
         with mock.patch.object(mask_records, "replace_file", refuse_the_log), contextlib.redirect_stdout(io.StringIO()):
-            totals = mask_records.mask_folder(self.folder, True, time.time())
+            totals = mask_records.mask_target(self.folder, True, time.time())
 
         self.assertEqual((totals.files, totals.skipped), (1, {mask_records.WRITE_FAILED_REASON: 1}))
         self.assertNotIn(CAPTURE_ID, self.lines.read_text(encoding="utf-8"))
@@ -285,6 +285,100 @@ class MaskRecordsTest(unittest.TestCase):
 
         self.assertEqual(finished.returncode, 2)
         self.assertIn("Not a folder", finished.stderr)
+
+    def test_a_record_file_given_alone_is_masked_and_the_records_beside_it_are_not(self) -> None:
+        """A project can mask one record while another in the same folder waits, as the second-brain notes did on
+        2026-12-29."""
+        other = self.folder / "review-y.log"
+
+        other.write_text(f"office {STORE_PHONE}\n", encoding="utf-8")
+        with open(self.text, "a", encoding="utf-8") as writer:
+            writer.write(f"office {STORE_PHONE}\n")
+        for path in (self.text, other):
+            make_old(path)
+        dry_run = self.run_tool(str(self.text))
+        finished = self.run_tool("--apply", str(self.text))
+
+        self.assertEqual(finished.returncode, 0)
+        self.assertIn(f"{self.text}: 1 files, 1 addresses, 1 phone numbers to mask (dry run", dry_run.stdout)
+        self.assertIn(f"{self.text}: 1 files, 1 addresses, 1 phone numbers masked", finished.stdout)
+        self.assertNotIn(STORE_PHONE, self.text.read_text(encoding="utf-8"))
+        self.assertNotIn(CAPTURE_ID, self.text.read_text(encoding="utf-8"))
+        self.assertEqual(other.read_text(encoding="utf-8"), f"office {STORE_PHONE}\n")
+        self.assertIn(CAPTURE_ID, self.lines.read_text(encoding="utf-8"))
+        self.assertNotIn(STORE_PHONE, finished.stdout + dry_run.stdout)
+
+    def test_a_recent_record_file_given_alone_is_left_alone(self) -> None:
+        self.text.touch()
+        finished = self.run_tool("--apply", str(self.text))
+
+        self.assertEqual(finished.returncode, 0)
+        self.assertIn(CAPTURE_ID, self.text.read_text(encoding="utf-8"))
+        self.assertIn("1 skipped (changed in the last ten minutes)", finished.stdout)
+
+    def test_a_record_file_given_alone_that_no_reviewer_wrote_keeps_its_phone_numbers(self) -> None:
+        self.plain.write_text(f"office {STORE_PHONE}\nread {CAPTURE_ADDRESS}\n", encoding="utf-8")
+        make_old(self.plain)
+        finished = self.run_tool("--apply", str(self.plain))
+
+        self.assertIn(f"{self.plain}: 1 files, 1 addresses, 0 phone numbers masked", finished.stdout)
+        self.assertIn(STORE_PHONE, self.plain.read_text(encoding="utf-8"))
+        self.assertNotIn(CAPTURE_ID, self.plain.read_text(encoding="utf-8"))
+
+    @unittest.skipUnless(hasattr(os, "mkfifo"), "only POSIX systems have named pipes")
+    def test_a_pipe_given_alone_is_refused_and_never_opened(self) -> None:
+        pipe = self.folder / "pipe.log"
+
+        os.mkfifo(pipe)
+        finished = subprocess.run(
+            [sys.executable, str(TOOL), "--apply", str(pipe)],
+            capture_output=True,
+            text=True,
+            check=False,
+            timeout=30,
+        )
+
+        self.assertEqual(finished.returncode, 2)
+        self.assertIn("Not a folder or a record file", finished.stderr)
+
+    def test_a_folder_link_given_to_the_walk_is_not_entered(self) -> None:
+        link = self.folder.parent / f"{self.folder.name}-walk-link"
+
+        link.symlink_to(self.folder)
+        self.addCleanup(link.unlink)
+        with contextlib.redirect_stdout(io.StringIO()):
+            totals = mask_records.mask_target(link, True, time.time())
+
+        self.assertEqual(totals.skipped, {mask_records.LINK_REASON: 1})
+        self.assertIn(CAPTURE_ID, self.text.read_text(encoding="utf-8"))
+
+    def test_a_link_or_a_file_no_record_is_named_as_is_refused(self) -> None:
+        link = self.folder / "review-link.log"
+        script = self.folder / "review-x.py"
+
+        link.symlink_to(self.text)
+        script.write_text(f"office = '{STORE_PHONE}'\n", encoding="utf-8")
+        for target in (link, script):
+            with self.subTest(target.name):
+                finished = self.run_tool("--apply", str(target))
+
+                self.assertEqual(finished.returncode, 2)
+                self.assertIn("Not a folder or a record file", finished.stderr)
+        self.assertIn(CAPTURE_ID, self.text.read_text(encoding="utf-8"))
+        self.assertIn(STORE_PHONE, script.read_text(encoding="utf-8"))
+
+    def test_a_record_file_in_a_folder_that_cannot_be_read_is_refused(self) -> None:
+        closed = self.folder / "closed"
+
+        closed.mkdir()
+        (closed / "review-x.log").write_text(f"office {STORE_PHONE}\n", encoding="utf-8")
+        closed.chmod(0)
+        self.addCleanup(closed.chmod, 0o700)
+        finished = self.run_tool("--apply", str(closed / "review-x.log"))
+
+        self.assertEqual(finished.returncode, 2)
+        self.assertIn("Not a folder or a record file", finished.stderr)
+        self.assertTrue(mask_records.mask_target(closed / "review-x.log", True, time.time()).has_failure())
 
 
 if __name__ == "__main__":

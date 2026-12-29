@@ -112,15 +112,16 @@ _PAIR_SEPARATOR = r"(?:[ \t]*[:=.][ \t]*|\t+)"
 _BRACKETED_PATTERN = re.compile(rf"(?P<{_NUMBER_GROUP}>{_BRACKETED_NUMBER}){_NUMBER_AFTER}")
 _SEPARATED_PATTERN = re.compile(rf"{_NUMBER_BEFORE}(?P<{_NUMBER_GROUP}>{_SEPARATED_NUMBER}){_NUMBER_AFTER}")
 # A representative number in free text needs a dash. One right after a file name and a colon is a line range
-# ("shell_command.py:1800-1850"), one after a parameter's "=" or a path's "/" is part of an address
-# ("node-id=1588-1234"), and one whose words read as a range stays readable (_is_range).
+# ("shell_command.py:1800-1850"), one after a parameter's "=" is part of an address ("node-id=1588-1234"), one inside
+# a path names a page (_is_inside_path), and one whose words read as a range stays readable (_is_range).
 _REPRESENTATIVE_PATTERN = re.compile(
-    rf"{_NUMBER_BEFORE}(?<![A-Za-z0-9_./)\]]:)(?<![A-Za-z0-9_-]=)(?<![A-Za-z_-]/)"
+    rf"{_NUMBER_BEFORE}(?<![A-Za-z0-9_./)\]]:)(?<![A-Za-z0-9_-]=)"
     rf"(?P<{_NUMBER_GROUP}>(?P<{_FIRST_GROUP}>{_REPRESENTATIVE_FIRST}){_DASH}(?P<{_SECOND_GROUP}>\d{{4}}))"
     rf"{_NUMBER_AFTER}"
 )
 # A run of digits without separators, standing alone: a prefix in use and a subscriber number that starts with 2 to
-# 9, or a 050x safe number of twelve digits, written with 0 or +82.
+# 9, or a 050x safe number of twelve digits, written with 0 or +82; one inside a path names a folder or a file
+# (_is_inside_path).
 _BARE_PATTERN = re.compile(
     rf"{_NUMBER_BEFORE}(?P<{_NUMBER_GROUP}>(?:(?:\+82|\(\+82\))0?|0)(?:{_PREFIX}[2-9]\d{{6,7}}|50\d{{9}}))"
     rf"{_NUMBER_AFTER}"
@@ -144,7 +145,42 @@ _PATTERNS = (
     _LOOSE_PAIR_PATTERN,
     _BRACKETED_PATTERN,
     _SEPARATED_PATTERN,
-    _BARE_PATTERN,
+)
+# A run of digits standing alone, or a representative number, inside a path names a folder or a file, as the
+# second-brain notes' temporary folders did on 2026-12-29 ("/private/tmp/claude-502/s/<digits>"). Since a miss sends a
+# number to another vendor, a path is read only where its shape leaves no list of numbers or labels: a root ("/",
+# "//", "C:\\") and a folder named with a letter before the digits, or "~/", "./", "../" alone; two folders before
+# them, one of them named as files are ("claude-502", "my_notes", "plan.md"), not as words or labels ("T/F", "AM/PM");
+# two folders after them, or a file with a lower-case extension. A slash with nothing named before it ("/<number>",
+# "<number> / <number>"), a name of digits, dashes, or dots ("<number>/<number>", "2026-12-29/01"), and a phone word
+# or field name on either side ("tel/fax/<number>", "<number>/tel.no", "tel://kr/<number>") leave the number masked.
+# A backslash separates folders only after a drive letter, since JSON text writes escapes with it ("\\uac8c/").
+_PATH_CONTEXT = 160
+_PATH_CHARACTER = r"[A-Za-z0-9_.~-]"
+_PATH_SEGMENT = rf"{_PATH_CHARACTER}{{1,128}}"
+_PATH_START = r"""(?:\A|(?<=[\s"'`(\[<=:,]))"""
+_PATH_BEFORE_PATTERN = re.compile(
+    rf"{_PATH_START}(?:"
+    rf"(?P<rooted>(?:[A-Za-z]:)?/{{1,2}}(?:{_PATH_SEGMENT}/)+|[A-Za-z]:\\(?:{_PATH_SEGMENT}\\)+)"
+    rf"|(?P<home>(?:~|\.{{1,2}})/(?:{_PATH_SEGMENT}/)*)"
+    rf"|(?P<relative>(?:{_PATH_SEGMENT}/){{2,}})"
+    rf")\Z"
+)
+_PATH_EXTENSION = r"\.[a-z][a-z0-9]{1,7}"
+_PATH_AFTER_PATTERN = re.compile(
+    rf"(?:/{_PATH_SEGMENT}){{2,}}/|/(?:{_PATH_SEGMENT}/)*{_PATH_SEGMENT}{_PATH_EXTENSION}(?!{_PATH_CHARACTER})"
+)
+_PATH_ROOTED_GROUP = "rooted"
+_PATH_HOME_GROUP = "home"
+_PATH_SEPARATORS = re.compile(r"[/\\]+")
+_PATH_LETTER = re.compile(r"[A-Za-z]")
+_PATH_FILE_NAME = re.compile(rf"[A-Za-z][A-Za-z0-9]*[-_]|[-_][A-Za-z]|{_PATH_EXTENSION}\Z")
+_PATH_WORD_SPLIT = re.compile(r"[._~-]+")
+_PATH_PHONE_WORDS = frozenset(f"{_FIELD_NAMES}|{_LOOSE_FIELD_NAMES}|phones|faxes|sms|ars|call|cs|h|p".split("|"))
+_PATH_FIELD_BEFORE = re.compile(
+    rf"{_NAME_BEFORE}(?:{_FIELD_NAMES}|{_LOOSE_FIELD_NAMES}){_NAME_NUMBER}{_CLOSE_QUOTE}"
+    rf"(?:{_PAIR_SEPARATOR}{_OPEN_QUOTE}|[ \t]*[:=])\Z",
+    re.IGNORECASE,
 )
 # Measured 2026-12-28 on 5.8 GB of conversations: 15xx to 18xx pairs with the second just above the first were
 # mostly line, page, or list ranges, and the real numbers among them stood near words such as 대표번호, 상담, or
@@ -179,6 +215,13 @@ _PHONE_WORDS = re.compile(
 )
 _PHONE_WORDS_AFTER = re.compile(
     r"[ \t]*(?:\((?:유료|무료)|\(?(?:\d번|고객|대표|문의|상담|콜센터|ARS(?![A-Za-z])))", re.IGNORECASE
+)
+# A phone word shortly before the path on its line ("전화 <number>/index.html", "tel://kr/<number>") makes the
+# path a number's value.
+_PATH_WORD_CONTEXT = 24
+_PATH_WORDS_BEFORE = re.compile(
+    rf"{_PHONE_WORDS.pattern}|{_FIELD_NAMES}|(?<![A-Za-z])(?:{_LOOSE_FIELD_NAMES}|call)(?![A-Za-z])",
+    re.IGNORECASE,
 )
 # An en or em dash is the typesetting mark for a range of numbers, not a separator printed in phone numbers.
 _RANGE_DASHES = "\u2013\u2014"
@@ -632,6 +675,11 @@ def _find_numbers(text: str, field: _Field) -> Iterator[_Span]:
     for pattern in patterns:
         for found in pattern.finditer(text):
             yield _Span(found.start(_NUMBER_GROUP), found.end(_NUMBER_GROUP))
+    for found in _BARE_PATTERN.finditer(text):
+        bare = _Span(found.start(_NUMBER_GROUP), found.end(_NUMBER_GROUP))
+
+        if not _is_inside_path(text, bare):
+            yield bare
     for found in _TAG_PATTERN.finditer(text):
         tag_pattern = _read_field(found.group(_TAG_GROUP)).value_pattern
         value = found.group(_VALUE_GROUP)
@@ -640,8 +688,63 @@ def _find_numbers(text: str, field: _Field) -> Iterator[_Span]:
         if tag_pattern is not None and tag_pattern.fullmatch(value.strip()):
             yield _Span(start, start + len(value.strip()))
     for found in _REPRESENTATIVE_PATTERN.finditer(text):
-        if not _is_range(found, text):
-            yield _Span(found.start(_NUMBER_GROUP), found.end(_NUMBER_GROUP))
+        representative = _Span(found.start(_NUMBER_GROUP), found.end(_NUMBER_GROUP))
+
+        if not _is_range(found, text) and not _is_inside_path(text, representative):
+            yield representative
+
+
+def _is_inside_path(text: str, span: _Span) -> bool:
+    window_start = max(0, span.start - _PATH_CONTEXT)
+    before = _PATH_BEFORE_PATTERN.search(text, window_start, span.start)
+    after = _PATH_AFTER_PATTERN.match(text, span.end, span.end + _PATH_CONTEXT)
+    names = [found.group() for found in (before, after) if found is not None]
+    is_named_before = before is not None and _is_folder_chain(before)
+    is_named_after = after is not None and _has_letter_name(after.group())
+    path_start = span.start if before is None else before.start()
+    has_field_before = _PATH_FIELD_BEFORE.search(text, window_start, path_start) is not None
+
+    return (
+        (is_named_before or is_named_after)
+        and not has_field_before
+        and not _has_path_word_before(text, path_start)
+        and not any(map(_has_phone_name, names))
+    )
+
+
+def _is_folder_chain(before: re.Match[str]) -> bool:
+    """A rooted path needs a folder named with a letter; one without a root needs a folder named as files are."""
+    if before.group(_PATH_HOME_GROUP) is not None:
+        return True
+    elif before.group(_PATH_ROOTED_GROUP) is not None:
+        return _has_letter_name(before.group())
+    else:
+        return any(_PATH_FILE_NAME.search(part) for part in _list_path_names(before.group()))
+
+
+def _has_letter_name(path: str) -> bool:
+    return any(_PATH_LETTER.search(part) for part in _list_path_names(path))
+
+
+def _has_path_word_before(text: str, path_start: int) -> bool:
+    window_start = max(0, path_start - _PATH_WORD_CONTEXT)
+    line_start = path_start - len(_cut_line_start(text[window_start:path_start]))
+
+    return _has_unmasked_word(_PATH_WORDS_BEFORE, text, line_start, path_start)
+
+
+def _has_phone_name(path: str) -> bool:
+    """Labels are written with dots, numbers, and joined words ("tel1", "store_tel", "H.P"), so a part counts when
+    any word in it names a phone."""
+    return any(
+        _read_field(part) is not _NO_FIELD
+        or not _PATH_PHONE_WORDS.isdisjoint(word.lower() for word in _PATH_WORD_SPLIT.split(part))
+        for part in _list_path_names(path)
+    )
+
+
+def _list_path_names(path: str) -> list[str]:
+    return [part for part in _PATH_SEPARATORS.split(path) if part and not part.endswith(":")]
 
 
 def _is_range(found: re.Match[str], text: str) -> bool:
@@ -666,7 +769,11 @@ def _is_range(found: re.Match[str], text: str) -> bool:
 
 def _has_phone_word(text: str, start: int, end: int) -> bool:
     """The word in a mark left by an earlier masking names no phone, also where the context cuts the mark."""
-    return any(not _is_mask_word(text, found.start()) for found in _PHONE_WORDS.finditer(text, start, end))
+    return _has_unmasked_word(_PHONE_WORDS, text, start, end)
+
+
+def _has_unmasked_word(words: re.Pattern[str], text: str, start: int, end: int) -> bool:
+    return any(not _is_mask_word(text, found.start()) for found in words.finditer(text, start, end))
 
 
 def _is_mask_word(text: str, position: int) -> bool:
