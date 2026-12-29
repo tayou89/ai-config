@@ -71,6 +71,7 @@ from session_lineage import (
     read_worktree_path,
 )
 from workflow_policy import (
+    COMMONDIR_FILE,
     GIT_DIRECTORY_NAME,
     GitReadError,
     find_repository_root,
@@ -119,7 +120,6 @@ _STATUS_SEPARATOR = "\0"
 _FIELD_SEPARATOR = " "
 _HASH_CHUNK_BYTES = 1 << 20
 _GITDIR_PREFIX = "gitdir:"
-COMMONDIR_FILE = "commondir"
 _WORKTREE_LINK_FILE = "gitdir"
 _REPOSITORY_VARIABLES = frozenset(
     {"GIT_DIR", "GIT_WORK_TREE", "GIT_COMMON_DIR", "GIT_OBJECT_DIRECTORY", "GIT_INDEX_FILE"}

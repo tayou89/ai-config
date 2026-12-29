@@ -87,8 +87,7 @@ def record_direct_workflow(checkout: Path) -> None:
 
 def load_script(name: str) -> ModuleType:
     """Import a script whose file name has hyphens, with the scripts folder importable as the hooks have it."""
-    if str(SCRIPTS_DIRECTORY) not in sys.path:
-        sys.path.insert(0, str(SCRIPTS_DIRECTORY))
+    add_scripts_path()
     path = SCRIPTS_DIRECTORY / f"{name}.py"
     specification = importlib.util.spec_from_file_location(name.replace("-", "_"), path)
 
@@ -100,6 +99,22 @@ def load_script(name: str) -> ModuleType:
         return module
     else:
         raise ImportError(f"Python cannot load {path} as a module")
+
+
+def add_scripts_path() -> None:
+    if str(SCRIPTS_DIRECTORY) not in sys.path:
+        sys.path.insert(0, str(SCRIPTS_DIRECTORY))
+
+
+def make_scratch_root() -> str:
+    """Claude Code's scratch root for this account, as the guards read it, made when missing, so a test's practice
+    repositories and copies sit where the guards treat them as a session's own."""
+    add_scripts_path()
+    policy = importlib.import_module("workflow_policy")
+    root = str(policy.SCRATCH_ROOT.format(uid=os.getuid()))
+
+    os.makedirs(root, exist_ok=True)
+    return root
 
 
 class WorkflowWorld:

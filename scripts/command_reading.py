@@ -11,12 +11,12 @@ import dataclasses
 import os
 import re
 import shutil
-import stat
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 from pathlib import Path
 
 from orca_calls import ORCA_ROUTING_VARIABLES, is_orca_call, is_routing_assigned, writes_no_folder
+from plain_files import is_single_plain_file
 from remote_hosts import SSH_PROGRAM
 from shell_command import (
     ANY_SHELL_BUILTIN_NAMES,
@@ -26,6 +26,7 @@ from shell_command import (
     FIND_PROGRAM,
     FIND_PROGRAMS,
     FIND_REMOVING_ACTIONS,
+    FOLDER_MAKER_PROGRAM,
     GH_ACCOUNT_VARIABLES,
     GH_EXECUTABLES,
     GH_HOST_VARIABLE,
@@ -36,6 +37,7 @@ from shell_command import (
     IN_PLACE_EDITORS,
     LAST_ARGUMENT_NAME,
     LITERAL_TEXT_PROGRAM,
+    MOVE_PROGRAM,
     NAME_REFERENCE_KEY,
     OPTION_END,
     OPTION_PREFIX,
@@ -94,7 +96,16 @@ _READING_GIT_SUBCOMMANDS = frozenset(
         "status",
     },
 )
-_PROGRAM_RUNNING_GIT_OPTIONS = ("--output", "--ext-diff", "--textconv", "--open-files-in-pager", "-O")
+# Reading subcommands that reach a remote, which runs a program on this computer: the upload program for a local or SSH
+# remote, and `git-remote-<name>` from the program path for a `<name>::` address (review of the code, 2026-12-30).
+REMOTE_READING_GIT_SUBCOMMANDS = frozenset({"fetch"})
+# Long git options that run a program on this computer, `git fetch --upload-pack` included for a local or SSH remote,
+# and the short one, `git grep -O`; Git also takes any start of a long option no other option shares, as `--upl`,
+# and short options bundled, as `-nO` (reviews of the code, 2026-12-30).
+_PROGRAM_RUNNING_GIT_OPTION_NAMES = ("output", "ext-diff", "textconv", "open-files-in-pager", "upload-pack")
+_PROGRAM_RUNNING_GIT_LETTER = "O"
+# Whole option names that are also the start of one above, which Git reads as themselves, as `git diff --text`.
+_WHOLE_GIT_OPTION_STARTS = frozenset({"text"})
 _CACHE_NAMES = frozenset({"__pycache__", ".mypy_cache", ".ruff_cache", ".pytest_cache", ".DS_Store"})
 _CACHE_TRASHING_PROGRAMS = frozenset({"trash", "trash-put"})
 _TRASH_OPTIONS = frozenset({"-d", "--directory", "-f", "--force", "-r", "-R", "--recursive", "-v", "--verbose"})
@@ -170,7 +181,23 @@ _STASH_SUBCOMMAND = "stash"
 _STASH_READ_ACTIONS = frozenset({"list", "show"})
 _REFLOG_SUBCOMMAND = "reflog"
 _REFLOG_READ_ACTIONS = frozenset({"show", "list", "exists"})
-_GIT_PROGRAM_PLACE_OPTIONS = ("--config-env", "--exec-path")
+_GIT_CONFIG_ENV_PREFIX = "--config-env"
+# Variables that change only how a program prints or whom a commit names, never which program runs, what it starts, or
+# where it writes: the commit author and committer, the language, and the time zone (reviews of the code, 2026-12-30).
+PLAIN_CALL_VARIABLES = frozenset(
+    {
+        "GIT_AUTHOR_NAME",
+        "GIT_AUTHOR_EMAIL",
+        "GIT_AUTHOR_DATE",
+        "GIT_COMMITTER_NAME",
+        "GIT_COMMITTER_EMAIL",
+        "GIT_COMMITTER_DATE",
+        "LANG",
+        "LC_ALL",
+        "TZ",
+    },
+)
+_GIT_PROGRAM_PLACE_OPTIONS = (_GIT_CONFIG_ENV_PREFIX, "--exec-path")
 _CLEAN_SUBCOMMAND = "clean"
 _CLEAN_DRY_RUN_LETTER = "n"
 _CLEAN_INTERACTIVE_LETTER = "i"
@@ -283,7 +310,6 @@ _NAME_COPYING_SWITCHES = {
 _COPY_PROGRAM = "cp"
 _LINK_PROGRAM = "ln"
 _SYMBOLIC_LINK_LETTER = "s"
-_SINGLE_LINK_COUNT = 1
 # Programs that read the variables that make a program run another, such as GH_PAGER, when the line exports them.
 _VARIABLE_READING_PROGRAMS = frozenset({_GH_PROGRAM, "git"})
 # Programs that change only the folder or read another program's output, which may share a line with a literal
@@ -316,7 +342,7 @@ _GIT_SUBMODULE_READINGS = frozenset({_GIT_SUBMODULE_DEFAULT_ACTION, "summary"})
 _GIT_FOLDER_NAME = ".git"
 _REPOSITORY_SETTING = re.compile(r"(?:remote|url|include|includeif)(?:\..+)?", re.IGNORECASE)
 _UNPLACED_WRITERS = frozenset({"tar", "bsdtar", "gtar", "unzip", "ditto", "cpio", "pax", "7z", "7za", "7zz"})
-_LISTED_WRITERS = EVERY_OPERAND_WRITERS | DESTINATION_WRITERS
+LISTED_WRITERS = EVERY_OPERAND_WRITERS | DESTINATION_WRITERS
 _GIT_PATCH_APPLIERS = frozenset({_APPLY_SUBCOMMAND, "am"})
 # Shell commands that run no other code and write no file, which `is_reading_call` does not list; the others, such as
 # `jobs -x`, `let`, `set -x`, `trap`, and `fc`, may run code (review of the code, 2026-12-27).
@@ -349,6 +375,15 @@ _SILENT_SHELL_BUILTINS = frozenset(
 # `env` with no word only prints the environment, as in `-c "$(env)"`.
 _ENVIRONMENT_PRINTER = "env"
 _FOLDER_MERGING_PROGRAM = "ditto"
+# Of the file commands the parser lists, those known to make no link whatever their options, written out so a command
+# added to the parser's lists counts as making links until judged; `cp` and `mv` are judged by their words, and every
+# other one, as `ln`, `install -l`, `rsync`, or `scp`, may make or copy one (reviews of the code, 2026-12-30).
+LINKLESS_WRITERS = frozenset({"rm", "rmdir", "unlink", "touch", FOLDER_MAKER_PROGRAM, "truncate"})
+# Git subcommands that keep the working tree as it is, writing only into the Git folder or where their words name;
+# others, as `checkout` and `apply`, write content that may hold links (review of the code, 2026-12-30).
+PLACED_WRITE_GIT_SUBCOMMANDS = frozenset(
+    {"add", "stage", "commit", "config", "tag", "branch"},
+)
 _TAR_PROGRAM = "tar"
 _PROGRAM_SEARCH_VARIABLE = "PATH"
 _SEARCH_PATH_NAMES = frozenset({_PROGRAM_SEARCH_VARIABLE, SEARCH_PATH_ARRAY})
@@ -633,7 +668,7 @@ def _read_reading_name(call: CommandCall) -> str:
     """The program a call runs, for the reader test, reading Claude Code's own program under a tool's name as that
     tool, as `read_embedded_tool` describes."""
     if call.argv:
-        return read_embedded_tool(call.argv[0], call.assignments) or read_installed_program_name(call.argv[0])
+        return read_embedded_tool(call.argv[0], call.assignments) or call.read_installed_name()
     else:
         return ""
 
@@ -669,7 +704,8 @@ def _is_reading_git(git_command: GitCommand, call: CommandCall) -> bool:
     name a program (a pager, a diff driver); a configuration Git reads from the environment makes the call writing."""
     subcommand, arguments = git_command.subcommand, git_command.arguments
     has_configuration = not gives_only_display_settings(git_command)
-    runs_program = any(argument.startswith(_PROGRAM_RUNNING_GIT_OPTIONS) for argument in arguments)
+    places_program = any(option.startswith(_GIT_PROGRAM_PLACE_OPTIONS) for option in git_command.global_options)
+    runs_program = places_program or any(map(is_program_running_git_option, arguments))
 
     if has_configuration or runs_program:
         return False
@@ -682,7 +718,7 @@ def _is_reading_git(git_command: GitCommand, call: CommandCall) -> bool:
     elif subcommand == _STASH_SUBCOMMAND:
         return bool(arguments[:1]) and arguments[0] in _STASH_READ_ACTIONS
     elif subcommand == _REFLOG_SUBCOMMAND:
-        return _is_plain_git_call(call, git_command) and _is_reflog_listing(arguments)
+        return is_plain_git_call(call, git_command) and _is_reflog_listing(arguments)
     elif subcommand == _CLEAN_SUBCOMMAND:
         return is_git_clean_dry_run(arguments)
     elif subcommand == _APPLY_SUBCOMMAND:
@@ -691,14 +727,29 @@ def _is_reading_git(git_command: GitCommand, call: CommandCall) -> bool:
         return subcommand in _READING_GIT_SUBCOMMANDS
 
 
+def is_program_running_git_option(argument: str) -> bool:
+    """Whether a git argument is or may be read as an option that runs a program: a long option whose written name
+    starts a program-running one, unless it is a whole option of its own, or a bundle of short options holding that
+    letter, a value bundled in, as `-eOops`, counting too."""
+    if argument.startswith(_LONG_OPTION_PREFIX):
+        name = argument[len(_LONG_OPTION_PREFIX) :].split(VALUE_SEPARATOR, 1)[0]
+        is_start = any(option.startswith(name) for option in _PROGRAM_RUNNING_GIT_OPTION_NAMES)
+
+        return bool(name) and is_start and name not in _WHOLE_GIT_OPTION_STARTS
+    else:
+        return argument.startswith(OPTION_PREFIX) and _PROGRAM_RUNNING_GIT_LETTER in argument[1:]
+
+
 def gives_only_display_settings(git_command: GitCommand) -> bool:
     """Whether every `-c` setting a git call gives only changes how Git prints, which runs no program and lasts only
     for that call, with a key and value written out in plain words, since `color.$X` or `color.ui=$X` may bring
-    another `-c` when the line runs (review of the plan, 2026-12-28)."""
+    another `-c` when the line runs (review of the plan, 2026-12-28); a setting `--config-env` gives from a
+    variable is not written out (review of the code, 2026-12-30)."""
     global_options = git_command.global_options
     settings = (_read_git_config_setting(global_options, index) for index in range(len(global_options)))
+    gives_environment = any(option.startswith(_GIT_CONFIG_ENV_PREFIX) for option in global_options)
 
-    return all(
+    return not gives_environment and all(
         is_display_git_setting(key) and _DISPLAY_GIT_VALUE_PATTERN.fullmatch(value) is not None
         for key, value in (setting for setting in settings if setting is not None)
     )
@@ -709,17 +760,24 @@ def is_display_git_setting(key: str) -> bool:
     return _DISPLAY_GIT_SETTING_PATTERN.fullmatch(key) is not None
 
 
-def _is_plain_git_call(call: CommandCall, git_command: GitCommand) -> bool:
+def is_plain_git_call(call: CommandCall, git_command: GitCommand, allowed_names: frozenset[str] = frozenset()) -> bool:
     """Whether the installed git runs with every word known before the line runs and nothing on the call or the line
     that may pick another git or a program it runs: no variable set there, as `GIT_EXEC_PATH`, a loader's, or a
     hashed path, and no `--config-env` or `--exec-path`, since `xargs git reflog` or `git reflog $X` may get
     `expire` and a git from elsewhere may do anything (reviews of the plan and the code, 2026-12-28). Only a reflog
-    reads so for now; the other reading subcommands keep their wider reading until a change of their own."""
-    program = read_installed_program_name(call.argv[0]) if call.argv else ""
-    set_names = {*(name for name, _ in call.assignments), *(call.line_variables - {LAST_ARGUMENT_NAME})}
+    reads so for now; the other reading subcommands keep their wider reading until a change of their own. A caller
+    may allow names that only label what Git writes, such as the author ones a practice commit may set."""
+    program = call.read_installed_name()
     places_program = any(option.startswith(_GIT_PROGRAM_PLACE_OPTIONS) for option in git_command.global_options)
+    is_plain = call.knows_every_word() and not sets_variables(call, allowed_names) and not places_program
 
-    return program in GIT_EXECUTABLES and call.knows_every_word() and not set_names and not places_program
+    return program in GIT_EXECUTABLES and is_plain
+
+
+def sets_variables(call: CommandCall, allowed_names: frozenset[str] = frozenset()) -> bool:
+    """Whether the call or the line before it sets a variable outside `allowed_names`, which may change the program
+    a name runs (`PATH`) or a program it starts (`EDITOR`), apart from the shell's own last-word variable."""
+    return bool(call.list_set_variables() - {LAST_ARGUMENT_NAME, *allowed_names})
 
 
 def _is_reflog_listing(arguments: Sequence[str]) -> bool:
@@ -1104,8 +1162,8 @@ def _keeps_codex_name_unrun(call: CommandCall, line: Sequence[CommandCall] | Non
     folders, since `/tmp/mv` may be anything, and only when every word is known before the line runs and no variable
     makes it run another program, set on it or earlier in the line, `PATH` included, which picks the program a bare
     name runs. A copy read out of a word, whose line is unknown, never counts (checklist review, 2026-12-21)."""
-    program = read_installed_program_name(call.argv[0]) if call.argv else ""
-    set_names = {*(name for name, _ in call.assignments), *call.line_variables}
+    program = call.read_installed_name()
+    set_names = call.list_set_variables()
     runs_program = bool(set_names & _SEARCH_PATH_NAMES) or any(map(_is_program_running_variable, set_names))
     hides_words = call.dynamic_name or bool(call.dynamic_words) or call.unknown_arguments or call.runs_unread_code
     moves_names = program in _NAME_COPYING_SWITCHES or program == _TAR_PROGRAM
@@ -1126,7 +1184,7 @@ def _is_plain_gh_search(call: CommandCall, line: Sequence[CommandCall] | None) -
     `moves_gh_account` read them for the gh writes (follow-up of 2026-12-17, after that search was refused as a Codex
     start; reviews of the plan and the code, 2026-12-28). Only a call of the line itself is read so, since a text
     read again has no line to check (`_hands_over`)."""
-    program = read_installed_program_name(call.argv[0]) if call.argv else ""
+    program = call.read_installed_name()
     commands = read_gh_commands(call) if program in GH_EXECUTABLES else []
     is_search = bool(commands) and all(
         command[:1] == (_GH_SEARCH_GROUP,) and command in GH_READ_COMMANDS for command in commands
@@ -1145,7 +1203,7 @@ def _changes_gh_lookup(call: CommandCall, line: Sequence[CommandCall] | None) ->
     """Whether the line may make a gh call run another gh or program, or read other settings, read only for a gh
     search, since the settings check reads every call's written files (30-day replay, 2026-12-28, after an `ln` to
     `apply_patch` beside it was refused)."""
-    set_names = {*(name for name, _ in call.assignments), *call.line_variables}
+    set_names = call.list_set_variables()
     hashes_program = any(name.startswith(HASHED_PROGRAM_PREFIX) for name in set_names)
 
     return sets_gh_program(call) or hashes_program or moves_gh_account(line if line is not None else [call])
@@ -1161,7 +1219,7 @@ def _opens_gh_browser(word: str) -> bool:
 def _leaves_files_named(call: CommandCall) -> bool:
     """A call that cannot make a file or a link, so it cannot make the place a copy writes lead elsewhere; a reader
     that writes a redirection's file can (second review of the code, 2026-12-22)."""
-    program = read_installed_program_name(call.argv[0]) if call.argv else ""
+    program = call.read_installed_name()
     writes = call.writes_file or bool(call.dynamic_write_targets)
 
     return not writes and (is_reading_call(call) or (program in _NAME_KEEPING_PROGRAMS and not call.dynamic_name))
@@ -1240,19 +1298,13 @@ def _is_codex_name(path: str) -> bool:
 def _is_codex_place(path: str) -> bool:
     """A new file named Codex that is not there yet, or a plain file with no other name, since writing into a file
     another hard link shares changes that other name too (second review of the code, 2026-12-22)."""
-    return _is_codex_name(path) and (not os.path.lexists(path) or _is_single_plain_file(path))
+    return _is_codex_name(path) and (not os.path.lexists(path) or is_single_plain_file(path))
 
 
 def _is_copy_source(path: str, follows_links: bool) -> bool:
     """A plain file, not a folder, whose link a move or a hard link would take as it is unless cp copies the file it
     leads to (second review of the code, 2026-12-22, after `cp -RL` copied a folder's links as files)."""
     return os.path.isfile(path) and (follows_links or not os.path.islink(path))
-
-
-def _is_single_plain_file(path: str) -> bool:
-    status = os.lstat(path)
-
-    return stat.S_ISREG(status.st_mode) and status.st_nlink == _SINGLE_LINK_COUNT
 
 
 def _is_plain_tar(arguments: list[str]) -> bool:
@@ -1741,7 +1793,7 @@ def may_trust_gh_help(call: CommandCall, calls: Sequence[CommandCall]) -> bool:
     `printf -v HOME … && gh x --help`, `/tmp/gh x --help`, `cp … gh/extensions/gh-x … && gh x --help`,
     `ssh host 'gh x --help'`)."""
     others = [other for other in calls if other is not call]
-    is_installed_gh = bool(call.argv) and read_installed_program_name(call.argv[0]) in GH_EXECUTABLES
+    is_installed_gh = call.read_installed_name() in GH_EXECUTABLES
 
     return (
         is_installed_gh
@@ -1814,7 +1866,7 @@ def sets_gh_program(call: CommandCall) -> bool:
     browser, or pager, gh 2.107.0 `gh help environment`) or that changes which program runs or what it loads: `PATH`,
     `GH_PATH`, Git's program variables for the Git gh starts, and the loader's library variables (check of the pull
     request, 2026-12-22, after `GH_EDITOR=… gh pr comment 5 -e` passed)."""
-    set_names = {*(name for name, _ in call.assignments), *call.line_variables}
+    set_names = call.list_set_variables()
     names_program = any(map(_is_program_running_variable, set_names))
 
     return names_program or not set_names.isdisjoint(_GH_PROGRAM_VARIABLES) or _binds_program_running_variable(call)
@@ -1833,6 +1885,15 @@ def moves_gh_account(calls: Sequence[CommandCall]) -> bool:
     )
 
 
+def may_change_repositories(calls: Sequence[CommandCall], folders: Sequence[str | None]) -> bool:
+    """Whether a call of the line may make, replace, or move the repository Git finds from these folders, or change its
+    remotes or the settings Git reads them with: a repository maker, a remote or address change, a variable that
+    points Git elsewhere, or a write, removal, or unpacker that reaches a folder, a folder above it, or a `.git`
+    folder, or whose places the parser cannot list (review of the code, 2026-12-29, after a removal of `.git/HEAD`
+    let Git find an outer repository)."""
+    return any(_changes_repositories(call) or _may_fill_folders(call, list(folders)) for call in calls)
+
+
 def moves_gh_repository(calls: Sequence[CommandCall]) -> bool:
     """Whether a call of the line may change which repository gh picks for another: `GH_REPO` or `GH_HOST` set in any
     way the parser records, or `gh repo set-default` (review of the code, 2026-12-17), or a call that may make a
@@ -1847,10 +1908,8 @@ def moves_gh_repository(calls: Sequence[CommandCall]) -> bool:
         is_variable_change(call, GH_REPOSITORY_VARIABLE)
         or is_variable_change(call, GH_HOST_VARIABLE)
         or changes_gh_default_repository(call)
-        or _changes_repositories(call)
-        or _may_fill_folders(call, gh_folders)
         for call in calls
-    )
+    ) or may_change_repositories(calls, gh_folders)
 
 
 def _may_write_unlisted(call: CommandCall) -> bool:
@@ -1869,7 +1928,7 @@ def _may_write_unlisted(call: CommandCall) -> bool:
     )
     hides_targets = call.dynamic_name or call.unknown_arguments or bool(call.uncounted_words)
     is_listed = not hides_targets and (
-        program in _LISTED_WRITERS
+        program in LISTED_WRITERS
         or program in GH_EXECUTABLES
         or (git_command is not None and not is_git_patch)
         or written in _SILENT_SHELL_BUILTINS
@@ -1927,33 +1986,67 @@ def _may_fill_folders(call: CommandCall, folders: list[str | None]) -> bool:
         return any(_reaches_folder(place, folder) for place in places for folder in folders)
 
 
+def may_make_links(call: CommandCall) -> bool:
+    """Whether a file command the parser lists may make or move a link, which may lead a later write on the line
+    elsewhere before a hook can resolve it: a `cp` given any option, since `-R`, `-a`, `-P`, and `-l` copy or make
+    links, an `mv` whose source is a folder or a link, or lies where the line alone knows, `ditto`, and every listed
+    command but those known to make none (`LINKLESS_WRITERS`), so a command added to the list counts until judged
+    (reviews of the code, 2026-12-30). Other programs are the caller's to judge, as readers and unlisted writers."""
+    program = call.read_installed_name()
+    arguments = call.argv[1:]
+    words = [argument for argument in arguments if not argument.startswith(OPTION_PREFIX)]
+
+    if program == _COPY_PROGRAM:
+        return len(words) < len(arguments)
+    elif program == MOVE_PROGRAM:
+        return any(_may_hold_links(_join_place(call.cwd, word)) for word in words[:-1])
+    else:
+        return program == _FOLDER_MERGING_PROGRAM or (program in LISTED_WRITERS and program not in LINKLESS_WRITERS)
+
+
+def _may_hold_links(place: str | None) -> bool:
+    return place is None or os.path.islink(place) or os.path.isdir(place)
+
+
 def _join_place(cwd: str | None, place: str) -> str | None:
     """A written place as an absolute path, `~` expanded as the shell does, so it matches a later `cd ~/r`; None when
-    it is relative to a folder known only when the line runs."""
+    it is relative to a folder known only when the line runs. It keeps any `..` as written, since after a link it
+    leads from the link's target, which only resolving the links first shows, as `r/../HEAD` with `r` a link to
+    `.git/refs` (review of the code, 2026-12-30)."""
     expanded = os.path.expanduser(place)
 
     if cwd is None and not os.path.isabs(expanded):
         return None
     else:
-        return os.path.normpath(os.path.join(cwd or os.sep, expanded))
+        return os.path.join(cwd or os.sep, expanded)
 
 
 def _reaches_folder(place: str | None, folder: str | None) -> bool:
-    """Whether a written place may change the repository Git finds from a folder: an unknown one, one inside a
-    `.git` folder, or the folder itself or one above it, which a copy, move, or link may replace whole. Both are
-    compared without case, since this Mac's disks ignore it, and `place` is already normalized, so only a root `/`
-    ends with a separator."""
+    """Whether a written place may change the repository Git finds from a folder: an unknown one, or one that, as
+    written or with links resolved, reaches it (`_is_place_over`), since a link made earlier may lead a write into a
+    Git folder or above the folder under another name, and a `..` after a link leads from its target (reviews of the
+    code, 2026-12-30)."""
     if place is None or folder is None:
         return True
     else:
-        folder_key = os.path.normpath(folder).casefold()
-        place_key = place.casefold()
+        places = (os.path.normpath(place), os.path.realpath(place))
+        folders = (os.path.normpath(folder), os.path.realpath(folder))
 
-        return (
-            _GIT_FOLDER_NAME in Path(place_key).parts
-            or folder_key == place_key
-            or folder_key.startswith(place_key.rstrip(os.sep) + os.sep)
-        )
+        return any(_is_place_over(place_path, folder_path) for place_path in places for folder_path in folders)
+
+
+def _is_place_over(place: str, folder: str) -> bool:
+    """Whether a place is inside a `.git` folder, or is the folder itself or one above it, which a copy, move, or link
+    may replace whole. Both are compared without case, since this Mac's disks ignore it, and both are normalized, so
+    only a root `/` ends with a separator."""
+    folder_key = folder.casefold()
+    place_key = place.casefold()
+
+    return (
+        _GIT_FOLDER_NAME in Path(place_key).parts
+        or folder_key == place_key
+        or folder_key.startswith(place_key.rstrip(os.sep) + os.sep)
+    )
 
 
 def _leaves_line_unchanged(call: CommandCall) -> bool:

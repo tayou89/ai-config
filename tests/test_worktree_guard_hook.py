@@ -5,8 +5,10 @@ from __future__ import annotations
 
 import json
 import os
+import shutil
 import subprocess
 import sys
+import tempfile
 import unittest
 from pathlib import Path
 from unittest import mock
@@ -19,7 +21,7 @@ from ssh_fakes import (
     FakeSsh,
     write_fake_ssh,
 )
-from workflow_world import BASE, SCRIPTS_DIRECTORY, WorkflowWorld, load_script
+from workflow_world import BASE, SCRIPTS_DIRECTORY, WorkflowWorld, load_script, make_scratch_root
 
 HOOK_SCRIPT = SCRIPTS_DIRECTORY / "worktree-guard-hook.py"
 SHELL_GUARD_SCRIPT = SCRIPTS_DIRECTORY / "shell-guard-hook.py"
@@ -29,6 +31,7 @@ PASS = "pass"
 WRAPPER = "python3 ~/.claude/scripts/claude-commit.py 'Fix: x' a.txt"
 SESSION_ID = "worktree-guard-hook-test"
 SUBAGENT_ID = "a0123456789abcdef"
+SCRATCH_ROOT = make_scratch_root()
 
 
 class WorktreeGuardHookTest(unittest.TestCase):
@@ -622,6 +625,51 @@ class WorktreeGuardHookTest(unittest.TestCase):
                 self.assertEqual("--from-upstream --apply" in reason, hinted)
                 self.assertEqual("without changing the working files" in reason, hinted)
                 self.assertEqual("git show <remote>/<base>:<path>" in reason, hinted)
+
+    def test_removing_a_file_that_is_not_there_leaves_the_checkout_as_it_was(self) -> None:
+        """A cleanup at the end of a line whose `cd` to a test folder may not have run removes nothing in the original
+        checkout when its files are not there, so it passes, while a removal that may reach a file there stays refused
+        (row on a test-folder cleanup read as a write here, approved 2026-12-27)."""
+        test_folder = self.world.root / "test-folder"
+        cases = [
+            ("rm -f missing.py", PASS),
+            ("rm -rf missing-folder", PASS),
+            (f"cp README.md {test_folder}/x && cd {test_folder}; rm -f test_repro_second.py", PASS),
+            ("rm -f README.md", DENY),
+            ("rm -f missing.py README.md", DENY),
+            ("rm -f *.py", DENY),
+            ("rm -f README.md(N)", DENY),
+            ("rm -f README.m{d,x}", DENY),
+            ('rm -f "$x"', DENY),
+            ("echo missing.py | xargs rm -f", DENY),
+            ("mv missing.py other.py", DENY),
+            ("rm -f missing.py > out.txt", DENY),
+        ]
+
+        test_folder.mkdir()
+        for command, expected in cases:
+            with self.subTest(command=command):
+                self.assertEqual(self.bash(command, self.original), expected)
+
+    def test_a_clone_in_the_scratch_root_is_no_original_checkout(self) -> None:
+        """A test clone that carries the workflow file in Claude Code's scratch root is the session's own copy, not the
+        checkout sessions share, while a link there to the original checkout, or a copy whose `.git` links to its Git
+        folder, still reaches it (row on a test clone in a temporary folder, approved 2026-12-27)."""
+        temporary = Path(tempfile.mkdtemp(dir=SCRATCH_ROOT)).resolve()
+        clone = temporary / "clone"
+        link = temporary / "link"
+        git_link = temporary / "git-link"
+
+        self.addCleanup(shutil.rmtree, temporary)
+        self.world.git(self.world.root, "clone", "-q", str(self.original), str(clone))
+        link.symlink_to(self.original)
+        shutil.copytree(clone, git_link, ignore=shutil.ignore_patterns(".git"))
+        (git_link / ".git").symlink_to(self.original / ".git")
+        self.assertEqual(self.bash("rm README.md && git commit -qam x", clone), PASS)
+        self.assertEqual(self.run_hook("Edit", {"file_path": str(clone / "README.md")}, clone), PASS)
+        self.assertEqual(self.run_hook("Edit", {"file_path": str(link / "README.md")}, temporary), DENY)
+        self.assertEqual(self.bash(f"rm {link}/README.md", temporary), DENY)
+        self.assertEqual(self.bash("git checkout -qb x", git_link), DENY)
 
     def test_the_same_commands_pass_in_a_task_worktree(self) -> None:
         for command in ("echo x > a.txt", "git commit -m x", "git pull", WRAPPER):
