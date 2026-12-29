@@ -114,6 +114,12 @@ READABLE_TEXTS = {
     "line ranges joined by en dashes": "600, 1550\u20132900, 3140",
     "range joined by an em dash": "1600\u20142700",
     "code-quoted line range before a unit": "(`1850-5080`줄)",
+    "trademark application number": "상표 출원번호 40-2024-0123456",
+    "trademark registration number": "등록번호 40-1234567",
+    "patent application number": "10-2016-0012345",
+    "business registration number": "사업자등록번호 123-45-67890",
+    "corporate registration number": "법인등록번호 110111-1234567",
+    "mail-order business report number": "제2024-서울강남-01234호",
 }
 
 
@@ -146,6 +152,125 @@ class PhoneNumbersTest(unittest.TestCase):
         for name, text in READABLE_TEXTS.items():
             with self.subTest(name):
                 self.assertEqual(mask(text), text)
+
+    def test_digits_in_a_path_stay_readable_and_numbers_in_a_list_stay_masked(self) -> None:
+        """Digits inside a path name a folder or a file, as the second-brain notes' temporary folders did on
+        2026-12-29; a slash with no folder before it, a name of digits alone, a phone word, or a JSON escape before
+        the slash may separate two numbers, so those stay masked."""
+        digits = make_phone("031", "234", "5678", separator="")
+        mobile = make_phone("010", "2345", "6789", separator="")
+        representative = make_phone("1588", "1234")
+        paths = [
+            f"/private/tmp/claude-502/s/{digits}",
+            f"/private/tmp/claude-502/{digits}",
+            f"tmp/claude-502/s/{digits}",
+            f"claude-502/s/{digits}",
+            f"~/{digits}",
+            f"./{digits}",
+            f"C:\\Users\\me\\{digits}",
+            f"https://example.com/posts/{digits}",
+            f"Write {digits}/scratchpad/notes.md",
+            f"Write {digits}/scratchpad/tscheck/new/mods",
+            f"{digits}/notes.md",
+            f"~/{representative}",
+            f"https://example.com/v2/{representative}",
+        ]
+        lists = {
+            f"{digits}/{mobile}": 2,
+            f"전화 {digits} /{mobile}": 2,
+            f"{digits} / {mobile}": 2,
+            f"{digits}\\/{mobile}": 2,
+            f'"{digits}"/{mobile}': 2,
+            f"'{digits}'/{mobile}": 2,
+            f'"본점"/{mobile}': 1,
+            f"전화/{mobile}": 1,
+            f"{mobile}/팩스": 1,
+            f"tel/{mobile}": 1,
+            f"Tel/Fax/{mobile}": 1,
+            f"{mobile}/fax": 1,
+            f"{mobile}/SMS/info": 1,
+            f"{representative}/ARS": 1,
+            f"{representative}/edit": 1,
+            f"see {representative}/edit/1": 1,
+            f"see tmp/123/{digits}": 1,
+            f"/{mobile}": 1,
+            f"s/{mobile}": 1,
+            f"?q={mobile}/info": 1,
+            f'"text": "{digits}\\n"': 1,
+            f'"text": "{digits}\\n/{mobile}"': 2,
+            json.dumps({"tel": f"/{digits}"}): 1,
+            json.dumps({"note": f"가게/{mobile}"}): 1,
+            json.dumps({"note": f"대표/{representative}"}): 1,
+        }
+        delta = json.dumps({"text_delta": f"/claude-502/s/{digits}"}) + "\n"
+        chunk = json.dumps({"text_delta": f"/{mobile}"}) + "\n"
+
+        for text in paths:
+            with self.subTest(text):
+                self.assertEqual(mask(text), text)
+        for text, numbers in lists.items():
+            with self.subTest(text):
+                self.assertEqual(count(text), numbers)
+                self.assertTrue(has_phone_number(text))
+        self.assertEqual(mask_line(delta), delta)
+        self.assertEqual(json.loads(mask_line(chunk)), {"text_delta": "/" + PHONE_MASK})
+
+    def test_numbers_in_a_list_shaped_as_a_path_stay_masked(self) -> None:
+        """Review of the path rule (2026-12-29): separated numbers, dates, labels, and phone words around a slash
+        made a list of numbers read as a path, so a path needs a named folder and no phone word on either side."""
+        digits = make_phone("031", "234", "5678", separator="")
+        mobile = make_phone("010", "2345", "6789", separator="")
+        landline = make_phone("02", "470", "1234")
+        dotted = make_phone("010", "2345", "6789", separator=".")
+        separated = make_phone("010", "2345", "6789")
+        representative = make_phone("1588", "1234")
+        texts = {
+            f"전화 {mobile}/{landline}/팩스": 2,
+            f"{representative}/{landline}/{mobile}": 3,
+            f"{landline}/{separated}/{mobile}": 3,
+            f"{landline}/{dotted}/{mobile}": 3,
+            f"{mobile}/{representative}/{landline}": 3,
+            f"/{landline}/{mobile}": 2,
+            f"{mobile}/-/팩스": 1,
+            f"-/{digits}/{mobile}": 2,
+            f"2026-12-29/01/{mobile}": 1,
+            f"{mobile}/2026-12-29/메모": 1,
+            f"{digits}/H.P {separated}": 2,
+            f"{mobile}/tel.no": 1,
+            f"{mobile}/Mr.Kim": 1,
+            f"{representative}/Co.Ltd": 1,
+            f"{mobile}/a.m": 1,
+            f"Tel./Fax./{mobile}": 1,
+            f"tel1/tel2/{mobile}": 1,
+            f"store_tel/main/{mobile}": 1,
+            f"phones/main/{mobile}": 1,
+            f"T/F/{mobile}": 1,
+            f"B1/1F/{mobile}": 1,
+            f"AM/PM/{representative}": 1,
+            f"{mobile}/main/fax": 1,
+            f"{mobile}/Mon/Fri": 1,
+            f"{representative}/24h/365d": 1,
+            f"tel/fax/{mobile}/H.P": 1,
+            f"tel/fax/{mobile}/main/sub": 1,
+            f"a/b/{mobile}/fax/info": 1,
+            f"tel://kr/{mobile}": 1,
+            f"tel:/a/{mobile}": 1,
+            f"tel=a/b/{mobile}": 1,
+            f"T:\\{mobile}": 1,
+            f"P:\\{representative}": 1,
+            json.dumps({"tel": f"/a/{mobile}"}): 1,
+            json.dumps({"note": f"\\n/a/{mobile}"}): 1,
+            f"전화 {digits}/index.html": 1,
+            f"Tel {digits}/main.html": 1,
+            f"call {digits}/a/b/": 1,
+            f"연락처 ~/{digits}": 1,
+            f"전화 /var/x/{digits}": 1,
+        }
+
+        for text, numbers in texts.items():
+            with self.subTest(text):
+                self.assertEqual(count(text), numbers)
+                self.assertTrue(has_phone_number(text))
 
     def test_a_close_representative_pair_is_masked_only_near_a_phone_word_on_its_line(self) -> None:
         """Measured on 5.8 GB of conversations: a close 15xx to 18xx pair was a line range unless a phone word or a
@@ -477,6 +602,7 @@ class PhoneNumbersTest(unittest.TestCase):
                 self.assertIsInstance(json.loads(masked.text), (list, dict))
                 self.assertNotIn("1234", masked.text)
         self.assertIs(mask_line(clean), clean)
+        self.assertEqual(count(json.loads(signature)["signature"]), 1)
         self.assertIs(mask_line(clean_deep), clean_deep)
         self.assertIs(mask_line(plain), plain)
         self.assertNotIn(str(tel), mask_line(long_number))
@@ -529,6 +655,8 @@ class PhoneNumbersTest(unittest.TestCase):
             "tel" + "\t" * 200_000 + f"x {STORE_PHONE}",
             "contact:" + " " * 200_000 + f"x {STORE_PHONE}",
             "02" + " - " * 100_000 + f"x {STORE_PHONE}",
+            "a/" * 100_000 + STORE_PHONE.replace("-", ""),
+            f"a/b-c/{STORE_PHONE} " * 20_000 + STORE_PHONE,
         ]
         keys = json.dumps({make_phone("010", "0000", f"{index:04d}"): index for index in range(30_000)})
         lines = json.dumps({"content": "{}\n" * 50_000 + STORE_PHONE})
