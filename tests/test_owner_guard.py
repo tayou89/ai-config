@@ -91,7 +91,12 @@ ANNOUNCING_PROGRAM = [sys.executable, "-c", "import time; print('started', flush
 HELPER_PROGRAM_NAME = "gitstatusd"
 SLEEP_PROGRAM = Path("/bin/sleep")
 MACOS_PLATFORM = "darwin"
-AD_HOC_SIGNING_COMMAND = ["codesign", "--force", "--sign", "-"]
+# A helper built from source, since a re-signed copy of an Apple program runs only where macOS takes ad-hoc arm64e
+# programs: this Mac's macOS 27 ran it, while GitHub's macOS 15 runner never showed it (2026-12-29).
+HELPER_SOURCE = (
+    "#include <stdlib.h>\n#include <unistd.h>\nint main(int count, char **words) { sleep(atoi(words[1])); }\n"
+)
+HELPER_BUILD_COMMAND = ["cc", "-x", "c", "-", "-o"]
 # A stand-in for a Claude Code process between turns, with the helpers Claude Code 2.1.351 starts as its own children
 # (Mac, 2026-12-17): its sleep guard, a plugin's connection server as `npx` shows it, and a plugin's language server.
 # Each helper is `sleep` under the name it shows; the stand-in is not Apple-signed, so macOS shows its terminal handle.
@@ -210,12 +215,15 @@ def register_plugin_servers(config_directory: Path, plugin: Path) -> None:
 
 
 def copy_helper_program(target: Path) -> None:
-    """Copy `sleep` under a helper's name. macOS ends a copy of an Apple-signed program as it starts, and a helper such
-    as gitstatusd is not Apple-signed, so there the copy is signed again for this computer alone (Mac run, 2026-12-14:
-    the plain copy ended at once and the test saw no helper)."""
-    shutil.copy(SLEEP_PROGRAM, target)
+    """Make a program that sleeps under a helper's name. A helper such as gitstatusd is not Apple-signed, and macOS
+    ends a plain copy of an Apple-signed program as it starts (Mac run, 2026-12-14), so on macOS the helper is built
+    from source, which the compiler signs for this computer alone; elsewhere `sleep` is copied."""
     if sys.platform == MACOS_PLATFORM:
-        subprocess.run([*AD_HOC_SIGNING_COMMAND, str(target)], check=True, capture_output=True)
+        subprocess.run(
+            [*HELPER_BUILD_COMMAND, str(target)], input=HELPER_SOURCE, text=True, check=True, capture_output=True
+        )
+    else:
+        shutil.copy(SLEEP_PROGRAM, target)
 
 
 def write_entries(path: Path, entries: list[dict[str, Any]]) -> None:
