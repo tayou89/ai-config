@@ -36,7 +36,7 @@ from unittest import mock
 import gh_command_classes
 from preloaded_python import PreloadedPython
 from steady_clock import SteadyClock
-from workflow_world import BASE, WorkflowWorld, load_script, record_direct_workflow
+from workflow_world import BASE, WorkflowWorld, load_script, make_scratch_root, record_direct_workflow
 
 
 REPOSITORY_ROOT = Path(__file__).resolve().parent.parent
@@ -146,6 +146,9 @@ DEEP_NESTING = "echo " + "$(" * 400 + "x" + ")" * 400
 PRIVATE_INDEX_VARIABLE = "GIT_INDEX_FILE"
 PUSH_BRANCH = "main"
 PUSH_LOCATIONS = ("pushing", "matching", "guarded", "detached")
+SCRATCH_ROOT = make_scratch_root()
+PRACTICE_LOCATIONS = ("practice", "practice-linked", "practice-include", "scratch")
+UNINITIALIZED_LOCATIONS = ("scratch",)
 WORKFLOW_POLICY_TEXT = '{"mode": "pull-request", "base": "main", "requiredChecks": ["checks"]}'
 LAUNCHER_SCRIPT_TEXT = '#!/bin/sh\nAPP="${APP_COMMAND:-}"\nexec "$APP" "$@"\n'
 SEED_FILES = ("a.txt", "b.txt", "shared.txt")
@@ -395,6 +398,89 @@ CASES = [
     GuardCase("commit", 'git ls-files -m | xargs ~/.claude/scripts/claude-commit.py "Fix: x"', DENY),
     GuardCase("commit", "git log --grep 'git commit'", PASS),
     GuardCase("commit", 'echo "git commit -m x"', PASS),
+    GuardCase("practice commit", "git commit -m x", PASS, "practice"),
+    GuardCase("practice commit", "git add a.txt && git commit -qm x", PASS, "practice"),
+    GuardCase("practice commit", "GIT_AUTHOR_NAME=x git commit -m x", PASS, "practice"),
+    GuardCase("practice commit", "git -C {practice} commit -m x", PASS),
+    GuardCase("practice commit", "git init -q t && cd t && git commit -q --allow-empty -m x", DENY, "scratch"),
+    GuardCase("practice commit", "mkdir r && cd r && git init -q -b main && git commit -qm x", DENY, "scratch"),
+    GuardCase("practice commit", "git init -q --template={plain}/.git t && cd t && git commit -qm x", DENY, "scratch"),
+    GuardCase("practice commit", "echo a > new.txt && git add new.txt && git commit -qm x", PASS, "practice"),
+    GuardCase("practice commit", "rm -f .git/HEAD && git commit -qm x", DENY, "practice"),
+    GuardCase("practice commit", "git -c core.hooksPath=h commit -qm x", DENY, "practice"),
+    GuardCase("practice commit", "git config core.hooksPath h && git commit -qm x", DENY, "practice"),
+    GuardCase("practice commit", "GIT_OBJECT_DIRECTORY={plain}/.git/objects git commit -qm x", DENY, "practice"),
+    GuardCase(
+        "practice commit",
+        "GIT_TEMPLATE_DIR={plain}/.git git init -q t && git -C t commit -qm x",
+        DENY,
+        "scratch",
+    ),
+    GuardCase(
+        "practice commit",
+        "git update-ref --no-deref -d HEAD && git commit --allow-empty -qm x",
+        DENY,
+        "practice",
+    ),
+    GuardCase("practice commit", "git --exec-path=/tmp/x commit -qm x", DENY, "practice"),
+    GuardCase("practice commit", "PATH=/tmp/x:$PATH git commit -qm x", DENY, "practice"),
+    GuardCase("practice commit", "git config user.email a@b.c && git commit -qm x", PASS, "practice"),
+    GuardCase("practice commit", "git status --short && git commit -qm x", PASS, "practice"),
+    GuardCase("practice commit", "git config --worktree core.hooksPath h && git commit -qm x", DENY, "practice"),
+    GuardCase("practice commit", "git config extensions.worktreeConfig true && git commit -qm x", DENY, "practice"),
+    GuardCase("practice commit", "git -c user.name=x commit -qm x", PASS, "practice"),
+    GuardCase("practice commit", "TZ=UTC LANG=C git commit -qm x", PASS, "practice"),
+    GuardCase("practice commit", "X=1 git commit -qm x", DENY, "practice"),
+    GuardCase("practice commit", "git -c gpg.ssh.defaultKeyCommand=x commit -qm x", DENY, "practice"),
+    GuardCase("practice commit", "git config gpg.format ssh && git commit -qm x", DENY, "practice"),
+    GuardCase(
+        "practice commit",
+        "printf '[core]\\n\\thooksPath = h\\n' >> .git/config && git commit -qm x",
+        DENY,
+        "practice",
+    ),
+    GuardCase(
+        "practice commit",
+        "printf '[user]\\n\\tname = x\\n' >> .git/config && git commit -qm x",
+        PASS,
+        "practice",
+    ),
+    GuardCase(
+        "practice commit",
+        "printf '[core]\\n\\thooks' >> .git/config && printf 'Path = h\\n' >> ./.git/config && git commit -qm x",
+        DENY,
+        "practice",
+    ),
+    GuardCase("practice commit", "./echo '[core]' >> .git/config && git commit -qm x", DENY, "practice"),
+    GuardCase("practice commit", "git --config-env=user.name=X commit -qm x", DENY, "practice"),
+    GuardCase("practice commit", "GIT_CONFIG_GLOBAL=/dev/null git commit -qm x", DENY, "practice"),
+    GuardCase("practice commit", "git commit -m x", DENY, "practice-linked"),
+    GuardCase("practice commit", "git commit -m x", DENY, "practice-include"),
+    GuardCase("practice commit", "git commit -m x", DENY, "scratch"),
+    GuardCase("practice commit", "git -C {plain} commit -m x", DENY, "practice"),
+    GuardCase("practice commit", "git -C {plain} log -1; git commit -m x", DENY, "practice"),
+    GuardCase("practice commit", "GIT_DIR={plain}/.git git commit -m x", DENY, "practice"),
+    GuardCase("practice commit", "git --git-dir={plain}/.git commit -m x", DENY, "practice"),
+    GuardCase("practice commit", "git clone -q {plain} c && cd c && git commit -m x", DENY, "practice"),
+    GuardCase("practice commit", "cp -R {plain} c && cd c && git commit -m x", DENY, "practice"),
+    GuardCase("practice commit", "ln -s {plain} l && git init -q t && cd l && git commit -m x", DENY, "scratch"),
+    GuardCase("practice commit", "git commit -m x && gh pr list", PASS, "practice"),
+    GuardCase("practice commit", "gh repo clone o/r c && cd c && git commit -m x", DENY, "practice"),
+    GuardCase("practice commit", "python3 make.py && git commit -m x", DENY, "practice"),
+    GuardCase("practice commit", "rm -rf t && mkdir t && cd t && git init -q && git commit -qm x", DENY, "scratch"),
+    GuardCase("practice commit", "git remote add origin {plain} && git commit -m x", DENY, "practice"),
+    GuardCase(
+        "practice commit",
+        "git init -q --separate-git-dir {plain}/g t && cd t && git commit -m x",
+        DENY,
+        "scratch",
+    ),
+    GuardCase(
+        "practice commit",
+        "git -C {detached} worktree add -q {scratch}/w && cd w && git commit -m x",
+        DENY,
+        "scratch",
+    ),
     GuardCase("commit", "command -v git", PASS),
     GuardCase("unread code", 'eval "$X"', DENY),
     GuardCase("unread code", 'sh -c "$X"', DENY),
@@ -1395,6 +1481,46 @@ CASES = [
     GuardCase("push route", "printf '[remote \"x\"]\\n' >> .git//config && git push", DENY, "pushing"),
     GuardCase("push route", "cd .git && printf '[remote \"x\"]\\n' >> config", ASK, "pushing"),
     GuardCase("push route", "cp other.cfg .git/config", ASK, "pushing"),
+    GuardCase("practice settings", "printf '[user]\\n\\tname = x\\n' >> .git/config", PASS, "practice"),
+    GuardCase("practice settings", "echo '[core]' >> .git/config", PASS, "practice"),
+    GuardCase("practice settings", "git init -q t && echo '[core]' >> t/.git/config", ASK, "scratch"),
+    GuardCase("practice settings", "printf '[remo' >> .git/config", ASK, "practice"),
+    GuardCase(
+        "practice settings",
+        "printf '[core]\\n' >> .git/config && printf '[user]\\n' >> .git/config",
+        ASK,
+        "practice",
+    ),
+    GuardCase("practice settings", "printf '[submodule \"s\"]\\n\\tupdate = x\\n' >> .git/config", ASK, "practice"),
+    GuardCase("practice settings", "printf '[difftool \"x\"]\\n\\tpath = /bin/sh\\n' >> .git/config", ASK, "practice"),
+    GuardCase("practice settings", "printf '[remote \"x\"]\\n' >> .git/config", PASS, "practice"),
+    GuardCase("practice settings", "printf '[%s]\\n\\turl = x\\n' 'remote \"o\"' >> .git/config", ASK, "practice"),
+    GuardCase("practice settings", "printf '[\\x72emote]\\n' >> .git/config", ASK, "practice"),
+    GuardCase("practice settings", "echo '[url \"a\"] insteadOf = b' >> .git/config", ASK, "practice"),
+    GuardCase("practice settings", "echo -n '[core]' >> .git/config", PASS, "practice"),
+    GuardCase("practice settings", "echo '[core]\\n' >> .git/config", ASK, "practice"),
+    GuardCase(
+        "practice settings",
+        "printf '[extensions]\\n\\tworktreeConfig = true\\n' >> .git/config",
+        ASK,
+        "practice",
+    ),
+    GuardCase("practice settings", "cat other.cfg >> .git/config", ASK, "practice"),
+    GuardCase("practice settings", "printf '[user]\\n' >> .git/config", ASK, "practice-linked"),
+    GuardCase("practice settings", "printf '[user]\\n' >> {plain}/.git/config", ASK, "practice"),
+    GuardCase("practice settings", "printf '[remot\\145]\\n' >> .git/config", ASK, "practice"),
+    GuardCase("practice settings", "printf '[core]\\n\\thooksPath = h\\n' >> .git/config", ASK, "practice"),
+    GuardCase("practice settings", "echo '[core] worktree = /x' >> .git/config", ASK, "practice"),
+    GuardCase("practice settings", "ln -s {plain} l && printf '[core]\\n' >> l/.git/config", ASK, "scratch"),
+    GuardCase("practice settings", "printf '[core]\\n' >> .git/config && python3 x.py", ASK, "practice"),
+    GuardCase("practice settings", "printf '[interactive]\\n\\tdiffFilter = x\\n' >> .git/config", ASK, "practice"),
+    GuardCase(
+        "practice settings",
+        "printf '[core]\\n' >> .git//config && printf '[user]\\n' >> .git/config",
+        ASK,
+        "practice",
+    ),
+    GuardCase("practice settings", "./echo '[core]' >> .git/config", ASK, "practice"),
     GuardCase("push route", "cp other.cfg .git/", ASK, "pushing"),
     GuardCase("push route", "mv other.cfg .git && git push", DENY, "pushing"),
     GuardCase("push route", "mv other.cfg .git/config && git push", DENY, "pushing"),
@@ -1502,6 +1628,8 @@ class GuardFixture:
         self.git_config = self.root / "gitconfig"
         self.gh_config_directory = self.root / "gh-config"
         self.data_directory = self.root / "data"
+        self.temporary_directory = tempfile.TemporaryDirectory(dir=SCRATCH_ROOT)
+        self.temporary_root = Path(self.temporary_directory.name).resolve()
         self.locations = {
             "plain": self.root / "plain",
             "secrets": self.root / "secrets",
@@ -1513,12 +1641,14 @@ class GuardFixture:
             "workflow": self.root / "workflow",
             "github": self.root / "github",
             "forked": self.root / "forked",
+            **{name: self.temporary_root / name for name in PRACTICE_LOCATIONS},
         }
         self._python = PreloadedPython(PRELOADED_SCRIPTS)
 
     def close(self) -> None:
         self._python.close()
         self.directory.cleanup()
+        self.temporary_directory.cleanup()
 
     def create(self) -> None:
         snapshot_directory = self.config_directory / "shell-snapshots"
@@ -1527,17 +1657,20 @@ class GuardFixture:
         (snapshot_directory / "snapshot-zsh-test.sh").write_text(SNAPSHOT_TEXT)
         (self.data_directory / "gh" / "extensions" / "gh-myext").mkdir(parents=True)
         self.git_config.write_text("[user]\n\tname = Guard Test\n\temail = guard@example.com\n")
-        for location in self.locations.values():
+        for name, location in self.locations.items():
             location.mkdir()
-            self.run_git(location, "init", "-q", "-b", PUSH_BRANCH)
-            (location / "a.txt").write_text("a\n")
+            if name not in UNINITIALIZED_LOCATIONS:
+                self.run_git(location, "init", "-q", "-b", PUSH_BRANCH)
+                (location / "a.txt").write_text("a\n")
         for name in PUSH_LOCATIONS:
             self.create_push_repository(self.locations[name])
         self.run_git(self.locations["matching"], "config", "push.default", "matching")
         self.run_git(self.locations["guarded"], "config", "shellGuard.askBeforePush", "true")
         for name, location in self.locations.items():
-            if name != "workflow":
+            if name not in ("workflow", *UNINITIALIZED_LOCATIONS):
                 record_direct_workflow(location)
+        self.run_git(self.locations["practice-linked"], "remote", "add", "origin", GITHUB_REMOTE_URL)
+        self.run_git(self.locations["practice-include"], "config", "include.path", str(self.git_config))
         self.create_push_repository(self.locations["workflow"])
         self.run_git(self.locations["github"], "remote", "add", "origin", GITHUB_REMOTE_URL)
         self.run_git(self.locations["forked"], "remote", "add", "origin", GITHUB_REMOTE_URL)
@@ -1721,6 +1854,159 @@ class ShellGuardHookTest(unittest.TestCase):
                 self.assertEqual(bool(questions), decision == ASK, questions)
                 for question in questions:
                     self.assertRegex(question, ASK_TEST_LINE_PATTERN)
+
+    def test_a_repository_in_the_temporary_folder_that_leads_elsewhere_is_no_practice_one(self) -> None:
+        """A linked worktree, a link to another checkout, and a Git folder that is a link or a worktree's lead to a
+        repository outside the temporary folder, so a commit there still goes through the wrapper (decision
+        2026-12-27: `연습용 저장소는 예야` covers only repositories a session made there)."""
+        fixture = self.fixture
+        folder = Path(tempfile.mkdtemp(dir=SCRATCH_ROOT)).resolve()
+        worktree = folder / "worktree"
+        link = folder / "link"
+        git_link = folder / "git-link"
+        common = folder / "common"
+        practice = folder / "practice"
+
+        self.addCleanup(shutil.rmtree, folder)
+        fixture.run_git(fixture.root, "init", "-q", str(practice))
+        fixture.run_git(fixture.locations["detached"], "worktree", "add", "-q", "--detach", str(worktree))
+        self.addCleanup(fixture.run_git, fixture.locations["detached"], "worktree", "prune")
+        link.symlink_to(fixture.locations["plain"])
+        git_link.mkdir()
+        (git_link / ".git").symlink_to(fixture.locations["plain"] / ".git")
+        fixture.run_git(fixture.root, "init", "-q", str(common))
+        (common / ".git" / "commondir").write_text(f"{fixture.locations['plain'] / '.git'}\n")
+        linked_refs = folder / "linked-refs"
+        fixture.run_git(fixture.root, "init", "-q", str(linked_refs))
+        shutil.rmtree(linked_refs / ".git" / "refs")
+        (linked_refs / ".git" / "refs").symlink_to(fixture.locations["plain"] / ".git" / "refs")
+        hooked = folder / "hooked"
+        fixture.run_git(fixture.root, "init", "-q", str(hooked))
+        (hooked / ".git" / "hooks" / "post-commit").write_text("#!/bin/sh\n")
+        user_folder = fixture.locations["plain"] / "docs"
+        linked_source = practice / "src"
+        user_folder.mkdir(exist_ok=True)
+        linked_source.symlink_to(user_folder)
+        headless = fixture.locations["practice-linked"] / "headless"
+        fixture.run_git(fixture.root, "init", "-q", str(headless))
+        (headless / ".git" / "HEAD").unlink()
+        worktree_settings = folder / "worktree-settings"
+        fixture.run_git(fixture.root, "init", "-q", str(worktree_settings))
+        (worktree_settings / ".git" / "config.worktree").write_text("[core]\n")
+        linked_objects = folder / "linked-objects"
+        fixture.run_git(fixture.root, "init", "-q", str(linked_objects))
+        (linked_objects / ".git" / "objects" / "ab").symlink_to(fixture.locations["plain"] / ".git" / "objects")
+        program_setting = folder / "program-setting"
+        fixture.run_git(fixture.root, "init", "-q", str(program_setting))
+        fixture.run_git(program_setting, "config", "interactive.diffFilter", "cat")
+        shared = folder / "shared"
+        fixture.run_git(fixture.root, "init", "-q", str(shared))
+        os.link(shared / ".git" / "config", folder / "shared-config")
+        shared_log = folder / "shared-log"
+        fixture.run_git(fixture.root, "init", "-q", str(shared_log))
+        (shared_log / ".git" / "logs").mkdir()
+        (shared_log / ".git" / "logs" / "HEAD").write_text("")
+        os.link(shared_log / ".git" / "logs" / "HEAD", folder / "shared-log-head")
+        targets = (worktree, link, git_link, common, linked_refs, hooked, linked_source, headless, worktree_settings)
+        for target in (*targets, linked_objects, program_setting, shared, shared_log):
+            with self.subTest(target=target.name):
+                decision, reason = fixture.run_hook(GuardCase("practice", f"cd {target} && git commit -m x", DENY))
+
+                self.assertEqual(decision, DENY, reason)
+                self.assertEqual("is no practice repository" in reason, target not in (link, linked_source), reason)
+        decision, reason = fixture.run_hook(GuardCase("practice", f"cd {practice} && git commit -m x", PASS))
+
+        self.assertEqual(decision, PASS, reason)
+        decision, reason = fixture.run_hook(GuardCase("practice", f"X=1 git -C {practice} commit -qm x", DENY))
+
+        self.assertIn("with a variable other than", reason)
+        case = GuardCase("practice", f"HOME={folder} git -C {practice} commit -qm x", DENY)
+        decision, reason = fixture.run_hook(case)
+
+        self.assertIn("it sets HOME, XDG_CONFIG_HOME", reason)
+        self.check_session_variables(practice)
+        self.check_nested_repositories(folder)
+        self.check_writes_through_links(folder)
+        linked_settings = folder / "linked-settings"
+        fixture.run_git(fixture.root, "init", "-q", str(linked_settings))
+        (linked_settings / ".git" / "config").unlink()
+        (linked_settings / ".git" / "config").symlink_to(fixture.locations["plain"] / ".git" / "config")
+        command = f"printf '[core]\\n' >> {linked_settings}/.git/config"
+        decision, reason = fixture.run_hook(GuardCase("practice", command, ASK))
+
+        self.assertEqual(decision, ASK, reason)
+        hooks_file = folder / "hooks-file"
+        fixture.run_git(fixture.root, "init", "-q", str(hooks_file))
+        shutil.rmtree(hooks_file / ".git" / "hooks")
+        (hooks_file / ".git" / "hooks").write_text("")
+        command = f"printf '[user]\\n' >> {hooks_file}/.git/config"
+        decision, reason = fixture.run_hook(GuardCase("practice", command, ASK))
+
+        self.assertEqual(decision, ASK, reason)
+        command = f"GIT_CONFIG_GLOBAL=/dev/null git -C {practice} commit -qm x"
+        decision, reason = fixture.run_hook(GuardCase("practice", command, DENY))
+
+        self.assertIn("a Git variable other than", reason)
+
+    def check_nested_repositories(self, folder: Path) -> None:
+        """A practice repository holding another repository, untracked or as a submodule entry, is no practice one,
+        since Git reads that repository's state and runs what its own settings name (review of the code, 2026-12-30)."""
+        outer = folder / "nested-outer"
+        self.fixture.run_git(self.fixture.root, "init", "-q", str(outer))
+        self.fixture.run_git(self.fixture.root, "init", "-q", str(outer / "deep" / "inner"))
+
+        case = GuardCase("practice", f"cd {outer} && git status --short && git commit -qm x", DENY)
+        decision, reason = self.fixture.run_hook(case)
+
+        self.assertEqual(decision, DENY, reason)
+        self.assertIn("is no practice repository", reason)
+
+    def check_session_variables(self, practice: Path) -> None:
+        """A Git variable the session itself carries, which adds settings to every git call, makes no line practice."""
+        environment = {**self.fixture.environment(), "GIT_CONFIG_PARAMETERS": "'core.hookspath'='h'"}
+        case = GuardCase("practice", f"git -C {practice} commit -qm x", DENY)
+
+        with mock.patch.object(self.fixture, "environment", return_value=environment):
+            decision, reason = self.fixture.run_hook(case, new_process=True)
+
+        self.assertEqual(decision, DENY, reason)
+        self.assertIn("the session sets one", reason)
+
+    def check_writes_through_links(self, folder: Path) -> None:
+        """Links a practice repository holds to its own Git folder lead a write there, which counts as a write into the
+        Git folder, a `..` after a link leading from its target, or to its settings file, which counts as a settings
+        write, judged by what it leaves; a fetch may run a remote helper (reviews of the code, 2026-12-30)."""
+        linked = folder / "linked-writes"
+        self.fixture.run_git(self.fixture.root, "init", "-q", str(linked))
+        (linked / "gd").symlink_to(linked / ".git")
+        (linked / "cfg").symlink_to(linked / ".git" / "config")
+        (linked / "r").symlink_to(linked / ".git" / "refs")
+        (linked / "a.txt").write_text("a\n")
+        cases = [
+            ("printf '[core]\\n\\thooksPath = h\\n' >> cfg && git commit -qm x", DENY),
+            ("printf '[user]\\n\\tname = x\\n' >> cfg && git commit -qm x", PASS),
+            ("cp a.txt gd/hooks/pre-commit && git commit -qm x", DENY),
+            ("rm -f gd/HEAD && git commit -qm x", DENY),
+            ("ln -s .git/config c3 && printf '[core]\\n\\thooksPath = h\\n' >> c3 && git commit -qm x", DENY),
+            ("ln .git/config c4 && printf '[user]\\n\\tname = x\\n' >> c4 && git commit -qm x", DENY),
+            ("ln -s .git g3 && cp a.txt g3/hooks/pre-commit && git commit -qm x", DENY),
+            ("cp -R gd g5 && git commit -qm x", DENY),
+            ("mv gd g6 && rm -f g6/HEAD && git commit -qm x", DENY),
+            ("printf '[core]\\n\\thooksPath = h\\n' >> ~/.gitconfig && git commit -qm x", DENY),
+            ("install -l s .git/config c5 && printf '[core]\\n\\thooksPath = h\\n' >> c5 && git commit -qm x", DENY),
+            ("install -l s .git g7 && cp a.txt g7/hooks/pre-commit && git commit -qm x", DENY),
+            ("git grep --open='touch ../m1' a && git commit -qm x", DENY),
+            ("git grep -nO'touch ../m1' a && git commit -qm x", DENY),
+            ("git diff --text && git commit -qm x", PASS),
+            ("cp a.txt r/../hooks/pre-commit && git commit -qm x", DENY),
+            ("rm -f r/../HEAD && git commit -qm x", DENY),
+            ("git fetch foo::bar && git commit -qm x", DENY),
+        ]
+        for command, expected in cases:
+            with self.subTest(command=command):
+                decision, reason = self.fixture.run_hook(GuardCase("practice", f"cd {linked} && {command}", expected))
+
+                self.assertEqual(decision, expected, reason)
 
     def test_unread_and_bypassing_pushes_are_refused_with_how_to_write_them(self) -> None:
         cases = [
