@@ -530,7 +530,7 @@ class LinuxProcessMarkTest(unittest.TestCase):
         stack.enter_context(patch.object(folder_owner, "_USES_PROC", True))
         stack.enter_context(patch.object(folder_owner, "_PROC_ROOT", self.proc))
         stack.enter_context(patch.object(folder_owner, "_BOOT_ID_PATH", self.boot_id_file))
-        stack.enter_context(patch.object(folder_owner.os, "kill", side_effect=self.check_signal))
+        stack.enter_context(patch.object(os, "kill", side_effect=self.check_signal))
         self.addCleanup(folder_owner._read_boot_id.cache_clear)
         self.write_boot_id(BOOT_ID)
         self.write_stat(STAT_PROGRAM, STAT_START)
@@ -602,6 +602,15 @@ class LinuxProcessMarkTest(unittest.TestCase):
             for pid in [STAT_PID, MISSING_PID]:
                 with self.subTest(started=started, pid=pid):
                     self.assertEqual(self.read_state(started, pid), folder_owner.OwnerState.UNKNOWN)
+
+    def test_a_mark_whose_number_names_no_single_process_is_unknown(self) -> None:
+        """kill(2) reads 0 and negative numbers as process groups and Python refuses one past pid_t, so a damaged
+        record's number must not read as an ended owner (review, 2026-12-29)."""
+        started = boot_ticks(BOOT_ID, STAT_START)
+
+        for pid in [0, -1, 2**31, 2**70]:
+            with self.subTest(pid=pid):
+                self.assertEqual(self.read_state(started, pid), folder_owner.OwnerState.UNKNOWN)
 
     def test_a_ps_reader_takes_only_ps_marks(self) -> None:
         ps_reader = patch.object(folder_owner, "_USES_PROC", False)
@@ -692,8 +701,9 @@ class FolderOwnerCommandTest(unittest.TestCase):
                 self.assertEqual(self.world.read_owner_cli(self.worktree), OWNER.cli)
 
     def test_an_id_in_capitals_is_recorded_as_claude_code_writes_it_and_text_that_is_no_id_is_refused(self) -> None:
-        """Text in a shape no session id takes, such as an Orca terminal handle or a session's title, is refused, so a
-        handover never leaves a record no session matches (review, 2026-12-14)."""
+        """Text in a shape no session id takes, such as an Orca terminal handle, a session's title, or a made-up name,
+        is refused, so a handover never leaves a record no session matches (review, 2026-12-14; follow-up of
+        2026-12-08)."""
         start = WHOLE_ID_SESSION.cli[:8]
 
         self.world.write_owner(self.worktree, OWNER)
@@ -706,6 +716,10 @@ class FolderOwnerCommandTest(unittest.TestCase):
             "dev tab",
             f"dev tab ({start})",
             f"{start}…",
+            "ttogallae-dev",
+            "local_",
+            "local_5e1c0a9b…",
+            "local_*",
         ):
             with self.subTest(named=named):
                 result = self.world.run_folder_owner(OWNER, self.worktree, "hand-over", "--to", named)
@@ -716,6 +730,15 @@ class FolderOwnerCommandTest(unittest.TestCase):
 
         self.assertEqual(handed.returncode, 0, handed.stderr)
         self.assertEqual(self.world.read_owner_cli(self.worktree), WHOLE_ID_SESSION.cli)
+
+    def test_take_refuses_a_made_up_name(self) -> None:
+        """A name no session has would leave the folder with an owner no session is (follow-up of 2026-12-08)."""
+        self.world.write_owner(self.worktree, OWNER)
+        taken = self.world.run_folder_owner(THIRD, self.worktree, "take", "--from", "ttogallae-dev")
+
+        self.assertNotEqual(taken.returncode, 0)
+        self.assertIn("is not a session id", taken.stderr)
+        self.assertEqual(self.world.read_owner_cli(self.worktree), OWNER.cli)
 
     def test_take_names_the_owner_by_the_start_of_its_id(self) -> None:
         self.world.write_owner(self.worktree, WHOLE_ID_SESSION)

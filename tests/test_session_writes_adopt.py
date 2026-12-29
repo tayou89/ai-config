@@ -21,7 +21,6 @@ from test_shell_guard import (
     LOG_FILE,
     MINE_1,
     MINE_2,
-    OTHER_SESSION,
     OWN_SESSION,
     PENDING_SUFFIX,
     POST_TOOL_USE,
@@ -34,7 +33,8 @@ from test_shell_guard import (
 
 SESSION_WRITES = SCRIPTS_DIRECTORY / "session_writes.py"
 FOLDER_OWNER = SCRIPTS_DIRECTORY / "folder_owner.py"
-THIRD_SESSION = "session-third"
+OTHER_SESSION = "0d2f4b6a-8c1e-4a3b-9d5f-7e9a1c3b5d7f"
+THIRD_SESSION = "7a9c1e3f-5b2d-4c6e-8f0a-2b4d6f8a0c1e"
 PLUGIN_FILE = "plugin.ts"
 HANDED_TEXT = "".join(f"export const step{number} = {number}\n" for number in range(1, 21))
 THIRD_LINE = "export const third = 'not handed over'\n"
@@ -209,6 +209,14 @@ class TakeoverTest(unittest.TestCase):
         self.assertEqual(result.returncode, ADOPT_FAILED_EXIT, result.stdout + result.stderr)
         self.assertIn("no session on this computer", result.stderr)
 
+    def test_adopt_refuses_a_made_up_sender_name(self) -> None:
+        """A name no session has would record a sender no session is (follow-up of 2026-12-08)."""
+        self.fixture.write(OWN_SESSION, LOG_FILE, MINE_1)
+        result = self.fixture.adopt(OWN_SESSION, "ttogallae-dev", LOG_FILE)
+
+        self.assertEqual(result.returncode, ADOPT_FAILED_EXIT, result.stdout + result.stderr)
+        self.assertIn("is not a session id", result.stderr)
+
     def test_adopt_takes_the_start_of_an_id_that_names_one_session(self) -> None:
         """A handover may name the sender by the start of its id, as the folder owner tool takes it (2026-12-14)."""
         write_transcript(self.fixture.config_directory, WHOLE_ID_SESSION.cli)
@@ -250,11 +258,15 @@ class TakeoverTest(unittest.TestCase):
         self.assertFalse(adoptions.exists())
 
     def test_takeovers_in_a_circle_end(self) -> None:
-        self.fixture.adopt(OWN_SESSION, OTHER_SESSION, PLUGIN_FILE)
-        self.fixture.create_file(OWN_SESSION, PLUGIN_FILE, rewrite(HANDED_TEXT))
-        self.fixture.adopt(OTHER_SESSION, OWN_SESSION, PLUGIN_FILE)
-        result = self.fixture.run_own_lines_commit("--own-lines", HEAD_COMMIT_MESSAGE, PLUGIN_FILE)
+        first = self.fixture.adopt(THIRD_SESSION, OTHER_SESSION, PLUGIN_FILE)
+        self.fixture.create_file(THIRD_SESSION, PLUGIN_FILE, rewrite(HANDED_TEXT))
+        back = self.fixture.adopt(OTHER_SESSION, THIRD_SESSION, PLUGIN_FILE)
+        result = self.fixture.run_own_lines_commit(
+            "--own-lines", HEAD_COMMIT_MESSAGE, PLUGIN_FILE, session=THIRD_SESSION
+        )
 
+        self.assertEqual(first.returncode, 0, first.stdout + first.stderr)
+        self.assertEqual(back.returncode, 0, back.stdout + back.stderr)
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
         self.assertEqual(self.fixture.read_committed(PLUGIN_FILE), rewrite(HANDED_TEXT))
 

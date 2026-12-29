@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import builtins
 import copy
+import errno
 import json
 import os
 import re
@@ -940,6 +941,12 @@ class SessionStatesTest(unittest.TestCase):
         with patch.object(reader.os, "kill", side_effect=PermissionError) as kill:
             self.assertTrue(reader._is_alive(12345))
         kill.assert_called_once_with(12345, 0)
+
+    def test_only_a_missing_process_counts_pid_ended(self) -> None:
+        """The judgment integration_commands.is_process_running makes, which this lone reader keeps a copy of."""
+        for error, expected in ((ProcessLookupError(), False), (OSError(errno.EINVAL, "invalid argument"), True)):
+            with self.subTest(error=error), patch.object(reader.os, "kill", side_effect=error):
+                self.assertIs(reader._is_alive(12345), expected)
 
     def test_one_utc_ps_for_all_waiting_files(self) -> None:
         self._running("first")

@@ -45,6 +45,7 @@ _ENVIRONMENT_FILE = "environ"
 _ENVIRONMENT_SEPARATOR = b"\0"
 _VARIABLE_SEPARATOR = "="
 _DELETED_TIP = re.compile(r"\(was ([0-9a-f]+)\)")
+_LARGEST_PROCESS_ID = 2**31 - 1
 
 
 class CommandError(Exception):
@@ -260,6 +261,32 @@ def list_processes_naming(pattern: re.Pattern[str]) -> list[int]:
 
 def is_linux() -> bool:
     return sys.platform.startswith("linux")
+
+
+def is_process_running(pid: int) -> bool:
+    """Whether a process with this id runs, by a signal-0 check that sends nothing (kill(2)). Only ESRCH, no such
+    process, reads as ended; any other refusal, such as EPERM for another user's process, reads as running, since
+    taking a running process for an ended one lets another session take over its conversation or folder (review,
+    2026-12-07: the folder owner, the session lineage, and the session states each judged it in their own copy). A
+    number that is no process id runs no process."""
+    if is_process_id(pid):
+        try:
+            os.kill(pid, 0)
+        except ProcessLookupError:
+            return False
+        except OSError:
+            return True
+        else:
+            return True
+    else:
+        return False
+
+
+def is_process_id(pid: int) -> bool:
+    """Whether kill(2) reads this number as one process's id: 0 and negative numbers name process groups or every
+    process, so the check would find the caller's own, a JSON true reads as 1, and a number past pid_t, a signed
+    32-bit integer on macOS and Linux, makes Python raise OverflowError (review, 2026-12-29)."""
+    return not isinstance(pid, bool) and 0 < pid <= _LARGEST_PROCESS_ID
 
 
 def read_process_variable(name: str) -> dict[int, str]:

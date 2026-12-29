@@ -40,7 +40,7 @@ from enum import Enum
 from pathlib import Path
 from typing import Any, TypeVar
 
-from integration_commands import is_linux, list_processes_naming
+from integration_commands import is_linux, is_process_running, list_processes_naming
 from question_log import (
     QUEUED_COMMAND_TYPE,
     SESSION_TAB_COMMAND,
@@ -93,11 +93,9 @@ _DECISION_KEY = "decision"
 _REJECT_DECISION = "reject"
 _SESSION_TRANSCRIPT_PATTERN = f"{_PROJECTS_FOLDER}/*/{{name}}{_TRANSCRIPT_SUFFIX}"
 _SHORTEST_SESSION_ID_PREFIX = 8
+_APP_SESSION_ID_PATTERN = re.compile(rf"{APP_SESSION_PREFIX}[0-9A-Za-z][0-9A-Za-z_-]*")
 _SESSION_ID_SHAPE = "00000000-0000-0000-0000-000000000000"
 _SESSION_ID_DASH = "-"
-_ORCA_HANDLE_PREFIX = "term_"
-_HEX_AND_DASH_PATTERN = re.compile(r"[0-9a-f-]+", re.IGNORECASE)
-_ELLIPSIS_MARKS = ("...", "…")
 _MESSAGE_KEY = "message"
 _CONTENT_KEY = "content"
 _TIMESTAMP_KEY = "timestamp"
@@ -643,24 +641,24 @@ def complete_session_id(text: str) -> str:
     """The whole id of the session a text names, for a handover to record: a whole Claude Code id in lower case, as
     Claude Code writes it, and the start of one, at least eight characters of it, as the one id on this computer that
     a transcript or a running session's file names and that starts with it, as Git takes a unique abbreviation of a
-    commit id and refuses an ambiguous one (git-rev-parse, "Specifying Revisions"); other text, such as an app id
-    (`local_…`), stays as given. Raises SessionIdError for a start of an id that is shorter, names no session here or
-    several, or cannot be checked because a folder of sessions cannot be read, and for text in a shape no session id
-    takes: empty text or text holding a space, an Orca terminal handle, a shortened id ending in dots, and hexadecimal
-    digits and dashes that form neither a whole id nor its start (2026-12-14: a handover recorded the first eight
-    characters of the receiver's id, so the receiver could not clean up its own folder)."""
+    commit id and refuses an ambiguous one (git-rev-parse, "Specifying Revisions"); the app's id (`local_…`) stays as
+    given. Raises SessionIdError for a start of an id that is shorter, names no session here or several, or cannot be
+    checked because a folder of sessions cannot be read, and for any other text, such as a session's title, an Orca
+    terminal handle, a shortened id ending in dots, or a made-up name, which would record an owner no session is
+    (2026-12-14: a handover recorded the first eight characters of the receiver's id, so the receiver could not clean
+    up its own folder; follow-up of 2026-12-08: only a whole id or the app's id is taken)."""
     lowered = text.lower()
 
     if CLAUDE_SESSION_ID_PATTERN.fullmatch(lowered):
         return lowered
     elif _is_session_id_start(lowered):
         return _find_only_session_id(lowered)
-    elif _is_mistaken_session_id(lowered):
+    elif _is_app_session_id(text):
+        return text
+    else:
         raise SessionIdError(
             f"{text!r} is not a session id: give the app's id (local_…), the whole Claude Code id, or its first {_SHORTEST_SESSION_ID_PREFIX} characters or more"
         )
-    else:
-        return text
 
 
 def complete_recorded_session_id(text: str) -> str:
@@ -703,16 +701,11 @@ def _check_session_id_prefix_length(prefix: str) -> None:
         )
 
 
-def _is_mistaken_session_id(text: str) -> bool:
-    """Whether a lower-case text has a shape no session id takes, such as a session's title, a shortened id as a list
-    shows it, or the owner line `show` prints (review, 2026-12-14)."""
-    return (
-        not text
-        or any(letter.isspace() for letter in text)
-        or text.startswith(_ORCA_HANDLE_PREFIX)
-        or text.endswith(_ELLIPSIS_MARKS)
-        or bool(_HEX_AND_DASH_PATTERN.fullmatch(text))
-    )
+def _is_app_session_id(text: str) -> bool:
+    """Whether a text has the shape of the app's id of a session, `local_` and letters, digits, and dashes, so a
+    shortened id ending in dots, a file name pattern, or a path is refused rather than recorded or matched against
+    the app's record files (review, 2026-12-29)."""
+    return _APP_SESSION_ID_PATTERN.fullmatch(text) is not None
 
 
 def _list_session_ids(prefix: str) -> list[str]:
@@ -1211,7 +1204,7 @@ def _read_running_file(path: Path) -> dict[str, Any] | None:
 
 
 def _is_named_process_running(path: Path) -> bool:
-    return path.stem.isdigit() and _is_process_running(int(path.stem))
+    return path.stem.isdigit() and is_process_running(int(path.stem))
 
 
 def _prove_running(row: dict[str, Any]) -> RunningSession | None:
@@ -1221,7 +1214,7 @@ def _prove_running(row: dict[str, Any]) -> RunningSession | None:
 
     if domain is not None and domain != _read_pid_domain():
         raise OSError(f"process {pid} recorded the conversation where process ids differ from this computer's")
-    elif _is_process_running(pid) and _is_recorded_start(pid, row.get(_PROCESS_START_KEY)):
+    elif is_process_running(pid) and _is_recorded_start(pid, row.get(_PROCESS_START_KEY)):
         return RunningSession(pid, status if isinstance(status, str) else "", str(row.get(_SESSION_ID_KEY, "")))
     else:
         return None
@@ -1262,17 +1255,6 @@ def _is_recorded_start(pid: int, recorded: object) -> bool:
     actual = _read_process_start(pid) if isinstance(recorded, str) else None
 
     return actual is None or " ".join(str(recorded).split()) == actual
-
-
-def _is_process_running(pid: int) -> bool:
-    try:
-        os.kill(pid, 0)
-    except PermissionError:
-        return True
-    except OSError:
-        return False
-    else:
-        return True
 
 
 def _read_process_start(pid: int) -> str | None:
@@ -1378,7 +1360,7 @@ def _read_json_line(line: bytes) -> Any:
 
 def _read_session_record(host_session: str, records: Path) -> dict[str, Any] | None:
     if host_session and records.is_dir():
-        own_records = list(records.glob(f"*/*/{host_session}{_SESSION_RECORD_SUFFIX}"))
+        own_records = list(records.glob(f"*/*/{glob.escape(host_session)}{_SESSION_RECORD_SUFFIX}"))
         record = _read_json(own_records[0]) if own_records else None
 
         return record if isinstance(record, dict) else None

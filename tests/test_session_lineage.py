@@ -5,6 +5,7 @@ whether a conversation runs now."""
 
 from __future__ import annotations
 
+import errno
 import json
 import os
 import subprocess
@@ -42,6 +43,14 @@ APPROVED_CALL_ID = "toolu_approved"
 PLAIN_CALL_ID = "toolu_plain"
 INNER_CALL_ID = "repl_inner_1"
 SESSION_ID = "6b1d0c2e-1f3a-4c5d-8e9f-0a1b2c3d4e5f"
+PROCESS_ID = 4242
+NO_PROCESS_IDS = [0, -1, True, 2**31, 2**70]
+SIGNAL_ANSWERS: list[tuple[OSError | None, bool]] = [
+    (None, True),
+    (ProcessLookupError(), False),
+    (PermissionError(), True),
+    (OSError(errno.EINVAL, "invalid argument"), True),
+]
 CONFIG_VARIABLE = "CLAUDE_CONFIG_DIR"
 PROJECT_FOLDER = Path("projects") / "-home-user-project"
 OTHER_PROJECT_FOLDER = Path("projects") / "-home-user-other"
@@ -493,6 +502,20 @@ class CallOutcomesTest(unittest.TestCase):
             self.assertFalse(links.is_top_level(SESSION_ID, None))
             self.assertEqual(read.call_count, 2)
 
+    def test_an_app_id_is_matched_by_name_and_never_as_a_file_name_pattern(self) -> None:
+        """A text such as `local_*` named every record before the review of 2026-12-29."""
+        records = self.root / "records"
+        path = records / "group" / "folder" / "local_self.json"
+        own = {"sessionId": "local_self", "cliSessionId": SESSION_ID}
+
+        path.parent.mkdir(parents=True)
+        path.write_text(json.dumps(own), encoding=ENCODING)
+        with patch.object(session_lineage, "_get_records_directory", return_value=records):
+            self.assertEqual(session_lineage.find_session_record("local_self"), own)
+            for pattern in ("local_*", "local_sel?", "local_[s]elf"):
+                with self.subTest(pattern=pattern):
+                    self.assertIsNone(session_lineage.find_session_record(pattern))
+
     def test_an_app_record_that_cannot_be_read_leaves_the_session_unknown(self) -> None:
         """Any record, a half-written one that does not name the session yet included, or a folder of them that cannot
         be read could be the one that names the session, so reading them fails rather than reading as no record, and two
@@ -576,7 +599,9 @@ class CallOutcomesTest(unittest.TestCase):
                 self.assertFalse(is_top_level(SESSION_ID, write_brief(project, SESSION_ID, "brief")))
 
     def test_the_start_of_an_id_names_the_one_session_whose_id_it_starts(self) -> None:
-        """As Git takes a unique start of a commit id and refuses an ambiguous one (2026-12-14)."""
+        """As Git takes a unique start of a commit id and refuses an ambiguous one (2026-12-14), and takes no other
+        text than a whole id, its start, or the app's id, since a made-up name would record an owner no session is
+        (follow-up of 2026-12-08)."""
         project = self.root / PROJECT_FOLDER
         twin = f"{SESSION_ID[:9]}ffff-4c5d-8e9f-0a1b2c3d4e5f"
         refused = [
@@ -594,6 +619,17 @@ class CallOutcomesTest(unittest.TestCase):
             f"dev tab ({SESSION_ID[:8]})",
             f"{SESSION_ID[:9]}…",
             f"{SESSION_ID[:9]}...",
+            "session-own",
+            "ttogallae-dev",
+            "local_",
+            "local_a b",
+            "LOCAL_abc",
+            "local_abc…",
+            "local_abc...",
+            "local_…",
+            "local_*",
+            "local_a/b",
+            "local_../x",
         ]
         complete = session_lineage.complete_session_id
 
@@ -604,7 +640,7 @@ class CallOutcomesTest(unittest.TestCase):
             self.assertEqual(complete(SESSION_ID[:13]), SESSION_ID)
             self.assertEqual(complete(SESSION_ID[:13].upper()), SESSION_ID)
             self.assertEqual(complete(SESSION_ID.upper()), SESSION_ID)
-            for kept in (SESSION_ID, "local_abc", "session-own"):
+            for kept in (SESSION_ID, "local_abc", f"local_{SESSION_ID}"):
                 self.assertEqual(complete(kept), kept)
             for text in refused:
                 with self.subTest(text=text), self.assertRaises(session_lineage.SessionIdError):
@@ -839,6 +875,41 @@ class SessionProcessesTest(unittest.TestCase):
             self.assertRaises(integration_commands.CommandError),
         ):
             session_lineage.list_session_processes(SESSION_ID)
+
+
+class ProcessRunningTest(unittest.TestCase):
+    """The one signal-0 judgment the session lineage and the folder owner share, and the copy the lone session-state
+    reader keeps (review, 2026-12-07)."""
+
+    def test_only_a_missing_process_reads_as_ended(self) -> None:
+        for error, expected in SIGNAL_ANSWERS:
+            with self.subTest(error=error), patch.object(os, "kill", side_effect=error) as kill:
+                self.assertIs(integration_commands.is_process_running(PROCESS_ID), expected)
+                kill.assert_called_once_with(PROCESS_ID, 0)
+
+    def test_a_number_no_process_can_have_runs_none_and_sends_no_signal(self) -> None:
+        for pid in NO_PROCESS_IDS:
+            with self.subTest(pid=pid), patch.object(os, "kill") as kill:
+                self.assertFalse(integration_commands.is_process_running(pid))
+                kill.assert_not_called()
+
+    def test_this_process_runs_and_an_ended_one_does_not(self) -> None:
+        process = subprocess.Popen(["true"])
+
+        process.wait()
+        self.assertTrue(integration_commands.is_process_running(os.getpid()))
+        self.assertFalse(integration_commands.is_process_running(process.pid))
+
+    def test_the_session_state_reader_keeps_the_same_judgment(self) -> None:
+        """The reader runs alone with `python3 -I`, so it keeps a copy that must give the same answers."""
+        session_states = load_script("session_states")
+
+        for error, _ in SIGNAL_ANSWERS:
+            with self.subTest(error=error), patch.object(os, "kill", side_effect=error):
+                self.assertIs(session_states._is_alive(PROCESS_ID), integration_commands.is_process_running(PROCESS_ID))
+        for pid in NO_PROCESS_IDS:
+            with self.subTest(pid=pid), patch.object(os, "kill"):
+                self.assertIs(session_states._is_alive(pid), integration_commands.is_process_running(pid))
 
 
 if __name__ == "__main__":
