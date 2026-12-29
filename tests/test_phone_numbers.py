@@ -549,6 +549,138 @@ class PhoneNumbersTest(unittest.TestCase):
             with self.subTest(text[:4]):
                 self.assertEqual(count(text), 1)
 
+    def test_a_pair_repeating_a_line_link_anchor_stays_readable_beside_a_phone_word(self) -> None:
+        """A reviewer's link to a line range of a file named for phones ("…/no-phone-archives.md#L…") put a phone
+        word next to the range it repeated, so the range was masked (ttogallae review records, 2026-12-29)."""
+        digits = make_phone("031", "234", "5678", separator="")
+        texts = [
+            "[r3](file:///Users/me/notes/no-phone-archives.md#L1655-L1993) (1655\u20131993줄만)",
+            "(file:///Users/me/verify-no-phone-archives/transcript-verify-no-phone-archives.md#L1655-L1993) (1655\u20131993줄만)",
+            "see phone.md#L1655-1993: 1655-1993",
+            "(file:///Users/me/no-phone.md#L01655-L01993) (1655\u20131993줄만)",
+            f"file:///private/tmp/claude-502/s/{digits}",
+        ]
+        close = make_phone("1588", "2000")
+        masked_texts = {
+            f"대표전화 {close} (no-phone.md#L1588-L2000)": 1,
+            "no-phone.md#L1588-L2000 대표전화 " + make_phone("1588", "1999"): 1,
+            f"no-phone.md#L1588-L20001 대표전화 {close}": 1,
+            f"no-phone.md#L1588-L2000\n대표전화 {close}": 1,
+            f"no-phone.md#L1588-L2000 대표전화 {close}": 1,
+            f"no-phone.md#L1588-L2000 {close} (유료)": 1,
+            f"no-phone.md#L1588-L2000 {close} 고객센터": 1,
+            f"#L1588-2000 대표전화 {close}": 1,
+            f"doc.md#L1588-2000-01 대표전화 {close}": 1,
+            f"id=#L1588-2000abc 대표전화 {close}": 1,
+            "no-phone.md#L1800-L1588 대표전화 " + make_phone("1800", "1588"): 1,
+        }
+        json_line = json.dumps({"text": texts[0]}) + "\n"
+
+        for text in texts:
+            with self.subTest(text):
+                self.assertEqual(mask(text), text)
+        for text, numbers in masked_texts.items():
+            with self.subTest(text):
+                self.assertEqual(count(text), numbers)
+        self.assertEqual(mask_line(json_line), json_line)
+
+    def test_a_phone_word_labelling_a_number_stays_a_label_near_a_path(self) -> None:
+        """Three reviews (2026-12-29) of rules that dropped a phone word inside a path found real numbers let through
+        each time, since a phone word in a path often labels the number after it; these stay masked."""
+        close = make_phone("1588", "2000")
+        wide = make_phone("1588", "9999")
+        digits = make_phone("031", "234", "5678", separator="")
+        mobile = make_phone("010", "2345", "6789", separator="")
+        texts = {
+            f"phone/{close}": 1,
+            f"/Users/me/phone/{close}": 1,
+            f"/Users/me/phone/plan.md and {close}": 1,
+            f"see ~/notes/store-phone-list.md then {close}": 1,
+            f"[click](https://company.example/phone/index.html) {close}": 1,
+            f"https://example.com/docs/phone-guide.md {close}": 1,
+            f"https://store.example/contact/phone: {close}": 1,
+            f"https://store.example/contact/phone/: {close}": 1,
+            f"https://store.example/contact/phone/ {digits}/co.kr": 1,
+            f"/Users/me/phone {close}": 1,
+            f"/Users/me/phone/ {close}": 1,
+            f'"/Users/me/phone-notes/my store/{close}"': 1,
+            f'"/Users/me/phone-notes/my store {close}"': 1,
+            f'"/Users/me/phone-guide.md {close}"': 1,
+            f'[x](/Users/me/phone-guide.md "{close}")': 1,
+            f'"/Users/me/phone-notes/my a-1/b/{mobile}"': 1,
+            f'"/Users/me/store-phone/a/ {mobile}/info.kr"': 1,
+            f"/contact/phone/{STORE_PHONE} {close}": 2,
+            f"/contact/store-phone/{STORE_PHONE}/info {close}": 2,
+            f"phone.md {close}": 1,
+            f"no-phone-archives.md {close}": 1,
+            f"전화 /Users/me/plan.md {close}": 1,
+            f"see /Users/me/plan.md tel {close}": 1,
+            f"전화/example.com {close}": 1,
+            f"가게전화/example.com {close}": 1,
+            "전화/example.com " + make_phone("1588", "9999", separator="\u2013"): 1,
+            f"전화/A/S/ {close}": 1,
+            f"~/전화.txt {close}": 1,
+            f"/Users/me/전화/ {close}": 1,
+            f"전화/example.com {digits}/info.kr": 1,
+            f"전화/example.com +82{mobile[1:]}/info.kr": 1,
+            f"전화/example.com {make_phone('1588', '1234')}/info.kr": 1,
+            f"tel/example.com {close}": 1,
+            f"매장tel/example.com {close}": 1,
+            f"Tel/Fax/H.P/CS/ {close}": 1,
+            f"store-tel/fax/tel.no {close}": 1,
+            f"tel/example.com {digits}/info.kr": 1,
+            f"/Users/me/contact/store-phone.html {close}": 1,
+            f"/Users/me/cs/phone-info.html {close}": 1,
+            f"/Users/me/phone_number.html {close}": 1,
+            f"/Users/me/tel_no.html {close}": 1,
+            f"/Users/me/tel1.html {close}": 1,
+            f"/Users/me/phone.co.kr {close}": 1,
+            f"/Users/me/storePhone.html {mobile}/info.kr": 1,
+            f"/Users/me/phone-notes.md/ {close}": 1,
+            f"https://store.example/contact/phone_number.html {close}": 1,
+            f"https://store.example/about/phone_number.html {mobile}/info.kr": 1,
+            f"https://store.example/about/tel1.html https://store.kr/{mobile}": 1,
+            f"tel: /a/phone_number.html {mobile}/info.kr": 1,
+            f"store.co.kr/a/phone_number/b {close}": 1,
+            "C:\\a\\n-phone.md " + close: 1,
+            "C:\\a\\uac00-phone.md " + close: 1,
+            f"C:\\Users\\me\\no-phone.md {close}": 1,
+            f"https://store.example/phone/help-line {wide}": 1,
+            f"https://store.example/phone-notes/help-line {wide}": 1,
+            f"https://store.example/phone-notes.html#line {wide}": 1,
+            f"https://store.example/phone-notes.html?page {wide}": 1,
+            f"https://store.example/phone/index.html {wide} kb.co.kr": 1,
+            f"///a/{digits}": 1,
+            f"///store/{make_phone('1588', '1234')}": 1,
+            f"C:///a/{digits}": 1,
+            f"sms:///kr/{digits}": 1,
+            f"sms://kr/{digits}": 1,
+            f"callto:///kr/{digits}": 1,
+            f"tel:{' ' * 30}file:///a/{digits}": 1,
+            f"https://store.example/contact?next=/kr/phone-guide.html {close}": 1,
+            f'<a href="/about/phone-guide.html"> {close}</a>': 1,
+            f"contact:/about/phone-guide.html {close}": 1,
+            f"/Users/me/phone-notes/contact/index.html {close}": 1,
+            f"/Users/me/phone-guide.html(국민은행 {wide}": 1,
+            f"/Users/me/phone-guide.html:본점 {close}": 1,
+            f"/Users/me/1phone.html {close}": 1,
+            f"/Users/me/phone_no.html {close}": 1,
+            f"/Users/me/store-phones.html {close}": 1,
+            f"/Users/me/phone-guide.html {wide} KB국민은행": 1,
+            f"/Users/me/phone-notes/{STORE_PHONE}/info.html {close}": 2,
+        }
+        tab_lines = [
+            json.dumps({"note": f"전화/example.com\t{close}"}, ensure_ascii=False),
+            json.dumps({"note": f"https://store.example/contact/phone_number.html\t{close}"}),
+        ]
+
+        for text, numbers in texts.items():
+            with self.subTest(text):
+                self.assertEqual(count(text), numbers)
+        for line in tab_lines:
+            with self.subTest(line):
+                self.assertEqual(mask_phone_line(line).numbers, 1)
+
     def test_a_type_key_holding_no_text_names_no_kind(self) -> None:
         """A tool's JSON result may hold "type" as an object or a list, which once stopped the re-masking of old
         records with an unhashable-type error (first re-mask run after the merge, 2026-12-28)."""
