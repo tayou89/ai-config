@@ -1757,6 +1757,7 @@ _SAFETY_SCRIPTS = frozenset(
         "pr-merge",
         "project_rules",
         "question_log",
+        "record_order",
         "remote_hosts",
         "scheduled-jobs",
         "secret_files",

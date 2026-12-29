@@ -184,8 +184,10 @@ from session_writes import (
     IncludeChangedError,
     IncludeRecordError,
     IncludeUnshownError,
+    RecordMoment,
     SessionWritesError,
     SnapshotScope,
+    add_commit_record,
     approve_include,
     decode_content,
     describe_contest_cause,
@@ -202,6 +204,7 @@ from session_writes import (
     read_session_id,
     start_call_record,
     store_text,
+    take_record_moment,
 )
 from workflow_policy import (
     GIT_LOCATION_VARIABLES,
@@ -233,6 +236,7 @@ REFLOG_MARK_BYTES = 8
 COMMIT_HOOK_TOOL = "commit hook"
 COMMIT_HOOK_CALL_PREFIX = "commit-hooks-"
 COMMIT_HOOK_RECORD_NOTE = "Note: the commit hooks' writes could not be recorded ({error})."
+COMMIT_MOMENT_NOTE = "Note: {commit} could not be kept in this session's write record ({error}), so a later --own-lines commit does not use it as a point among this session's writes, and asks about the lines only it could place."
 STAGED_DIFF_FAILURE = "FAIL: git diff --cached failed"
 GIT_READ_MESSAGE = "FAIL: Git could not answer what this commit needs ({error}), so nothing was committed."
 UNKEPT_APPROVAL_MESSAGE = "FAIL: the approval of the lines the shell guard's dialog showed could not be kept ({error}), so nothing was committed: without it this commit could take lines the dialog did not show.\nResolve: run the same command again; the dialog asks once more."
@@ -1100,6 +1104,25 @@ def record_session_commit(commit: str) -> None:
         )
 
 
+def take_commit_moment() -> RecordMoment | None:
+    """The moment before this commit reads the session's writes, or None when the session keeps no write record."""
+    session_id = read_session_id()
+
+    return take_record_moment() if session_id is not None and has_record(session_id) else None
+
+
+def record_commit_moment(commit: str, moment: RecordMoment | None) -> None:
+    """Keep where the commit falls among the session's writes; the commit is already made, so a failure leaves only
+    a note."""
+    session_id = read_session_id()
+
+    try:
+        if session_id is not None and moment is not None:
+            add_commit_record(session_id, read_repository_root(), commit, moment, take_record_moment())
+    except SessionWritesError as error:
+        print(COMMIT_MOMENT_NOTE.format(commit=shorten(commit), error=error), file=sys.stderr)
+
+
 def read_staged_content(path: str) -> bytes | None:
     """A staged file's content by its path from the repository's top, None where the index holds no file: a staged
     removal, or a submodule, whose entry names a commit of another repository. Content Git cannot show stops the
@@ -1869,6 +1892,7 @@ def stage_and_commit(
     approved: IncludeApproval,
     metrics: tuple[int, int, int, int],
 ) -> MadeCommit:
+    moment = take_commit_moment()
     stage_changes(arguments, expected_head, approved.contents)
     if arguments.files:
         verify_staging(arguments.files)
@@ -1884,6 +1908,7 @@ def stage_and_commit(
     made = do_commit(arguments.message, arguments.amend, expected_head, arguments.files)
     check_commit_base(made, expected_head, arguments.amend, arguments.files)
     record_session_commit(made.commit)
+    record_commit_moment(made.commit, moment)
     return made
 
 

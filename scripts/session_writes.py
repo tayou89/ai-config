@@ -29,6 +29,18 @@ counting as running once it has ended. File contents are kept as bytes end to
 end (decoded with surrogateescape), so line endings and undecodable bytes
 survive the round trip.
 
+Each record also keeps numbers from one counter for this computer's write
+records (record_order.py): with a call's start and end, a takeover, and a
+commit the commit wrapper made. The numbers keep the order they were taken
+in, which a step of the computer's clock cannot turn over as it can the times
+kept beside them. The numbers are a second witness, never the only one: the
+times judge as before, and where the numbers can tell and say otherwise, the
+lines involved are asked about. Numbers that cannot tell, as for records kept
+before the numbers, when the counter could not be taken, or across two
+generations of it, leave the judgment to the times. So a clock step between
+numbered records turns a wrong silent answer into a question, and the numbers
+never turn a question into a silent answer.
+
 A session can take over files another session handed it with their changes
 uncommitted (`adopt`): that session's recorded writes to those files, up to
 the takeover, then count as this session's own, and so, in turn, do the
@@ -44,20 +56,23 @@ recorded writes to files it handed over):
 from __future__ import annotations
 
 import bisect
+import fcntl
 import functools
 import json
 import math
 import os
 import re
+import shutil
 import subprocess
 import sys
+import tempfile
 import time
 from collections.abc import Callable, Iterable, Mapping, Sequence
 from dataclasses import asdict, dataclass, field, fields, replace
 from datetime import datetime
 from enum import Enum
 from pathlib import Path
-from typing import Any, BinaryIO
+from typing import Any, BinaryIO, TypeVar
 
 from command_reading import (
     CLEANUP_SCRIPT_NAME,
@@ -80,13 +95,16 @@ from own_lines import (
     make_base_content,
 )
 from path_listing import list_matching_paths
+from record_order import RecordOrder, dump_order, parse_order, try_take_order
 from session_lineage import (
     CLI_SESSION_VARIABLE,
+    CallOutcome,
     CallReference,
     SessionIdError,
     complete_session_id,
     find_session_record,
     list_running_calls,
+    read_call_outcomes,
     read_cli_session_id,
 )
 from shell_command import (
@@ -107,6 +125,11 @@ _RECORD_DIRECTORY_NAME = "session-writes"
 _RECORD_SUFFIX = ".jsonl"
 _PENDING_SUFFIX = ".pending.json"
 _STARTED_FILE = "started"
+_CALLS_FILE = "calls"
+_COMMITS_FILE = "commits.jsonl"
+_ORDER_FILE = "order"
+_MOMENT_LOCK_FILE = "order.moment.lock"
+_STAGING_SUFFIX = ".making"
 _PROJECTS_DIRECTORY_NAME = "projects"
 _SUBAGENTS_DIRECTORY_NAME = "subagents"
 _TRANSCRIPT_SUFFIX = ".jsonl"
@@ -124,6 +147,8 @@ _INCOMPLETE_RECORD_WARNING = (
     "not its own here; the commit wrapper skips its own-lines check for this session."
 )
 _RECORD_LIFETIME_SECONDS = 14 * 24 * 60 * 60
+_STAGING_LIFETIME_SECONDS = 60 * 60
+_Found = TypeVar("_Found")
 _PENDING_LIFETIME_SECONDS = 60 * 60
 _OVERLAP_MARGIN_SECONDS = 2.0
 RECORD_FORMAT = 2
@@ -139,6 +164,12 @@ _OFFERS_FILE = "offered-includes.jsonl"
 _ADOPTIONS_FILE = "adopted.jsonl"
 _PATH_FIELD = "path"
 _SENDER_FIELD = "from"
+_ORDER_FIELD = "order"
+_AFTER_FIELD = "after"
+_COMMIT_FIELD = "commit"
+_START_ORDER_FIELD = "start_order"
+_END_ORDER_FIELD = "end_order"
+_EVENT_ORDER_FIELDS = frozenset({_START_ORDER_FIELD, _END_ORDER_FIELD})
 _ADOPT_COMMAND = "adopt"
 _FROM_OPTION = "--from"
 _EXIT_ADOPT_FAILED = 1
@@ -314,6 +345,9 @@ class ContestCause(str, Enum):
 
     OTHER_EDIT = "other-edit"
     OTHER_COMMAND = "other-command"
+    UNORDERED_WRITES = "unordered-writes"
+    UNORDERED_TAKEOVER = "unordered-takeover"
+    UNPLACED_EARLIER = "unplaced-earlier"
     UNRECORDED = "unrecorded"
 
 
@@ -322,6 +356,15 @@ _CONTEST_CAUSE_TEXTS = {
     ContestCause.OTHER_COMMAND: (
         "another session's command was running in this repository while you wrote, "
         "so the record cannot tell whose these lines are"
+    ),
+    ContestCause.UNORDERED_WRITES: (
+        "the record cannot be sure of the order of your writes to this file and its commits, as when the computer's clock moved while you wrote it, so it cannot tell which lines are yours"
+    ),
+    ContestCause.UNORDERED_TAKEOVER: (
+        "the record cannot tell whether the session you took this file over from wrote them before the takeover or after it"
+    ),
+    ContestCause.UNPLACED_EARLIER: (
+        "a write of yours, or of a session you took this file over from, that the record cannot place may have come before your first recorded write, so the changes from before it may be yours"
     ),
     ContestCause.UNRECORDED: (
         "no other session's call overlapped your writes, so a person, an editor, a project hook, "
@@ -341,6 +384,9 @@ class WriteEvent:
     records have neither, and their times sit just inside their snapshots.
     `stored` is False when a command's snapshot only named one of the two
     contents, a file too large to track line by line, so it cannot be read back.
+    `start_order` and `end_order` are the record counter's numbers taken
+    with `start` and `end`, None in records kept before the numbers or when
+    the counter could not be taken.
     """
 
     root: str
@@ -353,6 +399,8 @@ class WriteEvent:
     exact: bool | None = None
     record_format: int = _EARLIEST_RECORD_FORMAT
     stored: bool = True
+    start_order: RecordOrder | None = None
+    end_order: RecordOrder | None = None
 
     def is_covering(self, root: str, path: str) -> bool:
         return self.root == root and self.path == path
@@ -376,7 +424,8 @@ class UnknownWrite:
     It covers its scope (`path` None for every file in the repository) from
     `start` to `end`. Other sessions' writes that overlap it are contested,
     and it never counts toward this session's own lines, so its change is
-    left out of them. A running call reads as one that has not ended.
+    left out of them. A running call reads as one that has not ended. Its
+    numbers are as a WriteEvent's.
     """
 
     root: str
@@ -385,6 +434,8 @@ class UnknownWrite:
     end: float
     tool: str
     record_format: int = RECORD_FORMAT
+    start_order: RecordOrder | None = None
+    end_order: RecordOrder | None = None
 
     def is_covering(self, root: str, path: str) -> bool:
         return SnapshotScope(self.root, self.path).is_covering(root, path)
@@ -407,11 +458,13 @@ class RepositorySnapshot:
 
 @dataclass(frozen=True)
 class PendingCall:
-    """A running call's start, its before snapshots, and the scopes whose before snapshot could not be taken."""
+    """A running call's start, its before snapshots, the scopes whose before snapshot could not be taken, and the
+    record counter's number taken as it started."""
 
     start: float
     snapshots: list[RepositorySnapshot]
     unknown: list[SnapshotScope]
+    start_order: RecordOrder | None = None
 
     def is_covering(self, root: str, path: str) -> bool:
         scopes = [*(snapshot.get_scope() for snapshot in self.snapshots), *self.unknown]
@@ -433,12 +486,59 @@ class _IncludeApproval:
 
 @dataclass(frozen=True)
 class _Adoption:
-    """A file whose writes `sender` recorded up to `time` this session took over."""
+    """A file whose writes `sender` recorded up to `time` this session took over, with the record counter's number
+    taken then."""
 
     root: str
     path: str
     sender: str
     time: float
+    order: RecordOrder | None = None
+
+    def get_moment(self) -> RecordMoment:
+        return RecordMoment(self.time, self.order)
+
+
+@dataclass(frozen=True)
+class RecordMoment:
+    """A point in the records: the time a process read, and the record counter's number taken with it, if any.
+
+    A moment at math.inf has not come; it is after every other.
+    """
+
+    time: float
+    order: RecordOrder | None
+
+    def is_before(self, other: RecordMoment) -> bool | None:
+        """Whether the numbers show this moment came before the other, or None when they cannot tell."""
+        if other.time == math.inf or self.time == math.inf:
+            return self.time != math.inf
+        elif self.order is not None and other.order is not None:
+            return self.order.is_before(other.order)
+        else:
+            return None
+
+
+@dataclass(frozen=True)
+class _Owners:
+    """The sessions whose writes to a file count as this session's, each with the moment its writes count until (None
+    for no end), and whether both witnesses agreed on every one of those moments."""
+
+    cutoffs: dict[str, RecordMoment | None]
+    is_witnessed: bool
+
+
+class _Ownership(Enum):
+    OWN = "own"
+    UNSURE = "unsure"
+    FOREIGN = "foreign"
+
+
+class _Absent:
+    """No cutoff at all: the session is not among the owners."""
+
+
+_NO_CUTOFF = _Absent()
 
 
 @dataclass(frozen=True)
@@ -450,6 +550,16 @@ class _FileCommit:
     parent: str | None
 
 
+@dataclass(frozen=True)
+class _KeptCommit:
+    """A commit the wrapper kept: the moment it took before reading the writes it commits, and the one it took once the
+    commit was made."""
+
+    before: RecordMoment
+    after: RecordMoment
+
+
+_Edge = tuple[str, str, RecordMoment]
 _EVENT_FIELDS = frozenset(event_field.name for event_field in fields(WriteEvent))
 _UNKNOWN_FIELDS = frozenset(unknown_field.name for unknown_field in fields(UnknownWrite))
 _SNAPSHOT_FIELDS = frozenset(snapshot_field.name for snapshot_field in fields(RepositorySnapshot))
@@ -469,17 +579,70 @@ def has_record(session_id: str) -> bool:
 
 
 def is_record_complete(session_id: str) -> bool:
-    """Whether the record began before this session's first recorded tool call ended, so it holds every write.
+    """Whether the record holds every write since this session's first recorded tool call.
 
     A session that was already running when the hook was installed starts its
     record mid-session: its earlier writes are missing and would read as
-    another session's lines, so such a record is not complete.
+    another session's lines, so such a record is not complete. Two witnesses
+    must agree: the record began before the first recorded call ended, by
+    their times, and that call, and the first of each subagent's, is among
+    the calls the record folder has seen, which a step of the clock cannot
+    turn over as it can the times. A folder made before calls were kept, or
+    a session whose transcript is not found, has only the times, as before.
     """
+    return _is_record_begun_by_times(session_id) and _is_record_begun_by_calls(session_id)
+
+
+def _is_record_begun_by_times(session_id: str) -> bool:
     started = _read_record_start(session_id)
     transcript = _find_transcript(session_id)
-    first_result = _read_first_recorded_result_time(transcript) if transcript is not None else None
+    first_result = _search_transcript(transcript, _find_first_recorded_result_time) if transcript is not None else None
 
     return started is not None and (first_result is None or started <= first_result)
+
+
+def _is_record_begun_by_calls(session_id: str) -> bool:
+    """Whether the first recorded call of the session's transcript, and of each subagent's, is among the calls the hook
+    added to the record folder as each began. A folder made before calls were kept cannot show that, and is left to
+    the times, as before: taking it as begun late would refuse every session that was running at the install, with
+    no sign of a clock step."""
+    calls = _read_seen_calls(session_id)
+
+    if calls is not None:
+        firsts = [
+            _search_transcript(transcript, _find_first_recorded_call) for transcript in _find_transcripts(session_id)
+        ]
+
+        return all(first is None or first in calls for first in firsts)
+    else:
+        return True
+
+
+def take_record_moment() -> RecordMoment:
+    """The time now with the next number of this computer's write record counter, or no number when the counter
+    cannot be taken, so whatever keeps it is still kept, with an order that is unknown.
+
+    The number and the time are taken holding one lock, so with a steady
+    clock a later number never comes with an earlier time, and the two
+    witnesses disagree only when the clock moved. A lock that cannot be
+    opened leaves them taken apart, which can only make them disagree and
+    ask.
+    """
+    directory = get_record_directory()
+
+    try:
+        directory.mkdir(parents=True, exist_ok=True)
+        with (directory / _MOMENT_LOCK_FILE).open("a", encoding=_TEXT_ENCODING) as lock:
+            fcntl.flock(lock, fcntl.LOCK_EX)
+            return _read_record_moment(directory)
+    except OSError:
+        return _read_record_moment(directory)
+
+
+def _read_record_moment(directory: Path) -> RecordMoment:
+    order = try_take_order(directory / _ORDER_FILE)
+
+    return RecordMoment(time.time(), order)
 
 
 def get_record_directory() -> Path:
@@ -597,11 +760,13 @@ def take_snapshots(scopes: Sequence[SnapshotScope]) -> tuple[list[RepositorySnap
 
 
 def start_call_record(session_id: str, call_id: str, scopes: Sequence[SnapshotScope]) -> None:
-    """Snapshot what a call may write and keep it pending, so other sessions count the call as running until it ends."""
-    start = time.time()
+    """Snapshot what a call may write and keep it pending, so other sessions count the call as running until it ends,
+    then add it to the calls the record folder has seen."""
+    start = take_record_moment()
     snapshots, unknown = take_snapshots(scopes)
 
-    save_pending(session_id, call_id, PendingCall(start, snapshots, unknown))
+    save_pending(session_id, call_id, PendingCall(start.time, snapshots, unknown, start.order))
+    _add_seen_call(session_id, call_id)
 
 
 def finish_call_record(
@@ -609,45 +774,84 @@ def finish_call_record(
     call_id: str,
     tool_name: str,
     judge: Callable[[str, str | None, str | None], bool | None] | None = None,
+    missed: Sequence[SnapshotScope] = (),
 ) -> None:
     """Record what changed since a call's pending snapshots and drop its pending file, so the call is never in neither.
 
     `judge` tells, from the root and a file's before and after contents,
     whether the change is exactly the tool's own reported one; without it
     the change is recorded as a command's. A snapshot that cannot be taken
-    turns what it covers into an unknown write over the call's time.
+    turns what it covers into an unknown write over the call's time. A call
+    with no pending file, as when its start was not recorded, turns `missed`,
+    what it may have written, into unknown writes at the moment its end hook
+    ran, with no start number, since when it began is not known: they show
+    at least that this session wrote then, so changes from before a later
+    first write may be its own (_is_earlier_known()), and they overlap the
+    writes running then. A pending file of their own covers them until they
+    are kept, as every call's does.
     """
     pending = read_pending(session_id, call_id)
 
     if pending:
-        pairs = [(before, _try_snapshot(before.get_scope())) for before in pending.snapshots]
-        end = time.time()
-        changes = [
-            (before.root, (path, old, new), _is_change_stored(before, after, path))
-            for before, after in pairs
-            if after is not None
-            for path, old, new in list_changes(before, after)
-        ]
-        events = [
-            WriteEvent(
-                root,
-                path,
-                old,
-                new,
-                pending.start,
-                end,
-                tool_name,
-                judge(root, old, new) if judge is not None else None,
-                RECORD_FORMAT,
-                stored,
-            )
-            for root, (path, old, new), stored in changes
-        ]
-        unknown = [*pending.unknown, *(before.get_scope() for before, after in pairs if after is None)]
-        unknown_writes = [UnknownWrite(scope.root, scope.path, pending.start, end, tool_name) for scope in unknown]
+        _record_pending_changes(session_id, call_id, tool_name, judge, pending)
+    elif missed:
+        _record_missed_call(session_id, call_id, tool_name, missed)
 
-        append_events(session_id, [*events, *unknown_writes])
-        remove_pending(session_id, call_id)
+
+def _record_pending_changes(
+    session_id: str,
+    call_id: str,
+    tool_name: str,
+    judge: Callable[[str, str | None, str | None], bool | None] | None,
+    pending: PendingCall,
+) -> None:
+    pairs = [(before, _try_snapshot(before.get_scope())) for before in pending.snapshots]
+    end = take_record_moment()
+    changes = [
+        (before.root, (path, old, new), _is_change_stored(before, after, path))
+        for before, after in pairs
+        if after is not None
+        for path, old, new in list_changes(before, after)
+    ]
+    events = [
+        WriteEvent(
+            root,
+            path,
+            old,
+            new,
+            pending.start,
+            end.time,
+            tool_name,
+            judge(root, old, new) if judge is not None else None,
+            RECORD_FORMAT,
+            stored,
+            pending.start_order,
+            end.order,
+        )
+        for root, (path, old, new), stored in changes
+    ]
+    unknown = [*pending.unknown, *(before.get_scope() for before, after in pairs if after is None)]
+    unknown_writes = [
+        UnknownWrite(
+            scope.root, scope.path, pending.start, end.time, tool_name, RECORD_FORMAT, pending.start_order, end.order
+        )
+        for scope in unknown
+    ]
+
+    append_events(session_id, [*events, *unknown_writes])
+    remove_pending(session_id, call_id)
+
+
+def _record_missed_call(session_id: str, call_id: str, tool_name: str, missed: Sequence[SnapshotScope]) -> None:
+    end = take_record_moment()
+    missed_writes = [
+        UnknownWrite(scope.root, scope.path, end.time, end.time, tool_name, RECORD_FORMAT, None, end.order)
+        for scope in missed
+    ]
+
+    save_pending(session_id, call_id, PendingCall(end.time, [], list(missed)))
+    append_events(session_id, missed_writes)
+    remove_pending(session_id, call_id)
 
 
 def _is_change_stored(before: RepositorySnapshot, after: RepositorySnapshot, path: str) -> bool:
@@ -759,13 +963,44 @@ def _dump_snapshot(snapshot: RepositorySnapshot) -> dict[str, Any]:
 
 
 def _open_record_directory(session_id: str, start: float) -> Path:
-    """The session's record folder, made with its start time when nothing made it yet."""
+    """The session's record folder, made with its start time and an empty calls file when nothing made it yet."""
     directory = get_record_directory() / session_id
 
     if not directory.is_dir():
-        directory.mkdir(parents=True, exist_ok=True)
-        (directory / _STARTED_FILE).write_text(str(start), encoding=_TEXT_ENCODING)
+        _make_record_directory(directory, start)
     return directory
+
+
+def _make_record_directory(directory: Path, start: float) -> None:
+    """Make the folder whole in one step, its start marker and calls file already in it, so no call finds it without
+    them; a folder another call made meanwhile stays as that call made it, and any other failure raises OSError."""
+    directory.parent.mkdir(parents=True, exist_ok=True)
+    staging = Path(tempfile.mkdtemp(prefix=f".{directory.name}.", suffix=_STAGING_SUFFIX, dir=directory.parent))
+
+    try:
+        (staging / _CALLS_FILE).write_text("", encoding=_TEXT_ENCODING)
+        (staging / _STARTED_FILE).write_text(str(start), encoding=_TEXT_ENCODING)
+        _move_record_directory(staging, directory)
+    finally:
+        shutil.rmtree(staging, ignore_errors=True)
+
+
+def _move_record_directory(staging: Path, directory: Path) -> None:
+    try:
+        os.rename(staging, directory)
+    except OSError:
+        if not directory.is_dir():
+            raise
+
+
+def _add_seen_call(session_id: str, call_id: str) -> None:
+    """Add a call to the record folder's calls. A folder made before calls were kept gets none, since a list begun
+    mid-session would leave out the session's first call."""
+    calls = get_record_directory() / session_id / _CALLS_FILE
+
+    if calls.exists():
+        with calls.open("a", encoding=_TEXT_ENCODING) as file:
+            file.write(f"{call_id}{_RECORD_LINE_END}")
 
 
 def read_pending(session_id: str, tool_use_id: str) -> PendingCall | None:
@@ -791,14 +1026,41 @@ def remove_pending(session_id: str, tool_use_id: str) -> None:
 
 
 def remove_expired_records() -> None:
-    """Drop records older than git's default prune age, after which their objects may be gone."""
+    """Drop records older than git's default prune age, after which their objects may be gone, and folders a call
+    began to make and never finished.
+
+    The record counter and its lock stay: a counter made anew could not
+    order the records kept before it, and a lock file removed while a call
+    holds it would let the next call take a number beside it.
+    """
     directory = get_record_directory()
     limit = time.time() - _RECORD_LIFETIME_SECONDS
-    entries = list(directory.rglob("*")) if directory.exists() else []
 
-    for entry in entries:
-        if entry.is_file() and entry.stat().st_mtime < limit:
-            entry.unlink()
+    for entry in _list_record_files(directory):
+        if not _is_shared_record(directory, entry) and _is_modified_before(entry, limit):
+            entry.unlink(missing_ok=True)
+    for staging in directory.glob(f".*{_STAGING_SUFFIX}") if directory.exists() else []:
+        if _is_modified_before(staging, time.time() - _STAGING_LIFETIME_SECONDS):
+            shutil.rmtree(staging, ignore_errors=True)
+
+
+def _list_record_files(directory: Path) -> list[Path]:
+    """Every file under the record folder. A folder that goes during the walk, as one a starting call has just
+    renamed into place, is passed over, which Path.rglob() does not do before Python 3.12 (a call's start failed
+    when another call's start removed old records, 2026-12-29)."""
+    return [Path(folder, name) for folder, _, names in os.walk(directory) for name in names]
+
+
+def _is_shared_record(directory: Path, entry: Path) -> bool:
+    """Whether an entry is the record counter's, its own files and the moment lock included, all named after it."""
+    return entry.parent == directory and entry.name.split(".")[0] == _ORDER_FILE
+
+
+def _is_modified_before(path: Path, limit: float) -> bool:
+    """Whether a file was last changed before a time; one removed meanwhile was not."""
+    modified = _read_modified_time(path)
+
+    return modified is not None and modified < limit
 
 
 def load_file_history(
@@ -811,23 +1073,33 @@ def load_file_history(
     tell its lines apart, as when any session's write to it only named a content too large to keep.
 
     `working_text` stands for the file's current content when the caller has
-    already read it, so the history and what the caller shows agree.
-    Raises SessionWritesError when a record, or contents it names, cannot be
-    read back.
+    already read it, so the history and what the caller shows agree. The
+    file is read first, then the calls still running, then the kept events:
+    a call keeps its events before it drops its pending file, so one whose
+    pending file is gone by the second read has its events in the third,
+    and one that began after the second read wrote nothing the first saw,
+    since its pending file is kept before it runs. Raises
+    SessionWritesError when a record, or contents it names, cannot be read
+    back.
     """
+    current_text = working_text if working_text is not None else _read_working_text(root, path)
+    running = _read_running_calls(session_id, root, path)
     events = _read_file_events(root, path)
     owners = _find_owners(session_id, root, path)
     own = _list_own_writes(owners, events)
-    current_text = working_text if working_text is not None else _read_working_text(root, path)
 
     if own and _are_contents_stored(events):
-        foreign = _list_foreign_writes(session_id, owners, root, path, events)
-        own_writes = tuple(_make_recorded_write(event, foreign) for event in own)
+        foreign = _list_foreign_writes(session_id, owners, events, running)
+        unsure = _list_unsure_writes(owners, events)
         edges = _list_foreign_edges(root, own, foreign)
         unexplained = _list_unexplained_steps(root, own, edges, current_text)
-        points = _find_commit_points(root, path, own, [*own, *foreign], edges, current_text)
+        points, are_points_witnessed = _find_commit_points(root, path, own, [*own, *foreign], edges, current_text)
+        is_ordered = are_points_witnessed and _is_chain_witnessed(own)
+        own_writes = tuple(_make_recorded_write(event, [*foreign, *unsure], unsure, is_ordered) for event in own)
+        first_before = _read_blob(root, own[0].before)
+        is_earlier_known = _is_earlier_known(session_id, owners, events, running, own)
 
-        return FileHistory(_read_blob(root, own[0].before), own_writes, current_text, unexplained, points)
+        return FileHistory(first_before, own_writes, current_text, unexplained, points, is_earlier_known)
     else:
         return None
 
@@ -842,19 +1114,31 @@ def find_contest_cause(session_id: str, root: str, path: str) -> ContestCause:
     Another session's Edit or Write among the overlapping writes may have
     written the lines; a command of another session, which snapshots the
     whole repository, only ran meanwhile, so the record cannot tell whose
-    they are. With neither, something the record does not see changed the
-    file. Raises SessionWritesError when a record cannot be read back.
+    they are. Without either, a write the record cannot place on either side
+    of a takeover, writes whose order the record cannot be sure of, or one
+    that may be this session's and that the record cannot place after the
+    first write may have made the changes; failing all of them, something
+    the record does not see changed the file. Raises SessionWritesError when
+    a record cannot be read back.
     """
+    running = _read_running_calls(session_id, root, path)
     events = _read_file_events(root, path)
     owners = _find_owners(session_id, root, path)
-    unproven = [event for event in _list_own_writes(owners, events) if event.exact is not True]
-    foreign = _list_foreign_writes(session_id, owners, root, path, events)
+    own = _list_own_writes(owners, events)
+    unproven = [event for event in own if event.exact is not True]
+    foreign = _list_foreign_writes(session_id, owners, events, running)
     overlapping = [other for other in foreign if any(_is_overlapping(event, other) for event in unproven)]
 
     if any(_is_editing_write(other) for other in overlapping):
         return ContestCause.OTHER_EDIT
     elif overlapping:
         return ContestCause.OTHER_COMMAND
+    elif _list_unsure_writes(owners, events):
+        return ContestCause.UNORDERED_TAKEOVER
+    elif own and not _is_history_witnessed(root, path, own, foreign):
+        return ContestCause.UNORDERED_WRITES
+    elif own and not _is_earlier_known(session_id, owners, events, running, own):
+        return ContestCause.UNPLACED_EARLIER
     else:
         return ContestCause.UNRECORDED
 
@@ -869,14 +1153,18 @@ def is_whole_file_own(session_id: str, root: str, path: str, base_blob: str | No
     Records that cannot be read back count as not all its own.
     """
     try:
+        working_tree = _name_files(root, [path])[path]
+        running = _read_running_calls(session_id, root, path)
         events = _read_file_events(root, path)
         owners = _find_owners(session_id, root, path)
         own = _list_own_writes(owners, events)
-        foreign = _list_foreign_writes(session_id, owners, root, path, events)
+        foreign = _list_foreign_writes(session_id, owners, events, running)
+        unsure = _list_unsure_writes(owners, events)
         chain = [base_blob, *(blob for event in own for blob in (event.before, event.after))]
-        working_tree = _name_files(root, [path])[path]
         is_unbroken = all(chain[index] == chain[index + 1] for index in range(0, len(chain) - 1, 2))
-        is_uncontested = not any(_is_contested(event, foreign) for event in own)
+        is_uncontested = (
+            not unsure and _is_chain_witnessed(own) and not any(_is_contested(event, foreign) for event in own)
+        )
 
         return bool(own) and is_unbroken and chain[-1] == working_tree and is_uncontested
     except SessionWritesError:
@@ -1056,13 +1344,45 @@ def add_adoptions(session_id: str, root: str, paths: Sequence[str], sender: str)
     events = _read_events(sender)
     counts = {path: _count_writes(events, root, path) for path in paths}
     directory = get_record_directory() / session_id
-    now = time.time()
-    entries = [{_ROOT_FIELD: root, _PATH_FIELD: path, _SENDER_FIELD: sender, _TIME_FIELD: now} for path in paths]
+    now = take_record_moment()
+    entries: list[dict[str, object]] = [
+        {
+            _ROOT_FIELD: root,
+            _PATH_FIELD: path,
+            _SENDER_FIELD: sender,
+            _TIME_FIELD: now.time,
+            _ORDER_FIELD: dump_order(now.order),
+        }
+        for path in paths
+    ]
 
     for path, count in counts.items():
         _check_adoption(session_id, sender, path, count > 0, directory)
     _append_adoptions(directory, entries)
     return counts
+
+
+def add_commit_record(session_id: str, root: str, commit: str, before: RecordMoment, after: RecordMoment) -> None:
+    """Keep that the commit wrapper made a commit of the repository between a moment taken before it read the writes
+    it commits and one taken once the commit was made, so the commit's place among the writes can be checked by the
+    record's numbers as well as by its date. A session without a record folder keeps none, since none of its writes
+    needs a place. Raises SessionWritesError when it cannot be kept.
+    """
+    directory = get_record_directory() / session_id
+    entry = {
+        _ROOT_FIELD: root,
+        _COMMIT_FIELD: commit,
+        _TIME_FIELD: before.time,
+        _ORDER_FIELD: dump_order(before.order),
+        _AFTER_FIELD: dump_order(after.order),
+    }
+
+    if directory.is_dir():
+        try:
+            with (directory / _COMMITS_FILE).open("a", encoding=_TEXT_ENCODING) as file:
+                file.write(json.dumps(entry, ensure_ascii=False) + _RECORD_LINE_END)
+        except OSError as error:
+            raise SessionWritesError(f"the commit {commit} cannot be kept in the write record ({error})") from error
 
 
 def resolve_session_id(session: str) -> str:
@@ -1356,27 +1676,71 @@ def _read_record_start(session_id: str) -> float | None:
 def _find_transcript(session_id: str) -> Path | None:
     """The session's transcript; a projects folder that cannot be listed raises SessionWritesError, since a transcript
     left out unseen would make a record that began late read as complete."""
-    pattern = f"*/{session_id}{_TRANSCRIPT_SUFFIX}"
+    matches = _list_transcripts(f"*/{session_id}{_TRANSCRIPT_SUFFIX}")
 
+    return matches[0] if matches else None
+
+
+def _find_transcripts(session_id: str) -> list[Path]:
+    """The session's transcript and its subagents'; a projects folder that cannot be listed raises
+    SessionWritesError, since a transcript left out unseen would make a record that began late read as complete."""
+    main = _find_transcript(session_id)
+    subagents = _list_transcripts(f"*/{session_id}/{_SUBAGENTS_DIRECTORY_NAME}/*{_TRANSCRIPT_SUFFIX}")
+
+    return [*([main] if main is not None else []), *subagents]
+
+
+def _list_transcripts(pattern: str) -> list[Path]:
+    """The transcripts matching a pattern; a projects folder that cannot be listed raises SessionWritesError, since a
+    transcript left out unseen would make a record that began late read as complete."""
     try:
-        matches = list_matching_paths(_get_config_directory() / _PROJECTS_DIRECTORY_NAME, pattern)
+        return list_matching_paths(_get_config_directory() / _PROJECTS_DIRECTORY_NAME, pattern)
     except OSError as error:
         raise SessionWritesError(f"the session transcripts cannot be listed ({error})") from error
+
+
+def _read_seen_calls(session_id: str) -> frozenset[str] | None:
+    """The calls the hook saw in the session, or None when its record folder has no calls file, as one made before
+    calls were kept; a calls file that cannot be read raises SessionWritesError, since a call left out would make the
+    record read as begun late."""
+    calls = get_record_directory() / session_id / _CALLS_FILE
+
+    try:
+        text = calls.read_text(encoding=_TEXT_ENCODING)
+    except FileNotFoundError:
+        return None
+    except OSError as error:
+        raise SessionWritesError(f"{calls.name} of {session_id} cannot be read ({error})") from error
     else:
-        return matches[0] if matches else None
+        return frozenset(line for line in text.split(_RECORD_LINE_END) if line)
 
 
-def _read_first_recorded_result_time(transcript: Path) -> float | None:
-    """When the session's first call of a tool the hook records ended; an unreadable time counts as earliest, and a
-    transcript that cannot be read raises SessionWritesError."""
+def _search_transcript(transcript: Path, search: Callable[[Iterable[str]], _Found]) -> _Found:
+    """What a search finds in the transcript's lines; a transcript that cannot be read raises SessionWritesError."""
     try:
         with transcript.open(encoding=_TEXT_ENCODING, errors="replace") as file:
-            return _find_first_recorded_result_time(file)
+            return search(file)
     except OSError as error:
         raise SessionWritesError(f"{transcript.name} cannot be read ({error})") from error
 
 
+def _find_first_recorded_call(lines: Iterable[str]) -> str | None:
+    """The id of the first call of a tool the hook records."""
+    for line in lines:
+        blocks = _read_content_blocks(line) if _TOOL_USE_MARKER in line else []
+        ids = [block.get("id") for block in blocks if _is_recorded_tool_use(block)]
+
+        if ids:
+            return str(ids[0])
+    return None
+
+
+def _is_recorded_tool_use(block: dict[str, object]) -> bool:
+    return block.get("type") == _TOOL_USE_TYPE and block.get("name") in _RECORDED_TOOLS
+
+
 def _find_first_recorded_result_time(lines: Iterable[str]) -> float | None:
+    """When the session's first call of a tool the hook records ended; an unreadable time counts as earliest."""
     recorded_ids: set[str] = set()
 
     for line in lines:
@@ -1466,7 +1830,7 @@ def _parse_event(record: Path, number: int, line: str) -> WriteEvent | UnknownWr
     try:
         entry = json.loads(line)
         is_unknown = entry.get(_KIND_FIELD) == _UNKNOWN_KIND
-        known = _select_fields(entry, _UNKNOWN_FIELDS if is_unknown else _EVENT_FIELDS)
+        known = _read_orders(_select_fields(entry, _UNKNOWN_FIELDS if is_unknown else _EVENT_FIELDS))
         event: WriteEvent | UnknownWrite = UnknownWrite(**known) if is_unknown else WriteEvent(**known)
     except (ValueError, TypeError, AttributeError) as error:
         raise SessionWritesError(f"{record.name} line {number} cannot be read ({error})") from error
@@ -1477,6 +1841,11 @@ def _parse_event(record: Path, number: int, line: str) -> WriteEvent | UnknownWr
 def _select_fields(entry: Mapping[str, Any], names: frozenset[str]) -> dict[str, Any]:
     """The fields this code knows, so a record or pending file from a newer hook still reads."""
     return {key: value for key, value in entry.items() if key in names}
+
+
+def _read_orders(fields_read: dict[str, Any]) -> dict[str, Any]:
+    """The fields with the record counter's numbers read back; a broken number only leaves its write unordered."""
+    return {key: parse_order(value) if key in _EVENT_ORDER_FIELDS else value for key, value in fields_read.items()}
 
 
 def _read_recorded_roots(session_id: str) -> set[str]:
@@ -1509,63 +1878,147 @@ def _read_file_events(root: str, path: str) -> list[tuple[str, WriteEvent | Unkn
     ]
 
 
-def _list_own_writes(
-    owners: dict[str, float],
-    events: Sequence[tuple[str, WriteEvent | UnknownWrite]],
-) -> list[WriteEvent]:
-    """This session's writes to the file, with those it took over, aligned.
+def _list_own_writes(owners: _Owners, events: Sequence[tuple[str, WriteEvent | UnknownWrite]]) -> list[WriteEvent]:
+    """This session's writes to the file, with those it took over and those it may have taken over, aligned.
 
     An unknown write has no content to chain, so the chain shows a gap there.
+    A write the record cannot place on either side of a takeover joins the
+    chain as the times alone would not always have put it, so its lines are
+    asked about rather than left out as another session's; it is contested
+    (_make_recorded_write) and never aligned with the session's own, since
+    aligned it could start where an own write left the file and show no
+    change.
     """
-    return _align_parallel_writes(
-        event for session, event in events if isinstance(event, WriteEvent) and _is_owned(owners, session, event)
-    )
+    own = [
+        event
+        for session, event in events
+        if isinstance(event, WriteEvent) and _judge_ownership(owners, session, event) == _Ownership.OWN
+    ]
+    unsure = _list_unsure_writes(owners, events)
+
+    return sorted([*_align_parallel_writes(own), *unsure], key=_get_event_end)
+
+
+def _list_unsure_writes(owners: _Owners, events: Sequence[tuple[str, WriteEvent | UnknownWrite]]) -> list[WriteEvent]:
+    """The writes the record cannot place before or after a takeover, which count as the session's only with a
+    question, and contest the own writes they overlap as another session's would."""
+    return [
+        event
+        for session, event in events
+        if isinstance(event, WriteEvent) and _judge_ownership(owners, session, event) == _Ownership.UNSURE
+    ]
 
 
 def _list_foreign_writes(
     session_id: str,
-    owners: dict[str, float],
-    root: str,
-    path: str,
+    owners: _Owners,
     events: Sequence[tuple[str, WriteEvent | UnknownWrite]],
+    running: Sequence[tuple[str, UnknownWrite]],
 ) -> list[WriteEvent | UnknownWrite]:
     """Other sessions' writes to the file, including their unknown writes and calls still running over it.
 
     A session this one took the file over from is another session again for
     what it wrote after the takeover, and for its calls still running.
     """
-    recorded = [event for session, event in events if not _is_owned(owners, session, event)]
+    recorded = [event for session, event in events if _is_foreign(owners, session, event)]
 
-    return [*recorded, *_read_running_calls(session_id, root, path)]
+    return [*recorded, *(call for session, call in running if session != session_id)]
 
 
-def _find_owners(session_id: str, root: str, path: str) -> dict[str, float]:
-    """The sessions whose writes to the file count as this session's, each with the time its writes count until.
+def _is_foreign(owners: _Owners, session: str, event: WriteEvent | UnknownWrite) -> bool:
+    """Whether an event counts as another session's: one no owner recorded by its cutoff, or an unknown write the
+    record cannot place on either side of a takeover, which then keeps contesting the writes it overlaps."""
+    ownership = _judge_ownership(owners, session, event)
+
+    return ownership == _Ownership.FOREIGN or (ownership == _Ownership.UNSURE and isinstance(event, UnknownWrite))
+
+
+def _find_owners(session_id: str, root: str, path: str) -> _Owners:
+    """The sessions whose writes to the file count as this session's, each with the moment its writes count until.
 
     This session counts without end. A session it took the file over from
     counts up to the takeover, and so, in turn, does each session that one
-    took the file over from, up to the earlier of the two takeovers. Raises
-    SessionWritesError when an adoption record cannot be read.
+    took the file over from, up to the earlier of the two takeovers. Which
+    takeover is earlier goes by the times, as before the numbers; when the
+    numbers say otherwise, the owners are marked as not witnessed, and every
+    write of a session handed over from then asks.
+    Raises SessionWritesError when an adoption record cannot be read.
     """
-    owners = {session_id: math.inf}
-    frontier = [(session_id, math.inf)]
+    cutoffs: dict[str, RecordMoment | None] = {session_id: None}
+    frontier: list[tuple[str, RecordMoment | None]] = [(session_id, None)]
+    is_witnessed = True
 
     while frontier:
         session, limit = frontier.pop()
 
-        for adoption in _read_adoptions(session):
-            cutoff = min(limit, adoption.time)
-            is_later_takeover = owners.get(adoption.sender, -math.inf) < cutoff
+        for adoption in (entry for entry in _read_adoptions(session) if entry.root == root and entry.path == path):
+            moment = adoption.get_moment()
+            cutoff = limit if limit is not None and limit.time <= moment.time else moment
+            known = cutoffs.get(adoption.sender, _NO_CUTOFF)
+            is_later_takeover, is_known_witnessed = _compare_with_known_cutoff(known, cutoff)
+            is_witnessed = is_witnessed and _is_order_witnessed(limit, moment) and is_known_witnessed
 
-            if adoption.root == root and adoption.path == path and is_later_takeover:
-                owners[adoption.sender] = cutoff
+            if is_later_takeover:
+                cutoffs[adoption.sender] = cutoff
                 frontier.append((adoption.sender, cutoff))
-    return owners
+    return _Owners(cutoffs, is_witnessed)
 
 
-def _is_owned(owners: dict[str, float], session: str, event: WriteEvent | UnknownWrite) -> bool:
-    """Whether an event is this session's or one it took over: one an owner recorded that ended by its cutoff."""
-    return session in owners and event.end <= owners[session]
+def _compare_with_known_cutoff(known: RecordMoment | _Absent | None, cutoff: RecordMoment) -> tuple[bool, bool]:
+    """Whether a takeover's cutoff is later than the one its sender already has, and whether both witnesses order
+    the two alike."""
+    if isinstance(known, _Absent):
+        return True, True
+    else:
+        return known is not None and known.time < cutoff.time, _is_order_witnessed(known, cutoff)
+
+
+def _is_order_witnessed(first: RecordMoment | None, second: RecordMoment | None) -> bool:
+    """Whether the numbers leave two moments (None for no end) in the order their times give: numbers that cannot
+    tell leave it to the times, as before the numbers, and a moment is in order with itself, as when two paths of
+    takeovers lead to one."""
+    if first is None or second is None or first == second:
+        return True
+    else:
+        by_numbers = first.is_before(second)
+
+        return by_numbers is None or ((first.time < second.time) == by_numbers and first.time != second.time)
+
+
+def _judge_ownership(owners: _Owners, session: str, event: WriteEvent | UnknownWrite) -> _Ownership:
+    """Whether an event is this session's or one it took over (one an owner recorded that ended by its cutoff),
+    another session's, or one the record cannot place on either side of a takeover.
+
+    The times decide, as before the numbers, unless the numbers can tell and
+    say otherwise, or the owners' cutoffs themselves were ordered one way by
+    the times and the other by the numbers; then no handed-over write is
+    placed, and each asks.
+    """
+    cutoff = owners.cutoffs.get(session, _NO_CUTOFF)
+
+    if isinstance(cutoff, _Absent):
+        return _Ownership.FOREIGN
+    elif cutoff is None:
+        return _Ownership.OWN
+    else:
+        by_times = event.end <= cutoff.time
+        by_numbers = _get_end_moment(event).is_before(cutoff)
+        is_contradicted = by_numbers is not None and by_numbers != by_times
+
+        if is_contradicted or not owners.is_witnessed:
+            return _Ownership.UNSURE
+        elif by_times:
+            return _Ownership.OWN
+        else:
+            return _Ownership.FOREIGN
+
+
+def _get_start_moment(event: WriteEvent | UnknownWrite) -> RecordMoment:
+    return RecordMoment(event.start, event.start_order)
+
+
+def _get_end_moment(event: WriteEvent | UnknownWrite) -> RecordMoment:
+    return RecordMoment(event.end, event.end_order)
 
 
 def _read_adoptions(session_id: str) -> list[_Adoption]:
@@ -1584,6 +2037,7 @@ def _parse_adoption(line: str) -> _Adoption | None:
             str(entry[_PATH_FIELD]),
             str(entry[_SENDER_FIELD]),
             float(entry[_TIME_FIELD]),
+            parse_order(entry.get(_ORDER_FIELD)),
         )
     except (ValueError, TypeError, KeyError, AttributeError):
         return None
@@ -1623,15 +2077,23 @@ def _parse_index_entry(entry: str) -> tuple[str, str]:
     return path, fields_text.split()[1]
 
 
-def _read_running_calls(session_id: str, root: str, path: str) -> list[UnknownWrite]:
-    """Other sessions' calls still running whose snapshots cover the file, as unknown writes that have not ended.
+def _read_running_calls(session_id: str, root: str, path: str) -> list[tuple[str, UnknownWrite]]:
+    """Calls still running whose snapshots cover the file, as unknown writes that have not ended, each with its session.
 
-    A pending file that does not parse counts as covering it from when it was
-    written.
+    Other sessions' calls pending longer than the pending lifetime are taken
+    as left by a session that ended, as before the numbers. This session's
+    own calls count while its transcripts hold no result for them, since a
+    call turned down, or one whose end hook did not run, has one; they only
+    tell whether the changes before its first write may be its own
+    (_is_earlier_known()). A pending file that does not parse counts as
+    covering the file from when it was written.
     """
-    calls = [_read_running_call(pending, root, path) for pending in _list_other_pendings(session_id)]
+    others = [
+        (pending.parent.name, _read_running_call(pending, root, path)) for pending in _list_other_pendings(session_id)
+    ]
+    own = [(session_id, _read_own_running_call(pending, root, path)) for pending in _list_own_pendings(session_id)]
 
-    return [call for call in calls if call is not None]
+    return [(session, call) for session, call in [*others, *own] if call is not None]
 
 
 def _list_other_pendings(session_id: str) -> list[Path]:
@@ -1644,6 +2106,38 @@ def _list_other_pendings(session_id: str) -> list[Path]:
         for pending in _list_record_paths(f"*/*{_PENDING_SUFFIX}")
         if pending.parent.name != session_id and (_read_modified_time(pending) or 0.0) >= limit
     ]
+
+
+def _list_own_pendings(session_id: str) -> list[Path]:
+    """This session's pending files whose calls may still run: those its transcripts hold no result for."""
+    pendings = _list_record_paths(f"{session_id}/*{_PENDING_SUFFIX}")
+    ended = _list_ended_calls(session_id, frozenset(_read_pending_call_id(pending) for pending in pendings))
+
+    return [pending for pending in pendings if _read_pending_call_id(pending) not in ended]
+
+
+def _read_pending_call_id(pending: Path) -> str:
+    return pending.name[: -len(_PENDING_SUFFIX)]
+
+
+@functools.cache
+def _list_ended_calls(session_id: str, call_ids: frozenset[str]) -> frozenset[str]:
+    """The calls among these that one of the session's transcripts holds a result for, each transcript read once; a
+    transcript that cannot be read shows none, so its calls count as running and ask."""
+    ended: set[str] = set()
+
+    for transcript in _find_transcripts(session_id) if call_ids else []:
+        ended.update(
+            call_id for call_id, outcome in _read_call_outcomes(transcript, call_ids).items() if outcome.may_be_over
+        )
+    return frozenset(ended)
+
+
+def _read_call_outcomes(transcript: Path, call_ids: frozenset[str]) -> dict[str, CallOutcome]:
+    try:
+        return read_call_outcomes(str(transcript), call_ids)
+    except OSError:
+        return {}
 
 
 def _list_record_paths(pattern: str) -> list[Path]:
@@ -1662,14 +2156,27 @@ def _read_running_call(pending: Path, root: str, path: str) -> UnknownWrite | No
     permission prompt, gets no end hook, so its pending file stays; its
     result in the transcript says it never ran. Any other result keeps it
     covering, since a call that ran may have left processes still writing.
+    The end of one that never ran is the time its result was kept, which has
+    no number, so the times alone place it, as before the numbers.
     """
     start = _read_pending_start(pending, root, path)
 
     if start is not None:
-        never_ran_at = _find_never_ran_time(pending.parent.name, pending.name[: -len(_PENDING_SUFFIX)])
-        end = math.inf if never_ran_at is None else max(start, never_ran_at)
+        never_ran_at = _find_never_ran_time(pending.parent.name, _read_pending_call_id(pending))
+        end = math.inf if never_ran_at is None else max(start.time, never_ran_at)
 
-        return UnknownWrite(root, path, start, end, _PENDING_TOOL, _EARLIEST_RECORD_FORMAT)
+        return UnknownWrite(root, path, start.time, end, _PENDING_TOOL, _EARLIEST_RECORD_FORMAT, start.order)
+    else:
+        return None
+
+
+def _read_own_running_call(pending: Path, root: str, path: str) -> UnknownWrite | None:
+    """A running call of this session covering the file, as an unknown write that has not ended, or None when it does
+    not cover the file."""
+    start = _read_pending_start(pending, root, path)
+
+    if start is not None:
+        return UnknownWrite(root, path, start.time, math.inf, _PENDING_TOOL, _EARLIEST_RECORD_FORMAT, start.order)
     else:
         return None
 
@@ -1737,20 +2244,23 @@ def _read_block_text(block: dict[str, object]) -> str:
         return ""
 
 
-def _read_pending_start(pending: Path, root: str, path: str) -> float | None:
+def _read_pending_start(pending: Path, root: str, path: str) -> RecordMoment | None:
     """When a running call began, if its snapshots cover the file, or None when they do not.
 
     A pending file removed meanwhile belongs to a call whose events are
-    already in its record, so it is skipped.
+    already in its record, so it is skipped. One that does not parse began
+    at an unknown point, with no number.
     """
     try:
         call = _parse_pending_call(pending.read_text(encoding=_TEXT_ENCODING))
     except FileNotFoundError:
         return None
     except (OSError, ValueError, TypeError, KeyError, AttributeError):
-        return _read_modified_time(pending)
+        modified = _read_modified_time(pending)
+
+        return RecordMoment(modified, None) if modified is not None else None
     else:
-        return call.start if call.is_covering(root, path) else None
+        return RecordMoment(call.start, call.start_order) if call.is_covering(root, path) else None
 
 
 def _parse_pending_call(text: str) -> PendingCall:
@@ -1764,7 +2274,7 @@ def _parse_pending_call(text: str) -> PendingCall:
         SnapshotScope(**_select_fields(scope, _SCOPE_FIELDS)) for scope in payload.get(_UNKNOWN_SCOPES_FIELD, [])
     ]
 
-    return PendingCall(float(payload["start"]), snapshots, unknown)
+    return PendingCall(float(payload["start"]), snapshots, unknown, parse_order(payload.get(_START_ORDER_FIELD)))
 
 
 def _read_modified_time(path: Path) -> float | None:
@@ -1802,14 +2312,15 @@ def _is_taken_before_own_writes(aligned: Sequence[WriteEvent], event: WriteEvent
 
     That holds when the latest own writes, followed back as an unbroken chain
     while each overlaps the event, reach one that started from the event's
-    before snapshot. Overlap here takes no margin: a margin would widen what
-    counts as the session's own, while a missed overlap only leaves the chain
-    as recorded, so the commit asks.
+    before snapshot. Overlap here takes no margin, and the record's numbers
+    must not show the two apart (_is_surely_overlapping()): a guess would
+    widen what counts as the session's own, while a missed overlap only
+    leaves the chain as recorded, so the commit asks.
     """
     chain_after = aligned[-1].after
 
     for previous in reversed(aligned):
-        if previous.after != chain_after or not _is_overlapping_within(previous, event, 0.0):
+        if previous.after != chain_after or not _is_surely_overlapping(previous, event):
             return False
         elif previous.before == event.before:
             return True
@@ -1822,26 +2333,34 @@ def _list_foreign_edges(
     root: str,
     own: Sequence[WriteEvent],
     foreign: Sequence[WriteEvent | UnknownWrite],
-) -> list[tuple[str, str, float]]:
-    """Other sessions' recorded writes as (before, after, end) texts, those that can bridge a gap in the own chain.
+) -> list[_Edge]:
+    """Other sessions' recorded writes as (before, after, end), with texts, that can bridge a gap in the own chain.
 
     Contents are compared as text, as the line weave compares them, so a
     file that is gone and an empty one are the same. Only another session's
     recorded contents explain a gap: a snapshot that failed or a call still
-    running says nothing about what it wrote. Writes that ended before this
-    session's first one cannot bridge a gap, so their contents are not read.
+    running says nothing about what it wrote. Writes that did not end after
+    this session's first one began (_is_witnessed_not_before()) cannot
+    bridge a gap, so their contents are not read.
     """
     return [
-        (_read_blob(root, event.before), _read_blob(root, event.after), event.end)
+        (_read_blob(root, event.before), _read_blob(root, event.after), _get_end_moment(event))
         for event in foreign
-        if isinstance(event, WriteEvent) and event.end >= own[0].start
+        if isinstance(event, WriteEvent) and _is_witnessed_not_before(_get_end_moment(event), _get_start_moment(own[0]))
     ]
+
+
+def _is_witnessed_not_before(moment: RecordMoment, since: RecordMoment) -> bool:
+    """Whether the times show a moment did not come before another, and the record's numbers do not say it did. A write
+    placed after a moment wrongly could explain lines away, and a clock step between two records can turn their times
+    over."""
+    return moment.time >= since.time and moment.is_before(since) is not True
 
 
 def _list_unexplained_steps(
     root: str,
     own: Sequence[WriteEvent],
-    edges: Sequence[tuple[str, str, float]],
+    edges: Sequence[_Edge],
     working_text: str,
 ) -> frozenset[int]:
     """The gaps in this session's chain of writes that no chain of other sessions' writes bridges.
@@ -1857,7 +2376,7 @@ def _list_unexplained_steps(
     return frozenset(
         step
         for step, (previous, end, start) in gaps
-        if end != start and not _is_bridged(end, start, previous.start, edges)
+        if end != start and not _is_bridged(end, start, _get_start_moment(previous), edges)
     )
 
 
@@ -1866,10 +2385,55 @@ def _find_commit_points(
     path: str,
     own: Sequence[WriteEvent],
     writes: Sequence[WriteEvent | UnknownWrite],
-    edges: Sequence[tuple[str, str, float]],
+    edges: Sequence[_Edge],
     working_text: str,
-) -> tuple[CommitPoint, ...]:
-    """The commits of the file since this session's first write, each with the file as the records show it then.
+) -> tuple[tuple[CommitPoint, ...], bool]:
+    """The commits of the file among this session's writes, each with the file as the records show it then, and
+    whether the numbers agree with where the times place them.
+
+    The commit's date places it, as before the numbers
+    (_find_timed_commit_points()). When the commit wrapper kept the commit
+    with numbers that every write here shares (_find_numbered_commit_points()),
+    each place the numbers give it must be one the times give too; otherwise,
+    as after a step of the clock, the points are not sure, and the caller
+    asks about every line of the file rather than drop a point, since a
+    point both spares questions and adds a version of the file that others'
+    lines are checked against.
+    """
+    timed = _find_timed_commit_points(root, path, own, writes, edges, working_text)
+    testable, numbered = _find_numbered_commit_points(root, path, own, writes, edges, working_text)
+    is_witnessed = all(entry in timed for entry in numbered if entry[0] in testable)
+
+    return tuple(point for _, point in timed), is_witnessed
+
+
+def _is_history_witnessed(
+    root: str,
+    path: str,
+    own: Sequence[WriteEvent],
+    foreign: Sequence[WriteEvent | UnknownWrite],
+) -> bool:
+    """Whether the numbers leave this session's writes and the file's commits among them in the order the times
+    give."""
+    if _is_chain_witnessed(own):
+        edges = _list_foreign_edges(root, own, foreign)
+        working_text = _read_working_text(root, path)
+
+        return _find_commit_points(root, path, own, [*own, *foreign], edges, working_text)[1]
+    else:
+        return False
+
+
+def _find_timed_commit_points(
+    root: str,
+    path: str,
+    own: Sequence[WriteEvent],
+    writes: Sequence[WriteEvent | UnknownWrite],
+    edges: Sequence[_Edge],
+    working_text: str,
+) -> list[tuple[str, CommitPoint]]:
+    """The commits of the file since this session's first write, each named with a point that has the file as the
+    times show it then.
 
     Git keeps whole seconds, so an own write that ended within the commit's
     second may have come before it or after: a point is made for each count
@@ -1886,7 +2450,7 @@ def _find_commit_points(
     ends = [event.end for event in own]
     following = [*(_read_blob(root, event.before) for event in own[1:]), working_text]
     recorded = sorted((event for event in writes if isinstance(event, WriteEvent)), key=_get_event_end)
-    points: list[CommitPoint] = []
+    points: list[tuple[str, CommitPoint]] = []
 
     for file_commit in _list_file_commits(root, path, own[0].start):
         moment = file_commit.time + _COMMIT_TIME_RESOLUTION_SECONDS
@@ -1894,11 +2458,132 @@ def _find_commit_points(
 
         for count in range(earliest, bisect.bisect_right(ends, moment) + 1):
             bound = min(moment, own[count].start) if count < len(own) else moment
-            file_then = _find_file_then(root, recorded, bound)
+            file_then = _find_file_then(root, recorded, functools.partial(_is_ended_by_time, bound=bound))
 
             if file_then is not None and _is_on_chain(root, own[count - 1], file_then, following[count - 1], edges):
-                points.append(_make_commit_point(root, path, file_commit, count, file_then))
-    return tuple(points)
+                points.append((file_commit.commit, _make_commit_point(root, path, file_commit, count, file_then)))
+    return points
+
+
+def _find_numbered_commit_points(
+    root: str,
+    path: str,
+    own: Sequence[WriteEvent],
+    writes: Sequence[WriteEvent | UnknownWrite],
+    edges: Sequence[_Edge],
+    working_text: str,
+) -> tuple[dict[str, _KeptCommit], list[tuple[str, CommitPoint]]]:
+    """The commits of the file whose place the numbers can tell, and their points, each with the file as the numbers
+    show it then.
+
+    A commit's place can be told when the commit wrapper kept it with
+    numbers of one generation that every write here shares; it is found by
+    its name, whatever its date. It followed the own writes whose numbers
+    come before the one it took before reading them, and may have followed
+    those between that and the one it took once the commit was made. The
+    file then is what the last recorded write of anyone left that ended by
+    the commit and before the next own write began, by the numbers.
+    """
+    kept = _read_commit_records(root)
+    following = [*(_read_blob(root, event.before) for event in own[1:]), working_text]
+    recorded = [event for event in writes if isinstance(event, WriteEvent)]
+    file_commits = [
+        file_commit
+        for file_commit in _list_kept_file_commits(root, path, kept)
+        if _is_kept_numbered(own, recorded, kept[file_commit.commit])
+    ]
+    testable = {file_commit.commit: kept[file_commit.commit] for file_commit in file_commits}
+    ordered = sorted(recorded, key=_get_end_number)
+    points: list[tuple[str, CommitPoint]] = []
+
+    for file_commit in file_commits:
+        for count, bound in _count_numbered_commit(own, testable[file_commit.commit]):
+            file_then = _find_file_then(root, ordered, functools.partial(_is_ended_by_number, bound=bound))
+
+            if file_then is not None and _is_on_chain(root, own[count - 1], file_then, following[count - 1], edges):
+                points.append((file_commit.commit, _make_commit_point(root, path, file_commit, count, file_then)))
+    return testable, points
+
+
+def _count_numbered_commit(own: Sequence[WriteEvent], kept: _KeptCommit) -> list[tuple[int, RecordMoment]]:
+    """The counts from the own writes that ended before the wrapper read them to those that ended before the commit
+    was made; an own write that ended between may or may not be in it, which the commit's content settles."""
+    least = sum(1 for event in own if _get_end_moment(event).is_before(kept.before) is True)
+    most = sum(1 for event in own if _get_end_moment(event).is_before(kept.after) is True)
+
+    return [(count, _find_count_bound(own, count, kept.after)) for count in range(max(least, 1), most + 1)]
+
+
+def _find_count_bound(own: Sequence[WriteEvent], count: int, commit: RecordMoment) -> RecordMoment:
+    """The moment the file a count's commit holds was left by: the commit's, or the next own write's start if the
+    numbers show it earlier."""
+    following = _get_start_moment(own[count]) if count < len(own) else None
+
+    return following if following is not None and following.is_before(commit) is True else commit
+
+
+def _is_kept_numbered(own: Sequence[WriteEvent], recorded: Sequence[WriteEvent], kept: _KeptCommit) -> bool:
+    before = kept.before.order
+    after = kept.after.order
+
+    return (
+        before is not None
+        and after is not None
+        and before.generation == after.generation
+        and _is_numbered(own, recorded, before.generation)
+    )
+
+
+def _is_numbered(own: Sequence[WriteEvent], recorded: Sequence[WriteEvent], generation: str) -> bool:
+    """Whether every write has its numbers from one generation, so they place a commit of it exactly."""
+    orders = [*(event.start_order for event in own), *(event.end_order for event in recorded)]
+
+    return all(order is not None and order.generation == generation for order in orders)
+
+
+def _read_commit_records(root: str) -> dict[str, _KeptCommit]:
+    """The commits of the repository the commit wrapper kept, with their moments; a record that cannot be read gives
+    none, as the points they place only spare questions."""
+    kept: dict[str, _KeptCommit] = {}
+
+    for record in _list_record_paths(f"*/{_COMMITS_FILE}"):
+        for line in _read_record_text(record).split(_RECORD_LINE_END) if record.is_file() else []:
+            entry = _parse_commit_record(line)
+
+            if entry is not None and entry[0] == root:
+                kept[entry[1]] = entry[2]
+    return kept
+
+
+def _parse_commit_record(line: str) -> tuple[str, str, _KeptCommit] | None:
+    try:
+        entry = json.loads(line)
+        before = RecordMoment(float(entry[_TIME_FIELD]), parse_order(entry.get(_ORDER_FIELD)))
+        after = RecordMoment(before.time, parse_order(entry.get(_AFTER_FIELD)))
+        parsed = (str(entry[_ROOT_FIELD]), str(entry[_COMMIT_FIELD]), _KeptCommit(before, after))
+    except (ValueError, TypeError, KeyError, AttributeError):
+        return None
+    else:
+        return parsed
+
+
+def _list_kept_file_commits(root: str, path: str, kept: dict[str, _KeptCommit]) -> list[_FileCommit]:
+    """The kept commits that changed the file and are in HEAD's history, found by name, since a date can be off; none
+    if git fails. A kept commit the repository no longer has, as after a rebase and a cleanup, is passed over, so it
+    does not hide the others."""
+    output = (
+        _try_git(root, "log", "--no-walk=unsorted", "--ignore-missing", _FILE_COMMIT_FORMAT, *sorted(kept), "--", path)
+        if kept
+        else None
+    )
+    lines = decode_content(output).splitlines() if output is not None else []
+    found = [_parse_file_commit(line) for line in lines if line.strip()]
+
+    return [
+        file_commit
+        for file_commit in found
+        if _try_git(root, "merge-base", "--is-ancestor", file_commit.commit, _HEAD_REVISION) is not None
+    ]
 
 
 def _list_file_commits(root: str, path: str, since: float) -> list[_FileCommit]:
@@ -1925,9 +2610,9 @@ def _parse_file_commit(line: str) -> _FileCommit:
     return _FileCommit(commit, float(committed_time), parents[0] if parents else None)
 
 
-def _find_file_then(root: str, recorded: Sequence[WriteEvent], moment: float) -> str | None:
-    """The content the last recorded write that ended by a moment left, or None when none had ended."""
-    ended = [event for event in recorded if event.end <= moment]
+def _find_file_then(root: str, recorded: Sequence[WriteEvent], is_ended: Callable[[WriteEvent], bool]) -> str | None:
+    """The content the last of the recorded writes, in their order, that had ended then left, or None when none had."""
+    ended = [event for event in recorded if is_ended(event)]
 
     if ended:
         return _read_blob(root, ended[-1].after)
@@ -1935,18 +2620,26 @@ def _find_file_then(root: str, recorded: Sequence[WriteEvent], moment: float) ->
         return None
 
 
+def _is_ended_by_time(event: WriteEvent, bound: float) -> bool:
+    return event.end <= bound
+
+
+def _is_ended_by_number(event: WriteEvent, bound: RecordMoment) -> bool:
+    return _get_end_moment(event).is_before(bound) is True
+
+
 def _is_on_chain(
     root: str,
     previous: WriteEvent,
     file_then: str,
     following: str,
-    edges: Sequence[tuple[str, str, float]],
+    edges: Sequence[_Edge],
 ) -> bool:
     """Whether other sessions' writes lead from an own write through a content to what came after it."""
     previous_after = _read_blob(root, previous.after)
 
-    return _is_bridged(previous_after, file_then, previous.start, edges) and _is_bridged(
-        file_then, following, previous.start, edges
+    return _is_bridged(previous_after, file_then, _get_start_moment(previous), edges) and _is_bridged(
+        file_then, following, _get_start_moment(previous), edges
     )
 
 
@@ -1957,15 +2650,17 @@ def _make_commit_point(root: str, path: str, file_commit: _FileCommit, count: in
     return CommitPoint(count, file_then, parent_text, committed_text)
 
 
-def _is_bridged(start: str, target: str, since: float, edges: Sequence[tuple[str, str, float]]) -> bool:
-    """Whether other sessions' writes, as (before, after, end) texts, that ended after `since` lead from one content
-    to another."""
+def _is_bridged(start: str, target: str, since: RecordMoment, edges: Sequence[_Edge]) -> bool:
+    """Whether other sessions' writes, as (before, after, end), that did not end before `since`
+    (_is_witnessed_not_before()) lead from one content to another."""
     reached = {start}
     frontier = [start]
 
     while frontier:
         content = frontier.pop()
-        following = [after for before, after, end in edges if before == content and end >= since]
+        following = [
+            after for before, after, end in edges if before == content and _is_witnessed_not_before(end, since)
+        ]
         new = [after for after in following if after not in reached]
 
         reached.update(new)
@@ -1973,11 +2668,20 @@ def _is_bridged(start: str, target: str, since: float, edges: Sequence[tuple[str
     return target in reached
 
 
-def _make_recorded_write(event: WriteEvent, foreign: Sequence[WriteEvent | UnknownWrite]) -> RecordedWrite:
+def _make_recorded_write(
+    event: WriteEvent,
+    contesting: Sequence[WriteEvent | UnknownWrite],
+    unsure: Sequence[WriteEvent],
+    is_ordered: bool,
+) -> RecordedWrite:
+    """A write as the line weave reads it, contested when another session may have written part of it, when the
+    record cannot place it, or a write it overlaps, on either side of a takeover, or when the record is not sure of
+    the order of the chain it is in."""
     before = _read_blob(event.root, event.before)
     after = _read_blob(event.root, event.after)
+    contested = not is_ordered or event in unsure or _is_contested(event, contesting)
 
-    return RecordedWrite(before, after, _is_contested(event, foreign))
+    return RecordedWrite(before, after, contested)
 
 
 def _is_contested(event: WriteEvent, foreign: Sequence[WriteEvent | UnknownWrite]) -> bool:
@@ -1986,7 +2690,7 @@ def _is_contested(event: WriteEvent, foreign: Sequence[WriteEvent | UnknownWrite
     An Edit or Write that its own reported change explains exactly is the
     session's whatever ran meanwhile, and one with anything else in its
     snapshots is not. Any other write is contested when another session's
-    write, unknown write, or running call overlaps its time.
+    write, unknown write, or running call overlaps it.
     """
     if event.exact is not None:
         return not event.exact
@@ -1995,12 +2699,33 @@ def _is_contested(event: WriteEvent, foreign: Sequence[WriteEvent | UnknownWrite
 
 
 def _is_overlapping(event: WriteEvent, other: WriteEvent | UnknownWrite) -> bool:
-    """Whether two writes' times overlap, widened by a margin when either is a record whose times do not enclose
-    its snapshots (an earlier record format, or a running call's pending file)."""
+    """Whether two writes may have overlapped: when either witness says so.
+
+    By the times, they overlap within a margin when either is a record whose
+    times do not enclose its snapshots (an earlier record format, or a
+    running call's pending file). By the numbers, they overlap when each
+    began before the other ended; numbers that cannot tell, as for records
+    kept before them, leave it to the times. A clock step between two
+    numbered records can set writes that overlapped apart by any length, and
+    the numbers still show it.
+    """
     is_enclosed = min(event.record_format, other.record_format) >= RECORD_FORMAT
     margin = 0.0 if is_enclosed else _OVERLAP_MARGIN_SECONDS
+    by_numbers = _get_start_moment(other).is_before(_get_end_moment(event)) is True and (
+        _get_start_moment(event).is_before(_get_end_moment(other)) is True
+    )
 
-    return _is_overlapping_within(event, other, margin)
+    return by_numbers or _is_overlapping_within(event, other, margin)
+
+
+def _is_surely_overlapping(event: WriteEvent, other: WriteEvent) -> bool:
+    """Whether the times, without a margin, show two writes overlapped, and the record's numbers do not show one ended
+    before the other began."""
+    is_apart_by_numbers = _get_start_moment(other).is_before(_get_end_moment(event)) is False or (
+        _get_start_moment(event).is_before(_get_end_moment(other)) is False
+    )
+
+    return not is_apart_by_numbers and _is_overlapping_within(event, other, 0.0)
 
 
 def _is_overlapping_within(event: WriteEvent, other: WriteEvent | UnknownWrite, margin: float) -> bool:
@@ -2009,6 +2734,88 @@ def _is_overlapping_within(event: WriteEvent, other: WriteEvent | UnknownWrite, 
 
 def _get_event_end(event: WriteEvent) -> float:
     return event.end
+
+
+def _get_end_number(event: WriteEvent | UnknownWrite) -> int:
+    return event.end_order.number if event.end_order is not None else 0
+
+
+def _is_chain_witnessed(own: Sequence[WriteEvent]) -> bool:
+    """Whether the record's numbers leave the chain in the order its times gave: along the chain, the end numbers of
+    each counter generation rise. A write without a number, as one kept before the numbers, says nothing, and the
+    times order it as before. When the numbers say otherwise, or a write's own times run backwards, as after a step of
+    the clock, the order of the chain is not sure and all of its lines are asked about."""
+    if any(event.start > event.end for event in own):
+        return False
+    else:
+        return _are_end_numbers_rising(own)
+
+
+def _are_end_numbers_rising(own: Sequence[WriteEvent]) -> bool:
+    last: dict[str, int] = {}
+
+    for order in (event.end_order for event in own):
+        if order is not None and last.get(order.generation, -1) >= order.number:
+            return False
+        elif order is not None:
+            last[order.generation] = order.number
+    return True
+
+
+def _is_earlier_known(
+    session_id: str,
+    owners: _Owners,
+    events: Sequence[tuple[str, WriteEvent | UnknownWrite]],
+    running: Sequence[tuple[str, UnknownWrite]],
+    chain: Sequence[WriteEvent],
+) -> bool:
+    """Whether what changed the file before the chain's first write is surely other sessions' work.
+
+    Those changes are left out of the commit as others', which holds only
+    when the record shows every write that may be this session's: every
+    session it took the file over from keeps a record that can be complete,
+    and each write or running call of this session or one it may have taken
+    over is in the chain, or the times show it began after the first write
+    ended and the numbers do not say otherwise. Otherwise the changes may be
+    this session's and are asked about.
+    """
+    senders = [session for session in owners.cutoffs if session != session_id]
+
+    return all(is_record_complete(sender) for sender in senders) and all(
+        _is_shown_by_chain(owners, session, event, chain) for session, event in [*events, *running]
+    )
+
+
+def _is_shown_by_chain(
+    owners: _Owners, session: str, event: WriteEvent | UnknownWrite, chain: Sequence[WriteEvent]
+) -> bool:
+    """Whether nothing of a write hides among the changes before the chain's first write: it is another session's, it
+    is a recorded write and so in the chain (_list_own_writes()), or it is an unknown write or running call that the
+    times show began after the first write ended, after the snapshot that write took before it ran, and the numbers
+    do not show began, or ended, before. A call of a session this one took the file over from that began before the
+    takeover may be handed over, though it ran past it."""
+    first_end = _get_end_moment(chain[0])
+    start = _get_start_moment(event)
+    is_foreign = _judge_ownership(owners, session, event) == _Ownership.FOREIGN
+
+    if isinstance(event, WriteEvent) or (is_foreign and not _may_be_handed_over(owners, session, event)):
+        return True
+    else:
+        return (
+            first_end.time <= start.time
+            and first_end.is_before(start) is not False
+            and first_end.is_before(_get_end_moment(event)) is not False
+        )
+
+
+def _may_be_handed_over(owners: _Owners, session: str, event: UnknownWrite) -> bool:
+    """Whether a call of a session this one took the file over from began before the takeover, by either witness."""
+    cutoff = owners.cutoffs.get(session, _NO_CUTOFF)
+
+    if isinstance(cutoff, RecordMoment):
+        return event.start <= cutoff.time or _get_start_moment(event).is_before(cutoff) is True
+    else:
+        return False
 
 
 def _read_snapshot_blob(snapshot: RepositorySnapshot, path: str) -> str | None:

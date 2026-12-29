@@ -23,7 +23,11 @@ releases when its holder exits, after checking that the owner is still the
 one the caller read, as a compare-and-swap does. Gaps, the calls the guard
 could not match to the owner record, are added and settled under the same
 lock, so a gap added while a commit settles the ones it showed is kept for
-the next one.
+the next one. Each gap names the claim of the folder its record found in
+place when it was added under that lock; a gap counts as the owner's own
+only when its session, its claim, and its time all say so, so a step of
+the computer's clock alone can no longer make an earlier claim's gap the
+owner's.
 """
 
 from __future__ import annotations
@@ -93,6 +97,7 @@ _TITLE_KEY = "title"
 _CLAIMED_AT_KEY = "claimedAt"
 _METHOD_KEY = "method"
 _PREVIOUS_KEY = "previous"
+_CLAIM_KEY = "claim"
 _APP_SESSION_KEY = "appSession"
 _CLI_SESSION_KEY = "cliSession"
 _PROCESS_KEY = "process"
@@ -103,6 +108,7 @@ _GAP_TIME_KEY = "time"
 _GAP_SESSION_KEY = "session"
 _GAP_WHAT_KEY = "what"
 _GAP_CALL_KEY = "call"
+_GAP_CLAIM_KEY = "claim"
 _GAP_TRANSCRIPT_KEY = "transcript"
 _GAP_MARK_KEY = "mark"
 _GAP_SETTLED_KEY = "settledBecause"
@@ -236,11 +242,15 @@ class SessionIdentity:
 
 @dataclass(frozen=True)
 class FolderOwner:
+    """A folder's owner. `claim` names this claim of the folder, which a handover or a new claim replaces and a
+    refresh of the owner's process keeps; a record written before claims were named has None."""
+
     owner: SessionIdentity
     title: str
     claimed_at: float
     method: ClaimMethod
     previous: SessionIdentity | None
+    claim: str | None = None
 
     def describe(self) -> str:
         return f"{self.title} ({self.owner.name})" if self.title else self.owner.name
@@ -291,7 +301,9 @@ class GuardGap:
     `line` is the record's line as read, which settling matches, so a gap added after it was read stays;
     `call_id` is the tool call's id, None for a record written before ids were kept; `transcript` is the transcript of
     the session that noted a pending gap, which tells whether its call ran; `mark` is what a commit in the folder could
-    take in before the call, as `read_content_mark` writes it, for a call that may write there without taking it.
+    take in before the call, as `read_content_mark` writes it, for a call that may write there without taking it;
+    `claim` names the claim of the folder in place when the gap was added, None when there was none or the record
+    cannot tell.
     """
 
     time: float
@@ -301,6 +313,7 @@ class GuardGap:
     call_id: str | None = None
     transcript: str | None = None
     mark: str | None = None
+    claim: str | None = None
 
 
 @dataclass(frozen=True)
@@ -472,7 +485,7 @@ def take_folder(access: FolderAccess, identity: SessionIdentity) -> FolderOwner:
 
 def claim_folder(worktree: LinkedWorktree, identity: SessionIdentity, title: str, method: ClaimMethod) -> FolderOwner:
     """Record the first owner of a folder; when another claim came first, return that one unchanged."""
-    owner = FolderOwner(identity, title, time.time(), method, None)
+    owner = FolderOwner(identity, title, time.time(), method, None, uuid.uuid4().hex)
 
     with _write_temporary_record(worktree, owner) as temporary:
         try:
@@ -788,7 +801,7 @@ def _replace_owner(
     current = read_owner(worktree)
 
     if current == expected:
-        owner = FolderOwner(identity, title, time.time(), method, expected.owner)
+        owner = FolderOwner(identity, title, time.time(), method, expected.owner, uuid.uuid4().hex)
 
         _store_if_unchanged(worktree, expected, owner)
         return owner
@@ -839,11 +852,32 @@ def _add_settle_reason(line: str, reason: str | None) -> str:
 
 
 def _append_new_gap(worktree: LinkedWorktree, gap: dict[str, Any]) -> None:
+    """Append a gap naming the claim in place now, read under the folder's lock, which every handover holds too.
+
+    An owner record written before claims were named gets a name first, so
+    its later gaps can be told from those of an earlier claim; its earlier
+    gaps name none and ask.
+    """
     call_id = gap[_GAP_CALL_KEY]
     is_noted = call_id is not None and any(known.call_id == call_id for known in read_gaps(worktree))
 
     if not is_noted:
-        _append_line(worktree.gaps_file, json.dumps(gap, ensure_ascii=False))
+        owner = _name_claim(worktree, _try_read_owner(worktree))
+        claimed = {**gap, _GAP_CLAIM_KEY: owner.claim if owner is not None else None}
+
+        _append_line(worktree.gaps_file, json.dumps(claimed, ensure_ascii=False))
+
+
+def _name_claim(worktree: LinkedWorktree, owner: FolderOwner | None) -> FolderOwner | None:
+    """The owner with its claim named, storing a new name for a record written before names; the caller holds the
+    folder's lock."""
+    if owner is not None and owner.claim is None:
+        named = dataclasses.replace(owner, claim=uuid.uuid4().hex)
+
+        _store_if_unchanged(worktree, owner, named)
+        return _try_read_owner(worktree)
+    else:
+        return owner
 
 
 def _run_ls_files(arguments: list[str]) -> subprocess.CompletedProcess[bytes]:
@@ -851,7 +885,15 @@ def _run_ls_files(arguments: list[str]) -> subprocess.CompletedProcess[bytes]:
 
 
 def _is_owner_gap(gap: GuardGap, owner: FolderOwner | None) -> bool:
-    return owner is not None and owner.owner._is_named(gap.session) and gap.time >= owner.claimed_at
+    """Whether the owner's own call left the gap while its claim was in place: the session, the claim, and the time
+    must all say so, so a gap added before claims were named, or under an earlier claim whose time a clock step set
+    after the owner's, still asks."""
+    if owner is not None:
+        is_same_claim = gap.claim is not None and gap.claim == owner.claim
+
+        return is_same_claim and owner.owner._is_named(gap.session) and gap.time >= owner.claimed_at
+    else:
+        return False
 
 
 def _try_read_owner(worktree: LinkedWorktree) -> FolderOwner | None:
@@ -962,6 +1004,7 @@ def _dump_owner(owner: FolderOwner) -> dict[str, Any]:
         _CLAIMED_AT_KEY: owner.claimed_at,
         _METHOD_KEY: owner.method.value,
         _PREVIOUS_KEY: _dump_identity(owner.previous) if owner.previous is not None else None,
+        _CLAIM_KEY: owner.claim,
     }
 
 
@@ -986,6 +1029,7 @@ def _parse_owner(text: str, path: Path) -> FolderOwner:
             claimed_at=float(data[_CLAIMED_AT_KEY]),
             method=ClaimMethod(data[_METHOD_KEY]),
             previous=_parse_identity(previous) if previous is not None else None,
+            claim=_read_text_field(data, _CLAIM_KEY),
         )
     except (ValueError, KeyError, TypeError, AttributeError) as error:
         raise OwnerFileError(f"{path} is not an owner record: {error}") from error
@@ -1012,6 +1056,7 @@ def _parse_gap(line: str) -> GuardGap:
             _read_text_field(data, _GAP_CALL_KEY),
             _read_text_field(data, _GAP_TRANSCRIPT_KEY),
             _read_text_field(data, _GAP_MARK_KEY),
+            _read_text_field(data, _GAP_CLAIM_KEY),
         )
     except (ValueError, KeyError, TypeError, AttributeError):
         return GuardGap(0.0, None, line.strip(), line)

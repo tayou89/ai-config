@@ -95,7 +95,10 @@ class FileHistory:
     a project hook say, so they are asked about instead of left out.
     `commit_points` holds the commits of the file within the history, in
     order; one whose content is not its parent plus this session's lines of
-    then adds nothing.
+    then adds nothing. `is_earlier_known` says whether what changed the
+    file before the first write is surely other sessions' work, which is
+    then left out of the commit; when the record cannot show that, those
+    changes are asked about.
     """
 
     first_before: str
@@ -103,6 +106,7 @@ class FileHistory:
     working_tree: str
     unexplained_steps: frozenset[int] = frozenset()
     commit_points: tuple[CommitPoint, ...] = ()
+    is_earlier_known: bool = True
 
 
 @dataclass(frozen=True)
@@ -196,7 +200,15 @@ def build_own_content(base: str, history: FileHistory) -> OwnCommitContent:
     entangled = next(filter(None, (_find_entangled(weave, *found) for found in zip(committed, unsure))), [])
     hidden = next(filter(None, (_find_hidden_removals(weave, set(links.values())) for links in readings)), [])
     base_record_ids = _find_base_record_ids(base_lines, base_versions[0])
-    unproven = _find_unproven_changes(base_lines, first_lines, lines, working_lines, weave, base_record_ids)
+    unproven = _find_unproven_changes(
+        base_lines,
+        first_lines,
+        lines,
+        working_lines,
+        weave,
+        base_record_ids,
+        history.is_earlier_known,
+    )
     unsure_ids = set().union(*unsure)
 
     return OwnCommitContent(
@@ -249,6 +261,7 @@ def _find_unproven_changes(
     working_tree: list[str],
     weave: list[_LineRecord],
     base_record_ids: set[int] | None,
+    is_earlier_known: bool,
 ) -> list[ContestedLine]:
     """Changes the candidate makes that no own write made, and changes it leaves out that are not surely others'.
 
@@ -266,11 +279,13 @@ def _find_unproven_changes(
     since, which may have been committed since and removed by anyone. When
     base is a recorded version, `base_record_ids` holds its records, and the
     additions are told by record instead, since base may hold own lines of
-    the same text as the others' lines.
+    the same text as the others' lines. When the record cannot show that
+    the changes from then are others' (`is_earlier_known`), none of them
+    counts as others', so each one left out is asked about.
     """
     written_since = Counter(record.text for record in weave if record.origin != LineOrigin.EARLIER)
-    added_earlier = _count_added_earlier(weave, base, base_record_ids)
-    removed_earlier = Counter(base) - Counter(first_before) - written_since
+    added_earlier = _count_added_earlier(weave, base, base_record_ids) if is_earlier_known else Counter[str]()
+    removed_earlier = (Counter(base) - Counter(first_before) - written_since) if is_earlier_known else Counter[str]()
     own_added = Counter(
         record.text for record in weave if record.origin == LineOrigin.OWN and record.deleted_by is None
     )
