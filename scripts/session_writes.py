@@ -1067,7 +1067,8 @@ def add_adoptions(session_id: str, root: str, paths: Sequence[str], sender: str)
 
 def resolve_session_id(session: str) -> str:
     """The Claude Code session id the write records go by, for an app session id (`local_…`), that id itself, or
-    enough of it to name one session here. Raises SessionIdError for a text that names no session here or several."""
+    enough of it to name one session here. Raises SessionIdError for a text that names no session here or several,
+    or any other text, such as a title or a made-up name, which would record a sender no session is."""
     whole = complete_session_id(session)
     record = find_session_record(whole)
     cli_session_id = read_cli_session_id(record) if record is not None else None

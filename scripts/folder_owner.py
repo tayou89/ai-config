@@ -48,6 +48,7 @@ from enum import Enum
 from pathlib import Path
 from typing import Any, TypeVar
 
+from integration_commands import is_process_id, is_process_running
 from integration_lock import LockTimeoutError, hold_file_lock
 from session_lineage import (
     APP_SESSION_PREFIX,
@@ -900,9 +901,9 @@ def _make_offer_line(gap_line: str, call: CallReference) -> str:
 
 def _read_process_state(mark: ProcessMark) -> OwnerState:
     """Whether the marked process still runs; a mark this computer does not read the same way, broken or written in
-    the other form, is unknown whether or not its process id runs, since comparing it could take a running owner for an
-    ended one."""
-    if _read_mark_form(mark.started) == _get_reading_form():
+    the other form, or whose number names no single process, is unknown whether or not its process id runs, since
+    comparing it could take a running owner for an ended one."""
+    if _read_mark_form(mark.started) == _get_reading_form() and is_process_id(mark.pid):
         return _compare_process_start(mark)
     else:
         return OwnerState.UNKNOWN
@@ -1089,17 +1090,18 @@ def _read_proc_row(pid: int) -> _ProcessRow | None:
     The start is field 22, the clock ticks from boot to the start, which stays the same while the process lives;
     `ps lstart` adds the boot time, which Linux recomputes from the clock, so a running owner read as ended once the
     clock was adjusted (seen on WSL2). Raises _ProcessLookupError when the line or the boot id cannot be read, or the
-    process runs while `/proc` hides it, so a `/proc` that cannot be seen does not read as every process ended.
+    process runs while `/proc` hides it: a `/proc` mounted with `hidepid=2` shows another user's running process as a
+    missing file rather than a refusal, so a missing file is checked by signal before it reads as an ended owner.
     """
     boot_id = _read_boot_id()
 
     try:
         text = (_PROC_ROOT / str(pid) / _PROC_STAT_FILE_NAME).read_text(encoding=_ENCODING, errors=_DECODE_ERRORS)
     except (FileNotFoundError, ProcessLookupError) as error:
-        if _is_process_gone(pid):
-            return None
-        else:
+        if is_process_running(pid):
             raise _ProcessLookupError(f"process {pid} runs but /proc does not show it") from error
+        else:
+            return None
     except OSError as error:
         raise _ProcessLookupError(str(error)) from error
     else:
@@ -1134,19 +1136,6 @@ def _read_boot_id() -> str:
             return boot_id
         else:
             raise _ProcessLookupError(f"{_BOOT_ID_PATH} holds no boot id")
-
-
-def _is_process_gone(pid: int) -> bool:
-    """Whether no process has this id, by a signal-0 check that sends nothing (kill(2)): `/proc` mounted with
-    `hidepid=2` shows another user's running process as a missing file, which must not read as an ended owner."""
-    try:
-        os.kill(pid, 0)
-    except ProcessLookupError:
-        return True
-    except OSError:
-        return False
-    else:
-        return False
 
 
 def _is_stat_fields(fields: Sequence[str]) -> bool:

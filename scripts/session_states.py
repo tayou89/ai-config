@@ -91,6 +91,7 @@ class Kept(TypedDict):
 
 
 _VERSION = 1
+_LARGEST_PROCESS_ID = 2**31 - 1
 _UNREAD_KEY = b"epitaxy-unread-v1"
 _TAIL_BYTES = 512 * 1024
 _NEEDS_INPUT = ("blocked", "need_input")
@@ -472,12 +473,19 @@ def _session_files(root: str) -> dict[str, str]:
 
 
 def _is_alive(pid: int) -> bool:
-    try:
-        os.kill(pid, 0)
-        return True
-    except PermissionError:
-        return True
-    except OSError:
+    """The judgment of integration_commands.is_process_running, kept here because this reader runs alone, with
+    `python3 -I` and without the scripts beside it (tests.test_session_states); a test holds the two to the same
+    answers: a number no process can have runs none, and only ESRCH reads as ended."""
+    if not isinstance(pid, bool) and 0 < pid <= _LARGEST_PROCESS_ID:
+        try:
+            os.kill(pid, 0)
+        except ProcessLookupError:
+            return False
+        except OSError:
+            return True
+        else:
+            return True
+    else:
         return False
 
 
