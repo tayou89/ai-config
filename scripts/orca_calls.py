@@ -300,8 +300,11 @@ _CLAUDE_SHORT_RESUME_OPTION = "-r"
 _CLAUDE_LONG_RESUME_OPTION = "--resume"
 _CLAUDE_RESUME_OPTIONS = frozenset({_CLAUDE_SHORT_RESUME_OPTION, _CLAUDE_LONG_RESUME_OPTION})
 _CLAUDE_PLUGIN_OPTION = "--plugin-dir"
-_CLAUDE_VALUE_OPTIONS = frozenset({"--effort", "--model"})
-_CLAUDE_SWITCHES = frozenset({"--dangerously-skip-permissions", "--verbose"})
+_CLAUDE_MODEL_OPTION = "--model"
+_CLAUDE_EFFORT_OPTION = "--effort"
+_CLAUDE_VALUE_OPTIONS = frozenset({_CLAUDE_EFFORT_OPTION, _CLAUDE_MODEL_OPTION})
+_CLAUDE_BYPASS_SWITCH = "--dangerously-skip-permissions"
+_CLAUDE_SWITCHES = frozenset({_CLAUDE_BYPASS_SWITCH, "--verbose"})
 _CLAUDE_COMMAND_WORD_PATTERN = re.compile(r"[A-Za-z0-9_-]+")
 _OPTION_VALUE_SEPARATOR = "="
 _DYNAMIC_WORKSPACE_ERROR = "the workspace is named by a word known only when the line runs"
@@ -312,6 +315,29 @@ class _ClaudeReading:
     resume_values: tuple[str, ...]
     prompts: tuple[str, ...]
     plugin_folders: tuple[str, ...]
+    options: frozenset[str]
+
+
+@dataclass(frozen=True)
+class ReopenOptions:
+    """Which of the options that set how a conversation runs a terminal's reopening gives Claude Code: Claude Code
+    keeps none of them with the conversation, so one left out falls back to the settings' default (agent-usage
+    "Sessions you start in Orca", decision 2026-12-01, for --model and --effort; 2026-12-11: a tab reopened without
+    the bypass switch ran in auto mode)."""
+
+    has_bypass: bool
+    has_model: bool
+    has_effort: bool
+
+    def list_missing(self, needs_bypass: bool) -> list[str]:
+        """The options left out, the bypass switch only when the caller runs in permission bypass mode."""
+        required = [
+            (_CLAUDE_MODEL_OPTION, self.has_model),
+            (_CLAUDE_EFFORT_OPTION, self.has_effort),
+            (_CLAUDE_BYPASS_SWITCH, self.has_bypass or not needs_bypass),
+        ]
+
+        return [option for option, is_given in required if not is_given]
 
 
 def expand_command(command: str, cwd: str | None, environment: Mapping[str, str] | None = None) -> list[CommandCall]:
@@ -435,8 +461,7 @@ def find_reopened_session(call: CommandCall) -> str | None:
     terminal (review, 2026-12-07); when variables name the workspace too, since its computer is then unknown; with no
     workspace named, or
     `current` or `active`, Orca opens it in the workspace of the call's own folder or variables, which runs here."""
-    may_create = is_any_orca_command(find_orca_subcommands(call), frozenset({ORCA_TERMINAL_CREATE}))
-    reading = _read_reopening(call) if may_create else None
+    reading = _find_reopening(call)
     is_remote = _is_remote_call(call)
     workspaces = find_option_items(call, _ORCA_WORKTREE_OPTIONS) if reading is not None else []
 
@@ -448,6 +473,29 @@ def find_reopened_session(call: CommandCall) -> str | None:
         return reading.resume_values[0]
     else:
         return None
+
+
+def find_reopen_options(call: CommandCall) -> ReopenOptions | None:
+    """The options a call gives the conversation it may reopen in a terminal it creates, read as
+    find_reopened_session reads the call, wherever the terminal opens; None for any other call."""
+    reading = _find_reopening(call)
+
+    if reading is not None:
+        return ReopenOptions(
+            _CLAUDE_BYPASS_SWITCH in reading.options,
+            _CLAUDE_MODEL_OPTION in reading.options,
+            _CLAUDE_EFFORT_OPTION in reading.options,
+        )
+    else:
+        return None
+
+
+def _find_reopening(call: CommandCall) -> _ClaudeReading | None:
+    """How Claude Code reads the conversation a call reopens when, by any reading of its command words, it may create
+    a terminal that only reopens one; None for any other call."""
+    may_create = is_any_orca_command(find_orca_subcommands(call), frozenset({ORCA_TERMINAL_CREATE}))
+
+    return _read_reopening(call) if may_create else None
 
 
 def _read_reopening(call: CommandCall) -> _ClaudeReading | None:
@@ -670,6 +718,8 @@ def _read_claude_arguments(arguments: list[str]) -> _ClaudeReading | None:
     resume_values: list[str] = []
     prompts: list[str] = []
     plugin_folders: list[str] = []
+    options: set[str] = set()
+    blank_options: set[str] = set()
     index = 0
 
     while index < len(arguments):
@@ -686,9 +736,18 @@ def _read_claude_arguments(arguments: list[str]) -> _ClaudeReading | None:
         elif word == _CLAUDE_PLUGIN_OPTION and has_next_value:
             plugin_folders.append(arguments[index + 1])
             index += 2
-        elif word in _CLAUDE_SWITCHES or (name in _CLAUDE_VALUE_OPTIONS and separator and not _is_option_word(value)):
+        elif word in _CLAUDE_SWITCHES:
+            options.add(word)
+            index += 1
+        elif name in _CLAUDE_VALUE_OPTIONS and separator and not _is_option_word(value):
+            options.add(name)
+            if _is_blank(value):
+                blank_options.add(name)
             index += 1
         elif word in _CLAUDE_VALUE_OPTIONS and has_next_value:
+            options.add(word)
+            if _is_blank(arguments[index + 1]):
+                blank_options.add(word)
             index += 2
         elif name == _CLAUDE_LONG_RESUME_OPTION and separator:
             resume_values.append(value)
@@ -701,7 +760,15 @@ def _read_claude_arguments(arguments: list[str]) -> _ClaudeReading | None:
             index += 1
         else:
             return None
-    return _ClaudeReading(tuple(resume_values), tuple(prompts), tuple(plugin_folders))
+    given = frozenset(options - blank_options)
+
+    return _ClaudeReading(tuple(resume_values), tuple(prompts), tuple(plugin_folders), given)
+
+
+def _is_blank(value: str) -> bool:
+    """A blank value names no model or level, so an option given one anywhere in the call counts as left out, whichever
+    of its values Claude Code keeps (reviews of the plan and the code, 2026-12-29)."""
+    return not value.strip()
 
 
 def _is_claude_program(call: CommandCall) -> bool:

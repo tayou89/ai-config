@@ -1841,6 +1841,25 @@ class OrcaMessageTest(GuardTestCase):
         )
         self.assertNotIn("orca", records[0]["checks"])
 
+    def test_the_morning_reports_commands_keep_their_answers_until_the_user_decides(self) -> None:
+        """The morning decision report's run sends each master a status notice with its body on standard input, and once
+        closed its own terminal (follow-up of 2026-12-11, before the guard enforces). A notice to a Claude tab here
+        passes; one sent to another computer with --on and closing a terminal still ask, since letting them pass would
+        stop an ask, which waits for the user (decision 2026-12-20); the brief no longer closes its own terminal."""
+        notice = "orca orchestration send --to term_claude --type status --subject '아침 결정 보고 2026-12-29' --body-file -"
+        body = " <<'BODY'\n요약\nBODY"
+        brief = (Path(guard.__file__).parent / "daily-decisions-brief.md").read_text(encoding="utf-8")
+
+        self.check_commands(
+            [
+                (notice + body, PASS),
+                (notice.replace("send", "send --on laptop-linux", 1) + body, ASK),
+                ('orca terminal close --terminal "$ORCA_TERMINAL_HANDLE"', ASK),
+            ]
+        )
+        self.assertIn("orca orchestration send [--on <environment>] --to <handle> --type status", brief)
+        self.assertNotIn("orca terminal close", brief)
+
     def test_mail_to_anyone_not_seen_as_claude_here_keeps_asking(self) -> None:
         send = "orca orchestration send --subject s --body b --to"
 

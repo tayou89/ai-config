@@ -28,6 +28,7 @@ DENY = "deny"
 PASS = "pass"
 WRAPPER = "python3 ~/.claude/scripts/claude-commit.py 'Fix: x' a.txt"
 SESSION_ID = "worktree-guard-hook-test"
+SUBAGENT_ID = "a0123456789abcdef"
 
 
 class WorktreeGuardHookTest(unittest.TestCase):
@@ -41,13 +42,14 @@ class WorktreeGuardHookTest(unittest.TestCase):
         (self.original / ".git" / "info").mkdir(exist_ok=True)
         (self.original / ".git" / "info" / "exclude").write_text("claude-plans/\n", encoding="utf-8")
 
-    def run_hook(self, tool_name: str, tool_input: dict[str, str], cwd: Path | None) -> str:
+    def run_hook(self, tool_name: str, tool_input: dict[str, str], cwd: Path | None, agent_id: str = "") -> str:
         payload = {
             "hook_event_name": "PreToolUse",
             "session_id": SESSION_ID,
             "tool_name": tool_name,
             "tool_input": tool_input,
             "cwd": str(cwd) if cwd is not None else None,
+            **({"agent_id": agent_id} if agent_id else {}),
         }
         environment = {**self.world.environment, "CLAUDE_CONFIG_DIR": str(self.config_directory)}
         result = subprocess.run(
@@ -68,13 +70,14 @@ class WorktreeGuardHookTest(unittest.TestCase):
     def bash(self, command: str, cwd: Path) -> str:
         return self.run_hook("Bash", {"command": command}, cwd)
 
-    def read_reason(self, tool_name: str, tool_input: dict[str, str], cwd: Path) -> str:
+    def read_reason(self, tool_name: str, tool_input: dict[str, str], cwd: Path, agent_id: str = "") -> str:
         payload = {
             "hook_event_name": "PreToolUse",
             "session_id": SESSION_ID,
             "tool_name": tool_name,
             "tool_input": tool_input,
             "cwd": str(cwd),
+            **({"agent_id": agent_id} if agent_id else {}),
         }
         environment = {**self.world.environment, "CLAUDE_CONFIG_DIR": str(self.config_directory)}
         result = subprocess.run(
@@ -102,6 +105,29 @@ class WorktreeGuardHookTest(unittest.TestCase):
             with self.subTest(tool=tool, path=str(path)):
                 key = "notebook_path" if tool == "NotebookEdit" else "file_path"
                 self.assertEqual(self.run_hook(tool, {key: str(path)}, self.original), expected)
+
+    def test_a_subagent_may_not_move_its_sessions_folder(self) -> None:
+        """EnterWorktree and ExitWorktree move the folder of the whole session, so a subagent's call is refused in any
+        folder and pointed to the worktree it was given, while the main session's passes (follow-up of 2026-12-22: a
+        subagent's EnterWorktree moved its session and stopped another subagent's Git commands, twice). A refusal in
+        the original checkout tells a subagent the same."""
+        cases = [
+            ("EnterWorktree", {"name": "task-b"}),
+            ("ExitWorktree", {"action": "keep"}),
+        ]
+
+        for tool, tool_input in cases:
+            for folder in (self.original, self.worktree, self.world.root):
+                with self.subTest(tool=tool, folder=str(folder)):
+                    self.assertEqual(self.run_hook(tool, tool_input, folder, SUBAGENT_ID), DENY)
+                    self.assertEqual(self.run_hook(tool, tool_input, folder), PASS)
+            reason = self.read_reason(tool, tool_input, self.worktree, SUBAGENT_ID)
+
+            self.assertIn(f"A subagent does not call {tool}", reason)
+            self.assertIn("absolute paths", reason)
+        reason = self.read_reason("Edit", {"file_path": str(self.original / "README.md")}, self.original, SUBAGENT_ID)
+
+        self.assertIn("never calls EnterWorktree or ExitWorktree", reason)
 
     def test_judging_a_call_writes_no_record(self) -> None:
         """A test or a replay judges a call without claiming a folder or noting a gap, and Git reads the folder's status

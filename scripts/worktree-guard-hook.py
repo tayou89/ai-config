@@ -33,7 +33,9 @@ folder. Codex counts as a reader only with a read-only sandbox. A worktree
 with no owner, or whose owner the app archived, goes to the next session
 that writes there; the user is asked first when it holds uncommitted
 changes, and the claim is recorded once the call ran. Owner records are
-written only by folder_owner.py, never by a tool call.
+written only by folder_owner.py, never by a tool call. A subagent's
+EnterWorktree or ExitWorktree is refused in any repository, since either
+moves its whole session's folder; it works in its own worktree by path.
 
 What a script file or a program does inside itself is not seen, as in the
 skill gate. A call the hook cannot finish judging is refused, since not
@@ -86,7 +88,7 @@ from commit_arguments import (
     CommitArgumentsError,
     parse_commit_arguments,
 )
-from dialog_relay import DialogCheck
+from dialog_relay import AGENT_ID_KEY, DialogCheck
 from folder_owner import (
     CLAIM_COMMAND,
     COMMONDIR_FILE,
@@ -208,6 +210,8 @@ _LATER_RUNNING_ACTIONS = (
     ("orca", "worktree", "create"),
 )
 _ENTER_WORKTREE_TOOL = "EnterWorktree"
+_EXIT_WORKTREE_TOOL = "ExitWorktree"
+_WORKTREE_MOVING_TOOLS = frozenset({_ENTER_WORKTREE_TOOL, _EXIT_WORKTREE_TOOL})
 _EVENT_KEY = "hook_event_name"
 _SESSION_KEY = "session_id"
 _TOOL_NAME_KEY = "tool_name"
@@ -282,8 +286,18 @@ _DENY = "deny"
 _ASK = "ask"
 _READ_ONLY_REASON = (
     "{root} is the original checkout of a repository whose .agent-workflow.json gives every writing task "
-    "its own worktree, so it stays read-only ({what}). Enter a worktree first (EnterWorktree, or a session "
-    "started with use_worktree) and write there; files Git ignores, such as claude-plans/, stay writable here."
+    "its own worktree, so it stays read-only ({what}). Write in a worktree: a subagent keeps to the worktree it "
+    "was given, writing that worktree's absolute paths, and never calls EnterWorktree or ExitWorktree, which move "
+    "its whole session, or, given none, returns its writing step to the session that started it; a main session "
+    "enters one with EnterWorktree or starts sessions with use_worktree. Files Git ignores, such as claude-plans/, "
+    "stay writable here."
+)
+_SUBAGENT_WORKTREE_MOVE_REASON = (
+    "A subagent does not call {tool}: it moves the working folder of the whole session, its starter and every other "
+    "subagent included (2026-12-22: a subagent's EnterWorktree moved its session and stopped another subagent's Git "
+    "commands, twice). Keep working in the worktree you were given by writing its absolute paths, as in "
+    "`cd <worktree> && ...` or `git -C <worktree> ...`; given none, finish the reading part and return the writing "
+    "step to the session that started you, which can start you again with a worktree of your own."
 )
 _CATCH_UP_HINT = (
     "To bring this checkout up to date, let the tools move it: the merge or integration tool fast-forwards it when it "
@@ -527,7 +541,9 @@ def judge_before_call(payload: dict[str, Any], identity: _IdentityReader) -> _Ve
     cwd = _read_call_folder(payload)
     file_path = tool_input.get(FILE_PATH_KEYS.get(tool_name, ""))
 
-    if isinstance(file_path, str) and file_path:
+    if tool_name in _WORKTREE_MOVING_TOOLS and payload.get(AGENT_ID_KEY):
+        return _Verdict([_SUBAGENT_WORKTREE_MOVE_REASON.format(tool=tool_name)], [], [])
+    elif isinstance(file_path, str) and file_path:
         return _judge_file_tool(_join(cwd, file_path), f"{tool_name} {os.path.basename(file_path)}", identity)
     elif tool_name in SHELL_TOOLS:
         return _judge_command(str(tool_input.get(COMMAND_KEY) or ""), cwd, _read_folder_guess(payload), identity)
@@ -856,12 +872,17 @@ def _ask_terminal_stops(call: CommandCall, identity: _IdentityReader) -> _Verdic
 def _judge_terminal_work(work: _TerminalWork, what: str) -> _Verdict:
     """A terminal whose Claude Code session is known to be in the middle of a turn is not closed, in the caller's own
     task worktree too, since the same dialog for every close let one be approved half done (2026-12-17 11:44: a tab
-    holding a lock and unsaved changes was closed); the others are asked about when something in them would stop."""
+    holding a lock and unsaved changes was closed); the others are asked about when something in them would stop, or
+    when a session's state among them cannot be read."""
     working = [terminal for terminal in work.terminals if work.is_mid_turn(terminal)]
     busy = [terminal for terminal in work.judged if work.is_busy(terminal)]
 
     if working:
         return _Verdict([_STOP_WORKING_REASON.format(terminals=_describe_terminals(working), what=what)], [], [])
+    elif work.unread:
+        error = "; ".join(dict.fromkeys(work.unread.values()))
+
+        return _Verdict([], [_STOP_UNKNOWN_QUESTION.format(what=what, error=error)], [])
     elif busy:
         return _Verdict([], [_STOP_BUSY_QUESTION.format(what=what, terminals=_describe_terminals(busy))], [])
     else:
@@ -930,6 +951,7 @@ class _TerminalWork:
     in_terminals: dict[str, set[int]]
     sessions: dict[int, RunningSession]
     waiting: set[int]
+    unread: dict[int, str]
 
     def is_busy(self, terminal: OrcaTerminal) -> bool:
         """A terminal on another computer, one in no known folder, and one Orca holds a process for while no process
@@ -958,7 +980,8 @@ def _read_terminal_work(call: CommandCall, identity: _IdentityReader) -> _Termin
     among them, found by their own running-session files rather than by the folder's owner record, which a tab in the
     original checkout or a role folder lacks (2026-12-17: 13 of 17 dialogs on the Mac closed such finished tabs). The
     terminals' holders are read before the process table, so that one starting between the readings is still in the
-    table (review, 2026-12-08)."""
+    table (review, 2026-12-08). Finished tabs below the caller are not looked for once a terminal is in the middle of a
+    turn or a session's state cannot be read, since the answer is then decided (review of the code, 2026-12-29)."""
     terminals = list_stopped_terminals(call)
     current = _require_identity(identity)
     folders = {terminal.folder for terminal in terminals if terminal.folder is not None}
@@ -967,13 +990,14 @@ def _read_terminal_work(call: CommandCall, identity: _IdentityReader) -> _Termin
     holders = list_terminal_holders([terminal.handle for terminal in terminals])
     processes = read_process_table()
     in_terminals = {handle: processes.list_tree(found) for handle, found in holders.items()}
-    sessions = _find_terminal_sessions({pid for inside in in_terminals.values() for pid in inside})
+    found = _find_terminal_sessions({pid for inside in in_terminals.values() for pid in inside})
     callers = _Callers({name for name in (current.cli_session, current.app_session) if name}, current)
-    finished = _list_finished_descendants(judged, in_terminals, sessions, callers)
+    is_decided = bool(found.unread) or any(session.is_working for session in found.sessions.values())
+    finished = [] if is_decided else _list_finished_descendants(judged, in_terminals, found.sessions, callers)
     servers = _read_registered_servers() if finished else ()
     waiting = {pid for session in finished for pid in _list_waiting_processes(session.pid, processes, servers)}
 
-    return _TerminalWork(terminals, judged, processes, in_terminals, sessions, waiting)
+    return _TerminalWork(terminals, judged, processes, in_terminals, found.sessions, waiting, found.unread)
 
 
 def _list_folder_accesses(folder: Path, current: SessionIdentity) -> list[FolderAccess]:
@@ -984,11 +1008,31 @@ def _is_own_folder(accesses: list[FolderAccess]) -> bool:
     return bool(accesses) and all(access.kind == AccessKind.OWN for access in accesses)
 
 
-def _find_terminal_sessions(pids: set[int]) -> dict[int, RunningSession]:
-    """The Claude Code sessions among these processes. Raises OSError when one's state cannot be read."""
-    found = {pid: find_process_session(pid) for pid in pids}
+@dataclass(frozen=True)
+class _FoundSessions:
+    """The Claude Code sessions among some processes, and the error of each process whose session state cannot be
+    read."""
 
-    return {pid: session for pid, session in found.items() if session is not None}
+    sessions: dict[int, RunningSession]
+    unread: dict[int, str]
+
+
+def _find_terminal_sessions(pids: set[int]) -> _FoundSessions:
+    """A state that cannot be read is kept apart rather than raised, so a terminal in the middle of a turn in the same
+    call is still refused (follow-up of 2026-12-22: the closed tab's own broken state turned that refusal into a
+    question)."""
+    found = {pid: _read_process_session(pid) for pid in sorted(pids)}
+    sessions = {pid: item for pid, item in found.items() if isinstance(item, RunningSession)}
+    unread = {pid: str(item) for pid, item in found.items() if isinstance(item, OSError)}
+
+    return _FoundSessions(sessions, unread)
+
+
+def _read_process_session(pid: int) -> RunningSession | OSError | None:
+    try:
+        return find_process_session(pid)
+    except OSError as error:
+        return error
 
 
 @dataclass(frozen=True)
@@ -1026,7 +1070,6 @@ def _list_finished_descendants(
     found = [
         (terminal, sessions[pid])
         for terminal in terminals
-        if not _is_role_tab(terminal)
         for pid in sorted(in_terminals.get(terminal.handle, set()))
         if pid in sessions and sessions[pid].is_idle
     ]
@@ -1038,10 +1081,15 @@ def _list_finished_descendants(
 def _is_finished_descendant(
     terminal: OrcaTerminal, session: RunningSession, callers: _Callers, links: BriefLinks
 ) -> bool:
-    """A lookup that fails leaves this tab asked about rather than the whole call, so a tab in the middle of a turn in
-    the same call is still refused (review, 2026-12-22: an unreadable record turned that refusal into a question)."""
+    """A lookup that fails, the project's role list included, leaves this tab asked about rather than the whole call, so
+    a tab in the middle of a turn in the same call is still refused (review, 2026-12-22: an unreadable record turned
+    that refusal into a question)."""
     try:
-        is_finished = _is_closable_descendant(session, callers, links) and not has_unread_messages(terminal.handle)
+        is_finished = (
+            not _is_role_tab(terminal)
+            and _is_closable_descendant(session, callers, links)
+            and not has_unread_messages(terminal.handle)
+        )
     except (OSError, OrcaLookupError, CommandError, SessionRecordError):
         return False
     else:
