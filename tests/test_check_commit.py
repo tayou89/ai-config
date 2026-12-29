@@ -117,7 +117,10 @@ class FailingTest(unittest.TestCase):
     def test_fails(self):
         self.fail("failure-marker")
 '''
-BROKEN_IMPORT_FILE = "import module_that_does_not_exist_zz\n"
+MISSING_MODULE = "module_that_does_not_exist_zz"
+BROKEN_IMPORT_FILE = f"import {MISSING_MODULE}\n"
+PARTED_LOG = "ran.log"
+SET_UP_LINE = "set up FirstTest"
 EARLY_EXIT_FILE = '''import os
 import unittest
 
@@ -169,6 +172,73 @@ class LeftRunningTest(unittest.TestCase):
         child = subprocess.Popen(["sleep", "{LONG_SLEEP_SECONDS}"])
         Path("{CHILD_PID_FILE}").write_text(str(child.pid))
 '''
+PARTED_FILE = f'''import unittest
+from pathlib import Path
+
+
+def note(line):
+    with Path("{PARTED_LOG}").open("a") as log:
+        log.write(line + "\\n")
+
+
+class FirstTest(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        note("{SET_UP_LINE}")
+
+    def test_one(self):
+        note(self.id())
+
+    def test_two(self):
+        note(self.id())
+
+    def test_three(self):
+        note(self.id())
+
+    def test_four(self):
+        note(self.id())
+
+    def test_five(self):
+        note(self.id())
+
+
+class SecondTest(unittest.TestCase):
+    def test_six(self):
+        note(self.id())
+
+    def test_seven(self):
+        note(self.id())
+
+    def test_eight(self):
+        note(self.id())
+'''
+PARTED_NAME = "test_parted.py"
+PARTED_TESTS = 8
+SMALL_PART = 3
+PARTED_PARTS = 3
+PARTED_SET_UPS = 2
+FAILING_PART_SIZE = 2
+PART_SIZE_SETTING = "TESTS_PER_PART"
+PART_FAILING_NAME = "test_part_failing.py"
+PARTED_BROKEN_NAME = "test_parted_broken.py"
+PART_FAILING_FILE = '''import unittest
+
+
+class PartFailingTest(unittest.TestCase):
+    def test_a(self):
+        pass
+
+    def test_b(self):
+        pass
+
+    def test_c(self):
+        pass
+
+    def test_d(self):
+        self.fail("failure-marker")
+'''
+UNPARSABLE_FILE = "def broken(:\n"
+PARTED_BROKEN_FILE = BROKEN_IMPORT_FILE + PART_FAILING_FILE
 STUCK_NAME = "test_stuck.py"
 SHORT_TEST_LIMIT_SECONDS = 4.0
 QUICK_RUN_SECONDS = 60.0
@@ -185,6 +255,17 @@ class SampleTest(unittest.TestCase):
         self.assertNotIn("GIT_INDEX_FILE", os.environ)
         self.assertNotIn("GIT_DIR", os.environ)
 '''
+
+
+def make_many_tests_file(count: int, helper_prefix: str) -> str:
+    """A file of one class with `count` tests, each followed by a method named with `helper_prefix` when one is given,
+    which the part count must not take for a test."""
+    helpers = [
+        f"    def {helper_prefix}{index}(self):\n        pass\n\n" if helper_prefix else "" for index in range(count)
+    ]
+    tests = [f"    def test_{index}(self):\n        pass\n\n{helpers[index]}" for index in range(count)]
+
+    return "import unittest\n\n\nclass ManyTest(unittest.TestCase):\n" + "".join(tests)
 
 
 class CheckCommitFixture:
@@ -618,10 +699,10 @@ class ParallelTestsTest(unittest.TestCase):
     def test_lists_every_file_slowest_first_with_ties_by_name(self) -> None:
         make_result = self.check_commit.TestFileResult
         results = [
-            make_result("test_fast.py", 1, 0, True, False, 0.4, ""),
-            make_result("test_tie_b.py", 12, 0, True, False, 5.2, ""),
-            make_result("test_tie_a.py", 3, 1, True, False, 5.2, ""),
-            make_result("test_slow.py", 109, 0, False, False, 120.3, ""),
+            make_result("test_fast.py", "test_fast.py", 1, 0, True, False, 0.4, ""),
+            make_result("test_tie_b.py", "test_tie_b.py", 12, 0, True, False, 5.2, ""),
+            make_result("test_tie_a.py", "test_tie_a.py", 3, 1, True, False, 5.2, ""),
+            make_result("test_slow.py", "test_slow.py", 109, 0, False, False, 120.3, ""),
         ]
         passing = self.check_commit.describe_test_run(results[:3], 3, 5.6)
         failing = self.check_commit.describe_test_run(results, 3, 120.4)
@@ -713,18 +794,80 @@ class ParallelTestsTest(unittest.TestCase):
         with tempfile.TemporaryDirectory() as records:
             processes = self.check_commit.TestFileProcesses(str(self.root), Path(records))
             results = []
-            runner = threading.Thread(target=lambda: results.append(processes.run(self.tests / STUCK_NAME)))
+            part = self.check_commit.TestPart(self.tests / STUCK_NAME, 1, 2)
+            runner = threading.Thread(target=lambda: results.append(processes.run(part)))
 
             runner.start()
             self.wait_for_child()
             stopped = processes.stop()
             runner.join(QUICK_RUN_SECONDS)
-            late = processes.run(self.tests / STUCK_NAME)
-        self.assertEqual(stopped, [STUCK_NAME])
+            late = processes.run(part)
+        self.assertEqual(stopped, [f"{STUCK_NAME} (2/2)"])
         self.assertFalse(results[0].passed)
         self.assertTrue(self.is_child_gone())
         self.assertFalse(late.passed)
         self.assertEqual(late.tests, 0)
+
+    def test_a_large_file_runs_each_test_once_in_parts_with_its_class_set_up(self) -> None:
+        self.write_test(PARTED_NAME, PARTED_FILE)
+
+        with mock.patch.object(self.check_commit, PART_SIZE_SETTING, SMALL_PART):
+            passed, output = self.run_tests()
+        lines = (self.root / PARTED_LOG).read_text().splitlines()
+        tests = [line for line in lines if line.startswith(PARTED_NAME.removesuffix(".py"))]
+        set_ups = lines.count(SET_UP_LINE)
+
+        self.assertTrue(passed, output)
+        self.assertIn(f"Ran {PARTED_TESTS} tests (0 skipped) in 1 files as {PARTED_PARTS} parts", output)
+        self.assertEqual(len(tests), PARTED_TESTS)
+        self.assertEqual(len(set(tests)), PARTED_TESTS)
+        for number in range(1, PARTED_PARTS + 1):
+            self.assertIn(f"  {PARTED_NAME} ({number}/{PARTED_PARTS})\n", output)
+        self.assertEqual(set_ups, PARTED_SET_UPS)
+
+    def test_a_failure_in_a_part_is_named_by_its_part(self) -> None:
+        self.write_test(PART_FAILING_NAME, PART_FAILING_FILE)
+
+        with mock.patch.object(self.check_commit, PART_SIZE_SETTING, FAILING_PART_SIZE):
+            passed, output = self.run_tests()
+        self.assertFalse(passed)
+        self.assertIn(f"[{PART_FAILING_NAME} (2/2)]", output)
+        self.assertIn("failure-marker", output)
+        self.assertIn(f"FAILED: {PART_FAILING_NAME} (2/2)", output)
+        self.assertNotIn(f"FAILED: {PART_FAILING_NAME} (1/2)", output)
+
+    def test_a_large_file_that_cannot_load_fails_the_run(self) -> None:
+        self.write_test(PARTED_BROKEN_NAME, PARTED_BROKEN_FILE)
+
+        with mock.patch.object(self.check_commit, PART_SIZE_SETTING, FAILING_PART_SIZE):
+            passed, output = self.run_tests()
+        self.assertFalse(passed)
+        self.assertIn(MISSING_MODULE, output)
+        self.assertIn(f"FAILED: {PARTED_BROKEN_NAME} (", output)
+
+    def test_parts_follow_the_test_methods_and_a_file_unittest_may_run_its_own_way_runs_whole(self) -> None:
+        many = make_many_tests_file(self.check_commit.TESTS_PER_PART * 2 + 1, "helper_")
+        cases = {
+            "test_many.py": (many, 3),
+            "test_many_hooked.py": (many + DELEGATING_FILE.split("\n\n\n")[-1], 1),
+            "test_many_imported_hook.py": (many + "from helper_value import VALUE as load_tests\n", 1),
+            "test_many_assigned_hook.py": (many + "load_tests = None\n", 1),
+            "test_unparsable.py": (UNPARSABLE_FILE, 1),
+            PASSING_NAME: (PASSING_FILE, 1),
+        }
+
+        for name, (text, count) in cases.items():
+            with self.subTest(name=name):
+                self.write_test(name, text)
+                self.assertEqual(self.check_commit.count_test_parts(self.tests / name), count)
+
+    def test_the_largest_share_of_a_file_starts_first(self) -> None:
+        many = make_many_tests_file(self.check_commit.TESTS_PER_PART * 2 + 1, "")
+        self.write_test("test_many.py", many)
+        self.write_test(PASSING_NAME, PASSING_FILE + "#" * (len(many) // 2) + "\n")
+        names = [part.name for part in self.check_commit.list_test_parts(self.tests)]
+
+        self.assertEqual(names, [PASSING_NAME, "test_many.py (1/3)", "test_many.py (2/3)", "test_many.py (3/3)"])
 
     def test_a_program_a_test_leaves_running_does_not_hold_the_run(self) -> None:
         self.write_test("test_left_running.py", LEFT_RUNNING_FILE)
