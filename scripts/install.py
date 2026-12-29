@@ -250,6 +250,7 @@ RUNTIME_SCRIPTS = (
     "secret_text.py",
     "secret_prose.py",
     "secret_paths.py",
+    "secret_walks.py",
     "remote_hosts.py",
     "shell_command.py",
     "integration_commands.py",

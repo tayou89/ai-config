@@ -949,17 +949,19 @@ def _binds_command_text(name: str) -> bool:
 def _may_be_named_by_line(call: CommandCall, line: Sequence[CommandCall], program: _StartedProgram) -> bool:
     """Whether a program named only when the line runs may be the given one: another call of the line has its name as
     a word or in its input, which a command substitution may print or `read` may bind (`echo codex`, `which gh`,
-    `read x <<< gh`)."""
-    names = any(
-        other is not call
-        and (
-            any(map(program.is_word, other.argv[1:]))
-            or any(program.is_word(word) for text in other.stdin_texts for word in text.split())
+    `read x <<< gh`). Only such a call reads the line, since comparing every call with every other took 1.5 seconds
+    of an 814-call line's judgment (2026-12-29)."""
+    if call.dynamic_name:
+        return any(
+            other is not call
+            and (
+                any(map(program.is_word, other.argv[1:]))
+                or any(program.is_word(word) for text in other.stdin_texts for word in text.split())
+            )
+            for other in line
         )
-        for other in line
-    )
-
-    return call.dynamic_name and names
+    else:
+        return False
 
 
 def is_variable_change(call: CommandCall, name: str) -> bool:

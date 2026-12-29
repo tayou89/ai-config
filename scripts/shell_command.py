@@ -41,7 +41,7 @@ from remote_hosts import (
     read_ssh_target,
 )
 from secret_files import is_secret_variable_name, names_secret_variable
-from secret_paths import find_file_secret
+from secret_paths import clear_resolved_stores, find_file_secret
 from secret_text import list_assignment_spans
 
 _Value = TypeVar("_Value")
@@ -8611,7 +8611,9 @@ def expand_shell_command(
 ) -> list[CommandCall]:
     """The calls a command line may run, with the user's shell aliases and functions and git aliases followed, reading
     each script it runs with `read_file` (`_read_text_file` when none is given) except the app launchers this
-    computer knows, and with `cwd_guess` as the folder a line whose folder is unknown most likely starts in."""
+    computer knows, and with `cwd_guess` as the folder a line whose folder is unknown most likely starts in. Every
+    guard reads its line here before judging it, so the store list kept for one judgment starts afresh here."""
+    clear_resolved_stores()
     definitions = load_shell_definitions(config_directory)
     readers = (read_git_alias, read_gh_alias, read_file or _read_text_file)
     expander = CommandExpander(definitions, *readers, is_app_launcher=is_known_app_launcher)

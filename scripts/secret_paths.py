@@ -97,6 +97,7 @@ _BINARY_MARK = b"\x00"
 _SHEBANG_START = b"#!"
 _DECODE_ERRORS = "replace"
 _DETAIL_SEPARATOR = ", "
+_NO_MATCH_PATTERN = r"(?!)"
 
 
 class SecretKind(str, Enum):
@@ -122,9 +123,88 @@ class SecretFinding:
 
 
 def is_credential_store(path: str) -> bool:
-    resolved = resolve_path(path).casefold()
+    return _compile_resolved_stores(*_read_store_key()).match(resolve_path(path).casefold()) is not None
 
-    return any(fnmatch.fnmatchcase(resolved, resolve_path(store).casefold()) for store in list_credential_stores())
+
+def list_resolved_stores() -> tuple[str, ...]:
+    """The stores with the home folder and links resolved, kept while the stores and the home folder stay the same,
+    since a long shell line judged each of its paths against every store resolved again (125,852 resolutions in one
+    bypass guard judgment, 2026-12-29); the guard or parser that starts a judgment clears them
+    (clear_resolved_stores), so a link changed since the last judgment is followed anew."""
+    return _resolve_stores(*_read_store_key())
+
+
+def _read_store_key() -> tuple[tuple[str, ...], str]:
+    return list_credential_stores(), os.path.expanduser("~")
+
+
+@functools.cache
+def _resolve_stores(stores: tuple[str, ...], home: str) -> tuple[str, ...]:
+    """`home` keys the cache only, since resolve_path expands "~" from it."""
+    return tuple(resolve_path(store).casefold() for store in stores)
+
+
+@functools.cache
+def _resolve_store_folders(stores: tuple[str, ...], home: str) -> tuple[str, ...]:
+    return tuple(
+        resolve_path(store.removesuffix(_STORE_FOLDER_SUFFIX)).casefold()
+        for store in stores
+        if store.endswith(_STORE_FOLDER_SUFFIX)
+    )
+
+
+@functools.cache
+def _compile_resolved_stores(stores: tuple[str, ...], home: str) -> re.Pattern[str]:
+    """One pattern for every store, as `_compile_store_ends` in secret_reads.py makes for their ends."""
+    expressions = [fnmatch.translate(store) for store in _resolve_stores(stores, home)]
+
+    return re.compile("|".join(expressions) or _NO_MATCH_PATTERN)
+
+
+@functools.cache
+def _compile_own_rules(rules: tuple[str, ...], home: str) -> tuple[re.Pattern[str], ...]:
+    """`home` keys the cache only, since _expand_rule expands "~" from it."""
+    return tuple(_compile_rule(_expand_rule(rule)) for rule in rules)
+
+
+def clear_resolved_stores() -> None:
+    _resolve_stores.cache_clear()
+    _resolve_store_folders.cache_clear()
+    _compile_resolved_stores.cache_clear()
+    _compile_own_rules.cache_clear()
+
+
+@dataclass(frozen=True)
+class PathRules:
+    """The store list and this computer's deny rules, read once for a guard that judges every file under a folder:
+    reading them for each file, and resolving each file again, took 5.7 seconds for a folder of 83,000 entries,
+    its names alone 0.3 seconds (2026-12-29)."""
+
+    stores: re.Pattern[str]
+    own_rules: tuple[re.Pattern[str], ...]
+
+    def judge(self, written: str, resolved: str, read_content: ContentReader) -> SecretFinding | None:
+        """A file judged as find_file_secret judges it, from its path as written and with its links already
+        resolved. Only the name rules read content, the head of a key or a token settings file, which are few; a
+        settings file's own content is not read, since a folder of packages holds thousands (plan v2, 2026-12-29)."""
+        targets = dict.fromkeys([written.casefold(), resolved.casefold()])
+
+        if any(pattern.fullmatch(target) for pattern in self.own_rules for target in targets):
+            return SecretFinding(written, SecretKind.STORE, DENIED_HERE_DETAIL)
+        elif resolved.lower().endswith(PUBLIC_KEY_SUFFIX):
+            return None
+        elif self.stores.match(resolved.casefold()) is not None:
+            return SecretFinding(written, SecretKind.STORE, "")
+        else:
+            named = (judge_file_name(path, read_content) for path in targets)
+
+            return next((SecretFinding(written, finding.kind, finding.detail) for finding in named if finding), None)
+
+
+def read_path_rules() -> PathRules:
+    stores, home = _read_store_key()
+
+    return PathRules(_compile_resolved_stores(stores, home), _compile_own_rules(tuple(_list_own_rules()), home))
 
 
 def list_credential_stores() -> tuple[str, ...]:
@@ -303,11 +383,7 @@ def resolve_path(path: str) -> str:
 def is_in_store_folder(path: str) -> bool:
     """Whether a folder is one the store list gives whole, such as ~/.gnupg, or lies inside one."""
     resolved = resolve_path(path).casefold()
-    folders = [
-        resolve_path(store.removesuffix(_STORE_FOLDER_SUFFIX)).casefold()
-        for store in list_credential_stores()
-        if store.endswith(_STORE_FOLDER_SUFFIX)
-    ]
+    folders = _resolve_store_folders(*_read_store_key())
 
     return any(resolved == folder or resolved.startswith(folder + os.sep) for folder in folders)
 

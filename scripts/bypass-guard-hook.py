@@ -123,6 +123,7 @@ try:
         names_secret_variable,
         read_file_head,
     )
+    from secret_paths import clear_resolved_stores
     from secret_reads import (
         KEYCHAIN_PROGRAM,
         is_secret_file,
@@ -387,6 +388,9 @@ _CHECKOUT_RECORD_FILE = "checkout"
 _SHARED_REPOSITORY_MARKERS = ("scripts/install.py", "scripts/hook_failure.py", "shared-rules")
 _MERGE_SCRIPT = "pr-merge.py"
 _GIT_TIMEOUT_SECONDS = 5
+_GIT_UNANSWERED_MESSAGE = "Git이 {seconds}초 안에 답하지 않았습니다({folder})"
+_GIT_HOOKS_PATH_ARGUMENTS = ("rev-parse", "--path-format=absolute", "--git-path", "hooks")
+_GIT_TOP_FOLDER_ARGUMENTS = ("rev-parse", "--show-toplevel")
 _GIT_SAFE_OPTIONS = ("-c", "core.fsmonitor=false", "--no-optional-locks")
 _GIT_LOCATION_VARIABLES = ("GIT_DIR", "GIT_WORK_TREE")
 _GIT_LOCATION_OPTIONS = frozenset({"--git-dir", "--work-tree"})
@@ -1761,6 +1765,7 @@ _SAFETY_SCRIPTS = frozenset(
         "secret_text",
         "secret-read-guard-hook",
         "secret_reads",
+        "secret_walks",
         "session-writes-hook",
         "session_commits",
         "session_lineage",
@@ -1850,6 +1855,19 @@ if IMPORT_ERROR is None:
     FAILURE_POLICY = (
         FailurePolicy.blocking(_HOOK_NAME, Decision.DENY, _FAILURE_REASON) if _ENFORCING else _OBSERVING_POLICY
     )
+
+
+class _GitSilence(NamedTuple):
+    """Git's lack of an answer, kept for the rest of the judgment in place of the error, so each check that asks
+    raises an error of its own (review of the code, 2026-12-29)."""
+
+    message: str
+
+
+class _GitUnansweredError(Exception):
+    """Git did not answer in time or could not start, which says nothing about the question asked: a check that reads
+    it fails, so its own failure decision asks or refuses, as for every other check that cannot finish (decision
+    2026-11-26), rather than taking the silence for Git's "no" (a hooks folder read as none under load, 2026-12-08)."""
 
 
 class _PythonNames(NamedTuple):
@@ -2125,7 +2143,7 @@ def judge(hook_input: dict[str, Any]) -> Judgment:
     """A line the parser refuses because it runs a credential file or a secret-looking variable's value as code is
     refused as the shell guard refuses it and logged under its own check, not as a failed check; any other parser error
     still goes to the failure policy."""
-    _read_uncommitted_text.cache_clear()
+    _clear_judgment_caches()
     tool_name = str(hook_input[TOOL_NAME_KEY])
     tool_input: dict[str, Any] = hook_input[TOOL_INPUT_KEY]
     cwd_value = hook_input.get(_CWD_KEY)
@@ -2150,6 +2168,13 @@ def judge(hook_input: dict[str, Any]) -> Judgment:
     if output and is_skill_command and output[OUTPUT_KEY][DECISION_KEY] == Decision.ASK.value:
         output[OUTPUT_KEY][_REASON_KEY] += _SKILL_COMMAND_NOTE
     return Judgment(output, _make_record(hook_input, output, named_checks, calls, targets))
+
+
+def _clear_judgment_caches() -> None:
+    """The answers one judgment shares, which hold only while nothing it reads changes: each judgment starts afresh."""
+    for cached in _JUDGMENT_CACHES:
+        cached.cache_clear()
+    clear_resolved_stores()
 
 
 def _make_secret_code_check() -> tuple[str, Check]:
@@ -3149,7 +3174,7 @@ def _is_in_hooks_folder(path: str) -> bool:
     """Whether a path lies in the hooks folder Git really uses for its repository, which settings may move, or in the
     worktree's .githooks folder that install.py's link there runs."""
     folder = _find_existing_folder(path)
-    hooks = _run_git(folder, ["rev-parse", "--path-format=absolute", "--git-path", "hooks"], {})
+    hooks = _run_git(folder, list(_GIT_HOOKS_PATH_ARGUMENTS), {})
 
     if hooks is None:
         return False
@@ -3177,7 +3202,7 @@ def _is_commit_hook_linked(hooks: str) -> bool:
 
 
 def _is_in_linked_hooks_folder(path: str, folder: str) -> bool:
-    top = _run_git(folder, ["rev-parse", "--show-toplevel"], {})
+    top = _run_git(folder, list(_GIT_TOP_FOLDER_ARGUMENTS), {})
 
     return top is not None and _is_under_any(path, [_resolve(os.path.join(top, _LINKED_HOOKS_FOLDER))])
 
@@ -3507,8 +3532,8 @@ def _find_install_or_merge(calls: Sequence[CommandCall]) -> list[Finding]:
             findings.append(Finding(Decision.ASK, _INSTALL_REASON.format(command=show_call_words(call))))
         elif (
             merge_index >= 0
-            and not _is_other_repository(call.cwd)
             and not _asks_for_help_only(call.argv[merge_index + 1 :])
+            and not _is_other_repository(call.cwd)
             and _changes_safety_files(call, merge_index)
         ):
             findings.append(Finding(Decision.ASK, _MERGE_REASON.format(command=show_call_words(call))))
@@ -3603,8 +3628,9 @@ def _read_git_common_folder(folder: str | None) -> str | None:
 
 
 def _is_other_repository(cwd: str | None) -> bool:
-    """Whether a folder belongs to a repository other than the shared configuration; not knowing counts as no."""
-    root = _run_git(cwd, ["rev-parse", "--show-toplevel"], {}) if cwd else None
+    """Whether a folder belongs to a repository other than the shared configuration; a folder outside any repository
+    counts as no, and Git not answering in time raises, so the check that asks fails and its own decision applies."""
+    root = _run_git(cwd, list(_GIT_TOP_FOLDER_ARGUMENTS), {}) if cwd else None
 
     return root is not None and not all(
         os.path.exists(os.path.join(root, marker)) for marker in _SHARED_REPOSITORY_MARKERS
@@ -3774,12 +3800,20 @@ def _read_pull_rebase(arguments: Sequence[str], git_command: GitCommand, call: C
         for argument in arguments
         if argument.split(_VALUE_SEPARATOR, 1)[0] in _GIT_PULL_REBASE_OPTIONS or argument == _GIT_PULL_NO_REBASE
     ]
-    branch = _run_git_command(git_command, call, ["symbolic-ref", "--short", "-q", _GIT_HEAD])
-    branch_setting = _read_git_setting(git_command, call, f"branch.{branch}.rebase") if branch else None
 
     if given:
         return _read_rebase_option(given[-1])
-    elif branch_setting:
+    else:
+        return _read_configured_pull_rebase(git_command, call)
+
+
+def _read_configured_pull_rebase(git_command: GitCommand, call: CommandCall) -> str:
+    """Read only when the pull gives no rebase option, so a Git that does not answer in time stops only a pull Git's
+    settings decide."""
+    branch = _run_git_command(git_command, call, ["symbolic-ref", "--short", "-q", _GIT_HEAD])
+    branch_setting = _read_git_setting(git_command, call, f"branch.{branch}.rebase") if branch else None
+
+    if branch_setting:
         return branch_setting.lower()
     else:
         return (_read_git_setting(git_command, call, "pull.rebase") or _GIT_FALSE).lower()
@@ -3855,23 +3889,38 @@ def _run_git_command(git_command: GitCommand, call: CommandCall, arguments: list
 
 
 def _run_git(folder: str | None, arguments: list[str], environment: dict[str, str]) -> str | None:
-    """Git's answer with configured programs and hooks turned off, or None when Git cannot answer in time."""
-    if folder is None:
-        return None
-    else:
-        try:
-            result = subprocess.run(
-                ["git", "-C", folder, *_GIT_SAFE_OPTIONS, *arguments],
-                capture_output=True,
-                text=True,
-                timeout=_GIT_TIMEOUT_SECONDS,
-                check=False,
-                env={**os.environ, **environment},
-            )
+    """Git's answer with configured programs and hooks turned off, or None when Git answers no, as outside a
+    repository or for a setting not set; raises _GitUnansweredError when Git cannot start or answer in time."""
+    answer = _ask_git(folder, tuple(arguments), tuple(sorted(environment.items()))) if folder is not None else None
 
-            return result.stdout.strip() if result.returncode == 0 else None
-        except (OSError, subprocess.TimeoutExpired):
-            return None
+    if isinstance(answer, _GitSilence):
+        raise _GitUnansweredError(answer.message)
+    else:
+        return answer
+
+
+@functools.cache
+def _ask_git(
+    folder: str,
+    arguments: tuple[str, ...],
+    environment: tuple[tuple[str, str], ...],
+) -> str | _GitSilence | None:
+    """Git's answer, or its silence, kept for the rest of the judgment: a script writing 674 files asked Git
+    the same question once for each, 7 of a 13-second judgment (2026-12-29), and a failed check runs again for the
+    log line, so a question Git did not answer would wait its five seconds again for each check that asks it."""
+    try:
+        result = subprocess.run(
+            ["git", "-C", folder, *_GIT_SAFE_OPTIONS, *arguments],
+            capture_output=True,
+            text=True,
+            timeout=_GIT_TIMEOUT_SECONDS,
+            check=False,
+            env={**os.environ, **dict(environment)},
+        )
+    except (OSError, subprocess.TimeoutExpired):
+        return _GitSilence(_GIT_UNANSWERED_MESSAGE.format(seconds=_GIT_TIMEOUT_SECONDS, folder=folder))
+    else:
+        return result.stdout.strip() if result.returncode == 0 else None
 
 
 def _find_gh_write(command: str, calls: Sequence[CommandCall]) -> list[Finding]:
@@ -5061,13 +5110,19 @@ def _read_uncommitted_text(path: str) -> str:
     (review of the code, 2026-12-02)."""
     folder = os.path.dirname(path)
     filters_off = _list_filter_off_options(folder)
-    status = (
-        _run_git(folder, [*filters_off, "status", "--porcelain", "--ignored", "--", os.path.basename(path)], {})
-        if filters_off is not None
-        else None
-    )
+    status = _read_file_status(folder, filters_off, os.path.basename(path)) if filters_off is not None else None
 
     return "" if status == "" else _read_text_start(path)
+
+
+def _read_file_status(folder: str, filters_off: list[str], name: str) -> str | None:
+    """Git's status line for a file, or None when Git cannot say, and the file is then read as one Git does not
+    hold, as a file whose filters Git cannot list is: reading it judges it fully, where refusing would stop every
+    script Git did not answer for in time (review of plan v1, 2026-12-29)."""
+    try:
+        return _run_git(folder, [*filters_off, "status", "--porcelain", "--ignored", "--", name], {})
+    except _GitUnansweredError:
+        return None
 
 
 def _list_filter_off_options(folder: str) -> list[str] | None:
@@ -5473,6 +5528,10 @@ def _contains_any(path: str, roots: Sequence[str]) -> bool:
 
     return any(root.casefold().startswith(folder) for root in roots)
 
+
+# Kept here, after the functions it names, since each must be defined before it is listed; holding the functions
+# themselves lets a judgment clear their caches even while a test has replaced a module name with a plain function
+_JUDGMENT_CACHES = (_read_uncommitted_text, _ask_git, _run_orca)
 
 if __name__ == "__main__":
     sys.exit(main())
