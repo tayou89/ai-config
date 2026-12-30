@@ -2582,7 +2582,9 @@ def fetch_if_stale(run: Runner, repository: str, now: float) -> None:
     git_directory = run(["git", "-C", repository, "rev-parse", "--absolute-git-dir"]).stdout.strip()
     fetch_head = Path(git_directory) / FETCH_HEAD_FILE
 
-    if not fetch_head.exists() or now - fetch_head.stat().st_mtime > FETCH_INTERVAL_SECONDS:
+    # Fresh only within the interval either way: a fetch made before the clock stepped back would otherwise hold off
+    # the next one for as long as the step.
+    if not fetch_head.exists() or abs(now - fetch_head.stat().st_mtime) > FETCH_INTERVAL_SECONDS:
         Deadline(run, CHECK_FETCH_SECONDS).run(["git", "-C", repository, "fetch", "--quiet"])
 
 

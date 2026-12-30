@@ -1380,18 +1380,20 @@ function isReadingOld(at: number | undefined, now: number): boolean {
 
 // A reload of the mod starts every open session again at once: a count or a
 // server read made a moment ago is not made again, and waits for its timer.
+// Each is due once the last one lies its period from now either way, so one
+// made before the clock stepped back does not hold off the next.
 function isCountDue(counted: History | null, now: number): boolean {
   const countedAt = counted ? Date.parse(counted.generatedAt) : NaN
 
-  return Number.isNaN(countedAt) || now - countedAt >= RECOUNT_EVERY_MS
+  return Number.isNaN(countedAt) || !isWithinAge(countedAt, now, RECOUNT_EVERY_MS)
 }
 
 function isCodexServerDue(state: Codex, now: number): boolean {
-  return now - (state.serverAt ?? 0) >= CODEX_SERVER_EVERY_MS
+  return !isWithinAge(state.serverAt ?? 0, now, CODEX_SERVER_EVERY_MS)
 }
 
 function isGeminiDue(state: Gemini, now: number): boolean {
-  return now - (state.readAt ?? 0) >= GEMINI_EVERY_MS
+  return !isWithinAge(state.readAt ?? 0, now, GEMINI_EVERY_MS)
 }
 
 // A failed reading keeps the last limits, which turn grey with their time.

@@ -82,13 +82,25 @@ class ConfigSyncHookTest(unittest.TestCase):
     def test_same_report_repeats_after_a_day(self):
         self._write_stand_in(DIFFERENCES_FOUND)
         self._run_hook()
-        record = self._claude_home / ".ai-config-install" / "last-notice.json"
-        previous = json.loads(record.read_text(encoding="utf-8"))
-        aged = {**previous, "shown_at": previous["shown_at"] - DAY_SECONDS - 1}
-
-        record.write_text(json.dumps(aged), encoding="utf-8")
+        self._shift_last_notice(-DAY_SECONDS - 1)
 
         self.assertTrue(self._run_hook())
+
+    def test_same_report_repeats_when_shown_a_day_ahead_of_the_clock(self) -> None:
+        """A notice shown over a day ahead of the clock repeats instead of staying muted."""
+        self._write_stand_in(DIFFERENCES_FOUND)
+        self._run_hook()
+        self._shift_last_notice(DAY_SECONDS + 60)
+
+        self.assertTrue(self._run_hook())
+
+    def test_same_report_stays_muted_when_shown_a_little_ahead_of_the_clock(self) -> None:
+        """A notice stamped minutes ahead, as before a small step back, still counts as shown within the day."""
+        self._write_stand_in(DIFFERENCES_FOUND)
+        self._run_hook()
+        self._shift_last_notice(600)
+
+        self.assertEqual(self._run_hook(), "")
 
     def test_unreadable_record_does_not_silence_the_notice(self):
         self._write_stand_in(DIFFERENCES_FOUND)
@@ -268,6 +280,13 @@ class ConfigSyncHookTest(unittest.TestCase):
         record = {"format": 1, "commit": commit, "claude_home": str(claude_home or self._claude_home)}
 
         (self._home / ".ai-config-install" / "installed.json").write_text(json.dumps(record), encoding="utf-8")
+
+    def _shift_last_notice(self, seconds: float) -> None:
+        """Move the time the last notice was shown by `seconds`, as a clock that ran on or stepped back would."""
+        record = self._claude_home / ".ai-config-install" / "last-notice.json"
+        previous = json.loads(record.read_text(encoding="utf-8"))
+
+        record.write_text(json.dumps({**previous, "shown_at": previous["shown_at"] + seconds}), encoding="utf-8")
 
     def _write_stand_in(self, code: int, report: str = REPORT) -> None:
         script = STAND_IN_SCRIPT.format(report=report, code=code)

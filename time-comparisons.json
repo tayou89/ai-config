@@ -63,27 +63,9 @@
     },
     {
       "file": "mods/usage-panel/hooks/register.tsx",
-      "function": "isCodexServerDue",
-      "count": 1,
-      "reason": "Found when this check came in (2026-12-30) and not yet judged; the follow-up row of 2026-12-30 on comparisons outside the clock-age row decides whether each is fixed or kept with its own reason."
-    },
-    {
-      "file": "mods/usage-panel/hooks/register.tsx",
       "function": "isCodexWorkOpen",
       "count": 2,
       "reason": "Found when this check came in (2026-12-30) and not yet judged; the follow-up row of 2026-12-30 on comparisons outside the clock-age row decides whether each is fixed or kept with its own reason."
-    },
-    {
-      "file": "mods/usage-panel/hooks/register.tsx",
-      "function": "isCountDue",
-      "count": 1,
-      "reason": "Found when this check came in (2026-12-30) and not yet judged; the follow-up row of 2026-12-30 on comparisons outside the clock-age row decides whether each is fixed or kept with its own reason."
-    },
-    {
-      "file": "mods/usage-panel/hooks/register.tsx",
-      "function": "isGeminiDue",
-      "count": 1,
-      "reason": "Age measured by the wall clock; one of the places the follow-up row on clock-based ages (batch task 감16, INDEX row of 2026-12-07) fixes, after which this entry goes."
     },
     {
       "file": "mods/usage-panel/hooks/register.tsx",
@@ -101,7 +83,7 @@
       "file": "mods/usage-panel/hooks/register.tsx",
       "function": "isWithinAge",
       "count": 1,
-      "reason": "Found when this check came in (2026-12-30) and not yet judged; the follow-up row of 2026-12-30 on comparisons outside the clock-age row decides whether each is fixed or kept with its own reason."
+      "reason": "Compares a time another session or this one wrote with this clock, either way, within an age: the one rule the panel uses so a time ahead of the clock, after it stepped back, does not hold a reading or a claim for longer than the age (batch tasks 감15 and 감16, 2026-12-30)."
     },
     {
       "file": "mods/usage-panel/hooks/register.tsx",
@@ -233,31 +215,31 @@
       "file": "scripts/bulletin-hook.py",
       "function": "_is_recent_entry",
       "count": 1,
-      "reason": "Age measured by the wall clock; one of the places the follow-up row on clock-based ages (batch task 감16, INDEX row of 2026-12-07) fixes, after which this entry goes."
+      "reason": "A bulletin line's calendar date, which a session writes as text, against today's date, to show the last seven days: only the calendar places such a date. A clock step of seconds moves the window only around midnight; a large forward jump hides recent lines early and a line dated ahead of today stays shown, and either way the line stays in the bulletin file (batch task 감16, 2026-12-30)."
     },
     {
       "file": "scripts/bulletin-hook.py",
       "function": "_remove_expired_records",
       "count": 1,
-      "reason": "Age measured by the wall clock; one of the places the follow-up row on clock-based ages (batch task 감16, INDEX row of 2026-12-07) fixes, after which this entry goes."
+      "reason": "Clears this hook's own records of which lines a session has seen once nothing touched them for 14 days. That age must outlive a restart, which a monotonic clock does not, and record_order.py numbers give an order but no age, so the file's modification time against the clock stays, as POSIX find -mtime measures age and as git gc expires unreachable objects after two weeks (gc.pruneExpire); unlike git gc, nothing here checks that a record is still in use. A record cleared early, by a large clock jump or a session idle that long, only shows a bulletin line once more (batch task 감16, 2026-12-30)."
     },
     {
       "file": "scripts/check-rule-size.py",
       "function": "_read_session_folder",
       "count": 1,
-      "reason": "Age measured by the wall clock; one of the places the follow-up row on clock-based ages (batch task 감16, INDEX row of 2026-12-07) fixes, after which this entry goes."
+      "reason": "Takes the Codex sessions whose log changed in the last 30 days as the active projects whose instruction chains the commit check measures. Only the clock gives a 30-day activity window across restarts. This repository is always measured; a large forward jump can leave out another active project and a backward one bring back an older one, so a project over the 85% failure limit can pass or stop a commit, as a project idle for 30 days drops out by design (batch task 감16, 2026-12-30)."
     },
     {
       "file": "scripts/check-rule-size.py",
       "function": "_read_transcript_folder",
       "count": 1,
-      "reason": "Age measured by the wall clock; one of the places the follow-up row on clock-based ages (batch task 감16, INDEX row of 2026-12-07) fixes, after which this entry goes."
+      "reason": "Takes the Claude sessions whose transcript changed in the last 30 days as the active projects whose instruction chains the commit check measures. Only the clock gives a 30-day activity window across restarts. This repository is always measured; a large forward jump can leave out another active project and a backward one bring back an older one, so a project over the 85% failure limit can pass or stop a commit, as a project idle for 30 days drops out by design (batch task 감16, 2026-12-30)."
     },
     {
       "file": "scripts/config-sync-hook.py",
       "function": "_is_new_report",
       "count": 1,
-      "reason": "Age measured by the wall clock; one of the places the follow-up row on clock-based ages (batch task 감16, INDEX row of 2026-12-07) fixes, after which this entry goes."
+      "reason": "Repeats the same config sync notice once a day; the time is this hook's own reading, kept across sessions and restarts, so only the clock measures it. Since 2026-12-30 (batch task 감16) the age counts either way: a notice shown before the clock stepped back more than a day shows again instead of staying muted until the clock catches up, as the usage panel's isWithinAge does."
     },
     {
       "file": "scripts/daily-decisions.py",
@@ -287,31 +269,31 @@
       "file": "scripts/handed_decisions.py",
       "function": "_is_due",
       "count": 1,
-      "reason": "Age measured by the wall clock; one of the places the follow-up row on clock-based ages (batch task 감16, INDEX row of 2026-12-07) fixes, after which this entry goes."
+      "reason": "A handed or received row's written calendar date, and its next check date, against today's date: these are dates a person or session wrote in the notes, which only the calendar places. A clock step of seconds changes the answer only around midnight, and an early or late reminder asks no less (batch task 감16, 2026-12-30)."
     },
     {
       "file": "scripts/handed_decisions.py",
       "function": "_is_overdue",
       "count": 1,
-      "reason": "Age measured by the wall clock; one of the places the follow-up row on clock-based ages (batch task 감16, INDEX row of 2026-12-07) fixes, after which this entry goes."
+      "reason": "Days between the calendar date a row was handed on and today; the row keeps no time of day, so only the calendar places it (batch task 감16, 2026-12-30)."
     },
     {
       "file": "scripts/handed_decisions.py",
       "function": "_place_month_day",
       "count": 2,
-      "reason": "Age measured by the wall clock; one of the places the follow-up row on clock-based ages (batch task 감16, INDEX row of 2026-12-07) fixes, after which this entry goes."
+      "reason": "Places a month and day a person wrote without a year in this year or the last, by today's date; only the calendar can (batch task 감16, 2026-12-30)."
     },
     {
       "file": "scripts/handed_decisions.py",
       "function": "_read_state_date",
       "count": 1,
-      "reason": "Age measured by the wall clock; one of the places the follow-up row on clock-based ages (batch task 감16, INDEX row of 2026-12-07) fixes, after which this entry goes."
+      "reason": "Refuses a written year-month-day later than today as a typing slip, by today's date; only the calendar can (batch task 감16, 2026-12-30)."
     },
     {
       "file": "scripts/handed_decisions.py",
       "function": "_remove_if_expired",
       "count": 1,
-      "reason": "Age measured by the wall clock; one of the places the follow-up row on clock-based ages (batch task 감16, INDEX row of 2026-12-07) fixes, after which this entry goes."
+      "reason": "Clears this module's once-a-day notice records no turn touched for 14 days. That age must outlive a restart, which a monotonic clock does not, and record_order.py numbers give an order but no age, so the file's modification time against the clock stays, as POSIX find -mtime measures age and as git gc expires unreachable objects after two weeks (gc.pruneExpire); unlike git gc, nothing here checks that a record is still in use. A record cleared early, by a large clock jump or a session idle that long, only shows the notice once more (batch task 감16, 2026-12-30)."
     },
     {
       "file": "scripts/hook_replay.py",
@@ -335,7 +317,7 @@
       "file": "scripts/install.py",
       "function": "fetch_if_stale",
       "count": 1,
-      "reason": "Age measured by the wall clock; one of the places the follow-up row on clock-based ages (batch task 감16, INDEX row of 2026-12-07) fixes, after which this entry goes."
+      "reason": "Fetches at most once an hour by the time Git last wrote FETCH_HEAD, across separate install runs and restarts, so only the clock measures it. Since 2026-12-30 (batch task 감16) the age counts either way: a fetch made before the clock stepped back more than an hour no longer holds off the next one until the clock catches up, as the usage panel's isWithinAge does."
     },
     {
       "file": "scripts/install.py",
@@ -401,7 +383,7 @@
       "file": "scripts/question_log.py",
       "function": "_remove_entries_before",
       "count": 1,
-      "reason": "Age measured by the wall clock; one of the places the follow-up row on clock-based ages (batch task 감16, INDEX row of 2026-12-07) fixes, after which this entry goes."
+      "reason": "Keeps 90 days of question observations by calendar: a monthly file whose month ended before the cutoff goes, and older lines of the month the cutoff falls in. The retention period itself is calendar, which only the clock places. A large forward jump drops observations early, as any calendar retention does; they are unconfirmed leads, and the decisions file the past-answers check relies on is kept whole (batch task 감16, 2026-12-30)."
     },
     {
       "file": "scripts/scheduled-jobs.py",
@@ -509,7 +491,7 @@
       "file": "scripts/skill-gate-hook.py",
       "function": "_remove_expired_records",
       "count": 1,
-      "reason": "Age measured by the wall clock; one of the places the follow-up row on clock-based ages (batch task 감16, INDEX row of 2026-12-07) fixes, after which this entry goes."
+      "reason": "Clears session records of loaded skills no event touched for 14 days. That age must outlive a restart, which a monotonic clock does not, and record_order.py numbers give an order but no age, so the file's modification time against the clock stays, as POSIX find -mtime measures age and as git gc expires unreachable objects after two weeks (gc.pruneExpire); unlike git gc, nothing here checks that a record is still in use. A record cleared early makes the gate ask for a skill again before a write, but it also drops the record that a design session loaded ux-design, so that session's choice questions skip the shown-options check; this holds for a session idle 14 days as well as for a large clock jump, and its own follow-up row of 2026-12-30 (batch task 감16) fixes it."
     },
     {
       "file": "scripts/tab-revive.py",
