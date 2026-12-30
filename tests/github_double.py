@@ -6,7 +6,7 @@ GITHUB_DOUBLE_STATE at a folder holding state.json:
 
     {"remote": "<bare repository>",
      "pulls": {"1": {"head": "task-a", "base": "main", "state": "OPEN", "isDraft": false,
-                     "mergeable": "MERGEABLE", "mergeCommit": null, "mergedHead": null}},
+                     "mergeable": "MERGEABLE", "mergeCommit": null, "mergedHead": null, "body": ""}},
      "checks": {"<head commit>": [<GitHub Actions jobs>]},
      "checkSequences": {"<head commit>": [[<jobs>], [<jobs>], ...]},
      "mergeableSequences": {"1": ["UNKNOWN", "MERGEABLE"]},
@@ -750,6 +750,7 @@ def describe_pull_request(state: dict[str, Any], number: str) -> dict[str, Any]:
         "headRefName": pull["head"],
         "headRefOid": head,
         "mergeCommit": merge_commit,
+        "body": pull.get("body", ""),
     }
 
 

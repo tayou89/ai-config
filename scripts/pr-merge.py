@@ -44,12 +44,21 @@ stopped; the script then warns that the merge landed on a base it did not
 check. The checks run the pull request's own workflow and scripts, so a
 pull request that changes them gets a warning to review that change.
 
+Before merging it refuses a head that turns lines an earlier commit changed
+back to their text before that commit, unless the pull request's body names
+that commit or its pull request (reverted_lines.py; 2026-12-22, a ttogallae
+pull request copied a whole file from an older branch and brought back three
+lines other merges had changed); a waiting run checks this before it waits.
+
 After the merge it waits until the fetched base branch contains the merge
 commit and fast-forwards the original checkout when that checkout is clean
-and on the base branch, and it fast-forwards the task branch to the merged
-head, fetched from the pull request's own ref since GitHub may have deleted
-the branch, so the sweep and worktree-cleanup.py find it merged. It says
-whether GitHub keeps merged head branches, then runs branch_sweep.py, which
+and on the base branch. It leaves the task branch where it is: the sweep and
+worktree-cleanup.py find a merged branch by the merged pull request's head and
+commit list (2026-12-14), so a branch behind the head update-branch made needs
+no fast-forward. It says whether GitHub keeps merged head branches and, when
+the setting is off or unreadable, hands that on as a follow-up in the
+repository's notes index, which the daily reminder reads (master's decision,
+2026-12-30), then runs branch_sweep.py, which
 deletes this computer's merged and idle empty branches that no session uses
 and never fails the merge. Run again after an interruption: a pull request
 already merged is only finished, never merged twice. It does not remove the
@@ -101,8 +110,10 @@ Exit codes:
 from __future__ import annotations
 
 import argparse
+import datetime
 import json
 import os
+import re
 import sys
 import time
 from collections.abc import Sequence
@@ -112,6 +123,7 @@ from enum import Enum
 from pathlib import Path
 from typing import Any
 
+from handed_decisions import FollowUpRow, FollowUpWrite, add_follow_up_row
 from integration_commands import (
     BRANCH_REF_PREFIX,
     EXIT_COMMAND_FAILED,
@@ -136,6 +148,8 @@ from integration_commands import (
     run_required,
 )
 from integration_lock import DEFAULT_WAIT_SECONDS, LockTimeoutError, hold_integration_lock
+from project_rules import list_not_main_role_titles, list_role_titles
+from reverted_lines import RevertedChange, find_reverted_changes
 from workflow_policy import (
     NO_ORIGINAL_CHECKOUT_MESSAGE,
     POLICY_FILE,
@@ -149,7 +163,7 @@ from workflow_policy import (
 from workflow_rerun import judge_rerun
 
 PULL_REQUEST_FIELDS = (
-    "number,url,state,isDraft,mergeable,mergeStateStatus,baseRefName,headRefName,headRefOid,mergeCommit"
+    "number,url,state,isDraft,mergeable,mergeStateStatus,baseRefName,headRefName,headRefOid,mergeCommit,body"
 )
 OPEN_STATE = "OPEN"
 MERGED_STATE = "MERGED"
@@ -173,6 +187,25 @@ UPDATE_BRANCH_PATH = "repos/{{owner}}/{{repo}}/pulls/{number}/update-branch"
 REPOSITORY_PATH = "repos/{owner}/{repo}"
 AUTO_DELETE_FIELD = ".delete_branch_on_merge"
 AUTO_DELETE_ON = "true"
+AUTO_DELETE_MARKER = "GitHub 합친 가지 자동 삭제 확인: {repository}"
+AUTO_DELETE_OFF_WORDS = "꺼져 있어 합친 가지가 GitHub에 남습니다"
+AUTO_DELETE_HIDDEN_WORDS = "이 컴퓨터의 열쇠로는 읽을 수 없습니다(관리자만 봄)"
+AUTO_DELETE_UNREAD_WORDS = "합친 뒤 읽지 못했습니다"
+AUTO_DELETE_STEP = (
+    "{marker}: {reason}. 저장소 설정에서 켜고(gh api -X PATCH repos/{repository} -F delete_branch_on_merge=true, "
+    "셸 감시가 물음) 남은 합친 가지는 미리 보기와 되살림 목록을 만든 뒤 확인 창으로 정리"
+)
+AUTO_DELETE_REQUEST = "pr-merge.py가 {url} 합친 뒤 남김"
+AUTO_DELETE_APPROVAL = "마스터 결정 2026-12-30(#144 닫음의 대신 장치); 켜기와 가지 지우기는 확인 창"
+DEFAULT_OWNER = "이 저장소 마스터"
+PULL_REQUEST_URL = re.compile(r"github\.com/(?P<repository>[^/]+/[^/]+)/pull/")
+AUTO_DELETE_RECORD_LINES = {
+    FollowUpWrite.ADDED: "Handed this on as a follow-up in the repository's notes index, which the daily reminder reads.",
+    FollowUpWrite.ALREADY_OPEN: "The repository's notes index already holds an open follow-up for this.",
+    FollowUpWrite.NO_INDEX: "No notes index names this repository, so only this line records it.",
+    FollowUpWrite.NO_TABLE: "The repository's notes index has no follow-up table to hand this on in, so only this line records it.",
+    FollowUpWrite.BUSY: "The repository's notes index kept changing while this wrote to it, so only this line records it.",
+}
 SWEEP_SCRIPT = Path(__file__).resolve().with_name("branch_sweep.py")
 SWEEP_LOCK_WAIT_SECONDS = 60.0
 DEFAULT_WAIT_MINUTES = 120.0
@@ -189,6 +222,7 @@ KEY_REFUSED = "HTTP 403"
 ACTIONS_ACCESS_HINT = "; a fine-grained GitHub key needs read access to Actions for this"
 ANNOTATIONS_ACCESS_HINT = "; a fine-grained GitHub key cannot read GitHub's note on why it was cancelled, so this computer leaves the check to the session"
 SHORT_COMMIT_LENGTH = 12
+SHOWN_LINE_COUNT = 5
 RUN_PATH = "repos/{{owner}}/{{repo}}/actions/runs/{run}"
 ANNOTATIONS_PATH = "repos/{{owner}}/{{repo}}/check-runs/{job}/annotations?per_page=100"
 RERUN_PATH = "repos/{{owner}}/{{repo}}/actions/jobs/{job}/rerun"
@@ -258,6 +292,7 @@ class PullRequest:
     checks: tuple[dict[str, Any], ...]
     runs: tuple[dict[str, Any], ...]
     merge_commit: str | None
+    body: str
 
 
 @dataclass(frozen=True)
@@ -328,9 +363,11 @@ def main(arguments: Sequence[str]) -> int:
 
     try:
         root = read_worktree_root()
-        number = view_pull_request(options.selector).number
+        first_read = view_pull_request(options.selector)
+        number = first_read.number
 
         if options.wait:
+            check_no_reverted_lines(root, first_read)
             wait_for_checks(root, number, limit)
         lock_wait_seconds = read_lock_wait_seconds(options, limit)
 
@@ -340,9 +377,8 @@ def main(arguments: Sequence[str]) -> int:
             result = merge_when_ready(root, ready)
 
             update_original_checkout(root, result.pull_request.base, result.merge_commit)
-            update_task_branch(root, result.pull_request)
         print(f"Merged {result.pull_request.url} into {result.pull_request.base} as {shorten_commit(result.merge_commit)}.")
-        report_head_branch(result.pull_request)
+        report_head_branch(root, result.pull_request)
         run_branch_sweep(root)
         print("Remove the worktree with worktree-cleanup.py once nothing in it is still needed.")
         return EXIT_DONE
@@ -440,6 +476,7 @@ def parse_pull_request(data: Any) -> PullRequest:
             checks=(),
             runs=(),
             merge_commit=merge_commit.get("oid"),
+            body=str(data.get("body") or ""),
         )
     except (AttributeError, KeyError, TypeError, ValueError) as error:
         raise CommandError(f"`gh pr view` answered without the fields this script reads: {error}") from error
@@ -607,7 +644,7 @@ def merge_when_ready(root: Path, pull_request: PullRequest) -> MergeResult:
     else:
         policy = read_base_policy(root, pull_request.base)
         base_tip = read_remote_branch_tip(pull_request.base)
-        problems = list_merge_problems(pull_request, policy, base_tip)
+        problems = [*list_merge_problems(pull_request, policy, base_tip), *list_revert_problems(root, pull_request)]
 
         if problems:
             raise NotReadyError(problems)
@@ -627,6 +664,59 @@ def merge_when_ready(root: Path, pull_request: PullRequest) -> MergeResult:
             merge_commit = confirm_merge(root, view_pull_request(str(pull_request.number)))
             warn_if_base_moved(root, merge_commit, base_tip)
             return MergeResult(pull_request, merge_commit)
+
+
+def check_no_reverted_lines(root: Path, pull_request: PullRequest) -> None:
+    """Stop a waiting run before its long wait, since the merge step would refuse the same head after it; a base
+    without the guarded workflow stops it first, as the wait itself would (exit 3)."""
+    if pull_request.state == OPEN_STATE:
+        read_base_policy(root, pull_request.base)
+    problems = list_revert_problems(root, pull_request)
+
+    if problems:
+        raise NotReadyError(problems)
+
+
+def list_revert_problems(root: Path, pull_request: PullRequest) -> list[str]:
+    """One line per earlier commit whose change this head turns back without its body naming that commit."""
+    if pull_request.state == OPEN_STATE:
+        git(root, "fetch", "--quiet", REMOTE, pull_request.base, PULL_HEAD_REF.format(number=pull_request.number))
+        return list_fetched_revert_problems(root, pull_request)
+    else:
+        return []
+
+
+def list_fetched_revert_problems(root: Path, pull_request: PullRequest) -> list[str]:
+    """A head pushed again between the read and the fetch is not here yet; the next run reads the new one."""
+    if is_commit_present(root, pull_request.head_commit):
+        base = REMOTE_REF_PREFIX + pull_request.base
+        changes = find_reverted_changes(root, base, pull_request.head_commit, pull_request.body)
+
+        return [describe_reverted_change(pull_request.number, change) for change in changes]
+    else:
+        return [f"its head moved after {shorten_commit(pull_request.head_commit)} was read; run this again"]
+
+
+def is_commit_present(root: Path, commit: str) -> bool:
+    return run_command(["git", "-C", str(root), "cat-file", "-e", f"{commit}^{{commit}}"]).returncode == 0
+
+
+def describe_reverted_change(number: int, change: RevertedChange) -> str:
+    """Where and what, so a reader tells a real revert from a coincidence, and both ways on, so the session acts on it.
+    --body-file replaces the whole body, so the way to add a line keeps the rest."""
+    short = shorten_commit(change.commit)
+    names = f"{short} or #{change.pull_request}" if change.pull_request else short
+    shown = ", ".join(str(line) for line in change.head_lines[:SHOWN_LINE_COUNT])
+    more = f" and {len(change.head_lines) - SHOWN_LINE_COUNT} more" if len(change.head_lines) > SHOWN_LINE_COUNT else ""
+    lines = f"line {shown}" if len(change.head_lines) == 1 else f"lines {shown}{more}"
+
+    return (
+        f"it turns {lines} of {change.path} back to the text before {short} ({change.subject}), such as "
+        f"{change.sample.strip()!r}; if that is meant, add a line saying it reverts {names} to the pull request's body "
+        f"(save it with gh pr view {number} --json body --jq .body, add the line, and set it back with "
+        f"gh pr edit {number} --body-file <file>) and run this again; otherwise carry the work onto the current base as "
+        "a change (git cherry-pick, or a saved diff with git apply -3), not by copying the file"
+    )
 
 
 def list_merge_problems(pull_request: PullRequest, policy: WorkflowPolicy, base_tip: str) -> list[str]:
@@ -1287,8 +1377,7 @@ def update_head_on_github(pull_request: PullRequest) -> None:
 def wait_for_new_head(root: Path, pull_request: PullRequest, limit: WaitLimit) -> PullRequest:
     """GitHub answers update-branch before the merge commit exists; wait until the head shows it, then fetch it.
 
-    The merge commit exists only on GitHub, and the gate-change warning and the
-    task branch's fast-forward read it from this clone.
+    The merge commit exists only on GitHub, and the gate-change warning reads it from this clone.
     """
     current = view_pull_request(str(pull_request.number))
 
@@ -1321,33 +1410,85 @@ def read_remote_branch_tip(branch: str) -> str:
     return run_required(["gh", "api", f"repos/{{owner}}/{{repo}}/git/ref/heads/{branch}", "--jq", ".object.sha"])
 
 
-def report_head_branch(pull_request: PullRequest) -> None:
-    """Say whether GitHub keeps the merged head branch, since only a sweep the user asks for deletes it there.
+def report_head_branch(root: Path, pull_request: PullRequest) -> None:
+    """Say whether GitHub keeps the merged head branch, and hand it on as a follow-up when it does.
 
     GitHub's documentation does not say whether its automatic deletion runs for
     merges through the API (read 2026-11-30), and it deletes after the merge, so
     this line shows what happened; only the repository's admins read the setting.
+    The setting is off by default in each new repository, and no step turned it on
+    when startup switched to pull requests, so merged branches piled up there
+    (master's decision, 2026-12-30). This script does not turn it on, since the
+    shell guard asks before that command; it leaves the follow-up the daily reminder
+    reads in the repository's notes index.
     """
     branch = pull_request.head_branch
 
     try:
         setting = run_required(["gh", "api", REPOSITORY_PATH, "--jq", AUTO_DELETE_FIELD])
-
-        if setting == AUTO_DELETE_ON:
-            report_automatic_deletion(branch)
-        elif setting:
-            print(f"GitHub keeps {branch}: its automatic deletion of merged branches is off.")
-        else:
-            print(f"GitHub keeps {branch} unless its automatic deletion is on, which only the repository's admins see.")
     except CommandError as error:
-        print(f"Could not read whether GitHub keeps {pull_request.head_branch} ({error}); the merge is done.")
+        print(f"Could not read whether GitHub keeps {branch} ({error}); the merge is done.")
+        record_kept_branches(root, pull_request, AUTO_DELETE_UNREAD_WORDS)
+    else:
+        report_setting(root, pull_request, setting)
+
+
+def report_setting(root: Path, pull_request: PullRequest, setting: str) -> None:
+    branch = pull_request.head_branch
+
+    if setting == AUTO_DELETE_ON:
+        report_automatic_deletion(branch)
+    elif setting:
+        print(f"GitHub keeps {branch}: its automatic deletion of merged branches is off.")
+        record_kept_branches(root, pull_request, AUTO_DELETE_OFF_WORDS)
+    else:
+        print(f"GitHub keeps {branch} unless its automatic deletion is on, which only the repository's admins see.")
+        record_kept_branches(root, pull_request, AUTO_DELETE_HIDDEN_WORDS)
+
+
+def record_kept_branches(root: Path, pull_request: PullRequest, reason: str) -> None:
+    """Auxiliary to the merge, so any failure here only says so and never changes the merge's result or skips the
+    branch sweep after it."""
+    try:
+        checkout = read_original_checkout(root) or root
+        repository = read_repository_name(pull_request.url)
+        marker = AUTO_DELETE_MARKER.format(repository=repository)
+        row = FollowUpRow(
+            marker=marker,
+            step=AUTO_DELETE_STEP.format(marker=marker, reason=reason, repository=repository),
+            request=AUTO_DELETE_REQUEST.format(url=pull_request.url),
+            approval=AUTO_DELETE_APPROVAL,
+            owner=read_master_title(checkout),
+        )
+
+        print(AUTO_DELETE_RECORD_LINES[add_follow_up_row(checkout, row, datetime.date.today())])
+    except Exception as error:
+        print(f"Could not hand this on in the notes index ({error}); the merge is done.")
+
+
+def read_repository_name(url: str) -> str:
+    match = PULL_REQUEST_URL.search(url)
+
+    return match.group("repository") if match else url
+
+
+def read_master_title(root: Path) -> str:
+    """The project's one main role title, which the project master holds; with several or none, the master is named
+    by role."""
+    titles = sorted(list_role_titles(root) - list_not_main_role_titles(root))
+
+    return titles[0] if len(titles) == 1 else DEFAULT_OWNER
 
 
 def report_automatic_deletion(branch: str) -> None:
-    if is_remote_branch_present(branch):
-        print(f"GitHub still had {branch} right after the merge; its automatic deletion may come a moment later.")
-    else:
-        print(f"GitHub deleted {branch} after the merge.")
+    """The setting is on, so a failed look at the branch says so and hands nothing on."""
+    try:
+        if is_remote_branch_present(branch):
+            print(f"GitHub still had {branch} right after the merge; its automatic deletion may come a moment later.")
+        else:
+            print(f"GitHub deleted {branch} after the merge.")
+    except CommandError as error:
+        print(f"GitHub deletes merged branches here, but whether it deleted {branch} could not be read ({error}).")
 
 
 def run_branch_sweep(root: Path) -> None:
@@ -1444,22 +1585,6 @@ def update_original_checkout(root: Path, base: str, merge_commit: str) -> None:
             print(f"Fast-forwarded {original} to {shorten_commit(merge_commit)}.")
     except CommandError as error:
         print(f"Could not update the original checkout ({error}); the merge itself is done.")
-
-
-def update_task_branch(root: Path, pull_request: PullRequest) -> None:
-    """Fast-forward the task branch to the head that was merged, which update-branch may have moved past it.
-
-    worktree-cleanup.py finds a squash-merged branch by its last commit, so a
-    branch left behind GitHub's merge commit would look unmerged.
-    """
-    try:
-        if read_current_branch(root) == pull_request.head_branch and not has_tracked_changes(root):
-            git(root, "fetch", "--quiet", REMOTE, PULL_HEAD_REF.format(number=pull_request.number))
-            git(root, "merge", "--ff-only", "--no-overwrite-ignore", "--quiet", pull_request.head_commit)
-        else:
-            print(f"Left {root} as it is: it is not a clean checkout of {pull_request.head_branch}.")
-    except CommandError as error:
-        print(f"Could not fast-forward {pull_request.head_branch} to the merged head ({error}); the merge is done.")
 
 
 def check_refusal(problems: Sequence[str]) -> None:
