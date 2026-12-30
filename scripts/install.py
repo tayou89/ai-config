@@ -315,6 +315,7 @@ RUNTIME_SCRIPTS = (
     "pr-merge.py",
     "branch_sweep.py",
     "local-integrate.py",
+    "worktree_links.py",
     "worktree-cleanup.py",
     "worktree-guard-hook.py",
     "notes-place-hook.py",
