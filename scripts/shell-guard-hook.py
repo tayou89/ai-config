@@ -152,6 +152,7 @@ from orca_calls import (
     is_claude_agent_id,
     starts_claude_conversation,
 )
+from own_lines import limit_judgment_time
 from plain_files import is_single_plain_file
 from secret_files import get_credential_reason, read_file_head
 from session_lineage import (
@@ -292,6 +293,9 @@ PERMISSION_MODE_KEY = "permission_mode"
 BYPASS_MODE = "bypassPermissions"
 MAX_SHOWN_INCLUDE_LINES = 8
 MAX_SHOWN_LINE_LENGTH = 160
+# Telling lines apart for all files of all commit calls in one command, so the hook answers within its 30-second limit
+# with time left for starting, reading the record, and listing each file's every change once the limit has passed.
+INCLUDE_JUDGMENT_SECONDS = 15.0
 PRACTICE_SETTING_NAMES = frozenset(
     {
         "core.repositoryformatversion",
@@ -1976,14 +1980,17 @@ def find_unrecorded_include_reasons(
     session_id: str | None,
     offers: list[IncludeOffer],
 ) -> list[str]:
+    """The dialogs' reasons; telling lines apart takes at most INCLUDE_JUDGMENT_SECONDS for all files of all calls
+    together, after which a file's every change is listed, so the guard answers within its hook's 30-second limit."""
     reasons: list[str] = []
 
-    for call in calls:
-        arguments = read_commit_wrapper_arguments(call.argv)
-        included = arguments.included_paths if arguments is not None and not is_task_worktree_call(call) else ()
+    with limit_judgment_time(INCLUDE_JUDGMENT_SECONDS):
+        for call in calls:
+            arguments = read_commit_wrapper_arguments(call.argv)
+            included = arguments.included_paths if arguments is not None and not is_task_worktree_call(call) else ()
 
-        if arguments is not None and included:
-            reasons.extend(find_include_reasons(call, arguments, session_id, offers))
+            if arguments is not None and included:
+                reasons.extend(find_include_reasons(call, arguments, session_id, offers))
     return reasons
 
 
