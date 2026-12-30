@@ -100,8 +100,13 @@ from own_lines import (
     CommitPoint,
     ContestedLine,
     FileHistory,
+    ForeignLine,
+    OwnCommitContent,
+    OwnLinesCostError,
     RecordedWrite,
     build_own_content,
+    lift_judgment_limit,
+    limit_judgment_time,
     list_foreign_lines,
     make_base_content,
 )
@@ -201,6 +206,11 @@ _EDITING_TOOLS = frozenset({"Edit", "Write", "NotebookEdit"})
 _KIND_FIELD = "kind"
 _UNKNOWN_KIND = "unknown"
 _MAX_TRACKED_BYTES = 1024 * 1024
+# Telling one file's lines apart and listing them, for the shell guard's dialog (which sets one limit for all its files)
+# and the record's own description: a pathological diff ran 22 seconds near 1 MiB for one reading (follow-up of
+# 2026-12-23), past the guard hook's 30 seconds, while the slowest of 17,356 judgments of this Mac's records took 8.6
+# seconds with six replays running at once (2026-12-30).
+_JUDGMENT_SECONDS = 10.0
 _GIT_TIMEOUT_SECONDS = 10
 _GIT_TRUE = "true"
 _UNKNOWN_REVISION_EXIT_CODE = 1
@@ -1287,15 +1297,44 @@ def list_unproven_lines(session_id: str, root: str, path: str, working_text: str
     They come as `+ text` and `- text`, and are what --include-unrecorded
     commits beyond the session's own lines; every change counts when the
     session recorded no write to the file. `working_text` is the content the
-    shell guard's dialog shows, empty for a file that is gone. Raises
-    SessionWritesError when the record cannot be read back.
+    shell guard's dialog shows, empty for a file that is gone. Every change
+    also counts for a content over 1 MiB, whose lines are not told apart,
+    and when telling them apart runs past its time limit (own_lines'
+    limit_judgment_time, which a caller may tighten for several files).
+    Raises SessionWritesError when the record cannot be read back.
     """
     base = _read_blob(root, _read_committed_blob(root, _HEAD_REVISION, path))
     history = load_file_history(session_id, root, path, working_text)
-    own = build_own_content(base, history) if history is not None else make_base_content(base)
-    foreign = list_foreign_lines(base, working_text, own)
+    judged = _judge_own_lines(base, history, working_text) if history is not None else None
 
+    if judged is not None:
+        _, foreign = judged
+    else:
+        with lift_judgment_limit():
+            foreign = list_foreign_lines(base, working_text, make_base_content(base))
     return [f"{line.kind.value} {line.text}" for line in foreign]
+
+
+def _is_line_sized(*texts: str) -> bool:
+    """Whether every content is small enough to tell apart line by line, as the commit wrapper does (is_line_tracked):
+    a larger one, which an Edit or Write may have stored, has every change listed instead, since telling its lines
+    apart can outlast the shell guard's time limit (follow-up of 2026-12-23)."""
+    return all(len(encode_content(text)) <= _MAX_TRACKED_BYTES for text in texts)
+
+
+def _judge_own_lines(base: str, history: FileHistory, staged: str) -> tuple[OwnCommitContent, list[ForeignLine]] | None:
+    """The own content and the changes of staged beyond it, or None when a content is over 1 MiB or telling them
+    apart ran past its time limit, so none of them is known to be the session's."""
+    try:
+        if _is_line_sized(base, staged):
+            with limit_judgment_time(_JUDGMENT_SECONDS):
+                own = build_own_content(base, history)
+
+                return own, list_foreign_lines(base, staged, own)
+        else:
+            return None
+    except OwnLinesCostError:
+        return None
 
 
 def find_repository_paths(cwd: str, paths: Sequence[str]) -> tuple[str, list[str]] | None:
@@ -1575,12 +1614,14 @@ def _describe_file(session_id: str, absolute_path: str) -> str:
     path = os.path.relpath(absolute_path, root) if root else absolute_path
     history = load_file_history(session_id, root, path) if root else None
     base = _read_blob(root, _read_committed_blob(root, _HEAD_REVISION, path)) if root else ""
+    judged = _judge_own_lines(base, history, history.working_tree) if history is not None else None
 
     if history is None:
         return f"{path}: no writes recorded for this session that tell its lines apart; committing it needs --include-unrecorded {path}, unless it is too large to separate line by line and only this session's writes changed it"
+    elif judged is None:
+        return f"{path}: telling this session's lines apart is too costly (the file is over 1 MiB, or it took too long), so none of its changes are known to be yours; committing it needs --include-unrecorded {path}, unless only this session's writes changed it"
     else:
-        own = build_own_content(base, history)
-        foreign = list_foreign_lines(base, history.working_tree, own)
+        own, foreign = judged
         shown = "".join(f"\n  {line.kind.value} {line.line_number}: {line.text}" for line in foreign)
         tangled = "".join(f"\n  ! {line.rstrip()}" for line in own.entangled)
         summary = f"{path}: {len(foreign)} changed lines are not this session's and would be left out{shown}"

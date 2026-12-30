@@ -36,6 +36,7 @@ pr_merge = load_script("pr-merge")
 local_integrate = load_script("local-integrate")
 path_listing = importlib.import_module("path_listing")
 session_writes = importlib.import_module("session_writes")
+own_lines = importlib.import_module("own_lines")
 session_lineage = importlib.import_module("session_lineage")
 
 WORKTREE_GUARD = SCRIPTS_DIRECTORY / "worktree-guard-hook.py"
@@ -52,6 +53,7 @@ GONE = "gone-from-the-working-tree.md"
 HEAD_OBJECT = "0" * 40
 SUBMODULE_COMMIT = "1" * 40
 REGULAR_FILE_MODE = "100644"
+STARTED_SECONDS = 100.0
 BROKEN_POLICIES = ["{", '{"mode": "pull-requests", "base": "main", "requiredChecks": ["checks"]}']
 FOLDER_GUARD_REFUSAL = "The folder guard could not finish judging this call"
 READ_ONLY_REFUSAL = "so it stays read-only"
@@ -588,6 +590,56 @@ class CommitWrapperFailureTest(unittest.TestCase):
             )
         self.assertEqual(code, claude_commit.EXIT_FOREIGN_LINES)
         self.assertIn(f"no dialog of the shell guard showed the lines of {NOTES}", errors)
+
+    def test_the_include_dialogs_set_one_time_limit_for_all_their_calls(self) -> None:
+        """Each file's judgment takes its own limit inside the guard's one limit for every commit call of a command,
+        so several slow files or chained calls together still list within the hook's 30 seconds (reviews of the plan,
+        2026-12-30)."""
+        deadlines: list[float | None] = []
+
+        def find_reasons(call: object, arguments: object, session_id: str, offers: object) -> list[str]:
+            deadlines.append(own_lines._DEADLINE.get())
+            return []
+
+        arguments = mock.Mock(included_paths=(NOTES,))
+
+        with (
+            mock.patch.object(shell_guard, "read_commit_wrapper_arguments", return_value=arguments),
+            mock.patch.object(shell_guard, "is_task_worktree_call", return_value=False),
+            mock.patch.object(shell_guard, "find_include_reasons", side_effect=find_reasons),
+            mock.patch.object(own_lines.time, "monotonic", return_value=STARTED_SECONDS),
+        ):
+            shell_guard.find_unrecorded_include_reasons([mock.Mock(), mock.Mock()], SESSION_ID, [])
+
+        self.assertEqual(deadlines, [STARTED_SECONDS + shell_guard.INCLUDE_JUDGMENT_SECONDS] * 2)
+        self.assertIsNone(own_lines._DEADLINE.get())
+
+    def test_lines_that_take_too_long_to_tell_apart_are_asked_about(self) -> None:
+        """Past its time limit the judgment knows none of the lines as the session's, so both kinds of commit stop
+        at the question, and the shell guard's dialog lists every change, also when the limit is the one the guard
+        sets for all files of a dialog (follow-up of 2026-12-23)."""
+        too_long = own_lines.OwnLinesCostError("telling the lines apart took over 10 seconds")
+        history = own_lines.FileHistory("", (own_lines.RecordedWrite("", "mine\n", False),), "mine\ntheirs\n")
+
+        with (
+            mock.patch.object(claude_commit, "read_base_text", return_value=""),
+            mock.patch.object(claude_commit, "read_own_content", side_effect=too_long),
+            mock.patch.object(claude_commit, "read_staged_content", return_value=b"mine\n"),
+            mock.patch.object(claude_commit, "is_line_tracked", return_value=True),
+        ):
+            reading = claude_commit.read_own_lines(SESSION_ID, "/tmp", NOTES, None)
+            staged = claude_commit.describe_staged_problem(SESSION_ID, "/tmp", NOTES, None)
+        with (
+            mock.patch.object(session_writes, "_read_committed_blob", return_value=None),
+            mock.patch.object(session_writes, "load_file_history", return_value=history),
+            own_lines.limit_judgment_time(-1.0),
+        ):
+            listed = session_writes.list_unproven_lines(SESSION_ID, "/tmp", NOTES, history.working_tree)
+
+        self.assertIsNone(reading.content)
+        self.assertIn("took over 10 seconds", reading.problem or "")
+        self.assertIn("took over 10 seconds", staged or "")
+        self.assertEqual(listed, ["+ mine", "+ theirs"])
 
     def test_staged_content_that_cannot_be_read_stops_the_credential_check(self) -> None:
         listing = subprocess.CompletedProcess([], 0, stdout="server.pem\0", stderr="")

@@ -26,12 +26,16 @@ fails on import instead of reading the new records with the old meaning.
 from __future__ import annotations
 
 import bisect
+import contextlib
+import contextvars
 import difflib
 import itertools
+import time
 from collections import Counter, defaultdict
 from collections.abc import Callable, Iterable, Iterator
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from enum import Enum
+from typing import TypeVar
 
 _EQUAL_TAG = "equal"
 _REPLACE_TAG = "replace"
@@ -39,6 +43,11 @@ _DELETE_TAG = "delete"
 _INSERT_TAG = "insert"
 _DELETE_TAGS = frozenset({_DELETE_TAG, _REPLACE_TAG})
 _INSERT_TAGS = frozenset({_INSERT_TAG, _REPLACE_TAG})
+_SPLITLINES_LINE_ENDS = "\n\r\x0b\x0c\x1c\x1d\x1e\x85\u2028\u2029"
+_MIRRORED_LINE_MARK = "\0"
+_MIRRORED_CODE_SEPARATOR = "."
+_DEADLINE: contextvars.ContextVar[float | None] = contextvars.ContextVar("own_lines_deadline", default=None)
+_Counted = TypeVar("_Counted")
 # Bazaar's patiencediff stops splitting at the same depth; it keeps the counting of lines linear in the stretch
 # even when each split leaves one more line unique.
 _MAX_ANCHOR_DEPTH = 10
@@ -132,6 +141,10 @@ class ForeignLine:
     text: str
 
 
+class OwnLinesCostError(Exception):
+    """Telling the session's lines apart ran past its time limit, so none of them is known to be its own."""
+
+
 @dataclass
 class _LineRecord:
     text: str
@@ -163,7 +176,195 @@ class _KeptRun:
 
 
 def build_own_content(base: str, history: FileHistory) -> OwnCommitContent:
-    """Return base plus this session's changes that are still in the working tree.
+    """Return base plus this session's changes that are still in the working tree, read both ways.
+
+    The record holds only texts, so where lines share a text the diffs
+    choose which copy a write kept or which one another session removed,
+    and either choice is a reading of the same record. The history is read
+    once as it is and once with every text's lines in reverse order, where
+    SequenceMatcher's ties fall the other way; what the first reading would
+    commit that the second would not is a change the record cannot settle,
+    so it comes back in `entangled` and `unsure`, the caller asks, and the
+    commit dialog lists it (follow-up of 2026-12-23: 61 own-lines commits in
+    20,000 random histories took another session's line and 121 its removal;
+    this reading leaves 20 and 60). Raises OwnLinesCostError when the two
+    readings run past the limit of an enclosing limit_judgment_time block,
+    which each caller sets for its own time limit. The second reading is
+    skipped when the first commits nothing beyond base, since then it can
+    dispute nothing.
+    """
+    forward = _read_own_content(base, history)
+
+    if forward.text != base:
+        _check_deadline()
+        mirrored = _read_own_content(_mirror_text(base), _mirror_history(history))
+        disputed = _list_disputed_changes(base, forward.text, _unmirror_text(mirrored.text))
+
+        return _add_disputed_changes(forward, disputed)
+    else:
+        return forward
+
+
+@contextlib.contextmanager
+def limit_judgment_time(seconds: float) -> Iterator[None]:
+    """Make build_own_content and list_foreign_lines inside the block raise OwnLinesCostError once `seconds` have
+    passed, or sooner when an enclosing block's limit ends first."""
+    now = time.monotonic()
+    outer = _DEADLINE.get()
+    token = _DEADLINE.set(now + seconds if outer is None else min(outer, now + seconds))
+
+    try:
+        yield
+    finally:
+        _DEADLINE.reset(token)
+
+
+@contextlib.contextmanager
+def lift_judgment_limit() -> Iterator[None]:
+    """No time limit inside the block, for the listing against base alone, which a caller makes after the judgment ran
+    past its limit: the patience diff splits at unique lines and matches what is left as _find_difflib_blocks does,
+    whose cost test_own_lines_cost.py times."""
+    token = _DEADLINE.set(None)
+
+    try:
+        yield
+    finally:
+        _DEADLINE.reset(token)
+
+
+def _add_disputed_changes(own: OwnCommitContent, disputed: list[ContestedLine]) -> OwnCommitContent:
+    """The own content with the disputed changes it does not already hold as unsure among its tangled lines and its
+    unsure changes; a text the readings place in different spots, added in one and removed in the other, counts once
+    among the tangled lines. Contested changes are not matched: they are changes left out of the commit, while a
+    disputed change is in it."""
+    unsure = Counter(own.unsure)
+    new = []
+
+    for line in disputed:
+        if not take_count(unsure, line):
+            new.append(line)
+    added = Counter(line.text for line in new if line.kind == ChangeKind.ADDED)
+    removed = Counter(line.text for line in new if line.kind == ChangeKind.REMOVED)
+    new_entangled = (added | removed) - Counter(own.entangled)
+
+    if new:
+        return replace(own, entangled=(*own.entangled, *new_entangled.elements()), unsure=(*own.unsure, *new))
+    else:
+        return own
+
+
+def _list_disputed_changes(base: str, forward: str, mirrored: str) -> list[ContestedLine]:
+    """What the forward reading commits that the mirrored one does not: an addition or removal its diff from base
+    counts more often than the mirrored reading's does, and a line only it holds, of a text it adds to base, or
+    only the mirrored reading holds, of a text it removes, since the diff of the two readings and the diffs from base
+    may pair different copies of a text (a swap shows only in the counts). Each text is disputed at most as often as
+    the forward reading changes it. When the readings differ only in where they put the same changes, every change of
+    the forward reading in the stretch where they differ is disputed. Changes are counted by diff, not by line
+    counts, so a removal and an addition of one text, as a move makes, still count."""
+    added, removed = _count_changes(base, forward)
+    mirrored_added, mirrored_removed = _count_changes(base, mirrored)
+    forward_lines = forward.splitlines(keepends=True)
+    mirrored_lines = mirrored.splitlines(keepends=True)
+    disputed = [
+        *(ContestedLine(ChangeKind.ADDED, text) for text in (added - mirrored_added).elements()),
+        *(ContestedLine(ChangeKind.REMOVED, text) for text in (removed - mirrored_removed).elements()),
+    ]
+    remaining = {ChangeKind.ADDED: added & mirrored_added, ChangeKind.REMOVED: removed & mirrored_removed}
+
+    for change in _list_line_changes(forward_lines, mirrored_lines):
+        kind = ChangeKind.ADDED if change.kind == ChangeKind.REMOVED else ChangeKind.REMOVED
+
+        if take_count(remaining[kind], change.text):
+            disputed.append(ContestedLine(kind, change.text))
+    if disputed or forward == mirrored:
+        return disputed
+    else:
+        return _list_reordered_changes(forward_lines, mirrored_lines, added, removed)
+
+
+def _list_reordered_changes(
+    forward: list[str],
+    mirrored: list[str],
+    added: Counter[str],
+    removed: Counter[str],
+) -> list[ContestedLine]:
+    """The forward reading's changes in the stretch where the two readings differ, past their common start and end."""
+    start = 0
+
+    while start < min(len(forward), len(mirrored)) and forward[start] == mirrored[start]:
+        start += 1
+    end = 0
+
+    while end < min(len(forward), len(mirrored)) - start and forward[-1 - end] == mirrored[-1 - end]:
+        end += 1
+    differing = Counter(forward[start : len(forward) - end])
+
+    return [
+        *(ContestedLine(ChangeKind.ADDED, text) for text in (added & differing).elements()),
+        *(ContestedLine(ChangeKind.REMOVED, text) for text in (removed & differing).elements()),
+    ]
+
+
+def _mirror_history(history: FileHistory) -> FileHistory:
+    """The history with every text's lines in reverse order and the writes in their own order."""
+    writes = tuple(
+        replace(write, before=_mirror_text(write.before), after=_mirror_text(write.after))
+        for write in history.own_writes
+    )
+    points = tuple(
+        replace(
+            point,
+            file_then=_mirror_text(point.file_then),
+            base=_mirror_text(point.base),
+            committed=_mirror_text(point.committed),
+        )
+        for point in history.commit_points
+    )
+
+    return replace(
+        history,
+        first_before=_mirror_text(history.first_before),
+        own_writes=writes,
+        working_tree=_mirror_text(history.working_tree),
+        commit_points=points,
+    )
+
+
+def _mirror_text(text: str) -> str:
+    """The text's lines in reverse order, each written as its content, a NUL, the code points of its line end, and a
+    newline, so every line still ends with one, lines stay equal exactly when they were, and _unmirror_text undoes
+    it: a line's content holds no line end, and the code after its last NUL holds no NUL."""
+    return "".join(_encode_mirrored_line(line) for line in reversed(text.splitlines(keepends=True)))
+
+
+def _encode_mirrored_line(line: str) -> str:
+    content = line.rstrip(_SPLITLINES_LINE_ENDS)
+    code = _MIRRORED_CODE_SEPARATOR.join(str(ord(character)) for character in line[len(content) :])
+
+    return f"{content}{_MIRRORED_LINE_MARK}{code}\n"
+
+
+def _unmirror_text(text: str) -> str:
+    return "".join(_decode_mirrored_line(line) for line in reversed(text.splitlines(keepends=True)))
+
+
+def _decode_mirrored_line(line: str) -> str:
+    content, _, code = line[:-1].rpartition(_MIRRORED_LINE_MARK)
+    ending = "".join(chr(int(number)) for number in code.split(_MIRRORED_CODE_SEPARATOR) if number)
+
+    return content + ending
+
+
+def _check_deadline() -> None:
+    """Raise once the time limit of the enclosing limit_judgment_time block has passed; outside one there is none."""
+    deadline = _DEADLINE.get()
+
+    if deadline is not None and time.monotonic() > deadline:
+        raise OwnLinesCostError("telling the lines apart ran past its time limit")
+
+
+def _read_own_content(base: str, history: FileHistory) -> OwnCommitContent:
+    """Base plus this session's changes that are still in the working tree, by one reading of the diffs.
 
     Each base line is tied to the weave record it is, so a removal is taken
     from the line this session removed even where other lines have the same
@@ -249,7 +450,7 @@ def _find_hidden_removals(weave: list[_LineRecord], linked: set[int]) -> list[Co
         hidden.extend(
             ContestedLine(ChangeKind.REMOVED, record.text)
             for index, record in enumerate(stretch, start=start + 1)
-            if index in linked and record.deleted_by == LineOrigin.OWN and _take_count(written_again, record.text)
+            if index in linked and record.deleted_by == LineOrigin.OWN and take_count(written_again, record.text)
         )
     return hidden
 
@@ -311,13 +512,13 @@ def _find_unproven_changes(
     left_out = _list_line_changes(candidate, working_tree)
 
     return [
-        *(ContestedLine(ChangeKind.REMOVED, line) for line in base if _take_count(unexplained_removed, line)),
-        *(ContestedLine(ChangeKind.ADDED, line) for line in candidate if _take_count(unexplained_added, line)),
+        *(ContestedLine(ChangeKind.REMOVED, line) for line in base if take_count(unexplained_removed, line)),
+        *(ContestedLine(ChangeKind.ADDED, line) for line in candidate if take_count(unexplained_added, line)),
         *(
             line
             for line in left_out
-            if _take_count(contested_removed if line.kind == ChangeKind.REMOVED else contested_added, line.text)
-            or not _take_count(foreign_removed if line.kind == ChangeKind.REMOVED else foreign_added, line.text)
+            if take_count(contested_removed if line.kind == ChangeKind.REMOVED else contested_added, line.text)
+            or not take_count(foreign_removed if line.kind == ChangeKind.REMOVED else foreign_added, line.text)
         ),
     ]
 
@@ -355,10 +556,10 @@ def _list_line_changes(old: list[str], new: list[str]) -> list[ContestedLine]:
     return changes
 
 
-def _take_count(counts: Counter[str], text: str) -> bool:
-    """Use up one occurrence of text from counts, saying whether there was one."""
-    if counts[text] > 0:
-        counts[text] -= 1
+def take_count(counts: Counter[_Counted], item: _Counted) -> bool:
+    """Use up one occurrence of item from counts, saying whether there was one."""
+    if counts[item] > 0:
+        counts[item] -= 1
         return True
     else:
         return False
@@ -372,9 +573,13 @@ def make_base_content(base: str) -> OwnCommitContent:
 def list_foreign_lines(base: str, staged: str, own: OwnCommitContent) -> list[ForeignLine]:
     """List staged changes that the own content does not have, numbered as in base and staged.
 
-    A change in own.unsure may be another session's, so it is listed as not
-    the session's own and the commit dialog shows it (review of the plan,
-    2026-12-23).
+    A text of a change in own.unsure or own.contested may be another
+    session's, so neither an addition nor a removal of it counts as the
+    session's own, and the commit dialog shows it (review of the plan,
+    2026-12-23). Both kinds count since a contested change says what the
+    commit leaves out or what another reading would make, so its kind may be
+    either side of the change the own content holds (2026-12-30: a whole-file
+    commit holding such a change passed unasked, with an empty dialog).
 
     When own is base, as for a file this session has no stored write of, no
     change is paired with an own one, so every line outside the diff's equal
@@ -387,8 +592,9 @@ def list_foreign_lines(base: str, staged: str, own: OwnCommitContent) -> list[Fo
     (reviews of the plan, 2026-12-23).
     """
     counted_added, counted_removed = _count_changes(base, own.text)
-    own_added = counted_added - Counter(line.text for line in own.unsure if line.kind == ChangeKind.ADDED)
-    own_removed = counted_removed - Counter(line.text for line in own.unsure if line.kind == ChangeKind.REMOVED)
+    doubtful = Counter(line.text for line in (*own.unsure, *own.contested))
+    own_added = counted_added - doubtful
+    own_removed = counted_removed - doubtful
     base_lines = base.splitlines(keepends=True)
     staged_lines = staged.splitlines(keepends=True)
     find_opcodes = _diff_patience_opcodes if own.text == base else _diff_opcodes
@@ -413,6 +619,7 @@ def _build_weave(history: FileHistory) -> tuple[list[_LineRecord], list[list[_Li
     settled: set[int] = set()
 
     for step, write in enumerate(history.own_writes, start=1):
+        _check_deadline()
         weave, current = _apply_commit_points(weave, versions, settled, current, history, step)
         if write.before != current:
             weave = _apply_gap(weave, write.before, -step, step in history.unexplained_steps)
@@ -452,6 +659,7 @@ def _apply_commit_points(
     (code review, 2026-12-23). Returns the weave and the content it now holds.
     """
     for index, point in enumerate(history.commit_points):
+        _check_deadline()
         if point.after_writes == step - 1:
             if point.file_then != current:
                 group = -(len(history.own_writes) + 2 + index)
@@ -905,6 +1113,7 @@ def _find_difflib_blocks(old: list[str], new: list[str]) -> list[_Block]:
     pending: list[_BoundedStretch] = [((0, len(old), 0, len(new)), min(len(old), len(new)))]
 
     while pending:
+        _check_deadline()
         stretch, longest = pending.pop()
         found, parts = _match_stretch(hashes, stretch, longest)
 
@@ -1069,12 +1278,14 @@ def _find_longest_length(hashes: _WindowHashes, stretch: _Stretch, longest: int)
     step = 1
 
     while low > 0 and not _has_common_window(hashes, stretch, low):
+        _check_deadline()
         high = low - 1
         low = max(high - step + 1, 0)
         step *= 2
     while low < high:
         middle = (low + high + 1) // 2
 
+        _check_deadline()
         if _has_common_window(hashes, stretch, middle):
             low = middle
         else:
@@ -1167,7 +1378,9 @@ def _split_stretch(
     depth: int,
 ) -> tuple[list[_Block], list[_Stretch]]:
     """The anchors that split the stretch and the parts between them, or SequenceMatcher's blocks when it has none
-    or the splits went _MAX_ANCHOR_DEPTH deep."""
+    or the splits went _MAX_ANCHOR_DEPTH deep, found as _find_difflib_blocks finds them, since SequenceMatcher itself
+    ran over five minutes on 6,000 lines of three repeated texts, a stretch with no unique line (review of the plan,
+    2026-12-30)."""
     old_start, old_end, new_start, new_end = stretch
     anchors = _find_unique_anchors(old, new, stretch) if depth > 0 else []
 
@@ -1178,11 +1391,9 @@ def _split_stretch(
 
         return [(old_index, new_index, 1) for old_index, new_index in anchors], parts
     else:
-        matcher = difflib.SequenceMatcher(None, old[old_start:old_end], new[new_start:new_end], autojunk=False)
         blocks = [
             (old_start + old_index, new_start + new_index, size)
-            for old_index, new_index, size in matcher.get_matching_blocks()
-            if size
+            for old_index, new_index, size in _find_difflib_blocks(old[old_start:old_end], new[new_start:new_end])
         ]
 
         return blocks, []

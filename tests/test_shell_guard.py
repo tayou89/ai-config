@@ -264,6 +264,8 @@ READ_TOOL = "Read"
 HOUR_SECONDS = 60 * 60
 PATCH_CONTEXT_LINES = 3
 PERSON_TEXT = "typed by a person\n"
+REWRITTEN_LINE = "a line written again\n"
+LAST_LINE = "the last line\n"
 CREATE_TYPE = "create"
 NO_NEWLINE_MARKER = "\\ No newline at end of file"
 TAB = "\t"
@@ -4542,6 +4544,69 @@ class SessionWritesTest(unittest.TestCase):
 
         self.assertEqual(result.returncode, FOREIGN_LINES_EXIT, result.stderr)
         self.assertIn("cannot be committed apart", result.stderr)
+
+    def test_whole_file_names_a_contested_line_once_with_its_cause(self) -> None:
+        """A line written while another session's command ran may be that session's: the whole-file commit asks
+        about it once, under what overlapped it, and the dialog lists it."""
+        started = self.fixture.start_command(OTHER_SESSION)
+
+        self.fixture.write(OWN_SESSION, LOG_FILE, MINE_1)
+        self.fixture.finish_command(started)
+        result = self.fixture.run_own_lines_commit(HEAD_COMMIT_MESSAGE, LOG_FILE)
+        working = (self.fixture.repository / LOG_FILE).read_text()
+
+        with mock.patch.dict(os.environ, self.fixture.environment(None)):
+            unproven = session_writes.list_unproven_lines(OWN_SESSION, str(self.fixture.repository), LOG_FILE, working)
+
+        self.assertEqual(result.returncode, FOREIGN_LINES_EXIT, result.stdout + result.stderr)
+        self.assertIn("could not prove", result.stderr)
+        self.assertNotIn("does not show as its own", result.stderr)
+        self.assertEqual(
+            [line for line in unproven if line.strip("+ ")], [f"+ {line}" for line in MINE_1.split("\n") if line]
+        )
+
+    def test_whole_file_with_a_change_another_reading_leaves_out_asks_and_lists_it(self) -> None:
+        """This session removed a line, another session wrote it again, and later removed it once more: which removal
+        stays the record cannot tell, so the whole-file commit asks, and the dialog lists the removal, where both
+        passed unasked or listed nothing before (follow-up of 2026-12-23: 103 of 20,000 random histories)."""
+        file = self.fixture.repository / OTHER_FILE
+
+        file.write_text(REWRITTEN_LINE)
+        self.fixture.run_git("add", OTHER_FILE)
+        self.fixture.run_git("commit", "-q", "-m", "Chore: add the line")
+        self.fixture.edit(OWN_SESSION, OTHER_FILE, REWRITTEN_LINE, "")
+        self.fixture.write(OTHER_SESSION, OTHER_FILE, REWRITTEN_LINE, "w")
+        self.fixture.edit(OWN_SESSION, OTHER_FILE, REWRITTEN_LINE, REWRITTEN_LINE + LAST_LINE)
+        self.fixture.write(OTHER_SESSION, OTHER_FILE, LAST_LINE, "w")
+        result = self.fixture.run_own_lines_commit(HEAD_COMMIT_MESSAGE, OTHER_FILE)
+
+        with mock.patch.dict(os.environ, self.fixture.environment(None)):
+            unproven = session_writes.list_unproven_lines(
+                OWN_SESSION, str(self.fixture.repository), OTHER_FILE, LAST_LINE
+            )
+
+        self.assertEqual(result.returncode, FOREIGN_LINES_EXIT, result.stdout + result.stderr)
+        self.assertEqual((result.stdout + result.stderr).count(REWRITTEN_LINE.rstrip()), 1, result.stderr)
+        self.assertIn(f"- {REWRITTEN_LINE.rstrip()}", unproven)
+
+    def test_dialog_lists_every_change_of_a_file_too_large_to_tell_apart(self) -> None:
+        """Above the size the commit wrapper tells lines apart in, the dialog lists every change, as the wrapper
+        commits such a file whole, rather than spend the shell guard's time limit on telling them apart (follow-up of
+        2026-12-23)."""
+        large = "x" * (session_writes._MAX_TRACKED_BYTES + 1) + "\n"
+
+        self.fixture.create_file(OWN_SESSION, OTHER_FILE, large)
+        self.fixture.append(OTHER_FILE, PERSON_TEXT)
+        working = (self.fixture.repository / OTHER_FILE).read_text()
+        root = str(self.fixture.repository)
+
+        with mock.patch.dict(os.environ, self.fixture.environment(None)):
+            listed = session_writes.list_unproven_lines(OWN_SESSION, root, OTHER_FILE, working)
+            with mock.patch.object(session_writes, "_MAX_TRACKED_BYTES", 2 * len(working)):
+                judged = session_writes.list_unproven_lines(OWN_SESSION, root, OTHER_FILE, working)
+
+        self.assertEqual(listed, [f"+ {large.rstrip()}", f"+ {PERSON_TEXT.rstrip()}"])
+        self.assertEqual(judged, [f"+ {PERSON_TEXT.rstrip()}"])
 
     def test_entangled_unrecorded_lines_are_not_called_another_sessions(self) -> None:
         (self.fixture.repository / LOG_FILE).write_text(PERSON_TEXT)

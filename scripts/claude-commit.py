@@ -142,6 +142,7 @@ import secrets
 import subprocess
 import sys
 import tempfile
+from collections import Counter
 from collections.abc import Iterator, Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path
@@ -176,7 +177,17 @@ from folder_owner import (
 from harmless_calls import settle_old_gaps
 from integration_commands import announce_wait, is_ancestor
 from integration_lock import DEFAULT_WAIT_SECONDS, LockTimeoutError, hold_integration_lock
-from own_lines import ContestedLine, OwnCommitContent, build_own_content, list_foreign_lines, make_base_content
+from own_lines import (
+    ContestedLine,
+    ForeignLine,
+    OwnCommitContent,
+    OwnLinesCostError,
+    build_own_content,
+    limit_judgment_time,
+    list_foreign_lines,
+    make_base_content,
+    take_count,
+)
 from secret_files import STAGED_DIFF_ARGUMENTS, find_added_secret_tokens, get_credential_reason
 from session_commits import add_session_commit, is_session_commit
 from session_writes import (
@@ -319,6 +330,10 @@ GIT_STATE_ENCODING = "utf-8"
 REGULAR_FILE_MODE = "100644"
 EXECUTABLE_FILE_MODE = "100755"
 MAX_SHOWN_FOREIGN_LINES = 12
+# Telling one file's lines apart and listing them in the wrapper, which no hook limit binds: only a pathological diff
+# (22 seconds near 1 MiB for one reading, follow-up of 2026-12-23) reaches it, while the slowest of 17,356 judgments
+# of this Mac's records took 8.6 seconds with six replays running at once (2026-12-30); past it the file is asked about.
+JUDGMENT_SECONDS = 60.0
 
 
 @dataclass(frozen=True)
@@ -1357,7 +1372,8 @@ def read_tree_file_blob(revision: str, path: str) -> str | None:
 
 
 def read_own_content(session_id: str, root: str, path: str, base: str) -> OwnCommitContent | None:
-    """Raises SessionWritesError when the record cannot be read back."""
+    """Raises SessionWritesError when the record cannot be read back, and OwnLinesCostError when telling the lines
+    apart runs past its time limit."""
     history = load_file_history(session_id, root, path)
 
     if history is not None:
@@ -1369,10 +1385,13 @@ def read_own_content(session_id: str, root: str, path: str, base: str) -> OwnCom
 def read_own_lines(session_id: str, root: str, path: str, expected_head: str | None) -> OwnLinesReading:
     """One file's own content, or the problem that keeps it out, so every file is read before any is refused."""
     try:
-        own = read_own_content(session_id, root, path, read_base_text(expected_head, path))
+        with limit_judgment_time(JUDGMENT_SECONDS):
+            own = read_own_content(session_id, root, path, read_base_text(expected_head, path))
         problem = describe_own_content_problem(session_id, root, path, own)
     except SessionWritesError as error:
         return OwnLinesReading(path, None, make_unreadable_record_message(path, error))
+    except OwnLinesCostError as error:
+        return OwnLinesReading(path, None, make_costly_judgment_message(path, error))
     else:
         return OwnLinesReading(path, own, problem)
 
@@ -1392,6 +1411,10 @@ def describe_own_content_problem(
 
 def make_unreadable_record_message(path: str, error: SessionWritesError) -> str:
     return f"FAIL: the write record for {path} cannot be read back ({error}), so its lines cannot be told apart."
+
+
+def make_costly_judgment_message(path: str, error: OwnLinesCostError) -> str:
+    return f"FAIL: in {path}, {error}, so none of its changes are known to be yours."
 
 
 def make_foreign_lines_report(problems: Sequence[str], paths: Sequence[str], suggest_own_lines: bool) -> str:
@@ -1637,33 +1660,54 @@ def describe_staged_problem(session_id: str, root: str, path: str, expected_head
         return describe_foreign_lines(session_id, root, path, expected_head)
     except SessionWritesError as error:
         return make_unreadable_record_message(path, error)
+    except OwnLinesCostError as error:
+        return make_costly_judgment_message(path, error)
 
 
 def describe_foreign_lines(session_id: str, root: str, path: str, expected_head: str | None) -> str | None:
-    """Raises SessionWritesError when the record cannot be read back."""
+    """Raises SessionWritesError when the record cannot be read back, and OwnLinesCostError when telling the lines
+    apart and listing them runs past its time limit."""
     staged = read_staged_content(path)
 
     if staged is None or not is_line_tracked(root, path) or not is_utf8(staged):
         return describe_whole_file(session_id, root, path, expected_head)
     else:
         base = read_base_text(expected_head, path)
-        own = read_own_content(session_id, root, path, base)
-        foreign = list_foreign_lines(base, decode_content(staged), own if own is not None else make_base_content(base))
+
+        with limit_judgment_time(JUDGMENT_SECONDS):
+            own = read_own_content(session_id, root, path, base)
+            listed = list_foreign_lines(
+                base, decode_content(staged), own if own is not None else make_base_content(base)
+            )
+        contested = own.contested if own is not None else ()
+        foreign = remove_contested_lines(listed, contested)
         entangled = own.entangled if own is not None else ()
         shown = [f"  {line.kind.value} {line.line_number}: {line.text}" for line in foreign[:MAX_SHOWN_FOREIGN_LINES]]
         more = [f"  ... and {len(foreign) - MAX_SHOWN_FOREIGN_LINES} more"] if len(foreign) > MAX_SHOWN_FOREIGN_LINES else []
         header = f"FAIL: {path} has {len(foreign)} staged lines this session's write record does not show as its own (another session's, a person's, or a command the record did not see):"
         foreign_message = "\n".join([header, *shown, *more]) if foreign else None
-        contested = own.contested if own is not None else ()
 
         if entangled:
             return make_entangled_message(path, entangled)
-        elif foreign_message and contested:
+        elif contested:
             contested_message = make_contested_message(path, contested, find_contest_cause(session_id, root, path))
 
-            return f"{foreign_message}\n{contested_message}"
+            return "\n".join(message for message in (foreign_message, contested_message) if message)
         else:
             return foreign_message
+
+
+def remove_contested_lines(foreign: list[ForeignLine], contested: Sequence[ContestedLine]) -> list[ForeignLine]:
+    """The listed lines beyond the contested changes, which their own message lists with their cause. Lines match by
+    text alone, since a contested change may carry the kind another reading of the record gives it, the opposite of
+    the change the commit makes (review of the plan, 2026-12-30)."""
+    left = Counter(line.text.rstrip("\n") for line in contested)
+    kept = []
+
+    for line in foreign:
+        if not take_count(left, line.text):
+            kept.append(line)
+    return kept
 
 
 def describe_whole_file(session_id: str, root: str, path: str, expected_head: str | None) -> str | None:
@@ -1687,9 +1731,11 @@ def make_entangled_message(path: str, entangled: Sequence[str]) -> str:
 def make_contested_message(path: str, contested: Sequence[ContestedLine], cause: ContestCause) -> str:
     """Say what overlapped the unproven writes: another session's edit, only its command, or neither."""
     shown = [f"  ? {line.kind.value} {line.text.rstrip()}" for line in contested[:MAX_SHOWN_FOREIGN_LINES]]
+    hidden = len(contested) - MAX_SHOWN_FOREIGN_LINES
+    more = [f"  ... and {hidden} more"] if hidden > 0 else []
     header = f"FAIL: in {path}, the record could not prove {len(contested)} changes are yours: {describe_contest_cause(cause)}:"
 
-    return "\n".join([header, *shown])
+    return "\n".join([header, *shown, *more])
 
 
 def is_utf8(content: bytes) -> bool:
