@@ -17,6 +17,7 @@ recorded (user decision, 2026-11-17).
 from __future__ import annotations
 
 import errno
+import hashlib
 import json
 import os
 import re
@@ -30,14 +31,39 @@ from pathlib import Path
 from typing import Any
 
 from integration_commands import BRANCH_REF_PREFIX, PULL_HEAD_REF, REMOTE, CommandError
+from plain_files import is_single_plain_file
 
 POLICY_FILE = ".agent-workflow.json"
 GIT_DIRECTORY_NAME = ".git"
+COMMONDIR_FILE = "commondir"
+GIT_SETTINGS_FILE_NAME = "config"
+WORKTREE_SETTINGS_FILE_NAME = "config.worktree"
+SCRATCH_ROOT = "/tmp/claude-{uid}"
+SESSION_SCRATCHPAD_FOLDER = "s"
 GIT_LOCATION_VARIABLES = ("GIT_DIR", "GIT_WORK_TREE")
 RESTORE_FOLDER = "branch-sweep"
 NO_ORIGINAL_CHECKOUT_MESSAGE = (
     "{folder} has no original checkout: its repository keeps its Git folder elsewhere, as a submodule does"
 )
+_HOOKS_FOLDER_NAME = "hooks"
+_SCRATCHPAD_NUMBER_DIGITS = 12
+_SCRATCHPAD_HASH_LENGTH = 16
+_HEXADECIMAL_BASE = 16
+_SESSION_FOLDER_DEPTH = 2
+_SAMPLE_HOOK_SUFFIX = ".sample"
+# Git lists the files of a repository's index and work tree with no file monitor, which a global setting may name.
+_LISTING_OPTIONS = ("-c", "core.fsmonitor=false", "ls-files", "-z")
+_INDEX_LISTING_OPTIONS = (*_LISTING_OPTIONS, "--stage")
+_UNTRACKED_LISTING_OPTIONS = (*_LISTING_OPTIONS, "--others")
+_SUBMODULE_ENTRY_PREFIX = "160000 "
+_FOLDER_ENTRY_SUFFIX = "/"
+_LINK_CHECKED_FOLDERS = ("refs", "logs")
+_FOLDER_LINK_CHECKED_FOLDERS = ("objects",)
+_REPOSITORY_PLACE_QUERIES = ("--show-toplevel", "--git-dir", "--git-common-dir")
+_ABSOLUTE_PATHS_OPTION = "--path-format=absolute"
+_NAME_LIST_OPTIONS = ("--name-only", "--list", "-z")
+_NAME_SEPARATOR = "\0"
+_STANDARD_INPUT = "-"
 _MODE_KEY = "mode"
 _BASE_KEY = "base"
 _REQUIRED_CHECKS_KEY = "requiredChecks"
@@ -86,6 +112,9 @@ _SUBMODULE_CLEARED_VARIABLES = frozenset(
         "GIT_SHALLOW_FILE",
         "GIT_WORK_TREE",
     },
+)
+_SESSION_REPOSITORY_VARIABLES = _SUBMODULE_CLEARED_VARIABLES | frozenset(
+    {"GIT_CONFIG_COUNT", "GIT_CONFIG_PARAMETERS", "GIT_EXEC_PATH"},
 )
 
 
@@ -184,6 +213,14 @@ def has_git_location_variable() -> bool:
     return any(name in os.environ for name in GIT_LOCATION_VARIABLES)
 
 
+def has_session_repository_variable() -> bool:
+    """Whether the session's own environment gives Git a variable that moves its repository, objects, or index, adds
+    settings, or picks another git: the repository variables Git clears for a submodule (`git rev-parse
+    --local-env-vars`) and the settings and program ones, which a line cannot change; other variables, such as the
+    editor one Claude Code sets, stay the session's own (review of the code, 2026-12-30)."""
+    return any(name in os.environ for name in _SESSION_REPOSITORY_VARIABLES)
+
+
 def has_git_entry(folder: Path) -> bool:
     """Whether the folder itself holds a `.git` entry, read without following it, so a broken link counts; an entry
     the system cannot examine raises GitReadError."""
@@ -275,6 +312,198 @@ def read_original_policy(original: Path) -> WorkflowPolicy | None:
 def is_original_checkout(root: Path) -> bool:
     """Whether a repository root is the checkout the repository was cloned into, not a linked worktree."""
     return (root / GIT_DIRECTORY_NAME).is_dir()
+
+
+def is_scratch_path(path: str) -> bool:
+    """Whether a path, links resolved, lies inside this account's Claude Code scratch root, where every session keeps
+    its temporary folder, so a copy or repository there is a session's own rather than the user's (decision
+    2026-12-27: `연습용 저장소는 예야`, and the approved row on a test clone there). The root must be a real folder, so
+    a link put in its place cannot make the user's folders look temporary."""
+    root = SCRATCH_ROOT.format(uid=os.getuid())
+    scratch = os.path.realpath(root)
+
+    return not os.path.islink(root) and os.path.realpath(path).startswith(f"{scratch}{os.sep}")
+
+
+def is_session_scratch_path(path: str, session_id: str | None) -> bool:
+    """Whether a path, links resolved, lies inside one of a session's own temporary folders in the scratch root:
+    `<project>/<session id>` and `s/<number>` (`find_session_scratchpad_number`), which its subagents share, since
+    they run under its session id. The user approved practice repositories only in a session's own temporary folder,
+    so one in another session's stays asked (decision 2026-12-27: `연습용 저장소는 예야`; the master's reading,
+    2026-12-30); a session id that is missing or no plain folder name matches no folder."""
+    if session_id and _is_folder_name(session_id) and is_scratch_path(path):
+        scratch = os.path.realpath(SCRATCH_ROOT.format(uid=os.getuid()))
+        parts = Path(os.path.realpath(path)).relative_to(scratch).parts
+        is_numbered = len(parts) >= _SESSION_FOLDER_DEPTH and parts[0] == SESSION_SCRATCHPAD_FOLDER
+        own_name = find_session_scratchpad_number(session_id) if is_numbered else session_id
+
+        return len(parts) >= _SESSION_FOLDER_DEPTH and parts[1] == own_name
+    else:
+        return False
+
+
+def _is_folder_name(name: str) -> bool:
+    return Path(name).name == name and name != os.pardir
+
+
+def find_session_scratchpad_number(session_id: str) -> str:
+    """The number of a session's scratchpad folder, `s/<number>/scratchpad` in the scratch root: the first 16
+    hexadecimal digits of the SHA-256 of its session id, as a number, kept to its last 12 decimal digits. Claude Code
+    does not document it; it matched all 14 such folders on this computer against the sessions that made them
+    (Claude Code 2.1.357, observed 2026-12-30), and a folder it does not match counts as another session's."""
+    digest = hashlib.sha256(session_id.encode()).hexdigest()[:_SCRATCHPAD_HASH_LENGTH]
+
+    return str(int(digest, _HEXADECIMAL_BASE) % 10**_SCRATCHPAD_NUMBER_DIGITS).zfill(_SCRATCHPAD_NUMBER_DIGITS)
+
+
+def is_scratch_repository(root: Path) -> bool:
+    """A repository in the scratch root whose Git folder is its own (`has_own_git_folder`), so its commits and
+    branches stay in that folder; a copy there whose `.git` leads to another repository is that repository."""
+    return is_scratch_path(str(root)) and has_own_git_folder(root)
+
+
+def is_session_scratch_repository(root: Path, session_id: str | None) -> bool:
+    """A repository in one of a session's own temporary folders (`is_session_scratch_path`) whose Git folder is its
+    own (`has_own_git_folder`)."""
+    return is_session_scratch_path(str(root), session_id) and has_own_git_folder(root)
+
+
+def has_own_git_folder(root: Path) -> bool:
+    """Whether a repository keeps its Git folder as a real folder of its own: not a link, which may lead to another
+    repository, not a worktree's Git folder, whose `commondir` file sends commits to another repository's objects
+    (gitrepository-layout(5)), and with no link among its entries or under `refs` and `logs`, since a linked `refs`
+    or `objects` folder moves another repository's branches when Git commits here (code review, 2026-12-29), nor a
+    file shared with another place (`_holds_links`). A folder the system cannot examine counts as not its own."""
+    git_folder = root / GIT_DIRECTORY_NAME
+
+    try:
+        is_own = is_original_checkout(root) and not git_folder.is_symlink()
+        has_links = is_own and _holds_links(git_folder)
+    except OSError:
+        return False
+    else:
+        return is_own and not has_links and not os.path.lexists(git_folder / COMMONDIR_FILE)
+
+
+def has_active_hooks(root: Path) -> bool:
+    """Whether a repository's hooks folder holds a hook Git may run, any entry other than the samples `git init`
+    copies, so a commit there runs code the command line does not show; a hooks entry the system cannot list, such
+    as a file in the folder's place, counts as one."""
+    hooks = root / GIT_DIRECTORY_NAME / _HOOKS_FOLDER_NAME
+
+    try:
+        return any(not entry.name.endswith(_SAMPLE_HOOK_SUFFIX) for entry in hooks.iterdir())
+    except FileNotFoundError:
+        return False
+    except OSError:
+        return True
+
+
+def holds_nested_repositories(root: Path) -> bool:
+    """Whether a repository's index holds a submodule or its work tree an untracked folder with a Git entry of its own,
+    which `git ls-files --others` lists as a folder rather than its files: when Git reads such a repository's state
+    while it reads, stages, or commits this one, it may run the programs that repository's own settings name, as its
+    `core.fsmonitor`, which a `git status` here ran in a review of the code (2026-12-30). A listing Git cannot give
+    raises GitReadError."""
+    tracked = _list_entries(root, _INDEX_LISTING_OPTIONS)
+    untracked = _list_entries(root, _UNTRACKED_LISTING_OPTIONS)
+    submodules = [entry for entry in tracked if entry.startswith(_SUBMODULE_ENTRY_PREFIX)]
+    folders = [entry for entry in untracked if entry.endswith(_FOLDER_ENTRY_SUFFIX)]
+
+    return bool(submodules) or any(os.path.lexists(root / folder / GIT_DIRECTORY_NAME) for folder in folders)
+
+
+def _list_entries(root: Path, options: tuple[str, ...]) -> list[str]:
+    """The entries a `git ls-files -z` listing names; one Git cannot give raises GitReadError."""
+    listing = _run_git(root, list(options))
+
+    if listing is None or listing.returncode != 0:
+        raise GitReadError(f"could not list the files of {root}: {_describe_git_failure(listing)}")
+    else:
+        return [entry for entry in listing.stdout.split(_NAME_SEPARATOR) if entry]
+
+
+def _holds_links(git_folder: Path) -> bool:
+    """Whether a link sits among a Git folder's entries, anywhere under `refs` and `logs`, or as a folder under
+    `objects`, where Git writes new objects, or a file there has another name elsewhere (a hard link), so a commit
+    here would change that other file too, as a hard-linked `COMMIT_EDITMSG` would, and a write to that other name
+    would change this repository's settings (review of the code, 2026-12-30); `objects`, which `git clone --local`
+    links, holds files Git never changes. A folder the walk cannot read raises (`_raise_walk_error`), so it never
+    passes unseen."""
+    entries = list(git_folder.iterdir())
+    nested = [
+        Path(folder) / name
+        for top in _LINK_CHECKED_FOLDERS
+        for folder, folders, files in os.walk(git_folder / top, onerror=_raise_walk_error)
+        for name in [*folders, *files]
+    ]
+    object_folders = [
+        Path(folder) / name
+        for top in _FOLDER_LINK_CHECKED_FOLDERS
+        for folder, folders, _ in os.walk(git_folder / top, onerror=_raise_walk_error)
+        for name in folders
+    ]
+    regular_files = [path for path in [*entries, *nested] if path.is_file()]
+
+    return any(entry.is_symlink() for entry in [*entries, *nested, *object_folders]) or not all(
+        map(is_single_plain_file, regular_files)
+    )
+
+
+def _raise_walk_error(error: OSError) -> None:
+    """Stop a walk at a folder it cannot read; a folder that is not there, as `logs` before the first commit, holds
+    nothing to check."""
+    if not isinstance(error, FileNotFoundError):
+        raise error
+
+
+def find_git_repository(folder: str) -> Path | None:
+    """The repository Git itself finds for a folder, links resolved, when its Git folder and the common Git folder
+    its commits and branches go to are both that repository's own `.git`; None when Git finds none or finds one
+    elsewhere. Git, not a walk up the written path, decides, since a link inside a repository may lead Git to
+    another one and a Git folder Git does not accept sends it to the repository above (review of the plan and code,
+    2026-12-30)."""
+    real_folder = os.path.realpath(folder)
+    command = ["git", "-C", real_folder, "rev-parse", _ABSOLUTE_PATHS_OPTION, *_REPOSITORY_PLACE_QUERIES]
+    result = _run_git_command(command)
+    places = result.stdout.splitlines() if result is not None and result.returncode == 0 else []
+
+    if len(places) == len(_REPOSITORY_PLACE_QUERIES):
+        toplevel, git_folder, common_folder = places
+        own_folder = os.path.realpath(Path(toplevel) / GIT_DIRECTORY_NAME)
+        is_own = os.path.realpath(git_folder) == own_folder and os.path.realpath(common_folder) == own_folder
+
+        return Path(toplevel) if is_own else None
+    else:
+        return None
+
+
+def list_setting_names(config: Path) -> list[str]:
+    """The setting names one Git settings file holds, read with `--file` alone, so no other file is read and no
+    program the settings name runs; a file that cannot be read raises GitReadError, and a missing one holds none."""
+    result = _run_git_command(["git", "config", "--file", str(config), *_NAME_LIST_OPTIONS])
+
+    if result is not None and result.returncode == 0:
+        return _split_setting_names(result.stdout)
+    elif not os.path.lexists(config):
+        return []
+    else:
+        raise GitReadError(f"git could not read the settings in {config}: {_describe_git_failure(result)}")
+
+
+def list_text_setting_names(text: str) -> list[str]:
+    """The setting names Git reads from settings text, given on its input, so a write can be judged by what the file
+    will hold rather than by the words written; text Git cannot read raises GitReadError."""
+    result = _run_git_command(["git", "config", "--file", _STANDARD_INPUT, *_NAME_LIST_OPTIONS], stdin_text=text)
+
+    if result is not None and result.returncode == 0:
+        return _split_setting_names(result.stdout)
+    else:
+        raise GitReadError(f"git could not read the settings text: {_describe_git_failure(result)}")
+
+
+def _split_setting_names(output: str) -> list[str]:
+    return [name for name in output.split(_NAME_SEPARATOR) if name]
 
 
 def check_cleanup_patterns(patterns: Sequence[str], source: str) -> None:
@@ -396,10 +625,12 @@ def _run_git(root: Path, arguments: list[str]) -> subprocess.CompletedProcess[st
 def _run_git_command(
     command: list[str],
     environment: Mapping[str, str] | None = None,
+    stdin_text: str | None = None,
 ) -> subprocess.CompletedProcess[str] | None:
     try:
         return subprocess.run(
             command,
+            input=stdin_text,
             capture_output=True,
             text=True,
             encoding=_ENCODING,

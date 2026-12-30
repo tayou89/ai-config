@@ -23,7 +23,9 @@ and refuses everything else:
   duplicate keys, tabs, or tags, no double-quoted value with a backslash (which it
   reads as an escape) or not closed on its own line, no single-quoted value left
   open, and multi-line values only under `run`;
-- triggers only pull_request, push, workflow_dispatch, and merge_group;
+- triggers only pull_request, push, workflow_dispatch, merge_group, and schedule; a timed
+  start runs the same read-only checks the rest of this list allows, so it deploys nothing
+  (a daily audit of the user's own repository asked every re-run there, 2026-12-29);
 - a top-level `permissions`, and every permission read, none, or read-all;
 - none of the words secrets, vars, inputs, credentials, or environment anywhere in
   the file, comments included, since those are how a workflow gets a key other
@@ -85,7 +87,7 @@ MAX_WORKFLOW_FILES = 20
 USER_OWNER = "User"
 PULL_REQUEST_EVENT = "pull_request"
 ANCESTOR_STATUSES = frozenset({"ahead", "identical"})
-ALLOWED_TRIGGERS = frozenset({"pull_request", "push", "workflow_dispatch", "merge_group"})
+ALLOWED_TRIGGERS = frozenset({"pull_request", "push", "workflow_dispatch", "merge_group", "schedule"})
 ALLOWED_PERMISSION_LEVELS = frozenset({"read", "none"})
 ALLOWED_PERMISSION_SHORTHANDS = frozenset({"read-all"})
 # The standard runner labels for public repositories, from GitHub's "GitHub-hosted runners" reference, read 2026-12-01;

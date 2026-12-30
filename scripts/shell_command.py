@@ -567,6 +567,7 @@ CURRENT_FOLDER_NAMES = frozenset({".", ".."})
 PYTHON_PATTERN = re.compile(r"^python(?:\d+(?:\.\d+)?)?(?:\.exe)?$")
 _PYTHON_FLAG_PATTERN = re.compile(r"-[bBdEhiIOPqRsSuvVx]+")
 GIT_EXECUTABLES = frozenset({"git", "git.exe", "hub"})
+GIT_REPOSITORY_OPTIONS = frozenset({"--git-dir", "--work-tree"})
 GIT_OPTIONS_WITH_ARGUMENT = frozenset({
     "--git-dir",
     "--work-tree",
@@ -2484,7 +2485,7 @@ class CommandCall:
     def may_set_variable(self, name: str) -> bool:
         """Whether the call, or the line before it, may set the variable: on the call, by an assignment, `export`, or
         `read` the line runs, or through a name reference, which may set any."""
-        names = self._list_set_variables()
+        names = self.list_set_variables()
 
         return name in names or NAME_REFERENCE_KEY in names
 
@@ -2497,7 +2498,7 @@ class CommandCall:
         """Whether PATH, or zsh's `path`, may differ for the call from the shell's own: set on the call or by the line,
         or through a name reference, which may set any variable; or whether a `hash` the line runs may tie a program's
         name to another file (review of the code, 2026-12-17)."""
-        names = self._list_set_variables()
+        names = self.list_set_variables()
 
         return not names.isdisjoint(_SEARCH_PATH_NAMES) or any(name.startswith(HASHED_PROGRAM_PREFIX) for name in names)
 
@@ -2736,7 +2737,7 @@ class CommandCall:
     def _may_set_posix_order(self) -> bool:
         """Whether rsync may run with POSIXLY_CORRECT or POSIX_ME_HARDER set: on the call, by the line, through a name
         reference, which may set any variable, or in this process, which the line's shell inherits."""
-        names = {*self._list_set_variables(), *os.environ}
+        names = {*self.list_set_variables(), *os.environ}
 
         return not names.isdisjoint(_POSIX_ORDER_NAMES)
 
@@ -2769,11 +2770,11 @@ class CommandCall:
         """Whether rsync may take options the line does not show from popt settings, which rsync 3 reads as a client
         and openrsync does not (rsync's options.c, read 2026-12-17): a settings file gives rsync some, or the line may
         set HOME, which names the user's file (review of the code, 2026-12-17)."""
-        sets_home = not self._list_set_variables().isdisjoint(_OPTION_ALIAS_HOME_NAMES)
+        sets_home = not self.list_set_variables().isdisjoint(_OPTION_ALIAS_HOME_NAMES)
 
         return self.read_program_name() == RSYNC_PROGRAM and (sets_home or _has_rsync_option_aliases())
 
-    def _list_set_variables(self) -> set[str]:
+    def list_set_variables(self) -> set[str]:
         """The variables set on the call or by the line before it, with the name reference mark when a name reference
         may set any."""
         return {*(name for name, _ in self.assignments), *self.line_variables}
@@ -2815,6 +2816,10 @@ class CommandCall:
 
     def knows_every_word(self) -> bool:
         return not (self.dynamic_name or self.dynamic_words or self.unknown_arguments)
+
+    def read_installed_name(self) -> str:
+        """The program's bare name as `read_installed_program_name` reads it, empty for a call with no words."""
+        return read_installed_program_name(self.argv[0]) if self.argv else ""
 
     def is_dynamic_text(self, text: str) -> bool:
         """Whether a word or redirection target with this text is known only when the call runs, for checks that hold
@@ -2943,6 +2948,13 @@ class GitCommand:
     work_dir: str | None
     subcommand_index: int
     work_dir_text: str = ""
+
+    def moves_repository(self) -> bool:
+        """Whether a global option names the Git folder or work tree, so the call's repository is not the one its
+        folder holds."""
+        names = [option.split(_OPTION_VALUE_SEPARATOR, 1)[0] for option in self.global_options]
+
+        return any(name in GIT_REPOSITORY_OPTIONS for name in names)
 
 
 @dataclass
@@ -10421,6 +10433,28 @@ def _list_variable_file(variables: dict[str, _Argument], name: str, is_read: boo
     return [variables[name]] if is_read and name in variables else []
 
 
+def read_printed_text(call: CommandCall) -> str | None:
+    """What an echo or printf call prints, when the hook can tell before the line runs: every word known, an echo
+    with no backslash, which zsh and bash print alike, or a printf whose format holds only what
+    `_apply_printf_format` follows; None for another program, a local one named echo or printf included
+    (`read_installed_program_name`), or any other text."""
+    printed = _read_printed_argument(call) if call.knows_every_word() else _make_unknown_text()
+
+    return None if printed.dynamic else printed.text
+
+
+def _read_printed_argument(call: CommandCall) -> _Argument:
+    program = call.read_installed_name()
+    arguments = [_make_literal_text(word) for word in call.argv[1:]]
+
+    if program == ECHO_PROGRAM:
+        return _read_echo_output(arguments)
+    elif program == PRINTF_PROGRAM:
+        return _read_printf_output(arguments)
+    else:
+        return _make_unknown_text()
+
+
 def _read_echo_output(arguments: list[_Argument]) -> _Argument:
     """echo's output, known only when the line runs if a word holds a backslash, which zsh's echo and `echo -e` turn
     into other characters."""
@@ -10691,7 +10725,7 @@ def _is_listed_reader(call: CommandCall) -> bool:
     known, no variable set for it, since one such as `DYLD_INSERT_LIBRARIES` loads other code, and no option that
     writes or runs another program (review of the code, 2026-12-27)."""
     is_known = bool(call.argv) and not call.dynamic_name and not call.is_dynamic_word(0)
-    program = read_installed_program_name(call.argv[0]) if is_known else ""
+    program = call.read_installed_name() if is_known else ""
 
     return program in READING_PROGRAMS and not call.assignments and not writes_through_option(program, call.argv[1:])
 

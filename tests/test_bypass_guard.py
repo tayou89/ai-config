@@ -309,7 +309,7 @@ class GuardTestCase(unittest.TestCase):
         self.world = GuardWorld()
         self.addCleanup(self.world.close)
         environment = mock.patch.dict(os.environ, self.world.environment, clear=True)
-        scratch = mock.patch.object(guard, "_SCRATCH_ROOT", str(self.world.scratch))
+        scratch = mock.patch.object(guard, "SCRATCH_ROOT", str(self.world.scratch))
         # This computer's own Orca would answer otherwise; the Orca message tests give their own answers.
         orca = mock.patch.object(guard, "_run_orca", return_value=None)
 

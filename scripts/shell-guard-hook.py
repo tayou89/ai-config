@@ -102,12 +102,19 @@ from typing import Any
 
 from command_calls import add_inner_calls, hands_gh_over
 from command_reading import (
+    PLAIN_CALL_VARIABLES,
+    REMOTE_READING_GIT_SUBCOMMANDS,
     GhLine,
     gives_only_display_settings,
     hands_codex_over,
     is_codex_run_start,
+    is_plain_git_call,
+    is_reading_call,
     is_remote,
     is_variable_change,
+    join_folder,
+    may_change_repositories,
+    may_make_links,
     may_move_git_subcommand,
     may_trust_gh_help,
     moves_gh_repository,
@@ -145,6 +152,7 @@ from orca_calls import (
     is_claude_agent_id,
     starts_claude_conversation,
 )
+from plain_files import is_single_plain_file
 from secret_files import get_credential_reason, read_file_head
 from session_lineage import (
     CLI_SESSION_VARIABLE,
@@ -189,6 +197,8 @@ from shell_command import (
     GIT_CONFIG_SUBCOMMAND,
     GIT_EXECUTABLES,
     NAME_REFERENCE_KEY,
+    OPTION_PREFIX,
+    REPLACE_ERRORS,
     UNKNOWN_TEXT_START,
     CommandCall,
     GhGuard,
@@ -210,15 +220,27 @@ from shell_command import (
     listens_to_own_repository,
     parse_git_command,
     read_gh_alias,
+    read_printed_text,
     writes_other_repository,
 )
 from tool_calls import SHELL_TOOLS, read_call_folder
 from workflow_policy import (
+    GIT_DIRECTORY_NAME,
+    GIT_SETTINGS_FILE_NAME,
+    WORKTREE_SETTINGS_FILE_NAME,
     GitReadError,
     WorkflowMode,
+    find_git_repository,
     find_repository_root,
+    has_active_hooks,
     has_git_location_variable,
+    has_session_repository_variable,
+    holds_nested_repositories,
+    is_scratch_path,
+    is_session_scratch_repository,
     list_filter_off_options,
+    list_setting_names,
+    list_text_setting_names,
     read_checkout_policy,
     read_original_checkout,
 )
@@ -270,6 +292,23 @@ PERMISSION_MODE_KEY = "permission_mode"
 BYPASS_MODE = "bypassPermissions"
 MAX_SHOWN_INCLUDE_LINES = 8
 MAX_SHOWN_LINE_LENGTH = 160
+PRACTICE_SETTING_NAMES = frozenset(
+    {
+        "core.repositoryformatversion",
+        "core.filemode",
+        "core.bare",
+        "core.logallrefupdates",
+        "core.ignorecase",
+        "core.precomposeunicode",
+        "core.symlinks",
+        "user.name",
+        "user.email",
+        "init.defaultbranch",
+        "commit.gpgsign",
+    },
+)
+PLAIN_SETTING_WORD_COUNT = 2
+SETTINGS_ENCODING = "utf-8"
 COMMIT_REASON = (
     "Direct git commit blocked. Use ~/.claude/scripts/claude-commit.py "
     "with message and files as args (prepend --amend if amending). "
@@ -278,6 +317,39 @@ COMMIT_REASON = (
     "amend check, stages exact files, prints diff --cached --stat "
     "plus verification table, then invokes git commit via subprocess "
     "so this hook does not re-fire."
+)
+PRACTICE_REFUSAL_NOTE = (
+    " A commit in a throwaway practice repository in the scratch root needs no wrapper, but this line does not "
+    "count as one: {reason}."
+)
+PRACTICE_INNER_CALLS = "it starts commands through another program"
+PRACTICE_REPOSITORY_CHANGE = (
+    "a command on it may make or move a link, make, replace, remove, or fill a repository or its Git folder, by name "
+    "or through a link, or change its remotes, before the commit runs (run git init, clones, and file changes in a "
+    "call of their own first)"
+)
+PRACTICE_SETTING_CHANGE = (
+    "it gives or writes a Git setting other than the ones git init writes, the author, the default branch, and commit "
+    "signing, writes settings text the hook cannot read before the line runs, or writes one settings file more than "
+    "once (write it in one command)"
+)
+PRACTICE_VARIABLES_REFUSAL = (
+    "it sets HOME, XDG_CONFIG_HOME, or a Git variable other than the author and committer ones, or the session sets "
+    "one that moves the repository or adds settings"
+)
+PRACTICE_STEP_REFUSAL = (
+    "it runs git {subcommand}, while a practice line only stages, commits, sets a setting by name and value, or reads "
+    "without running another program"
+)
+PRACTICE_PLAIN_REFUSAL = (
+    "it runs git {subcommand} with a variable other than the author, committer, time zone, and language ones, words "
+    "known only when the line runs, or an option that picks another git"
+)
+PRACTICE_OUTSIDE = (
+    "{folder} is no practice repository: one already there in this session's own temporary folder (its session id's "
+    "folders in the scratch root, its scratchpad included), as Git finds it, with a Git folder of its own that "
+    "shares no file through a link, no setting beyond those git init writes, the author, the default branch, and "
+    "commit signing, no hook, and no repository inside"
 )
 CREDENTIAL_REASON = (
     "Staging or committing credential files is blocked: {files}. Keep "
@@ -524,6 +596,7 @@ GIT_CONFIG_VARIABLE_PREFIX = "GIT_CONFIG"
 COMMIT_SUBCOMMAND = "commit"
 PUSH_SUBCOMMAND = "push"
 STAGE_SUBCOMMANDS = frozenset({"add", "stage"})
+PRACTICE_GIT_SUBCOMMANDS = STAGE_SUBCOMMANDS | {COMMIT_SUBCOMMAND}
 RISKY_GIT_SUBCOMMANDS = frozenset({COMMIT_SUBCOMMAND, PUSH_SUBCOMMAND}) | STAGE_SUBCOMMANDS
 PUSH_ROUTE_SUBCOMMANDS = (
     frozenset({REMOTE_SUBCOMMAND, GIT_CONFIG_SUBCOMMAND}) | LOW_LEVEL_PUSH_SUBCOMMANDS | frozenset(FOREIGN_PUSH_ACTIONS)
@@ -543,7 +616,6 @@ GIT_FOLDER_SUFFIX = "/.git"
 GH_TARGET_VARIABLES = frozenset({GH_REPOSITORY_VARIABLE, GH_HOST_VARIABLE})
 STATUS_TIMEOUT_SECONDS = 10
 NO_FILE_MONITOR_OPTIONS = ("-c", "core.fsmonitor=false")
-GIT_LOCATION_OPTIONS = ("--git-dir", "--work-tree")
 NO_CURRENT_BRANCH_EXIT_CODES = frozenset({1})
 UNTRACKED_STATUS = "??"
 IGNORED_STATUS = "!!"
@@ -833,8 +905,9 @@ def _judge_calls(
     inner_calls = add_inner_calls(calls).calls
     merge_calls = [call for call in inner_calls if is_pull_request_merge(call) and not is_remote(call)]
     git_environment = find_git_environment_names(calls)
+    practice = PracticeLine(calls, git_commands, session_id)
     checks = [
-        make_git_check("commit", Decision.DENY, functools.partial(find_commit_reasons, git_commands)),
+        make_git_check("commit", Decision.DENY, functools.partial(find_commit_reasons, git_commands, practice)),
         make_git_check("hidden subcommand", Decision.DENY, functools.partial(find_hidden_subcommand_reasons, calls)),
         make_git_check("unread code", Decision.DENY, functools.partial(find_unread_code_reasons, calls)),
         make_git_check("moved subcommand", Decision.ASK, functools.partial(find_moved_subcommand_reasons, calls)),
@@ -857,7 +930,11 @@ def _judge_calls(
             functools.partial(find_bypassing_push_reasons, calls, git_commands),
         ),
         make_git_check("push", Decision.ASK, functools.partial(find_push_reasons, git_commands, git_environment)),
-        make_git_check("push route", Decision.ASK, functools.partial(find_push_route_reasons, calls, git_commands)),
+        make_git_check(
+            "push route",
+            Decision.ASK,
+            functools.partial(find_push_route_reasons, calls, git_commands, practice),
+        ),
         make_git_check("GitHub write", Decision.ASK, functools.partial(find_github_write_reasons, command, calls)),
         make_git_check(
             "unrecorded lines",
@@ -1015,10 +1092,174 @@ def is_push_route_subcommand(subcommand: str) -> bool:
     return subcommand in PUSH_ROUTE_SUBCOMMANDS or subcommand.startswith(REMOTE_HELPER_PREFIX)
 
 
-def find_commit_reasons(git_commands: list[tuple[CommandCall, GitCommand]]) -> list[str]:
-    has_commit = any(git_command.subcommand == COMMIT_SUBCOMMAND for _, git_command in git_commands)
+def find_commit_reasons(git_commands: list[tuple[CommandCall, GitCommand]], practice: PracticeLine) -> list[str]:
+    """Commits go through the commit wrapper, apart from those on a line that works only in throwaway practice
+    repositories (`PracticeLine`), which are no repositories of the user's (decision 2026-12-27: `연습용 저장소는
+    예야`); a refused commit in the scratch root says why its repository or line did not count as practice."""
+    commits = [git_command for _, git_command in git_commands if git_command.subcommand == COMMIT_SUBCOMMAND]
+    in_scratch = any(git_command.work_dir and is_scratch_path(git_command.work_dir) for git_command in commits)
+    refusal = practice.refusal if commits else None
+    note = PRACTICE_REFUSAL_NOTE.format(reason=refusal) if refusal and in_scratch else ""
 
-    return [COMMIT_REASON] if has_commit else []
+    return [f"{COMMIT_REASON}{note}"] if refusal else []
+
+
+@dataclass
+class SettingsWrite:
+    """A shell write of text the hook knows whose places, links resolved, are all Git settings files."""
+
+    call: CommandCall
+    paths: list[str]
+
+
+@dataclass
+class PracticeLine:
+    """Whether a line works only in throwaway practice repositories, judged once for the checks that ask it."""
+
+    calls: list[CommandCall]
+    git_commands: list[tuple[CommandCall, GitCommand]]
+    session_id: str | None
+
+    @functools.cached_property
+    def settings_writes(self) -> list[SettingsWrite]:
+        printing = [call for call in self.calls if is_known_printing(call)]
+        writes = [SettingsWrite(call, list_placed_writes(call)) for call in printing]
+
+        return [write for write in writes if write.paths and all(map(is_settings_file_path, write.paths))]
+
+    @functools.cached_property
+    def refusal(self) -> str | None:
+        return find_practice_refusal(self)
+
+
+def find_practice_refusal(practice: PracticeLine) -> str | None:
+    """Why a line is no practice line, or None when it is one: no variable but the author, committer, time zone, and
+    language ones on the line, and no repository one in the session; nothing on the line that may make or move a link
+    (`may_make_links`), whose target the hook cannot resolve before the line runs, or may make, change, or fill a
+    repository or its Git folder before the commit, links that exist resolved (a `git init` included, since a
+    template may copy another repository into it); git calls that only stage, commit, set a plain setting, or read
+    (`is_practice_step`), each a plain call of the installed git (`is_plain_git_call`) with no setting beyond the
+    practice ones; settings writes that leave only those (`are_practice_settings_writes`); and each git call run in
+    a practice repository Git itself finds (`is_practice_git_command`), with no write to another Git settings file;
+    reviews of the code and plan, 2026-12-29 and 12-30."""
+    calls = practice.calls
+    git_commands = practice.git_commands
+    written = [write.call for write in practice.settings_writes]
+    settings_roots = [find_settings_root(path) for write in practice.settings_writes for path in write.paths]
+    folders = [git_command.work_dir for _, git_command in git_commands] + settings_roots
+    others = [call for call in calls if call not in written]
+    refused_steps = [git_command for call, git_command in git_commands if not is_practice_step(call, git_command)]
+    unplain_steps = [
+        git_command
+        for call, git_command in git_commands
+        if not is_plain_git_call(call, git_command, PLAIN_CALL_VARIABLES)
+    ]
+    sets_settings = any(sets_other_settings(git_command) for _, git_command in git_commands)
+    writes_other_settings = any(call not in written for call in list_git_config_file_writes(calls))
+
+    if len(add_inner_calls(calls).calls) > len(calls):
+        return PRACTICE_INNER_CALLS
+    elif has_session_repository_variable() or any(map(sets_git_variables, calls)):
+        return PRACTICE_VARIABLES_REFUSAL
+    elif any(map(may_make_links, calls)) or may_change_repositories(others, folders):
+        return PRACTICE_REPOSITORY_CHANGE
+    elif refused_steps:
+        return PRACTICE_STEP_REFUSAL.format(subcommand=refused_steps[0].subcommand)
+    elif unplain_steps:
+        return PRACTICE_PLAIN_REFUSAL.format(subcommand=unplain_steps[0].subcommand)
+    elif sets_settings or writes_other_settings or not are_practice_settings_writes(practice):
+        return PRACTICE_SETTING_CHANGE
+    else:
+        return find_outside_refusal(practice)
+
+
+def find_outside_refusal(practice: PracticeLine) -> str | None:
+    """Why a git call of the line runs outside a practice repository, asked last since it reads Git for each call."""
+    outside = next(
+        (
+            git_command
+            for _, git_command in practice.git_commands
+            if not is_practice_git_command(git_command, practice.session_id)
+        ),
+        None,
+    )
+
+    return PRACTICE_OUTSIDE.format(folder=outside.work_dir) if outside else None
+
+
+def is_practice_step(call: CommandCall, git_command: GitCommand) -> bool:
+    """A git call that stages, commits, sets one setting by name and value, or only reads without reaching a remote
+    (`REMOTE_READING_GIT_SUBCOMMANDS`), so no step on the line can remove or move what makes the folder a repository,
+    as `git update-ref -d HEAD` does, or run a program, as a fetch from `<name>::` runs `git-remote-<name>`
+    (reviews of the code, 2026-12-30)."""
+    arguments = git_command.arguments
+    sets_one_setting = (
+        git_command.subcommand == GIT_CONFIG_SUBCOMMAND
+        and len(arguments) == PLAIN_SETTING_WORD_COUNT
+        and not any(argument.startswith(OPTION_PREFIX) for argument in arguments)
+    )
+    is_local_reading = is_reading_call(call) and git_command.subcommand not in REMOTE_READING_GIT_SUBCOMMANDS
+
+    return git_command.subcommand in PRACTICE_GIT_SUBCOMMANDS or sets_one_setting or is_local_reading
+
+
+def is_practice_git_command(git_command: GitCommand, session_id: str | None) -> bool:
+    """A git call whose folder is known, given no option that moves its repository, whose repository, as Git finds it
+    from that folder with links resolved, is a practice repository."""
+    root = find_git_repository(git_command.work_dir) if git_command.work_dir else None
+
+    return root is not None and not git_command.moves_repository() and is_practice_repository(root, session_id)
+
+
+def is_practice_repository(root: Path, session_id: str | None) -> bool:
+    """A repository in one of the session's own temporary folders whose Git folder is its own
+    (`is_session_scratch_repository`), with no worktree
+    settings file Git may read beside its settings, whose settings are all practice ones (`is_practice_setting`),
+    which holds no hook, and which holds no repository of its own inside (`holds_nested_repositories`), so nothing
+    in it leads to a repository of the user's or GitHub, or runs code the line does not show (decision 2026-12-27:
+    `연습용 저장소는 예야`); settings or files Git cannot read count as other ones."""
+    git_folder = root / GIT_DIRECTORY_NAME
+
+    try:
+        is_own = is_session_scratch_repository(root, session_id) and not os.path.lexists(
+            git_folder / WORKTREE_SETTINGS_FILE_NAME
+        )
+        names = list_setting_names(git_folder / GIT_SETTINGS_FILE_NAME) if is_own else None
+        is_practice = names is not None and all(map(is_practice_setting, names)) and not has_active_hooks(root)
+
+        return is_practice and not holds_nested_repositories(root)
+    except GitReadError:
+        return False
+
+
+def sets_other_settings(git_command: GitCommand) -> bool:
+    """A git call that gives a setting other than the practice ones with `-c`, any setting with `--config-env`, or
+    writes one with `git config`, which may also open an editor on any."""
+    changes = list_git_config_changes(git_command.arguments) if git_command.subcommand == GIT_CONFIG_SUBCOMMAND else []
+
+    return (
+        gives_config_environment(git_command)
+        or not all(map(is_practice_setting, git_command.config_values))
+        or any(change.name is None or not is_practice_setting(change.name) for change in changes)
+    )
+
+
+def sets_git_variables(call: CommandCall) -> bool:
+    """A call that sets `HOME` or `XDG_CONFIG_HOME`, where Git finds its own settings, or a Git variable other than the
+    author and committer ones, which may point Git at other repositories, objects, settings, or programs."""
+    names = {*call.list_set_variables(), *call.shell_changes}
+    other_names = names - PLAIN_CALL_VARIABLES
+
+    return any(names & GIT_CONFIG_LOCATION_VARIABLES) or any(
+        name.startswith(GIT_VARIABLE_PREFIX) for name in other_names
+    )
+
+
+def is_practice_setting(name: str) -> bool:
+    """A setting `git init` writes, the author, the default branch, or commit signing: an allowlist, since every
+    review found another setting that makes Git run a program, as `gpg.ssh.defaultKeyCommand` and
+    `interactive.diffFilter` do (review of the code, 2026-12-30)."""
+    return name.casefold() in PRACTICE_SETTING_NAMES
 
 
 def find_unread_code_reasons(calls: list[CommandCall]) -> list[str]:
@@ -1080,14 +1321,23 @@ def has_written_name(program: str) -> bool:
     return bool(separator) and UNKNOWN_TEXT_START not in name
 
 
-def find_push_route_reasons(calls: list[CommandCall], git_commands: list[tuple[CommandCall, GitCommand]]) -> list[str]:
+def find_push_route_reasons(
+    calls: list[CommandCall],
+    git_commands: list[tuple[CommandCall, GitCommand]],
+    practice: PracticeLine,
+) -> list[str]:
     """Ask before a push to another system, and before a change to where a remote's pushes go or a shell write to a Git
     settings file on a line that does not push, since a later push names the remote alone; a line that also pushes is
     refused by find_bypassing_push_reasons."""
     has_push = has_line_push(git_commands)
     foreign = [call for call, git_command in git_commands if is_foreign_push(git_command)]
     rerouting = [] if has_push else [call for call, git_command in git_commands if is_push_route_change(git_command)]
-    editing = [] if has_push else [call for call in list_git_config_file_writes(calls) if call not in rerouting]
+    practice_writes = find_practice_settings_writes(practice)
+    editing = [
+        call
+        for call in ([] if has_push else list_git_config_file_writes(calls))
+        if call not in rerouting and call not in practice_writes
+    ]
     file_write_reasons = [describe_call(GIT_CONFIG_FILE_WRITE_REASON, call) for call in editing]
 
     return [
@@ -1162,6 +1412,83 @@ def list_configuring_calls(
     editing = list_git_config_file_writes(calls)
 
     return [*writing, *(call for call in editing if not any(call is other for other in writing))]
+
+
+def find_practice_settings_writes(practice: PracticeLine) -> list[CommandCall]:
+    """The shell writes to Git settings files that need no ask: those of a practice line (`find_practice_refusal`),
+    which each go once to a practice repository's own settings file and leave only practice settings there
+    (`are_practice_settings_writes`); a remote written by hand would send a later push on, which `git remote add`
+    asks about (decision 2026-12-27: `연습용 저장소는 예야`; GitHub-linked ones stay asked)."""
+    is_line_practice = bool(practice.settings_writes) and practice.refusal is None
+
+    return [write.call for write in practice.settings_writes] if is_line_practice else []
+
+
+def is_known_printing(call: CommandCall) -> bool:
+    """An `echo` or `printf` whose printed text the hook knows before the line runs (`read_printed_text`), with no
+    words `xargs` adds."""
+    return not call.appends_words and read_printed_text(call) is not None
+
+
+def is_settings_file_path(path: str) -> bool:
+    return Path(path).parts[-2:] == (GIT_DIRECTORY_NAME, GIT_SETTINGS_FILE_NAME)
+
+
+def list_placed_writes(call: CommandCall) -> list[str]:
+    """Where a call writes, links resolved, so a link an earlier call made cannot hide a write into a Git folder or
+    give one file two spellings (review of the code, 2026-12-30); a place relative to a folder known only when the
+    line runs stays as written, which no practice check accepts."""
+    places = [join_folder(call.cwd, path) for path in call.list_changed_files()]
+
+    return [os.path.realpath(place) if os.path.isabs(place) else place for place in places]
+
+
+def find_settings_root(path: str) -> str:
+    """The repository folder whose `.git/config` a path names."""
+    return str(Path(path).parent.parent)
+
+
+def are_practice_settings_writes(practice: PracticeLine) -> bool:
+    """Whether each settings write goes to a file, links resolved, that no other write on the line names, since a
+    setting can be written in pieces under two spellings of one path (review of the code, 2026-12-30), and leaves
+    only practice settings there (`leaves_practice_settings`)."""
+    writes = practice.settings_writes
+    paths = [path for write in writes for path in write.paths]
+
+    return all(
+        paths.count(path) == 1 and leaves_practice_settings(path, write.call, practice.session_id)
+        for write in writes
+        for path in write.paths
+    )
+
+
+def leaves_practice_settings(path: str, call: CommandCall, session_id: str | None) -> bool:
+    """Whether a practice repository's `.git/config`, an ordinary file with one name or not there yet, so the write
+    cannot reach another repository's settings through a hard link, still holds only practice settings after the
+    write, read by Git from the text it would hold whether the write appends or replaces."""
+    try:
+        is_own_file = is_single_plain_file(path)
+    except FileNotFoundError:
+        current = ""
+        is_own_file = True
+    else:
+        current = Path(path).read_text(encoding=SETTINGS_ENCODING, errors=REPLACE_ERRORS) if is_own_file else ""
+    text = read_printed_text(call) or ""
+
+    return (
+        is_own_file
+        and is_practice_repository(Path(find_settings_root(path)), session_id)
+        and all(reads_as_practice_settings(start + text) for start in (current, ""))
+    )
+
+
+def reads_as_practice_settings(text: str) -> bool:
+    try:
+        names = list_text_setting_names(text)
+    except GitReadError:
+        return False
+    else:
+        return all(map(is_practice_setting, names))
 
 
 def list_git_config_file_writes(calls: list[CommandCall]) -> list[CommandCall]:
@@ -1579,17 +1906,13 @@ def run_status(git_command: GitCommand, pathspecs: list[str], add_arguments: Add
     base = make_git_base(git_command, work_dir)
     ignored = ["--ignored=matching"] if add_arguments.includes_ignored else []
     status = ["status", "--porcelain=v1", "-z", "--untracked-files=all", *ignored, OPTION_END, *pathspecs]
-    names_location = has_git_location_option(git_command) or has_git_location_variable()
+    names_location = git_command.moves_repository() or has_git_location_variable()
     is_repository = find_repository_root(Path(work_dir)) is not None or names_location
     root = run_git_output([*base, "rev-parse", "--show-toplevel"]).strip() if is_repository else ""
     programs_off = [*NO_FILE_MONITOR_OPTIONS, *list_filter_off_options(base)] if root else []
     output = run_git_output([*base, *programs_off, *status]) if root else ""
 
     return root, parse_status_paths(output, add_arguments)
-
-
-def has_git_location_option(git_command: GitCommand) -> bool:
-    return any(option.startswith(GIT_LOCATION_OPTIONS) for option in git_command.global_options)
 
 
 def make_git_base(git_command: GitCommand, work_dir: str) -> list[str]:

@@ -165,7 +165,7 @@ try:
         writes_other_repository,
     )
     from tool_calls import read_command
-    from workflow_policy import GitReadError, list_filter_off_options
+    from workflow_policy import SCRATCH_ROOT, GitReadError, list_filter_off_options
     from workflow_rerun import RerunCallJudgment, describe_refusal, judge_rerun_calls
 except Exception as error:
     IMPORT_ERROR: Exception | None = error
@@ -348,7 +348,6 @@ _MOVE_PROGRAM = "mv"
 _LINK_PROGRAM = "ln"
 _CONTENTS_COPY_PROGRAM = "ditto"
 _CONTENTS_SUFFIXES = (os.sep, os.sep + ".")
-_SCRATCH_ROOT = "/tmp/claude-{uid}"
 _ENTRYPOINT_VARIABLE = "CLAUDE_CODE_ENTRYPOINT"
 _INSTALL_SCRIPT = "install.py"
 _INSTALL_OPTIONS = (
@@ -1754,6 +1753,7 @@ _SAFETY_SCRIPTS = frozenset(
         "own_lines",
         "patch_files",
         "path_listing",
+        "plain_files",
         "pr-merge",
         "project_rules",
         "question_log",
@@ -3513,7 +3513,7 @@ def _deletes_only_under(call: CommandCall, roots: Sequence[str]) -> bool:
 
 def _list_exempt_roots(session_id: str) -> list[str]:
     """This session's own temporary folders and the inside of the user's temporary folder, never their roots."""
-    scratch_root = Path(_SCRATCH_ROOT.format(uid=os.getuid()))
+    scratch_root = Path(SCRATCH_ROOT.format(uid=os.getuid()))
     scratch_folders = list(scratch_root.glob(f"*/{session_id}")) if session_id and scratch_root.is_dir() else []
     temp_directory = os.environ.get(TEMP_DIRECTORY_VARIABLE)
 

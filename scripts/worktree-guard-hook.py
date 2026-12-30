@@ -91,7 +91,6 @@ from commit_arguments import (
 from dialog_relay import AGENT_ID_KEY, DialogCheck
 from folder_owner import (
     CLAIM_COMMAND,
-    COMMONDIR_FILE,
     FROM_OPTION,
     HAND_OVER_COMMAND,
     SHOW_COMMAND,
@@ -165,6 +164,7 @@ from shell_command import (
     EVERY_OPERAND_WRITERS,
     IN_PLACE_EDITORS,
     LONG_OPTION_PREFIX,
+    MOVE_PROGRAM,
     OPTION_PREFIX,
     TEE_PROGRAM,
     CommandCall,
@@ -173,14 +173,15 @@ from shell_command import (
     find_literal_folder,
     find_script_index,
     parse_git_command,
-    read_installed_program_name,
 )
 from tool_calls import COMMAND_KEY, FILE_PATH_KEYS, SHELL_TOOLS, TERMINAL_TOOL, read_call_folder
 from workflow_policy import (
+    COMMONDIR_FILE,
     GIT_DIRECTORY_NAME,
     GitReadError,
     find_repository_root,
     is_original_checkout,
+    is_scratch_repository,
     read_checkout_policy,
     read_original_checkout,
 )
@@ -272,7 +273,8 @@ _SESSION_VARIABLES = frozenset({HOST_SESSION_VARIABLE, CLI_SESSION_VARIABLE})
 _WORKTREE_RECORD_PATTERN = "worktrees/*/gitdir"
 _OWNER_RECORD_PATTERNS = ("claude-owner*", "*/claude-owner*", "*/*/claude-owner*")
 _WILDCARD_CHARACTERS = "*?["
-_REMOVING_PROGRAMS = frozenset({"rm", "rmdir", "unlink", "mv"})
+_ONLY_REMOVING_PROGRAMS = frozenset({"rm", "rmdir", "unlink"})
+_REMOVING_PROGRAMS = _ONLY_REMOVING_PROGRAMS | {MOVE_PROGRAM}
 _WORKTREE_ADD_ACTION = "add"
 _WORKTREE_ADD_OPTIONS_WITH_VALUE = frozenset({"-b", "-B", "--reason"})
 _UNGUARDED_WORKTREE_ACTIONS = frozenset({"remove", "move"})
@@ -1403,7 +1405,7 @@ def _read_reopened_session(call: CommandCall) -> str | None:
     plan and the code, 2026-12-28). Running the installed tool writes nothing in the folder it is installed in, which
     is a task worktree only while its own tests run there."""
     index = _find_installed_script(call, _TAB_REVIVE_SCRIPT_NAME)
-    is_installed_start = index == 0 or (index == 1 and read_installed_program_name(call.argv[0]) != "")
+    is_installed_start = index == 0 or (index == 1 and call.read_installed_name() != "")
     arguments = call.argv[index + 1 :] if index >= 0 else []
     is_plain = not (call.origin or call.assignments or call.line_variables or call.runs_unread_code)
     is_reopen = (
@@ -1770,7 +1772,7 @@ def _claim_app_worktree(payload: dict[str, Any]) -> None:
 
 def _list_original_reasons(call: CommandCall) -> list[str]:
     """Why a call may not run in the original checkout of a worktree repository, which stays read-only."""
-    written = _list_written_paths(call)
+    written = [path for path in _list_written_paths(call) if not _removes_nothing(call, path)]
     file_reasons = [
         reason for path in written for reason in _list_file_reasons(_join(call.cwd, path), f"writes {path}")
     ]
@@ -1993,10 +1995,13 @@ def _merge_verdicts(verdicts: list[_Verdict]) -> _Verdict:
 
 
 def _find_guarded_original(path: Path) -> Path | None:
-    """The repository root when the path is in an original checkout whose workflow uses worktrees, else None."""
+    """The repository root when the path is in an original checkout whose workflow uses worktrees, else None. A copy in
+    Claude Code's scratch root with a Git folder of its own (`is_scratch_repository`), such as a test clone that
+    carries the workflow file, is a session's own, not the checkout sessions share (approved 2026-12-27: `응 그렇게
+    해줘`, row on a test clone in a temporary folder); one whose `.git` leads to that checkout stays guarded."""
     root = find_repository_root(path)
 
-    if root and is_original_checkout(root) and _is_worktree_workflow(root):
+    if root and is_original_checkout(root) and not is_scratch_repository(root) and _is_worktree_workflow(root):
         return root
     else:
         return None
@@ -2270,6 +2275,18 @@ def _is_ignored(root: Path, path: str) -> bool:
 
 def _is_inside(path: Path, folder: Path) -> bool:
     return path == folder or folder in path.parents
+
+
+def _removes_nothing(call: CommandCall, path: str) -> bool:
+    """Whether a call only removes a path that is not there now, an operand rather than a file it writes, with every
+    word known, which a pattern or a zsh qualifier such as `README.md(N)` is not, and no words `xargs` adds: it
+    leaves the checkout as it is, as a cleanup after a `cd` that may not have run does (approved 2026-12-27: `응
+    그렇게 해줘`, row on a test-folder cleanup read as a write here)."""
+    is_known = call.knows_every_word() and not call.appends_words
+    is_remover = _read_call_program(call) in _ONLY_REMOVING_PROGRAMS and is_known
+    is_operand = path not in call.list_written_files()
+
+    return is_remover and is_operand and not os.path.lexists(join_folder(call.cwd, path))
 
 
 def _is_unguarded_worktree_change(subcommand: str, arguments: list[str]) -> bool:

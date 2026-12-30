@@ -1327,7 +1327,7 @@ def _read_globbed_folder_read(call: CommandCall, program: str, words: list[str])
 
 def _reads_ripgrep_settings(call: CommandCall, options: list[str]) -> bool:
     """Whether ripgrep reads a settings file, which may add options the line does not show."""
-    variables = {*(name for name, _ in call.assignments), *call.line_variables}
+    variables = call.list_set_variables()
     is_set = _RIPGREP_SETTINGS_VARIABLE in variables or bool(os.environ.get(_RIPGREP_SETTINGS_VARIABLE))
 
     return is_set and not any(_starts_long_option(word, (_NO_SETTINGS_OPTION,)) for word in options)
@@ -1819,7 +1819,7 @@ def _reads_pathspec_magic(call: CommandCall) -> bool:
     GIT_LITERAL_PATHSPECS on the call turn off."""
     is_literal = (
         _LITERAL_PATHSPECS_OPTION in call.argv
-        or _LITERAL_PATHSPECS_VARIABLE in {*(name for name, _ in call.assignments), *call.line_variables}
+        or _LITERAL_PATHSPECS_VARIABLE in call.list_set_variables()
         or _LITERAL_PATHSPECS_VARIABLE in os.environ
     )
 

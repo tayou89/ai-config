@@ -5,7 +5,7 @@ description: Review changes, write the commit message, and commit and push witho
 
 # Commit Workflow
 
-All commits MUST go through `~/.claude/scripts/claude-commit.py`. Direct `git commit` is denied by a PreToolUse hook with no bypass. The wrapper enforces the full checklist (subject prefix, line-length, body-lines, bullet-count, internal-terms, amend check, staged-stat review, stage-matches-argv) automatically, so no step can be skipped.
+All commits MUST go through `~/.claude/scripts/claude-commit.py`. Direct `git commit` is denied by a PreToolUse hook with no bypass, apart from a throwaway practice repository already in the session's own temporary folder (its session id's folders in Claude Code's scratch root, its scratchpad included) with no setting beyond those `git init` writes, the author, the default branch, and commit signing, no hook, and no repository inside (decision 2026-12-27). The wrapper enforces the full checklist (subject prefix, line-length, body-lines, bullet-count, internal-terms, amend check, staged-stat review, stage-matches-argv) automatically, so no step can be skipped.
 
 Routine commits and pushes need no user approval (user decision, 2026-11-09): this skill's self-check, the wrapper, the shell guard, and a repository's pre-commit check stand where that approval was. Changes to rules, skills, hooks, and shared settings follow `rule-writing` "Changing the shared configuration" (section 5).
 
