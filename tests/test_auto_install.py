@@ -429,9 +429,11 @@ class ScheduledRunTest(JobTestCase):
         self._write_state()
         self._answer(make_result("stop", "needs-person", "Nothing was installed."), exit_code=4)
         shutil.rmtree(self._paths.bulletin.parent)
+        self._paths.bulletin.parent.write_text("", encoding="utf-8")
         state = self._run()
 
         self.assertEqual(len(state["pending_notices"]), 1)
+        self._paths.bulletin.parent.unlink()
         self._paths.bulletin.parent.mkdir(parents=True)
         self.assertEqual(self._run()["pending_notices"], [])
         self.assertEqual(len(self._read_bulletin()), 1)

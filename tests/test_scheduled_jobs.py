@@ -26,7 +26,13 @@ from workflow_world import REPOSITORY_ROOT, load_script
 scheduled_jobs = load_script("scheduled-jobs")
 launch_agents = scheduled_jobs.launch_agents
 
-COPIED_SCRIPTS = ("scheduled-jobs.py", "launch_agents.py", "atomic_write.py")
+COPIED_SCRIPTS = (
+    "scheduled-jobs.py",
+    "launch_agents.py",
+    "atomic_write.py",
+    "bulletin_lines.py",
+    "integration_lock.py",
+)
 FAKE_RUNNER = f"""#!{sys.executable}
 import json, os, sys
 from pathlib import Path

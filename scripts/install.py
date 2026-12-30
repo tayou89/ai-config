@@ -245,6 +245,7 @@ RUNTIME_SCRIPTS = (
     "tool_protocol.py",
     "hook_failure.py",
     "back-reference-hook.py",
+    "bulletin_lines.py",
     "bulletin-hook.py",
     "skill_gate_records.py",
     "secret_files.py",

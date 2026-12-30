@@ -27,12 +27,12 @@ import time
 from pathlib import Path
 from typing import Any
 
+from bulletin_lines import BULLETIN_PATH
 from tool_protocol import ToolProtocol, print_answer, select_protocol
 
 _HOOK_NAME = "bulletin-hook"
 _CONFIG_DIRECTORY_VARIABLE = "CLAUDE_CONFIG_DIR"
 _DEFAULT_CONFIG_DIRECTORY = "~/.claude"
-_BULLETIN_PATH = Path("Library") / "Application Support" / "Claude" / "side-session-notes" / "bulletin.md"
 _RECORD_DIRECTORY_NAME = "bulletin-notice"
 _RECORD_SUFFIX = ".json"
 _PARTIAL_SUFFIX = ".tmp"
@@ -73,7 +73,7 @@ def _read_hook_input(protocol: ToolProtocol) -> dict[str, Any]:
 
 def _add_notice(protocol: ToolProtocol, hook_input: dict[str, Any]) -> None:
     session_id = hook_input.get(_SESSION_ID_KEY)
-    bulletin = Path.home() / _BULLETIN_PATH
+    bulletin = Path.home() / BULLETIN_PATH
 
     if isinstance(session_id, str) and session_id and bulletin.is_file():
         _show_new_entries(protocol, bulletin, _get_record_directory() / f"{_to_safe_name(session_id)}{_RECORD_SUFFIX}")

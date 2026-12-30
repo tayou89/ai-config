@@ -51,6 +51,7 @@ from enum import Enum
 from pathlib import Path
 from typing import Any, TextIO
 
+from bulletin_lines import BULLETIN_PATH, add_bulletin_line
 from launch_agents import (
     LAUNCHCTL_COMMAND,
     MINIMUM_PYTHON_TEXT,
@@ -72,7 +73,6 @@ CHECKOUT_RECORD_FILE = "checkout"
 INSTALL_SCRIPT = Path("scripts") / "install.py"
 # The job's own copy that the install puts in the Claude folder, which the schedule runs.
 INSTALLED_JOB_SCRIPT = Path("scripts") / "auto-install.py"
-BULLETIN_PATH = Path("Library") / "Application Support" / "Claude" / "side-session-notes" / "bulletin.md"
 RUN_VARIABLE = "AI_CONFIG_AUTO_INSTALL_RUN"
 # Git's own upkeep runs inside the command that starts it rather than detached, so nothing a run's or the clone's Git
 # started outlives it under the job lock (Git 2.43 kept a detached one 0.8 s after a fetch returned, and with these
@@ -148,7 +148,7 @@ AGENT_FILE = Path("Library") / "LaunchAgents" / f"{AGENT_LABEL}.plist"
 AGENT_LOG = Path("Library") / "Logs" / "ai-config" / "auto-install.log"
 BOOTSTRAP_RETRY_SECONDS = 1.0
 # Ignore PYTHON* variables and the user site folder but keep the script's own folder on the import path, which -I
-# drops, since the job imports the modules installed beside it (launch_agents, atomic_write).
+# drops, since the job imports the modules installed beside it (launch_agents, bulletin_lines, and what they import).
 ISOLATION_OPTIONS = ("-E", "-s")
 LOG_LIMIT_BYTES = 1024 * 1024
 INTERVAL_SECONDS = 15 * 60
@@ -1726,19 +1726,12 @@ def describe_status_command() -> str:
 def post_bulletin(bulletin: Path, text: str) -> bool:
     """One line in the shared session bulletin, as the other jobs write; False when it could not be written."""
     computer = COMPUTER_NAMES.get(sys.platform, sys.platform)
-    line = f"- {time.strftime('%Y-%m-%d %H:%M')} · {computer} {BULLETIN_SOURCE} · {one_line(text)} · {describe_status_command()}\n"
 
-    try:
-        with open(bulletin, "a", encoding="utf-8") as handle:
-            handle.write(line)
+    if add_bulletin_line(bulletin, f"{computer} {BULLETIN_SOURCE} · {text} · {describe_status_command()}"):
         return True
-    except OSError as error:
-        log(f"Could not write the bulletin {bulletin} ({error}): {text}")
+    else:
+        log(f"Could not write the bulletin {bulletin}: {text}")
         return False
-
-
-def one_line(text: str) -> str:
-    return " ".join(text.split())
 
 
 def rotate_agent_log(paths: Paths) -> None:
