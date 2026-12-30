@@ -99,7 +99,7 @@ For a large change, after the checklist review, add `--reviewed` before the mess
 ~/.claude/scripts/claude-commit.py --reviewed "<message>" <file1> ...
 ```
 
-The wrapper counts the staged change only: on `--amend` that is the new part, so review the whole amended commit when a series of amends grows past the limit, and on a merge it is only what differs from Git's own automatic merge of the two sides, such as conflict resolutions and hand edits, since the merged branch's lines passed their checks there (user decision, 2026-11-17).
+The wrapper counts the staged change only: on `--amend` that is the new part, so review the whole amended commit when a series of amends grows past the limit, and on a merge it is only what differs from Git's own automatic merge of the two sides, such as conflict resolutions and hand edits (user decision, 2026-11-17).
 
 For amend:
 
@@ -112,7 +112,7 @@ EOF
 
 In a shared checkout, add `--amend` to the 6a command instead. The wrapper rewrites only a commit this session made through it (section 7 and [references/wrapper-steps.md](references/wrapper-steps.md)).
 
-For merge / cherry-pick / other commits where the index is already prepared (re-staging would fail on deleted/renamed paths), use `--no-stage`:
+Run a merge or cherry-pick with `--no-commit`, as the shell guard requires ([references/wrapper-steps.md](references/wrapper-steps.md)), and commit any prepared index (re-staging fails on deleted/renamed paths) with `--no-stage`:
 
 ```bash
 ~/.claude/scripts/claude-commit.py --no-stage "$(cat <<'EOF'
@@ -125,7 +125,7 @@ EOF
 )"
 ```
 
-`--no-stage` skips `git add` and commits the existing index as-is. File args are optional with `--no-stage`; when given, the wrapper still checks that only those files are staged. Stage that index only with the paths this commit should take, named one by one (`git add -A` and `git add .` also take unrelated changes), and check `git diff --cached --stat` before running the wrapper.
+`--no-stage` skips `git add` and commits the existing index as-is; file args are optional, and given ones must be all that is staged. Stage that index only with the paths this commit should take, named one by one (`git add -A` and `git add .` also take unrelated changes), and check `git diff --cached --stat` before running the wrapper.
 
 The wrapper checks the message, waits for this checkout's commit lock, stages exactly the listed files, enforces the scope, secret, and large-change checks of section 5, and commits; run it with a timeout long enough for the lock wait and the pre-commit check, or in the background. On `FAIL exit <n>`, read [references/wrapper-steps.md](references/wrapper-steps.md) for each step and exit code before retrying.
 
@@ -152,7 +152,7 @@ The branch sweep that `pr-merge.py` runs after each merge, and deleting branches
 ## Rules
 
 - Never commit `.env`, auth keys, passwords
-- Carry deferred work over as a change (`git cherry-pick`, `git apply -3`), never by copying whole files, which turns back lines merged since (2026-12-22)
+- Carry deferred work over as a change (`git cherry-pick -n`, `git apply -3`), never by copying whole files, which turns back lines merged since (2026-12-22)
 - In a folder you will commit that is not yet a repository, run `git init` before writing its first file: the write record covers only files inside a repository, so lines written earlier count as not yours and the first commit asks about them
 - Use `git add -A` / `git add .` with caution (the wrapper stages exactly what argv specifies)
 - **No `Co-Authored-By`**, `Generated with ...`, or other auto-generated attribution in commit messages or pull request bodies, even when the tool or harness suggests it; `settings.json` sets `attribution` to empty strings to turn off the harness default

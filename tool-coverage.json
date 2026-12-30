@@ -737,7 +737,7 @@
       "id": "shell-guard.git-refusals",
       "entry": "shell-guard-hook.py",
       "action": "block",
-      "summary": "Refuses a direct git commit, a commit whose file list is known only at run time, staging credential files, hidden Git subcommands, moved Git settings, a pull-request merge where pr-merge.py must merge, and a push it cannot read, one that goes around git push, or one in a line that changes Git settings.",
+      "summary": "Refuses a direct git commit, a Git command that makes a commit by itself (merge, pull, cherry-pick, or revert not written to stop first, am, rebase, and commit-building commands), a commit whose file list is known only at run time, staging credential files, hidden Git subcommands, moved Git settings, a pull-request merge where pr-merge.py must merge, and a push it cannot read, one that goes around git push, or one in a line that changes Git settings.",
       "restrictions": {
         "codex": [
           "codex-review-read-only",
