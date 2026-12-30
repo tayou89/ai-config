@@ -715,7 +715,7 @@ def describe_reverted_change(number: int, change: RevertedChange) -> str:
         f"{change.sample.strip()!r}; if that is meant, add a line saying it reverts {names} to the pull request's body "
         f"(save it with gh pr view {number} --json body --jq .body, add the line, and set it back with "
         f"gh pr edit {number} --body-file <file>) and run this again; otherwise carry the work onto the current base as "
-        "a change (git cherry-pick, or a saved diff with git apply -3), not by copying the file"
+        "a change (git cherry-pick -n and the commit wrapper, or a saved diff with git apply -3), not by copying the file"
     )
 
 

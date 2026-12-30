@@ -3,7 +3,7 @@ name: integration-testing
 description: Run authorized integration or runtime tests with external services, simulators, databases, or brokers; diagnose prerequisites and preserve test evidence; start or restart applications, servers, simulators, or daemons safely; and tell the user before loading the computer on purpose.
 ---
 
-<!-- Adapted from skills/integration-testing/SKILL.md at ecf1a6717ce734157bc8501dc3f241927b654823 -->
+<!-- Adapted from skills/integration-testing/SKILL.md at 9dd77ae94dcc89d7a9a9ff9a9ccb55e6f1e9647b -->
 <!-- Left out or changed on purpose (audited 2026-11-24):
 - The opening authorization line: Codex permissions (codex/MIGRATION.md, "Repeated plan/build/commit approvals").
 - Section 1 probes only the endpoints the test needs, through authorized checks, and does not treat a blocked ping as down; section 4 fixes other repositories only within their own authorized scope: codex/MIGRATION.md, "Runtime test probes and remote fixes".
@@ -90,8 +90,8 @@ Test-time only changes (config switches like `config.test.sim`, simulator-friend
 
 When integrating a test branch into a separate working clone (e.g., a production clone consumes a migration-branch clone through a `file:` reference), move changes between clones via standard git mechanisms — never ad-hoc directory copy:
 
-- **Preferred (no push needed)**: `git fetch ../<other-clone> <branch>` from the consuming clone, then `git checkout <branch>` or `git merge FETCH_HEAD`. Local-to-local fetch keeps the change set transparent and reversible.
-- **Alternative**: `git format-patch` from the source clone → `git am` in the consuming clone.
+- **Preferred (no push needed)**: `git fetch ../<other-clone> <branch>` from the consuming clone, then `git checkout <branch>` or `git merge --no-commit FETCH_HEAD` and a commit through the commit wrapper. Local-to-local fetch keeps the change set transparent and reversible.
+- **Alternative**: `git format-patch` from the source clone → `git apply --3way` in the consuming clone and a commit through the commit wrapper.
 - **Forbidden**: `cp -r <other-clone>/<files> <this-clone>/` or rsync-style copy. Bypasses git tracking, mixes test changes with working tree, and produces unreviewable state.
 - **Symlink-based consumer with two source clones — workflow varies by user habit**: when the downstream consumer uses a `file:` npm symlink and there are multiple parallel source clones (e.g., `library/main` and `library/test-branch`), there are two valid integration patterns. **Confirm with the user which one applies before any environment write**:
   - **Pattern A (consumer ref swap)**: edit the consumer's `package.json` `file:` to point at the test clone, run `npm install` to relink. Revert at session end. The source clones stay on their own branches.

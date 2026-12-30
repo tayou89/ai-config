@@ -5,6 +5,12 @@ Expands the command with shell_command (aliases, functions, wrappers,
 sh -c, eval, scripts, cd and git -C) and applies these checks:
 
   deny  direct git commit; commits go through claude-commit.py
+  deny  a git command that makes a commit by itself: a merge, pull,
+        cherry-pick, or revert not written to stop before committing
+        (--no-commit, --ff-only, --squash), any am or rebase but the
+        lone arguments that end or show a stopped run, and the
+        commit-building commands (commit-tree, replay, fast-import,
+        filter-branch, filter-repo, quiltimport, history, subtree)
   deny  a commit-wrapper call whose file list is known only at run time
   deny  staging or committing .env and other credential files
   ask   a commit-wrapper call with --include-unrecorded, which commits
@@ -267,6 +273,58 @@ class PushRisk:
         return PushRisk(self.text.format(**values), self.test)
 
 
+class CommitChoice(str, Enum):
+    COMMIT = "commit"
+    SQUASH = "squash"
+    FAST_FORWARD = "fast-forward"
+    REBASE = "rebase"
+
+
+class ChoiceValue(str, Enum):
+    """`CONFIGURED` stands for a choice the call leaves to Git's settings, such as `pull.rebase`."""
+
+    YES = "yes"
+    NO = "no"
+    ONLY = "only"
+    CONFIGURED = "configured"
+
+
+@dataclass(frozen=True)
+class CommitStop:
+    """How a git subcommand that makes a commit by itself is written so it stops before one: the arguments that pass
+    when they stand alone (`--abort`), the options it reads as choices, `(option, choice, value)`, the last of each
+    choice winning as in Git, with a value after `=` only for `valued_choices`, the choices it starts from
+    (`defaults`), the sets of choices any one of which stops it, the options that resume a stopped run and commit,
+    the options that change nothing here, taking no value (`flags`), a value in the next word or after `=`
+    (`value_options`), or a value only when attached (`attached_options`), and the actions, named by the first word
+    that is no option, that another check judges (`git subtree push`, a push). A subcommand with no stopping choices
+    always commits, apart from its lone arguments and those actions; any option outside these lists leaves the call
+    unread, since Git also takes a shortened long option (`--comm` for `--commit`; checked with Git 2.54,
+    2026-12-30)."""
+
+    route: str
+    alone: frozenset[str] = frozenset()
+    choices: tuple[tuple[str, CommitChoice, ChoiceValue], ...] = ()
+    valued_choices: frozenset[str] = frozenset()
+    defaults: tuple[tuple[CommitChoice, ChoiceValue], ...] = ()
+    stops: tuple[frozenset[tuple[CommitChoice, ChoiceValue]], ...] = ()
+    resuming: frozenset[str] = frozenset()
+    flags: frozenset[str] = frozenset()
+    value_options: frozenset[str] = frozenset()
+    attached_options: frozenset[str] = frozenset()
+    actions_elsewhere: frozenset[str] = frozenset()
+
+
+@dataclass
+class CommitReading:
+    """`options_end` is the index in the arguments of the word that ends the options, or their count when none does."""
+
+    choices: dict[CommitChoice, ChoiceValue]
+    options_end: int
+    unread_option: str | None = None
+    resumes: bool = False
+
+
 _PULL_REQUEST_RISK_TESTS = {
     PullRequestWriteRisk.REWRITES: (AskTest.HARD_TO_UNDO,),
     PullRequestWriteRisk.DELETES_HERE: (AskTest.HARD_TO_UNDO, AskTest.INTERRUPTS),
@@ -321,6 +379,45 @@ COMMIT_REASON = (
     "amend check, stages exact files, prints diff --cached --stat "
     "plus verification table, then invokes git commit via subprocess "
     "so this hook does not re-fire."
+)
+COMMIT_MAKING_REASON = (
+    "{command}{origin} makes a commit by itself, outside ~/.claude/scripts/claude-commit.py, the only way commits are "
+    "made, so the wrapper's checks would not run on it. {route}"
+)
+UNREAD_COMMIT_OPTION_REASON = (
+    "{command}{origin} holds an option the shell guard does not read ({option}), so it cannot tell whether the call "
+    "stops before committing: write each option in full and apart, as git {subcommand} -h lists them, or leave it out. "
+    "{route}"
+)
+UNREAD_COMMIT_WORDS_REASON = (
+    "{command}{origin} holds words known only when the line runs before its end of options (a variable, a pattern, "
+    "or words another program adds), so the shell guard cannot tell whether the call stops before committing: write "
+    "them out, or put the ones that name commits after --. {route}"
+)
+MERGE_COMMIT_ROUTE = (
+    "Run it with --no-commit (or --ff-only), resolve any conflicts, and commit with claude-commit.py --no-stage and a "
+    "Merge: message; git merge --abort and --quit pass alone, and --continue commits, so finish with the wrapper "
+    "instead."
+)
+PULL_COMMIT_ROUTE = (
+    "Run git pull --ff-only, or git pull --no-rebase --no-commit and then commit with claude-commit.py --no-stage and "
+    "a Merge: message."
+)
+PICK_COMMIT_ROUTE = (
+    "Run it with -n (--no-commit) and commit with claude-commit.py --no-stage; git {subcommand} --abort and --quit "
+    "pass alone, and --continue and --skip commit, so finish with the wrapper instead."
+)
+AM_COMMIT_ROUTE = (
+    "Apply the patch with git apply --3way and commit through claude-commit.py; git am --abort, --quit, and "
+    "--show-current-patch pass alone."
+)
+REBASE_COMMIT_ROUTE = (
+    "Merge the base in with git merge --no-commit, or carry commits over with git cherry-pick -n, and commit with "
+    "claude-commit.py --no-stage; git rebase --abort, --quit, --show-current-patch, and --edit-todo pass alone."
+)
+BUILT_COMMIT_ROUTE = (
+    "It builds or rewrites commits by hand, which the wrapper cannot check: make the change as files and commit them "
+    "through claude-commit.py, or leave this step and report it to the user."
 )
 PRACTICE_REFUSAL_NOTE = (
     " A commit in a throwaway practice repository in the scratch root needs no wrapper, but this line does not "
@@ -601,6 +698,250 @@ COMMIT_SUBCOMMAND = "commit"
 PUSH_SUBCOMMAND = "push"
 STAGE_SUBCOMMANDS = frozenset({"add", "stage"})
 PRACTICE_GIT_SUBCOMMANDS = STAGE_SUBCOMMANDS | {COMMIT_SUBCOMMAND}
+MERGE_SUBCOMMAND = "merge"
+PULL_SUBCOMMAND = "pull"
+CHERRY_PICK_SUBCOMMAND = "cherry-pick"
+REVERT_SUBCOMMAND = "revert"
+AM_SUBCOMMAND = "am"
+REBASE_SUBCOMMAND = "rebase"
+PRACTICE_COMMIT_MAKING_SUBCOMMANDS = PRACTICE_GIT_SUBCOMMANDS | {
+    MERGE_SUBCOMMAND,
+    CHERRY_PICK_SUBCOMMAND,
+    REVERT_SUBCOMMAND,
+    AM_SUBCOMMAND,
+    REBASE_SUBCOMMAND,
+}
+COMMIT_CHOICES = (
+    ("--commit", CommitChoice.COMMIT, ChoiceValue.YES),
+    ("--no-commit", CommitChoice.COMMIT, ChoiceValue.NO),
+    ("--squash", CommitChoice.SQUASH, ChoiceValue.YES),
+    ("--no-squash", CommitChoice.SQUASH, ChoiceValue.NO),
+    ("--ff", CommitChoice.FAST_FORWARD, ChoiceValue.YES),
+    ("--no-ff", CommitChoice.FAST_FORWARD, ChoiceValue.NO),
+    ("--ff-only", CommitChoice.FAST_FORWARD, ChoiceValue.ONLY),
+)
+REBASE_OPTION = "--rebase"
+REBASE_CHOICES = (
+    (REBASE_OPTION, CommitChoice.REBASE, ChoiceValue.YES),
+    ("-r", CommitChoice.REBASE, ChoiceValue.YES),
+    ("--rebase=false", CommitChoice.REBASE, ChoiceValue.NO),
+    ("--no-rebase", CommitChoice.REBASE, ChoiceValue.NO),
+)
+PICK_CHOICES = (
+    ("-n", CommitChoice.COMMIT, ChoiceValue.NO),
+    ("--no-commit", CommitChoice.COMMIT, ChoiceValue.NO),
+    ("--commit", CommitChoice.COMMIT, ChoiceValue.YES),
+)
+NO_COMMIT_STOP = frozenset({(CommitChoice.COMMIT, ChoiceValue.NO)})
+SQUASH_STOP = frozenset({(CommitChoice.SQUASH, ChoiceValue.YES)})
+FAST_FORWARD_ONLY_STOP = frozenset({(CommitChoice.FAST_FORWARD, ChoiceValue.ONLY)})
+NO_REBASE_STOP = frozenset({(CommitChoice.REBASE, ChoiceValue.NO)})
+CONFIGURED_REBASE_STOP = frozenset({(CommitChoice.REBASE, ChoiceValue.CONFIGURED)})
+STOPPED_RUN_ACTIONS = frozenset({"--abort", "--quit"})
+RESUMING_ACTIONS = frozenset({"--continue", "--skip"})
+SIGNING_OPTIONS = frozenset({"-S", "--gpg-sign"})
+MERGE_FLAGS = frozenset({
+    "-n",
+    "--stat",
+    "--no-stat",
+    "--summary",
+    "--no-summary",
+    "--compact-summary",
+    "--no-compact-summary",
+    "--no-log",
+    "-e",
+    "--edit",
+    "--no-edit",
+    "--rerere-autoupdate",
+    "--no-rerere-autoupdate",
+    "--verify-signatures",
+    "--no-verify-signatures",
+    "-v",
+    "--verbose",
+    "-q",
+    "--quiet",
+    "--allow-unrelated-histories",
+    "--progress",
+    "--no-progress",
+    "--autostash",
+    "--no-autostash",
+    "--overwrite-ignore",
+    "--no-overwrite-ignore",
+    "--signoff",
+    "--no-signoff",
+    "--verify",
+    "--no-verify",
+    "--no-gpg-sign",
+})
+MERGE_VALUE_OPTIONS = frozenset({
+    "-s",
+    "--strategy",
+    "-X",
+    "--strategy-option",
+    "-m",
+    "--message",
+    "-F",
+    "--file",
+    "--into-name",
+    "--cleanup",
+})
+PULL_FLAGS = frozenset({
+    "-v",
+    "--verbose",
+    "-q",
+    "--quiet",
+    "--progress",
+    "--no-progress",
+    "--no-recurse-submodules",
+    "-n",
+    "--stat",
+    "--no-stat",
+    "--compact-summary",
+    "--no-compact-summary",
+    "--no-log",
+    "--no-signoff",
+    "--edit",
+    "--no-edit",
+    "--verify",
+    "--no-verify",
+    "--verify-signatures",
+    "--no-verify-signatures",
+    "--autostash",
+    "--no-autostash",
+    "--allow-unrelated-histories",
+    "--all",
+    "-a",
+    "--append",
+    "-f",
+    "--force",
+    "-t",
+    "--tags",
+    "--no-tags",
+    "-p",
+    "--prune",
+    "--dry-run",
+    "-k",
+    "--keep",
+    "--unshallow",
+    "--update-shallow",
+    "-4",
+    "--ipv4",
+    "-6",
+    "--ipv6",
+    "--show-forced-updates",
+    "--no-show-forced-updates",
+    "--set-upstream",
+    "--no-gpg-sign",
+})
+PULL_VALUE_OPTIONS = frozenset({
+    "-s",
+    "--strategy",
+    "-X",
+    "--strategy-option",
+    "--cleanup",
+    "--upload-pack",
+    "--depth",
+    "--shallow-since",
+    "--shallow-exclude",
+    "--deepen",
+    "--refmap",
+    "-o",
+    "--server-option",
+    "--negotiation-tip",
+})
+PULL_ATTACHED_OPTIONS = SIGNING_OPTIONS | {"--recurse-submodules", "--log", "--signoff", "-j", "--jobs"}
+PICK_FLAGS = frozenset({
+    "-e",
+    "--edit",
+    "--no-edit",
+    "-s",
+    "--signoff",
+    "--no-signoff",
+    "--rerere-autoupdate",
+    "--no-rerere-autoupdate",
+    "--no-gpg-sign",
+})
+CHERRY_PICK_FLAGS = PICK_FLAGS | {
+    "-x",
+    "--allow-empty",
+    "--no-allow-empty",
+    "--allow-empty-message",
+    "--no-allow-empty-message",
+    "--keep-redundant-commits",
+    "--no-keep-redundant-commits",
+}
+REVERT_FLAGS = PICK_FLAGS | {"--reference", "--no-reference"}
+PICK_VALUE_OPTIONS = frozenset({"-m", "--mainline", "--strategy", "-X", "--strategy-option", "--cleanup"})
+SUBTREE_SUBCOMMAND = "subtree"
+COMMIT_STOPS: dict[str, CommitStop] = {
+    MERGE_SUBCOMMAND: CommitStop(
+        MERGE_COMMIT_ROUTE,
+        alone=STOPPED_RUN_ACTIONS,
+        choices=COMMIT_CHOICES,
+        stops=(NO_COMMIT_STOP, SQUASH_STOP, FAST_FORWARD_ONLY_STOP),
+        resuming=RESUMING_ACTIONS,
+        flags=MERGE_FLAGS,
+        value_options=MERGE_VALUE_OPTIONS,
+        attached_options=SIGNING_OPTIONS | {"--log"},
+    ),
+    PULL_SUBCOMMAND: CommitStop(
+        PULL_COMMIT_ROUTE,
+        choices=COMMIT_CHOICES + REBASE_CHOICES,
+        valued_choices=frozenset({REBASE_OPTION}),
+        defaults=((CommitChoice.REBASE, ChoiceValue.CONFIGURED),),
+        stops=(
+            FAST_FORWARD_ONLY_STOP | CONFIGURED_REBASE_STOP,
+            FAST_FORWARD_ONLY_STOP | NO_REBASE_STOP,
+            NO_COMMIT_STOP | NO_REBASE_STOP,
+            SQUASH_STOP | NO_REBASE_STOP,
+        ),
+        flags=PULL_FLAGS,
+        value_options=PULL_VALUE_OPTIONS,
+        attached_options=PULL_ATTACHED_OPTIONS,
+    ),
+    CHERRY_PICK_SUBCOMMAND: CommitStop(
+        PICK_COMMIT_ROUTE,
+        alone=STOPPED_RUN_ACTIONS,
+        choices=PICK_CHOICES,
+        stops=(NO_COMMIT_STOP,),
+        resuming=RESUMING_ACTIONS,
+        flags=CHERRY_PICK_FLAGS,
+        value_options=PICK_VALUE_OPTIONS | {"--empty"},
+        attached_options=SIGNING_OPTIONS,
+    ),
+    REVERT_SUBCOMMAND: CommitStop(
+        PICK_COMMIT_ROUTE,
+        alone=STOPPED_RUN_ACTIONS,
+        choices=PICK_CHOICES,
+        stops=(NO_COMMIT_STOP,),
+        resuming=RESUMING_ACTIONS,
+        flags=REVERT_FLAGS,
+        value_options=PICK_VALUE_OPTIONS,
+        attached_options=SIGNING_OPTIONS,
+    ),
+    AM_SUBCOMMAND: CommitStop(
+        AM_COMMIT_ROUTE,
+        alone=STOPPED_RUN_ACTIONS | {"--show-current-patch"},
+    ),
+    REBASE_SUBCOMMAND: CommitStop(
+        REBASE_COMMIT_ROUTE,
+        alone=STOPPED_RUN_ACTIONS | {"--show-current-patch", "--edit-todo"},
+    ),
+    "commit-tree": CommitStop(BUILT_COMMIT_ROUTE),
+    "replay": CommitStop(BUILT_COMMIT_ROUTE),
+    "fast-import": CommitStop(BUILT_COMMIT_ROUTE),
+    "filter-branch": CommitStop(BUILT_COMMIT_ROUTE),
+    "filter-repo": CommitStop(BUILT_COMMIT_ROUTE),
+    "quiltimport": CommitStop(BUILT_COMMIT_ROUTE),
+    "history": CommitStop(BUILT_COMMIT_ROUTE),
+    SUBTREE_SUBCOMMAND: CommitStop(
+        BUILT_COMMIT_ROUTE,
+        value_options=frozenset({"-P", "--prefix", "-m", "--message", "-b", "--branch", "--onto", "--annotate"}),
+        actions_elsewhere=frozenset({PUSH_SUBCOMMAND}),
+    ),
+}
+END_OF_OPTIONS = "--end-of-options"
+SHORT_OPTION_LENGTH = 2
 RISKY_GIT_SUBCOMMANDS = frozenset({COMMIT_SUBCOMMAND, PUSH_SUBCOMMAND}) | STAGE_SUBCOMMANDS
 PUSH_ROUTE_SUBCOMMANDS = (
     frozenset({REMOTE_SUBCOMMAND, GIT_CONFIG_SUBCOMMAND}) | LOW_LEVEL_PUSH_SUBCOMMANDS | frozenset(FOREIGN_PUSH_ACTIONS)
@@ -615,6 +956,7 @@ ADD_OPTIONS_WITH_ARGUMENT = frozenset({PATHSPEC_FILE_OPTION})
 WHOLE_TREE_PATHSPEC = ":/"
 PATHSPEC_MAGIC_PREFIX = ":"
 OPTION_END = "--"
+OPTION_ENDS = frozenset({OPTION_END, END_OF_OPTIONS})
 ATTACHED_REPOSITORY_PREFIX = "-R"
 GIT_FOLDER_SUFFIX = "/.git"
 GH_TARGET_VARIABLES = frozenset({GH_REPOSITORY_VARIABLE, GH_HOST_VARIABLE})
@@ -912,6 +1254,11 @@ def _judge_calls(
     practice = PracticeLine(calls, git_commands, session_id)
     checks = [
         make_git_check("commit", Decision.DENY, functools.partial(find_commit_reasons, git_commands, practice)),
+        make_git_check(
+            "commit-making command",
+            Decision.DENY,
+            functools.partial(find_commit_making_reasons, git_commands, practice),
+        ),
         make_git_check("hidden subcommand", Decision.DENY, functools.partial(find_hidden_subcommand_reasons, calls)),
         make_git_check("unread code", Decision.DENY, functools.partial(find_unread_code_reasons, calls)),
         make_git_check("moved subcommand", Decision.ASK, functools.partial(find_moved_subcommand_reasons, calls)),
@@ -1078,15 +1425,16 @@ def parse_dashed_git_command(call: CommandCall) -> GitCommand | None:
 
 def parse_dynamic_git_command(call: CommandCall) -> GitCommand | None:
     """A git whose program is hidden, as `$(which git) push` is. A subcommand that pushes around git push, changes
-    where pushes go, or changes Git's settings counts only where the line itself hides the program's name, as
-    has_hidden_git_subcommand reads it, since launchers and scripts on disk pass such words to other programs (code
-    review, 2026-12-22)."""
+    where pushes go, changes Git's settings, or makes a commit by itself (`COMMIT_STOPS`) counts only where the line
+    itself hides the program's name, as has_hidden_git_subcommand reads it, since launchers and scripts on disk pass
+    such words to other programs (code review, 2026-12-22)."""
     git_command = parse_git_command(["git", *call.argv[1:]], call.cwd) if call.dynamic_name else None
     hides_program = call.dynamic_name and not call.is_from_script_file and not has_written_name(call.argv[0])
     is_risky = git_command is not None and git_command.subcommand in RISKY_GIT_SUBCOMMANDS
     is_route = git_command is not None and hides_program and is_push_route_subcommand(git_command.subcommand)
+    makes_commit = git_command is not None and hides_program and git_command.subcommand in COMMIT_STOPS
 
-    if is_risky or is_route:
+    if is_risky or is_route or makes_commit:
         return git_command
     else:
         return None
@@ -1106,6 +1454,136 @@ def find_commit_reasons(git_commands: list[tuple[CommandCall, GitCommand]], prac
     note = PRACTICE_REFUSAL_NOTE.format(reason=refusal) if refusal and in_scratch else ""
 
     return [f"{COMMIT_REASON}{note}"] if refusal else []
+
+
+def find_commit_making_reasons(
+    git_commands: list[tuple[CommandCall, GitCommand]],
+    practice: PracticeLine,
+) -> list[str]:
+    """Commits go through the commit wrapper whatever makes them, so a git call that commits by itself, as a merge
+    that needs no help does (follow-up of 2026-12-07: a merge committed past the wrapper), is refused unless it is
+    written to stop before committing (`COMMIT_STOPS`), apart from those on a line that works only in throwaway
+    practice repositories, judged as for a commit with these subcommands counted as practice steps too."""
+    makers = [
+        (git_command, reason)
+        for call, git_command in git_commands
+        if (reason := describe_commit_making(call, git_command)) is not None
+    ]
+    in_scratch = any(git_command.work_dir and is_scratch_path(git_command.work_dir) for git_command, _ in makers)
+    refusal = practice.commit_making_refusal if makers else None
+    note = PRACTICE_REFUSAL_NOTE.format(reason=refusal) if refusal and in_scratch else ""
+
+    return [f"{reason}{note}" for _, reason in makers] if refusal else []
+
+
+def describe_commit_making(call: CommandCall, git_command: GitCommand) -> str | None:
+    """Why a git call makes a commit by itself, or None when it does not: a subcommand outside `COMMIT_STOPS`, or a
+    lone argument that only ends or shows a stopped run or asks for help."""
+    stop = COMMIT_STOPS.get(git_command.subcommand)
+    arguments = git_command.arguments
+    lone = arguments[0].partition(OPTION_VALUE_SEPARATOR)[0] if len(arguments) == 1 else None
+
+    if (
+        stop is None
+        or lone in stop.alone
+        or lone in HELP_FLAGS
+        or find_action(stop, arguments) in stop.actions_elsewhere
+    ):
+        return None
+    else:
+        return describe_commit_options(call, git_command, stop)
+
+
+def find_action(stop: CommitStop, arguments: list[str]) -> str | None:
+    """The first word that is neither an option nor the value of one, which names a subcommand's action."""
+    words = iter(arguments)
+
+    for argument in words:
+        if argument in stop.value_options:
+            next(words, None)
+        elif not argument.startswith(OPTION_PREFIX):
+            return argument
+    return None
+
+
+def describe_commit_options(call: CommandCall, git_command: GitCommand, stop: CommitStop) -> str | None:
+    """Why a call of a subcommand that commits by itself still commits, or None when its options stop it first; one
+    with no stopping choices always commits, whatever its options."""
+    reading = read_commit_options(stop, git_command.arguments)
+    route = stop.route.format(subcommand=git_command.subcommand)
+
+    if stop.stops and hides_commit_options(call, git_command, reading.options_end):
+        return describe_call(UNREAD_COMMIT_WORDS_REASON, call, route=route)
+    elif stop.stops and reading.unread_option:
+        return describe_call(
+            UNREAD_COMMIT_OPTION_REASON,
+            call,
+            option=reading.unread_option,
+            subcommand=git_command.subcommand,
+            route=route,
+        )
+    elif stops_before_commit(stop, reading):
+        return None
+    else:
+        return describe_call(COMMIT_MAKING_REASON, call, route=route)
+
+
+def hides_commit_options(call: CommandCall, git_command: GitCommand, options_end: int) -> bool:
+    """Whether a word known only when the line runs may change how a git call reads its options: a hidden program, words
+    another program adds, or, among its own words before the end of options, one known only then or one that may vanish
+    or split, which moves the words after it (`git merge -m $EMPTY --no-commit`, `git merge -m -- $X`; reviews of the
+    code, 2026-12-30). Its own words are the last words of the call in each way it is parsed."""
+    start = len(call.argv) - len(git_command.arguments)
+    hidden = call.dynamic_words | call.uncounted_words
+
+    return call.dynamic_name or call.unknown_arguments or any(start <= index < start + options_end for index in hidden)
+
+
+def read_commit_options(stop: CommitStop, arguments: list[str]) -> CommitReading:
+    """Read a call's options up to its end of options, skipping words that are an option's value; the first option
+    the guard does not know ends the reading, since the words after it may be its value."""
+    choice_options = {option: (choice, value) for option, choice, value in stop.choices}
+    reading = CommitReading(dict(stop.defaults), len(arguments))
+    words = iter(enumerate(arguments))
+
+    for index, argument in words:
+        name = argument.partition(OPTION_VALUE_SEPARATOR)[0]
+        choice = choice_options.get(argument) or (choice_options.get(name) if name in stop.valued_choices else None)
+        is_option = argument.startswith(OPTION_PREFIX) and argument != OPTION_PREFIX
+
+        if argument in OPTION_ENDS:
+            reading.options_end = index
+            break
+        elif choice:
+            reading.choices[choice[0]] = choice[1]
+        elif argument in stop.resuming:
+            reading.resumes = True
+        elif argument in stop.value_options:
+            next(words, None)
+        elif is_option and not is_known_option(stop, argument):
+            reading.unread_option = argument
+            break
+    return reading
+
+
+def is_known_option(stop: CommitStop, argument: str) -> bool:
+    """An option that changes nothing here: a flag, an option whose value follows `=` or is attached to a short
+    name, or one whose value can only be attached."""
+    name, separator, _ = argument.partition(OPTION_VALUE_SEPARATOR)
+    short_name = "" if argument.startswith(LONG_OPTION_PREFIX) else argument[:SHORT_OPTION_LENGTH]
+    has_attached_value = bool(short_name) and len(argument) > SHORT_OPTION_LENGTH
+    is_value_option = (bool(separator) and name in stop.value_options) or (
+        has_attached_value and short_name in stop.value_options
+    )
+    is_attached_option = name in stop.attached_options or short_name in stop.attached_options
+
+    return argument in stop.flags or is_value_option or is_attached_option
+
+
+def stops_before_commit(stop: CommitStop, reading: CommitReading) -> bool:
+    chosen = set(reading.choices.items())
+
+    return not reading.resumes and any(choices <= chosen for choices in stop.stops)
 
 
 @dataclass
@@ -1135,8 +1613,12 @@ class PracticeLine:
     def refusal(self) -> str | None:
         return find_practice_refusal(self)
 
+    @functools.cached_property
+    def commit_making_refusal(self) -> str | None:
+        return find_practice_refusal(self, PRACTICE_COMMIT_MAKING_SUBCOMMANDS)
 
-def find_practice_refusal(practice: PracticeLine) -> str | None:
+
+def find_practice_refusal(practice: PracticeLine, steps: frozenset[str] = PRACTICE_GIT_SUBCOMMANDS) -> str | None:
     """Why a line is no practice line, or None when it is one: no variable but the author, committer, time zone, and
     language ones on the line, and no repository one in the session; nothing on the line that may make or move a link
     (`may_make_links`), whose target the hook cannot resolve before the line runs, or may make, change, or fill a
@@ -1152,7 +1634,9 @@ def find_practice_refusal(practice: PracticeLine) -> str | None:
     settings_roots = [find_settings_root(path) for write in practice.settings_writes for path in write.paths]
     folders = [git_command.work_dir for _, git_command in git_commands] + settings_roots
     others = [call for call in calls if call not in written]
-    refused_steps = [git_command for call, git_command in git_commands if not is_practice_step(call, git_command)]
+    refused_steps = [
+        git_command for call, git_command in git_commands if not is_practice_step(call, git_command, steps)
+    ]
     unplain_steps = [
         git_command
         for call, git_command in git_commands
@@ -1191,8 +1675,9 @@ def find_outside_refusal(practice: PracticeLine) -> str | None:
     return PRACTICE_OUTSIDE.format(folder=outside.work_dir) if outside else None
 
 
-def is_practice_step(call: CommandCall, git_command: GitCommand) -> bool:
-    """A git call that stages, commits, sets one setting by name and value, or only reads without reaching a remote
+def is_practice_step(call: CommandCall, git_command: GitCommand, steps: frozenset[str]) -> bool:
+    """A git call whose subcommand is one of `steps` (staging and committing, and for the commit-making check also a
+    merge, pick, revert, am, or rebase), sets one setting by name and value, or only reads without reaching a remote
     (`REMOTE_READING_GIT_SUBCOMMANDS`), so no step on the line can remove or move what makes the folder a repository,
     as `git update-ref -d HEAD` does, or run a program, as a fetch from `<name>::` runs `git-remote-<name>`
     (reviews of the code, 2026-12-30)."""
@@ -1204,7 +1689,7 @@ def is_practice_step(call: CommandCall, git_command: GitCommand) -> bool:
     )
     is_local_reading = is_reading_call(call) and git_command.subcommand not in REMOTE_READING_GIT_SUBCOMMANDS
 
-    return git_command.subcommand in PRACTICE_GIT_SUBCOMMANDS or sets_one_setting or is_local_reading
+    return git_command.subcommand in steps or sets_one_setting or is_local_reading
 
 
 def is_practice_git_command(git_command: GitCommand, session_id: str | None) -> bool:
