@@ -465,7 +465,7 @@ class ModeGateTest(GuardTestCase):
 
     def test_observing_an_error_in_the_judgment_logs_it_and_answers_nothing(self) -> None:
         payload = self.make_payload(BYPASS, "Bash", {"command": "true"})
-        broken = mock.patch.object(guard, "expand_calls", side_effect=RuntimeError("broken on purpose"))
+        broken = mock.patch.object(guard, "list_snapshot_readings", side_effect=RuntimeError("broken on purpose"))
         stdin = mock.patch("sys.stdin", io.StringIO(payload))
         stdout = io.StringIO()
         stderr = io.StringIO()
@@ -698,7 +698,7 @@ class JudgmentRecordTest(GuardTestCase):
         kind but not its message (review of the enforcing preparation, 2026-12-05)."""
         hook_input = {**self.make_asked_input(), TOOL_USE_ID_KEY: "repl_inner"}
         records: list[dict[str, Any]] = []
-        broken = mock.patch.object(guard, "expand_calls", side_effect=RuntimeError(SECRET_WORD))
+        broken = mock.patch.object(guard, "list_snapshot_readings", side_effect=RuntimeError(SECRET_WORD))
         keeps_log = mock.patch.object(guard, "_append_log", records.append)
 
         with broken, keeps_log:
@@ -3303,6 +3303,55 @@ class ReplayFindingsTest(GuardTestCase):
                 ),
                 ('cp a "$UNSET_WORD"; cat ~/.claude/settings.json', ASK),
                 ("awk '{print $5}' f > o; cat ~/.claude/settings.json", PASS),
+            ],
+            self.world.other,
+        )
+
+    def test_runs_are_counted_in_each_snapshot_s_shell_alone(self) -> None:
+        """The line runs in one shell, so a name the snapshots define differently runs once there, a function only
+        one snapshot holds is a program elsewhere, and an inner call of a loop's later round is read again, none of
+        which accounts for a second mention (review of plan-shell-snapshot-choice v1, 2026-12-31)."""
+        self.make_program(self.world.config / "scripts" / "commit.py", b"print('commit')\n")
+        snapshots = self.world.config / "shell-snapshots"
+        cp = 'cp a "$(dirname ~/.claude/scripts/commit.py)"'
+        hook = "python3 ~/.claude/scripts/commit.py"
+        loop = f"for i in 1 2; do uv run {hook} y; done"
+        runner_calls = command_calls.expand_calls("Bash", {"command": loop}, str(self.world.other))
+        first = f"alias -- hook='{hook}'\nc () {{\n\t{hook} x\n}}\n"
+        second = f"alias -- hook='{hook} -v'\n"
+
+        self.make_program(snapshots / "snapshot-zsh-a.sh", first.encode())
+        self.make_program(snapshots / "snapshot-zsh-b.sh", second.encode())
+        self.check_commands(
+            [
+                (f"hook x; {cp}; cat ~/.claude/scripts/commit.py", ASK),
+                (f"alias other=ls; hook x; {cp}; cat ~/.claude/scripts/commit.py", ASK),
+                (f"c; {cp}", ASK),
+                (f'{hook} "$(cat m)"; hook x', PASS),
+            ],
+            self.world.other,
+        )
+        self.assertEqual([call.rereads_text for call in runner_calls if call.argv[:1] == ["python3"]], [False, True])
+
+    def test_claude_code_s_find_written_through_eval_is_read(self) -> None:
+        """Bash snapshots write each function as `eval <quoted definition>`, which the guard now reads; Claude Code's
+        `find` there names its program by a versions bundle path the guard does not take for Claude Code's own, so a
+        search in the settings is still asked, as it is for that function written out (review of
+        plan-shell-snapshot-choice v2, 2026-12-31; follow-up row for the bundle path)."""
+        home = self.world.home
+        claude = home / ".local/share/claude/versions/bundles/9.9.9@x/claude.app/Contents/MacOS/claude"
+        config = self.world.config
+        written = FIND_WRAPPER_SNAPSHOT.format(claude=claude, library=home / "Library", home=home)
+        printer = f"{written}\nprintf 'eval %q > /dev/null 2>&1\\n' \"$(declare -f find)\""
+        evaluated = subprocess.run(["bash", "-c", printer], capture_output=True, text=True, check=True).stdout
+
+        self.assertTrue(evaluated.startswith("eval "))
+        self.make_program(claude, b"\xcf\xfa\xed\xfe\x00\x00")
+        self.make_program(config / "shell-snapshots" / "snapshot-bash-1-find.sh", evaluated.encode())
+        self.check_commands(
+            [
+                ("find . -name a.md", PASS),
+                (f"find {config}/skills -name SKILL.md", ASK),
             ],
             self.world.other,
         )

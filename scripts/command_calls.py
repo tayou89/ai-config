@@ -37,6 +37,8 @@ from shell_command import (
     CommandCall,
     expand_bare_command,
     expand_shell_command,
+    join_readings,
+    list_snapshot_definitions,
     split_ssh_command,
 )
 from skill_gate_records import get_config_directory
@@ -213,14 +215,30 @@ class ExpandedCalls:
 
 
 def expand_calls(tool_name: str, tool_input: dict[str, Any], cwd: str | None) -> list[CommandCall]:
-    if tool_name in SHELL_TOOLS:
-        return add_inner_calls(expand_command(read_command(tool_input), cwd)).calls
-    else:
-        return []
+    """The calls of every shell snapshot's reading joined, as `join_readings` sets, so this and the checks that count
+    runs per reading read a line alike (review of the code, 2026-12-31)."""
+    return join_readings(list_snapshot_readings(tool_name, tool_input, cwd))
 
 
 def expand_command(command: str, cwd: str | None) -> list[CommandCall]:
     return expand_shell_command(command, cwd, get_config_directory())
+
+
+def list_snapshot_readings(tool_name: str, tool_input: dict[str, Any], cwd: str | None) -> list[list[CommandCall]]:
+    """The calls a tool call may run as each shell snapshot's shell alone would run it, for a check that counts the
+    runs a line makes, since the calls of every reading together hold a run for each different definition a name has
+    (review of plan-shell-snapshot-choice v1, 2026-12-31); a tool that runs no shell has one reading with no calls."""
+    config_directory = get_config_directory()
+
+    if tool_name in SHELL_TOOLS:
+        command = read_command(tool_input)
+
+        return [
+            add_inner_calls(expand_shell_command(command, cwd, config_directory, definitions=definitions)).calls
+            for definitions in list_snapshot_definitions(config_directory)
+        ]
+    else:
+        return [[]]
 
 
 def add_inner_calls(calls: list[CommandCall]) -> ExpandedCalls:
@@ -257,12 +275,14 @@ def _give_input(inner: CommandCall, outer: CommandCall) -> CommandCall:
     the exact text sees when they are only close to what the command reads (review of the code, 2026-12-01). A file
     the outer call's input comes from stays the outer call's own: the shell opens it in the outer call's folder, and
     listing it again on the inner call would place it in the inner one's and report it twice, so it only makes the
-    inner call's texts approximate."""
+    inner call's texts approximate. An outer call read again, as a loop's later round, starts the same command again,
+    so its inner calls are read again too (review of plan-shell-snapshot-choice v1, 2026-12-31)."""
     return dataclasses.replace(
         inner,
         stdin_texts=[*outer.stdin_texts, *inner.stdin_texts],
         hides_stdin=inner.hides_stdin or outer.hides_stdin,
         approximates_stdin=inner.approximates_stdin or outer.approximates_stdin or bool(outer.input_files),
+        rereads_text=inner.rereads_text or outer.rereads_text,
     )
 
 

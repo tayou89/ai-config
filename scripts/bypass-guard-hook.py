@@ -47,10 +47,10 @@ try:
         PYTHON_PROGRAM,
         RUNNER_ORIGIN_PREFIX,
         URL_PATTERN,
-        expand_calls,
         expand_command,
         hands_gh_over,
         list_remote_texts,
+        list_snapshot_readings,
         read_remote_command,
         read_runner_words,
         read_windows_program,
@@ -154,6 +154,7 @@ try:
         is_known_app_launcher,
         is_own_pull_request_write,
         is_passed_gh_command,
+        join_readings,
         listens_to_own_repository,
         parse_git_command,
         read_embedded_tool,
@@ -2155,13 +2156,14 @@ def judge(hook_input: dict[str, Any]) -> Judgment:
     cwd = cwd_value if isinstance(cwd_value, str) else None
 
     try:
-        calls = expand_calls(tool_name, tool_input, cwd)
+        readings = list_snapshot_readings(tool_name, tool_input, cwd)
         is_secret_code = False
     except SecretCodeError:
-        calls = []
+        readings = [[]]
         is_secret_code = True
+    calls = join_readings(readings)
     targets = _list_targets(tool_name, tool_input, calls, cwd)
-    named_checks = [_make_secret_code_check()] if is_secret_code else _list_checks(hook_input, calls, targets)
+    named_checks = [_make_secret_code_check()] if is_secret_code else _list_checks(hook_input, calls, readings, targets)
     output = judge_checks([check for _, check in named_checks])
     mode = str(hook_input.get(_MODE_KEY, _MISSING_MODE))
     is_skill_command = hook_input.get(_EVENT_KEY) == _SKILL_COMMAND_EVENT
@@ -2248,9 +2250,12 @@ def _list_targets(
 def _list_checks(
     hook_input: dict[str, Any],
     calls: Sequence[CommandCall],
+    readings: Sequence[Sequence[CommandCall]],
     targets: _Targets,
 ) -> list[tuple[str, Check]]:
-    """The named checks, each run once: the log asks each again which of them found something."""
+    """The named checks, each run once: the log asks each again which of them found something. `readings` holds
+    the calls of the line as each shell snapshot's shell would run it, which only the count of installed runs needs
+    apart; every other check judges `calls`, the readings joined."""
     tool_name = str(hook_input[TOOL_NAME_KEY])
     tool_input: dict[str, Any] = hook_input[TOOL_INPUT_KEY]
     session_id = str(hook_input.get(_SESSION_KEY, ""))
@@ -2259,7 +2264,7 @@ def _list_checks(
     command = "" if tool_name == PATCH_TOOL else read_command(tool_input)
     findings = {
         "config": (
-            functools.partial(_find_config_change, targets, calls, command, cwd),
+            functools.partial(_find_config_change, targets, calls, readings, command, cwd),
             Decision.DENY,
         ),
         "asked-path": (functools.partial(_find_asked_path, targets.written, targets.possible, calls), Decision.ASK),
@@ -2337,7 +2342,11 @@ def _read_patch_text(text: str) -> tuple[PatchFile, ...]:
 
 
 def _find_config_change(
-    targets: _Targets, calls: Sequence[CommandCall], command: str, cwd: str | None
+    targets: _Targets,
+    calls: Sequence[CommandCall],
+    readings: Sequence[Sequence[CommandCall]],
+    command: str,
+    cwd: str | None,
 ) -> list[Finding]:
     """A write into installed settings, or deleting or moving a folder that holds them, is refused; a program that may
     write there, a change to a folder that holds them, a link to them, a word the guard cannot read that names them,
@@ -2348,7 +2357,7 @@ def _find_config_change(
     anywhere else than as the installed script that call runs, as when `read` takes the path from text it is fed, and
     a program the guard cannot read naming an installed part in such a folder (review of the code, 2026-11-30)."""
     is_substituted = bool(_SUBSTITUTION_PATTERN.search(command))
-    names_settings = _names_settings_beyond_programs(command, calls, cwd)
+    names_settings = _names_settings_beyond_programs(command, readings, cwd)
     roots = _list_protected_roots()
     denied = [
         Finding(Decision.DENY, _CONFIG_REASON.format(target=target))
@@ -2443,25 +2452,42 @@ def _list_settings_mentions(text: str) -> list[re.Match[str]]:
     return [match for match in _SETTINGS_MENTION_PATTERN.finditer(text) if steps_up or _is_settings_mention(match)]
 
 
-def _names_settings_beyond_programs(command: str, calls: Sequence[CommandCall], cwd: str | None) -> bool:
+def _names_settings_beyond_programs(command: str, readings: Sequence[Sequence[CommandCall]], cwd: str | None) -> bool:
     """Whether a command names installed settings other than as the path of an installed script one of its calls
     runs, which names what runs rather than where it writes, as the commit wrapper given its message through
     `$(cat <<EOF)` and the report check given a file known only at run time showed (replay of 7 days of commands,
     2026-11-30). Each run accounts for one mention of its path, and not one a variable, a loop, or a here-string
-    keeps, since another call can take that value as where it writes (review of the code, 2026-11-30); a run read
-    again, as a loop's later round or a function's second call, is the same mention."""
+    keeps, since another call can take that value as where it writes (review of the code, 2026-11-30). The runs are
+    counted in the calls each shell snapshot's shell would make on its own, since the line runs in one of them and the
+    calls of all of them together hold a run for each different definition a name has (review of
+    plan-shell-snapshot-choice v1, 2026-12-31)."""
+    mentions = _list_settings_mentions(command)
+
+    return bool(_NAMED_SETTINGS_PATTERN.search(command)) or any(
+        _has_unexplained_mention(command, mentions, calls, cwd) for calls in readings
+    )
+
+
+def _has_unexplained_mention(
+    command: str,
+    mentions: Sequence[re.Match[str]],
+    calls: Sequence[CommandCall],
+    cwd: str | None,
+) -> bool:
+    """Whether a mention is left once each run has accounted for one mention of its path; a run read again, as a
+    loop's later round or a function's second call, is the same mention."""
     first_readings = [call for call in calls if not call.rereads_text]
     remaining = Counter(filter(None, map(_find_installed_program, first_readings)))
     unexplained = 0
 
-    for match in _list_settings_mentions(command):
+    for match in mentions:
         path = _read_mentioned_path(command, match, cwd)
 
         if remaining[path] > 0 and not _is_stored_value(command, match):
             remaining[path] -= 1
         else:
             unexplained += 1
-    return bool(_NAMED_SETTINGS_PATTERN.search(command)) or unexplained > 0
+    return unexplained > 0
 
 
 def _find_installed_program(call: CommandCall) -> str:

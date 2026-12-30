@@ -73,6 +73,7 @@ from shell_command import (  # noqa: E402
     _list_remote_repositories,
     expand_shell_command,
     list_gh_command_readings,
+    list_snapshot_definitions,
     parse_git_command,
     read_find_words,
     read_gh_alias,
@@ -3799,6 +3800,190 @@ def _run_shells(text: str, folder: str) -> dict[str, bytes]:
         ).stdout
         for name, command in commands.items()
     }
+
+
+class ShellSnapshotChoiceTest(unittest.TestCase):
+    """The hook cannot tell which shell snapshot a line's shell sources, so the line is read as the shell of every one
+    in the folder would run it, whatever its age (batch task 감17, 2026-12-31: the five newest by modification time
+    left out the snapshot of the oldest running session)."""
+
+    def setUp(self) -> None:
+        temporary = tempfile.TemporaryDirectory()
+
+        self.addCleanup(temporary.cleanup)
+        self.config = Path(temporary.name)
+        self.snapshots = self.config / "shell-snapshots"
+        self.snapshots.mkdir()
+
+    def test_every_snapshot_is_read_whatever_its_age(self) -> None:
+        """The snapshot with the push alias is the oldest of seven, which the five newest left out."""
+        self._write_snapshot("snapshot-zsh-a.sh", "alias -- gp='git push --force'\n", age=600)
+        for index in range(6):
+            self._write_snapshot(f"snapshot-zsh-b{index}.sh", f"alias -- gp='git status'\n# {index}\n", age=index)
+        argvs = [call.argv for call in expand_shell_command("gp", WORK_DIRECTORY, self.config)]
+
+        self.assertIn(["git", "push", "--force"], argvs)
+        self.assertIn(["git", "status"], argvs)
+
+    def test_the_reading_does_not_follow_modification_times(self) -> None:
+        texts = {
+            "snapshot-zsh-a.sh": "alias -- gp='git push --force'\nship () {\n\tgit push origin main\n}\n",
+            "snapshot-zsh-b.sh": "alias -- gp='git status'\nship () {\n\tgit log\n}\n",
+        }
+        readings: list[list[CommandCall]] = []
+
+        for ages in ((10, 20), (20, 10)):
+            for (name, text), age in zip(texts.items(), ages):
+                self._write_snapshot(name, text, age=age)
+            readings.append(expand_shell_command("gp; ship", WORK_DIRECTORY, self.config))
+
+        self.assertEqual(readings[0], readings[1])
+        self.assertIn(["git", "push", "origin", "main"], [call.argv for call in readings[0]])
+
+    def test_an_alias_one_snapshot_lacks_also_runs_as_a_command(self) -> None:
+        self._write_snapshot("snapshot-zsh-a.sh", "alias -- gs='git status'\n")
+        self._write_snapshot("snapshot-zsh-b.sh", "alias -- ll='ls -l'\n")
+        argvs = [call.argv for call in expand_shell_command("gs", WORK_DIRECTORY, self.config)]
+
+        self.assertEqual(argvs, [["git", "status"], ["gs"]])
+
+    def test_each_different_snapshot_s_definitions_are_read_apart(self) -> None:
+        """The line is read as each shell alone would run it, so no reading mixes two snapshots' definitions, and a
+        snapshot that defines the same as another, as one that differs only in its other lines, is read once (review
+        of plan-shell-snapshot-choice v1, 2026-12-31)."""
+        self._write_snapshot("snapshot-zsh-a.sh", "alias -- hook='~/.claude/hooks/a.py'\nalias -- one='git status'\n")
+        self._write_snapshot("snapshot-zsh-b.sh", "alias -- hook='~/.claude/hooks/a.py -v'\n")
+        self._write_snapshot("snapshot-zsh-c.sh", "export PATH=/bin\nalias -- hook='~/.claude/hooks/a.py -v'\n")
+        self._write_snapshot("snapshot-zsh-d.sh", "alias -- gp=ship\n")
+        self._write_snapshot("snapshot-zsh-e.sh", "ship () {\n\tgit push\n}\n")
+        calls = expand_shell_command("hook; gp", WORK_DIRECTORY, self.config)
+        listed = list_snapshot_definitions(self.config)
+
+        self.assertEqual(
+            [call.argv for call in calls],
+            [["~/.claude/hooks/a.py"], ["gp"], ["~/.claude/hooks/a.py", "-v"], ["hook"], ["ship"]],
+        )
+        self.assertEqual(
+            listed,
+            [
+                ShellDefinitions({"hook": "~/.claude/hooks/a.py", "one": "git status"}, {}),
+                ShellDefinitions({"hook": "~/.claude/hooks/a.py -v"}, {}),
+                ShellDefinitions({"gp": "ship"}, {}),
+                ShellDefinitions({}, {"ship": "\tgit push"}),
+            ],
+        )
+        self.assertEqual(list_snapshot_definitions(self.config / "missing"), [ShellDefinitions({}, {})])
+
+    def test_a_function_runs_where_an_alias_of_its_name_is_not_defined(self) -> None:
+        """A shell whose snapshot lacks the alias runs the function of that name another snapshot holds (review of
+        plan-shell-snapshot-choice v1, 2026-12-31)."""
+        self._write_snapshot("snapshot-zsh-a.sh", "alias -- ship='echo safe'\n")
+        self._write_snapshot("snapshot-zsh-b.sh", "ship () {\n\tgit push --force origin main\n}\n")
+        argvs = [call.argv for call in expand_shell_command("ship", WORK_DIRECTORY, self.config)]
+
+        self.assertIn(["echo", "safe"], argvs)
+        self.assertIn(["git", "push", "--force", "origin", "main"], argvs)
+
+    def test_quoted_alias_names_are_read_as_the_shell_reads_them(self) -> None:
+        self._write_snapshot("snapshot-zsh-a.sh", "alias -- 'gp'='git push --force'\n")
+        argvs = [call.argv for call in expand_shell_command("gp", WORK_DIRECTORY, self.config)]
+
+        self.assertEqual(argvs, [["git", "push", "--force"]])
+
+    def test_functions_each_shell_writes_through_eval_are_read(self) -> None:
+        """Claude Code's bash snapshots, and its zsh ones in some settings, write each function as
+        `eval <printf %q of its definition> > /dev/null 2>&1` (its snapshot script, 2.1.357, read 2026-12-31); the
+        text here is what this computer's shells print for that."""
+        definition = "ship() { local target=\"$1\"; git push --force origin \"$target\"; echo 'done'; }; "
+        printers = {
+            "bash": definition + "printf 'eval %q > /dev/null 2>&1\\n' \"$(declare -f ship)\"",
+            "zsh": definition + "printf 'eval %q > /dev/null 2>&1\\n' \"$(typeset -f ship)\"",
+        }
+
+        for shell, printer in printers.items():
+            with self.subTest(shell=shell):
+                text = subprocess.run([shell, "-c", printer], capture_output=True, text=True, check=True).stdout
+                sourced = subprocess.run(
+                    [shell, "-c", f"{text}\ntypeset -f ship"], capture_output=True, text=True, check=False
+                )
+                self._write_snapshot("snapshot-x.sh", text)
+                argvs = [call.argv for call in expand_shell_command("ship main", WORK_DIRECTORY, self.config)]
+
+                self.assertIn("git push --force", sourced.stdout)
+                self.assertIn(["git", "push", "--force", "origin", "main"], argvs)
+
+    def test_an_evaluated_function_runs_to_its_last_brace(self) -> None:
+        """A here-document line that is a lone brace does not end a function written through `eval`, and the
+        `eval --` form reads the same (review of plan-shell-snapshot-choice v1, 2026-12-31)."""
+        definition = "ship() { cat <<'EOF'\n}\nEOF\ngit push --force origin main; }; "
+        printers = {
+            "eval": definition + "printf 'eval %q > /dev/null 2>&1\\n' \"$(declare -f ship)\"",
+            "eval --": definition + "printf 'eval -- %q > /dev/null 2>&1\\n' \"$(declare -f ship)\"",
+        }
+
+        for form, printer in printers.items():
+            with self.subTest(form=form):
+                text = subprocess.run(["bash", "-c", printer], capture_output=True, text=True, check=True).stdout
+                self._write_snapshot("snapshot-x.sh", text)
+                argvs = [call.argv for call in expand_shell_command("ship", WORK_DIRECTORY, self.config)]
+
+                self.assertIn(["git", "push", "--force", "origin", "main"], argvs)
+
+    def test_a_function_printed_with_a_here_document_runs_to_the_brace_that_closes_it(self) -> None:
+        """zsh's `typeset -f` and bash's `declare -f` print a here-document's lines as written, so one that is a lone
+        brace is not the function's end (review of plan-shell-snapshot-choice v2, 2026-12-31)."""
+        definition = "ship() {\ncat <<'EOF'\n}\nEOF\ngit push --force origin main\n}\n"
+        printers = {"bash": definition + "declare -f ship", "zsh": definition + "typeset -f ship"}
+
+        for shell, printer in printers.items():
+            with self.subTest(shell=shell):
+                text = subprocess.run([shell, "-c", printer], capture_output=True, text=True, check=True).stdout
+                self._write_snapshot("snapshot-x.sh", f"{text}alias -- gp='git status'\n")
+                argvs = [call.argv for call in expand_shell_command("ship; gp", WORK_DIRECTORY, self.config)]
+
+                self.assertIn("\n}\n", text)
+                self.assertIn(["git", "push", "--force", "origin", "main"], argvs)
+                self.assertIn(["git", "status"], argvs)
+
+    def test_a_call_the_readings_agree_on_is_listed_as_often_as_one_shell_runs_it(self) -> None:
+        """Each reading numbers its processes from one, so a call in a process two readings agree on is listed once,
+        and a call one shell runs twice stays twice (review of plan-shell-snapshot-choice v2, 2026-12-31)."""
+        self._write_snapshot("snapshot-zsh-a.sh", "alias -- w='touch f'\n")
+        self._write_snapshot("snapshot-zsh-b.sh", "alias -- w='touch f; touch f'\n")
+        calls = expand_shell_command("bash -c 'git status'; w", WORK_DIRECTORY, self.config)
+
+        self.assertEqual([call.argv for call in calls].count(["git", "status"]), 1)
+        self.assertEqual([call.argv for call in calls].count(["touch", "f"]), 2)
+
+    def test_a_snapshot_gone_after_the_listing_is_left_out(self) -> None:
+        self._write_snapshot("snapshot-zsh-a.sh", "alias -- gp='git push'\n")
+        self._write_snapshot("snapshot-zsh-b.sh", "alias -- gp='git status'\n")
+        read_bytes = Path.read_bytes
+
+        def read_unless_gone(path: Path) -> bytes:
+            if path.name == "snapshot-zsh-b.sh":
+                raise FileNotFoundError(path)
+            else:
+                return read_bytes(path)
+
+        with mock.patch.object(Path, "read_bytes", read_unless_gone):
+            argvs = [call.argv for call in expand_shell_command("gp", WORK_DIRECTORY, self.config)]
+
+        self.assertEqual(argvs, [["git", "push"]])
+
+    def test_a_snapshot_that_cannot_be_read_stops_the_reading(self) -> None:
+        denied = mock.patch.object(Path, "read_bytes", side_effect=PermissionError("denied"))
+
+        self._write_snapshot("snapshot-zsh-a.sh", "alias -- gp='git push'\n")
+        with denied, self.assertRaises(PermissionError):
+            expand_shell_command("gp", WORK_DIRECTORY, self.config)
+
+    def _write_snapshot(self, name: str, text: str, age: int = 0) -> None:
+        path = self.snapshots / name
+        moment = 1_800_000_000 - age
+
+        path.write_text(text, encoding="utf-8")
+        os.utime(path, (moment, moment))
 
 
 class RealShellAgreementTest(unittest.TestCase):

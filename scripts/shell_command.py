@@ -13,8 +13,8 @@ from __future__ import annotations
 
 import contextlib
 import dataclasses
+import fnmatch
 import functools
-import hashlib
 import itertools
 import json
 import os
@@ -22,6 +22,7 @@ import re
 import shlex
 import shutil
 import subprocess
+from collections import Counter
 from collections.abc import Iterable, Iterator, Mapping, Sequence
 from dataclasses import dataclass, field
 from enum import Enum
@@ -159,7 +160,6 @@ _APP_BUNDLE_SUFFIX = ".app"
 GIT_TIMEOUT_SECONDS = 3
 SNAPSHOT_DIRECTORY_NAME = "shell-snapshots"
 SNAPSHOT_FILE_PATTERN = "snapshot-*.sh"
-SNAPSHOT_LIMIT = 5
 _SUBSHELL_NUMBERS = itertools.count(1)
 _NESTING_NUMBERS = itertools.count(1)
 _PROCESS_NUMBERS = itertools.count(1)
@@ -554,6 +554,10 @@ FUNCTION_START_PATTERN = re.compile(
     r"^(?:function\s+([^\s()]+)\s*(?:\(\))?|([^\s()]+)\s*\(\))\s*(\{)?\s*$"
 )
 FUNCTION_END_PATTERN = re.compile(r"^\}\s*$")
+_FUNCTION_OPEN_BRACE = "{"
+_EVALUATED_FUNCTION_LINE_PATTERN = re.compile(r"^eval (?:-- )?(.+) > /dev/null 2>&1$")
+_SHELL_QUOTE_CHARACTERS = frozenset("'\"\\")
+_HEREDOC_START_PATTERN = re.compile(r"(?<!<)<<-?(?!<)\s*['\"\\]?[A-Za-z_]")
 FUNCTION_DEFINITION_PATTERN = re.compile(
     r"(?:function[ \t]+([A-Za-z_][A-Za-z0-9_.:-]*)(?:[ \t]*\([ \t]*\))?|([A-Za-z_][A-Za-z0-9_.:-]*)[ \t]*\([ \t]*\))\s*\{(?=\s)"
 )
@@ -2959,6 +2963,8 @@ class GitCommand:
 
 @dataclass
 class ShellDefinitions:
+    """The aliases and function bodies one shell snapshot gives, the last of a name winning as the shell's does."""
+
     aliases: dict[str, str]
     functions: dict[str, str]
 
@@ -8620,17 +8626,46 @@ def expand_shell_command(
     environment: Mapping[str, str] | None = None,
     read_file: Callable[[str], str | None] | None = None,
     cwd_guess: str | None = None,
+    *,
+    definitions: ShellDefinitions | None = None,
 ) -> list[CommandCall]:
     """The calls a command line may run, with the user's shell aliases and functions and git aliases followed, reading
     each script it runs with `read_file` (`_read_text_file` when none is given) except the app launchers this
     computer knows, and with `cwd_guess` as the folder a line whose folder is unknown most likely starts in. Every
-    guard reads its line here before judging it, so the store list kept for one judgment starts afresh here."""
+    guard reads its line here before judging it, so the store list kept for one judgment starts afresh here. The hook
+    cannot tell which shell snapshot the line's shell sources, so the line is read once with each different one's
+    `definitions` as that shell alone would run it, never mixing two snapshots' definitions as no shell does
+    (batch task 감17 and review of its plan v1, 2026-12-31), and the readings are joined (`join_readings`)."""
     clear_resolved_stores()
-    definitions = load_shell_definitions(config_directory)
+    definition_sets = list_snapshot_definitions(config_directory) if definitions is None else [definitions]
     readers = (read_git_alias, read_gh_alias, read_file or _read_text_file)
-    expander = CommandExpander(definitions, *readers, is_app_launcher=is_known_app_launcher)
+    expanders = [
+        CommandExpander(snapshot, *readers, is_app_launcher=is_known_app_launcher) for snapshot in definition_sets
+    ]
 
-    return expander.expand(command, cwd, environment, cwd_guess)
+    return join_readings([expander.expand(command, cwd, environment, cwd_guess) for expander in expanders])
+
+
+def join_readings(readings: Sequence[Sequence[CommandCall]]) -> list[CommandCall]:
+    """The calls of every reading, each call as many times as the reading that has it most often, so a line that runs
+    no definition the snapshots disagree on gives the calls one reading gives, and a check that counts a call's
+    repeats sees as many as one shell makes (review of plan-shell-snapshot-choice v2, 2026-12-31). Calls are compared
+    by their text form, since their list fields make them unhashable, with each reading's processes numbered again
+    from one (`_number_processes_from_one`)."""
+    most_per_reading: Counter[str] = Counter()
+    calls: list[CommandCall] = []
+
+    for reading in readings:
+        count_in_reading: Counter[str] = Counter()
+
+        for call in _number_processes_from_one(reading):
+            key = repr(call)
+
+            count_in_reading[key] += 1
+            if count_in_reading[key] > most_per_reading[key]:
+                calls.append(call)
+        most_per_reading |= count_in_reading
+    return calls
 
 
 def list_array_value_texts(text: str) -> list[str]:
@@ -8807,56 +8842,137 @@ def _is_file_write(operator: str, target: str) -> bool:
     return operator in FILE_WRITE_OPERATORS and target not in NULL_DEVICE_TARGETS and not is_duplication
 
 
-def load_shell_definitions(config_directory: Path) -> ShellDefinitions:
-    snapshot_directory = config_directory / SNAPSHOT_DIRECTORY_NAME
-    definitions = ShellDefinitions({}, {})
-    seen_digests: set[str] = set()
+def _number_processes_from_one(reading: Sequence[CommandCall]) -> list[CommandCall]:
+    """The calls with their processes numbered in the order the reading first names them, so two readings that agree
+    on a process give it the same number where the expander's numbers run on across readings. A process of one
+    reading may then share its number with an unrelated one of another, which only puts more calls in one lineage,
+    and the one check that follows lineage, `is_orca_rerouted`, then finds a routing change reaching more Orca calls
+    and asks more, never less (review of plan-shell-snapshot-choice v2, 2026-12-31)."""
+    numbers: dict[int, int] = {}
 
-    for content in _read_snapshots(snapshot_directory):
-        digest = hashlib.sha1(content).hexdigest()
+    return [
+        dataclasses.replace(
+            call,
+            process_lineage=tuple(numbers.setdefault(number, len(numbers) + 1) for number in call.process_lineage),
+        )
+        if call.process_lineage
+        else call
+        for call in reading
+    ]
 
-        if digest not in seen_digests:
-            seen_digests.add(digest)
-            _read_snapshot(content.decode(_TEXT_ENCODING, errors="replace").splitlines(), definitions)
-    return definitions
+
+def list_snapshot_definitions(config_directory: Path) -> list[ShellDefinitions]:
+    """The definitions of each shell snapshot, each different set once, or one empty set when there is no snapshot."""
+    snapshots = [
+        _read_snapshot(content.decode(_TEXT_ENCODING, errors=REPLACE_ERRORS).splitlines())
+        for content in dict.fromkeys(_read_snapshots(config_directory / SNAPSHOT_DIRECTORY_NAME))
+    ]
+    different = [snapshot for index, snapshot in enumerate(snapshots) if snapshot not in snapshots[:index]]
+
+    return different or [ShellDefinitions({}, {})]
 
 
 def _read_snapshots(snapshot_directory: Path) -> list[bytes]:
+    """Every snapshot in the folder, in name order. The folder held one for each running Claude Code process (six
+    files for six processes, 2026-12-31), and the hook cannot tell which one its session's shell sources, so none is
+    chosen by when it was written: the five newest by modification time left out the oldest running session's
+    (2026-12-31). A folder that is not there holds none, and a snapshot gone between the listing and the read is left
+    out, as one its process removed; any other failure to read raises, so no guard judges a line without the
+    definitions its shell may have."""
     try:
-        snapshots = sorted(snapshot_directory.glob(SNAPSHOT_FILE_PATTERN), key=lambda path: path.stat().st_mtime)
-        return [snapshot.read_bytes() for snapshot in snapshots[-SNAPSHOT_LIMIT:]]
-    except OSError:
+        names = sorted(fnmatch.filter(os.listdir(snapshot_directory), SNAPSHOT_FILE_PATTERN))
+    except FileNotFoundError:
         return []
+    else:
+        contents = [_read_existing_bytes(snapshot_directory / name) for name in names]
+
+        return [content for content in contents if content is not None]
 
 
-def _read_snapshot(lines: list[str], definitions: ShellDefinitions) -> None:
+def _read_existing_bytes(path: Path) -> bytes | None:
+    try:
+        return path.read_bytes()
+    except FileNotFoundError:
+        return None
+
+
+def _read_snapshot(lines: list[str]) -> ShellDefinitions:
+    definitions = ShellDefinitions({}, {})
     index = 0
 
     while index < len(lines):
         index = _read_snapshot_entry(lines, index, definitions)
+    return definitions
 
 
 def _read_snapshot_entry(lines: list[str], index: int, definitions: ShellDefinitions) -> int:
+    """One alias, one function, or one function Claude Code writes as `eval <quoted definition> > /dev/null 2>&1`, as
+    its bash snapshots do for every function and its zsh ones in some settings (the snapshot script of Claude Code
+    2.1.357, read 2026-12-31). Names are read as the shell reads the quoted ones `alias` and `typeset -f` print."""
     line = lines[index]
     alias_match = ALIAS_LINE_PATTERN.match(line)
     function_match = FUNCTION_START_PATTERN.match(line)
+    evaluated_match = _EVALUATED_FUNCTION_LINE_PATTERN.match(line)
 
     if alias_match:
-        definitions.aliases[alias_match.group(1)] = decode_shell_word(alias_match.group(2))
+        definitions.aliases[_read_snapshot_name(alias_match.group(1))] = decode_shell_word(alias_match.group(2))
         return index + 1
     elif function_match:
-        name = function_match.group(1) or function_match.group(2)
-        has_brace = bool(function_match.group(3))
-        body_start = index + 1 if has_brace or lines[index + 1:index + 2] != ["{"] else index + 2
-        body_end = next(
-            (position for position in range(body_start, len(lines)) if FUNCTION_END_PATTERN.match(lines[position])),
-            len(lines),
-        )
+        body_end = _find_function_end(lines, index)
 
-        definitions.functions[name] = "\n".join(lines[body_start:body_end])
+        _add_snapshot_function(lines[index:body_end], function_match, definitions)
         return body_end + 1
+    elif evaluated_match:
+        _read_evaluated_function(decode_shell_word(evaluated_match.group(1)).splitlines(), definitions)
+        return index + 1
     else:
         return index + 1
+
+
+def _read_evaluated_function(lines: list[str], definitions: ShellDefinitions) -> None:
+    function_match = FUNCTION_START_PATTERN.match(lines[0]) if lines else None
+
+    if function_match:
+        _add_snapshot_function(lines[: _find_function_end(lines, 0)], function_match, definitions)
+
+
+def _find_function_end(lines: list[str], start: int) -> int:
+    """The line of the lone brace that closes the function whose header is at `start`, or the line count when there is
+    none. A here-document in the body may hold a lone brace, which zsh's `typeset -f` and bash's `declare -f` print
+    as written (zsh 5.9, 2026-12-31), so then the close is the first lone brace the shell's grammar reads as one;
+    looking for here-documents only decides whether to ask the grammar, since `<<<` or `$(( a << b ))` read as
+    one would end the body at the file's end (review of plan-shell-snapshot-choice v1 and v2, 2026-12-31)."""
+    later_braces = (index for index in range(start + 1, len(lines)) if FUNCTION_END_PATTERN.match(lines[index]))
+    first_brace = next(later_braces, len(lines))
+    may_hold_heredoc = any(_HEREDOC_START_PATTERN.search(line) for line in lines[start:first_brace])
+    lone_braces = itertools.chain([first_brace], later_braces)
+    closing_braces = (end for end in lone_braces if _is_whole_function("\n".join(lines[start : end + 1])))
+
+    return next(closing_braces, first_brace) if may_hold_heredoc else first_brace
+
+
+@functools.cache
+def _is_whole_function(text: str) -> bool:
+    """Whether the text is one whole function definition; each snapshot repeats most functions of the others, so each
+    text is read once."""
+    commands = _Lexer(text).parse()
+
+    return bool(commands) and commands[0].function_definition is not None
+
+
+def _read_snapshot_name(word: str) -> str:
+    """A name as the shell reads it, read through the quotes only when it has any, since decoding every one of the
+    hundreds of names six snapshots hold took most of their reading (2026-12-31)."""
+    return decode_shell_word(word) if _SHELL_QUOTE_CHARACTERS.intersection(word) else word
+
+
+def _add_snapshot_function(lines: list[str], header: re.Match[str], definitions: ShellDefinitions) -> None:
+    """A function from its header line through the line before its closing brace; the opening brace stands on the
+    header or alone on the next line, which bash's `declare -f` writes with a space after it."""
+    name = _read_snapshot_name(header.group(1) or header.group(2))
+    is_brace_alone = not header.group(3) and [line.strip() for line in lines[1:2]] == [_FUNCTION_OPEN_BRACE]
+
+    definitions.functions[name] = "\n".join(lines[2:] if is_brace_alone else lines[1:])
 
 
 def decode_shell_word(raw: str) -> str:
