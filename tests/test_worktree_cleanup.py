@@ -831,7 +831,8 @@ class DirectCleanupTest(unittest.TestCase):
 
 class NotesLinkCleanupTest(unittest.TestCase):
     """Once the work is integrated, links in notes into the worktree are pointed at the original checkout right before
-    the removal, and review records keep what they recorded (2026-12-30)."""
+    the removal, and review records keep what they recorded, a stand-in reviewer's answer with no brief beside it
+    included (2026-12-30)."""
 
     def setUp(self) -> None:
         self.cleanup_world = CleanupWorld(DIRECT_POLICY)
@@ -843,8 +844,7 @@ class NotesLinkCleanupTest(unittest.TestCase):
         self.new = f"file://{self.world.original.resolve()}/task-a.txt"
         self.text = f"See [the change]({self.old}) line 1.\n"
         self.report = self._write_note("report.md")
-        self.answer = self._write_note("reviews/review-topic.md")
-        self._write_note("reviews/review-brief-topic.md")
+        self.answer = self._write_note("reviews/review-topic-answer.md")
 
     def test_integrated_work_points_notes_links_at_the_original_and_leaves_review_records(self) -> None:
         self.world.git(self.world.original, "merge", "-q", "--ff-only", "task-a")
