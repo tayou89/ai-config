@@ -17,6 +17,7 @@ recorded (user decision, 2026-11-17).
 from __future__ import annotations
 
 import errno
+import hashlib
 import json
 import os
 import re
@@ -38,12 +39,17 @@ COMMONDIR_FILE = "commondir"
 GIT_SETTINGS_FILE_NAME = "config"
 WORKTREE_SETTINGS_FILE_NAME = "config.worktree"
 SCRATCH_ROOT = "/tmp/claude-{uid}"
+SESSION_SCRATCHPAD_FOLDER = "s"
 GIT_LOCATION_VARIABLES = ("GIT_DIR", "GIT_WORK_TREE")
 RESTORE_FOLDER = "branch-sweep"
 NO_ORIGINAL_CHECKOUT_MESSAGE = (
     "{folder} has no original checkout: its repository keeps its Git folder elsewhere, as a submodule does"
 )
 _HOOKS_FOLDER_NAME = "hooks"
+_SCRATCHPAD_NUMBER_DIGITS = 12
+_SCRATCHPAD_HASH_LENGTH = 16
+_HEXADECIMAL_BASE = 16
+_SESSION_FOLDER_DEPTH = 2
 _SAMPLE_HOOK_SUFFIX = ".sample"
 # Git lists the files of a repository's index and work tree with no file monitor, which a global setting may name.
 _LISTING_OPTIONS = ("-c", "core.fsmonitor=false", "ls-files", "-z")
@@ -319,10 +325,47 @@ def is_scratch_path(path: str) -> bool:
     return not os.path.islink(root) and os.path.realpath(path).startswith(f"{scratch}{os.sep}")
 
 
+def is_session_scratch_path(path: str, session_id: str | None) -> bool:
+    """Whether a path, links resolved, lies inside one of a session's own temporary folders in the scratch root:
+    `<project>/<session id>` and `s/<number>` (`find_session_scratchpad_number`), which its subagents share, since
+    they run under its session id. The user approved practice repositories only in a session's own temporary folder,
+    so one in another session's stays asked (decision 2026-12-27: `연습용 저장소는 예야`; the master's reading,
+    2026-12-30); a session id that is missing or no plain folder name matches no folder."""
+    if session_id and _is_folder_name(session_id) and is_scratch_path(path):
+        scratch = os.path.realpath(SCRATCH_ROOT.format(uid=os.getuid()))
+        parts = Path(os.path.realpath(path)).relative_to(scratch).parts
+        is_numbered = len(parts) >= _SESSION_FOLDER_DEPTH and parts[0] == SESSION_SCRATCHPAD_FOLDER
+        own_name = find_session_scratchpad_number(session_id) if is_numbered else session_id
+
+        return len(parts) >= _SESSION_FOLDER_DEPTH and parts[1] == own_name
+    else:
+        return False
+
+
+def _is_folder_name(name: str) -> bool:
+    return Path(name).name == name and name != os.pardir
+
+
+def find_session_scratchpad_number(session_id: str) -> str:
+    """The number of a session's scratchpad folder, `s/<number>/scratchpad` in the scratch root: the first 16
+    hexadecimal digits of the SHA-256 of its session id, as a number, kept to its last 12 decimal digits. Claude Code
+    does not document it; it matched all 14 such folders on this computer against the sessions that made them
+    (Claude Code 2.1.357, observed 2026-12-30), and a folder it does not match counts as another session's."""
+    digest = hashlib.sha256(session_id.encode()).hexdigest()[:_SCRATCHPAD_HASH_LENGTH]
+
+    return str(int(digest, _HEXADECIMAL_BASE) % 10**_SCRATCHPAD_NUMBER_DIGITS).zfill(_SCRATCHPAD_NUMBER_DIGITS)
+
+
 def is_scratch_repository(root: Path) -> bool:
     """A repository in the scratch root whose Git folder is its own (`has_own_git_folder`), so its commits and
     branches stay in that folder; a copy there whose `.git` leads to another repository is that repository."""
     return is_scratch_path(str(root)) and has_own_git_folder(root)
+
+
+def is_session_scratch_repository(root: Path, session_id: str | None) -> bool:
+    """A repository in one of a session's own temporary folders (`is_session_scratch_path`) whose Git folder is its
+    own (`has_own_git_folder`)."""
+    return is_session_scratch_path(str(root), session_id) and has_own_git_folder(root)
 
 
 def has_own_git_folder(root: Path) -> bool:

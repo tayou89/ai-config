@@ -249,6 +249,8 @@ CODEX_COMMIT_LINE = "git commit -m scripted"
 CODEX_TOOL_ARGUMENTS = ("--tool", "codex")
 CODEX_INPUT_FIELDS = {"turn_id": "turn-1", "model": "gpt-6-astra", "permission_mode": "default", "tool_use_id": "call-1"}
 OTHER_SESSION = "session-other"
+OBSERVED_SESSION = "093ddff5-33c1-4384-a992-940cf346def1"
+OBSERVED_SCRATCHPAD_NUMBER = "749703956938"
 LOG_FILE = "log.md"
 OTHER_FILE = "notes.md"
 BINARY_FILE = "image.bin"
@@ -338,6 +340,12 @@ class GuardCase:
     tab_id: str = ""
     session_id: str = OWN_SESSION
     permission_mode: str = ""
+
+
+def remove_empty_folder(folder: Path) -> None:
+    """Remove a folder a test made in a shared place once it is empty, leaving it while another run still uses it."""
+    with contextlib.suppress(OSError):
+        folder.rmdir()
 
 
 def nest_in_runner(command: str, depth: int) -> str:
@@ -432,6 +440,8 @@ CASES = [
     GuardCase("practice commit", "TZ=UTC LANG=C git commit -qm x", PASS, "practice"),
     GuardCase("practice commit", "X=1 git commit -qm x", DENY, "practice"),
     GuardCase("practice commit", "git -c gpg.ssh.defaultKeyCommand=x commit -qm x", DENY, "practice"),
+    GuardCase("practice commit", "git commit -m x", DENY, "practice", session_id=OTHER_SESSION),
+    GuardCase("practice commit", "git commit -m x", DENY, "practice", session_id=""),
     GuardCase("practice commit", "git config gpg.format ssh && git commit -qm x", DENY, "practice"),
     GuardCase(
         "practice commit",
@@ -1483,6 +1493,8 @@ CASES = [
     GuardCase("push route", "cp other.cfg .git/config", ASK, "pushing"),
     GuardCase("practice settings", "printf '[user]\\n\\tname = x\\n' >> .git/config", PASS, "practice"),
     GuardCase("practice settings", "echo '[core]' >> .git/config", PASS, "practice"),
+    GuardCase("practice settings", "echo '[core]' >> .git/config", ASK, "practice", session_id=OTHER_SESSION),
+    GuardCase("practice settings", "echo '[core]' >> .git/config", ASK, "practice", session_id=""),
     GuardCase("practice settings", "git init -q t && echo '[core]' >> t/.git/config", ASK, "scratch"),
     GuardCase("practice settings", "printf '[remo' >> .git/config", ASK, "practice"),
     GuardCase(
@@ -1629,7 +1641,8 @@ class GuardFixture:
         self.gh_config_directory = self.root / "gh-config"
         self.data_directory = self.root / "data"
         self.temporary_directory = tempfile.TemporaryDirectory(dir=SCRATCH_ROOT)
-        self.temporary_root = Path(self.temporary_directory.name).resolve()
+        self.temporary_root = Path(self.temporary_directory.name).resolve() / OWN_SESSION
+        self.temporary_root.mkdir()
         self.locations = {
             "plain": self.root / "plain",
             "secrets": self.root / "secrets",
@@ -1855,19 +1868,54 @@ class ShellGuardHookTest(unittest.TestCase):
                 for question in questions:
                     self.assertRegex(question, ASK_TEST_LINE_PATTERN)
 
+    def test_a_session_scratchpad_holds_its_own_practice_repositories(self) -> None:
+        """A practice repository counts only in the calling session's own temporary folders, its scratchpad
+        `s/<number>` included, whose number Claude Code takes from the session id (observed for Claude Code 2.1.357,
+        2026-12-30, on this pair); another session's folder, or a call without a session id, is refused as before
+        (decision 2026-12-27: `연습용 저장소는 예야`, in the session's own temporary folder)."""
+        fixture = self.fixture
+        policy = importlib.import_module("workflow_policy")
+        folders = {}
+
+        self.assertEqual(policy.find_session_scratchpad_number(OBSERVED_SESSION), OBSERVED_SCRATCHPAD_NUMBER)
+        for session in (OWN_SESSION, OTHER_SESSION):
+            number = policy.find_session_scratchpad_number(session)
+            scratchpad = Path(SCRATCH_ROOT) / policy.SESSION_SCRATCHPAD_FOLDER / number
+
+            scratchpad.mkdir(parents=True, exist_ok=True)
+            self.addCleanup(remove_empty_folder, scratchpad)
+            folders[session] = Path(tempfile.mkdtemp(dir=scratchpad)).resolve()
+            self.addCleanup(shutil.rmtree, folders[session])
+            fixture.run_git(fixture.root, "init", "-q", str(folders[session] / "practice"))
+        own_practice = folders[OWN_SESSION] / "practice"
+        other_practice = folders[OTHER_SESSION] / "practice"
+        cases = (
+            GuardCase("practice", f"cd {own_practice} && git commit -qm x", PASS),
+            GuardCase("practice", f"cd {own_practice} && git commit -qm x", DENY, session_id=OTHER_SESSION),
+            GuardCase("practice", f"cd {own_practice} && git commit -qm x", DENY, session_id=""),
+            GuardCase("practice", f"cd {other_practice} && git commit -qm x", DENY),
+        )
+        for case in cases:
+            with self.subTest(session=case.session_id, command=case.command):
+                decision, reason = fixture.run_hook(case)
+
+                self.assertEqual(decision, case.expected, reason)
+
     def test_a_repository_in_the_temporary_folder_that_leads_elsewhere_is_no_practice_one(self) -> None:
         """A linked worktree, a link to another checkout, and a Git folder that is a link or a worktree's lead to a
         repository outside the temporary folder, so a commit there still goes through the wrapper (decision
         2026-12-27: `연습용 저장소는 예야` covers only repositories a session made there)."""
         fixture = self.fixture
-        folder = Path(tempfile.mkdtemp(dir=SCRATCH_ROOT)).resolve()
+        holder = Path(tempfile.mkdtemp(dir=SCRATCH_ROOT)).resolve()
+        folder = holder / OWN_SESSION
         worktree = folder / "worktree"
         link = folder / "link"
         git_link = folder / "git-link"
         common = folder / "common"
         practice = folder / "practice"
 
-        self.addCleanup(shutil.rmtree, folder)
+        folder.mkdir()
+        self.addCleanup(shutil.rmtree, holder)
         fixture.run_git(fixture.root, "init", "-q", str(practice))
         fixture.run_git(fixture.locations["detached"], "worktree", "add", "-q", "--detach", str(worktree))
         self.addCleanup(fixture.run_git, fixture.locations["detached"], "worktree", "prune")

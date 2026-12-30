@@ -237,7 +237,7 @@ from workflow_policy import (
     has_session_repository_variable,
     holds_nested_repositories,
     is_scratch_path,
-    is_scratch_repository,
+    is_session_scratch_repository,
     list_filter_off_options,
     list_setting_names,
     list_text_setting_names,
@@ -346,9 +346,10 @@ PRACTICE_PLAIN_REFUSAL = (
     "known only when the line runs, or an option that picks another git"
 )
 PRACTICE_OUTSIDE = (
-    "{folder} is no practice repository: one already there in the scratch root, as Git finds it, with a Git folder of "
-    "its own that shares no file through a link, no setting beyond those git init writes, the author, the default "
-    "branch, and commit signing, no hook, and no repository inside"
+    "{folder} is no practice repository: one already there in this session's own temporary folder (its session id's "
+    "folders in the scratch root, its scratchpad included), as Git finds it, with a Git folder of its own that "
+    "shares no file through a link, no setting beyond those git init writes, the author, the default branch, and "
+    "commit signing, no hook, and no repository inside"
 )
 CREDENTIAL_REASON = (
     "Staging or committing credential files is blocked: {files}. Keep "
@@ -904,7 +905,7 @@ def _judge_calls(
     inner_calls = add_inner_calls(calls).calls
     merge_calls = [call for call in inner_calls if is_pull_request_merge(call) and not is_remote(call)]
     git_environment = find_git_environment_names(calls)
-    practice = PracticeLine(calls, git_commands)
+    practice = PracticeLine(calls, git_commands, session_id)
     checks = [
         make_git_check("commit", Decision.DENY, functools.partial(find_commit_reasons, git_commands, practice)),
         make_git_check("hidden subcommand", Decision.DENY, functools.partial(find_hidden_subcommand_reasons, calls)),
@@ -1117,6 +1118,7 @@ class PracticeLine:
 
     calls: list[CommandCall]
     git_commands: list[tuple[CommandCall, GitCommand]]
+    session_id: str | None
 
     @functools.cached_property
     def settings_writes(self) -> list[SettingsWrite]:
@@ -1165,15 +1167,22 @@ def find_practice_refusal(practice: PracticeLine) -> str | None:
         return PRACTICE_STEP_REFUSAL.format(subcommand=refused_steps[0].subcommand)
     elif unplain_steps:
         return PRACTICE_PLAIN_REFUSAL.format(subcommand=unplain_steps[0].subcommand)
-    elif sets_settings or writes_other_settings or not are_practice_settings_writes(practice.settings_writes):
+    elif sets_settings or writes_other_settings or not are_practice_settings_writes(practice):
         return PRACTICE_SETTING_CHANGE
     else:
-        return find_outside_refusal(git_commands)
+        return find_outside_refusal(practice)
 
 
-def find_outside_refusal(git_commands: list[tuple[CommandCall, GitCommand]]) -> str | None:
+def find_outside_refusal(practice: PracticeLine) -> str | None:
     """Why a git call of the line runs outside a practice repository, asked last since it reads Git for each call."""
-    outside = next((git_command for _, git_command in git_commands if not is_practice_git_command(git_command)), None)
+    outside = next(
+        (
+            git_command
+            for _, git_command in practice.git_commands
+            if not is_practice_git_command(git_command, practice.session_id)
+        ),
+        None,
+    )
 
     return PRACTICE_OUTSIDE.format(folder=outside.work_dir) if outside else None
 
@@ -1194,16 +1203,17 @@ def is_practice_step(call: CommandCall, git_command: GitCommand) -> bool:
     return git_command.subcommand in PRACTICE_GIT_SUBCOMMANDS or sets_one_setting or is_local_reading
 
 
-def is_practice_git_command(git_command: GitCommand) -> bool:
+def is_practice_git_command(git_command: GitCommand, session_id: str | None) -> bool:
     """A git call whose folder is known, given no option that moves its repository, whose repository, as Git finds it
     from that folder with links resolved, is a practice repository."""
     root = find_git_repository(git_command.work_dir) if git_command.work_dir else None
 
-    return root is not None and not git_command.moves_repository() and is_practice_repository(root)
+    return root is not None and not git_command.moves_repository() and is_practice_repository(root, session_id)
 
 
-def is_practice_repository(root: Path) -> bool:
-    """A repository in the scratch root whose Git folder is its own (`is_scratch_repository`), with no worktree
+def is_practice_repository(root: Path, session_id: str | None) -> bool:
+    """A repository in one of the session's own temporary folders whose Git folder is its own
+    (`is_session_scratch_repository`), with no worktree
     settings file Git may read beside its settings, whose settings are all practice ones (`is_practice_setting`),
     which holds no hook, and which holds no repository of its own inside (`holds_nested_repositories`), so nothing
     in it leads to a repository of the user's or GitHub, or runs code the line does not show (decision 2026-12-27:
@@ -1211,7 +1221,9 @@ def is_practice_repository(root: Path) -> bool:
     git_folder = root / GIT_DIRECTORY_NAME
 
     try:
-        is_own = is_scratch_repository(root) and not os.path.lexists(git_folder / WORKTREE_SETTINGS_FILE_NAME)
+        is_own = is_session_scratch_repository(root, session_id) and not os.path.lexists(
+            git_folder / WORKTREE_SETTINGS_FILE_NAME
+        )
         names = list_setting_names(git_folder / GIT_SETTINGS_FILE_NAME) if is_own else None
         is_practice = names is not None and all(map(is_practice_setting, names)) and not has_active_hooks(root)
 
@@ -1436,20 +1448,21 @@ def find_settings_root(path: str) -> str:
     return str(Path(path).parent.parent)
 
 
-def are_practice_settings_writes(writes: list[SettingsWrite]) -> bool:
+def are_practice_settings_writes(practice: PracticeLine) -> bool:
     """Whether each settings write goes to a file, links resolved, that no other write on the line names, since a
     setting can be written in pieces under two spellings of one path (review of the code, 2026-12-30), and leaves
     only practice settings there (`leaves_practice_settings`)."""
+    writes = practice.settings_writes
     paths = [path for write in writes for path in write.paths]
 
     return all(
-        paths.count(path) == 1 and leaves_practice_settings(path, write.call)
+        paths.count(path) == 1 and leaves_practice_settings(path, write.call, practice.session_id)
         for write in writes
         for path in write.paths
     )
 
 
-def leaves_practice_settings(path: str, call: CommandCall) -> bool:
+def leaves_practice_settings(path: str, call: CommandCall, session_id: str | None) -> bool:
     """Whether a practice repository's `.git/config`, an ordinary file with one name or not there yet, so the write
     cannot reach another repository's settings through a hard link, still holds only practice settings after the
     write, read by Git from the text it would hold whether the write appends or replaces."""
@@ -1464,7 +1477,7 @@ def leaves_practice_settings(path: str, call: CommandCall) -> bool:
 
     return (
         is_own_file
-        and is_practice_repository(Path(find_settings_root(path)))
+        and is_practice_repository(Path(find_settings_root(path)), session_id)
         and all(reads_as_practice_settings(start + text) for start in (current, ""))
     )
 
