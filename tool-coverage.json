@@ -649,6 +649,9 @@
         "tool_name",
         "tool_input"
       ],
+      "transcript_keys": [
+        "tool_use_id"
+      ],
       "environment": [
         "MAIN_SESSION_NOTICE",
         "CLAUDE_CONFIG_DIR",
@@ -656,7 +659,7 @@
         "CLAUDE_AUTOCOMPACT_PCT_OVERRIDE",
         "DISABLE_AUTO_COMPACT"
       ],
-      "state": "Reads the transcript, session lineage, project role lists, and handed decisions in notes indexes.",
+      "state": "Reads the transcript, session lineage, project role lists, and handed decisions in notes indexes; keeps each transcript's starter in the Claude folder's .ai-config-install/lineage-starters-v1.json and each day's handed-decision notices.",
       "on_failure": {
         "PreToolUse": "own error: exits 1; failed run: continue",
         "SessionStart": "own error: exits 1; failed run: default",

@@ -84,6 +84,12 @@ _DEFAULT_CONFIG_DIRECTORY = "~/.claude"
 _PROJECTS_FOLDER = "projects"
 _TRANSCRIPT_SUFFIX = ".jsonl"
 _TRANSCRIPT_PATTERN = f"{_PROJECTS_FOLDER}/*/*{_TRANSCRIPT_SUFFIX}"
+# Each transcript's starter, kept by the file's identity (device, inode, size, and change times) and read again only
+# when one of them differs; the version in the name changes when what is kept or how it is read changes.
+_STARTERS_RECORD = Path(".ai-config-install") / "lineage-starters-v1.json"
+_IDENTITY_FIELDS = ("st_dev", "st_ino", "st_size", "st_mtime_ns", "st_ctime_ns")
+_STARTER_ENTRY_LENGTH = len(_IDENTITY_FIELDS) + 1
+_TEMPORARY_SUFFIX = ".tmp"
 _ENTRY_TYPE_KEY = "type"
 _USER_TYPE = "user"
 _META_KEY = "isMeta"
@@ -169,6 +175,14 @@ _TRANSCRIPT_CHUNK_BYTES = 1 << 20
 _TRANSCRIPT_TAIL_BYTES = 32 << 20
 _TIMED_LINE_BYTES = 256 << 10
 _LINE_BREAK_BYTES = b"\n"
+
+
+@dataclass(frozen=True)
+class _StarterEntry:
+    """A transcript's identity when its starter was read, and that starter, "" for none."""
+
+    identity: tuple[int, ...]
+    starter: str
 
 
 @dataclass(frozen=True)
@@ -377,9 +391,8 @@ def find_brief_mark(brief: str) -> BriefMark | None:
 def read_brief_mark(transcript_path: str | None) -> BriefMark | None:
     """The mark on the first line of this session's first prompt, read from its transcript."""
     head = _read_transcript_head(Path(transcript_path)) if transcript_path else None
-    prompt = _find_first_prompt(head) if head is not None else None
 
-    return find_brief_mark(prompt) if prompt else None
+    return _find_head_mark(head)
 
 
 @dataclass
@@ -832,10 +845,7 @@ def _list_running_session_ids() -> set[str]:
 
 
 def count_brief_started_sessions(session_id: str | None, transcript_path: str | None) -> int:
-    """How many sessions a brief marks as started by this one, or 0 when another session started this one.
-
-    Only transcripts written to since this session began can hold such a brief, so the others are not opened.
-    """
+    """How many sessions a brief marks as started by this one, or 0 when another session started this one."""
     if session_id and transcript_path:
         return _count_sessions_started_by(session_id, Path(transcript_path))
     else:
@@ -1035,34 +1045,121 @@ def _get_config_directory() -> Path:
 
 
 def _count_sessions_started_by(session_id: str, own_path: Path) -> int:
+    """Every other transcript whose brief names this session counts, whatever its file time: choosing them by time
+    counted none once the clock stepped back before a child was written (laptop, 2026-12-06)."""
     head = _read_transcript_head(own_path)
-    prompt = _find_first_prompt(head) if head is not None else None
-    mark = find_brief_mark(prompt) if prompt else None
-    started_at = _find_first_time(head) if head is not None else None
+    mark = _find_head_mark(head)
 
-    if started_at is not None and (mark is None or mark.is_top_level):
+    if head is not None and (mark is None or mark.is_top_level):
         resolved_path = own_path.resolve()
-        line = make_starter_line(session_id).encode(_ENCODING)
-        paths = _get_config_directory().resolve().glob(_TRANSCRIPT_PATTERN)
+        paths = [path for path in _get_config_directory().resolve().glob(_TRANSCRIPT_PATTERN) if path != resolved_path]
+        wanted = session_id.casefold()
 
-        return sum(1 for path in paths if _is_brief_started_by(path, resolved_path, line, session_id, started_at))
+        return sum(1 for starter in _read_brief_starters(paths).values() if starter.casefold() == wanted)
     else:
         return 0
 
 
-def _is_brief_started_by(path: Path, own_path: Path, line: bytes, session_id: str, started_at: float) -> bool:
-    """Search the bytes first, so only the few transcripts that name this session are parsed."""
-    try:
-        if path != own_path and path.stat().st_mtime >= started_at:
-            head = _read_transcript_head(path)
-            prompt = _find_first_prompt(head) if head is not None and line in head else None
-            mark = find_brief_mark(prompt) if prompt else None
+def _read_brief_starters(paths: list[Path]) -> dict[str, str]:
+    """Each readable transcript's starter, "" for none, taken from the record beside the transcripts where the file's
+    identity is unchanged, so a hook that runs on many calls reads again only the transcripts written since."""
+    record_path = _get_config_directory() / _STARTERS_RECORD
+    kept = _load_starters(record_path)
+    fresh: dict[str, _StarterEntry] = {}
 
-            return mark is not None and not mark.is_top_level and mark.starter_id == session_id
-        else:
-            return False
+    for path in paths:
+        entry = _read_starter_entry(path, kept.get(str(path)))
+
+        if entry is not None:
+            fresh[str(path)] = entry
+    if fresh != kept:
+        _save_starters(record_path, fresh)
+    return {name: entry.starter for name, entry in fresh.items()}
+
+
+def _read_brief_starter(path: Path) -> str | None:
+    """The session a transcript's brief names as its starter, "" when its first prompt has no such brief or lies
+    beyond the head, and None when the transcript cannot be read."""
+    head = _read_transcript_head(path)
+    mark = _find_head_mark(head)
+
+    if head is None:
+        return None
+    elif mark is not None and not mark.is_top_level:
+        return mark.starter_id
+    else:
+        return ""
+
+
+def _read_starter_entry(path: Path, kept: _StarterEntry | None) -> _StarterEntry | None:
+    """The transcript's starter with its identity, the kept one while the file is unchanged; none for a file that
+    cannot be read or holds no starter line."""
+    identity = _read_identity(path)
+
+    if identity is None:
+        return None
+    elif kept is not None and kept.identity == identity:
+        return kept
+    else:
+        starter = _read_brief_starter(path)
+
+        return _StarterEntry(identity=identity, starter=starter) if starter is not None else None
+
+
+def _read_identity(path: Path) -> tuple[int, ...] | None:
+    """The file's identity before its head is read, so a write after the reading shows as a changed identity."""
+    try:
+        status = path.stat()
+
+        return tuple(getattr(status, field) for field in _IDENTITY_FIELDS)
     except OSError:
-        return False
+        return None
+
+
+def _load_starters(path: Path) -> dict[str, _StarterEntry]:
+    """The kept starters, or none when the record is missing or not in this version's shape, which reads all again."""
+    try:
+        value = json.loads(path.read_text(encoding=_ENCODING))
+    except (OSError, ValueError):
+        return {}
+    else:
+        is_valid = isinstance(value, dict) and all(_is_starter_entry(entry) for entry in value.values())
+        entries = value.items() if is_valid else []
+
+        return {name: _StarterEntry(identity=tuple(entry[:-1]), starter=entry[-1]) for name, entry in entries}
+
+
+def _is_starter_entry(entry: Any) -> bool:
+    return (
+        isinstance(entry, list)
+        and len(entry) == _STARTER_ENTRY_LENGTH
+        and all(type(part) is int for part in entry[:-1])
+        and isinstance(entry[-1], str)
+    )
+
+
+def _save_starters(path: Path, starters: dict[str, _StarterEntry]) -> None:
+    """Replaces the record whole, so a reader never sees half of it; another hook's write meanwhile may be lost, which
+    only means reading those transcripts again."""
+    temporary = path.with_name(f"{path.name}.{os.getpid()}{_TEMPORARY_SUFFIX}")
+    entries = {name: [*entry.identity, entry.starter] for name, entry in starters.items()}
+
+    try:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        _remove_ended_temporaries(path)
+        temporary.write_text(json.dumps(entries), encoding=_ENCODING)
+        os.replace(temporary, path)
+    except OSError:
+        temporary.unlink(missing_ok=True)
+
+
+def _remove_ended_temporaries(path: Path) -> None:
+    """A hook stopped at its time limit leaves its temporary record behind; one whose process has ended is removed."""
+    for temporary in path.parent.glob(f"{path.name}.*{_TEMPORARY_SUFFIX}"):
+        pid = temporary.name.removeprefix(f"{path.name}.").removesuffix(_TEMPORARY_SUFFIX)
+
+        if pid.isascii() and pid.isdecimal() and not is_process_running(int(pid)):
+            temporary.unlink(missing_ok=True)
 
 
 def _read_words_place(transcript_path: str | None, now: float, recent_seconds: int) -> DialogPlace:
@@ -1146,6 +1243,13 @@ def _read_transcript_head(path: Path) -> bytes | None:
         return None
 
 
+def _find_head_mark(head: bytes | None) -> BriefMark | None:
+    """The mark on the first prompt within a transcript's head, None when the head is unreadable or has none."""
+    prompt = _find_first_prompt(head) if head is not None else None
+
+    return find_brief_mark(prompt) if prompt else None
+
+
 def _find_first_prompt(head: bytes) -> str | None:
     """The text of the first user message that is not one Claude Code added itself."""
     entries = (_read_json_line(line) for line in head.splitlines())
@@ -1153,15 +1257,6 @@ def _find_first_prompt(head: bytes) -> str | None:
     prompt = next(prompts, None)
 
     return _read_message_text(prompt) if prompt is not None else None
-
-
-def _find_first_time(head: bytes) -> float | None:
-    """When the transcript's first timed entry was written, in seconds since the epoch."""
-    entries = (_read_json_line(line) for line in head.splitlines())
-    stamps = (entry.get(_TIMESTAMP_KEY) for entry in entries if isinstance(entry, dict))
-    stamp = next((value for value in stamps if isinstance(value, str)), None)
-
-    return _parse_time(stamp) if stamp is not None else None
 
 
 def _parse_time(stamp: str) -> float | None:

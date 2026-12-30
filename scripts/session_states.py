@@ -572,14 +572,39 @@ def _running_sessions(root: str, unreadable: list[Unreadable]) -> dict[str, Json
         unreadable.append({"source": root, "reason": str(error)})
     for row in live:
         host = row["hostSessionId"]
-        previous = found.get(host)
-        is_newer = previous is None or _status_time(
-            row.get("statusUpdatedAt")
-        ) > _status_time(previous.get("statusUpdatedAt"))
 
-        if is_newer and _is_proven_process(row, starts):
-            found[host] = row
+        if _is_proven_process(row, starts):
+            found[host] = _merge_running(found.get(host), row)
     return found
+
+
+# Two live processes of one session write their status with their own clock
+# reading, which steps back on the laptop (2026-12-06), so the verdict cannot
+# follow the larger time: a proven wait wins, and its reason stays only while
+# every waiting row gives the same one. The time picks only which row's other
+# fields are kept, which the verdict does not read.
+def _merge_running(previous: Json | None, row: Json) -> Json:
+    if previous is None:
+        return row
+    else:
+        is_waiting = row["status"] == _RUNNING_WAITING
+        was_waiting = previous["status"] == _RUNNING_WAITING
+        is_later = _status_time(row.get("statusUpdatedAt")) > _status_time(
+            previous.get("statusUpdatedAt")
+        )
+
+        if is_waiting and was_waiting:
+            kept = row if is_later else previous
+            same_reason = row.get("waitingFor") == previous.get("waitingFor")
+            reason = kept.get("waitingFor") if same_reason else None
+
+            return {**kept, "waitingFor": reason}
+        elif is_waiting:
+            return row
+        elif was_waiting:
+            return previous
+        else:
+            return row if is_later else previous
 
 
 # A waiting file counts only while its process is the one that wrote it: a pid
@@ -633,17 +658,16 @@ def _read_session(
                 return _read_running(listed, state, seen, before, projects, unreadable)
             else:
                 return _unreadable_state(path, seen, unreadable)
-        elif saved_at == seen["savedAt"]:
-            if seen["state"] == _UNKNOWN:
-                return _unreadable_state(path, seen, unreadable)
-            else:
-                return seen, True, None
+        elif saved_at == seen["savedAt"] and seen["state"] != _UNKNOWN:
+            return seen, True, None
         else:
-            seen["savedAt"] = saved_at
+            # A saved state counts as read only once a reading of it was taken,
+            # so one that failed is read again while its time stays the same.
             state = _load_app_state(path)
 
             if state is not None:
                 seen["verdict"] = _verdict(state)
+                seen["savedAt"] = saved_at
                 return seen, True, None
             else:
                 return _unreadable_state(path, seen, unreadable)
@@ -672,12 +696,20 @@ def _read_running(
     )
 
     seen["verdict"] = _VERDICT_OTHER
-    seen["askedAt"] = listed["lastActivityAt"] if reads_question else seen["askedAt"]
     if transcript is None:
         seen["isAsking"] = False
         return seen, True, _TRANSCRIPT_MISSING
     elif reads_question:
+        # The question counts as read only once a reading of it was taken: a
+        # transcript missing or failing now is read again on the next tick,
+        # where marking it read first left the session shown as not asking
+        # until it worked again (follow-up 2026-12-07, the same as the band's
+        # Codex records).
         seen["isAsking"], reason = _read_question(transcript, unreadable)
+        seen["askedAt"] = (
+            listed["lastActivityAt"] if reason is None else seen["askedAt"]
+        )
+
         return seen, True, reason
     else:
         return seen, True, None
@@ -769,12 +801,14 @@ def read_states(
 
     try:
         stamp = _store_stamp(places["app_store"])
-        memory["storeStamp"] = stamp
         memory["unread"] = (
             kept["unread"]
             if stamp == kept["storeStamp"]
             else _unread(places["app_store"])
         )
+        # The store counts as read only once a reading of it was taken, so one
+        # that failed is read again while its files stay as they were.
+        memory["storeStamp"] = stamp if memory["unread"] is not None else None
     except OSError:
         memory["unread"] = None
     if memory["unread"] is None:

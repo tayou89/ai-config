@@ -12,11 +12,13 @@ from __future__ import annotations
 import datetime
 import json
 import os
+import re
 import subprocess
 import sys
 import tempfile
 import time
 import unittest
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from typing import Any
 
@@ -35,12 +37,20 @@ NOTICE_TAG = "[MAIN SESSION]"
 TOOL_NOTICE_TEXT = "file changes and long commands go to a subagent, or to a session of their own"
 APPROVED_EXCEPTION_TEXT = "apart from an exception its project's rules record with the user's approval"
 NOT_LOADED_TEXT = f"has not loaded the {LEAD_SKILL} skill"
+SKILL_COMPACTED_TEXT = f"holds no whole text of the {LEAD_SKILL} skill that matches the installed file"
+UNKNOWN_TEXT = f"last Skill tool load of {LEAD_SKILL} left no text this notice can read"
+UNREADABLE_TEXT = f"The installed {LEAD_SKILL} skill file cannot be read"
 SIZE_TEXT = "Its context is about"
 MAIN_SESSION = "local_main"
 TERMINAL_MAIN_SESSION = "0a1b2c3d-0000-4000-8000-000000000001"
 TERMINAL_OTHER_SESSION = "0a1b2c3d-0000-4000-8000-000000000002"
 SESSION_START_STAMP = "2026-11-29T10:00:00Z"
 SESSION_START_TIME = 1_795_946_400
+# Above every system's largest process id (Linux 4,194,304, macOS 99,999), so no process has it.
+ENDED_PID = 4_194_305
+CONCURRENT_HOOKS = 3
+STARTERS_RECORD = Path(".ai-config-install") / "lineage-starters-v1.json"
+STARTED_ONE_TEXT = "started 1 other session and"
 CHILD_SESSION = "local_child"
 GRANDCHILD_SESSION = "local_grandchild"
 OTHER_SESSION = "local_other"
@@ -55,7 +65,15 @@ LISTED_TEXT = "is not under another session and its project's role list names it
 TITLE_TAIL_LIMIT_BYTES = 8 << 20
 TITLE_PIECE_BYTES = 1 << 20
 FILLER_LINE_BYTES = 1_000
-SKILL_CHANGED_TEXT = "skill file was modified after this session last called the Skill tool for it"
+SKILL_CHANGED_TEXT = "skill file differs from the text this session last loaded with the Skill tool"
+SKILL_NOTICE_TEXT = f"The installed {LEAD_SKILL} skill file"
+SKILL_TEXT = "# skill\n\nCoordinate the sessions.\n"
+OLD_SKILL_TEXT = "# skill\n\nCoordinate the sessions the old way.\n"
+SKILL_FRONT_MATTER = f"---\nname: {LEAD_SKILL}\ndescription: Sessions.\n---\n"
+OMITTED_BODY = (
+    f"Skill /{LEAD_SKILL} was loaded earlier (see the invoked-skills reminder above); this is a NEW invocation."
+)
+CUT_SUFFIX = "\n\n[... skill content truncated for compaction; use Read on the skill path if you need the full text]"
 MANAGEMENT_ROLE = "웹사이트 관리"
 DESIGN_ROLE = "웹사이트 디자인"
 DEVELOPMENT_ROLE = "웹사이트 개발"
@@ -71,6 +89,7 @@ MISPLACED_ROLE_LIST = "\n".join(["## Role sessions", "", MANAGEMENT_ITEM, "", "#
 FIRST_REQUEST_TOKENS = 90_000
 SKILL_LOADED_AT = "2026-11-11T09:28:44.763Z"
 SKILL_LOADED_EPOCH = 1_794_389_324.763
+SCRIPT_CALL_ID = "repl_2046913a-0000-4000-8000-000000000000"
 USER_PROMPT_SUBMIT = "UserPromptSubmit"
 PRE_TOOL_USE = "PreToolUse"
 SESSION_START = "SessionStart"
@@ -118,11 +137,52 @@ def make_compaction_record() -> dict[str, Any]:
     return {"type": "system", "subtype": "compact_boundary", "isSidechain": False}
 
 
-def make_skill_load_record(stamp: str, sidechain: bool = False) -> dict[str, Any]:
-    block = {"type": "tool_use", "name": "Skill", "input": {"skill": LEAD_SKILL}}
-    message = {"role": "assistant", "content": [block]}
+def make_skill_load_records(
+    body: str,
+    tool_id: str = "toolu_skill",
+    is_script: bool = False,
+    is_error: bool = False,
+    sidechain: bool = False,
+    arguments: str | None = None,
+) -> list[dict[str, Any]]:
+    """A Skill tool call, its result, and the body Claude Code records; a script's call is recorded in the same form, a
+    Skill call with a repl_ id, with the call and its result marked virtual (Claude Code 2.1.337, read from a session's
+    transcript on 2026-12-07)."""
+    tool_input = {"skill": LEAD_SKILL} if arguments is None else {"skill": LEAD_SKILL, "args": arguments}
+    call = {"type": "tool_use", "id": tool_id, "name": "Skill", "input": tool_input}
+    result = {"type": "tool_result", "tool_use_id": tool_id, "content": "Launching skill", "is_error": is_error}
+    calling = {"role": "assistant", "content": [call]}
+    ending = {"role": "user", "content": [result]}
+    loading = {"role": "user", "content": [{"type": "text", "text": body}]}
+    virtual = {"isVirtual": True} if is_script else {}
 
-    return {"type": "assistant", "isSidechain": sidechain, "timestamp": stamp, "message": message}
+    return [
+        {"type": "assistant", "isSidechain": sidechain, **virtual, "timestamp": SKILL_LOADED_AT, "message": calling},
+        {"type": "user", "isSidechain": sidechain, **virtual, "message": ending},
+        {"type": "user", "isSidechain": sidechain, "isMeta": True, "sourceToolUseID": tool_id, "message": loading},
+    ]
+
+
+def link_records(
+    records: list[dict[str, Any]],
+    parent: str | None = None,
+    prefix: str = "node",
+) -> list[dict[str, Any]]:
+    """The records as Claude Code writes the main chain: each line opens with its parent's id and carries its own, each
+    record the parent of the next, the first under `parent`."""
+    linked: list[dict[str, Any]] = []
+
+    for number, record in enumerate(records):
+        own = f"{prefix}-{number}"
+
+        linked.append({"parentUuid": linked[-1]["uuid"] if linked else parent, **record, "uuid": own})
+    return linked
+
+
+def make_restored_skill_record(body: str) -> dict[str, Any]:
+    skill = {"name": LEAD_SKILL, "path": f"userSettings:{LEAD_SKILL}", "content": body}
+
+    return {"type": "attachment", "isSidechain": False, "attachment": {"type": "invoked_skills", "skills": [skill]}}
 
 
 def make_prompt_record(text: str) -> dict[str, Any]:
@@ -166,7 +226,7 @@ class MainSessionHookTest(unittest.TestCase):
         context = self._read_turn_context()
 
         self.assertTrue(context.startswith(NOTICE_TAG))
-        self.assertIn("started 1 other session and", context)
+        self.assertIn(STARTED_ONE_TEXT, context)
         self.assertIn(APPROVED_EXCEPTION_TEXT, context)
         self.assertIn(
             "about 210k, 22% of the 967k automatic compaction point its settings give, below the 85% context threshold",
@@ -470,7 +530,7 @@ class MainSessionHookTest(unittest.TestCase):
         context = json.loads(output)["hookSpecificOutput"]["additionalContext"]
 
         self.assertTrue(context.startswith(NOTICE_TAG))
-        self.assertIn("started 1 other session and", context)
+        self.assertIn(STARTED_ONE_TEXT, context)
 
     def test_terminal_session_briefed_by_another_is_not_main_even_with_its_own_sessions(self) -> None:
         self._write_transcript(make_prompt_record(make_starter_brief(TERMINAL_OTHER_SESSION)))
@@ -485,14 +545,110 @@ class MainSessionHookTest(unittest.TestCase):
 
         self.assertTrue(json.loads(output)["hookSpecificOutput"]["additionalContext"].startswith(NOTICE_TAG))
 
-    def test_briefs_older_than_the_session_and_other_starters_do_not_count(self) -> None:
+    def test_other_starters_and_quoted_briefs_do_not_count(self) -> None:
         self._write_transcript(make_prompt_record("설정을 정리합니다."))
-        older = self._write_briefed_transcript("older", make_starter_brief(TERMINAL_MAIN_SESSION))
         self._write_briefed_transcript("other", make_starter_brief(TERMINAL_OTHER_SESSION))
         self._write_briefed_transcript("quoted", f"인용: {make_starter_brief(TERMINAL_MAIN_SESSION)!r}")
-        os.utime(older, (time.time(), SESSION_START_TIME - 60))
 
         self.assertEqual(self._run_hook(None, {EVENT_KEY: USER_PROMPT_SUBMIT, "session_id": TERMINAL_MAIN_SESSION}), "")
+
+    def test_brief_with_a_file_time_before_the_session_still_counts(self) -> None:
+        """The laptop clock stepped back after a child was written (2026-12-06), so file times cannot order them."""
+        self._write_transcript(make_prompt_record("설정을 정리합니다."))
+        child = self._write_briefed_transcript("child", make_starter_brief(TERMINAL_MAIN_SESSION))
+
+        os.utime(child, (time.time(), SESSION_START_TIME - 60))
+        output = self._run_hook(None, {EVENT_KEY: USER_PROMPT_SUBMIT, "session_id": TERMINAL_MAIN_SESSION})
+
+        self.assertIn(STARTED_ONE_TEXT, json.loads(output)["hookSpecificOutput"]["additionalContext"])
+
+    def test_transcript_rewritten_with_the_same_time_is_read_again(self) -> None:
+        self._write_transcript(make_prompt_record("설정을 정리합니다."))
+        child = self._write_briefed_transcript("child", "설정을 정리합니다.")
+        hook_input = {EVENT_KEY: USER_PROMPT_SUBMIT, "session_id": TERMINAL_MAIN_SESSION}
+
+        os.utime(child, (time.time(), SESSION_START_TIME + 60))
+        self.assertEqual(self._run_hook(None, hook_input), "")
+        self._write_briefed_transcript("child", make_starter_brief(TERMINAL_MAIN_SESSION))
+        os.utime(child, (time.time(), SESSION_START_TIME + 60))
+        output = json.loads(self._run_hook(None, hook_input))
+
+        self.assertIn(STARTED_ONE_TEXT, output["hookSpecificOutput"]["additionalContext"])
+
+    def test_unreadable_starter_record_is_read_again_from_the_transcripts(self) -> None:
+        self._write_transcript(make_prompt_record("설정을 정리합니다."))
+        self._write_briefed_transcript("child", make_starter_brief(TERMINAL_MAIN_SESSION))
+        record = self._claude_home / STARTERS_RECORD
+
+        record.parent.mkdir(parents=True)
+        record.write_text("{not json", encoding=ENCODING)
+        output = self._run_hook(None, {EVENT_KEY: USER_PROMPT_SUBMIT, "session_id": TERMINAL_MAIN_SESSION})
+
+        self.assertIn(STARTED_ONE_TEXT, json.loads(output)["hookSpecificOutput"]["additionalContext"])
+        self.assertEqual(len(json.loads(record.read_text(encoding=ENCODING))), 1)
+
+    def test_transcript_cut_and_written_again_with_the_same_size_and_time_is_read_again(self) -> None:
+        self._write_transcript(make_prompt_record("설정을 정리합니다."))
+        brief = make_starter_brief(TERMINAL_MAIN_SESSION)
+        child = self._write_briefed_transcript("child", "a" * (len(json.dumps(brief)) - 2))
+        written = child.stat()
+
+        self.assertEqual(self._run_hook(None, {EVENT_KEY: USER_PROMPT_SUBMIT, "session_id": TERMINAL_MAIN_SESSION}), "")
+        with child.open("r+b") as stream:
+            stream.truncate(0)
+            stream.write((json.dumps(make_prompt_record(brief)) + "\n").encode(ENCODING))
+        os.utime(child, ns=(written.st_atime_ns, written.st_mtime_ns))
+        rewritten = child.stat()
+
+        self.assertEqual((rewritten.st_ino, rewritten.st_size), (written.st_ino, written.st_size))
+        self.assertEqual(rewritten.st_mtime_ns, written.st_mtime_ns)
+        self.assertIn(STARTED_ONE_TEXT, self._read_terminal_turn_context())
+
+    def test_transcript_replaced_by_another_file_with_the_same_size_and_time_is_read_again(self) -> None:
+        self._write_transcript(make_prompt_record("설정을 정리합니다."))
+        brief = make_starter_brief(TERMINAL_MAIN_SESSION)
+        child = self._write_briefed_transcript("child", "a" * (len(json.dumps(brief)) - 2))
+        replacement = self._root / "replacement.jsonl"
+        written = child.stat()
+
+        self.assertEqual(self._run_hook(None, {EVENT_KEY: USER_PROMPT_SUBMIT, "session_id": TERMINAL_MAIN_SESSION}), "")
+        replacement.write_text(json.dumps(make_prompt_record(brief)) + "\n", encoding=ENCODING)
+        os.utime(replacement, ns=(written.st_atime_ns, written.st_mtime_ns))
+        os.replace(replacement, child)
+        replaced = child.stat()
+
+        self.assertNotEqual(replaced.st_ino, written.st_ino)
+        self.assertEqual((replaced.st_size, replaced.st_mtime_ns), (written.st_size, written.st_mtime_ns))
+        self.assertIn(STARTED_ONE_TEXT, self._read_terminal_turn_context())
+
+    def test_temporary_record_of_an_ended_hook_is_removed_and_a_running_ones_kept(self) -> None:
+        """A hook stopped at its time limit leaves its temporary record, which nothing else removes."""
+        self._write_transcript(make_prompt_record("설정을 정리합니다."))
+        self._write_briefed_transcript("child", make_starter_brief(TERMINAL_MAIN_SESSION))
+        record = self._claude_home / STARTERS_RECORD
+        ended = record.with_name(f"{record.name}.{ENDED_PID}.tmp")
+        running = record.with_name(f"{record.name}.{os.getpid()}.tmp")
+
+        record.parent.mkdir(parents=True)
+        ended.write_text("{", encoding=ENCODING)
+        running.write_text("{", encoding=ENCODING)
+
+        self.assertIn(STARTED_ONE_TEXT, self._read_terminal_turn_context())
+        self.assertFalse(ended.exists())
+        self.assertTrue(running.exists())
+
+    def test_hooks_writing_the_starter_record_at_once_leave_it_whole(self) -> None:
+        """Each hook replaces the record whole; this runs them together but cannot force their writes to interleave."""
+        self._write_transcript(make_prompt_record("설정을 정리합니다."))
+        for number in range(CONCURRENT_HOOKS):
+            self._write_briefed_transcript(f"child-{number}", make_starter_brief(TERMINAL_MAIN_SESSION))
+        with ThreadPoolExecutor(max_workers=CONCURRENT_HOOKS) as pool:
+            contexts = list(pool.map(lambda _: self._read_terminal_turn_context(), range(CONCURRENT_HOOKS)))
+        record = json.loads((self._claude_home / STARTERS_RECORD).read_text(encoding=ENCODING))
+
+        for context in contexts:
+            self.assertIn(f"started {CONCURRENT_HOOKS} other sessions and", context)
+        self.assertEqual(len(record), CONCURRENT_HOOKS)
 
     def test_session_under_another_is_not_main_even_with_its_own_sessions(self) -> None:
         self._write_main_with_child()
@@ -528,8 +684,10 @@ class MainSessionHookTest(unittest.TestCase):
         self._write_record(MAIN_SESSION, title=MANAGEMENT_ROLE)
         self._write_record(CHILD_SESSION, spawned_from=MAIN_SESSION, title=DEVELOPMENT_ROLE)
         self._write_rules(AGENTS_FILE, ROLE_LIST)
-        self._write_transcript(make_skill_load_record(SKILL_LOADED_AT), make_usage_record(812_345))
-        self._write_skill(SKILL_LOADED_EPOCH + 3_600)
+        loading = make_skill_load_records(self._make_skill_body(OLD_SKILL_TEXT))
+
+        self._write_transcript(*loading, make_usage_record(812_345))
+        self._write_skill()
         context = self._read_context(CHILD_SESSION, USER_PROMPT_SUBMIT)
 
         self.assertTrue(context.startswith(ROLE_NOTICE_TAG))
@@ -853,25 +1011,300 @@ class MainSessionHookTest(unittest.TestCase):
 
     def test_skill_load_in_a_subagent_does_not_count(self) -> None:
         self._write_main_with_child()
-        self._write_transcript(make_skill_load_record(SKILL_LOADED_AT, sidechain=True))
+        self._write_transcript(*make_skill_load_records(self._make_skill_body(SKILL_TEXT), sidechain=True))
+        self._write_skill()
 
         self.assertIn(NOT_LOADED_TEXT, self._read_turn_context())
 
-    def test_skill_installed_after_the_load_is_named(self) -> None:
+    def test_installed_skill_that_differs_from_the_loaded_text_is_named_whatever_its_time(self) -> None:
+        """The laptop clock stepped back (2026-12-06), so an install can carry a time before the load it follows."""
         self._write_main_with_child()
-        self._write_transcript(make_skill_load_record(SKILL_LOADED_AT))
-        self._write_skill(SKILL_LOADED_EPOCH + 3_600)
+        self._write_transcript(*make_skill_load_records(self._make_skill_body(OLD_SKILL_TEXT)))
+        self._write_skill(modified_at=SKILL_LOADED_EPOCH - 3_600)
 
         self.assertIn(SKILL_CHANGED_TEXT, self._read_turn_context())
 
-    def test_skill_loaded_after_install_adds_no_skill_sentence(self) -> None:
+    def test_loaded_text_equal_to_the_install_adds_no_skill_sentence_whatever_its_time(self) -> None:
         self._write_main_with_child()
-        self._write_transcript(make_skill_load_record(SKILL_LOADED_AT))
-        self._write_skill(SKILL_LOADED_EPOCH - 3_600)
+        self._write_transcript(*make_skill_load_records(self._make_skill_body(SKILL_TEXT)))
+        self._write_skill(modified_at=SKILL_LOADED_EPOCH + 3_600)
         context = self._read_turn_context()
 
-        self.assertNotIn(SKILL_CHANGED_TEXT, context)
+        self.assertNotIn(SKILL_NOTICE_TEXT, context)
         self.assertNotIn(NOT_LOADED_TEXT, context)
+
+    def test_skill_load_on_a_branch_a_rewind_left_does_not_count(self) -> None:
+        """A rewind writes the new prompt beside the prompt it takes back, under the same record, and the load after the
+        old prompt leaves the context."""
+        first = link_records([make_prompt_record("첫 질문"), make_usage_record(FIRST_REQUEST_TOKENS)], prefix="first")
+        old = link_records(
+            [
+                make_prompt_record("되돌릴 질문"),
+                *make_skill_load_records(self._make_skill_body(SKILL_TEXT)),
+                make_usage_record(FIRST_REQUEST_TOKENS),
+            ],
+            parent=first[-1]["uuid"],
+            prefix="old",
+        )
+        new = link_records(
+            [make_prompt_record("다시 묻습니다"), make_usage_record(FIRST_REQUEST_TOKENS)],
+            parent=first[-1]["uuid"],
+            prefix="new",
+        )
+
+        self._write_main_with_child()
+        self._write_transcript(*first, *old, *new)
+        self._write_skill()
+
+        self.assertIn(NOT_LOADED_TEXT, self._read_turn_context())
+
+    def test_skill_body_beside_the_chain_counts_and_a_later_side_record_keeps_the_chain(self) -> None:
+        """A skill body can hang under a hook record beside the chain (2026-12-30: 94 of 1,007 on this Mac, with the
+        copies a compaction restored), and records such as hook results are written after the last message under older
+        ones."""
+        calling, ending, loading = make_skill_load_records(self._make_skill_body(SKILL_TEXT))
+        chain = link_records([make_prompt_record("질문"), calling, ending, make_usage_record(FIRST_REQUEST_TOKENS)])
+        hook = {"parentUuid": chain[2]["uuid"], "type": "attachment", "attachment": {"type": "hook_success"}}
+        side = link_records([loading], parent="side-hook", prefix="side")
+        late = {"parentUuid": chain[0]["uuid"], "type": "attachment", "attachment": {"type": "hook_success"}}
+
+        self._write_main_with_child()
+        self._write_transcript(*chain[:3], {**hook, "uuid": "side-hook"}, *side, chain[3], {**late, "uuid": "late"})
+        self._write_skill()
+        context = self._read_turn_context()
+
+        self.assertNotIn(SKILL_NOTICE_TEXT, context)
+        self.assertNotIn(NOT_LOADED_TEXT, context)
+
+    def test_record_added_beside_the_chain_last_keeps_the_conversation(self) -> None:
+        """A record Claude Code adds, or a step a script ran inside a tool call, can be written last under an earlier
+        message; the conversation after that message stays on the chain."""
+        added = {"type": "user", "isMeta": True, "message": {"role": "user", "content": "알림"}}
+        inner = {"type": "assistant", "isVirtual": True, "message": {"role": "assistant", "content": []}}
+
+        self._write_main_with_child()
+        self._write_skill()
+        for side in (added, inner):
+            with self.subTest(side=side["type"]):
+                chain = link_records(
+                    [
+                        make_prompt_record("첫 질문"),
+                        make_usage_record(FIRST_REQUEST_TOKENS),
+                        make_prompt_record("다음 질문"),
+                        *make_skill_load_records(self._make_skill_body(SKILL_TEXT)),
+                        make_usage_record(FIRST_REQUEST_TOKENS),
+                    ],
+                )
+                last = {"parentUuid": chain[1]["uuid"], **side, "uuid": "side"}
+
+                self._write_transcript(*chain, last)
+                self.assertNotIn(NOT_LOADED_TEXT, self._read_turn_context())
+
+    def test_skill_load_after_a_first_prompt_a_rewind_took_back_does_not_count(self) -> None:
+        """A rewind of the first prompt writes the new one with no parent, as the old one has none."""
+        old = link_records(
+            [make_prompt_record("되돌릴 질문"), *make_skill_load_records(self._make_skill_body(SKILL_TEXT))],
+            prefix="old",
+        )
+        new = link_records([make_prompt_record("다시 묻습니다"), make_usage_record(FIRST_REQUEST_TOKENS)], prefix="new")
+
+        self._write_main_with_child()
+        self._write_transcript(*old, *new)
+        self._write_skill()
+
+        self.assertIn(NOT_LOADED_TEXT, self._read_turn_context())
+
+    def test_load_under_a_parent_value_that_is_not_an_id_counts(self) -> None:
+        """A record whose parent cannot be read is not taken for a first prompt a rewind left behind."""
+        chain = link_records([make_prompt_record("질문"), make_usage_record(FIRST_REQUEST_TOKENS)])
+        odd = link_records(
+            [make_prompt_record("읽을 수 없는 부모"), *make_skill_load_records(self._make_skill_body(SKILL_TEXT))],
+            prefix="odd",
+        )
+
+        self._write_main_with_child()
+        self._write_transcript({**odd[0], "parentUuid": 123}, *odd[1:], *chain)
+        self._write_skill()
+
+        self.assertNotIn(NOT_LOADED_TEXT, self._read_turn_context())
+
+    def test_reload_on_the_branch_after_a_rewind_counts(self) -> None:
+        first = link_records([make_prompt_record("첫 질문"), make_usage_record(FIRST_REQUEST_TOKENS)], prefix="first")
+        old = link_records(
+            [
+                make_prompt_record("되돌릴 질문"),
+                *make_skill_load_records(self._make_skill_body(OLD_SKILL_TEXT), "toolu_old"),
+            ],
+            parent=first[-1]["uuid"],
+            prefix="old",
+        )
+        new = link_records(
+            [make_prompt_record("다시 묻습니다"), *make_skill_load_records(self._make_skill_body(SKILL_TEXT))],
+            parent=first[-1]["uuid"],
+            prefix="new",
+        )
+
+        self._write_main_with_child()
+        self._write_transcript(*first, *old, *new)
+        self._write_skill()
+        context = self._read_turn_context()
+
+        self.assertNotIn(SKILL_NOTICE_TEXT, context)
+        self.assertNotIn(NOT_LOADED_TEXT, context)
+
+    def test_skill_loaded_from_a_script_counts(self) -> None:
+        records = make_skill_load_records(self._make_skill_body(SKILL_TEXT), SCRIPT_CALL_ID, is_script=True)
+
+        self._write_main_with_child()
+        self._write_transcript(*records)
+        self._write_skill()
+        context = self._read_turn_context()
+
+        self.assertNotIn(SKILL_NOTICE_TEXT, context)
+        self.assertNotIn(NOT_LOADED_TEXT, context)
+
+    def test_body_of_a_failed_call_does_not_count(self) -> None:
+        self._write_main_with_child()
+        self._write_transcript(*make_skill_load_records(self._make_skill_body(SKILL_TEXT), is_error=True))
+        self._write_skill()
+
+        self.assertIn(NOT_LOADED_TEXT, self._read_turn_context())
+
+    def test_script_load_whose_body_names_another_folder_leaves_no_text_to_read(self) -> None:
+        other = f"Base directory for this skill: {self._root / 'plugin' / LEAD_SKILL}\n\n{SKILL_TEXT}"
+
+        self._write_main_with_child()
+        self._write_transcript(*make_skill_load_records(other, SCRIPT_CALL_ID, is_script=True))
+        self._write_skill()
+
+        self.assertIn(UNKNOWN_TEXT, self._read_turn_context())
+
+    def test_quoted_body_does_not_count(self) -> None:
+        self._write_main_with_child()
+        self._write_transcript(make_prompt_record(self._make_skill_body(SKILL_TEXT)))
+        self._write_skill()
+
+        self.assertIn(NOT_LOADED_TEXT, self._read_turn_context())
+
+    def test_arguments_block_after_a_call_without_arguments_counts_as_a_change(self) -> None:
+        body = f"{self._make_skill_body(SKILL_TEXT)}\n\nARGUMENTS: start a session"
+
+        self._write_main_with_child()
+        self._write_transcript(*make_skill_load_records(body))
+        self._write_skill()
+
+        self.assertIn(SKILL_CHANGED_TEXT, self._read_turn_context())
+
+    def test_compaction_on_the_first_line_counts_as_one(self) -> None:
+        self._write_main_with_child()
+        self._write_transcript(make_compaction_record())
+        self._write_skill()
+
+        self.assertIn(SKILL_COMPACTED_TEXT, self._read_turn_context())
+
+    def test_body_before_the_last_compaction_does_not_count(self) -> None:
+        self._write_main_with_child()
+        self._write_transcript(*make_skill_load_records(self._make_skill_body(SKILL_TEXT)), make_compaction_record())
+        self._write_skill()
+
+        self.assertIn(SKILL_COMPACTED_TEXT, self._read_turn_context())
+
+    def test_whole_skill_restored_after_compaction_counts_for_a_shortened_reload(self) -> None:
+        self._write_main_with_child()
+        body = self._make_skill_body(SKILL_TEXT)
+        reload = make_skill_load_records(OMITTED_BODY, tool_id="toolu_reload")
+
+        self._write_transcript(
+            *make_skill_load_records(body),
+            make_compaction_record(),
+            make_restored_skill_record(body),
+            *reload,
+        )
+        self._write_skill()
+
+        self.assertNotIn(SKILL_NOTICE_TEXT, self._read_turn_context())
+
+    def test_skill_restored_cut_short_is_named(self) -> None:
+        self._write_main_with_child()
+        body = self._make_skill_body(SKILL_TEXT)
+
+        self._write_transcript(
+            *make_skill_load_records(body),
+            make_compaction_record(),
+            make_restored_skill_record(body + CUT_SUFFIX),
+        )
+        self._write_skill()
+
+        self.assertIn(SKILL_COMPACTED_TEXT, self._read_turn_context())
+
+    def test_whole_reload_after_a_restore_cut_short_clears_the_skill_sentence(self) -> None:
+        """Claude Code 2.1.337 loads the whole text again when the restored copy was cut short."""
+        self._write_main_with_child()
+        body = self._make_skill_body(SKILL_TEXT)
+
+        self._write_transcript(
+            *make_skill_load_records(body),
+            make_compaction_record(),
+            make_restored_skill_record(body + CUT_SUFFIX),
+            *make_skill_load_records(body, tool_id="toolu_reload"),
+        )
+        self._write_skill()
+        context = self._read_turn_context()
+
+        for text in (SKILL_NOTICE_TEXT, SKILL_COMPACTED_TEXT, UNKNOWN_TEXT):
+            self.assertNotIn(text, context)
+
+    def test_skill_loaded_with_arguments_matches_the_install(self) -> None:
+        """Claude Code 2.1.337 adds the arguments after a blank line to a skill that has no place for them."""
+        self._write_main_with_child()
+        body = f"{self._make_skill_body(SKILL_TEXT)}\n\nARGUMENTS: start a session"
+
+        self._write_transcript(*make_skill_load_records(body, arguments="start a session"))
+        self._write_skill()
+        context = self._read_turn_context()
+
+        self.assertNotIn(SKILL_NOTICE_TEXT, context)
+        self.assertNotIn(UNKNOWN_TEXT, context)
+
+    def test_text_after_the_install_that_is_not_the_arguments_line_differs(self) -> None:
+        self._write_main_with_child()
+        body = f"{self._make_skill_body(SKILL_TEXT)}\nCoordinate them in a new way.\n"
+
+        self._write_transcript(*make_skill_load_records(body))
+        self._write_skill()
+
+        self.assertIn(SKILL_CHANGED_TEXT, self._read_turn_context())
+
+    def test_skill_tool_load_that_leaves_no_readable_text_is_named(self) -> None:
+        """A changed record form must not read as a changed skill, which a reload would never clear."""
+        body = f"Skill directory: {self._claude_home / SKILL_PATH.parent}\n\n{SKILL_TEXT}"
+        cases = {
+            "no body": make_skill_load_records(self._make_skill_body(SKILL_TEXT))[:2],
+            "another first line": make_skill_load_records(body),
+        }
+
+        self._write_main_with_child()
+        self._write_skill()
+
+        for name, records in cases.items():
+            with self.subTest(name):
+                self._write_transcript(*records)
+                context = self._read_turn_context()
+
+                self.assertIn(UNKNOWN_TEXT, context)
+                self.assertNotIn(SKILL_CHANGED_TEXT, context)
+
+    def test_unreadable_install_is_named(self) -> None:
+        self._write_main_with_child()
+        self._write_transcript(*make_skill_load_records(self._make_skill_body(SKILL_TEXT)))
+
+        self.assertIn(UNREADABLE_TEXT, self._read_turn_context())
+
+    def test_lead_skill_holds_no_placeholder_the_loader_fills(self) -> None:
+        """Claude Code 2.1.337 fills these, which would make every load differ from the installed file."""
+        text = (REPOSITORY_ROOT / "skills" / LEAD_SKILL / "SKILL.md").read_text(encoding=ENCODING)
+
+        self.assertEqual(re.findall(r"\$(?:\{|ARGUMENTS|\d)", text), [])
 
     def test_unreadable_transcript_gives_only_the_role(self) -> None:
         self._write_main_with_child()
@@ -1001,7 +1434,7 @@ class MainSessionHookTest(unittest.TestCase):
         (self._claude_home / "handed-decisions-notice").write_text("not a folder", encoding=ENCODING)
         context = self._read_handed_turn_context(MAIN_SESSION, MAIN_SESSION)
 
-        self.assertIn("started 1 other session and", context)
+        self.assertIn(STARTED_ONE_TEXT, context)
         self.assertIn(SIZE_TEXT, context)
         self.assertIn(HANDED_FAILURE_TEXT, context)
 
@@ -1077,12 +1510,16 @@ class MainSessionHookTest(unittest.TestCase):
         with self._transcript.open("a", encoding=ENCODING) as transcript:
             transcript.write(("x" * (FILLER_LINE_BYTES - 1) + "\n") * line_count + "y" * (rest - 1) + "\n")
 
-    def _write_skill(self, modified_at: float) -> None:
+    def _write_skill(self, modified_at: float | None = None) -> None:
         skill = self._claude_home / SKILL_PATH
 
         skill.parent.mkdir(parents=True)
-        skill.write_text("# skill\n", encoding=ENCODING)
-        os.utime(skill, (time.time(), modified_at))
+        skill.write_text(SKILL_FRONT_MATTER + SKILL_TEXT, encoding=ENCODING)
+        if modified_at is not None:
+            os.utime(skill, (time.time(), modified_at))
+
+    def _make_skill_body(self, text: str) -> str:
+        return f"Base directory for this skill: {self._claude_home / SKILL_PATH.parent}\n\n{text}"
 
     def _read_turn_context(self) -> str:
         return self._read_context(MAIN_SESSION, USER_PROMPT_SUBMIT)

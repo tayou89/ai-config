@@ -58,6 +58,8 @@ OWN_ERROR_REFUSES = "refuses"
 OWN_ERROR_EXITS = "exits 1"
 OWN_ERROR_PRINTS = "prints it and exits 0"
 OWN_ERROR_SEE_NOTE = "see note"
+# Transcript record keys a script reads that share a name with a hook input field, so they do not count as input.
+TRANSCRIPT_KEYS = "transcript_keys"
 STALE_RESULT_MESSAGE = (
     "{result} was made with other Codex lines or other check code than these, so it no longer shows they work there:"
     " run `python3 tests/codex_live_checks.py --record` on a computer with that Codex version and commit the result"
@@ -273,14 +275,14 @@ class ScriptsTest(unittest.TestCase):
         for name, entry in load_coverage()["scripts"].items():
             literals = list_reachable_literals(name)
 
-            for listed in [*entry["inputs"], *entry["environment"]]:
+            for listed in [*entry["inputs"], *entry["environment"], *entry.get(TRANSCRIPT_KEYS, [])]:
                 with self.subTest(script=name, name=listed):
                     self.assertTrue(set(listed.split(".")) <= literals)
 
     def test_hook_input_fields_a_script_names_itself_are_listed(self) -> None:
         for name, entry in load_coverage()["scripts"].items():
             own = list_string_literals(SCRIPTS_DIRECTORY / name) & HOOK_INPUT_FIELDS
-            listed = {item.split(".")[0] for item in entry["inputs"]}
+            listed = {item.split(".")[0] for item in [*entry["inputs"], *entry.get(TRANSCRIPT_KEYS, [])]}
 
             with self.subTest(script=name):
                 self.assertEqual(own - listed, set())

@@ -20,8 +20,11 @@ from typing import Any
 REGISTER = os.path.join(os.path.dirname(__file__), "..", "hooks", "register.tsx")
 PYTHON = "/usr/bin/python3"
 LIMIT_SECONDS = "30"
-EVER = "0"
-NOW_ONLY = str(10**14)
+# Ages a request may take a kept reading within: any, or none (a new reading).
+ANY_AGE = str(10**14)
+FRESH = "0"
+TEN_SECONDS = "10000"
+NO_INPUT = "null"
 LOCAL = ("local",)
 FAKE_LSOF = """while IFS= read -r lsof_line; do
     printf '%s\\n' "$lsof_line"
@@ -154,12 +157,13 @@ class SharedReaderTest(unittest.TestCase):
         self,
         script: str,
         name: str,
-        since: str,
+        max_age: str,
         arguments: tuple[str, ...] = (),
         key: str = "",
+        made_from: str | None = None,
     ) -> subprocess.CompletedProcess[str]:
         path = os.path.join(self._shared, f"{name}.json")
-        argv = [PYTHON, "-I", "-c", script, path, key, since, LIMIT_SECONDS, *arguments]
+        argv = [PYTHON, "-I", "-c", script, path, key, max_age, json.dumps(made_from), LIMIT_SECONDS, *arguments]
 
         if script == CODEX:
             argv.extend(["/bin/sh", "-c", FAKE_LSOF])
@@ -204,8 +208,8 @@ class SharedReaderTest(unittest.TestCase):
             file.write(line)
         return _ms(json.loads(line)["timestamp"])
 
-    def _count(self, since: str = NOW_ONLY) -> dict[str, Any]:
-        ran = self._run_reader(HISTORY, "history", since)
+    def _count(self, max_age: str = FRESH) -> dict[str, Any]:
+        ran = self._run_reader(HISTORY, "history", max_age)
 
         self.assertEqual(ran.returncode, 0, ran.stderr)
         output: dict[str, Any] = json.loads(ran.stdout)["output"]
@@ -222,7 +226,7 @@ class SharedReaderTest(unittest.TestCase):
             file.write(text)
 
     def _read_codex(self) -> dict[str, Any]:
-        ran = self._run_reader(CODEX, CODEX_LOCAL_NAME, NOW_ONLY, LOCAL)
+        ran = self._run_reader(CODEX, CODEX_LOCAL_NAME, FRESH, LOCAL)
 
         self.assertEqual(ran.returncode, 0, ran.stderr)
         output: dict[str, Any] = json.loads(ran.stdout)["output"]
@@ -232,7 +236,7 @@ class SharedReaderTest(unittest.TestCase):
     @unittest.skipUnless(shutil.which("lsof", path="/usr/sbin:/usr/bin"), "lsof is not installed")
     def test_the_default_process_reader_finds_lsof_where_this_system_keeps_it(self) -> None:
         path = os.path.join(self._shared, f"{CODEX_LOCAL_NAME}.json")
-        argv = [PYTHON, "-I", "-c", CODEX, path, "", NOW_ONLY, LIMIT_SECONDS, *LOCAL]
+        argv = [PYTHON, "-I", "-c", CODEX, path, "", FRESH, NO_INPUT, LIMIT_SECONDS, *LOCAL]
         ran = subprocess.run(argv, env={"HOME": self._home}, capture_output=True, text=True, check=False)
 
         self.assertEqual(ran.returncode, 0, ran.stderr)
@@ -278,20 +282,71 @@ class SharedReaderTest(unittest.TestCase):
             file.write(_reply(7))
         self.assertEqual(self._count()["days"][0]["replies"], 1)
 
-    def test_a_reading_made_since_the_time_asked_is_taken_as_it_is(self) -> None:
+    def _keep_shared(self, name: str, kept: dict[str, Any]) -> None:
+        os.makedirs(self._shared, exist_ok=True)
+        with open(os.path.join(self._shared, f"{name}.json"), "w", encoding="utf-8") as file:
+            json.dump({"entries": {"": kept}}, file)
+
+    def test_a_reading_made_within_the_age_asked_is_taken_as_it_is(self) -> None:
         self._append("a.jsonl", _reply(1))
-        made = json.loads(self._run_reader(HISTORY, "history", EVER).stdout)
+        made = json.loads(self._run_reader(HISTORY, "history", FRESH).stdout)
 
         self._append("a.jsonl", _reply(2))
-        again = self._run_reader(HISTORY, "history", str(made["at"] - 1))
+        again = self._run_reader(HISTORY, "history", ANY_AGE)
 
         self.assertEqual(json.loads(again.stdout), made)
+
+    def test_a_reading_made_from_another_input_is_made_again(self) -> None:
+        self._append("a.jsonl", _reply(1))
+        made = json.loads(self._run_reader(HISTORY, "history", FRESH, made_from="records a").stdout)
+
+        self._append("a.jsonl", _reply(2))
+        same = json.loads(self._run_reader(HISTORY, "history", ANY_AGE, made_from="records a").stdout)
+        other = json.loads(self._run_reader(HISTORY, "history", ANY_AGE, made_from="records b").stdout)
+        empty = json.loads(self._run_reader(HISTORY, "history", ANY_AGE, made_from="").stdout)
+        unnamed = json.loads(self._run_reader(HISTORY, "history", ANY_AGE).stdout)
+
+        self.assertEqual(same, made)
+        self.assertEqual((other["input"], other["output"]["days"][0]["replies"]), ("records b", 2))
+        self.assertEqual(empty["input"], "")
+        self.assertEqual(unnamed, empty)
+
+    def test_an_older_band_reading_with_no_input_is_made_again_for_a_named_input(self) -> None:
+        old = {"at": int(time.time() * 1000), "output": {"kept": True}}
+
+        self._keep_shared("history", old)
+        unnamed = json.loads(self._run_reader(HISTORY, "history", ANY_AGE).stdout)
+        named = json.loads(self._run_reader(HISTORY, "history", ANY_AGE, made_from="records a").stdout)
+
+        self.assertEqual(unnamed, old)
+        self.assertEqual(named["input"], "records a")
+        self.assertNotEqual(named["output"], old["output"])
+
+    def test_a_reading_ahead_of_this_clock_counts_by_how_far_ahead_it_is(self) -> None:
+        now = int(time.time() * 1000)
+        near = {"at": now + 2_000, "output": {"kept": True}}
+        far = {"at": now + 60_000, "output": {"kept": True}}
+
+        self._keep_shared("history", near)
+        near_read = json.loads(self._run_reader(HISTORY, "history", TEN_SECONDS).stdout)
+
+        self._keep_shared("history", far)
+        far_read = json.loads(self._run_reader(HISTORY, "history", TEN_SECONDS).stdout)
+
+        self.assertEqual(near_read, near)
+        self.assertNotEqual(far_read["output"], far["output"])
+
+    def test_a_reading_made_for_an_input_keeps_the_fields_older_bands_read(self) -> None:
+        made = json.loads(self._run_reader(HISTORY, "history", FRESH, made_from="records a").stdout)
+
+        self.assertEqual(sorted(made), ["at", "input", "output"])
+        self.assertIsInstance(made["at"], int)
 
     def test_a_reader_exits_busy_while_another_holds_the_lock(self) -> None:
         os.makedirs(self._shared)
         with open(os.path.join(self._shared, "history.json.lock"), "w") as lock:
             fcntl.flock(lock, fcntl.LOCK_EX)
-            ran = self._run_reader(HISTORY, "history", EVER)
+            ran = self._run_reader(HISTORY, "history", ANY_AGE)
 
         self.assertEqual((ran.returncode, ran.stdout), (BUSY, ""))
 
@@ -299,7 +354,8 @@ class SharedReaderTest(unittest.TestCase):
         slow = f"{SHARED_READER}\n\ndef read_slowly(arguments, kept):\n    time.sleep(5)\n\n\nrun_shared(read_slowly)\n"
         path = os.path.join(self._shared, "slow.json")
         started = time.monotonic()
-        ran = subprocess.run([PYTHON, "-I", "-c", slow, path, "", EVER, "1"], capture_output=True, text=True)
+        argv = [PYTHON, "-I", "-c", slow, path, "", ANY_AGE, NO_INPUT, "1"]
+        ran = subprocess.run(argv, check=False, capture_output=True, text=True)
 
         self.assertNotEqual(ran.returncode, 0)
         self.assertLess(time.monotonic() - started, 4)
@@ -423,7 +479,7 @@ class SharedReaderTest(unittest.TestCase):
 
         self._ledger(**{"reservation-a": "session-a"})
         self._set_open(path)
-        older = self._run_reader(CODEX, OLDER_CODEX_LOCAL_NAME, NOW_ONLY, LOCAL)
+        older = self._run_reader(CODEX, OLDER_CODEX_LOCAL_NAME, FRESH, LOCAL)
 
         self.assertEqual(older.returncode, 0, older.stderr)
         with open(scan_path, encoding="utf-8") as file:
@@ -432,7 +488,7 @@ class SharedReaderTest(unittest.TestCase):
         scans[path] = {**scans[path], "reservation": None, "offset": os.path.getsize(path)}
         with open(scan_path, "w", encoding="utf-8") as file:
             json.dump(scans, file)
-        poisoned = self._run_reader(CODEX, OLDER_CODEX_LOCAL_NAME, NOW_ONLY, LOCAL)
+        poisoned = self._run_reader(CODEX, OLDER_CODEX_LOCAL_NAME, FRESH, LOCAL)
         owner = json.loads(poisoned.stdout)["output"]["records"][0]["ownerSessionId"]
 
         self.assertEqual(owner, "unknown")
@@ -444,7 +500,7 @@ class SharedReaderTest(unittest.TestCase):
         os.makedirs(self._shared, exist_ok=True)
         with open(os.path.join(self._shared, f"{OLDER_CODEX_LOCAL_NAME}.json.lock"), "w") as lock:
             fcntl.flock(lock, fcntl.LOCK_EX)
-            ran = self._run_reader(CODEX, CODEX_LOCAL_NAME, NOW_ONLY, LOCAL)
+            ran = self._run_reader(CODEX, CODEX_LOCAL_NAME, FRESH, LOCAL)
 
         self.assertEqual(ran.returncode, 0, ran.stderr)
 
@@ -505,7 +561,7 @@ class SharedReaderTest(unittest.TestCase):
             self.assertEqual(output["finished"], [])
         self._set_open(code=1)
         self.assertFalse(self._read_codex()["isProcessReadFailed"])
-        missing = self._run_reader(CODEX, CODEX_LOCAL_NAME, NOW_ONLY, (*LOCAL, "/missing-test-lsof"))
+        missing = self._run_reader(CODEX, CODEX_LOCAL_NAME, FRESH, (*LOCAL, "/missing-test-lsof"))
         failed = json.loads(missing.stdout)["output"]
 
         self.assertTrue(failed["isProcessReadFailed"])
@@ -603,7 +659,7 @@ class GeminiReaderTest(unittest.TestCase):
             file.write(GEMINI_STUB + extra)
 
     def _read(self) -> dict[str, Any]:
-        argv = [PYTHON, "-I", "-c", GEMINI, self._path, "", NOW_ONLY, LIMIT_SECONDS]
+        argv = [PYTHON, "-I", "-c", GEMINI, self._path, "", FRESH, NO_INPUT, LIMIT_SECONDS]
         ran = subprocess.run(argv, env={"HOME": self._home}, capture_output=True, text=True, check=False)
 
         self.assertEqual(ran.returncode, 0, ran.stderr)

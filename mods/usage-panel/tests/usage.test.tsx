@@ -3,6 +3,7 @@ import type { On, SessionMeasureInput, TurnCompleteInput } from 'claude-code'
 import type { Engine, MockClock } from 'claude-code/testing'
 import type {
   CacheOutput,
+  CodexEnded,
   CodexLocalOutput,
   CodexRecord,
   GeminiOutput,
@@ -79,7 +80,8 @@ const HISTORY = {
 
 const codexReads: string[] = []
 // When a Codex record was last written and the config saved; 0 is none there.
-const codexDisk = { recordAt: 0, configAt: 0 }
+// Refused: listing the record folders fails, as when the host denies it.
+const codexDisk = { recordAt: 0, configAt: 0, isListRefused: false }
 const CODEX_HOME = '/Users/t/.codex/'
 const CODEX_CONFIG = `${CODEX_HOME}config.toml`
 // The Claude reading the sessions share, as its file holds it: none is no file.
@@ -102,10 +104,19 @@ const GEMINI_USAGE = {
 const geminiReader: { output: GeminiOutput; reads: number } = { output: GEMINI_USAGE, reads: 0 }
 // The store a test starts with: the Codex line shown, as before it could hide,
 // unless a test sets another before its engine starts.
-const SHOWN_STORE = { codexLineShown: true }
+const CODEX_SHOWN_KEY = 'codexLineShown'
+const SHOWN_STORE = { [CODEX_SHOWN_KEY]: true }
+// The switch as another session wrote it into the store this one reads, none
+// while it wrote nothing.
+const otherSession = { isCodexShown: undefined as boolean | undefined }
 const storeSeed = { next: SHOWN_STORE as Record<string, boolean> }
 const sharedFiles: Record<string, string> = {}
-const sharedReader = { isBusy: false, hold: undefined as Promise<void> | undefined, calls: 0 }
+const sharedReader = {
+  isBusy: false,
+  busyMode: undefined as string | undefined,
+  hold: undefined as Promise<void> | undefined,
+  calls: 0,
+}
 const LOCAL_KEYS = ['snapshot', 'last', 'working', 'finished', 'running', 'records', 'isProcessReadFailed']
 const SERVER_KEYS = ['limits', 'configured', 'error']
 // What the mod did at start: the 7-day counts it ran and the panes it closed.
@@ -192,29 +203,31 @@ const pick = (output: object, keys: readonly string[]) =>
   Object.fromEntries(Object.entries(output).filter(([name]) => keys.includes(name)))
 
 // What the shared reader does: under its lock, the reading kept for the key
-// when made since `since`, else a new one written to the file.
+// when made less than `maxAge` from now either way, from the same input when
+// one is named, else a new one written to the file.
 const readShared = async (
   path: string,
   key: string,
-  since: number,
+  maxAge: number,
+  madeFrom: string | null,
   mode: string | undefined,
   codexOutput: object,
   now: number,
 ) => {
-  const file = JSON.parse(sharedFiles[path] ?? '{}') as { entries?: Record<string, { at: number }> }
+  const file = JSON.parse(sharedFiles[path] ?? '{}') as { entries?: Record<string, { at: number; input?: string }> }
   const kept = file.entries?.[key]
 
   if (mode === 'local' || mode === 'server') {
     sharedReader.calls += 1
   }
   await sharedReader.hold
-  if (!Number.isInteger(since)) {
-    return { exitCode: 1, stdout: '', stderr: 'ValueError: since is not whole milliseconds' }
+  if (!Number.isInteger(maxAge)) {
+    return { exitCode: 1, stdout: '', stderr: 'ValueError: the age is not whole milliseconds' }
   } else if (path.endsWith(SESSION_STATES_FILE) && app.sessionExit !== 0) {
     return { exitCode: app.sessionExit, stdout: '', stderr: 'fixture reader failure' }
-  } else if (sharedReader.isBusy) {
+  } else if (sharedReader.isBusy || (mode !== undefined && mode === sharedReader.busyMode)) {
     return { exitCode: 75, stdout: '', stderr: '' }
-  } else if (kept && kept.at > since) {
+  } else if (kept && Math.abs(now - kept.at) < maxAge && (madeFrom === null || kept.input === madeFrom)) {
     return { exitCode: 0, stdout: JSON.stringify(kept), stderr: '' }
   } else {
     const output = path.endsWith(SESSION_STATES_FILE)
@@ -222,7 +235,7 @@ const readShared = async (
       : path.endsWith(GEMINI_FILE)
         ? geminiOutput()
         : sharedOutput(mode, codexOutput, now)
-    const shared = { at: Math.floor(now), output }
+    const shared = { at: Math.floor(now), output, ...(madeFrom === null ? {} : { input: madeFrom }) }
 
     sharedFiles[path] = JSON.stringify({ entries: { ...file.entries, [key]: shared } })
     return { exitCode: 0, stdout: JSON.stringify(shared), stderr: '' }
@@ -259,17 +272,25 @@ const engine = (
 ) => {
   // The engine's clock reads fractions of a millisecond.
   const clock = mock.clock(on, { now: Date.parse('2026-11-04T07:00:00Z') + 0.25 })
+
+  otherSession.isCodexShown = undefined
+  // Registered ahead of the store mock, so it answers first for the switch.
+  on('store.get', { key: CODEX_SHOWN_KEY }, (_, e, next) => otherSession.isCodexShown === undefined
+    ? next(e)
+    : { value: otherSession.isCodexShown })
   mock.store(on, { ...storeSeed.next })
   storeSeed.next = SHOWN_STORE
   geminiReader.output = GEMINI_USAGE
   geminiReader.reads = 0
   codexDisk.recordAt = 0
   codexDisk.configAt = 0
+  codexDisk.isListRefused = false
   claudeShared.text = undefined
   for (const path of Object.keys(sharedFiles)) {
     delete sharedFiles[path]
   }
   sharedReader.isBusy = false
+  sharedReader.busyMode = undefined
   sharedReader.hold = undefined
   sharedReader.calls = 0
   started.recounts = 0
@@ -327,12 +348,14 @@ const engine = (
   on('ui.close', (_, e) => (started.closed.push(e.id), { value: undefined }))
   on('session.start', (_, e) => ({ cwd: e.cwd }))
   on('process.run', async (_, e) => {
-    const [path = '', key = '', since = '0', , mode] = e.argv.slice(4)
+    const [path = '', key = '', maxAge = '0', madeFrom = 'null', , mode] = e.argv.slice(4)
     if (path.startsWith(SHARED)) {
       if (path.endsWith(SESSION_STATES_FILE)) {
         app.requests.push(JSON.parse(mode ?? '') as ListedSession[])
       }
-      return { value: await readShared(path, key, Number(since), mode, codexOutput, clock.now()) }
+      const input = JSON.parse(madeFrom) as string | null
+
+      return { value: await readShared(path, key, Number(maxAge), input, mode, codexOutput, clock.now()) }
     }
     if (e.argv[3]?.includes('def cache(')) return { value: { exitCode: 0, stdout: JSON.stringify(app.transcript), stderr: '' } }
     if (e.argv[0] === 'date') return { value: { exitCode: 0, stdout: '+0900\n', stderr: '' } }
@@ -400,6 +423,9 @@ const engine = (
     return { value: agents }
   })
   on('fs.list', (_, e) => {
+    if (codexDisk.isListRefused && e.path.startsWith(CODEX_HOME)) {
+      throw new Error('fixture list refused')
+    }
     if (e.path === WORK_FOLDER) {
       const mtimeMs = clock.now()
 
@@ -1022,7 +1048,122 @@ test('a record written by any run, or a saved config, is read within ten seconds
   codexDisk.recordAt = 0
   codexDisk.configAt = 0
 
+  // The saved config asks the server from the runs read again within that tick.
+  expect(codexReads).toEqual(['local', 'server', 'local', 'local', 'server'])
+})
+
+test('a record written again with an earlier time, as after the clock steps back, is still read', async ($, on) => {
+  codexReads.length = 0
+  const clock = engine(on, [], undefined, [], true, [], { running: 0 })
+
+  await $.session.start({ cwd: '/', surface: 'desktop', isInteractive: true })
+  codexDisk.recordAt = clock.now()
+  await clock.advance(10_000)
+  // The laptop's clock stepped back two seconds before the record's next write.
+  codexDisk.recordAt -= 2_000
+  await clock.advance(10_000)
+  codexDisk.recordAt = 0
+
+  expect(codexReads).toEqual(['local', 'server', 'local', 'local'])
+})
+
+test('a record list another session was reading is read on the next tick rather than marked seen', async ($, on) => {
+  codexReads.length = 0
+  codexDisk.recordAt = 0
+  const clock = engine(on, [], undefined, [], true, [], { running: 0 })
+
+  await $.session.start({ cwd: '/', surface: 'desktop', isInteractive: true })
+  await clock.advance(10_000)
+  sharedReader.isBusy = true
+  codexDisk.recordAt = clock.now()
+  await clock.advance(10_000)
+  sharedReader.isBusy = false
+  await clock.advance(10_000)
+  codexDisk.recordAt = 0
+
+  expect(codexReads).toEqual(['local', 'server', 'local'])
+})
+
+test('a saved config another session was reading for asks the server on the next tick', async ($, on) => {
+  codexReads.length = 0
+  codexDisk.recordAt = 0
+  const clock = engine(on, [], undefined, [], true, [], { running: 0 })
+
+  codexDisk.configAt = clock.now() - 60_000
+
+  await $.session.start({ cwd: '/', surface: 'desktop', isInteractive: true })
+  await clock.advance(10_000)
+  sharedReader.isBusy = true
+  codexDisk.configAt = clock.now()
+  await clock.advance(10_000)
+  sharedReader.isBusy = false
+  await clock.advance(10_000)
+  codexDisk.configAt = 0
+
   expect(codexReads).toEqual(['local', 'server', 'local', 'server'])
+})
+
+test('a server reading waits a tick while another session reads the runs it is asked from', async ($, on) => {
+  codexReads.length = 0
+  codexDisk.recordAt = 0
+  const clock = engine(on, [], undefined, [], true, [], { running: 0 })
+
+  codexDisk.configAt = clock.now() - 60_000
+
+  await $.session.start({ cwd: '/', surface: 'desktop', isInteractive: true })
+  await clock.advance(10_000)
+  sharedReader.busyMode = 'local'
+  codexDisk.configAt = clock.now()
+  await clock.advance(10_000)
+  const whileBusy = [...codexReads]
+
+  sharedReader.busyMode = undefined
+  await clock.advance(10_000)
+  codexDisk.configAt = 0
+
+  expect(whileBusy).toEqual(['local', 'server'])
+  expect(codexReads).toEqual(['local', 'server', 'local', 'server'])
+})
+
+test('a session that starts while another reads the Codex records asks the server once it took them', async ($, on) => {
+  codexReads.length = 0
+  const clock = engine(on, [], undefined, [], true, [], { running: 0 })
+
+  sharedReader.busyMode = 'local'
+  await $.session.start({ cwd: '/', surface: 'desktop', isInteractive: true })
+  await clock.advance(1)
+  const atStart = [...codexReads]
+
+  sharedReader.busyMode = undefined
+  await clock.advance(10_000)
+
+  expect(atStart).toEqual([])
+  expect(codexReads).toEqual(['local', 'server'])
+})
+
+test('a config saved while the Codex line was hidden asks the server once another session shows it', async ($, on) => {
+  codexReads.length = 0
+  const clock = engine(on, [], undefined, [], true, [], { running: 0 })
+
+  codexDisk.configAt = clock.now() - 60_000
+
+  await $.session.start({ cwd: '/', surface: 'desktop', isInteractive: true })
+  await clock.advance(1)
+  const shown = await $.ui.mount({ ...ABOVE, surface: 'desktop' })
+
+  await shown.press({ key: 'codex-switch' })
+  await shown.unmount()
+  codexDisk.configAt = clock.now()
+  await clock.advance(60_000)
+  codexReads.length = 0
+  otherSession.isCodexShown = true
+  await clock.advance(2 * 60_000)
+  codexDisk.configAt = 0
+  const again = await $.ui.mount({ ...ABOVE, surface: 'desktop' })
+
+  expect((await again.find({ key: 'codex-switch' }))?.text).toBe('Codex 숨기기')
+  expect(codexReads).toContain('server')
+  await again.unmount()
 })
 
 test('an idle session takes the newer Claude reading another session shared, within 15 seconds', async ($, on) => {
@@ -1089,15 +1230,35 @@ test('a reload neither recounts nor asks the Codex server again, and keeps the d
 const FOLDER = '/Users/t/Desktop/project/또갈래'
 // The shared Codex reading of this band; older bands keep the name before it.
 const CODEX_LOCAL_SHARED = 'codex-local-2'
-const seedShared = (name: string, key: string, at: number, output: object) => {
-  sharedFiles[`${SHARED}${name}.json`] = JSON.stringify({ entries: { [key]: { at, output } } })
+// A shared reading another session made, from the input it names when it names one.
+const seedShared = (name: string, key: string, at: number, output: object, input?: string): void => {
+  const entry = input === undefined ? { at, output } : { at, output, input }
+
+  sharedFiles[`${SHARED}${name}.json`] = JSON.stringify({ entries: { [key]: entry } })
 }
 
-test('a Codex reading another session made since is taken without reading again', async ($, on) => {
+// The inputs a band names: the run records it lists, none in these tests, and
+// for the server the config's save time with the runs its local reading showed
+// running and finished.
+const NO_RECORDS = ''
+const serverInput = (configAt: number, running: number, finished: readonly { recordId?: string }[] = []): string =>
+  JSON.stringify([configAt, running, finished.map(run => run.recordId ?? null).sort()])
+
+// A run that ended at the time given, as the local reader lists it.
+const endedRun = (recordId: string, finishedAt: number): CodexEnded => ({
+  ...CODEX.last,
+  recordId,
+  startedAt: finishedAt - 60_000,
+  steps: 3,
+  finishedAt,
+})
+
+test('a Codex reading made from the same records and config is taken without reading again', async ($, on) => {
   codexReads.length = 0
   const clock = engine(on)
-  seedShared(CODEX_LOCAL_SHARED, '', clock.now() - 1_000, { ...pick(CODEX, LOCAL_KEYS), working: [] })
-  seedShared('codex-server', FOLDER, clock.now() - 60_000, pick(CODEX, SERVER_KEYS))
+
+  seedShared(CODEX_LOCAL_SHARED, '', clock.now() - 1_000, { ...pick(CODEX, LOCAL_KEYS), working: [] }, NO_RECORDS)
+  seedShared('codex-server', FOLDER, clock.now() - 60_000, pick(CODEX, SERVER_KEYS), serverInput(0, 0))
 
   await $.session.start({ cwd: '/', surface: 'desktop', isInteractive: true })
   await clock.advance(1)
@@ -1140,6 +1301,120 @@ test('a server reading made for another folder is not taken', async ($, on) => {
   await ui.unmount()
 })
 
+test("another session's Codex reading made before a record's write is not taken for its later time", async ($, on) => {
+  codexReads.length = 0
+  const clock = engine(on, [], undefined, [], true, [], { running: 0 })
+
+  await $.session.start({ cwd: '/', surface: 'desktop', isInteractive: true })
+  // That session read the records before this write, just before the clock stepped back two seconds.
+  seedShared(CODEX_LOCAL_SHARED, '', clock.now() + 2_000, { working: [], running: 0, error: 'before the write' }, '')
+  codexDisk.recordAt = clock.now()
+  await clock.advance(10_000)
+  codexDisk.recordAt = 0
+  const ui = await $.ui.mount({ ...ABOVE, surface: 'desktop' })
+
+  expect(codexReads).toEqual(['local', 'server', 'local'])
+  expect(await ui.find({ type: 'Text', text: /before the write/ })).toBeUndefined()
+  await ui.unmount()
+})
+
+test("another session's server reading made before a config save is not taken for its later time", async ($, on) => {
+  codexReads.length = 0
+  const clock = engine(on, [], undefined, [], true, [], { running: 0 })
+
+  codexDisk.configAt = clock.now() - 60_000
+
+  await $.session.start({ cwd: '/', surface: 'desktop', isInteractive: true })
+  await clock.advance(10_000)
+  // That session asked the server before this save, just before the clock stepped back two seconds.
+  const before = serverInput(codexDisk.configAt, 0)
+
+  seedShared('codex-server', FOLDER, clock.now() + 2_000, { configured: { model: 'before-save' } }, before)
+  codexDisk.configAt = clock.now()
+  await clock.advance(10_000)
+  codexDisk.configAt = 0
+
+  expect(codexReads).toEqual(['local', 'server', 'local', 'server'])
+})
+
+test("an older band's Codex reading, made from no named records, is read again", async ($, on) => {
+  codexReads.length = 0
+  const clock = engine(on, [], undefined, [], true, [], CODEX)
+  const oldReading = { ...pick(CODEX, LOCAL_KEYS), working: [], error: 'old band' }
+
+  seedShared(CODEX_LOCAL_SHARED, '', clock.now() - 1_000, oldReading)
+
+  await $.session.start({ cwd: '/', surface: 'desktop', isInteractive: true })
+  await clock.advance(1)
+  const ui = await $.ui.mount({ ...ABOVE, surface: 'desktop' })
+
+  expect(codexReads).toContain('local')
+  expect(await ui.find({ type: 'Text', text: /old band/ })).toBeUndefined()
+  await ui.unmount()
+})
+
+test('records that cannot be listed take a Codex reading another session made within the tick', async ($, on) => {
+  codexReads.length = 0
+  const clock = engine(on, [], undefined, [], true, [], CODEX)
+
+  codexDisk.recordAt = clock.now()
+  codexDisk.isListRefused = true
+  seedShared(CODEX_LOCAL_SHARED, '', clock.now() - 1_000, { ...pick(CODEX, LOCAL_KEYS), working: [] }, NO_RECORDS)
+  await $.session.start({ cwd: '/', surface: 'desktop', isInteractive: true })
+  await clock.advance(1)
+  codexDisk.isListRefused = false
+  codexDisk.recordAt = 0
+
+  expect(codexReads.filter(mode => mode === 'local')).toEqual([])
+})
+
+test("a run's end Codex wrote with an earlier time than the last one still asks the server again", async ($, on) => {
+  codexReads.length = 0
+  const earlier = endedRun('run-p', Date.parse('2026-11-04T06:55:00Z'))
+  // The laptop's clock stepped back before this run's end was written.
+  const later = endedRun('run-a', earlier.finishedAt - 2_000)
+  const output = { ...CODEX, finished: [earlier] }
+  const clock = engine(on, [], undefined, [], true, [], output)
+
+  codexDisk.recordAt = clock.now()
+  await $.session.start({ cwd: '/', surface: 'desktop', isInteractive: true })
+  await clock.advance(1)
+  output.finished = [earlier, later]
+  codexDisk.recordAt = clock.now()
+  await clock.advance(240_000)
+  // Another session asked the server before it saw that end, just before the clock stepped back.
+  const before = serverInput(0, 0, [earlier])
+
+  seedShared('codex-server', FOLDER, clock.now() + 2_000, { configured: { model: 'before-end' } }, before)
+  await clock.advance(120_000)
+  codexDisk.recordAt = 0
+  const ui = await $.ui.mount({ ...ABOVE, surface: 'desktop' })
+
+  expect(codexReads.filter(mode => mode === 'server')).toEqual(['server', 'server'])
+  expect((await ui.find({ key: 'codex-setting' }))?.text).toBe('gpt-6-astra xhigh')
+  await ui.unmount()
+})
+
+test('an idle session rereads its runs before it asks the server, so sessions share one reading', async ($, on) => {
+  codexReads.length = 0
+  const dropped = endedRun('run-o', Date.parse('2026-11-04T04:00:00Z'))
+  const output = { ...CODEX, finished: [dropped] }
+  const clock = engine(on, [], undefined, [], true, [], output)
+  const sharedLocal = { ...pick(CODEX, LOCAL_KEYS), working: [], finished: [] }
+
+  await $.session.start({ cwd: '/', surface: 'desktop', isInteractive: true })
+  await clock.advance(1)
+  // No record is written while this session idles, and the run leaves the two-hour window.
+  output.finished = []
+  await clock.advance(295_000)
+  // Another session, started later, read the records without that run and asked the server.
+  seedShared(CODEX_LOCAL_SHARED, '', clock.now(), sharedLocal, NO_RECORDS)
+  seedShared('codex-server', FOLDER, clock.now(), { configured: { model: 'shared-reading' } }, serverInput(0, 0))
+  await clock.advance(20_000)
+
+  expect(codexReads.filter(mode => mode === 'server')).toEqual(['server'])
+})
+
 test('while another session reads Codex, this one keeps its line and takes that reading later', async ($, on) => {
   codexReads.length = 0
   const clock = engine(on, [], undefined, [], true, [], { running: 1 })
@@ -1147,8 +1422,8 @@ test('while another session reads Codex, this one keeps its line and takes that 
 
   await $.session.start({ cwd: '/', surface: 'desktop', isInteractive: true })
   await clock.advance(1)
-  seedShared(CODEX_LOCAL_SHARED, '', clock.now(), { ...pick(CODEX, LOCAL_KEYS), working: [], running: 1 })
-  seedShared('codex-server', FOLDER, clock.now(), pick(CODEX, SERVER_KEYS))
+  seedShared(CODEX_LOCAL_SHARED, '', clock.now(), { ...pick(CODEX, LOCAL_KEYS), working: [], running: 1 }, NO_RECORDS)
+  seedShared('codex-server', FOLDER, clock.now(), pick(CODEX, SERVER_KEYS), serverInput(0, 1))
   sharedReader.isBusy = false
   await clock.advance(10_000)
   const ui = await $.ui.mount({ ...ABOVE, surface: 'desktop' })
@@ -1221,6 +1496,26 @@ test('a 7-day count another session made within ten minutes is taken, and Recoun
   expect(started.recounts).toBe(1)
   await clock.advance(11 * 60_000)
   expect(started.recounts).toBe(2)
+})
+
+test("Recount counts again even when another session's count reads as made later", async ($, on) => {
+  const clock = engine(on)
+
+  // That session counted just before the clock stepped back two seconds.
+  seedShared('history', '', clock.now() + 2_000, { ...HISTORY, total: 2000 })
+
+  await $.session.start({ cwd: '/', surface: 'desktop', isInteractive: true })
+  await clock.advance(1)
+  expect(started.recounts).toBe(0)
+
+  const pane = await $.ui.mount({ ...PANE, surface: 'desktop' })
+
+  await pane.press({ key: 'tab-week' })
+  await pane.press({ key: 'recount' })
+  await clock.advance(1)
+  await pane.unmount()
+
+  expect(started.recounts).toBe(1)
 })
 
 const row = (sessionId: string, isRunning: boolean, lastActivityAt = '2026-11-04T06:59:00Z'): SessionRow => ({
@@ -1340,6 +1635,30 @@ test('29 the own app session is excluded from this band counts', async ($, on) =
   await clock.advance(1)
 
   expect(await sessionLine('desktop', surface => $.ui.mount({ ...ABOVE, surface }))).toBe('1 done')
+})
+
+test('a shared states reading more than a tick ahead of this clock is read again', async ($, on) => {
+  const clock = engine(on)
+
+  app.output = sessionOutput({ a: 'done' })
+  seedShared('session-states', '', clock.now() + 60_000, sessionOutput({ a: 'working' }))
+  await $.session.start({ cwd: '/', surface: 'desktop', isInteractive: true })
+  await clock.advance(1)
+
+  expect(app.requests).toHaveLength(1)
+  expect(await sessionLine('desktop', surface => $.ui.mount({ ...ABOVE, surface }))).toBe('1 done')
+})
+
+test("another band's claim more than a tick ahead of this clock does not hold this band back", async ($, on) => {
+  const clock = engine(on)
+
+  seedShared('session-states', '', clock.now() - 10_000, sessionOutput({ a: 'working' }))
+  sharedFiles[`${SHARED}session-states.claim.json`] = JSON.stringify({ at: clock.now() + 60_000 })
+  await $.session.start({ cwd: '/', surface: 'desktop', isInteractive: true })
+  await clock.advance(1)
+
+  expect(app.listCalls).toHaveLength(1)
+  expect(app.requests).toHaveLength(1)
 })
 
 test('a band that finds another band reading the stale states leaves the app list alone', async ($, on) => {
@@ -2642,6 +2961,24 @@ test('with the Codex line hidden, a Gemini line follows Claude and no Codex serv
   }
   await clock.advance(6 * 60_000)
   expect(codexReads).not.toContain('server')
+})
+
+test('with the Codex line hidden, an idle session reads the Codex records only when they change', async ($, on) => {
+  storeSeed.next = {}
+  codexDisk.recordAt = 0
+  const clock = engine(on, [], undefined, [], true, [], { running: 0 })
+
+  codexReads.length = 0
+  await $.session.start({ cwd: '/', surface: 'desktop', isInteractive: true })
+  await clock.advance(6 * 60_000)
+  const quiet = codexReads.filter(mode => mode === 'local').length
+
+  codexDisk.recordAt = clock.now()
+  await clock.advance(60_000)
+  codexDisk.recordAt = 0
+
+  expect(quiet).toBe(1)
+  expect(codexReads).toEqual(['local', 'local'])
 })
 
 test('the switch shows the Codex line for every session and reads Codex at once', async ($, on) => {
