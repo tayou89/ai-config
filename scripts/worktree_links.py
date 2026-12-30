@@ -23,16 +23,21 @@ so the anchor, title, and line number written after the link stay. Other links, 
 included, are left and counted. Bare paths and paths in code are records of where work ran, not links, and stay.
 
 Notes are the Markdown files under ~/Documents/session-notes, apart from review records, which keep what a reviewer
-was given and wrote: briefs, the review runner's answers (review-<topic>.md beside its brief, log, or file list), Codex
-briefs and results, transcripts, and files in hidden folders or folders named backup or ending in -backup.
+was given and wrote, and files in hidden folders or folders named backup or ending in -backup. Of a review only its
+packet (review-packet-<topic>.md) is the author's note: every other file whose name starts with review-, whatever
+follows, and every file in a folder named reviews is a record, as are Codex briefs and results and transcripts. A
+stand-in reviewer's answer has no set name (2026-12-30: 47 answers such as review-<topic>-answer.md,
+review-<topic>.answer.md, and review-result-<topic>.md had no brief beside them), so a review file is told by where it
+lies and its review- name rather than by a brief beside it; a note an author names review- or keeps in reviews/ other
+than a packet is left too, and a reviewer's answer kept elsewhere under another name is not told from a note.
 
 Other sessions write notes at the same time, and a note's author keeps it (collaboration-core, one writer), so this
 changes nothing but link paths, the way any session may change its own rows of a notes index after reading it again
 (report-writing "Notes folders"): it replaces an ordinary file through an atomic rename only while it still holds the
 bytes read (atomic_write.replace_file_if_unchanged), trying again on fresh bytes up to three times and otherwise leaving
 the file and naming it. A write between that last comparison and the rename is not seen. A changed note gets a new
-content hash, so the knowledge vault's weekly run may read it again; --log writes each change's hashes, which also
-undo it.
+content hash, so the knowledge vault's weekly run may read it again; --log writes each change's hashes, which check a
+copy of the notes taken before the run when undoing it, so take that copy first.
 
 Without --apply it changes nothing and prints what it would change.
 """
@@ -66,13 +71,10 @@ _ANGLE_CLOSE = ">"
 _PERCENT = "%"
 _BACKTICK = "\x60"
 _QUOTE_MARK = ">"
-_BRIEF_PREFIX = "review-brief-"
-_CODEX_BRIEF_PREFIX = "codex-brief-"
-_ANSWER_PREFIX = "review-"
+_REVIEW_PREFIX = "review-"
 _PACKET_PREFIX = "review-packet-"
-_LOG_SUFFIX = ".log"
-_FILE_LIST_SUFFIX = ".files.txt"
-_RECORD_PREFIXES = (_BRIEF_PREFIX, _CODEX_BRIEF_PREFIX, "codex-result-", "transcript-")
+_REVIEWS_FOLDER = "reviews"
+_RECORD_PREFIXES = (_REVIEW_PREFIX, "codex-brief-", "codex-result-", "transcript-")
 _BACKUP_NAMES = frozenset({"backup", "backups"})
 _BACKUP_SUFFIXES = ("-backup", "-backups")
 _HIDDEN_PREFIX = "."
@@ -406,11 +408,13 @@ def _list_notes_files(root: Path, failed: list[Path]) -> list[Path]:
     def add_failed(error: OSError) -> None:
         failed.append(Path(error.filename) if error.filename else root)
 
+    is_review_root = _is_review_folder(root.absolute()) or _is_review_folder(root.resolve())
+
     for folder, folders, names in os.walk(root, onerror=add_failed):
-        siblings = frozenset(names)
+        is_review_folder = is_review_root or _is_review_folder(Path(folder))
 
         folders[:] = sorted(name for name in folders if _is_notes_folder(name))
-        found += [Path(folder) / name for name in sorted(names) if _is_notes_name(name, siblings)]
+        found += [Path(folder) / name for name in sorted(names) if _is_notes_file(name, is_review_folder)]
     return found
 
 
@@ -668,30 +672,20 @@ def _is_notes_folder(name: str) -> bool:
     )
 
 
-def _is_notes_name(name: str, siblings: frozenset[str]) -> bool:
-    """By name alone; a link or a folder with a notes name is left when it is read."""
-    return (
-        name.endswith(_MARKDOWN_SUFFIX)
-        and not name.startswith(_HIDDEN_PREFIX)
-        and not name.startswith(_RECORD_PREFIXES)
-        and not _is_review_answer(name, siblings)
-    )
+def _is_review_folder(folder: Path) -> bool:
+    """outside-review keeps what a reviewer is given and writes in the notes' reviews folder; any folder on the path
+    counts, so a reviews folder given as the notes folder, by a relative path or a link included, is not taken for
+    notes."""
+    return _REVIEWS_FOLDER in (part.lower() for part in folder.parts)
 
 
-def _is_review_answer(name: str, siblings: frozenset[str]) -> bool:
-    """The review runner writes review-<topic>.md beside review-brief-<topic>.md, review-<topic>.log, and
-    review-<topic>.files.txt; a report that only starts with "review-" has none of them."""
-    topic = name.removeprefix(_ANSWER_PREFIX).removesuffix(_MARKDOWN_SUFFIX)
-    witnesses = (
-        f"{_BRIEF_PREFIX}{topic}{_MARKDOWN_SUFFIX}",
-        f"{_CODEX_BRIEF_PREFIX}{topic}{_MARKDOWN_SUFFIX}",
-        f"{_ANSWER_PREFIX}{topic}{_LOG_SUFFIX}",
-        f"{_ANSWER_PREFIX}{topic}{_FILE_LIST_SUFFIX}",
-    )
+def _is_notes_file(name: str, is_review_folder: bool) -> bool:
+    """By name and folder alone; a link or a folder with a notes name is left when it is read."""
+    lowered = name.lower()
+    is_packet = lowered.startswith(_PACKET_PREFIX)
+    is_record = is_review_folder or lowered.startswith(_RECORD_PREFIXES)
 
-    return (
-        name.startswith(_ANSWER_PREFIX) and not name.startswith(_PACKET_PREFIX) and not siblings.isdisjoint(witnesses)
-    )
+    return name.endswith(_MARKDOWN_SUFFIX) and not name.startswith(_HIDDEN_PREFIX) and (is_packet or not is_record)
 
 
 if __name__ == "__main__":

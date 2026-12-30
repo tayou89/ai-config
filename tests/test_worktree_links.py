@@ -277,7 +277,8 @@ class WorktreeOutsideTest(unittest.TestCase):
 
 
 class NotesSelectionTest(unittest.TestCase):
-    """Review records and backups keep what they recorded; notes a session wrote are changed."""
+    """Review records and backups keep what they recorded; notes a session wrote are changed. A reviewer's answer may
+    carry any name and need not have a brief beside it (2026-12-30: 47 such answers in the notes)."""
 
     def setUp(self) -> None:
         self.world = _NotesWorld()
@@ -288,9 +289,15 @@ class NotesSelectionTest(unittest.TestCase):
         kept = [
             "proj/reviews/review-brief-topic.md",
             "proj/reviews/review-topic.md",
-            "proj/reviews/review-logged.md",
-            "proj/reviews/review-listed.md",
-            "proj/reviews/review-codex.md",
+            "proj/reviews/review-topic-answer.md",
+            "proj/reviews/review-topic.answer.md",
+            "proj/reviews/review-result-topic-round1.md",
+            "proj/reviews/review-git-meaning-2026-11-26.md",
+            "proj/reviews/plan-snapshot-v1.md",
+            "proj/reviews/captures/notes.md",
+            "proj/Reviews/draft.md",
+            "proj/review-plan-topic-2026-12-27.md",
+            "proj/Review-topic.md",
             "proj/codex-brief-topic.md",
             "proj/codex-result-topic.md",
             "proj/transcript-topic.md",
@@ -301,9 +308,6 @@ class NotesSelectionTest(unittest.TestCase):
         ]
         notes = [self.world.write_note(name, self.text) for name in kept]
 
-        self.world.write_note("proj/reviews/review-logged.log", "log\n")
-        self.world.write_note("proj/reviews/review-listed.files.txt", "list\n")
-        self.world.write_note("proj/reviews/codex-brief-codex.md", "brief\n")
         self.world.point()
         self.assertEqual([note.read_text(encoding=ENCODING) for note in notes], [self.text] * len(kept))
 
@@ -311,10 +315,11 @@ class NotesSelectionTest(unittest.TestCase):
         changed = [
             "proj/INDEX.md",
             "proj/report-2026-12-30.md",
-            "proj/review-reply-length-2026-11-29.md",
+            "proj/reviewed-plan-2026-11-29.md",
             "proj/plans/plan-task.md",
             "proj/reviews/review-packet-topic.md",
-            "proj/reviews/review-git-meaning-2026-11-26.md",
+            "proj/review-packet-topic.md",
+            "proj/previews/report.md",
             "proj/plans/backup-plan/plan-step.md",
         ]
         notes = [self.world.write_note(name, self.text) for name in changed]
@@ -322,6 +327,18 @@ class NotesSelectionTest(unittest.TestCase):
         self.world.write_note("proj/reviews/review-brief-topic.md", self.text)
         self.world.point()
         self.assertNotIn(WORKTREE_NAME, "".join(note.read_text(encoding=ENCODING) for note in notes))
+
+    def test_a_reviews_folder_given_by_a_relative_path_or_a_link_stays(self) -> None:
+        snapshot = self.world.write_note("proj/reviews/plan-snapshot-v1.md", self.text)
+        alias = self.world.notes / "proj" / "latest"
+
+        alias.symlink_to(snapshot.parent)
+        self.addCleanup(os.chdir, os.getcwd())
+        os.chdir(snapshot.parent)
+
+        for root in (Path("."), alias):
+            links.point_links_to_original(self.world.worktree, self.world.original, self.world.is_held, root)
+        self.assertEqual(snapshot.read_text(encoding=ENCODING), self.text)
 
     def test_a_linked_note_is_not_followed(self) -> None:
         real = self.world.root / "elsewhere.md"
