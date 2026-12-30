@@ -14,8 +14,11 @@ rule missing from its context (2026-11-13). This hook puts the facts back:
 
 - UserPromptSubmit, which also runs on turns another session's message
   starts: the role, the context's size against the context threshold, and
-  whether the installed `session-management` skill changed after this
-  session last loaded it. Any other session, a terminal session with no
+  whether the installed `session-management` skill differs from the text
+  this session last loaded since its last compaction on its own branch,
+  compared by content since file times cannot order a load and an install
+  once the clock steps back (laptop, 2026-12-06); a load on a branch a
+  rewind left behind does not count (follow-up 2026-12-07). Any other session, a terminal session with no
   app records included, gets one size sentence once its context is
   past the threshold, since `collaboration-core` has every session record
   its state there (user decision, 2026-11-25).
@@ -77,6 +80,7 @@ from __future__ import annotations
 import datetime
 import json
 import os
+import re
 import sys
 from dataclasses import dataclass
 from functools import lru_cache, partial
@@ -109,6 +113,25 @@ _LEAD_SKILL = "session-management"
 _SKILL_FILE = Path("skills") / _LEAD_SKILL / "SKILL.md"
 _SKILL_TOOL = "Skill"
 _SKILL_INPUT_KEY = "skill"
+_ARGUMENTS_KEY = "args"
+_SKILL_BODY_HEAD = "Base directory for this skill: "
+_FRONT_MATTER_PATTERN = re.compile(r"\A---\n.*?\n---\n", re.DOTALL)
+_ARGUMENTS_TAIL_PATTERN = re.compile(r"\s*\n\nARGUMENTS: .+", re.DOTALL)
+_ELIDED_BODY_START = f"Skill /{_LEAD_SKILL} "
+_SKILL_CALL_MARKER = f'"{_SKILL_INPUT_KEY}":"{_LEAD_SKILL}"'.encode()
+_META_KEY = "isMeta"
+_SOURCE_TOOL_KEY = "sourceToolUseID"
+_ATTACHMENT_KEY = "attachment"
+_INVOKED_SKILLS_TYPE = "invoked_skills"
+_INVOKED_SKILLS_MARKER = f'"type":"{_INVOKED_SKILLS_TYPE}"'.encode()
+_SKILLS_KEY = "skills"
+_USER_TYPE = "user"
+_ATTACHMENT_TYPE = "attachment"
+_TOOL_RESULT_TYPE = "tool_result"
+_TOOL_USE_ID_KEY = "tool_use_id"
+_ID_KEY = "id"
+_ERROR_KEY = "is_error"
+_TEXT_KEY = "text"
 _EVENT_KEY = "hook_event_name"
 _AGENT_ID_KEY = "agent_id"
 _TOOL_NAME_KEY = "tool_name"
@@ -137,17 +160,20 @@ _TITLE_MARKER = f'"type":"{_TITLE_RECORD_TYPE}"'.encode()
 _CUSTOM_TITLE_KEY = "customTitle"
 _RECORD_SESSION_KEY = "sessionId"
 _SIDECHAIN_KEY = "isSidechain"
+_UUID_KEY = "uuid"
+_PARENT_UUID_KEY = "parentUuid"
+_PARENT_UUID_MARKER = f'"{_PARENT_UUID_KEY}":'.encode()
+_VIRTUAL_KEY = "isVirtual"
+_COMPACT_SUMMARY_KEY = "isCompactSummary"
+_TURN_TYPES = (_USER_TYPE, _ASSISTANT_TYPE)
 _MODEL_KEY = "model"
 _MESSAGE_KEY = "message"
 _USAGE_KEY = "usage"
 _CONTENT_KEY = "content"
-_TIMESTAMP_KEY = "timestamp"
 _TOOL_USE_TYPE = "tool_use"
 _NAME_KEY = "name"
 _INPUT_KEY = "input"
 _INPUT_TOKEN_KEYS = ("input_tokens", "cache_creation_input_tokens", "cache_read_input_tokens")
-_UTC_SUFFIX = "Z"
-_UTC_OFFSET = "+00:00"
 _CONTEXT_WINDOW = 1_000_000
 _DEFAULT_COMPACTION_POINT = 967_000
 _MINIMUM_COMPACTION_POINT = 100_000
@@ -191,10 +217,20 @@ _COMPACTED_NOTICE = (
 _PAST_POSITION = "past"
 _BELOW_POSITION = "below"
 _SKILL_CHANGED_NOTICE = (
-    f"The installed {_LEAD_SKILL} skill file was modified after this session last called the Skill tool for it, "
-    "and a compaction restores each skill as it was loaded."
+    f"The installed {_LEAD_SKILL} skill file differs from the text this session last loaded with the Skill tool "
+    "since its last compaction."
+)
+_SKILL_COMPACTED_NOTICE = (
+    f"Since its last compaction this session holds no whole text of the {_LEAD_SKILL} skill that matches the "
+    "installed file: a compaction restores each skill only as it was loaded and may cut it short."
 )
 _SKILL_NOT_LOADED_NOTICE = f"This session has not loaded the {_LEAD_SKILL} skill with the Skill tool."
+_SKILL_UNREADABLE_NOTICE = f"The installed {_LEAD_SKILL} skill file cannot be read, so it cannot be compared."
+_SKILL_UNKNOWN_NOTICE = (
+    f"This session's last Skill tool load of {_LEAD_SKILL} left no text this notice can read, so whether it matches "
+    "the installed file is unknown; Claude Code may have changed how it records skills, which loading it again "
+    "does not change."
+)
 _TOOL_NOTICE = (
     f"{_NOTICE_TAG} This is a main session, where file changes and long commands go to a subagent, or to a session "
     "of their own when the user asks to watch or talk to that work or the tool offers no subagent."
@@ -229,6 +265,55 @@ class _ContextReading:
 
     size: int | None
     model: str | None
+
+
+@dataclass(frozen=True)
+class _SkillText:
+    """A whole text of the lead skill on a transcript line, the call that loaded it, None for a restored copy, and
+    whether that call passed arguments."""
+
+    number: int
+    text: str
+    tool_id: str | None
+    has_arguments: bool = False
+
+
+@dataclass(frozen=True)
+class _ToolCall:
+    """A tool call's transcript line and id."""
+
+    number: int
+    tool_id: str
+
+
+@dataclass(frozen=True)
+class _Branches:
+    """A transcript part's records by id, the ids on the parent chain of its last message, whether that chain starts at
+    a record with no parent, and, for each record an upward read passed, whether its parents reach the chain and
+    whether a prompt lies on the way."""
+
+    by_id: dict[str, dict[str, Any]]
+    chain: set[str]
+    is_rooted: bool
+    known: dict[str, tuple[bool, bool]]
+
+
+@dataclass(frozen=True)
+class _SkillLoads:
+    """The lead skill's text held since the last compaction, and whether its last Skill tool load left none to read."""
+
+    held: _SkillText | None
+    is_unknown: bool
+
+
+@dataclass(frozen=True)
+class _CallOutcomes:
+    """Of some tool calls, those that ran and ended without an error mark, those a loaded-earlier line answered, and
+    those whose input passed arguments."""
+
+    successful: frozenset[str]
+    elided: frozenset[str]
+    given: frozenset[str]
 
 
 def main() -> int:
@@ -271,7 +356,7 @@ def _make_turn_notice(hook_input: dict[str, Any]) -> str | None:
     reading = _read_context_tail(hook_input.get(_TRANSCRIPT_PATH_KEY))
 
     if lead is not None:
-        transcript = _read_transcript_records(hook_input.get(_TRANSCRIPT_PATH_KEY))
+        transcript = _read_transcript_lines(hook_input.get(_TRANSCRIPT_PATH_KEY))
         lines = [lead.role_notice]
 
         if transcript is not None and reading is not None:
@@ -514,21 +599,28 @@ def _is_writing_call(hook_input: dict[str, Any]) -> bool:
         return tool_name in _WRITING_TOOLS
 
 
-def _read_transcript_records(transcript_path: Any) -> list[dict[str, Any]] | None:
-    """The transcript's main-chain assistant records in order, or None when there is no readable transcript.
-
-    Only lines holding the assistant marker are parsed, about a quarter of a long transcript.
-    """
+def _read_transcript_lines(transcript_path: Any) -> list[bytes] | None:
+    """The transcript's lines, or None when there is no readable transcript."""
     try:
         if isinstance(transcript_path, str) and transcript_path:
-            lines = Path(transcript_path).read_bytes().splitlines()
-            records = [_parse_record(line) for line in lines if _ASSISTANT_MARKER in line]
-
-            return [record for record in records if record is not None and not record.get(_SIDECHAIN_KEY)]
+            return Path(transcript_path).read_bytes().splitlines()
         else:
             return None
     except OSError:
         return None
+
+
+def _list_main_records(lines: list[bytes], marker: bytes, *others: bytes) -> list[tuple[int, dict[str, Any]]]:
+    """The main-chain records on lines holding the marker or any of the others, with their line numbers, in order.
+
+    Only those lines are parsed, since a long transcript holds tens of megabytes.
+    """
+    markers = (marker, *others)
+    records = (
+        (number, _parse_record(line)) for number, line in enumerate(lines) if any(part in line for part in markers)
+    )
+
+    return [(number, record) for number, record in records if record is not None and not record.get(_SIDECHAIN_KEY)]
 
 
 def _parse_record(line: bytes) -> dict[str, Any] | None:
@@ -734,42 +826,336 @@ def _apply_percent_override(point: int) -> int:
         return point
 
 
-def _list_skill_notices(transcript: list[dict[str, Any]]) -> list[str]:
-    loaded_at = _find_last_skill_load(transcript)
-    installed_at = _get_modified_time(_get_config_directory() / _SKILL_FILE)
+def _list_skill_notices(transcript: list[bytes]) -> list[str]:
+    """Compare the lead skill's text this session holds since its last compaction with the installed file.
 
-    if loaded_at is None:
-        return [_SKILL_NOT_LOADED_NOTICE]
-    elif installed_at is not None and installed_at > loaded_at:
+    The text held is the last whole body a successful call recorded, the Skill tool's or a script's, or the copy the
+    compaction restored, whichever is later, since a re-invocation of text already held records only a line saying it
+    was loaded earlier (Claude Code 2.1.337). A Skill tool load that leaves neither shows the records changed form.
+    """
+    start = _find_last_boundary(transcript)
+    since = _blank_abandoned_branches(transcript if start is None else transcript[start:])
+    loads = _read_skill_loads(since, _list_skill_heads())
+    installed = _read_installed_skill_text()
+
+    if loads.is_unknown:
+        return [_SKILL_UNKNOWN_NOTICE]
+    elif loads.held is None:
+        return [_SKILL_NOT_LOADED_NOTICE if start is None else _SKILL_COMPACTED_NOTICE]
+    elif installed is None:
+        return [_SKILL_UNREADABLE_NOTICE]
+    elif _is_installed_text(loads.held, installed):
+        return []
+    elif loads.held.tool_id is None:
+        return [_SKILL_COMPACTED_NOTICE]
+    else:
         return [_SKILL_CHANGED_NOTICE]
+
+
+def _list_skill_heads() -> tuple[str, ...]:
+    """The first line Claude Code writes before the lead skill's body, naming its folder as given or resolved."""
+    folder = _get_config_directory() / _SKILL_FILE.parent
+
+    return tuple(dict.fromkeys(f"{_SKILL_BODY_HEAD}{path}" for path in (folder, folder.resolve())))
+
+
+def _find_last_boundary(transcript: list[bytes]) -> int | None:
+    records = _list_main_records(transcript, _COMPACT_BOUNDARY_MARKER)
+    boundaries = [number for number, record in records if _is_boundary(record)]
+
+    return boundaries[-1] if boundaries else None
+
+
+def _blank_abandoned_branches(lines: list[bytes]) -> list[bytes]:
+    """The lines with those of conversation branches a rewind left behind blanked, so line numbers stay in place.
+
+    A rewind writes the new prompt under an earlier record, and Claude Code then builds the conversation from the
+    parent chain of its last message; records off that chain stay in the file. Off the chain only a part that holds a
+    person's prompt was left behind: restored skill copies, hook attachments, and tool results also hang beside the
+    chain while the session holds them (on this Mac, 2026-12-30: 94 of 1,007 skill bodies after the last compaction
+    in 400 transcripts sat in such side parts and 3 on a branch a rewind left, while the two rewinds found each began
+    with a prompt). A record whose parents cannot be followed to the chain, or to the parentless record it starts
+    from, is kept, as it was before.
+    """
+    records = _list_chain_records(lines)
+    by_id = {record[_UUID_KEY]: record for _, record in records}
+    leaf = next((record for _, record in reversed(records) if _is_conversation_record(record)), None)
+    ancestors = _list_ancestors(leaf, by_id) if leaf is not None else []
+    is_rooted = bool(ancestors) and _is_root(ancestors[-1])
+    branches = _Branches(by_id, {record[_UUID_KEY] for record in ancestors}, is_rooted, {})
+    abandoned = {number for number, record in records if ancestors and _is_left_behind(record, branches)}
+
+    return [b"" if number in abandoned else line for number, line in enumerate(lines)]
+
+
+def _list_chain_records(lines: list[bytes]) -> list[tuple[int, dict[str, Any]]]:
+    """The main-chain records that carry an id, from the lines that name a parent."""
+    records = ((number, _parse_record(line)) for number, line in enumerate(lines) if _PARENT_UUID_MARKER in line)
+
+    return [
+        (number, record)
+        for number, record in records
+        if record is not None and not record.get(_SIDECHAIN_KEY) and _read_own_id(record)
+    ]
+
+
+def _list_ancestors(leaf: dict[str, Any], by_id: dict[str, dict[str, Any]]) -> list[dict[str, Any]]:
+    """The leaf and its parents in order, up to the first record whose parent is not in this part."""
+    ancestors: list[dict[str, Any]] = []
+    seen: set[str] = set()
+    record: dict[str, Any] | None = leaf
+
+    while record is not None and record[_UUID_KEY] not in seen:
+        ancestors.append(record)
+        seen.add(record[_UUID_KEY])
+        record = by_id.get(_read_parent_id(record) or "")
+    return ancestors
+
+
+def _is_left_behind(record: dict[str, Any], branches: _Branches) -> bool:
+    """Whether the record's parents reach the chain with a prompt on the way, the record itself included. Each record
+    read keeps in `branches.known` whether its parents reach the chain and whether a prompt lies on the way, so every
+    record is read once."""
+    path: list[dict[str, Any]] = []
+    on_path: set[str] = set()
+    current: dict[str, Any] | None = record
+
+    while current is not None and current[_UUID_KEY] not in branches.chain and current[_UUID_KEY] not in branches.known:
+        if current[_UUID_KEY] in on_path:
+            current = None
+        else:
+            path.append(current)
+            on_path.add(current[_UUID_KEY])
+            current = branches.by_id.get(_read_parent_id(current) or "")
+    is_reached, has_prompt = _read_known_way(current, path, branches)
+
+    for step in reversed(path):
+        has_prompt = has_prompt or _is_prompt_record(step)
+
+        branches.known[step[_UUID_KEY]] = (is_reached, has_prompt)
+    is_reached, has_prompt = branches.known.get(record[_UUID_KEY], (True, False))
+
+    return is_reached and has_prompt
+
+
+def _read_known_way(
+    current: dict[str, Any] | None,
+    path: list[dict[str, Any]],
+    branches: _Branches,
+) -> tuple[bool, bool]:
+    """Where an upward read stopped: at the chain, at a record already read, or past the path's last record. A record
+    with no parent there sits beside the chain's own first one when that has none either, as a rewind of the first
+    prompt leaves it; a parent missing from this part, or a loop, reaches nothing."""
+    if current is not None and current[_UUID_KEY] in branches.chain:
+        return (True, False)
+    elif current is not None:
+        return branches.known[current[_UUID_KEY]]
+    else:
+        return (branches.is_rooted and _is_root(path[-1]), False)
+
+
+def _read_own_id(record: dict[str, Any]) -> str | None:
+    own = record.get(_UUID_KEY)
+
+    return own if isinstance(own, str) and own else None
+
+
+def _read_parent_id(record: dict[str, Any]) -> str | None:
+    """The parent's id, none for a record with no parent or a value that is not an id."""
+    parent = record.get(_PARENT_UUID_KEY)
+
+    return parent if isinstance(parent, str) and parent else None
+
+
+def _is_root(record: dict[str, Any]) -> bool:
+    """Whether the record states it has no parent, as the first of a conversation or a compaction does; a parent value
+    that is not an id is unknown rather than none."""
+    return record.get(_PARENT_UUID_KEY) is None
+
+
+def _is_conversation_record(record: dict[str, Any]) -> bool:
+    """Whether the record is a message of the conversation: a user or assistant record that is neither one Claude Code
+    added beside it nor a step a script ran inside a tool call (on this Mac, 2026-12-30: the last user or assistant
+    record of 31 of 400 transcripts was such an added one, off the conversation's chain)."""
+    return (
+        record.get(_RECORD_TYPE_KEY) in _TURN_TYPES
+        and record.get(_META_KEY) is not True
+        and record.get(_VIRTUAL_KEY) is not True
+    )
+
+
+def _is_prompt_record(record: dict[str, Any]) -> bool:
+    """Whether the record is a person's prompt: a message of the conversation from the user that is neither a
+    compaction's summary nor tool results."""
+    blocks = _list_content_blocks(record)
+
+    return (
+        record.get(_RECORD_TYPE_KEY) == _USER_TYPE
+        and _is_conversation_record(record)
+        and record.get(_COMPACT_SUMMARY_KEY) is not True
+        and not any(block.get(_RECORD_TYPE_KEY) == _TOOL_RESULT_TYPE for block in blocks)
+    )
+
+
+def _read_skill_loads(since: list[bytes], heads: tuple[str, ...]) -> _SkillLoads:
+    """The lead skill's loads since the compaction, from lines picked by their bytes, so a long transcript and the
+    other skills' bodies in it are scanned once rather than parsed."""
+    bodies = _list_skill_bodies(since, heads)
+    calls = _list_lead_skill_calls(since)
+    tool_ids = [body.tool_id for body in bodies if body.tool_id is not None] + [call.tool_id for call in calls]
+    outcomes = _read_call_outcomes(since, tool_ids)
+    loaded = [
+        _SkillText(
+            number=body.number, text=body.text, tool_id=body.tool_id, has_arguments=body.tool_id in outcomes.given
+        )
+        for body in bodies
+        if body.tool_id in outcomes.successful
+    ]
+    restored = [
+        _SkillText(number=number, text=text, tool_id=None)
+        for number, record in _list_main_records(since, _INVOKED_SKILLS_MARKER)
+        for text in _list_restored_skill_texts(record, heads)
+    ]
+    successful_calls = [call for call in calls if call.tool_id in outcomes.successful]
+    held = max(loaded + restored, key=lambda text: text.number, default=None)
+    last_call = max(successful_calls, key=lambda call: call.number, default=None)
+
+    return _SkillLoads(held=held, is_unknown=_is_load_unread(held, last_call, outcomes.elided))
+
+
+def _is_load_unread(held: _SkillText | None, last_call: _ToolCall | None, elided: frozenset[str]) -> bool:
+    """Whether the last successful Skill tool load came after the text held and left no line this hook reads: no body,
+    and, while a text is held, not the line a re-invocation of the same text leaves."""
+    if last_call is None:
+        return False
+    elif held is None:
+        return True
+    else:
+        return held.number < last_call.number and last_call.tool_id not in elided
+
+
+def _list_skill_bodies(since: list[bytes], heads: tuple[str, ...]) -> list[_SkillText]:
+    """The lead skill's bodies recorded after calls, picked by the bytes of their first line as JSON holds it."""
+    marks = [_encode_json_text(head) for head in heads]
+    bodies: list[_SkillText] = []
+
+    for number, record in _list_main_records(since, *marks):
+        tool_id = record.get(_SOURCE_TOOL_KEY)
+        text = _read_skill_body(_read_message_text(record), heads) if _is_meta_body(record) else None
+
+        if isinstance(tool_id, str) and tool_id and text is not None:
+            bodies.append(_SkillText(number=number, text=text, tool_id=tool_id))
+    return bodies
+
+
+def _encode_json_text(text: str) -> bytes:
+    """The text's bytes inside a JSON string as Claude Code writes it, with letters beyond ASCII kept as they are."""
+    return json.dumps(text, ensure_ascii=False)[1:-1].encode(_ENCODING)
+
+
+def _list_lead_skill_calls(since: list[bytes]) -> list[_ToolCall]:
+    """The Skill tool calls that load the lead skill, picked by the bytes of their input as JSON holds it."""
+    return [
+        _ToolCall(number=number, tool_id=block[_ID_KEY])
+        for number, record in _list_main_records(since, _SKILL_CALL_MARKER)
+        if record.get(_RECORD_TYPE_KEY) == _ASSISTANT_TYPE
+        for block in _list_content_blocks(record)
+        if _is_lead_skill_call(block) and isinstance(block.get(_ID_KEY), str)
+    ]
+
+
+def _read_call_outcomes(since: list[bytes], tool_ids: list[str]) -> _CallOutcomes:
+    """Which calls ran and ended without an error mark, and which a loaded-earlier line answered, from one scan."""
+    marks = [tool_id.encode(_ENCODING) for tool_id in tool_ids]
+    records = [record for _, record in _list_main_records(since, *marks)] if marks else []
+    blocks = [block for record in records for block in _list_content_blocks(record)]
+    calls = [block for block in blocks if block.get(_RECORD_TYPE_KEY) == _TOOL_USE_TYPE]
+    called = {block.get(_ID_KEY) for block in calls}
+    given = {block.get(_ID_KEY) for block in calls if _has_arguments(block)}
+    results = [block for block in blocks if block.get(_RECORD_TYPE_KEY) == _TOOL_RESULT_TYPE]
+    ended = {block.get(_TOOL_USE_ID_KEY) for block in results}
+    failed = {block.get(_TOOL_USE_ID_KEY) for block in results if block.get(_ERROR_KEY) is True}
+    elided = {
+        record.get(_SOURCE_TOOL_KEY)
+        for record in records
+        if _is_meta_body(record) and _read_message_text(record).startswith(_ELIDED_BODY_START)
+    }
+
+    return _CallOutcomes(
+        successful=frozenset(tool_id for tool_id in tool_ids if tool_id in (called & ended) - failed),
+        elided=frozenset(tool_id for tool_id in tool_ids if tool_id in elided),
+        given=frozenset(tool_id for tool_id in tool_ids if tool_id in given),
+    )
+
+
+def _has_arguments(block: dict[str, Any]) -> bool:
+    tool_input = block.get(_INPUT_KEY)
+
+    return isinstance(tool_input, dict) and bool(tool_input.get(_ARGUMENTS_KEY))
+
+
+def _is_installed_text(loaded: _SkillText, installed: str) -> bool:
+    """Whether the loaded text is the installed file's, followed, only when its call passed arguments, by the block
+    Claude Code 2.1.337 adds after a blank line to a skill that has no place for them. The block is matched by its form
+    rather than its value, since Claude Code may rewrite the arguments it fills in."""
+    if loaded.text == installed:
+        return True
+    elif loaded.has_arguments and loaded.text.startswith(installed):
+        return _ARGUMENTS_TAIL_PATTERN.fullmatch(loaded.text, len(installed)) is not None
+    else:
+        return False
+
+
+def _is_meta_body(record: dict[str, Any]) -> bool:
+    return record.get(_RECORD_TYPE_KEY) == _USER_TYPE and record.get(_META_KEY) is True
+
+
+def _list_content_blocks(record: dict[str, Any]) -> list[dict[str, Any]]:
+    message = record.get(_MESSAGE_KEY)
+    content = message.get(_CONTENT_KEY) if isinstance(message, dict) else None
+
+    return [block for block in content if isinstance(block, dict)] if isinstance(content, list) else []
+
+
+def _read_message_text(record: dict[str, Any]) -> str:
+    message = record.get(_MESSAGE_KEY)
+    content = message.get(_CONTENT_KEY) if isinstance(message, dict) else None
+
+    if isinstance(content, str):
+        return content
+    else:
+        texts = (block.get(_TEXT_KEY) for block in _list_content_blocks(record))
+
+        return "".join(text for text in texts if isinstance(text, str))
+
+
+def _list_restored_skill_texts(record: dict[str, Any], heads: tuple[str, ...]) -> list[str]:
+    attachment = record.get(_ATTACHMENT_KEY) if record.get(_RECORD_TYPE_KEY) == _ATTACHMENT_TYPE else None
+
+    if isinstance(attachment, dict) and attachment.get(_RECORD_TYPE_KEY) == _INVOKED_SKILLS_TYPE:
+        skills = attachment.get(_SKILLS_KEY)
+        entries = [skill for skill in skills if isinstance(skill, dict)] if isinstance(skills, list) else []
+        contents = [entry.get(_CONTENT_KEY) for entry in entries if entry.get(_NAME_KEY) == _LEAD_SKILL]
+        texts = (_read_skill_body(content, heads) for content in contents if isinstance(content, str))
+
+        return [text for text in texts if text is not None]
     else:
         return []
 
 
-def _get_modified_time(path: Path) -> float | None:
+def _read_skill_body(text: str, heads: tuple[str, ...]) -> str | None:
+    """The body after the first line when that line names the lead skill's folder, without surrounding blank space."""
+    head, _, body = text.partition("\n")
+
+    return body.strip() if head in heads else None
+
+
+def _read_installed_skill_text() -> str | None:
     try:
-        return path.stat().st_mtime
-    except OSError:
-        return None
+        text = (_get_config_directory() / _SKILL_FILE).read_text(encoding=_ENCODING)
 
-
-def _find_last_skill_load(transcript: list[dict[str, Any]]) -> float | None:
-    """When this session last called the Skill tool for the lead skill, as a POSIX timestamp."""
-    load_times = [_parse_timestamp(record) for record in transcript if _is_lead_skill_load(record)]
-    known_times = [time for time in load_times if time is not None]
-
-    return known_times[-1] if known_times else None
-
-
-def _parse_timestamp(record: dict[str, Any]) -> float | None:
-    try:
-        stamp = record.get(_TIMESTAMP_KEY)
-
-        if isinstance(stamp, str):
-            return datetime.datetime.fromisoformat(stamp.replace(_UTC_SUFFIX, _UTC_OFFSET)).timestamp()
-        else:
-            return None
-    except ValueError:
+        return _FRONT_MATTER_PATTERN.sub("", text, count=1).strip()
+    except (OSError, UnicodeDecodeError):
         return None
 
 
@@ -781,13 +1167,6 @@ def _get_assistant_message(record: dict[str, Any]) -> dict[str, Any] | None:
     message = record.get(_MESSAGE_KEY) if record.get(_RECORD_TYPE_KEY) == _ASSISTANT_TYPE else None
 
     return message if isinstance(message, dict) else None
-
-
-def _is_lead_skill_load(record: dict[str, Any]) -> bool:
-    message = _get_assistant_message(record)
-    content = message.get(_CONTENT_KEY) if message is not None else None
-
-    return isinstance(content, list) and any(_is_lead_skill_call(block) for block in content)
 
 
 def _is_lead_skill_call(block: Any) -> bool:

@@ -157,8 +157,9 @@ export type CodexServerOutput = {
   error?: string
 }
 
-// One reading the sessions share, when it was made and what it said.
-export type Shared<T> = { at: number; output: T }
+// One reading the sessions share, when it was made and what it said, and the
+// input it was made from when its request named one; an older band writes none.
+export type Shared<T> = { at: number; output: T; input?: string }
 
 // A file of shared readings, one per key: the folder a server reading was made
 // for, or none (the empty key) for a reading that is the same in every folder.

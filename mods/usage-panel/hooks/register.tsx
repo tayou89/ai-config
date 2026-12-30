@@ -85,11 +85,20 @@ type SharedOutputs = {
   [SHARED_NAME.sessionStates]: SessionStates
 }
 type SharedName = keyof SharedOutputs
-// One shared reading asked for: one made since `since` for the key's folder.
-type SharedRequest<N extends SharedName> = { name: N; key: string; since: number; arguments: readonly string[] }
+// One shared reading asked for, for the key's folder: one made less than
+// `maxAgeMs` from now either way, from the same `input` when the request names
+// one, or else a new one; a `maxAgeMs` of 0 asks for a new one.
+type SharedRequest<N extends SharedName> = {
+  name: N
+  key: string
+  maxAgeMs: number
+  input?: string
+  arguments: readonly string[]
+}
 // One piece of work a session repeats: a timer's tick, or a refresh an event asks for.
 type OneAtATime = { tick: () => Promise<void>; refresh: () => Promise<void> }
 type WorkObserver = (list: readonly Work[]) => void
+type ReadResult = (typeof READ_RESULT)[keyof typeof READ_RESULT]
 // A timer of the band: `busyMs` is its pace while the session works, `idleMs`
 // its pace while idle; left out, the timer waits while the session is idle.
 // `tick` runs at its pace and skips while its last run still goes; `refresh`,
@@ -164,12 +173,16 @@ const BUSY = ['pending', 'running', 'waiting']
 const INITIAL_CODEX: Codex = { limits: [], working: [], running: 0 }
 const codex = atom({ plugin: 'usage-panel', key: 'codex' } as const, { ...INITIAL_CODEX }, { shape: 'codex-3' })
 const CODEX_SESSIONS = '.codex/sessions'
+// The run records the local reader globs in each day's folder.
+const CODEX_RECORD_NAME = /^rollout-.*\.jsonl$/
 const CODEX_CONFIG = '.codex/config.toml'
 const DAY_MS = 24 * 60 * 60 * 1000
 const CODEX_TICK_MS = 10 * 1000
 // An idle session looks at the Codex records each minute instead.
 const CODEX_IDLE_TICK_MS = 60 * 1000
 const CODEX_SERVER_EVERY_MS = 5 * 60 * 1000
+// An age no kept reading is within, so the reading is made anew.
+const READ_ANEW_MS = 0
 // A reading older than this is drawn grey with the time it was read.
 const STALE_MS = 15 * 60 * 1000
 const CODEX_READ_MS = 40 * 1000
@@ -180,6 +193,9 @@ const CODEX_RUN = /\bcodex\b[^\n;&]*\s(?:exec|e)\b/
 const CODEX_INVOCATION =
   /(?:^|[;&|\n])\s*(?:\w+=\S*\s+)*(?:(?:env|nohup|caffeinate(?:\s+-\w+)*|timeout\s+\S+)\s+)*(?:[^\s'";|&]*\/)?codex\s+(?:(?:--[\w-]+(?:=[^\s'";|&]+)?|-\w)(?:\s+[^\s'";|&]+=[^\s'";|&]+)?\s+)*(?:exec|e)\b(?!\s+(?:--help|-h)\b)/
 const CODEX_MODE = { local: 'local', server: 'server' } as const
+// What asking for a shared reading came to: taken, left to the session making
+// it now, or failed and noted.
+const READ_RESULT = { taken: 'taken', busy: 'busy', failed: 'failed' } as const
 const CODEX_READ_FAILED = 'Codex 사용량을 읽지 못했어요'
 const CLAUDE_NAME = 'Claude'
 const CODEX_NAME = 'Codex'
@@ -365,8 +381,11 @@ const MAX_PATH = 40
 const ANCHORS = ['.git', '.hg', '.svn', '.tool-versions', '.node-version', '.python-version', '.mise.toml']
 
 // The runner every shared reader starts with: it prints a reading another
-// session made since the time asked for, or makes one under a lock on the
-// file, or exits with SHARED_BUSY while another session holds that lock. Its
+// session made within the age asked for from the same input, or makes one
+// under a lock on the file, or exits with SHARED_BUSY while another session
+// holds that lock. It never orders two sessions' times, since the laptop's
+// clock steps back (2026-12-06): an age counts either way, and a change since
+// shows as another input, as `isSharedReusable` reads them too. Its
 // alarm stops a read that outlasts its limit, which lets the lock go. A
 // reader joined to it imports what it needs after it, as one `python -c` text.
 const SHARED_READER = String.raw`
@@ -427,16 +446,16 @@ def _scan_path(path: str) -> str:
     return f"{os.path.splitext(path)[0]}.scan.json"
 
 
-def _read_shared(path: str, key: str, since: int, arguments: list[str], read: Read) -> Json:
+def _read_shared(path: str, key: str, max_age: int, made_from: str | None, arguments: list[str], read: Read) -> Json:
     entries: Json = _load(path).get("entries") or {}
     kept = entries.get(key)
+    at = int(time.time() * 1000)
 
-    if kept and kept["at"] > since:
+    if kept and abs(at - kept["at"]) < max_age and made_from in (None, kept.get("input")):
         return dict(kept)
     else:
-        at = int(time.time() * 1000)
         output, scans = read(arguments, _load(_scan_path(path)))
-        shared = {"at": at, "output": output}
+        shared = {"at": at, "output": output} if made_from is None else {"at": at, "output": output, "input": made_from}
         recent = {name: entry for name, entry in entries.items() if at - entry["at"] < DAY_MS}
 
         _save(_scan_path(path), scans)
@@ -445,18 +464,20 @@ def _read_shared(path: str, key: str, since: int, arguments: list[str], read: Re
 
 
 def run_shared(read: Read) -> None:
-    """Prints the reading under the key: one another session made since the given time, or a new one.
+    """Prints the reading under the key: one made within the given age from the given input, or a new one.
 
     Exits with BUSY, reading nothing, while another session holds the lock on the same file.
     """
-    path, key, since, limit, *arguments = sys.argv[1:]
+    path, key, max_age, made_from, limit, *arguments = sys.argv[1:]
 
     signal.signal(signal.SIGALRM, _stop)
     signal.alarm(int(limit))
     os.makedirs(os.path.dirname(path), exist_ok=True)
     with open(f"{path}.lock", "w") as lock:
         if _try_lock(lock):
-            print(json.dumps(_read_shared(path, key, int(since), arguments, read), ensure_ascii=False))
+            shared = _read_shared(path, key, int(max_age), json.loads(made_from), arguments, read)
+
+            print(json.dumps(shared, ensure_ascii=False))
         else:
             sys.exit(BUSY)
 
@@ -1421,25 +1442,46 @@ function codexDayFolder(ms: number, offset: number): string {
   return new Date(ms + offset * 60_000).toISOString().slice(0, 10).split('-').join('/')
 }
 
-// When a Codex run record was last written, from file times alone, so it can
-// be looked at every tick without a process. 0 when there is none.
-async function codexRecordAt($: EngineInterface, home: string, now: number, offset: number): Promise<number> {
+// The run records the local reader reads, the last three local days' as it
+// globs them, each by its name, size, and write time, read from one listing
+// per folder so it can be looked at every tick without a process. A record
+// written since shows as another list whatever time the clock gave its write.
+// None when a folder cannot be listed, which counts as a change.
+async function listCodexRecords(
+  $: EngineInterface,
+  home: string,
+  now: number,
+  offset: number,
+): Promise<string | undefined> {
   try {
-    let newest = 0
+    const records: string[] = []
 
-    for (const ms of [now, now - DAY_MS]) {
-      const folder = `${home}/${CODEX_SESSIONS}/${codexDayFolder(ms, offset)}`
+    for (const back of [0, 1, 2]) {
+      const day = codexDayFolder(now - back * DAY_MS, offset)
+      const folder = `${home}/${CODEX_SESSIONS}/${day}`
 
       if (await $.fs.exists(folder)) {
-        const entries = await $.fs.list(folder)
-
-        newest = Math.max(newest, ...entries.map(entry => entry.mtimeMs))
+        for (const entry of await $.fs.list(folder)) {
+          if (entry.kind === 'file' && CODEX_RECORD_NAME.test(entry.name)) {
+            records.push(`${day}/${entry.name} ${entry.size} ${entry.mtimeMs}`)
+          }
+        }
       }
     }
-    return newest
+    return records.sort().join('\n')
   } catch {
-    return 0
+    // A folder that cannot be listed leaves the records unknown.
   }
+}
+
+// What a server reading is made for: the config it reads and the runs the
+// local reading showed running and finished, so a saved config or any run's
+// end asks for a new one, whatever time Codex wrote for that end, and the
+// sessions that see the same take one reading.
+function codexServerInput(configAt: number, state: Codex): string {
+  const finishedIds = (state.finished ?? []).map(run => run.recordId ?? null).sort()
+
+  return JSON.stringify([configAt, state.running, finishedIds])
 }
 
 // When Codex's config was last saved, 0 when there is none.
@@ -1502,9 +1544,28 @@ async function readSharedEntry<T>($: EngineInterface, path: string, key: string)
   }
 }
 
-// The reading a session made since `request.since`, from the shared file; else
-// a new one this session makes. None while another session makes it: a later
-// tick takes that one from the file.
+// Whether a kept reading answers the request: made less than its age from now
+// either way and from the same input when it names one. The runner judges the
+// same under its lock.
+function isSharedReusable<T>(
+  kept: Shared<T> | undefined,
+  request: Pick<SharedRequest<SharedName>, 'maxAgeMs' | 'input'>,
+  now: number,
+): kept is Shared<T> {
+  return kept !== undefined &&
+    isWithinAge(kept.at, now, request.maxAgeMs) &&
+    (request.input === undefined || kept.input === request.input)
+}
+
+// Whether a time another session wrote lies less than the age from now either
+// way: a reading made just before the clock stepped back reads as made later.
+function isWithinAge(at: number, now: number, maxAgeMs: number): boolean {
+  return Math.abs(now - at) < maxAgeMs
+}
+
+// The reading a session made that answers the request, from the shared file;
+// else a new one this session makes. None while another session makes it: a
+// later tick takes that one from the file.
 async function readShared<N extends SharedName>(
   $: EngineInterface,
   request: SharedRequest<N>,
@@ -1513,14 +1574,16 @@ async function readShared<N extends SharedName>(
   const path = `${(await $.env.get('HOME')) ?? ''}/${SHARED_FOLDER}/${request.name}.json`
   const kept = await readSharedEntry<SharedOutputs[N]>($, path, request.key)
 
-  if (kept && kept.at > request.since) {
+  if (isSharedReusable(kept, request, await $.clock.now())) {
     return kept
   } else {
     // The clock reads fractions of a millisecond; the reader takes whole ones.
-    const since = String(Math.floor(request.since))
+    const maxAge = String(Math.floor(request.maxAgeMs))
     const limitSeconds = String(Math.floor((reader.timeoutMs - SHARED_MARGIN_MS) / 1000))
     const script = `${SHARED_READER}\n\n${reader.script}`
-    const argv = [PYTHON, '-I', '-c', script, path, request.key, since, limitSeconds, ...request.arguments]
+    // JSON, so an empty input stays apart from none.
+    const madeFrom = JSON.stringify(request.input ?? null)
+    const argv = [PYTHON, '-I', '-c', script, path, request.key, maxAge, madeFrom, limitSeconds, ...request.arguments]
     const ran = await $.process.run(argv, { timeoutMs: reader.timeoutMs })
 
     if (ran.exitCode === 0) {
@@ -1771,9 +1834,9 @@ async function readNewSessionStates(
   $: EngineInterface,
   claimPath: string,
   now: number,
-  since: number,
+  maxAgeMs: number,
 ): Promise<Shared<SessionStates> | undefined> {
-  if ((await readClaimAt($, claimPath)) > since) {
+  if (isWithinAge(await readClaimAt($, claimPath), now, maxAgeMs)) {
     return undefined
   } else {
     const claim: SessionStatesClaim = { at: now }
@@ -1785,7 +1848,7 @@ async function readNewSessionStates(
     const request = {
       name: SHARED_NAME.sessionStates,
       key: SHARED_ANY_FOLDER,
-      since,
+      maxAgeMs,
       arguments: [JSON.stringify(rows)],
     } as const
 
@@ -1801,11 +1864,12 @@ function sharedSessionCounter($: EngineInterface, home: string): () => Promise<v
   return async (): Promise<void> => {
     try {
       const now = await $.clock.now()
-      const since = now - SESSIONS_EVERY_MS
       // The engine lists the variables a module reads only from a literal name.
       const ownId = await $.env.get('CLAUDE_CODE_HOST_SESSION_ID')
       const kept = await readSharedEntry<SessionStates>($, path, SHARED_ANY_FOLDER)
-      const shared = kept && kept.at > since ? kept : await readNewSessionStates($, claimPath, now, since)
+      const shared = isSharedReusable(kept, { maxAgeMs: SESSIONS_EVERY_MS }, now)
+        ? kept
+        : await readNewSessionStates($, claimPath, now, SESSIONS_EVERY_MS)
 
       if (shared) {
         const counts: SessionCounts = { working: 0, waiting: 0, done: 0 }
@@ -3078,22 +3142,22 @@ export const register: Register = on => {
     // one; the shared file holds it now.
     await $.store.delete('history')
 
-    // A count made since `since`, by any session, stands.
-    const takeSharedCount = async (since: number): Promise<void> => {
-      const request = { name: SHARED_NAME.history, key: SHARED_ANY_FOLDER, since, arguments: [] } as const
+    // A count made within `maxAgeMs`, by any session, stands.
+    const takeSharedCount = async (maxAgeMs: number): Promise<void> => {
+      const request = { name: SHARED_NAME.history, key: SHARED_ANY_FOLDER, maxAgeMs, arguments: [] } as const
       const shared = await readShared($, request)
 
       if (shared) {
         await update($, history, () => shared.output)
       }
     }
-    const recountSince = async (since: number): Promise<void> => {
+    const recountWithin = async (maxAgeMs: number): Promise<void> => {
       try {
         const status = await read($, recount)
 
         if (!status.isRunning) {
           await update($, recount, () => ({ isRunning: true }))
-          await takeSharedCount(since)
+          await takeSharedCount(maxAgeMs)
           await update($, recount, () => ({ isRunning: false }))
         }
       } catch (err) {
@@ -3107,7 +3171,7 @@ export const register: Register = on => {
         const now = await $.clock.now()
 
         if (isCountDue(await read($, history), now)) {
-          await recountSince(now - RECOUNT_EVERY_MS)
+          await recountWithin(RECOUNT_EVERY_MS)
         }
       } catch {
         // The next minute looks again.
@@ -3115,7 +3179,7 @@ export const register: Register = on => {
     }
     const recountNow = async (): Promise<void> => {
       try {
-        await recountSince(await $.clock.now())
+        await recountWithin(READ_ANEW_MS)
       } catch {
         // The button counts again.
       }
@@ -3177,9 +3241,16 @@ export const register: Register = on => {
     await readCodexShown()
 
     // Every session takes the newest shared reading of the run records, and
-    // the newest server reading made for its own folder. Each returns when the
-    // reading it took was made, none when it took none. Until this copy of the
-    // mod took a reading of the records, every tick asks for one.
+    // the newest server reading made for its own folder. A record list or a
+    // config counts as seen only once a reading made for it was taken, by any
+    // caller: while another session makes that reading, the next tick asks
+    // again and takes it from the shared file (follow-up 2026-12-07, where
+    // marking it seen first left an idle session waiting for the next due
+    // reading). Until this copy of the mod took a reading of the records,
+    // every tick asks for one.
+    const home = (await $.env.get('HOME')) ?? ''
+    let seenRecords = await listCodexRecords($, home, await $.clock.now(), await read($, tzOffset))
+    let seenConfigAt = await codexConfigAt($, home)
     let hasLocalReading = false
     let localReadingAt: number | undefined
     let readingVersion = 0
@@ -3187,17 +3258,26 @@ export const register: Register = on => {
     let codexState: Codex | undefined
     let localRecordKey = '[]'
     let codexSessionId: string | undefined
-    const readCodexLocal = async (since: number): Promise<number | undefined> => {
+    // Records that could not be listed are unknown: any reading made within
+    // the age is taken, so sessions that cannot list them share one a tick.
+    const readCodexLocal = async (maxAgeMs: number, records: string | undefined): Promise<ReadResult> => {
       try {
-        const request = { name: SHARED_NAME.codexLocal, key: SHARED_ANY_FOLDER, since, arguments: [CODEX_MODE.local] }
+        const request = {
+          name: SHARED_NAME.codexLocal,
+          key: SHARED_ANY_FOLDER,
+          maxAgeMs,
+          input: records,
+          arguments: [CODEX_MODE.local],
+        }
         const shared = await readShared($, request)
 
         if (shared) {
           const before = codexState ?? await read($, codex)
           const merged = mergeCodexLocal(before, shared.output)
 
-          hasLocalReading = true
           codexState = await update($, codex, () => merged)
+          seenRecords = records
+          hasLocalReading = true
           if (shared.at !== localReadingAt || before.isProcessReadFailed !== merged.isProcessReadFailed) {
             localReadingAt = shared.at
             localRecords = merged.records ?? []
@@ -3221,41 +3301,60 @@ export const register: Register = on => {
           if (await read($, codexShown)) {
             await alertLimits($, merged.limits, CODEX_NAME)
           }
+          return READ_RESULT.taken
+        } else {
+          return READ_RESULT.busy
         }
-        return shared?.at
       } catch {
         codexState = await recordCodexReadFailure($, rememberWorks)
+        return READ_RESULT.failed
       }
     }
     // The folder is read at each call: a session's folder can change. Every
-    // caller passes here, so a hidden line asks no Codex server from anywhere.
-    const readCodexServer = async (since: number): Promise<void> => {
+    // caller passes here, so a hidden line asks no Codex server from anywhere,
+    // and its config stays unseen until the line shows. A failure noted with
+    // its time settles the config too, so a server that keeps failing is asked
+    // again only when that time comes due rather than every tick; one that
+    // could not be noted leaves it unseen, since nothing else would ask again.
+    const readCodexServer = async (maxAgeMs: number, configAt: number, state: Codex): Promise<void> => {
       try {
         if (await read($, codexShown)) {
           const cwd = await $.session.cwd()
-          const request = { name: SHARED_NAME.codexServer, key: cwd, since, arguments: [CODEX_MODE.server, cwd] }
+          const request = {
+            name: SHARED_NAME.codexServer,
+            key: cwd,
+            maxAgeMs,
+            input: codexServerInput(configAt, state),
+            arguments: [CODEX_MODE.server, cwd],
+          }
           const shared = await readShared($, request)
 
           if (shared) {
             const merged = mergeCodexServer(codexState ?? await read($, codex), shared)
 
             codexState = await update($, codex, () => merged)
+            seenConfigAt = configAt
             await alertLimits($, merged.limits, CODEX_NAME)
           }
         }
       } catch {
         codexState = await recordCodexServerFailure($)
+        if (codexState !== undefined) {
+          seenConfigAt = configAt
+        }
       }
     }
-    // A Codex run started here: read since now, and ask the server too once
-    // a foreground command returns; that return says nothing about its runs.
+    // A Codex run started here: read anew, and ask the server too once a
+    // foreground command returns; that return says nothing about its runs.
+    // Each reading names what it was made from, as a tick's does, so the
+    // next tick takes it rather than reading the same again.
     const readCodex = async (isServerRead: boolean): Promise<void> => {
       try {
-        const now = await $.clock.now()
+        const records = await listCodexRecords($, home, await $.clock.now(), await read($, tzOffset))
 
-        await readCodexLocal(now)
+        await readCodexLocal(READ_ANEW_MS, records)
         if (isServerRead) {
-          await readCodexServer(now)
+          await readCodexServer(READ_ANEW_MS, await codexConfigAt($, home), codexState ?? await read($, codex))
         }
       } catch {
         codexState = await recordCodexReadFailure($, rememberWorks)
@@ -3264,32 +3363,37 @@ export const register: Register = on => {
     // The records are read every tick while a run works, and when one was
     // written since the last tick, by a run started anywhere. The server is
     // asked when a run ends, when the config is saved, or every few minutes.
-    // Each reading is asked for since the moment every session sees alike (the
-    // record's write, the reading that showed the end, the config's save), so
-    // one session reads and the others take its reading.
-    const home = (await $.env.get('HOME')) ?? ''
-    let seenRecordAt = await codexRecordAt($, home, await $.clock.now(), await read($, tzOffset))
-    let seenConfigAt = await codexConfigAt($, home)
+    // Each reading is asked for from what every session sees alike (the list
+    // of records, the config and runs it was read for), so one session reads
+    // and the others take its reading, whatever times the clock wrote.
     const tickCodex = async (): Promise<void> => {
       try {
         const before = await read($, codex)
         const now = await $.clock.now()
-        const recordAt = await codexRecordAt($, home, now, await read($, tzOffset))
+        const records = await listCodexRecords($, home, now, await read($, tzOffset))
         const configAt = await codexConfigAt($, home)
-        const isRecordWritten = recordAt > seenRecordAt
+        const isShown = await read($, codexShown)
+        const isRecordWritten = records === undefined || records !== seenRecords
         const isConfigSaved = configAt !== seenConfigAt
+        // A server reading is asked for from the runs this session's local reading
+        // lists, so an idle session reads them again, or takes another session's
+        // reading of them, before it asks: one read long ago would still name runs
+        // another session's two-hour window has dropped, and each session in the
+        // folder would then ask the server for its own. A hidden line asks no
+        // server, so it reads the records only when they change.
+        const isServerDue = isShown && (isConfigSaved || isCodexServerDue(before, now))
         const isLocalDue = before.running > 0 || before.isProcessReadFailed === true || isRecordWritten ||
-          !hasLocalReading || ownWorks.some(w => isCodexWorkOpen(w, now))
-
-        seenRecordAt = recordAt
-        seenConfigAt = configAt
-        const localAt = isLocalDue ? await readCodexLocal(Math.max(now - CODEX_TICK_MS, recordAt)) : undefined
+          !hasLocalReading || isServerDue || ownWorks.some(w => isCodexWorkOpen(w, now))
+        const local = isLocalDue ? await readCodexLocal(CODEX_TICK_MS, records) : undefined
         const after = await read($, codex)
-        const endedAt = after.running < before.running ? localAt : undefined
-        const savedAt = isConfigSaved ? configAt : undefined
+        const isRunEnded = local === READ_RESULT.taken && after.running < before.running
+        // While another session makes the local reading, the runs read here are
+        // not yet the ones it lists: the next tick takes it, then asks.
+        const isServerAsked = isShown && local !== READ_RESULT.busy &&
+          (isRunEnded || isConfigSaved || isCodexServerDue(after, now))
 
-        if (endedAt !== undefined || savedAt !== undefined || isCodexServerDue(after, now)) {
-          await readCodexServer(Math.max(now - CODEX_SERVER_EVERY_MS, endedAt ?? 0, savedAt ?? 0))
+        if (isServerAsked) {
+          await readCodexServer(CODEX_SERVER_EVERY_MS, configAt, after)
         }
       } catch {
         codexState = await recordCodexReadFailure($, rememberWorks)
@@ -3300,10 +3404,13 @@ export const register: Register = on => {
     // spans, as a tick would.
     const readCodexOnStart = async (): Promise<void> => {
       try {
-        const now = await $.clock.now()
+        const local = await readCodexLocal(CODEX_TICK_MS, seenRecords)
 
-        await readCodexLocal(now - CODEX_TICK_MS)
-        await readCodexServer(now - CODEX_SERVER_EVERY_MS)
+        // While another session makes the local reading, the first tick takes
+        // it and then asks the server from the runs it lists.
+        if (local !== READ_RESULT.busy) {
+          await readCodexServer(CODEX_SERVER_EVERY_MS, seenConfigAt, codexState ?? await read($, codex))
+        }
       } catch {
         codexState = await recordCodexReadFailure($, rememberWorks)
       }
@@ -3330,8 +3437,7 @@ export const register: Register = on => {
         const before = await read($, gemini)
 
         if (isGeminiDue(before, now)) {
-          const since = now - GEMINI_EVERY_MS
-          const request = { name: SHARED_NAME.gemini, key: SHARED_ANY_FOLDER, since, arguments: [] }
+          const request = { name: SHARED_NAME.gemini, key: SHARED_ANY_FOLDER, maxAgeMs: GEMINI_EVERY_MS, arguments: [] }
           const shared = await readShared($, request)
 
           if (shared) {

@@ -583,15 +583,34 @@ class SessionStatesTest(unittest.TestCase):
                     (state["state"], state["waitingFor"]), ("waiting", value)
                 )
 
-    def test_18_latest_live_file_wins(self) -> None:
+    def test_18_proven_wait_wins_over_a_later_time(self) -> None:
+        """The laptop clock stepped back (2026-12-06), so a later wait can carry the smaller time."""
         self._live()
         self._add(running=True)
-        self._running("older", updated=1)
-        self._running("newer", waiting_for="sandbox request", updated=2)
+        self._running("waiting", waiting_for="sandbox request", updated=99)
+        self._running("working", updated=100, status="running")
+        state = self._one(self._read())
+
+        self.assertEqual(
+            (state["state"], state["waitingFor"]), ("waiting", "sandbox request")
+        )
+
+    def test_18b_wait_reason_only_while_every_wait_gives_it(self) -> None:
+        self._live()
+        self._add(running=True)
+        self._running("first", waiting_for="sandbox request", updated=1)
+        self._running("second", waiting_for="sandbox request", updated=2)
 
         self.assertEqual(self._one(self._read())["waitingFor"], "sandbox request")
-        self._running("latest", updated=3, status="running")
-        self.assertEqual(self._one(self._read())["state"], "working")
+        self._running("third", waiting_for="sandbox request", updated=3)
+        for reason in ("permission prompt", ""):
+            with self.subTest(reason=reason):
+                self._running("other", waiting_for=reason, updated=0)
+                state = self._one(self._read())
+
+                self.assertEqual(
+                    (state["state"], state["waitingFor"]), ("waiting", None)
+                )
 
     def test_19_permission_beats_dialog(self) -> None:
         self._live()
@@ -1014,7 +1033,8 @@ class SessionStatesTest(unittest.TestCase):
             runner + "\n" + join,
             str(shared),
             "",
-            str(10**14),
+            "0",
+            "null",
             "15",
             json.dumps(self._listed),
         ]
@@ -1048,7 +1068,7 @@ class SessionStatesTest(unittest.TestCase):
         self.assertEqual(
             memory["seen"]["local_one"]["askedAt"], self._listed[0]["lastActivityAt"]
         )
-        arguments[6] = "0"
+        arguments[6] = str(10**14)
         arguments[-1] = "not JSON: a fresh shared entry must not invoke the adapter"
         fresh = subprocess.run(
             arguments,
@@ -1141,6 +1161,46 @@ class SessionStatesTest(unittest.TestCase):
             self._places["running_sessions"],
             [item["source"] for item in output["unreadable"]],
         )
+
+    def test_question_read_that_failed_is_read_again_while_activity_stays(self) -> None:
+        self._add(running=True, entries=[_QUESTION])
+        self._read()
+
+        with patch.object(
+            reader,
+            "_is_asking",
+            side_effect=PermissionError("fixture transcript failure"),
+        ):
+            failed = self._one(self._read())
+        again = self._one(self._read())
+
+        self.assertEqual(failed["reason"], "transcript unreadable")
+        self.assertEqual((again["state"], again["waitingFor"]), ("waiting", "dialog"))
+
+    def test_app_state_read_that_failed_is_read_again_while_its_time_stays(
+        self,
+    ) -> None:
+        self._add(_ASKS)
+
+        with patch.object(
+            reader, "_load_app_state", side_effect=OSError("fixture state failure")
+        ):
+            failed = self._one(self._read())
+        again = self._one(self._read())
+
+        self.assertEqual(failed["state"], "unknown")
+        self.assertEqual(again["state"], "idle")
+
+    def test_store_read_that_failed_is_read_again_while_its_files_stay(self) -> None:
+        self._add(_ASKS)
+        self._write_unread(["local_one"])
+
+        with patch.object(reader, "_unread", return_value=None):
+            failed = self._read()
+        again = self._read()
+
+        self.assertIsNone(failed["unread"])
+        self.assertEqual(again["unread"], ["local_one"])
 
     def test_transcript_failure_does_not_make_app_state_unknown(self) -> None:
         self._live()
