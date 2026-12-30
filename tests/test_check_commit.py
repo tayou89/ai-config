@@ -39,7 +39,13 @@ BAD_VALUE = "bad\n"
 FAKE_GITHUB_TOKEN = "gh" + "p_" + "B" * 36
 PASSING_STAND_IN = "import sys\nsys.exit(0)\n"
 FAILING_STAND_IN = "import sys\nsys.exit(1)\n"
-STAND_IN_SCRIPTS = ("sync-shared-rules.py", "check-references.py", "check-rule-size.py", "check-codex-skills.py")
+STAND_IN_SCRIPTS = (
+    "sync-shared-rules.py",
+    "check-references.py",
+    "check-rule-size.py",
+    "check-codex-skills.py",
+    "check-time-comparisons.py",
+)
 PARALLEL_TESTS_OPTION = "--parallel-tests"
 SYNC_STAND_IN = "scripts/sync-shared-rules.py"
 SAMPLE_TEST_NAME = "test_value_in_the_copied_index"
