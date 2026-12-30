@@ -8,6 +8,9 @@ reading column is about 700 pixels wide, only one summary stands before the
 appendix, sections are linked by heading rather than by number, and file paths
 are `file:///` links. `report-check-hook.py` runs these checks after a write to
 a notes folder; `python3 report_check.py <file>...` runs them by hand.
+A document the knowledge vault reads for lessons also needs its lessons section
+(user decision, 2026-11-23), and `lessons.md`, which only gathers lessons, has
+no first screen to measure.
 The checks see shape only, not whether the conclusion is right or the words
 are plain.
 
@@ -112,6 +115,23 @@ _NUMBER_RANGE = re.compile(_NUMBER_RANGE_PATTERN)
 _CLAUSE_NUMBERS = re.compile(rf"^{_NUMBER_RANGE_PATTERN}(?:\s*,\s*{_NUMBER_RANGE_PATTERN})*(?!\d)")
 _RULE_POINTER = "see rule-writing"
 _NUMBERS_CHECK = "shortening-numbers"
+_LESSONS_CHECK = "lessons-section"
+_LESSONS_FILE_NAME = "lessons.md"
+_LESSONS_HEADING = "보관함에 올릴 교훈"
+_LESSONS_SOURCE = "report-writing and knowledge-vault give its form, lessons or `없음` with the reason"
+_HIDDEN_PREFIX = "."
+_TRANSCRIPT_PREFIX = "transcript-"
+_REVIEW_PREFIX = "review-"
+_REVIEW_PACKET_PREFIX = "review-packet-"
+_EXTRACTED_FOLDER = "extracted"
+_BACKUP_NAME = re.compile(r"(?:^|-)backups?(?:-|$)", re.IGNORECASE)
+_HTML_COMMENT = re.compile(r"<!--.*?-->", re.DOTALL)
+_HEADING_LINE = re.compile(r"^ {0,3}(#{1,6})[ \t]+(.*?)[ \t]*#*[ \t]*$")
+_LESSON_TABLE_ROW = re.compile(r"^ {0,3}\|")
+_DIVIDER_CELL = re.compile(r"^:?-{3,}:?$")
+_PLACEHOLDER_CELL = re.compile(r"^(?:\{[^{}]*\}|<[^<>]*>|)$")
+_OPENING_FENCE = re.compile(r"^ {0,3}(`{3,}(?=[^`]*$)|~{3,})")
+_CLOSING_FENCE = re.compile(r"^ {0,3}(`{3,}|~{3,})[ \t]*$")
 
 
 @dataclass(frozen=True)
@@ -144,6 +164,14 @@ class _Table:
         return self.rows[1:]
 
 
+@dataclass(frozen=True)
+class _Line:
+    """A line of a document and whether a code fence holds it."""
+
+    text: str
+    is_code: bool
+
+
 def is_notes_report(path: str) -> bool:
     """Whether a path is a Markdown file in a project notes folder or a session folder of the app's notes folder."""
     candidate = Path(path).expanduser()
@@ -159,15 +187,10 @@ def is_app_session_folder_file(path: str, home: Path | None = None) -> bool:
     Only the real notes folder under the home folder counts, not a copy of it elsewhere, and only folders named
     after a session (`local_…`), since the app keeps its bulletin and other top-level files.
     """
-    root = Path(os.path.normpath((home or Path.home()) / APP_NOTES_PATH))
-    candidate = Path(os.path.normpath(os.path.expanduser(path)))
+    root = os.path.normpath((home or Path.home()) / APP_NOTES_PATH)
+    relative_parts = _list_relative_parts(os.path.normpath(os.path.expanduser(path)), root)
 
-    try:
-        relative_parts = candidate.relative_to(root).parts
-    except ValueError:
-        return False
-    else:
-        return len(relative_parts) > 1 and relative_parts[0].startswith(_SESSION_FOLDER_PREFIX)
+    return len(relative_parts) > 1 and relative_parts[0].startswith(_SESSION_FOLDER_PREFIX)
 
 
 def is_memory_index(path: str, claude_folder: Path | None = None) -> bool:
@@ -175,17 +198,21 @@ def is_memory_index(path: str, claude_folder: Path | None = None) -> bool:
 
     The Claude folder is CLAUDE_CONFIG_DIR when it is set, as in Claude Code, and `~/.claude` otherwise.
     """
-    root = Path(os.path.normpath((claude_folder or _find_claude_folder()) / _CLAUDE_PROJECTS_NAME))
-    candidate = Path(os.path.normpath(os.path.expanduser(path)))
+    root = os.path.normpath((claude_folder or _find_claude_folder()) / _CLAUDE_PROJECTS_NAME)
+    relative_parts = _list_relative_parts(os.path.normpath(os.path.expanduser(path)), root)
+    is_index_name = relative_parts[1:] == (_MEMORY_FOLDER_NAME, _MEMORY_INDEX_NAME)
 
+    return len(relative_parts) == _MEMORY_INDEX_DEPTH and is_index_name
+
+
+def _list_relative_parts(path: str, root: str) -> tuple[str, ...]:
+    """The parts of a path below a folder, or none when it lies outside."""
     try:
-        relative_parts = candidate.relative_to(root).parts
+        relative_parts = Path(path).relative_to(root).parts
     except ValueError:
-        return False
+        return ()
     else:
-        is_index_name = relative_parts[1:] == (_MEMORY_FOLDER_NAME, _MEMORY_INDEX_NAME)
-
-        return len(relative_parts) == _MEMORY_INDEX_DEPTH and is_index_name
+        return relative_parts
 
 
 def check_memory_index(text: str) -> list[Finding]:
@@ -228,18 +255,173 @@ def _is_inside_project_notes(parts: tuple[str, ...]) -> bool:
     )
 
 
+def check_report_file(path: str, text: str, home: Path | None = None) -> list[Finding]:
+    """A report's checks, without the first screen's for `lessons.md`, and the lessons section of a document the
+    knowledge vault reads."""
+    shape = _check_lessons_file(text) if Path(path).name == _LESSONS_FILE_NAME else check_report(text)
+    lessons = _check_lessons_section(text) if _is_vault_notes_document(path, home) else []
+
+    return [*shape, *lessons]
+
+
+def _is_vault_notes_document(path: str, home: Path | None) -> bool:
+    """Whether the knowledge vault reads a path's lessons: a Markdown file under `~/Documents/session-notes/<project>/`,
+    not a copy elsewhere, other than the index, a hidden, `transcript-`, or backup file, a reviewer's text
+    (`review-` but not `review-packet-`), and a file in a hidden, `extracted`, or backup folder, as the vault's
+    `vault_sources.py` and `vault_projects.py` select them (read 2026-12-31). Every notes folder counts, since the
+    vault names the ones it has not registered yet. Links are resolved on both sides, so a home folder reached
+    through a link still matches."""
+    root = os.path.realpath((home or Path.home()) / PROJECT_NOTES_PATH)
+    relative_parts = _list_relative_parts(os.path.realpath(os.path.expanduser(path)), root)
+
+    return len(relative_parts) > 1 and _is_author_note(relative_parts)
+
+
+def _is_author_note(relative_parts: tuple[str, ...]) -> bool:
+    *folders, name = relative_parts
+    is_reviewer_text = name.startswith(_REVIEW_PREFIX) and not name.startswith(_REVIEW_PACKET_PREFIX)
+    is_set_aside = (
+        name == INDEX_FILE_NAME
+        or name.startswith(_TRANSCRIPT_PREFIX)
+        or _is_set_aside_part(name.removesuffix(_REPORT_SUFFIX))
+        or is_reviewer_text
+        or any(folder == _EXTRACTED_FOLDER or _is_set_aside_part(folder) for folder in folders)
+    )
+
+    return name.endswith(_REPORT_SUFFIX) and not is_set_aside
+
+
+def _is_set_aside_part(part: str) -> bool:
+    """A hidden or backup file or folder name, which the vault skips wherever it stands."""
+    return part.startswith(_HIDDEN_PREFIX) or _BACKUP_NAME.search(part) is not None
+
+
+def _check_lessons_section(text: str) -> list[Finding]:
+    """The vault reads a notes document's lessons only under this heading, at any level outside code, and reads a
+    section holding only headings, a table header, HTML comments, or rows of empty or `{…}` or `<…>` cells as one
+    without lessons (`vault_sources.py`, read 2026-12-31)."""
+    lines = _mark_code(_HTML_COMMENT.sub(_keep_line_breaks, text.replace("\r\n", "\n")).splitlines())
+    sections = _list_lessons_sections(lines)
+    heading = f"`## {_LESSONS_HEADING}`"
+
+    empty = f"the {heading} section holds only headings, a table header, HTML comments, or template placeholders, which the knowledge vault reads as no section"
+    missing = f"no {heading} heading outside code fences, the only place the knowledge vault reads a notes document's lessons from"
+
+    if any(map(_has_lesson_content, sections)):
+        return []
+    else:
+        return [Finding(_LESSONS_CHECK, f"{empty if sections else missing}; {_LESSONS_SOURCE}")]
+
+
+def _keep_line_breaks(match: re.Match[str]) -> str:
+    return "\n" * match.group(0).count("\n")
+
+
+def _mark_code(lines: list[str]) -> list[_Line]:
+    """Each line with whether a code fence holds it, fence lines included; a fence never closed runs to the end, as
+    CommonMark and the vault read it, and only a closing line of the same mark, at least as long, ends one."""
+    marked = []
+    fence = ""
+
+    for line in lines:
+        if fence:
+            marked.append(_Line(line, True))
+            fence = "" if _is_closing_fence(line, fence) else fence
+        else:
+            opening = _OPENING_FENCE.match(line)
+
+            marked.append(_Line(line, opening is not None))
+            fence = opening.group(1) if opening else ""
+    return marked
+
+
+def _is_closing_fence(line: str, fence: str) -> bool:
+    closing = _CLOSING_FENCE.match(line)
+
+    return closing is not None and closing.group(1)[0] == fence[0] and len(closing.group(1)) >= len(fence)
+
+
+def _list_lessons_sections(lines: list[_Line]) -> list[list[_Line]]:
+    """Each lessons heading's lines, up to the next heading of the same or a higher level."""
+    matches = [(index, _match_heading(line)) for index, line in enumerate(lines)]
+    headings = [(index, len(match.group(1)), match.group(2)) for index, match in matches if match]
+
+    return [
+        lines[index + 1 : _find_section_end(headings, index, level, len(lines))]
+        for index, level, title in headings
+        if title == _LESSONS_HEADING
+    ]
+
+
+def _match_heading(line: _Line) -> re.Match[str] | None:
+    return None if line.is_code else _HEADING_LINE.match(line.text)
+
+
+def _find_section_end(headings: list[tuple[int, int, str]], start: int, level: int, end: int) -> int:
+    return next((index for index, depth, _ in headings if index > start and depth <= level), end)
+
+
+def _has_lesson_content(section: list[_Line]) -> bool:
+    following = [*section[1:], _Line("", False)]
+
+    return any(map(_is_lesson_line, section, following))
+
+
+def _is_lesson_line(line: _Line, next_line: _Line) -> bool:
+    """Table rows count unless they head, divide, or hold only placeholder cells; any other text counts unless it is a
+    heading outside code, as the vault groups a section's lines into items."""
+    if _is_lesson_table_row(line):
+        cells = _split_lesson_cells(line.text)
+        is_table_header = _is_lesson_table_row(next_line) and _is_divider_cells(_split_lesson_cells(next_line.text))
+        is_frame = is_table_header or _is_divider_cells(cells)
+
+        return not is_frame and not all(map(_PLACEHOLDER_CELL.match, cells))
+    else:
+        return bool(line.text.strip()) and not _match_heading(line)
+
+
+def _is_lesson_table_row(line: _Line) -> bool:
+    return not line.is_code and _LESSON_TABLE_ROW.match(line.text) is not None
+
+
+def _is_divider_cells(cells: list[str]) -> bool:
+    return bool(cells) and all(map(_DIVIDER_CELL.match, cells))
+
+
+def _split_lesson_cells(row: str) -> list[str]:
+    """The vault's own split, whose outer pipes are optional, as in GitHub's tables; `_split_cells` needs both."""
+    cells = [cell.strip() for cell in _CELL_SEPARATOR.split(row.strip())]
+    start = 1 if cells and not cells[0] else 0
+    end = len(cells) - 1 if len(cells) > start and not cells[-1] else len(cells)
+
+    return cells[start:end]
+
+
 def check_report(text: str) -> list[Finding]:
-    unified = text.replace("\r\n", "\n")
-    body = _FENCED_CODE.sub("", _FRONTMATTER.sub("", unified, count=1))
+    body = _read_body(text)
     sections = _SECTION_START.split(body)
     preamble_lines = _TITLE_LINE.sub("", sections[0], count=1).splitlines() if len(sections) > 1 else []
     preamble = "\n".join(line for line in preamble_lines if not line.startswith(_CALLOUT_LINE)).strip()
     has_summary_callout = any(line.startswith(_SUMMARY_CALLOUT) for line in preamble_lines)
     opening = sections[0] if has_summary_callout else _SECTION_MARK.join(sections[:2])
-    rest = body[len(opening) :]
 
+    return [*_check_opening(preamble, opening), *_check_body(body, body[len(opening) :])]
+
+
+def _check_lessons_file(text: str) -> list[Finding]:
+    """`lessons.md` only gathers lessons, so it has no first screen to measure and every table is a body table."""
+    body = _read_body(text)
+
+    return _check_body(body, body)
+
+
+def _read_body(text: str) -> str:
+    return _FENCED_CODE.sub("", _FRONTMATTER.sub("", text.replace("\r\n", "\n"), count=1))
+
+
+def _check_body(body: str, rest: str) -> list[Finding]:
+    """The checks of the whole body, and the table checks of the `rest` after the opening."""
     return [
-        *_check_opening(preamble, opening),
         *_check_tables(rest, _BODY_CELL_LIMIT, "body"),
         *_check_shortening_tables(body),
         *_check_structure(body),
@@ -531,7 +713,10 @@ def _check_file(path: Path) -> bool:
     """Print one file's findings; True when it has some or cannot be read."""
     try:
         text = path.read_text(encoding=_ENCODING)
-        findings = check_memory_index(text) if is_memory_index(os.path.abspath(path)) else check_report(text)
+        absolute_path = os.path.abspath(path)
+        findings = (
+            check_memory_index(text) if is_memory_index(absolute_path) else check_report_file(absolute_path, text)
+        )
 
         print(format_findings(path.name, findings) if findings else f"{path.name}: no findings")
         return bool(findings)

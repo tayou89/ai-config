@@ -117,6 +117,17 @@ STRUCTURE_TRIAL_ROWS = """\
 | 관리 세션 직접 조사 금지·도우미 승인 | 마스터만, 시험 동안, 새 보고서 하나 | 저장소 규칙 시험 절 | 역할·다른 마스터는 그대로 |
 | 설정 일은 두 역할 세션으로 | 시험 중이면 저장소 규칙을 따름 | 세션 규칙 영역 절 | 또갈래 세션의 설정 요청 때 |"""
 BEFORE_AND_AFTER_HEADER = "| 지우거나 고친 의무 | 전 | 후 |\n| --- | --- | --- |"
+LESSONS_HEADING_LINE = "## 보관함에 올릴 교훈"
+LESSONS_TABLE_HEADER = "| 교훈 | 범위와 한계 | 근거 |\n| --- | --- | --- |"
+LESSONS_CHECK = "lessons-section"
+NOTES_DOCUMENT = f"{PROJECT_NOTES}/ai-config/plans/plan-a.md"
+MISSING_HEADING = f"no `{LESSONS_HEADING_LINE}` heading"
+
+
+def list_lessons_checks(body: str) -> list[str]:
+    text = f"# 제목\n\n## 요약\n\n짧음\n\n{body}"
+
+    return [finding.check for finding in report_check._check_lessons_section(text)]
 
 
 def list_checks(text: str) -> list[str]:
@@ -403,6 +414,105 @@ class ShorteningTableCheckTest(unittest.TestCase):
         self.assertIn("clause numbers 3 are above the marker's 2", findings[0].detail)
 
 
+class LessonsSectionTest(unittest.TestCase):
+    def test_a_section_with_lessons_or_none_passes(self) -> None:
+        """What the vault takes for items: a bare list marker and a table it does not read as one count as text."""
+        cases = (
+            f"{LESSONS_HEADING_LINE}\n\n{LESSONS_TABLE_HEADER}\n| 교훈 하나 | 범위 | 확인한 사실 |\n",
+            f"{LESSONS_HEADING_LINE}\n\n- 교훈 하나\n",
+            f"{LESSONS_HEADING_LINE}\n\n없음 — 다른 프로젝트에 쓸 교훈이 없습니다.\n\n## 부록\n",
+            f"{LESSONS_HEADING_LINE}\n\n```\n예시\n```\n",
+            "### 보관함에 올릴 교훈 ##\n\n교훈 하나\n",
+            f"{LESSONS_HEADING_LINE}\n\n## 부록\n\n{LESSONS_HEADING_LINE}\n\n교훈 둘\n",
+            f"{LESSONS_HEADING_LINE}\n\n{LESSONS_TABLE_HEADER}\n| {{교훈}} | <범위> |  |\n\n표 밖의 교훈\n",
+            f"{LESSONS_HEADING_LINE}\r\n\r\n- 교훈 하나\r\n",
+            f"{LESSONS_HEADING_LINE}\n\n- \n",
+            f"{LESSONS_HEADING_LINE}\n\n    | 교훈 |\n    | --- |\n",
+        )
+
+        for body in cases:
+            self.assertEqual(list_lessons_checks(body), [], body)
+
+    def test_a_missing_heading_is_named(self) -> None:
+        cases = (
+            "## 부록\n\n교훈 하나\n",
+            f"```\n{LESSONS_HEADING_LINE}\n교훈\n```\n",
+            f"```diff\n바뀜\n``` 뒤 글\n\n{LESSONS_HEADING_LINE}\n\n교훈\n",
+            f"~~~~\n~~~\n{LESSONS_HEADING_LINE}\n\n교훈\n",
+            "## 보관함에 올릴 교훈들\n\n교훈\n",
+        )
+
+        for body in cases:
+            findings = report_check._check_lessons_section(body)
+
+            self.assertEqual([finding.check for finding in findings], [LESSONS_CHECK], body)
+            self.assertIn("heading outside code fences", findings[0].detail)
+
+    def test_a_section_without_lessons_is_named(self) -> None:
+        cases = (
+            f"{LESSONS_HEADING_LINE}\n\n## 부록\n\n교훈은 부록에\n",
+            f"{LESSONS_HEADING_LINE}\n\n{LESSONS_TABLE_HEADER}\n",
+            f"{LESSONS_HEADING_LINE}\n\n| 교훈 | 근거\n| --- | ---\n",
+            f"{LESSONS_HEADING_LINE}\n\n{LESSONS_TABLE_HEADER}\n| {{교훈}} | <범위> |  |\n",
+            f"{LESSONS_HEADING_LINE}\n\n<!-- 교훈을\n적으세요 -->\n",
+            f"{LESSONS_HEADING_LINE}\n\n#### 아래 제목만\n",
+        )
+
+        for body in cases:
+            findings = report_check._check_lessons_section(body)
+
+            self.assertEqual([finding.check for finding in findings], [LESSONS_CHECK], body)
+            self.assertIn("holds only headings", findings[0].detail)
+
+    def test_the_vault_documents_are_selected_as_its_sources_select_them(self) -> None:
+        home = Path(HOME)
+        read = (
+            NOTES_DOCUMENT,
+            f"{PROJECT_NOTES}/ai-config/reviews/review-packet-a.md",
+            f"{PROJECT_NOTES}/new-project/lessons.md",
+            f"{PROJECT_NOTES}/ai-config/plans/../plan.md",
+            f"{PROJECT_NOTES}/ai-config/backups/../plan.md",
+        )
+        skipped = (
+            f"{PROJECT_NOTES}/ai-config/INDEX.md",
+            f"{PROJECT_NOTES}/ai-config/reviews/review-gemini-a.md",
+            f"{PROJECT_NOTES}/ai-config/transcript-a.md",
+            f"{PROJECT_NOTES}/ai-config/.hidden.md",
+            f"{PROJECT_NOTES}/ai-config/report-backup.md",
+            f"{PROJECT_NOTES}/ai-config/extracted/a.md",
+            f"{PROJECT_NOTES}/ai-config/backups/a.md",
+            f"{PROJECT_NOTES}/.question-log/a.md",
+            f"{PROJECT_NOTES}/top.md",
+            f"{PROJECT_NOTES}/ai-config/data.txt",
+            f"{PROJECT_NOTES}/ai-config/plan.MD",
+            f"{PROJECT_NOTES}/ai-config/../../README.md",
+            "/elsewhere/copy/Documents/session-notes/ai-config/handover.md",
+            f"{NOTES}/local_1/report.md",
+        )
+
+        for path in read:
+            self.assertTrue(report_check._is_vault_notes_document(path, home), path)
+        for path in skipped:
+            self.assertFalse(report_check._is_vault_notes_document(path, home), path)
+        with mock.patch.dict(os.environ, {"HOME": HOME}):
+            self.assertTrue(report_check._is_vault_notes_document("~/Documents/session-notes/ai-config/a.md", None))
+
+    def test_a_lessons_file_skips_only_the_first_screen(self) -> None:
+        table = f"| {LONG_CELL} | b |\n| --- | --- |\n| c | d |\n"
+        long_opening = f"# 교훈 모음\n\n{'가' * 2000}\n\n{LESSONS_HEADING_LINE}\n\n{table}"
+        lessons_file = f"{PROJECT_NOTES}/ai-config/lessons.md"
+        home = Path(HOME)
+
+        def list_file_checks(path: str, text: str) -> list[str]:
+            return [finding.check for finding in report_check.check_report_file(path, text, home)]
+
+        self.assertEqual(list_file_checks(lessons_file, long_opening), ["table-cell"])
+        self.assertEqual(list_file_checks(NOTES_DOCUMENT, long_opening), ["preamble", "opening", "table-cell"])
+        self.assertEqual(list_file_checks(NOTES_DOCUMENT, BAD_REPORT)[-1], LESSONS_CHECK)
+        self.assertNotIn(LESSONS_CHECK, list_file_checks("/elsewhere/report.md", BAD_REPORT))
+        self.assertEqual(list_file_checks(lessons_file, ""), [LESSONS_CHECK])
+
+
 class ReportCheckHookTest(unittest.TestCase):
     def setUp(self) -> None:
         self.directory = tempfile.TemporaryDirectory()
@@ -469,6 +579,70 @@ class ReportCheckHookTest(unittest.TestCase):
             self.assertIsNone(report_check_hook.make_output({"tool_input": {"file_path": str(path)}}), path)
         self.assertIsNone(report_check_hook.make_output({"tool_input": {}}))
 
+    def test_a_notes_document_without_lessons_gets_a_notice_by_hook_and_by_hand(self) -> None:
+        home = Path(self.directory.name)
+        project = home / "Documents" / "session-notes" / "p"
+        report = project / "plan.md"
+        lessons_file = project / "lessons.md"
+        reviewer_text = project / "review-gemini.md"
+
+        project.mkdir(parents=True)
+        for path in (report, lessons_file, reviewer_text):
+            path.write_text(GOOD_REPORT, encoding="utf-8")
+        with mock.patch.dict(os.environ, {"HOME": str(home)}):
+            outputs = [
+                report_check_hook.make_output({"tool_input": {"file_path": str(path)}})
+                for path in (report, lessons_file)
+            ]
+            quiet = [
+                report_check_hook.make_output({"tool_input": {"file_path": str(path)}})
+                for path in (reviewer_text, self._write("app.md", GOOD_REPORT))
+            ]
+        contexts = [output["hookSpecificOutput"]["additionalContext"] if output else "" for output in outputs]
+        completed = subprocess.run(
+            [sys.executable, str(CHECK_SCRIPT), "plan.md"],
+            check=False,
+            capture_output=True,
+            text=True,
+            cwd=project,
+            env={**os.environ, "HOME": str(home)},
+        )
+
+        self.assertTrue(
+            contexts[0].startswith(f"[REPORT CHECK] plan.md: {MISSING_HEADING}"), contexts[0]
+        )
+        self.assertTrue(
+            contexts[1].startswith(f"[REPORT CHECK] lessons.md: {MISSING_HEADING}"), contexts[1]
+        )
+        self.assertIn(f"[{LESSONS_CHECK}]", contexts[0])
+        self.assertEqual(quiet, [None, None])
+        self.assertEqual(completed.returncode, 1)
+        self.assertIn(f"[{LESSONS_CHECK}]", completed.stdout)
+
+    def test_a_patch_path_with_parent_steps_is_judged_where_it_lands(self) -> None:
+        """Codex places a patch path in its call's folder as written, `..` included."""
+        home = Path(self.directory.name)
+        notes = home / "Documents" / "session-notes"
+        elsewhere = home / "Documents" / "other"
+
+        for folder in (notes / "p", elsewhere):
+            folder.mkdir(parents=True)
+        (notes / "p" / "plan.md").write_text(GOOD_REPORT, encoding="utf-8")
+        (notes / "top.md").write_text(BAD_REPORT, encoding="utf-8")
+        reaching = "*** Begin Patch\n*** Update File: ../session-notes/p/plan.md\n-x\n+y\n*** End Patch"
+        leaving = "*** Begin Patch\n*** Update File: ../top.md\n-x\n+y\n*** End Patch"
+        with mock.patch.dict(os.environ, {"HOME": str(home)}):
+            reached = report_check_hook.make_output(
+                {"tool_name": "apply_patch", "tool_input": {"command": reaching}, "cwd": str(elsewhere)}
+            )
+            left = report_check_hook.make_output(
+                {"tool_name": "apply_patch", "tool_input": {"command": leaving}, "cwd": str(notes / "p")}
+            )
+        context = reached["hookSpecificOutput"]["additionalContext"] if reached else ""
+
+        self.assertIn(f"plan.md: {MISSING_HEADING}", context)
+        self.assertIsNone(left)
+
     def test_an_oversized_memory_index_gets_a_notice(self) -> None:
         home = Path(self.directory.name) / "home"
         index = home / ".claude" / "projects" / "-work-project" / "memory" / "MEMORY.md"
@@ -478,7 +652,9 @@ class ReportCheckHookTest(unittest.TestCase):
         for path, text in ((index, MEMORY_LINE * 101), (small, MEMORY_LINE), (note, "x" * 20_000)):
             path.parent.mkdir(parents=True, exist_ok=True)
             path.write_text(text, encoding="utf-8")
-        with mock.patch.dict(os.environ, {"HOME": str(home), report_check.CLAUDE_CONFIG_VARIABLE: str(home / ".claude")}):
+        with mock.patch.dict(
+            os.environ, {"HOME": str(home), report_check.CLAUDE_CONFIG_VARIABLE: str(home / ".claude")}
+        ):
             output = report_check_hook.make_output({"tool_input": {"file_path": str(index)}})
             quiet = [report_check_hook.make_output({"tool_input": {"file_path": str(path)}}) for path in (small, note)]
         context = output["hookSpecificOutput"]["additionalContext"] if output else ""
