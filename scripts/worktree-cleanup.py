@@ -84,6 +84,20 @@ does a plan that is itself a link. A copy never replaces a file: a place
 that fills between the check and the copy stops the removal unless it holds
 equal bytes. --check prints the plans it would copy.
 
+Notes in ~/Documents/session-notes link the files a task changes inside its
+worktree, and those links would open nothing once it goes (2026-12-30: 593 in
+ai-config's reports, plans, and review packets). So once the work is proved
+integrated, after the plans are copied and right before the removal, links in
+notes into this worktree are pointed at the same file in the original checkout
+wherever the base that proved the merge holds it or the original checkout has
+it on disk; worktree_links.py says which notes and links count, leaves review
+records alone, and changes a note only while it still holds what it read. A
+link whose file is in neither place is left and listed, a note another writer
+keeps changing is named, and a failure here only warns, since the removal no
+longer depends on it; worktree_links.py --apply points such links later for a worktree under .claude/worktrees/. With
+--abandoned nothing is integrated, so the links are left and counted. --check
+prints what it would point and leave.
+
 It never removes the base branch itself. Before removing anything it writes
 the branches and the commands that bring them back to the restore list in
 the repository's Git folder (see branch_sweep.py), fetching a squash-merged
@@ -210,6 +224,13 @@ from workflow_policy import (
     read_original_policy,
     write_restore_list,
 )
+from worktree_links import (
+    NotesChange,
+    count_worktree_links,
+    describe_change,
+    point_links_to_original,
+    preview_links_to_original,
+)
 
 IGNORED_STATUS = b"!!"
 STATUS_PATH_START = 3
@@ -255,6 +276,12 @@ PLAN_CONFLICT_PROBLEM = "plan files the original checkout cannot keep at the sam
 PLAN_CONFLICT_ADVICE = "Keep the version worth keeping at that place in the original checkout, or move the plan to the project's notes folder, then run this again"
 PLAN_COPIES_NOTE = "Removing it first copies these plan files to the same place in {original}: {plans}."
 PLAN_COPIED_NOTE = "Copied plan files to the same place in {original}: {plans}."
+_NOTES_LINKS_WARNING = "Could not point notes links into the worktree at the original checkout ({error}); for a worktree under .claude/worktrees/, run python3 ~/.claude/scripts/worktree_links.py --apply once it is gone"
+_ABANDONED_LINKS_NOTE = "{count} notes link(s) into this abandoned worktree open nothing once it goes, in {files}."
+_ABANDONED_LINKS_WARNING = "Could not count the notes links into this abandoned worktree ({error})"
+# What reading notes, Git's file list, or a path can raise; the removal goes on after any of them.
+_NOTES_LINK_ERRORS = (OSError, ValueError, RuntimeError, CommandError)
+_BASE_TREE_ARGUMENTS = ("ls-tree", "-r", "-z", "--name-only")
 CHECK_IGNORE_ARGUMENTS = ("check-ignore", "--quiet", "--")
 CHECK_IGNORE_IGNORED = 0
 CHECK_IGNORE_NOT_IGNORED = 1
@@ -358,6 +385,7 @@ def main(arguments: Sequence[str]) -> int:
 
             print(f"Ready to remove {worktree}; nothing was changed.")
             _print_plan_note(PLAN_COPIES_NOTE, original, copies)
+            _preview_notes_links(worktree, original, policy, copies)
             return EXIT_DONE
         else:
             remove(worktree, original, policy, branch, tip, options.abandoned, integration.pull_number)
@@ -701,6 +729,7 @@ def remove(
 ) -> None:
     if abandoned:
         _copy_plans(worktree, original)
+        _count_abandoned_links(worktree, original)
         _remove_worktree(worktree, original)
         print(f"Kept the branch {branch} at {tip[:12]}, since the task was abandoned.")
     elif branch:
@@ -710,6 +739,7 @@ def remove(
 
         print(f"Restore list: {restore}")
         _copy_plans(worktree, original)
+        _apply_notes_links(worktree, original, policy)
         _remove_worktree(worktree, original)
         delete_local_branch(original, branch, tip)
         print(f"Deleted the local branch {branch}, whose last commit {tip[:12]} is integrated.")
@@ -727,6 +757,7 @@ def _remove_detached_worktree(worktree: Path, original: Path, policy: WorkflowPo
 
     print(f"Restore list: {restore}")
     _copy_plans(worktree, original)
+    _apply_notes_links(worktree, original, policy)
     _remove_worktree(worktree, original)
     print(DETACHED_REMOVED_NOTE.format(base=base))
 
@@ -818,6 +849,86 @@ def _describe_plan_conflicts(conflicts: Sequence[bytes]) -> str:
 
 def _make_plan_conflict(path: bytes) -> NotReadyError:
     return NotReadyError([_describe_plan_conflicts([path])])
+
+
+def _preview_notes_links(worktree: Path, original: Path, policy: WorkflowPolicy, copies: Sequence[bytes]) -> None:
+    """Auxiliary, like _apply_notes_links; the plans it is about to copy count as held, as they will be."""
+    try:
+        held = _list_base_paths(original, policy) | _list_copied_paths(copies)
+        is_held = functools.partial(_is_held_path, original, worktree, held)
+        change = preview_links_to_original(worktree, original, is_held)
+    except _NOTES_LINK_ERRORS as error:
+        print(_NOTES_LINKS_WARNING.format(error=error))
+    else:
+        _print_notes_preview(change)
+
+
+def _apply_notes_links(worktree: Path, original: Path, policy: WorkflowPolicy) -> None:
+    """Auxiliary: the merge is proved, so a failure here only warns, and the links can be pointed later by hand."""
+    try:
+        held = _list_base_paths(original, policy)
+        is_held = functools.partial(_is_held_path, original, worktree, held)
+        change = point_links_to_original(worktree, original, is_held)
+    except _NOTES_LINK_ERRORS as error:
+        print(_NOTES_LINKS_WARNING.format(error=error))
+    else:
+        _print_notes_applied(change)
+
+
+def _print_notes_preview(change: NotesChange) -> None:
+    if change.files or change.failed:
+        print(describe_change(change, False))
+
+
+def _print_notes_applied(change: NotesChange) -> None:
+    if change.files or change.failed:
+        print(describe_change(change, True))
+
+
+def _count_abandoned_links(worktree: Path, original: Path) -> None:
+    """Auxiliary, like _apply_notes_links: nothing of an abandoned task is integrated, so every link stays, and the
+    hand tool, which cannot tell an abandoned worktree from a merged one, is not offered."""
+    try:
+        change = count_worktree_links(worktree, original)
+    except _NOTES_LINK_ERRORS as error:
+        print(_ABANDONED_LINKS_WARNING.format(error=error))
+    else:
+        if change.files:
+            files = show_paths([os.fsencode(item.path) for item in change.files])
+
+            print(_ABANDONED_LINKS_NOTE.format(count=change.count_left(), files=files))
+        if change.failed:
+            failed = show_paths([os.fsencode(path) for path in change.failed])
+
+            print(_ABANDONED_LINKS_WARNING.format(error=f"could not read {failed}"))
+
+
+def _list_base_paths(original: Path, policy: WorkflowPolicy) -> frozenset[str]:
+    """Every file and folder the base that proved the merge holds, as paths from the repository's top."""
+    output = _read_git_output(original, *_BASE_TREE_ARGUMENTS, _read_integrated_ref(policy))
+    files = [os.fsdecode(name) for name in output.split(ENTRY_SEPARATOR) if name]
+    folders = {parent.as_posix() for name in files for parent in Path(name).parents if parent.parts}
+
+    return frozenset([*files, *folders])
+
+
+def _is_held_path(original: Path, worktree: Path, held: frozenset[str], inner_path: str) -> bool:
+    """A file on disk counts only when neither the way to it nor its target runs through the worktree, which is about
+    to go."""
+    path = original / inner_path
+    resolved_worktree = worktree.resolve()
+
+    return inner_path in held or (
+        path.exists()
+        and _is_outside_folder(path, original, resolved_worktree)
+        and not path.resolve().is_relative_to(resolved_worktree)
+    )
+
+
+def _list_copied_paths(copies: Sequence[bytes]) -> frozenset[str]:
+    names = [os.fsdecode(path).rstrip(ROOT_ANCHOR) for path in copies]
+
+    return frozenset([*names, *(parent.as_posix() for name in names for parent in Path(name).parents if parent.parts)])
 
 
 def _remove_worktree(worktree: Path, original: Path) -> None:
