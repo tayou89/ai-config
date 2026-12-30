@@ -198,6 +198,33 @@ class VaultWeeklyTest(unittest.TestCase):
         self.assertIn("__pycache__", self._results.read_text(encoding="utf-8"))
         self.assertIn("정리 도구", self._results.read_text(encoding="utf-8"))
 
+    def test_finish_leaves_the_checkout_and_lock_of_a_session_that_took_the_vault(self) -> None:
+        """The run released its lock before the cleanup refused, so the lock finish finds is no longer the runner's."""
+        self._set_claude("commit-cache")
+        self.assertEqual(self._run(), 1)
+        (self._vault / ".vault-lock").mkdir()
+        (self._vault / ".vault-lock" / "owner").write_text("다른 세션\n", encoding="utf-8")
+        self._git(self._vault, "commit", "--quiet", "--allow-empty", "-m", "Other session")
+        with self._quiet():
+            self.assertEqual(vault_weekly.main(["finish"]), 1)
+        self.assertEqual((self._vault / ".vault-lock" / "owner").read_text(encoding="utf-8"), "다른 세션\n")
+        self.assertNotIn("Other session", self._git(self._origin, "log", "--format=%s", "main"))
+        self.assertTrue(self._worktree.is_dir())
+
+    def test_finish_after_a_refused_cleanup_takes_the_lock_again_and_releases_it(self) -> None:
+        self._set_claude("commit-cache")
+        self.assertEqual(self._run(), 1)
+        with self._quiet():
+            self.assertEqual(vault_weekly.main(["finish"]), 1)
+        self.assertFalse((self._vault / ".vault-lock").exists())
+        self.assertNotIn("잠겨 있어", self._results.read_text(encoding="utf-8"))
+
+    def test_a_lock_whose_owner_cannot_be_written_is_removed_again(self) -> None:
+        with mock.patch.object(vault_weekly, "_LOCK_OWNER_FILE", "missing/owner"), self._quiet():
+            self.assertFalse(vault_weekly._take_vault_lock())
+        self.assertFalse((self._vault / ".vault-lock").exists())
+        self.assertIn("주인을 적지 못해", self._results.read_text(encoding="utf-8"))
+
     def test_rehearsal_uses_the_short_prompt_and_skips_the_end_entry(self) -> None:
         self._set_claude("none")
         (self._control / "uv-exit").write_text("1", encoding="utf-8")

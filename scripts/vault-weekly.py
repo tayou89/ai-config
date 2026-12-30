@@ -23,7 +23,6 @@ from __future__ import annotations
 
 import argparse
 import contextlib
-import fcntl
 import json
 import os
 import shutil
@@ -32,7 +31,7 @@ import subprocess
 import sys
 import time
 import uuid
-from collections.abc import Generator, Sequence
+from collections.abc import Sequence
 from dataclasses import dataclass
 from datetime import datetime
 from enum import Enum
@@ -40,6 +39,8 @@ from pathlib import Path
 from types import FrameType
 
 from atomic_write import replace_file
+from bulletin_lines import BULLETIN_PATH, add_bulletin_line, make_minute_stamp
+from integration_lock import LockTimeoutError, hold_file_lock
 
 _HOME = Path.home()
 _VAULT_DIRECTORY = Path(os.environ.get("VAULT_WEEKLY_VAULT", _HOME / "Desktop/project/second-brain"))
@@ -51,11 +52,7 @@ _INSTRUCTIONS_FILE = Path(
 _RESULTS_FILE = Path(
     os.environ.get("VAULT_WEEKLY_RESULTS", _HOME / "Documents/session-notes/second-brain/weekly-results.md"),
 )
-_BULLETIN_FILE = Path(
-    os.environ.get(
-        "VAULT_WEEKLY_BULLETIN", _HOME / "Library/Application Support/Claude/side-session-notes/bulletin.md"
-    ),
-)
+_BULLETIN_FILE = Path(os.environ.get("VAULT_WEEKLY_BULLETIN", _HOME / BULLETIN_PATH))
 _TIME_LIMIT_SECONDS = float(os.environ.get("VAULT_WEEKLY_TIME_LIMIT", "10800"))
 _STOP_GRACE_SECONDS = float(os.environ.get("VAULT_WEEKLY_STOP_GRACE", "30"))
 _MERGE_RETRY_SECONDS = float(os.environ.get("VAULT_WEEKLY_MERGE_RETRY", "10"))
@@ -67,6 +64,8 @@ _BASE_BRANCH = "main"
 _REMOTE = "origin"
 _LOCK_DIRECTORY_NAME = ".vault-lock"
 _LOCK_OWNER_FILE = "owner"
+_LOCK_OWNER_PREFIX = "weekly runner, "
+_LOCK_OWNER_WORKTREE = ": worktree "
 _END_TOOL = Path("도구") / "weekly_run_end.py"
 _ASK_BEFORE_PUSH_KEY = "shellGuard.askBeforePush"
 _GIT_CONFIG_UNSET_EXIT = 1
@@ -96,12 +95,13 @@ _CLAUDE_VARIABLE_PREFIXES = ("CLAUDECODE", "CLAUDE_CODE_")
 _CLAUDE_SESSION_VARIABLES = ("CLAUDE_PROJECT_DIR", "CLAUDE_PID", "CLAUDE_EFFORT")
 _RUNNING_LOCK_FILE = "running.lock"
 _RUNNING_RECORD_FILE = "running.json"
+_NO_WAIT_SECONDS = 0.0
+_LOCK_POLL_SECONDS = 0.05
 _INTERRUPTED_PREFIX = "interrupted-"
 _STARTED_AT_KEY = "started_at"
 _RUN_ID_KEY = "run_id"
 _PROCESS_KEY = "process"
 _ENCODING = "utf-8"
-_MINUTE_FORMAT = "%Y-%m-%d %H:%M"
 _STAMP_FORMAT = "%Y%m%d%H%M%S"
 _DETAIL_REFERENCE = "자세히: python3 ~/.claude/scripts/scheduled-jobs.py status vault-weekly"
 _TODO_NOTE = (
@@ -149,10 +149,6 @@ class _StoppedBySignalError(BaseException):
     so the next start reports the run as cut."""
 
 
-class _RunnerBusyError(Exception):
-    """Another run of this runner holds its lock."""
-
-
 @dataclass(frozen=True)
 class _RunOptions:
     rehearsal: bool
@@ -188,7 +184,7 @@ def _run_check(options: _RunOptions) -> int:
             _report_interrupted_run()
             _ANNOUNCEMENTS.rehearsal = options.rehearsal
             return 0 if _run_ready_check(options) else 1
-    except _RunnerBusyError:
+    except LockTimeoutError:
         _ANNOUNCEMENTS.rehearsal = options.rehearsal
         _announce(_Kind.HELD, "다른 주간 점검 실행이 아직 돌고 있어 시작하지 않음")
         return 1
@@ -209,11 +205,11 @@ def _finish_leftover() -> int:
         with _hold_runner_lock():
             _report_interrupted_run()
             if _WORKTREE_DIRECTORY.is_dir():
-                return 0 if _integrate_worktree() else 1
+                return 0 if _hold_vault_lock_again() and _integrate_worktree() else 1
             else:
                 print(f"남은 작업 사본이 없습니다: {_WORKTREE_DIRECTORY}", file=sys.stderr)
                 return 1
-    except _RunnerBusyError:
+    except LockTimeoutError:
         print("다른 주간 점검 실행이 아직 돌고 있습니다.", file=sys.stderr)
         return 1
 
@@ -224,24 +220,18 @@ def _report_interrupted_alone(tab_started_at: str | None) -> int:
         with _hold_runner_lock():
             _report_interrupted_run(tab_started_at)
             return 0
-    except _RunnerBusyError:
+    except LockTimeoutError:
         print("주간 점검이 아직 돌고 있어 끊긴 실행으로 보지 않습니다.", file=sys.stderr)
         return 0
 
 
-@contextlib.contextmanager
-def _hold_runner_lock() -> Generator[None, None, None]:
-    """The kernel releases the lock the moment the process ends, crash and restart included, so a record found while
-    holding it belongs to a run that is gone; a process number cannot tell that once a restart reuses it. Python does not
-    pass the descriptor on to Claude, so a process Claude leaves behind does not keep the lock."""
+def _hold_runner_lock() -> contextlib.AbstractContextManager[None]:
+    """Raises LockTimeoutError rather than waiting while another run holds it. The kernel releases the lock the moment the process
+    ends, crash and restart included, so a record found while holding it belongs to a run that is gone; a process number
+    cannot tell that once a restart reuses it. Python does not pass the descriptor on to Claude, so a process Claude
+    leaves behind does not keep the lock."""
     _STATE_DIRECTORY.mkdir(parents=True, exist_ok=True)
-    with (_STATE_DIRECTORY / _RUNNING_LOCK_FILE).open("a", encoding=_ENCODING) as handle:
-        try:
-            fcntl.flock(handle.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
-        except BlockingIOError:
-            raise _RunnerBusyError() from None
-        else:
-            yield
+    return hold_file_lock(_STATE_DIRECTORY / _RUNNING_LOCK_FILE, _NO_WAIT_SECONDS, _LOCK_POLL_SECONDS)
 
 
 def _find_start_problem() -> str | None:
@@ -271,7 +261,7 @@ def _run_locked_check(options: _RunOptions) -> bool:
 
 def _run_in_worktree(options: _RunOptions) -> bool:
     session = str(uuid.uuid4())
-    record = {_STARTED_AT_KEY: _now_text(), _RUN_ID_KEY: session, _PROCESS_KEY: os.getpid()}
+    record = {_STARTED_AT_KEY: make_minute_stamp(), _RUN_ID_KEY: session, _PROCESS_KEY: os.getpid()}
 
     _write_running_record(record)
     exit_code = _run_claude(session, options)
@@ -409,6 +399,15 @@ def _make_claude_environment() -> dict[str, str]:
     return {**_BATCH_SSH, **kept, **_NON_INTERACTIVE_GIT, _PYCACHE_VARIABLE: str(_STATE_DIRECTORY / _PYCACHE_FOLDER)}
 
 
+def _hold_vault_lock_again() -> bool:
+    """A stopped run leaves its lock for "finish"; a run whose worktree alone the cleanup kept released it already, so
+    "finish" takes it again before it touches the checkout, and holds off like a run when another session has it."""
+    if _is_runner_lock_owner(_read_lock_owner(_VAULT_DIRECTORY / _LOCK_DIRECTORY_NAME)):
+        return True
+    else:
+        return _take_vault_lock()
+
+
 def _take_vault_lock() -> bool:
     lock = _VAULT_DIRECTORY / _LOCK_DIRECTORY_NAME
 
@@ -426,13 +425,14 @@ def _take_vault_lock() -> bool:
 
 def _write_lock_owner(lock: Path) -> bool:
     """A lock without its owner would leave the vault master no way to tell whose it is, so it is released."""
-    owner = f"weekly runner, {datetime.now().astimezone().strftime('%Y-%m-%d %H:%M:%S %Z')}: worktree {_WORKTREE_DIRECTORY}\n"
+    taken_at = datetime.now().astimezone().strftime("%Y-%m-%d %H:%M:%S %Z")
+    owner = f"{_LOCK_OWNER_PREFIX}{taken_at}{_LOCK_OWNER_WORKTREE}{_WORKTREE_DIRECTORY}\n"
 
     try:
         (lock / _LOCK_OWNER_FILE).write_text(owner, encoding=_ENCODING)
         return True
     except OSError as error:
-        _release_vault_lock()
+        shutil.rmtree(lock, ignore_errors=True)
         _announce(_Kind.HELD, f"보관함 잠금의 주인을 적지 못해 잠금을 풀고 시작하지 않음({error})")
         return False
 
@@ -445,8 +445,17 @@ def _read_lock_owner(lock: Path) -> str:
 
 
 def _release_vault_lock() -> None:
-    """An owner removed by hand since is not an error: the lock is free either way."""
-    shutil.rmtree(_VAULT_DIRECTORY / _LOCK_DIRECTORY_NAME, ignore_errors=True)
+    """Removes the lock only while its owner file names this runner and its worktree, since a lock removed by hand
+    during the push may have been taken again. Only one run of this runner holds its own lock at a time, so a lock
+    naming it is this run's or the stopped run's that "finish" completes. A lock already gone is not an error: the vault
+    is free either way."""
+    lock = _VAULT_DIRECTORY / _LOCK_DIRECTORY_NAME
+    owner = _read_lock_owner(lock)
+
+    if _is_runner_lock_owner(owner):
+        shutil.rmtree(lock, ignore_errors=True)
+    elif lock.exists():
+        print(f"보관함 잠금이 주간 점검 실행기의 것이 아니라 그대로 둡니다(잠금 주인: {owner}).", file=sys.stderr)
 
 
 def _find_checkout_problem() -> str | None:
@@ -514,7 +523,12 @@ def _integrate_worktree() -> bool:
 
 
 def _find_integration_problem() -> str | None:
-    if _read_changes(_WORKTREE_DIRECTORY) != "":
+    """The checkout is the vault lock's to guard, so nothing is brought in or pushed while the lock is not the runner's."""
+    owner = _read_lock_owner(_VAULT_DIRECTORY / _LOCK_DIRECTORY_NAME)
+
+    if not _is_runner_lock_owner(owner):
+        return f"보관함 잠금이 주간 점검 실행기의 것이 아니어서(잠금 주인: {owner}) 체크아웃을 건드리지 않고 작업 사본을 그대로 둠"
+    elif _read_changes(_WORKTREE_DIRECTORY) != "":
         return (
             f"작업 사본({_WORKTREE_DIRECTORY})에 저장 안 된 변경이 있거나 상태를 읽지 못해 작업 사본과 잠금을 그대로 둠"
         )
@@ -680,14 +694,13 @@ def _remove_running_record() -> None:
 
 def _announce(kind: _Kind, detail: str) -> None:
     """The results file is what the vault master reads on Monday; the bulletin reaches every master at once."""
-    now = _now_text()
     mark = f" {_REHEARSAL_MARK}" if _ANNOUNCEMENTS.rehearsal else ""
-    entry = f"\n## {now} · {kind.value} · {_RUNNER_NAME}\n\n결과: {detail}\n{_TODO_NOTE}\n"
-    line = f"- {now} · 보관함 주간 점검{mark} {kind.value} · {detail} · {_TODO_NOTE} · {_DETAIL_REFERENCE}\n"
+    entry = f"\n## {make_minute_stamp()} · {kind.value} · {_RUNNER_NAME}\n\n결과: {detail}\n{_TODO_NOTE}\n"
+    line = f"보관함 주간 점검{mark} {kind.value} · {detail} · {_TODO_NOTE} · {_DETAIL_REFERENCE}"
 
     if not _ANNOUNCEMENTS.rehearsal:
         _append_text(_RESULTS_FILE, entry)
-    _append_text(_BULLETIN_FILE, line)
+    add_bulletin_line(_BULLETIN_FILE, line)
     print(f"{kind.value}{mark}: {detail}", file=sys.stderr)
 
 
@@ -749,8 +762,8 @@ def _run_quietly(arguments: Sequence[str], timeout: float) -> bool:
         return False
 
 
-def _now_text() -> str:
-    return datetime.now().strftime(_MINUTE_FORMAT)
+def _is_runner_lock_owner(owner: str) -> bool:
+    return owner.startswith(_LOCK_OWNER_PREFIX) and owner.endswith(f"{_LOCK_OWNER_WORKTREE}{_WORKTREE_DIRECTORY}")
 
 
 if __name__ == "__main__":
