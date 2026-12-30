@@ -1,0 +1,641 @@
+{
+  "about": "Functions allowed to compare a time another program wrote (a file's modification time, a time in a record) with the clock or with another such time, each with how many such comparisons it holds and why. scripts/check-time-comparisons.py, which the commit check runs, stops a commit when a function holds more than its entry allows (or holds one with no entry) and when it holds fewer than its entry records, so a fix also shortens this list. Add an entry only when the wall clock is the only source, with the reason the change's review reads. Plan: plans/plan-recorded-time-check.md in the ai-config notes folder (2026-12-30).",
+  "allowed": [
+    {
+      "file": "mods/usage-panel/hooks/register.tsx",
+      "function": "CODEX_READER:read_codex",
+      "count": 6,
+      "reason": "Found when this check came in (2026-12-30) and not yet judged; the follow-up row of 2026-12-30 on comparisons outside the clock-age row decides whether each is fixed or kept with its own reason."
+    },
+    {
+      "file": "mods/usage-panel/hooks/register.tsx",
+      "function": "CODEX_READER:recent",
+      "count": 1,
+      "reason": "Found when this check came in (2026-12-30) and not yet judged; the follow-up row of 2026-12-30 on comparisons outside the clock-age row decides whether each is fixed or kept with its own reason."
+    },
+    {
+      "file": "mods/usage-panel/hooks/register.tsx",
+      "function": "HISTORY_READER:_count",
+      "count": 2,
+      "reason": "Found when this check came in (2026-12-30) and not yet judged; the follow-up row of 2026-12-30 on comparisons outside the clock-age row decides whether each is fixed or kept with its own reason."
+    },
+    {
+      "file": "mods/usage-panel/hooks/register.tsx",
+      "function": "HISTORY_READER:_is_recent",
+      "count": 1,
+      "reason": "Found when this check came in (2026-12-30) and not yet judged; the follow-up row of 2026-12-30 on comparisons outside the clock-age row decides whether each is fixed or kept with its own reason."
+    },
+    {
+      "file": "mods/usage-panel/hooks/register.tsx",
+      "function": "HISTORY_READER:read_history",
+      "count": 1,
+      "reason": "Found when this check came in (2026-12-30) and not yet judged; the follow-up row of 2026-12-30 on comparisons outside the clock-age row decides whether each is fixed or kept with its own reason."
+    },
+    {
+      "file": "mods/usage-panel/hooks/register.tsx",
+      "function": "SHARED_READER:_read_shared",
+      "count": 2,
+      "reason": "Part of the design the clock-step fix (batch task 감15, #266) chose for session lineage and states; the follow-up row of 2026-12-30 on comparisons outside the clock-age row confirms it is kept or fixes it."
+    },
+    {
+      "file": "mods/usage-panel/hooks/register.tsx",
+      "function": "cacheView",
+      "count": 2,
+      "reason": "Found when this check came in (2026-12-30) and not yet judged; the follow-up row of 2026-12-30 on comparisons outside the clock-age row decides whether each is fixed or kept with its own reason."
+    },
+    {
+      "file": "mods/usage-panel/hooks/register.tsx",
+      "function": "codexWorkExpiresAt",
+      "count": 1,
+      "reason": "Found when this check came in (2026-12-30) and not yet judged; the follow-up row of 2026-12-30 on comparisons outside the clock-age row decides whether each is fixed or kept with its own reason."
+    },
+    {
+      "file": "mods/usage-panel/hooks/register.tsx",
+      "function": "endGapPart",
+      "count": 1,
+      "reason": "Found when this check came in (2026-12-30) and not yet judged; the follow-up row of 2026-12-30 on comparisons outside the clock-age row decides whether each is fixed or kept with its own reason."
+    },
+    {
+      "file": "mods/usage-panel/hooks/register.tsx",
+      "function": "isCacheEnding",
+      "count": 2,
+      "reason": "Found when this check came in (2026-12-30) and not yet judged; the follow-up row of 2026-12-30 on comparisons outside the clock-age row decides whether each is fixed or kept with its own reason."
+    },
+    {
+      "file": "mods/usage-panel/hooks/register.tsx",
+      "function": "isCodexServerDue",
+      "count": 1,
+      "reason": "Found when this check came in (2026-12-30) and not yet judged; the follow-up row of 2026-12-30 on comparisons outside the clock-age row decides whether each is fixed or kept with its own reason."
+    },
+    {
+      "file": "mods/usage-panel/hooks/register.tsx",
+      "function": "isCodexWorkOpen",
+      "count": 2,
+      "reason": "Found when this check came in (2026-12-30) and not yet judged; the follow-up row of 2026-12-30 on comparisons outside the clock-age row decides whether each is fixed or kept with its own reason."
+    },
+    {
+      "file": "mods/usage-panel/hooks/register.tsx",
+      "function": "isCountDue",
+      "count": 1,
+      "reason": "Found when this check came in (2026-12-30) and not yet judged; the follow-up row of 2026-12-30 on comparisons outside the clock-age row decides whether each is fixed or kept with its own reason."
+    },
+    {
+      "file": "mods/usage-panel/hooks/register.tsx",
+      "function": "isGeminiDue",
+      "count": 1,
+      "reason": "Age measured by the wall clock; one of the places the follow-up row on clock-based ages (batch task 감16, INDEX row of 2026-12-07) fixes, after which this entry goes."
+    },
+    {
+      "file": "mods/usage-panel/hooks/register.tsx",
+      "function": "isReadingOld",
+      "count": 1,
+      "reason": "Found when this check came in (2026-12-30) and not yet judged; the follow-up row of 2026-12-30 on comparisons outside the clock-age row decides whether each is fixed or kept with its own reason."
+    },
+    {
+      "file": "mods/usage-panel/hooks/register.tsx",
+      "function": "isRecentOtherFile",
+      "count": 1,
+      "reason": "Found when this check came in (2026-12-30) and not yet judged; the follow-up row of 2026-12-30 on comparisons outside the clock-age row decides whether each is fixed or kept with its own reason."
+    },
+    {
+      "file": "mods/usage-panel/hooks/register.tsx",
+      "function": "isWithinAge",
+      "count": 1,
+      "reason": "Found when this check came in (2026-12-30) and not yet judged; the follow-up row of 2026-12-30 on comparisons outside the clock-age row decides whether each is fixed or kept with its own reason."
+    },
+    {
+      "file": "mods/usage-panel/hooks/register.tsx",
+      "function": "keptCodexWork",
+      "count": 1,
+      "reason": "Found when this check came in (2026-12-30) and not yet judged; the follow-up row of 2026-12-30 on comparisons outside the clock-age row decides whether each is fixed or kept with its own reason."
+    },
+    {
+      "file": "mods/usage-panel/hooks/register.tsx",
+      "function": "matchingCommand",
+      "count": 2,
+      "reason": "Found when this check came in (2026-12-30) and not yet judged; the follow-up row of 2026-12-30 on comparisons outside the clock-age row decides whether each is fixed or kept with its own reason."
+    },
+    {
+      "file": "mods/usage-panel/hooks/register.tsx",
+      "function": "pace",
+      "count": 2,
+      "reason": "Found when this check came in (2026-12-30) and not yet judged; the follow-up row of 2026-12-30 on comparisons outside the clock-age row decides whether each is fixed or kept with its own reason."
+    },
+    {
+      "file": "mods/usage-panel/hooks/register.tsx",
+      "function": "register",
+      "count": 7,
+      "reason": "Found when this check came in (2026-12-30) and not yet judged; the follow-up row of 2026-12-30 on comparisons outside the clock-age row decides whether each is fixed or kept with its own reason."
+    },
+    {
+      "file": "mods/usage-panel/hooks/register.tsx",
+      "function": "relinkCodexWork",
+      "count": 1,
+      "reason": "Found when this check came in (2026-12-30) and not yet judged; the follow-up row of 2026-12-30 on comparisons outside the clock-age row decides whether each is fixed or kept with its own reason."
+    },
+    {
+      "file": "mods/usage-panel/hooks/register.tsx",
+      "function": "settleCodexWorks",
+      "count": 1,
+      "reason": "Found when this check came in (2026-12-30) and not yet judged; the follow-up row of 2026-12-30 on comparisons outside the clock-age row decides whether each is fixed or kept with its own reason."
+    },
+    {
+      "file": "mods/usage-panel/hooks/register.tsx",
+      "function": "shownCodexWork",
+      "count": 3,
+      "reason": "Found when this check came in (2026-12-30) and not yet judged; the follow-up row of 2026-12-30 on comparisons outside the clock-age row decides whether each is fixed or kept with its own reason."
+    },
+    {
+      "file": "mods/usage-panel/hooks/register.tsx",
+      "function": "startCodexWork",
+      "count": 1,
+      "reason": "Found when this check came in (2026-12-30) and not yet judged; the follow-up row of 2026-12-30 on comparisons outside the clock-age row decides whether each is fixed or kept with its own reason."
+    },
+    {
+      "file": "mods/usage-panel/hooks/register.tsx",
+      "function": "timeLeft",
+      "count": 2,
+      "reason": "Found when this check came in (2026-12-30) and not yet judged; the follow-up row of 2026-12-30 on comparisons outside the clock-age row decides whether each is fixed or kept with its own reason."
+    },
+    {
+      "file": "mods/usage-panel/hooks/register.tsx",
+      "function": "timeParts",
+      "count": 4,
+      "reason": "Found when this check came in (2026-12-30) and not yet judged; the follow-up row of 2026-12-30 on comparisons outside the clock-age row decides whether each is fixed or kept with its own reason."
+    },
+    {
+      "file": "mods/usage-panel/hooks/register.tsx",
+      "function": "workAverageText",
+      "count": 1,
+      "reason": "Found when this check came in (2026-12-30) and not yet judged; the follow-up row of 2026-12-30 on comparisons outside the clock-age row decides whether each is fixed or kept with its own reason."
+    },
+    {
+      "file": "mods/usage-panel/hooks/register.tsx",
+      "function": "workHistoryText",
+      "count": 1,
+      "reason": "Found when this check came in (2026-12-30) and not yet judged; the follow-up row of 2026-12-30 on comparisons outside the clock-age row decides whether each is fixed or kept with its own reason."
+    },
+    {
+      "file": "mods/usage-panel/hooks/work.ts",
+      "function": "isNewWeek",
+      "count": 1,
+      "reason": "Found when this check came in (2026-12-30) and not yet judged; the follow-up row of 2026-12-30 on comparisons outside the clock-age row decides whether each is fixed or kept with its own reason."
+    },
+    {
+      "file": "mods/usage-panel/hooks/work.ts",
+      "function": "keptSteps",
+      "count": 2,
+      "reason": "Found when this check came in (2026-12-30) and not yet judged; the follow-up row of 2026-12-30 on comparisons outside the clock-age row decides whether each is fixed or kept with its own reason."
+    },
+    {
+      "file": "mods/usage-panel/hooks/work.ts",
+      "function": "keptWorks",
+      "count": 2,
+      "reason": "Found when this check came in (2026-12-30) and not yet judged; the follow-up row of 2026-12-30 on comparisons outside the clock-age row decides whether each is fixed or kept with its own reason."
+    },
+    {
+      "file": "mods/usage-panel/hooks/work.ts",
+      "function": "lastingMs",
+      "count": 1,
+      "reason": "Found when this check came in (2026-12-30) and not yet judged; the follow-up row of 2026-12-30 on comparisons outside the clock-age row decides whether each is fixed or kept with its own reason."
+    },
+    {
+      "file": "mods/usage-panel/hooks/work.ts",
+      "function": "paceSamples",
+      "count": 1,
+      "reason": "Found when this check came in (2026-12-30) and not yet judged; the follow-up row of 2026-12-30 on comparisons outside the clock-age row decides whether each is fixed or kept with its own reason."
+    },
+    {
+      "file": "mods/usage-panel/hooks/work.ts",
+      "function": "percentPerWeight",
+      "count": 3,
+      "reason": "Found when this check came in (2026-12-30) and not yet judged; the follow-up row of 2026-12-30 on comparisons outside the clock-age row decides whether each is fixed or kept with its own reason."
+    },
+    {
+      "file": "scripts/branch_sweep.py",
+      "function": "_list_merged_pulls",
+      "count": 1,
+      "reason": "Found when this check came in (2026-12-30) and not yet judged; the follow-up row of 2026-12-30 on comparisons outside the clock-age row decides whether each is fixed or kept with its own reason."
+    },
+    {
+      "file": "scripts/branch_sweep.py",
+      "function": "_read_moved_seconds",
+      "count": 2,
+      "reason": "Found when this check came in (2026-12-30) and not yet judged; the follow-up row of 2026-12-30 on comparisons outside the clock-age row decides whether each is fixed or kept with its own reason."
+    },
+    {
+      "file": "scripts/branch_sweep.py",
+      "function": "_update_seen",
+      "count": 1,
+      "reason": "Found when this check came in (2026-12-30) and not yet judged; the follow-up row of 2026-12-30 on comparisons outside the clock-age row decides whether each is fixed or kept with its own reason."
+    },
+    {
+      "file": "scripts/bulletin-hook.py",
+      "function": "_is_recent_entry",
+      "count": 1,
+      "reason": "Age measured by the wall clock; one of the places the follow-up row on clock-based ages (batch task 감16, INDEX row of 2026-12-07) fixes, after which this entry goes."
+    },
+    {
+      "file": "scripts/bulletin-hook.py",
+      "function": "_remove_expired_records",
+      "count": 1,
+      "reason": "Age measured by the wall clock; one of the places the follow-up row on clock-based ages (batch task 감16, INDEX row of 2026-12-07) fixes, after which this entry goes."
+    },
+    {
+      "file": "scripts/check-rule-size.py",
+      "function": "_read_session_folder",
+      "count": 1,
+      "reason": "Age measured by the wall clock; one of the places the follow-up row on clock-based ages (batch task 감16, INDEX row of 2026-12-07) fixes, after which this entry goes."
+    },
+    {
+      "file": "scripts/check-rule-size.py",
+      "function": "_read_transcript_folder",
+      "count": 1,
+      "reason": "Age measured by the wall clock; one of the places the follow-up row on clock-based ages (batch task 감16, INDEX row of 2026-12-07) fixes, after which this entry goes."
+    },
+    {
+      "file": "scripts/config-sync-hook.py",
+      "function": "_is_new_report",
+      "count": 1,
+      "reason": "Age measured by the wall clock; one of the places the follow-up row on clock-based ages (batch task 감16, INDEX row of 2026-12-07) fixes, after which this entry goes."
+    },
+    {
+      "file": "scripts/daily-decisions.py",
+      "function": "_is_lease_alive",
+      "count": 1,
+      "reason": "Found when this check came in (2026-12-30) and not yet judged; the follow-up row of 2026-12-30 on comparisons outside the clock-age row decides whether each is fixed or kept with its own reason."
+    },
+    {
+      "file": "scripts/daily-decisions.py",
+      "function": "_remove_old_runs",
+      "count": 1,
+      "reason": "Found when this check came in (2026-12-30) and not yet judged; the follow-up row of 2026-12-30 on comparisons outside the clock-age row decides whether each is fixed or kept with its own reason."
+    },
+    {
+      "file": "scripts/design_pages.py",
+      "function": "_remove_expired_records",
+      "count": 1,
+      "reason": "Found when this check came in (2026-12-30) and not yet judged; the follow-up row of 2026-12-30 on comparisons outside the clock-age row decides whether each is fixed or kept with its own reason."
+    },
+    {
+      "file": "scripts/folder_owner.py",
+      "function": "_is_owner_gap",
+      "count": 1,
+      "reason": "Falls back to a recorded time where record_order.py numbers cannot decide, the design the record-order fix (batch task 감12, #259 and #265) chose; the follow-up row of 2026-12-30 on comparisons outside the clock-age row confirms it is kept or fixes it."
+    },
+    {
+      "file": "scripts/handed_decisions.py",
+      "function": "_is_due",
+      "count": 1,
+      "reason": "Age measured by the wall clock; one of the places the follow-up row on clock-based ages (batch task 감16, INDEX row of 2026-12-07) fixes, after which this entry goes."
+    },
+    {
+      "file": "scripts/handed_decisions.py",
+      "function": "_is_overdue",
+      "count": 1,
+      "reason": "Age measured by the wall clock; one of the places the follow-up row on clock-based ages (batch task 감16, INDEX row of 2026-12-07) fixes, after which this entry goes."
+    },
+    {
+      "file": "scripts/handed_decisions.py",
+      "function": "_place_month_day",
+      "count": 2,
+      "reason": "Age measured by the wall clock; one of the places the follow-up row on clock-based ages (batch task 감16, INDEX row of 2026-12-07) fixes, after which this entry goes."
+    },
+    {
+      "file": "scripts/handed_decisions.py",
+      "function": "_read_state_date",
+      "count": 1,
+      "reason": "Age measured by the wall clock; one of the places the follow-up row on clock-based ages (batch task 감16, INDEX row of 2026-12-07) fixes, after which this entry goes."
+    },
+    {
+      "file": "scripts/handed_decisions.py",
+      "function": "_remove_if_expired",
+      "count": 1,
+      "reason": "Age measured by the wall clock; one of the places the follow-up row on clock-based ages (batch task 감16, INDEX row of 2026-12-07) fixes, after which this entry goes."
+    },
+    {
+      "file": "scripts/hook_replay.py",
+      "function": "_is_recent",
+      "count": 1,
+      "reason": "Found when this check came in (2026-12-30) and not yet judged; the follow-up row of 2026-12-30 on comparisons outside the clock-age row decides whether each is fixed or kept with its own reason."
+    },
+    {
+      "file": "scripts/hook_replay.py",
+      "function": "_read_transcript_payloads",
+      "count": 1,
+      "reason": "Found when this check came in (2026-12-30) and not yet judged; the follow-up row of 2026-12-30 on comparisons outside the clock-age row decides whether each is fixed or kept with its own reason."
+    },
+    {
+      "file": "scripts/install.py",
+      "function": "Installer._add_snapshot_age",
+      "count": 1,
+      "reason": "Found when this check came in (2026-12-30) and not yet judged; the follow-up row of 2026-12-30 on comparisons outside the clock-age row decides whether each is fixed or kept with its own reason."
+    },
+    {
+      "file": "scripts/install.py",
+      "function": "fetch_if_stale",
+      "count": 1,
+      "reason": "Age measured by the wall clock; one of the places the follow-up row on clock-based ages (batch task 감16, INDEX row of 2026-12-07) fixes, after which this entry goes."
+    },
+    {
+      "file": "scripts/install.py",
+      "function": "find_newest_snapshot",
+      "count": 1,
+      "reason": "Found when this check came in (2026-12-30) and not yet judged; the follow-up row of 2026-12-30 on comparisons outside the clock-age row decides whether each is fixed or kept with its own reason."
+    },
+    {
+      "file": "scripts/orca-tab-sweep.py",
+      "function": "_DaemonLog.pick_lines",
+      "count": 1,
+      "reason": "Found when this check came in (2026-12-30) and not yet judged; the follow-up row of 2026-12-30 on comparisons outside the clock-age row decides whether each is fixed or kept with its own reason."
+    },
+    {
+      "file": "scripts/orca-tab-sweep.py",
+      "function": "_find_pane_error_stop",
+      "count": 2,
+      "reason": "Found when this check came in (2026-12-30) and not yet judged; the follow-up row of 2026-12-30 on comparisons outside the clock-age row decides whether each is fixed or kept with its own reason."
+    },
+    {
+      "file": "scripts/orca-tab-sweep.py",
+      "function": "_find_transcript",
+      "count": 1,
+      "reason": "Found when this check came in (2026-12-30) and not yet judged; the follow-up row of 2026-12-30 on comparisons outside the clock-age row decides whether each is fixed or kept with its own reason."
+    },
+    {
+      "file": "scripts/orca-tab-sweep.py",
+      "function": "_is_just_before",
+      "count": 1,
+      "reason": "Found when this check came in (2026-12-30) and not yet judged; the follow-up row of 2026-12-30 on comparisons outside the clock-age row decides whether each is fixed or kept with its own reason."
+    },
+    {
+      "file": "scripts/orca-tab-sweep.py",
+      "function": "_is_recent",
+      "count": 1,
+      "reason": "Found when this check came in (2026-12-30) and not yet judged; the follow-up row of 2026-12-30 on comparisons outside the clock-age row decides whether each is fixed or kept with its own reason."
+    },
+    {
+      "file": "scripts/orca-tab-sweep.py",
+      "function": "_is_server_event",
+      "count": 1,
+      "reason": "Found when this check came in (2026-12-30) and not yet judged; the follow-up row of 2026-12-30 on comparisons outside the clock-age row decides whether each is fixed or kept with its own reason."
+    },
+    {
+      "file": "scripts/orca-tab-sweep.py",
+      "function": "_make_stopped_tab",
+      "count": 2,
+      "reason": "Found when this check came in (2026-12-30) and not yet judged; the follow-up row of 2026-12-30 on comparisons outside the clock-age row decides whether each is fixed or kept with its own reason."
+    },
+    {
+      "file": "scripts/orca-tab-sweep.py",
+      "function": "_make_tab",
+      "count": 1,
+      "reason": "Found when this check came in (2026-12-30) and not yet judged; the follow-up row of 2026-12-30 on comparisons outside the clock-age row decides whether each is fixed or kept with its own reason."
+    },
+    {
+      "file": "scripts/orca-tab-sweep.py",
+      "function": "_mark_missing",
+      "count": 1,
+      "reason": "Found when this check came in (2026-12-30) and not yet judged; the follow-up row of 2026-12-30 on comparisons outside the clock-age row decides whether each is fixed or kept with its own reason."
+    },
+    {
+      "file": "scripts/question_log.py",
+      "function": "_remove_entries_before",
+      "count": 1,
+      "reason": "Age measured by the wall clock; one of the places the follow-up row on clock-based ages (batch task 감16, INDEX row of 2026-12-07) fixes, after which this entry goes."
+    },
+    {
+      "file": "scripts/scheduled-jobs.py",
+      "function": "_is_cut",
+      "count": 1,
+      "reason": "Found when this check came in (2026-12-30) and not yet judged; the follow-up row of 2026-12-30 on comparisons outside the clock-age row decides whether each is fixed or kept with its own reason."
+    },
+    {
+      "file": "scripts/session_lineage.py",
+      "function": "_is_recent",
+      "count": 1,
+      "reason": "Part of the design the clock-step fix (batch task 감15, #266) chose for session lineage and states; the follow-up row of 2026-12-30 on comparisons outside the clock-age row confirms it is kept or fixes it."
+    },
+    {
+      "file": "scripts/session_lineage.py",
+      "function": "_settle_words_recency",
+      "count": 1,
+      "reason": "Part of the design the clock-step fix (batch task 감15, #266) chose for session lineage and states; the follow-up row of 2026-12-30 on comparisons outside the clock-age row confirms it is kept or fixes it."
+    },
+    {
+      "file": "scripts/session_states.py",
+      "function": "_merge_running",
+      "count": 1,
+      "reason": "Part of the design the clock-step fix (batch task 감15, #266) chose for session lineage and states; the follow-up row of 2026-12-30 on comparisons outside the clock-age row confirms it is kept or fixes it."
+    },
+    {
+      "file": "scripts/session_writes.py",
+      "function": "_compare_with_known_cutoff",
+      "count": 1,
+      "reason": "Falls back to a recorded time where record_order.py numbers cannot decide, the design the record-order fix (batch task 감12, #259 and #265) chose; the follow-up row of 2026-12-30 on comparisons outside the clock-age row confirms it is kept or fixes it."
+    },
+    {
+      "file": "scripts/session_writes.py",
+      "function": "_find_include_approval",
+      "count": 1,
+      "reason": "Falls back to a recorded time where record_order.py numbers cannot decide, the design the record-order fix (batch task 감12, #259 and #265) chose; the follow-up row of 2026-12-30 on comparisons outside the clock-age row confirms it is kept or fixes it."
+    },
+    {
+      "file": "scripts/session_writes.py",
+      "function": "_find_never_ran_line_time",
+      "count": 1,
+      "reason": "Falls back to a recorded time where record_order.py numbers cannot decide, the design the record-order fix (batch task 감12, #259 and #265) chose; the follow-up row of 2026-12-30 on comparisons outside the clock-age row confirms it is kept or fixes it."
+    },
+    {
+      "file": "scripts/session_writes.py",
+      "function": "_find_never_ran_time",
+      "count": 1,
+      "reason": "Falls back to a recorded time where record_order.py numbers cannot decide, the design the record-order fix (batch task 감12, #259 and #265) chose; the follow-up row of 2026-12-30 on comparisons outside the clock-age row confirms it is kept or fixes it."
+    },
+    {
+      "file": "scripts/session_writes.py",
+      "function": "_find_owners",
+      "count": 1,
+      "reason": "Falls back to a recorded time where record_order.py numbers cannot decide, the design the record-order fix (batch task 감12, #259 and #265) chose; the follow-up row of 2026-12-30 on comparisons outside the clock-age row confirms it is kept or fixes it."
+    },
+    {
+      "file": "scripts/session_writes.py",
+      "function": "_is_modified_before",
+      "count": 1,
+      "reason": "Falls back to a recorded time where record_order.py numbers cannot decide, the design the record-order fix (batch task 감12, #259 and #265) chose; the follow-up row of 2026-12-30 on comparisons outside the clock-age row confirms it is kept or fixes it."
+    },
+    {
+      "file": "scripts/session_writes.py",
+      "function": "_is_order_witnessed",
+      "count": 1,
+      "reason": "Falls back to a recorded time where record_order.py numbers cannot decide, the design the record-order fix (batch task 감12, #259 and #265) chose; the follow-up row of 2026-12-30 on comparisons outside the clock-age row confirms it is kept or fixes it."
+    },
+    {
+      "file": "scripts/session_writes.py",
+      "function": "_is_shown_by_chain",
+      "count": 1,
+      "reason": "Falls back to a recorded time where record_order.py numbers cannot decide, the design the record-order fix (batch task 감12, #259 and #265) chose; the follow-up row of 2026-12-30 on comparisons outside the clock-age row confirms it is kept or fixes it."
+    },
+    {
+      "file": "scripts/session_writes.py",
+      "function": "_is_witnessed_not_before",
+      "count": 1,
+      "reason": "Falls back to a recorded time where record_order.py numbers cannot decide, the design the record-order fix (batch task 감12, #259 and #265) chose; the follow-up row of 2026-12-30 on comparisons outside the clock-age row confirms it is kept or fixes it."
+    },
+    {
+      "file": "scripts/session_writes.py",
+      "function": "_list_other_pendings",
+      "count": 1,
+      "reason": "Falls back to a recorded time where record_order.py numbers cannot decide, the design the record-order fix (batch task 감12, #259 and #265) chose; the follow-up row of 2026-12-30 on comparisons outside the clock-age row confirms it is kept or fixes it."
+    },
+    {
+      "file": "scripts/session_writes.py",
+      "function": "_read_running_call",
+      "count": 1,
+      "reason": "Falls back to a recorded time where record_order.py numbers cannot decide, the design the record-order fix (batch task 감12, #259 and #265) chose; the follow-up row of 2026-12-30 on comparisons outside the clock-age row confirms it is kept or fixes it."
+    },
+    {
+      "file": "scripts/session_writes.py",
+      "function": "approve_include",
+      "count": 1,
+      "reason": "Falls back to a recorded time where record_order.py numbers cannot decide, the design the record-order fix (batch task 감12, #259 and #265) chose; the follow-up row of 2026-12-30 on comparisons outside the clock-age row confirms it is kept or fixes it."
+    },
+    {
+      "file": "scripts/shell_command.py",
+      "function": "_read_snapshots",
+      "count": 1,
+      "reason": "Picks the newest shell snapshot by modification time; the follow-up row on choosing shell definitions (batch task 감17) fixes it, after which this entry goes."
+    },
+    {
+      "file": "scripts/skill-gate-hook.py",
+      "function": "_remove_expired_records",
+      "count": 1,
+      "reason": "Age measured by the wall clock; one of the places the follow-up row on clock-based ages (batch task 감16, INDEX row of 2026-12-07) fixes, after which this entry goes."
+    },
+    {
+      "file": "scripts/tab-revive.py",
+      "function": "_build_recent_reading",
+      "count": 3,
+      "reason": "Found when this check came in (2026-12-30) and not yet judged; the follow-up row of 2026-12-30 on comparisons outside the clock-age row decides whether each is fixed or kept with its own reason."
+    },
+    {
+      "file": "scripts/tab-revive.py",
+      "function": "_choose_live_tab",
+      "count": 1,
+      "reason": "Found when this check came in (2026-12-30) and not yet judged; the follow-up row of 2026-12-30 on comparisons outside the clock-age row decides whether each is fixed or kept with its own reason."
+    },
+    {
+      "file": "scripts/tab-revive.py",
+      "function": "_decide_notice_hold",
+      "count": 2,
+      "reason": "Found when this check came in (2026-12-30) and not yet judged; the follow-up row of 2026-12-30 on comparisons outside the clock-age row decides whether each is fixed or kept with its own reason."
+    },
+    {
+      "file": "scripts/tab-revive.py",
+      "function": "_find_recorded_tabs",
+      "count": 1,
+      "reason": "Found when this check came in (2026-12-30) and not yet judged; the follow-up row of 2026-12-30 on comparisons outside the clock-age row decides whether each is fixed or kept with its own reason."
+    },
+    {
+      "file": "scripts/tab-revive.py",
+      "function": "_is_unsettled",
+      "count": 1,
+      "reason": "Found when this check came in (2026-12-30) and not yet judged; the follow-up row of 2026-12-30 on comparisons outside the clock-age row decides whether each is fixed or kept with its own reason."
+    },
+    {
+      "file": "scripts/tab-revive.py",
+      "function": "_list_damaged_boots",
+      "count": 1,
+      "reason": "Found when this check came in (2026-12-30) and not yet judged; the follow-up row of 2026-12-30 on comparisons outside the clock-age row decides whether each is fixed or kept with its own reason."
+    },
+    {
+      "file": "scripts/tab-revive.py",
+      "function": "_remove_old_records",
+      "count": 1,
+      "reason": "Found when this check came in (2026-12-30) and not yet judged; the follow-up row of 2026-12-30 on comparisons outside the clock-age row decides whether each is fixed or kept with its own reason."
+    },
+    {
+      "file": "scripts/tab-revive.py",
+      "function": "_update_catalog",
+      "count": 2,
+      "reason": "Found when this check came in (2026-12-30) and not yet judged; the follow-up row of 2026-12-30 on comparisons outside the clock-age row decides whether each is fixed or kept with its own reason."
+    },
+    {
+      "file": "scripts/worktree-cleanup.py",
+      "function": "_list_recent_move_problems",
+      "count": 2,
+      "reason": "Found when this check came in (2026-12-30) and not yet judged; the follow-up row of 2026-12-30 on comparisons outside the clock-age row decides whether each is fixed or kept with its own reason."
+    },
+    {
+      "file": "scripts/worktree-guard-hook.py",
+      "function": "_write_pending_adds",
+      "count": 1,
+      "reason": "Found when this check came in (2026-12-30) and not yet judged; the follow-up row of 2026-12-30 on comparisons outside the clock-age row decides whether each is fixed or kept with its own reason."
+    },
+    {
+      "file": "skills/agent-usage/codex-budget.py",
+      "function": "_compute_status",
+      "count": 1,
+      "reason": "Found when this check came in (2026-12-30) and not yet judged; the follow-up row of 2026-12-30 on comparisons outside the clock-age row decides whether each is fixed or kept with its own reason."
+    },
+    {
+      "file": "skills/agent-usage/codex-budget.py",
+      "function": "_find_spending_owner",
+      "count": 1,
+      "reason": "Found when this check came in (2026-12-30) and not yet judged; the follow-up row of 2026-12-30 on comparisons outside the clock-age row decides whether each is fixed or kept with its own reason."
+    },
+    {
+      "file": "skills/agent-usage/codex-budget.py",
+      "function": "_load_codex_history",
+      "count": 2,
+      "reason": "Found when this check came in (2026-12-30) and not yet judged; the follow-up row of 2026-12-30 on comparisons outside the clock-age row decides whether each is fixed or kept with its own reason."
+    },
+    {
+      "file": "skills/agent-usage/codex-budget.py",
+      "function": "_read_claude_cache",
+      "count": 2,
+      "reason": "Found when this check came in (2026-12-30) and not yet judged; the follow-up row of 2026-12-30 on comparisons outside the clock-age row decides whether each is fixed or kept with its own reason."
+    },
+    {
+      "file": "skills/agent-usage/codex-budget.py",
+      "function": "_read_reservations",
+      "count": 1,
+      "reason": "Found when this check came in (2026-12-30) and not yet judged; the follow-up row of 2026-12-30 on comparisons outside the clock-age row decides whether each is fixed or kept with its own reason."
+    },
+    {
+      "file": "skills/agent-usage/codex-budget.py",
+      "function": "_was_open_at",
+      "count": 2,
+      "reason": "Found when this check came in (2026-12-30) and not yet judged; the follow-up row of 2026-12-30 on comparisons outside the clock-age row decides whether each is fixed or kept with its own reason."
+    },
+    {
+      "file": "skills/agent-usage/codex-budget.py",
+      "function": "compute_review_reserve",
+      "count": 1,
+      "reason": "Found when this check came in (2026-12-30) and not yet judged; the follow-up row of 2026-12-30 on comparisons outside the clock-age row decides whether each is fixed or kept with its own reason."
+    },
+    {
+      "file": "skills/agent-usage/codex-budget.py",
+      "function": "is_expired",
+      "count": 3,
+      "reason": "Found when this check came in (2026-12-30) and not yet judged; the follow-up row of 2026-12-30 on comparisons outside the clock-age row decides whether each is fixed or kept with its own reason."
+    },
+    {
+      "file": "skills/agent-usage/codex-budget.py",
+      "function": "measure_daily_reviews",
+      "count": 1,
+      "reason": "Found when this check came in (2026-12-30) and not yet judged; the follow-up row of 2026-12-30 on comparisons outside the clock-age row decides whether each is fixed or kept with its own reason."
+    },
+    {
+      "file": "skills/outside-review/gemini_review.py",
+      "function": "find_pace",
+      "count": 1,
+      "reason": "Found when this check came in (2026-12-30) and not yet judged; the follow-up row of 2026-12-30 on comparisons outside the clock-age row decides whether each is fixed or kept with its own reason."
+    },
+    {
+      "file": "skills/outside-review/mask-records.py",
+      "function": "mask_file",
+      "count": 1,
+      "reason": "Found when this check came in (2026-12-30) and not yet judged; the follow-up row of 2026-12-30 on comparisons outside the clock-age row decides whether each is fixed or kept with its own reason."
+    }
+  ]
+}

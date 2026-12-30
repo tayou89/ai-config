@@ -340,6 +340,7 @@ MAINTENANCE_SCRIPTS = (
     "check-references.py",
     "check-rule-size.py",
     "check-codex-skills.py",
+    "check-time-comparisons.py",
     "hook_replay.py",
 )
 HOOKS_PATH_KEY = "core.hooksPath"

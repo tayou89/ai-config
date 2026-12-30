@@ -75,6 +75,7 @@ CHECKS = (
     ("references in the rule files resolve", ["scripts/check-references.py"]),
     ("always-loaded rules within their size budgets", ["scripts/check-rule-size.py"]),
     ("adapted Codex skills name their current Claude sources", ["scripts/check-codex-skills.py"]),
+    ("no new comparisons of times other programs wrote", ["scripts/check-time-comparisons.py"]),
     (TESTS_CHECK, ["-m", "unittest", "discover", "-s", TESTS_FOLDER, "-q"]),
 )
 SLOW_CHECKS = frozenset({TESTS_CHECK})
