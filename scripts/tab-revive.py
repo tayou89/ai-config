@@ -36,15 +36,16 @@ from functools import partial
 from pathlib import Path
 from typing import Any, TypeVar
 
+from bulletin_lines import BULLETIN_PATH, add_bulletin_line
+
 _HOME = Path.home()
 _DEFAULT_STATE_DIRECTORY = _HOME / ".local/state/tab-revive"
-_DEFAULT_BULLETIN_FILE = _HOME / "Library/Application Support/Claude/side-session-notes/bulletin.md"
 _STATE_DIRECTORY = Path(os.environ.get("TAB_REVIVE_STATE_DIR", _DEFAULT_STATE_DIRECTORY))
 _PROC_ROOT = Path(os.environ.get("TAB_REVIVE_PROC", "/proc"))
 _CLAUDE_SESSIONS_DIRECTORY = Path(os.environ.get("TAB_REVIVE_CLAUDE_SESSIONS", _HOME / ".claude/sessions"))
 _CLAUDE_PROJECTS_DIRECTORY = Path(os.environ.get("TAB_REVIVE_CLAUDE_PROJECTS", _HOME / ".claude/projects"))
 _ORCA_COMMAND = os.environ.get("TAB_REVIVE_ORCA", str(_HOME / ".orca/cli/bin/orca"))
-_BULLETIN_FILE = Path(os.environ.get("TAB_REVIVE_BULLETIN", _DEFAULT_BULLETIN_FILE))
+_BULLETIN_FILE = Path(os.environ.get("TAB_REVIVE_BULLETIN", _HOME / BULLETIN_PATH))
 _DEFAULT_USAGE_LIMITS_FILE = _HOME / "Library/Caches/usage-panel/claude-limits.json"
 _USAGE_LIMITS_FILE = Path(os.environ.get("TAB_REVIVE_USAGE_LIMITS", _DEFAULT_USAGE_LIMITS_FILE))
 _SYSTEMD_USER_DIRECTORY = Path(os.environ.get("TAB_REVIVE_SYSTEMD_DIR", _HOME / ".config/systemd/user"))
@@ -1354,7 +1355,7 @@ def _record_tabs() -> int:
     _remove_old_records()
     _update_catalog(named_tabs)
     for notice in notices:
-        _append_bulletin(notice)
+        add_bulletin_line(_BULLETIN_FILE, notice)
     if previous is None or previous.tabs != tabs:
         print(f"Recorded {len(named_tabs)} open tabs and {len(carried_tabs)} not yet reopened.")
     return 0
@@ -2027,25 +2028,6 @@ def _write_report(
         return f"노트북에서 {_DETAIL_REFERENCE}"
 
 
-def _append_bulletin(line: str) -> None:
-    """Auxiliary: the masters read the bulletin; a failure to write it must not undo the reopened tabs.
-
-    One entry is one line of the Markdown list, so the line is joined and starts on a line of its own.
-    """
-    try:
-        existing = _BULLETIN_FILE.read_bytes() if _BULLETIN_FILE.is_file() else b""
-        line_break = "\n" if existing and not existing.endswith(b"\n") else ""
-        entry = f"{line_break}- {datetime.now():%Y-%m-%d %H:%M} · {' '.join(line.split())}\n"
-
-        _BULLETIN_FILE.parent.mkdir(parents=True, exist_ok=True)
-        with _BULLETIN_FILE.open("a", encoding=_ENCODING) as bulletin:
-            bulletin.write(entry)
-            bulletin.flush()
-            os.fsync(bulletin.fileno())
-    except OSError as error:
-        print(f"Could not add the bulletin line: {error}", file=sys.stderr)
-
-
 def _finish_revive(record: _ReviveRecord, source: _Snapshot, boot_time: datetime, after_reset: str) -> int:
     """Report the revive; one cut short by the Orca server stays unfinished, so its failures are tried at the next boot.
 
@@ -2059,11 +2041,12 @@ def _finish_revive(record: _ReviveRecord, source: _Snapshot, boot_time: datetime
 
     record.finished_at = None if unopened else time.time()
     _save_revive_record(record)
-    _append_bulletin(
-        f"{headline}: {_count_results(record, len(unopened))} · 표: {report} · 할 일: {note.message_to_do}"
+    add_bulletin_line(
+        _BULLETIN_FILE,
+        f"{headline}: {_count_results(record, len(unopened))} · 표: {report} · 할 일: {note.message_to_do}",
     )
     if note.summary:
-        _append_bulletin(limit_line)
+        add_bulletin_line(_BULLETIN_FILE, limit_line)
     return 1 if unopened else 0
 
 
@@ -2093,8 +2076,9 @@ def _revive_tabs(timing: _Timing, boot_id_override: str) -> int:
     damaged_names = ", ".join(damaged[:_BOOT_ID_SHOWN_LENGTH] for damaged in damaged_boots)
 
     if damaged_boots:
-        _append_bulletin(
-            f"{_build_headline(boot_time)} 멈춤: 직전 부팅의 탭 기록({damaged_names})을 읽을 수 없어, 더 오래된 기록으로 탭을 열지 않음 · 할 일: ai-config master는 노트북 탭을 직접 다시 열 것 · 자세히: {_DETAIL_REFERENCE}"
+        add_bulletin_line(
+            _BULLETIN_FILE,
+            f"{_build_headline(boot_time)} 멈춤: 직전 부팅의 탭 기록({damaged_names})을 읽을 수 없어, 더 오래된 기록으로 탭을 열지 않음 · 할 일: ai-config master는 노트북 탭을 직접 다시 열 것 · 자세히: {_DETAIL_REFERENCE}",
         )
         return 1
     elif source is None or not pending:
@@ -2113,8 +2097,9 @@ def _revive_tabs(timing: _Timing, boot_id_override: str) -> int:
         _mark_last_stopped_tabs(record, hold, timing)
         return _finish_revive(record, source, boot_time, _build_after_reset(hold.resets_at))
     else:
-        _append_bulletin(
-            f"{_build_headline(boot_time)} 실패: Orca 서버가 {timing.runtime_wait_limit / 3600:.0f}시간 동안 응답하지 않아 탭 {len(pending)}개를 열지 못함(다음 부팅에 다시 시도) · 할 일: ai-config master는 맥 Orca가 노트북에 붙는지 볼 것 · 자세히: {_DETAIL_REFERENCE}"
+        add_bulletin_line(
+            _BULLETIN_FILE,
+            f"{_build_headline(boot_time)} 실패: Orca 서버가 {timing.runtime_wait_limit / 3600:.0f}시간 동안 응답하지 않아 탭 {len(pending)}개를 열지 못함(다음 부팅에 다시 시도) · 할 일: ai-config master는 맥 Orca가 노트북에 붙는지 볼 것 · 자세히: {_DETAIL_REFERENCE}",
         )
         return 1
 
@@ -2258,8 +2243,9 @@ def _revive_reporting_errors(timing: _Timing, boot_id_override: str) -> int:
     try:
         return _revive_with_lock(timing, boot_id_override)
     except Exception as error:
-        _append_bulletin(
-            f"노트북 재시작 뒤 탭 되살리기가 오류로 멈춤({type(error).__name__}: {str(error)[:_ERROR_TEXT_LIMIT]}) · 할 일: ai-config master는 노트북에서 journalctl --user -u {_REVIVE_UNIT}를 볼 것 · 자세히: {_DETAIL_REFERENCE}"
+        add_bulletin_line(
+            _BULLETIN_FILE,
+            f"노트북 재시작 뒤 탭 되살리기가 오류로 멈춤({type(error).__name__}: {str(error)[:_ERROR_TEXT_LIMIT]}) · 할 일: ai-config master는 노트북에서 journalctl --user -u {_REVIVE_UNIT}를 볼 것 · 자세히: {_DETAIL_REFERENCE}",
         )
         raise
 

@@ -13,27 +13,24 @@ launchd starts directly cannot read the Documents folder.
 from __future__ import annotations
 
 import contextlib
-import fcntl
 import gzip
 import io
 import os
 import sys
 import tarfile
-from collections.abc import Generator, Iterator
-from datetime import date, datetime
+from collections.abc import Iterator
+from datetime import date
 from pathlib import Path
 
+from bulletin_lines import BULLETIN_PATH, add_bulletin_line
 from cache_folders import is_tagged_cache
+from integration_lock import LockTimeoutError, hold_file_lock
 
 _HOME = Path(os.environ.get("NOTES_SNAPSHOT_HOME", Path.home()))
 _SNAPSHOT_DIRECTORY = Path(os.environ.get("NOTES_SNAPSHOT_DIR", _HOME / "backups/notes-snapshots"))
-_BULLETIN_FILE = Path(
-    os.environ.get(
-        "NOTES_SNAPSHOT_BULLETIN", _HOME / "Library/Application Support/Claude/side-session-notes/bulletin.md"
-    ),
-)
+_BULLETIN_FILE = Path(os.environ.get("NOTES_SNAPSHOT_BULLETIN", _HOME / BULLETIN_PATH))
 _NOTES_FOLDER = Path("Documents/session-notes")
-_BULLETIN_FOLDER = Path("Library/Application Support/Claude/side-session-notes")
+_BULLETIN_FOLDER = BULLETIN_PATH.parent
 _MEMORY_PATTERN = ".claude/projects/*/memory"
 _PYTHON_CACHE_FOLDER = "__pycache__"
 _KEEP_COUNT = 30
@@ -41,10 +38,11 @@ _SNAPSHOT_PREFIX = "notes-"
 _SNAPSHOT_SUFFIX = ".tar.gz"
 _PARTIAL_PREFIX = ".partial-"
 _LOCK_FILE = ".lock"
+_NO_WAIT_SECONDS = 0.0
+_LOCK_POLL_SECONDS = 0.05
 _FOLDER_MODE = 0o700
 _FILE_MODE = 0o600
 _READ_CHUNK_BYTES = 1 << 20
-_ENCODING = "utf-8"
 _DETAIL_REFERENCE = "자세히: python3 ~/.claude/scripts/scheduled-jobs.py status notes-snapshot"
 
 
@@ -60,7 +58,7 @@ def main() -> int:
             _remove_old_snapshots()
             print(f"사본을 만들었습니다: {target}")
             return 0
-    except BlockingIOError:
+    except LockTimeoutError:
         print("다른 노트 사본이 아직 만들어지는 중이라 이번에는 건너뜁니다.", file=sys.stderr)
         return 1
     except (_SnapshotError, OSError, tarfile.TarError) as error:
@@ -68,14 +66,12 @@ def main() -> int:
         return 1
 
 
-@contextlib.contextmanager
-def _hold_snapshot_lock() -> Generator[None, None, None]:
-    """Two runs at once would remove each other's half-written copy."""
+def _hold_snapshot_lock() -> contextlib.AbstractContextManager[None]:
+    """Raises LockTimeoutError rather than waiting while another run holds it, since two runs at once would remove each other's
+    half-written copy."""
     _SNAPSHOT_DIRECTORY.mkdir(parents=True, exist_ok=True)
     _SNAPSHOT_DIRECTORY.chmod(_FOLDER_MODE)
-    with (_SNAPSHOT_DIRECTORY / _LOCK_FILE).open("a", encoding=_ENCODING) as handle:
-        fcntl.flock(handle.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
-        yield
+    return hold_file_lock(_SNAPSHOT_DIRECTORY / _LOCK_FILE, _NO_WAIT_SECONDS, _LOCK_POLL_SECONDS)
 
 
 def _make_snapshot() -> Path:
@@ -174,17 +170,11 @@ def _remove_old_snapshots() -> None:
 
 
 def _announce_failure(detail: str) -> None:
-    """Auxiliary: the failure is already the result; a bulletin that cannot be written is only printed."""
-    now = datetime.now().strftime("%Y-%m-%d %H:%M")
-    line = f"- {now} · 노트 날마다 사본 실패 · {detail}(전에 만든 사본은 그대로) · {_DETAIL_REFERENCE}\n"
-
+    """The failure is already the result; a bulletin that cannot be written is only printed."""
     print(f"실패: {detail}", file=sys.stderr)
-    try:
-        _BULLETIN_FILE.parent.mkdir(parents=True, exist_ok=True)
-        with _BULLETIN_FILE.open("a", encoding=_ENCODING) as handle:
-            handle.write(line)
-    except OSError as error:
-        print(f"게시판에 쓰지 못했습니다: {error}", file=sys.stderr)
+    add_bulletin_line(
+        _BULLETIN_FILE, f"노트 날마다 사본 실패 · {detail}(전에 만든 사본은 그대로) · {_DETAIL_REFERENCE}"
+    )
 
 
 if __name__ == "__main__":

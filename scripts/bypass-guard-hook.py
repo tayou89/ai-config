@@ -1733,6 +1733,7 @@ _SAFETY_SCRIPTS = frozenset(
         "atomic_write",
         "auto-install",
         "branch_sweep",
+        "bulletin_lines",
         "bypass-guard-hook",
         "cache_folders",
         "check-commit",

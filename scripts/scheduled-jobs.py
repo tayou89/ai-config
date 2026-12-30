@@ -15,7 +15,6 @@ from __future__ import annotations
 
 import argparse
 import contextlib
-import fcntl
 import json
 import os
 import shlex
@@ -23,7 +22,7 @@ import shutil
 import subprocess
 import sys
 import time
-from collections.abc import Generator, Mapping, Sequence
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from datetime import datetime, timedelta
 from enum import Enum
@@ -31,17 +30,20 @@ from pathlib import Path
 
 import launch_agents
 from atomic_write import replace_file
+from bulletin_lines import (
+    BULLETIN_PATH,
+    MINUTE_FORMAT,
+    add_bulletin_line,
+    make_minute_stamp,
+)
+from integration_lock import LockTimeoutError, hold_file_lock
 from launch_agents import CalendarTime
 
 _HOME = Path.home()
 _STATE_ROOT = Path(os.environ.get("AI_CONFIG_JOBS_STATE", _HOME / ".local/state/ai-config-jobs"))
 _LOG_ROOT = Path(os.environ.get("AI_CONFIG_JOBS_LOGS", _HOME / "Library/Logs/ai-config"))
 _SCRIPTS_DIRECTORY = Path(os.environ.get("AI_CONFIG_JOBS_SCRIPTS", _HOME / ".claude/scripts"))
-_BULLETIN_FILE = Path(
-    os.environ.get(
-        "AI_CONFIG_JOBS_BULLETIN", _HOME / "Library/Application Support/Claude/side-session-notes/bulletin.md"
-    ),
-)
+_BULLETIN_FILE = Path(os.environ.get("AI_CONFIG_JOBS_BULLETIN", _HOME / BULLETIN_PATH))
 _CAFFEINATE_COMMAND = os.environ.get("AI_CONFIG_JOBS_CAFFEINATE", "/usr/bin/caffeinate")
 _RETRY_SECONDS = float(os.environ.get("AI_CONFIG_JOBS_RETRY_SECONDS", "300"))
 _RETRY_LIMIT = int(os.environ.get("AI_CONFIG_JOBS_RETRY_LIMIT", "144"))
@@ -65,7 +67,6 @@ _CUT_PREFIX = "cut-"
 _DISABLED_PREFIX = "disabled-"
 _JSON_SUFFIX = ".json"
 _SLOT_FORMAT = "%Y%m%dT%H%M"
-_MINUTE_FORMAT = "%Y-%m-%d %H:%M"
 _STAMP_FORMAT = "%Y%m%d%H%M%S"
 _STATE_KEY = "state"
 _SLOT_KEY = "slot"
@@ -79,6 +80,8 @@ _ORCA_OPTION = "--orca"
 _MODE_OPTION = "--mode"
 _LOCK_SETTLE_ATTEMPTS = 25
 _LOCK_SETTLE_SECONDS = 0.2
+_NO_WAIT_SECONDS = 0.0
+_LOCK_POLL_SECONDS = 0.05
 _ENABLED_MARK = "skipped when enabled"
 _ENCODING = "utf-8"
 _LOG_TAIL_LINES = 5
@@ -269,7 +272,7 @@ def _start_job(job: _Job, orca: Path) -> int:
     try:
         with _hold_lock(job.state_folder / _JOB_LOCK_FILE):
             return _wait_and_open(job, orca)
-    except BlockingIOError:
+    except LockTimeoutError:
         _log(job, "다른 시작이 이미 기다리고 있어 끝냄")
         return 0
 
@@ -328,7 +331,12 @@ def _open_tab(job: _Job, due: datetime, mode: _Mode, orca: Path) -> bool:
     command = [sys.executable, *_PYTHON_OPTIONS, str(_find_own_script()), _Command.TAB_ENTRY.value, job.name, slot]
     command += [_MODE_OPTION, mode.value, _ORCA_OPTION, str(orca)]
     title = job.tab_title if mode == _Mode.RUN else f"{job.tab_title} ({mode.value})"
-    record = {_STATE_KEY: _TabState.OPENING.value, _SLOT_KEY: slot, _MODE_KEY: mode.value, _OPENED_AT_KEY: _now_text()}
+    record = {
+        _STATE_KEY: _TabState.OPENING.value,
+        _SLOT_KEY: slot,
+        _MODE_KEY: mode.value,
+        _OPENED_AT_KEY: make_minute_stamp(),
+    }
     created = [str(orca), "terminal", "create", "--worktree", f"path:{job.workspace}", "--title", title]
 
     _write_json(job.record_file, record)
@@ -358,7 +366,7 @@ def _clear_unstarted_opening(job: _Job) -> None:
     """Under the tab's lock, so a tab that starts meanwhile keeps its record."""
     record_file = job.record_file
 
-    with contextlib.suppress(BlockingIOError), _hold_lock(job.tab_lock_file):
+    with contextlib.suppress(LockTimeoutError), _hold_lock(job.tab_lock_file):
         if _read_json(record_file).get(_STATE_KEY) == _TabState.OPENING.value:
             record_file.unlink(missing_ok=True)
 
@@ -367,7 +375,7 @@ def _settle_opened_tab(job: _Job, slot: str, mode: _Mode) -> None:
     if mode == _Mode.REHEARSAL:
         (job.state_folder / _REHEARSAL_FILE).unlink(missing_ok=True)
     elif mode == _Mode.RUN:
-        _mark_started(job, slot, _now_text())
+        _mark_started(job, slot, make_minute_stamp())
 
 
 def _run_in_tab(job: _Job, slot: str, mode: _Mode, orca: Path) -> int:
@@ -377,7 +385,7 @@ def _run_in_tab(job: _Job, slot: str, mode: _Mode, orca: Path) -> int:
     try:
         with _hold_lock(job.tab_lock_file):
             exit_code = _run_job_here(job, slot, mode)
-    except BlockingIOError:
+    except LockTimeoutError:
         print("이 일의 다른 탭이 아직 돌고 있어 끝냅니다.", file=sys.stderr)
     finally:
         _close_own_tab(orca)
@@ -387,15 +395,20 @@ def _run_in_tab(job: _Job, slot: str, mode: _Mode, orca: Path) -> int:
 def _run_job_here(job: _Job, slot: str, mode: _Mode) -> int:
     """A run marks its period itself too, so a tab orca opened without answering still counts once. A cut report
     stays pending until its runner has written it."""
-    record = {_STATE_KEY: _TabState.RUNNING.value, _SLOT_KEY: slot, _MODE_KEY: mode.value, _STARTED_AT_KEY: _now_text()}
+    record = {
+        _STATE_KEY: _TabState.RUNNING.value,
+        _SLOT_KEY: slot,
+        _MODE_KEY: mode.value,
+        _STARTED_AT_KEY: make_minute_stamp(),
+    }
     pending_file = job.state_folder / _CUT_PENDING_FILE
     command = _make_job_command(job, mode, _read_json(pending_file))
 
     if mode == _Mode.RUN:
-        _mark_started(job, slot, _now_text())
+        _mark_started(job, slot, make_minute_stamp())
     _write_json(job.record_file, record)
     exit_code = subprocess.run(command, check=False).returncode
-    result = {_SLOT_KEY: slot, _MODE_KEY: mode.value, _EXIT_KEY: exit_code, _ENDED_AT_KEY: _now_text()}
+    result = {_SLOT_KEY: slot, _MODE_KEY: mode.value, _EXIT_KEY: exit_code, _ENDED_AT_KEY: make_minute_stamp()}
     result_name = f"{_RESULT_PREFIX}{_make_stamp()}-{slot}-{mode.value}{_JSON_SUFFIX}"
 
     if mode == _Mode.CUT_REPORT and exit_code == 0:
@@ -435,7 +448,7 @@ def _report_cut_run(job: _Job) -> None:
     here, once."""
     record_file = job.record_file
 
-    with contextlib.suppress(BlockingIOError), _hold_lock(job.tab_lock_file):
+    with contextlib.suppress(LockTimeoutError), _hold_lock(job.tab_lock_file):
         record = _read_json(record_file) if record_file.exists() else None
 
         if record is not None and _is_cut(record):
@@ -475,7 +488,7 @@ def _run_now(job: _Job) -> None:
                 raise _JobError("Orca가 탭을 열지 못함")
             else:
                 print(f"{job.label} 이번 몫을 Orca 탭에서 시작했습니다.")
-    except BlockingIOError:
+    except LockTimeoutError:
         raise _JobError("예약 시작이 이미 기다리고 있음: 잠시 뒤 status로 확인해 주세요") from None
 
 
@@ -489,7 +502,7 @@ def _rehearse(job: _Job) -> None:
         raise _JobError("예약 시작이 아직 돌고 있어 시험을 걸지 않음: 잠시 뒤 다시 해 주세요")
     else:
         job.state_folder.mkdir(parents=True, exist_ok=True)
-        (job.state_folder / _REHEARSAL_FILE).write_text(_now_text(), encoding=_ENCODING)
+        (job.state_folder / _REHEARSAL_FILE).write_text(make_minute_stamp(), encoding=_ENCODING)
         launch_agents.start_agent_now(job.name)
         print(f"{job.label} 예약 길 시험을 시작했습니다. 기록: {job.log_file}")
 
@@ -562,20 +575,18 @@ def _run_orca(arguments: list[str]) -> bool:
         return False
 
 
-@contextlib.contextmanager
-def _hold_lock(path: Path) -> Generator[None, None, None]:
-    """The kernel releases it when the process ends, so it also tells a live run from one that stopped."""
+def _hold_lock(path: Path) -> contextlib.AbstractContextManager[None]:
+    """Raises LockTimeoutError rather than waiting while another process holds it. The kernel releases it when the process ends,
+    so it also tells a live run from one that stopped."""
     path.parent.mkdir(parents=True, exist_ok=True)
-    with path.open("a", encoding=_ENCODING) as handle:
-        fcntl.flock(handle.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
-        yield
+    return hold_file_lock(path, _NO_WAIT_SECONDS, _LOCK_POLL_SECONDS)
 
 
 def _is_lock_free(path: Path) -> bool:
     try:
         with _hold_lock(path):
             return True
-    except BlockingIOError:
+    except LockTimeoutError:
         return False
 
 
@@ -597,27 +608,19 @@ def _announce_gave_up(job: _Job, due: datetime) -> None:
 
     _log(job, f"{_RETRY_LIMIT}번 기다려도 열지 못해 이번 시작을 그만둠")
     if not marker.exists():
-        marker.write_text(_now_text(), encoding=_ENCODING)
+        marker.write_text(make_minute_stamp(), encoding=_ENCODING)
         _append_bulletin(
             f"{job.label} 보류 · {_format_slot(due)} 몫을 Orca가 꺼져 있거나 앞 실행이 끝나지 않아 시작하지 못함"
         )
 
 
 def _append_bulletin(text: str) -> None:
-    """Auxiliary: a bulletin that cannot be written is reported on this run's error output and the job goes on."""
-    line = f"- {_now_text()} · {text} · 자세히: python3 ~/.claude/scripts/{_SCRIPT_NAME} status\n"
-
-    try:
-        _BULLETIN_FILE.parent.mkdir(parents=True, exist_ok=True)
-        with _BULLETIN_FILE.open("a", encoding=_ENCODING) as handle:
-            handle.write(line)
-    except OSError as error:
-        print(f"게시판에 쓰지 못했습니다: {error}", file=sys.stderr)
+    add_bulletin_line(_BULLETIN_FILE, f"{text} · 자세히: python3 ~/.claude/scripts/{_SCRIPT_NAME} status")
 
 
 def _log(job: _Job, text: str) -> None:
     """launchd sends the start's output to the job's log; from a tab or a terminal the line is also added there."""
-    line = f"{_now_text()} {job.name}: {text}"
+    line = f"{make_minute_stamp()} {job.name}: {text}"
 
     print(line, flush=True)
     if not _is_output_log(job):
@@ -668,7 +671,7 @@ def _write_json(path: Path, content: Mapping[str, object]) -> None:
 
 def _parse_time(text: str) -> datetime | None:
     try:
-        return datetime.strptime(text, _MINUTE_FORMAT)
+        return datetime.strptime(text, MINUTE_FORMAT)
     except ValueError:
         return None
 
@@ -683,10 +686,6 @@ def _make_stamp() -> str:
 
 def _find_own_script() -> Path:
     return _SCRIPTS_DIRECTORY / _SCRIPT_NAME
-
-
-def _now_text() -> str:
-    return datetime.now().strftime(_MINUTE_FORMAT)
 
 
 if __name__ == "__main__":
