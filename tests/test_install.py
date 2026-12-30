@@ -70,6 +70,23 @@ FOREIGN_HOOK_KINDS = (SCRIPT_HOOK, LINK_HOOK, BROKEN_LINK_HOOK, FOLDER_HOOK, BIN
     (UNREADABLE_HOOK,) if hasattr(os, "geteuid") and os.geteuid() != 0 else ()
 )
 GIT_IDENTITY = ("-c", "user.name=Test", "-c", "user.email=test@example.com")
+# Above the 100 loose objects the packing task waits for, with gc's own limit brought down so it stops on them as
+# Git's default of 6,700 does on the laptop's 6,946: gc counts the loose objects in one folder, objects/17, and at
+# gc.auto=1 stops on two there, which these 1,000 contents give (the test checks it; Git's builtin/gc.c).
+LOOSE_OBJECT_COUNT = 1_000
+GC_SAMPLED_FOLDER = "17"
+# The upkeep Git 2.43 runs after a commit: gc alone (Git 2.54 packs loose objects by default; older Gits ignore the
+# strategy name gc), in the foreground.
+GC_ALONE_UPKEEP_SETTINGS = (
+    "-c",
+    "maintenance.strategy=gc",
+    "-c",
+    "gc.auto=1",
+    "-c",
+    "gc.autoDetach=false",
+    "-c",
+    "maintenance.autoDetach=false",
+)
 ORCA_COMMAND = '/bin/sh "${HOME-}/.orca/agent-hooks/claude-hook.sh" || :'
 PASEO_COMMAND = 'if [ -n "$PASEO_TERMINAL_ID" ]; then "${PASEO_HOOK_CLI:-paseo}" hooks claude Stop; fi'
 LOCAL_HOOK_COMMAND = "echo hook added on this computer"
@@ -222,6 +239,8 @@ SPECIFICATION.loader.exec_module(install)
 PLANS_IGNORE_LINE = "claude-plans/"
 OTHER_IGNORE_LINES = [line for line in install.GLOBAL_GIT_IGNORE if line != PLANS_IGNORE_LINE]
 OTHER_IGNORE_TEXT = "".join(f"{line}\n" for line in OTHER_IGNORE_LINES)
+LOOSE_OBJECTS_KEY = install.LOOSE_OBJECTS_KEY
+STRATEGY_KEY = install.MAINTENANCE_STRATEGY_KEY
 
 
 class StubCommands:
@@ -254,6 +273,8 @@ class StubCommands:
         self.worktrees: list[Path] = []
         self.worktree_hooks: dict = {}
         self.excludes_file: str | None = None
+        # Set, as on a computer the install already ran on, so only the tests of that step see it change.
+        self.loose_object_upkeep: str | None = install.GIT_TRUE
         self.unignored: set = set()
         self.committed_settings: dict = {}
         self.slow_commands: list[list[str]] = []
@@ -293,6 +314,13 @@ class StubCommands:
         elif command[:4] == ["codex", "plugin", "marketplace", "add"]:
             self._record_codex_marketplace(command[4])
             return self._answer("")
+        elif command[:1] == ["git"] and command[3:5] == ["config", "--includes"] and command[-1] == LOOSE_OBJECTS_KEY:
+            return self._answer_git_setting(self.loose_object_upkeep)
+        elif command[:1] == ["git"] and command[3:5] == ["config", "--includes"] and command[-1] == STRATEGY_KEY:
+            return self._answer_git_setting(None)
+        elif command[:1] == ["git"] and command[3:6] == ["config", "--global", LOOSE_OBJECTS_KEY]:
+            self.loose_object_upkeep = command[6]
+            return self._answer("")
         elif command[:1] == ["git"] and command[3:5] == ["config", "--includes"]:
             return self._answer_excludes_file()
         elif command[:1] == ["git"] and command[3:4] == ["check-ignore"]:
@@ -328,6 +356,12 @@ class StubCommands:
         entry = f"\n[marketplaces.{name}]\nsource = {json.dumps(source)}\n"
 
         self._codex_config.write_text(current + entry, encoding="utf-8")
+
+    def _answer_git_setting(self, value: str | None) -> subprocess.CompletedProcess[str]:
+        if value is None:
+            return subprocess.CompletedProcess([], install.GIT_CONFIG_UNSET_EXIT, stdout="", stderr="")
+        else:
+            return self._answer(value + "\n")
 
     def _answer_excludes_file(self) -> "subprocess.CompletedProcess[str]":
         if self.excludes_file is None:
@@ -821,6 +855,117 @@ class GlobalGitIgnoreWithGitTest(unittest.TestCase):
 
     def _run_git(self, *arguments: str) -> "subprocess.CompletedProcess[str]":
         return subprocess.run(["git", *arguments], capture_output=True, text=True, check=False)
+
+
+class LooseObjectUpkeepWithGitTest(unittest.TestCase):
+    """Runs the loose-object upkeep step with the real git in a temporary home, and Git's own upkeep after it."""
+
+    def setUp(self):
+        self._directory = tempfile.TemporaryDirectory()
+        self._home = Path(self._directory.name)
+        self._platform = make_test_platform(self._home)
+        self._environment = mock.patch.dict(os.environ, {"HOME": str(self._home), "GIT_CONFIG_NOSYSTEM": "1"})
+        self._environment.start()
+        for name in ("XDG_CONFIG_HOME", "GIT_CONFIG_GLOBAL", "GIT_CONFIG_SYSTEM"):
+            os.environ.pop(name, None)
+        install.clear_local_git_environment(install.run_command, shutil.which)
+        self._blobs: dict[Path, list[str]] = {}
+
+    def tearDown(self):
+        self._environment.stop()
+        self._directory.cleanup()
+
+    def test_gc_alone_stops_on_the_records_objects_until_the_install_turns_packing_on(self):
+        """Git's upkeep of gc alone, as Git 2.43 on the laptop runs it, warns and keeps objects no commit reaches
+        loose (2026-12-08: 6,946 of them there); with the setting the install makes, the same upkeep packs them,
+        drops none, and does not warn."""
+        before = self._make_repository("before")
+        after = self._make_repository("after")
+        warned = self._run_upkeep(before)
+        installer = self._install(apply=True)
+        packed = self._run_upkeep(after)
+
+        self.assertIn("git prune", warned.stderr)
+        self.assertEqual(self._count_objects(before, "count"), len(self._blobs[before]))
+        self.assertEqual(self._read_setting(LOOSE_OBJECTS_KEY), install.GIT_TRUE)
+        self.assertEqual(len(installer._changes), 1)
+        self.assertEqual(packed.returncode, 0, packed.stderr)
+        self.assertNotIn("git prune", packed.stderr)
+        self.assertEqual(self._count_objects(after, "count"), 0)
+        self.assertEqual(self._count_present_blobs(after), len(self._blobs[after]))
+
+    def test_a_check_lists_the_change_without_making_it(self):
+        installer = self._install(apply=False)
+
+        self.assertEqual(self._read_setting(LOOSE_OBJECTS_KEY), "")
+        self.assertIn(LOOSE_OBJECTS_KEY, installer._changes[0])
+
+    def test_a_value_the_user_set_stays(self):
+        for key, value, notes in (
+            (LOOSE_OBJECTS_KEY, "false", 1),
+            (LOOSE_OBJECTS_KEY, "true", 0),
+            (STRATEGY_KEY, "none", 1),
+            (STRATEGY_KEY, "None", 1),
+        ):
+            with self.subTest(key=key, value=value):
+                self._run_git("config", "--global", key, value)
+                installer = self._install(apply=True)
+                values = (self._read_setting(key), self._read_setting(LOOSE_OBJECTS_KEY) if key == STRATEGY_KEY else "")
+
+                self.assertEqual(values, (value, ""))
+                self.assertEqual((installer._changes, len(installer._notes)), ([], notes))
+                self._run_git("config", "--global", "--unset", key)
+
+    def test_a_value_git_cannot_read_stops_the_install(self):
+        self._run_git("config", "--global", LOOSE_OBJECTS_KEY, "sometimes")
+
+        with self.assertRaises(install.InstallError):
+            self._install(apply=True)
+
+    def _make_repository(self, name: str) -> Path:
+        """A repository whose objects only the write record would name, enough of them, with names starting the same,
+        that Git's gc counts too many at gc.auto=1."""
+        repository = self._home / name
+        contents = self._home / f"{name}-contents"
+
+        self._run_git("init", "--quiet", "--template=", str(repository))
+        contents.mkdir()
+        for index in range(LOOSE_OBJECT_COUNT):
+            (contents / f"{index}.txt").write_text(f"record content {name} {index}\n")
+        names = [str(contents / f"{index}.txt") for index in range(LOOSE_OBJECT_COUNT)]
+        blobs = self._run_git("-C", str(repository), "hash-object", "-w", *names).stdout.split()
+
+        self._blobs[repository] = blobs
+        self.assertGreaterEqual(sum(blob.startswith(GC_SAMPLED_FOLDER) for blob in blobs), 2)
+        return repository
+
+    def _run_upkeep(self, repository: Path) -> subprocess.CompletedProcess[str]:
+        return self._run_git("-C", str(repository), *GC_ALONE_UPKEEP_SETTINGS, "maintenance", "run", "--auto")
+
+    def _install(self, apply: bool) -> install.Installer:
+        options = install.Options(apply=apply, prune=False, allow_dirty=True, first_merge="")
+        installer = install.Installer(self._platform, options, install.run_command, find_any_command)
+
+        installer._install_loose_object_upkeep()
+        return installer
+
+    def _count_present_blobs(self, repository: Path) -> int:
+        names = "\n".join(self._blobs[repository]) + "\n"
+        found = self._run_git("-C", str(repository), "cat-file", "--batch-check", stdin_text=names)
+
+        return found.stdout.count(" blob ")
+
+    def _count_objects(self, repository: Path, kind: str) -> int:
+        """A count `git count-objects -v` gives: count for the loose objects, in-pack for those in packs."""
+        counts = self._run_git("-C", str(repository), "count-objects", "-v").stdout.splitlines()
+
+        return int(next(line for line in counts if line.startswith(f"{kind}: ")).removeprefix(f"{kind}: "))
+
+    def _read_setting(self, key: str) -> str:
+        return self._run_git("config", "--global", "--get", key).stdout.strip()
+
+    def _run_git(self, *arguments: str, stdin_text: str | None = None) -> subprocess.CompletedProcess[str]:
+        return subprocess.run(["git", *arguments], capture_output=True, text=True, check=False, input=stdin_text)
 
 
 class MergeSettingsTest(unittest.TestCase):
@@ -1988,6 +2133,13 @@ class InstallerTest(unittest.TestCase):
 
         self.assertTrue(any("claude-plans/" in change for change in changes))
         self.assertFalse(self._platform.git_ignore_default.exists())
+
+    def test_check_reports_an_unset_upkeep_setting_without_writing(self):
+        self._commands.loose_object_upkeep = None
+        changes = self._check()[install.NOT_INSTALLED_SECTION]
+
+        self.assertTrue(any(LOOSE_OBJECTS_KEY in change for change in changes))
+        self.assertIsNone(self._commands.loose_object_upkeep)
 
     def test_check_reports_a_line_the_user_overrides(self):
         self._run_installer(apply=True)

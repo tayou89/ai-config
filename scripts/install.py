@@ -343,6 +343,16 @@ MAINTENANCE_SCRIPTS = (
 )
 HOOKS_PATH_KEY = "core.hooksPath"
 EXCLUDES_FILE_KEY = "core.excludesFile"
+# The write record (session_writes.py) keeps file contents as objects no commit reaches. A Git whose automatic upkeep
+# is gc alone leaves such young objects loose, stops that upkeep past 6,700 of them, and tells the user to run git
+# prune, which would drop the record's contents (laptop Git 2.43, 2026-12-08; this Mac's Git 2.54 packs them by
+# default). This task packs every loose object and runs before gc in the upkeep a commit starts, so nothing is dropped
+# and the warning never comes (Git 2.43 builtin/gc.c; tried on Git 2.54 with the gc-only upkeep, 2026-12-30).
+LOOSE_OBJECTS_KEY = "maintenance.loose-objects.enabled"
+MAINTENANCE_STRATEGY_KEY = "maintenance.strategy"
+MAINTENANCE_STRATEGY_NONE = "none"
+GIT_TRUE = "true"
+GIT_UPKEEP_LOOKUP_PREFIX = "ai-config-git-upkeep-"
 # Each line every repository must ignore, with the paths Git checks to confirm it: claude-plans/ for the plans the
 # worktree guard lets sessions write in an original checkout, the folder Claude Code stages its file writes in, at a
 # repository's top and below it, and the caches that Python tools and macOS make again on their own, so a task folder
@@ -3690,6 +3700,7 @@ class Installer:
         self._forget_installed_commit()
         self._install_commit_check()
         self._install_global_git_ignore()
+        self._install_loose_object_upkeep()
         self._record_checkout()
         self._install_instruction_files()
         self._install_claude_files()
@@ -3706,6 +3717,7 @@ class Installer:
         """Collect differences without writing and without the plugin commands, which take seconds."""
         self._install_commit_check()
         self._install_global_git_ignore()
+        self._install_loose_object_upkeep()
         self._record_checkout()
         self._install_instruction_files()
         self._install_claude_files()
@@ -3999,6 +4011,53 @@ class Installer:
                 EXIT_COMMAND_FAILED,
                 f"Could not use {error.filename} ({error.strerror}), so the global Git ignore file is unchanged.",
             ) from error
+
+    def _install_loose_object_upkeep(self) -> None:
+        """Turn on Git's upkeep task that packs loose objects in the global settings, unless a setting already says
+        whether it runs or the user turned Git's upkeep off (maintenance.strategy none): those stay, with a note
+        when they keep the task off."""
+        try:
+            with tempfile.TemporaryDirectory(prefix=GIT_UPKEEP_LOOKUP_PREFIX) as directory:
+                upkeep = self._read_git_setting(directory, LOOSE_OBJECTS_KEY, "--type=bool")
+                strategy = self._read_git_setting(directory, MAINTENANCE_STRATEGY_KEY)
+
+                if upkeep is None and (strategy or "").lower() == MAINTENANCE_STRATEGY_NONE:
+                    self._notes.append(
+                        f"{MAINTENANCE_STRATEGY_KEY} is {MAINTENANCE_STRATEGY_NONE}, so this install left {LOOSE_OBJECTS_KEY} unset; where Git's upkeep is gc alone the write record's loose objects can stop it."
+                    )
+                elif upkeep is None:
+                    self._turn_on_loose_object_upkeep(directory)
+                elif upkeep != GIT_TRUE:
+                    self._notes.append(
+                        f"{LOOSE_OBJECTS_KEY} is set to {upkeep}, so where Git's upkeep is gc alone the write record's loose objects can stop it; this install left the setting as it is."
+                    )
+        except OSError as error:
+            raise InstallError(
+                EXIT_COMMAND_FAILED,
+                f"Could not use {error.filename} ({error.strerror}), so Git's upkeep setting is unchanged.",
+            ) from error
+
+    def _turn_on_loose_object_upkeep(self, directory: str) -> None:
+        self._changes.append(
+            f"set {LOOSE_OBJECTS_KEY} to {GIT_TRUE} in Git's global settings, so Git packs the loose objects the write record keeps instead of stopping its upkeep (undo: git config --global --unset {LOOSE_OBJECTS_KEY})"
+        )
+        if self._options.apply:
+            run_required(self._run, ["git", "-C", directory, "config", "--global", LOOSE_OBJECTS_KEY, GIT_TRUE])
+
+    def _read_git_setting(self, directory: str, key: str, *options: str) -> str | None:
+        """The value Git reads for key from a folder outside any repository, so this computer's and its user's settings
+        decide it, or None when none sets it."""
+        result = self._run(["git", "-C", directory, "config", "--includes", *options, "--get", key])
+
+        if result.returncode == GIT_CONFIG_UNSET_EXIT and not result.stdout.strip():
+            return None
+        elif result.returncode == 0:
+            return result.stdout.strip()
+        else:
+            raise InstallError(
+                EXIT_COMMAND_FAILED,
+                f"Could not read {key} ({result.stderr.strip()}), so Git's upkeep setting is unchanged.",
+            )
 
     def _find_global_git_ignore(self, directory: str) -> Path:
         """Ask Git from a folder outside any repository, so it reads the settings of this computer and its user,
