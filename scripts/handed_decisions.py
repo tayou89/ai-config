@@ -25,6 +25,7 @@ from dataclasses import dataclass
 from enum import Enum
 from pathlib import Path
 
+from atomic_write import read_ordinary_bytes, replace_file_if_unchanged
 from integration_lock import hold_file_lock
 
 
@@ -91,6 +92,11 @@ _STATE_WORDS = {
     TableKind.FOLLOW_UP: (*_OPEN_WORDS, *_DONE_WORDS),
 }
 _OVERDUE_DAYS = 2
+_WRITE_ATTEMPTS = 3
+_NO_CHECK_CELL = "-"
+_ESCAPED_PIPE = "\\|"
+_LINE_BREAK_CHARACTERS = "\r\n"
+_NEW_LINE = "\n"
 _FUTURE_TYPING_DAYS = 31
 _SHOWN_LIMIT = 5
 _WORDS_LENGTH_LIMIT = 80
@@ -120,6 +126,26 @@ _NO_CHECK_DATE = "unset"
 _UNREADABLE_NOTICE = "Lines {lines} of {index} look like decision or follow-up rows but cannot be read: each needs a table under a 결정 or 후속 일 heading (Decisions or Follow-ups) with the columns the reports rule names, a state word that table uses with a past date, for a follow-up its owner and step, and once received a next check date written as YYYY-MM-DD wherever its table has that column, which a decision table may have at most once and a follow-up table must."
 _TABLE_MISSING_NOTICE = "{index} mentions 맡김 or handed on but has no decision table with 상태, 맡은 세션, and 사용자 말과 날짜 columns (or State, Owner session, and User's words with their date), nor a follow-up table with 상태, 맡은 세션, 할 일, and 다음 확인일 columns (or State, Owner session, Step, and Next check date)."
 _FAILURE_NOTICE = "The check for decision and follow-up rows left handed on or past their check could not finish ({error}), so this turn has no such list."
+
+
+class FollowUpWrite(str, Enum):
+    ADDED = "added"
+    ALREADY_OPEN = "already-open"
+    NO_INDEX = "no-index"
+    NO_TABLE = "no-table"
+    BUSY = "busy"
+
+
+@dataclass(frozen=True)
+class FollowUpRow:
+    """A follow-up a tool hands on: the step, which holds the marker that finds the same unfinished row again, the
+    requesting document, the approval, and the owner."""
+
+    marker: str
+    step: str
+    request: str
+    approval: str
+    owner: str
 
 
 @dataclass(frozen=True)
@@ -296,6 +322,106 @@ def list_markdown_headings(text: str) -> tuple[MarkdownHeading, ...]:
 def list_code_line_numbers(text: str) -> frozenset[int]:
     """1-based numbers of the lines inside fenced or indented code."""
     return frozenset(number + 1 for number in _list_code_lines(text.splitlines()))
+
+
+def add_follow_up_row(checkout: Path, row: FollowUpRow, today: datetime.date) -> FollowUpWrite:
+    """Hand a step on in the notes index the daily reminder reads for this checkout: one row at the end of the last
+    readable follow-up table, unless an unfinished row of any follow-up table holds the marker. People edit the index
+    by hand and the notes sync writes it, so the index is replaced only while it still holds the bytes read, read
+    afresh up to three times; a write after that last comparison is not seen."""
+    index = _find_notes_index(checkout)
+
+    if index is not None:
+        results = (_write_follow_up_row(index, row, today) for _ in range(_WRITE_ATTEMPTS))
+
+        return next((result for result in results if result != FollowUpWrite.BUSY), FollowUpWrite.BUSY)
+    else:
+        return FollowUpWrite.NO_INDEX
+
+
+def _write_follow_up_row(index: Path, row: FollowUpRow, today: datetime.date) -> FollowUpWrite:
+    data = read_ordinary_bytes(index)
+
+    if data is not None:
+        return _insert_follow_up_row(index, data, row, today)
+    else:
+        return FollowUpWrite.NO_INDEX
+
+
+def _insert_follow_up_row(index: Path, data: bytes, row: FollowUpRow, today: datetime.date) -> FollowUpWrite:
+    """BUSY when the index changed after it was read."""
+    text = data.decode(_ENCODING)
+    tables = _list_follow_up_tables(text)
+
+    if not tables:
+        return FollowUpWrite.NO_TABLE
+    elif any(_has_open_marker(table, row.marker, today) for table in tables):
+        return FollowUpWrite.ALREADY_OPEN
+    elif replace_file_if_unchanged(index, data, _insert_row(text, tables[-1], row, today).encode(_ENCODING)):
+        return FollowUpWrite.ADDED
+    else:
+        return FollowUpWrite.BUSY
+
+
+def _list_follow_up_tables(text: str) -> list[_Table]:
+    """The follow-up tables with every column the reminder reads, in the index's order."""
+    lines = text.splitlines()
+    code = _list_code_lines(lines)
+    sections = [section for section in _list_handed_sections(lines, code) if section.kind == TableKind.FOLLOW_UP]
+    tables = [table for section in sections for table in _list_tables(lines, code, section)]
+
+    return [table for table in tables if _has_required_columns(table)]
+
+
+def _has_open_marker(table: _Table, marker: str, today: datetime.date) -> bool:
+    """A row holding the marker, as it was written into a cell, counts as open unless its state reads done, so an
+    unreadable one is not doubled."""
+    state_column = _find_column(table.header, _STATE_HEADERS)
+    written = _escape_cell(marker)
+
+    return any(
+        any(written in cell for cell in cells) and not _is_done_row(cells, state_column, today)
+        for _, cells in table.rows
+    )
+
+
+def _is_done_row(cells: list[str], state_column: int, today: datetime.date) -> bool:
+    state = _parse_state(cells[state_column], today, TableKind.FOLLOW_UP) if state_column < len(cells) else None
+
+    return state is not None and state[0] in _DONE_WORDS
+
+
+def _insert_row(text: str, table: _Table, row: FollowUpRow, today: datetime.date) -> str:
+    """The row goes right after the table's last line, ending as the line before it ends."""
+    lines = text.splitlines(keepends=True)
+    last = table.rows[-1][0] if table.rows else table.header_line + 1
+    body = lines[last - 1].rstrip(_LINE_BREAK_CHARACTERS)
+    header = lines[table.header_line - 1]
+    ending = lines[last - 1][len(body) :] or header[len(header.rstrip(_LINE_BREAK_CHARACTERS)) :] or _NEW_LINE
+    cells = [_escape_cell(value) for value in _list_row_values(table, row, today)]
+    joined = f"{_PIPE} {f' {_PIPE} '.join(cells)} {_PIPE}{ending}"
+
+    return "".join([*lines[: last - 1], body, ending, joined, *lines[last:]])
+
+
+def _list_row_values(table: _Table, row: FollowUpRow, today: datetime.date) -> list[str]:
+    """Each cell under its column as the table's header orders them, in the language of its state column."""
+    handed = _HANDED_WORDS[_STATE_HEADERS.index(table.header[_find_column(table.header, _STATE_HEADERS)])]
+    values = {
+        _DATE_HEADERS: today.isoformat(),
+        _STEP_HEADERS: row.step,
+        _REQUEST_HEADERS: row.request,
+        _APPROVAL_HEADERS: row.approval,
+        _OWNER_HEADERS: row.owner,
+        _STATE_HEADERS: f"{handed} {today.isoformat()}",
+        _CHECK_HEADERS: _NO_CHECK_CELL,
+    }
+
+    return [next(value for names, value in values.items() if cell in names) for cell in table.header]
+
+
+def _escape_cell(value: str) -> str:
+    return " ".join(value.split()).replace(_PIPE, _ESCAPED_PIPE)
 
 
 def _list_code_lines(lines: list[str]) -> set[int]:

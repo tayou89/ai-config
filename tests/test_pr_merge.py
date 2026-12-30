@@ -31,6 +31,15 @@ EXIT_NO_POLICY = 3
 EXIT_COMMAND_FAILED = 4
 RUNNING_CHECK = {**PASSED_CHECK, "status": "in_progress", "conclusion": None}
 FAST_WAIT = ["--wait", "--poll-seconds", "0.05"]
+TASKS_FILE = "tasks.md"
+OLD_TASKS = "# Tasks\n\n- I20 waits for the design\n- I21 open\n"
+NEW_TASKS = "# Tasks\n\n- I20 done after the design review\n- I21 open\n"
+NOTES_INDEX = (
+    "# 목록\n\n## 후속 일\n\n"
+    "| 날짜 | 할 일 | 요청한 문서 | 승인 근거 | 맡은 세션 | 상태 | 다음 확인일 |\n"
+    "| --- | --- | --- | --- | --- | --- | --- |\n"
+    "| 2026-12-01 | 다른 일 | 계획서 | 사용자 결정 12-01 | 마스터 | 받음 2026-12-01 | 2026-12-08 |\n"
+)
 SHORT_WAIT = ["--wait-minutes", "0.05"]
 WAIT_ON_TEST_TIME = ["--wait", "--wait-minutes", "5", "--poll-seconds", "20"]
 RERUN_WAIT_ON_TEST_TIME = ["--wait", "--poll-seconds", "20"]
@@ -113,7 +122,7 @@ def make_pull_request(
 ) -> Any:
     """A pr-merge.PullRequest; the script is loaded at run time, so its type is not known statically."""
     return pr_merge.PullRequest(
-        1, "url", state, False, mergeable, merge_state, BASE, "task-a", head, tuple(checks), tuple(runs), None
+        1, "url", state, False, mergeable, merge_state, BASE, "task-a", head, tuple(checks), tuple(runs), None, ""
     )
 
 
@@ -733,6 +742,24 @@ class MergeTest(unittest.TestCase):
 
         self.assertEqual(result.returncode, EXIT_MERGED, result.stderr)
         self.assertIn("GitHub keeps task-a: its automatic deletion of merged branches is off.", result.stdout)
+        self.assertIn("No notes index names this repository, so only this line records it.", result.stdout)
+
+    def test_hands_the_off_setting_on_once_in_the_repository_notes_index(self) -> None:
+        index = self.world.home / "Documents" / "session-notes" / self.world.original.name / "INDEX.md"
+        index.parent.mkdir(parents=True)
+        index.write_text(NOTES_INDEX, encoding="utf-8")
+        first_worktree, _ = self.make_task(1, "task-a", "a.txt")
+        first = self.merge(first_worktree)
+        second_worktree, _ = self.make_task(2, "task-b", "b.txt")
+        second = self.merge(second_worktree)
+        rows = [line for line in index.read_text(encoding="utf-8").splitlines() if "owner/repo" in line]
+
+        self.assertEqual([first.returncode, second.returncode], [EXIT_MERGED, EXIT_MERGED], second.stderr)
+        self.assertIn("Handed this on as a follow-up in the repository's notes index", first.stdout)
+        self.assertIn("already holds an open follow-up", second.stdout)
+        self.assertEqual(len(rows), 1)
+        self.assertIn("꺼져 있어", rows[0])
+        self.assertIn("| 이 저장소 마스터 | 맡김 ", rows[0])
 
     def test_a_failed_branch_sweep_leaves_the_merge_done(self) -> None:
         worktree, _ = self.make_task(1, "task-a", "a.txt")
@@ -914,7 +941,40 @@ class WaitTest(unittest.TestCase):
         self.assertEqual(self.list_calls(UPDATE_BRANCH_CALL), [])
         self.assertEqual(self.list_calls(["pr", "merge"]), [])
 
-    def test_automatic_deletion_leaves_the_task_branch_at_the_merged_head_and_older_branches_swept(self) -> None:
+    def test_stops_before_waiting_on_a_head_that_turns_back_an_earlier_change_unless_its_body_says_so(self) -> None:
+        self.world.push_base_commit(TASKS_FILE, OLD_TASKS)
+        fix = self.world.push_base_commit(TASKS_FILE, NEW_TASKS)
+        self.world.git(self.world.original, "fetch", "-q", "origin")
+        worktree = self.world.add_worktree("task-a")
+        self.world.commit_file(worktree, TASKS_FILE, OLD_TASKS, "Feat: carry over deferred work")
+        self.world.open_pull_request(1, "task-a", worktree)
+        stopped = self.wait_and_merge(worktree)
+        calls_after_stop = self.world.list_gh_calls()
+        state = self.world.load_state()
+        state["pulls"]["1"]["body"] = f"Reverts {fix[:7]}: the task is open again."
+        self.world.save_state(state)
+        merged = self.wait_and_merge(worktree)
+
+        self.assertEqual(stopped.returncode, EXIT_NOT_READY)
+        self.assertIn(f"turns line 3 of {TASKS_FILE} back to the text before {fix[:12]}", stopped.stderr)
+        self.assertIn("git cherry-pick", stopped.stderr)
+        self.assertFalse([call for call in calls_after_stop if call[:2] in (["pr", "merge"], ["pr", "checks"])])
+        self.assertEqual(merged.returncode, EXIT_MERGED, merged.stderr)
+
+    def test_a_merge_without_waiting_also_stops_on_a_head_that_turns_back_an_earlier_change(self) -> None:
+        self.world.push_base_commit(TASKS_FILE, OLD_TASKS)
+        self.world.push_base_commit(TASKS_FILE, NEW_TASKS)
+        self.world.git(self.world.original, "fetch", "-q", "origin")
+        worktree = self.world.add_worktree("task-a")
+        self.world.commit_file(worktree, TASKS_FILE, OLD_TASKS, "Feat: carry over deferred work")
+        self.world.open_pull_request(1, "task-a", worktree)
+        stopped = self.world.run_script("pr-merge", [], worktree)
+
+        self.assertEqual(stopped.returncode, EXIT_NOT_READY)
+        self.assertIn("gh pr edit 1 --body-file", stopped.stderr)
+        self.assertEqual(self.list_calls(["pr", "merge"]), [])
+
+    def test_automatic_deletion_leaves_the_task_branch_where_it_was_and_cleanup_and_the_sweep_find_it(self) -> None:
         old_worktree, old_head = open_task(self.world, 2, "task-old", "old.txt")
         old_merge = ["gh", "pr", "merge", "2", "--squash", "--match-head-commit", old_head]
         merged_old = subprocess.run(old_merge, cwd=old_worktree, env=self.world.environment, check=False)
@@ -928,11 +988,15 @@ class WaitTest(unittest.TestCase):
         self.assertEqual(merged_old.returncode, 0)
         self.assertEqual(result.returncode, EXIT_MERGED, result.stderr)
         self.assertNotEqual(merged_head, head)
-        self.assertEqual(self.world.git(worktree, "rev-parse", "HEAD"), merged_head)
+        self.assertEqual(self.world.git(worktree, "rev-parse", "HEAD"), head)
         self.assertEqual(self.world.git(self.world.remote, "branch", "--list", "task-a"), "")
         self.assertIn("GitHub deleted task-a after the merge.", result.stdout)
         self.assertIn("Deleted task-old (merged)", result.stdout)
         self.assertEqual(self.world.git(self.world.original, "branch", "--list", "task-old"), "")
+        cleanup = self.world.run_script("worktree-cleanup", [str(worktree)], self.world.root)
+
+        self.assertEqual(cleanup.returncode, EXIT_MERGED, cleanup.stderr)
+        self.assertFalse(worktree.exists())
 
     def test_leaves_a_conflicting_moved_base_to_the_session(self) -> None:
         worktree, _ = self.make_task(1, "task-a", "a.txt")
@@ -1012,6 +1076,48 @@ class WaitTest(unittest.TestCase):
         self.assertEqual(len(updates), 1)
         self.assertTrue((self.world.original / "a.txt").exists())
         self.assertTrue((self.world.original / "b.txt").exists())
+
+
+class HeadBranchReportTest(unittest.TestCase):
+    """Which readings of GitHub's automatic deletion hand a follow-up on, and that a failed look at the branch does not."""
+
+    def report(self, setting: Any, branch_look: Any = False) -> tuple[list[str], str]:
+        pull_request = make_pull_request([PASSED_CHECK], "MERGED")
+        answers = [setting, branch_look]
+
+        def answer(arguments: Sequence[str]) -> str:
+            value = answers.pop(0)
+
+            if isinstance(value, Exception):
+                raise value
+            else:
+                return "refs/heads/task-a" if value is True else ("" if value is False else str(value))
+
+        output = io.StringIO()
+        with (
+            mock.patch.object(pr_merge, "run_required", side_effect=answer),
+            mock.patch.object(pr_merge, "record_kept_branches") as record,
+            contextlib.redirect_stdout(output),
+        ):
+            pr_merge.report_head_branch(Path("."), pull_request)
+        return [call.args[2] for call in record.call_args_list], output.getvalue()
+
+    def test_an_empty_reading_is_handed_on_as_hidden(self) -> None:
+        reasons, _ = self.report("")
+
+        self.assertEqual(reasons, [pr_merge.AUTO_DELETE_HIDDEN_WORDS])
+
+    def test_a_failed_reading_is_handed_on_as_unread(self) -> None:
+        reasons, output = self.report(pr_merge.CommandError("gh failed"))
+
+        self.assertEqual(reasons, [pr_merge.AUTO_DELETE_UNREAD_WORDS])
+        self.assertIn("Could not read whether GitHub keeps task-a", output)
+
+    def test_a_failed_look_at_the_branch_while_the_setting_is_on_hands_nothing_on(self) -> None:
+        reasons, output = self.report("true", pr_merge.CommandError("ls-remote failed"))
+
+        self.assertEqual(reasons, [])
+        self.assertIn("could not be read", output)
 
 
 class LockTest(unittest.TestCase):

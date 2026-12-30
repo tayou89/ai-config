@@ -701,5 +701,103 @@ class HandedNoticeTest(unittest.TestCase):
         return self._project
 
 
+class FollowUpWriteTest(unittest.TestCase):
+    """A tool hands a step on in the notes index: one row the daily reminder reads, never doubled while it is open."""
+
+    def setUp(self) -> None:
+        folder = tempfile.TemporaryDirectory()
+        self.addCleanup(folder.cleanup)
+        self.index = Path(folder.name) / "INDEX.md"
+        patcher = mock.patch.object(handed_decisions, "_find_notes_index", return_value=self.index)
+        patcher.start()
+        self.addCleanup(patcher.stop)
+
+    def add(self, step: str = "자동 삭제 확인: owner/repo 꺼짐") -> Any:
+        row = handed_decisions.FollowUpRow(
+            marker="자동 삭제 확인: owner/repo",
+            step=step,
+            request="pr-merge.py",
+            approval="마스터 결정 2026-12-30",
+            owner="ai-config master",
+        )
+
+        return handed_decisions.add_follow_up_row(Path("checkout"), row, TODAY)
+
+    def test_adds_one_row_after_the_last_row_that_the_reminder_reads_two_days_later(self) -> None:
+        self.index.write_text(make_follow_up_index(make_follow_up_row("받음 11-30")), encoding=ENCODING)
+        written = self.add()
+        lines = self.index.read_text(encoding=ENCODING).splitlines()
+        later = read(self.index.read_text(encoding=ENCODING), TODAY + datetime.timedelta(days=2))
+
+        self.assertEqual(written, handed_decisions.FollowUpWrite.ADDED)
+        self.assertEqual(
+            lines[7],
+            "| 2026-12-02 | 자동 삭제 확인: owner/repo 꺼짐 | pr-merge.py | 마스터 결정 2026-12-30 | ai-config master "
+            "| 맡김 2026-12-02 | - |",
+        )
+        self.assertEqual(lines[8:], ["", "## 다음"])
+        self.assertEqual([row.words for row in later.due_rows], ["자동 삭제 확인: owner/repo 꺼짐"])
+        self.assertEqual(later.unreadable_lines, ())
+
+    def test_an_open_row_with_the_marker_is_not_added_again_but_a_done_one_is(self) -> None:
+        self.index.write_text(make_follow_up_index(), encoding=ENCODING)
+        first = self.add()
+        second = self.add("자동 삭제 확인: owner/repo 읽지 못함")
+        done = self.index.read_text(encoding=ENCODING).replace("맡김 2026-12-02", "끝남 2026-12-02")
+        self.index.write_text(done, encoding=ENCODING)
+        third = self.add()
+
+        self.assertEqual(
+            [first, second, third],
+            [
+                handed_decisions.FollowUpWrite.ADDED,
+                handed_decisions.FollowUpWrite.ALREADY_OPEN,
+                handed_decisions.FollowUpWrite.ADDED,
+            ],
+        )
+        self.assertEqual(self.index.read_text(encoding=ENCODING).count("owner/repo"), 2)
+
+    def test_an_english_table_gets_its_own_column_order_and_state_word(self) -> None:
+        english = make_follow_up_index(make_follow_up_row("received 2026-11-30", check="2026-12-08"))
+        english = english.replace("## 후속 일", "## Follow-ups")
+
+        for korean, name in FOLLOW_UP_ENGLISH_COLUMNS:
+            english = english.replace(korean, name)
+        english = english.replace("| Date | Step |", "| Step | Date |")
+        self.index.write_text(english, encoding=ENCODING)
+        self.add()
+        added = self.index.read_text(encoding=ENCODING).splitlines()[7]
+
+        self.assertTrue(added.startswith("| 자동 삭제 확인: owner/repo 꺼짐 | 2026-12-02 |"), added)
+        self.assertIn("| handed on 2026-12-02 |", added)
+
+    def test_line_endings_are_kept_and_pipes_in_a_cell_are_escaped(self) -> None:
+        text = make_follow_up_index(make_follow_up_row("받음 11-30")).replace("\n", "\r\n")
+        self.index.write_bytes(text.encode(ENCODING))
+        self.add("자동 삭제 확인: owner/repo a | b\nc")
+        lines = self.index.read_bytes().decode(ENCODING).split("\r\n")
+
+        self.assertIn("| 자동 삭제 확인: owner/repo a \\| b c |", lines[7])
+        self.assertNotIn("\n", "".join(lines))
+
+    def test_without_an_index_or_a_follow_up_table_nothing_is_written(self) -> None:
+        with mock.patch.object(handed_decisions, "_find_notes_index", return_value=None):
+            missing = self.add()
+        self.index.write_text(make_index(make_row("맡김 11-30")), encoding=ENCODING)
+        no_table = self.add()
+
+        self.assertEqual(missing, handed_decisions.FollowUpWrite.NO_INDEX)
+        self.assertEqual(no_table, handed_decisions.FollowUpWrite.NO_TABLE)
+        self.assertNotIn("owner/repo", self.index.read_text(encoding=ENCODING))
+
+    def test_an_index_that_keeps_changing_is_left_after_three_reads(self) -> None:
+        self.index.write_text(make_follow_up_index(), encoding=ENCODING)
+
+        with mock.patch.object(handed_decisions, "replace_file_if_unchanged", return_value=False) as replace:
+            written = self.add()
+        self.assertEqual(written, handed_decisions.FollowUpWrite.BUSY)
+        self.assertEqual(replace.call_count, 3)
+
+
 if __name__ == "__main__":
     unittest.main()
