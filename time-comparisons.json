@@ -482,12 +482,6 @@
       "reason": "Falls back to a recorded time where record_order.py numbers cannot decide, the design the record-order fix (batch task 감12, #259 and #265) chose; the follow-up row of 2026-12-30 on comparisons outside the clock-age row confirms it is kept or fixes it."
     },
     {
-      "file": "scripts/shell_command.py",
-      "function": "_read_snapshots",
-      "count": 1,
-      "reason": "Picks the newest shell snapshot by modification time; the follow-up row on choosing shell definitions (batch task 감17) fixes it, after which this entry goes."
-    },
-    {
       "file": "scripts/skill-gate-hook.py",
       "function": "_remove_expired_records",
       "count": 1,
