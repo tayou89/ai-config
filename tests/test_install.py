@@ -1272,6 +1272,41 @@ class CheckoutDifferencesTest(unittest.TestCase):
         return run
 
 
+class FetchIfStaleTest(unittest.TestCase):
+    """The last fetch counts as recent only within the hour either way, so a clock that stepped back does not hold off
+    the next fetch for as long as the step."""
+
+    def setUp(self) -> None:
+        directory = tempfile.TemporaryDirectory()
+
+        self.addCleanup(directory.cleanup)
+        self._git_directory = Path(directory.name)
+        self._fetch_head = self._git_directory / install.FETCH_HEAD_FILE
+        self._fetch_head.write_text("", encoding="utf-8")
+        self._fetched_at = self._fetch_head.stat().st_mtime
+        self._commands: list[list[str]] = []
+
+    def test_fetches_when_the_last_fetch_is_over_an_hour_old(self) -> None:
+        self.assertTrue(self._fetches(now=self._fetched_at + install.FETCH_INTERVAL_SECONDS + 1))
+
+    def test_skips_a_fetch_made_within_the_hour(self) -> None:
+        self.assertFalse(self._fetches(now=self._fetched_at + 60))
+
+    def test_fetches_when_the_last_fetch_is_over_an_hour_ahead_of_the_clock(self) -> None:
+        self.assertTrue(self._fetches(now=self._fetched_at - install.FETCH_INTERVAL_SECONDS - 1))
+
+    def test_skips_a_fetch_a_little_ahead_of_the_clock(self) -> None:
+        self.assertFalse(self._fetches(now=self._fetched_at - 1))
+
+    def _fetches(self, now: float) -> bool:
+        install.fetch_if_stale(self._run, "/repo", now)
+        return any("fetch" in command for command in self._commands)
+
+    def _run(self, arguments: Sequence[str], timeout: float | None = None) -> subprocess.CompletedProcess[str]:
+        self._commands.append(list(arguments))
+        return subprocess.CompletedProcess(list(arguments), 0, stdout=f"{self._git_directory}\n", stderr="")
+
+
 class CheckJsonTest(unittest.TestCase):
     """--check=json is what programs judge by, such as the laptop's settings-install job (2026-12-02 rollback)."""
 

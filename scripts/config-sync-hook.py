@@ -339,7 +339,9 @@ def _read_notice_record(record: Path) -> dict[str, Any]:
 def _is_new_report(record: Path, digest: str, now: float) -> bool:
     previous = _read_notice_record(record)
     shown_at = previous.get(_SHOWN_AT_KEY)
-    is_recent = isinstance(shown_at, (int, float)) and now - shown_at <= _NOTICE_REPEAT_SECONDS
+    # Recent only within a day either way: a notice shown before the clock stepped back would otherwise stay muted
+    # for as long as the step.
+    is_recent = isinstance(shown_at, (int, float)) and abs(now - shown_at) <= _NOTICE_REPEAT_SECONDS
 
     return previous.get(_DIGEST_KEY) != digest or not is_recent
 

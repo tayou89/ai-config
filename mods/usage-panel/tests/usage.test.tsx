@@ -1,5 +1,5 @@
 import { expect, mock, test } from 'claude-code/testing'
-import type { On, SessionMeasureInput, TurnCompleteInput } from 'claude-code'
+import type { On, SessionMeasureInput, StateSetResult, StateWrite, TurnCompleteInput } from 'claude-code'
 import type { Engine, MockClock } from 'claude-code/testing'
 import type {
   CacheOutput,
@@ -18,6 +18,12 @@ type SessionRow = ListedSession & { isArchived: boolean }
 type TimerKind = 'helpers' | 'places' | 'codex' | 'claude' | 'sessions'
 // A drawn surface, as far as finding a Text by its text goes.
 type TextFinder = { find: (query: { type: 'Text'; text: RegExp }) => Promise<{ text?: string } | undefined> }
+// The band's own values a test keeps as an earlier run left them.
+type KeptReference = typeof GEMINI_STATE | typeof HISTORY_STATE | typeof CODEX_STATE
+interface KeptCell {
+  value: StateWrite['value']
+  version: number
+}
 interface CountedCall {
   kind: TimerKind
   at: number
@@ -93,6 +99,10 @@ const CLAUDE_SHARED = '/Users/t/Library/Caches/usage-panel/claude-limits.json'
 const SHARED = '/Users/t/Library/Caches/usage-panel/'
 const SESSION_STATES_FILE = '/session-states.json'
 const GEMINI_FILE = '/gemini.json'
+const GEMINI_STATE = { plugin: 'usage-panel', key: 'gemini' } as const
+const HISTORY_STATE = { plugin: 'usage-panel', key: 'history' } as const
+const CODEX_STATE = { plugin: 'usage-panel', key: 'codex' } as const
+const EMPTY_CODEX = { limits: [], working: [], running: 0 }
 // What `agy usage` reads as used shares, and how often the band asked for it.
 const GEMINI_USAGE = {
   limits: [
@@ -258,6 +268,26 @@ const sharedOutput = (mode: string | undefined, codexOutput: object, now: number
   } else {
     started.recounts += 1
     return { ...HISTORY, generatedAt: new Date(now).toISOString() }
+  }
+}
+
+// A value this session kept from before the clock stepped back, held here in
+// place of the session's state until the band writes it again.
+function keepState(on: On, reference: KeptReference, kept: object): void {
+  const cell = { value: kept, version: 1 }
+
+  on('state.get', reference, () => ({ value: { value: cell.value, version: cell.version } }))
+  on('state.set', reference, (_, e: StateWrite) => ({ value: writeKept(cell, e.value, e.ifVersion) }))
+}
+
+// A write lands only at the version it read, as the session's state takes it.
+function writeKept(cell: KeptCell, value: StateWrite['value'], ifVersion: number | undefined): StateSetResult {
+  if (ifVersion === undefined || ifVersion === cell.version) {
+    cell.value = value
+    cell.version += 1
+    return { isSet: true, version: cell.version }
+  } else {
+    return { isSet: false, version: cell.version }
   }
 }
 
@@ -3083,6 +3113,51 @@ test('a session takes the Gemini reading another made and reads anew once it is 
   expect(await textOf(known, /^5h 3%$/)).toBe('5h 3%')
   expect((await known.find({ key: 'gemini-setting' }))?.text).toBe('gemini-4-carbon high')
   await known.unmount()
+})
+
+test('a Gemini reading kept from before the clock stepped back an hour is read again at once', async ($, on) => {
+  const clock = engine(on)
+
+  keepState(on, GEMINI_STATE, { shape: 'gemini-1', value: { limits: [], readAt: clock.now() + HOUR } })
+  await $.session.start({ cwd: '/', surface: 'desktop', isInteractive: true })
+  await clock.advance(1)
+  expect(geminiReader.reads).toBe(1)
+  // The new reading replaced the one ahead, so the next minute waits.
+  await clock.advance(61_000)
+  expect(geminiReader.reads).toBe(1)
+})
+
+test('a Gemini reading nine minutes ahead of this clock is read again ten minutes past its time', async ($, on) => {
+  const clock = engine(on)
+
+  keepState(on, GEMINI_STATE, { shape: 'gemini-1', value: { limits: [], readAt: clock.now() + 9 * 60_000 } })
+  await $.session.start({ cwd: '/', surface: 'desktop', isInteractive: true })
+  await clock.advance(1)
+  await clock.advance(18 * 60_000)
+  expect(geminiReader.reads).toBe(0)
+  await clock.advance(2 * 60_000)
+  expect(geminiReader.reads).toBe(1)
+})
+
+test('a 7-day count kept from before the clock stepped back an hour is counted again at once', async ($, on) => {
+  const clock = engine(on)
+  const ahead = new Date(clock.now() + HOUR).toISOString()
+
+  keepState(on, HISTORY_STATE, { shape: 'history-1', value: { ...HISTORY, generatedAt: ahead } })
+  await $.session.start({ cwd: '/', surface: 'desktop', isInteractive: true })
+  await clock.advance(1)
+  expect(started.recounts).toBe(1)
+})
+
+test('a Codex server reading kept from before the clock stepped back an hour is asked again at once', async ($, on) => {
+  codexReads.length = 0
+  const clock = engine(on)
+  const kept = { shape: 'codex-3', value: { ...EMPTY_CODEX, serverAt: clock.now() + HOUR } }
+
+  keepState(on, CODEX_STATE, kept)
+  await $.session.start({ cwd: '/', surface: 'desktop', isInteractive: true })
+  await clock.advance(1)
+  expect(codexReads).toContain('server')
 })
 
 test('a hidden Codex line raises no Codex toast, and a full Gemini window raises its own', async ($, on) => {
