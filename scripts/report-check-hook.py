@@ -8,7 +8,9 @@ report in a project notes folder or in a session folder of the app's notes
 folder (not an index), it
 runs the checks in `report_check.py` and, if any finds a problem, adds a
 `[REPORT CHECK]` notice with what it measured, so the session fixes the
-report before handing it over (user decision, 2026-11-16). A written Claude
+report before handing it over (user decision, 2026-11-16); a document the
+knowledge vault reads for lessons also gets a missing or empty lessons section
+named (user decision, 2026-11-23). A written Claude
 memory index (`~/.claude/projects/<project>/memory/MEMORY.md`) over its budget
 gets the same notice, since the whole index rides along in every session of its
 project and nothing else measures it. It never blocks, and any failure leaves
@@ -17,6 +19,7 @@ the write as it was.
 
 from __future__ import annotations
 
+import os
 import sys
 from pathlib import Path
 from typing import Any
@@ -24,7 +27,7 @@ from typing import Any
 from report_check import (
     INDEX_FILE_NAME,
     check_memory_index,
-    check_report,
+    check_report_file,
     format_findings,
     is_memory_index,
     is_notes_report,
@@ -86,9 +89,11 @@ def _list_written_files(hook_input: dict[str, Any]) -> list[str]:
 
 
 def _make_report_notices(file_path: str) -> list[str]:
-    path = Path(file_path).expanduser()
-    is_report = is_notes_report(file_path) and path.name != INDEX_FILE_NAME and path.is_file()
-    findings = check_report(path.read_text(encoding=_ENCODING)) if is_report else []
+    """The path is made absolute and normal first, so a `..` in a patch path placed in its call's folder neither
+    hides a notes report nor passes another file for one."""
+    path = Path(os.path.abspath(os.path.expanduser(file_path)))
+    is_report = is_notes_report(str(path)) and path.name != INDEX_FILE_NAME and path.is_file()
+    findings = check_report_file(str(path), path.read_text(encoding=_ENCODING)) if is_report else []
 
     return [_NOTICE.format(findings=format_findings(path.name, findings))] if findings else []
 
