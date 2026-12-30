@@ -20,6 +20,7 @@ import subprocess
 import sys
 import time
 import unittest
+import uuid
 from collections.abc import Iterator
 from pathlib import Path
 from typing import Any
@@ -74,9 +75,11 @@ PENDING_GUESSED_NOTE = "was asked to run where it may write in this folder"
 GUESSED_WRITE_NOTE = "named this folder and may have written in it"
 LEFT_FILE = "left.txt"
 IDLE_STATE = "idle"
-RESUMED_SESSION = "3f2b9c1e-0d4a-4b7e-9f10-2a3b4c5d6e7f"
+# Conversations this process names on its own, since a program started to resume one shares the process table with
+# every test process here, as the sessions in owner_world are named.
+RESUMED_SESSION = str(uuid.uuid4())
 # A desktop-app session whose conversation id has Claude Code's shape, as the tab reopening tool takes it.
-REOPENED = Session("local_reopen0006", "6a7b8c9d-1e2f-4a3b-8c4d-5e6f7a8b9c0d", "다시 여는 세션")
+REOPENED = Session("local_reopen0006", str(uuid.uuid4()), "다시 여는 세션")
 OTHER_CALL = "call-other"
 SETTLED_GAPS_FILE_NAME = "claude-owner-gaps-settled.jsonl"
 POST_TOOL_USE_FAILURE = "PostToolUseFailure"

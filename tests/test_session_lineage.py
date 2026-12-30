@@ -12,6 +12,7 @@ import subprocess
 import sys
 import tempfile
 import unittest
+import uuid
 from pathlib import Path
 from typing import Any
 from unittest.mock import patch
@@ -43,6 +44,9 @@ APPROVED_CALL_ID = "toolu_approved"
 PLAIN_CALL_ID = "toolu_plain"
 INNER_CALL_ID = "repl_inner_1"
 SESSION_ID = "6b1d0c2e-1f3a-4c5d-8e9f-0a1b2c3d4e5f"
+# The conversation programs here are started to name, this process's own, since every test process on this computer
+# shares the process table they are found in (as the sessions in owner_world are named).
+HELD_SESSION_ID = str(uuid.uuid4())
 PROCESS_ID = 4242
 NO_PROCESS_IDS = [0, -1, True, 2**31, 2**70]
 SIGNAL_ANSWERS: list[tuple[OSError | None, bool]] = [
@@ -923,9 +927,13 @@ class SessionProcessesTest(unittest.TestCase):
 
     def test_a_running_program_that_names_the_conversation_is_found(self) -> None:
         """Also as `-r<id>` in one word and in upper case, as Claude Code reads them (review, 2026-12-08)."""
-        holders = [self.start("--resume", SESSION_ID), self.start(f"-r{SESSION_ID}"), self.start(SESSION_ID.upper())]
-        longer = self.start(f"{SESSION_ID}-x")
-        found = session_lineage.list_session_processes(SESSION_ID)
+        holders = [
+            self.start("--resume", HELD_SESSION_ID),
+            self.start(f"-r{HELD_SESSION_ID}"),
+            self.start(HELD_SESSION_ID.upper()),
+        ]
+        longer = self.start(f"{HELD_SESSION_ID}-x")
+        found = session_lineage.list_session_processes(HELD_SESSION_ID)
 
         self.assertEqual([holder.pid in found for holder in holders], [True, True, True])
         self.assertNotIn(longer.pid, found)

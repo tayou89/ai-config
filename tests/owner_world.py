@@ -16,6 +16,7 @@ import os
 import signal
 import subprocess
 import sys
+import uuid
 from collections.abc import Callable, Iterator
 from dataclasses import dataclass
 from pathlib import Path
@@ -253,13 +254,19 @@ class Session:
     title: str
 
 
-OWNER = Session("local_owner0001", "cli-owner-0001", "주인 세션")
-OTHER = Session("local_other0002", "cli-other-0002", "다른 세션")
-THIRD = Session("local_third0003", "cli-third-0003", "세 번째 세션")
-FOURTH = Session("local_fourth004", "cli-fourth-004", "네 번째 세션")
-TERMINAL = Session(None, "cli-terminal-0005", "")
-# A terminal session whose id has the shape of Claude Code's, which a handover may name by its first characters.
-WHOLE_ID_SESSION = Session(None, "5e1c0a9b-2d4f-4b6a-8c3e-7f9a1b2c3d4e", "")
+# The guards read the process table every test process on this computer shares, for a program that resumes a
+# conversation, and the check runs parts of one test file at once (#257), so each test process names its sessions
+# apart: a program one part started to resume OTHER made another part's top session ask before closing a tab
+# (GitHub check, 2026-12-30).
+_RUN_MARK = uuid.uuid4().hex[:8]
+OWNER = Session("local_owner0001", f"cli-owner-0001-{_RUN_MARK}", "주인 세션")
+OTHER = Session("local_other0002", f"cli-other-0002-{_RUN_MARK}", "다른 세션")
+THIRD = Session("local_third0003", f"cli-third-0003-{_RUN_MARK}", "세 번째 세션")
+FOURTH = Session("local_fourth004", f"cli-fourth-004-{_RUN_MARK}", "네 번째 세션")
+TERMINAL = Session(None, f"cli-terminal-0005-{_RUN_MARK}", "")
+# A terminal session whose id has the shape of Claude Code's, which a handover may name by its first characters; the
+# rest of the id is this process's own, as the sessions above are.
+WHOLE_ID_SESSION = Session(None, f"5e1c0a9b{str(uuid.uuid4())[8:]}", "")
 TRANSCRIPT_FOLDER = Path("projects") / "world"
 CALL_TRANSCRIPTS_FOLDER = "call-transcripts"
 BACKGROUND_START = {"stdout": "", "stderr": "", "interrupted": False, "backgroundTaskId": "b1"}
