@@ -313,6 +313,7 @@ RUNTIME_SCRIPTS = (
     "session-writes-hook.py",
     "skill-gate-hook.py",
     "start-session-hook.py",
+    "reverted_lines.py",
     "pr-merge.py",
     "branch_sweep.py",
     "local-integrate.py",
