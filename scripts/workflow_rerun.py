@@ -8,19 +8,29 @@ decided that a re-run is asked only where it could deploy (user decisions,
 a runner, and the command guards stop asking about `gh run rerun`, both only when
 this module allows it.
 
-It allows a re-run only when every workflow file of the repository, read at the
-default branch's tip, has a simple shape it can read whole, the run's own
-workflow file at the run's head commit is the same text, and, for a pull
-request's run, which GitHub runs from a merge with the base, that file has not
-changed on the default branch since the head branched off, so the merge held the
-same text. Scanning for risky words
+It allows a re-run only when the run's own workflow file, read at the default
+branch's tip, has a simple shape it can read whole, the run's own workflow file
+at the run's head commit is the same text, and, for a pull request's run, which
+GitHub runs from a merge with the base, that file has not changed on the default
+branch since the head branched off, so the merge held the same text. Every other
+workflow file there must start only on the triggers listed below, none of which
+a re-run causes, so what such a file does once started, a deploy included, is
+not judged: a re-run repeats only its own run, and another workflow joins it only
+through a start such as workflow_run, check_run, or check_suite (personal-website,
+2026-12-31: its Pages deploy file made every check re-run there ask, though the
+user's decision of 2026-12-22 lets non-deploying check re-runs pass). Such a file
+is read with the same line checks, except that it may hold an empty flow mapping
+(`permissions: {}`), which holds nothing, and its words, permissions, and jobs
+are not read. Scanning for risky words
 and allowing what it does not find would let `secrets['X']`, a flow-style mapping,
 or an anchor slip through (outside review, 2026-12-01), so it lists what it accepts
 and refuses everything else:
 
 - block-style YAML only: no flow mappings, no flow sequences holding anything but
-  plain words, no anchors, aliases, merge keys, quoted keys, document markers,
-  duplicate keys, tabs, or tags, no double-quoted value with a backslash (which it
+  plain words, no anchors, aliases (any value starting with & or *), merge keys,
+  quoted keys, document markers, duplicate keys, tabs, control or line-separator
+  characters, tags, lists at the top level, or list items holding a key it does
+  not read, no double-quoted value with a backslash (which it
   reads as an escape) or not closed on its own line, no single-quoted value left
   open, and multi-line values only under `run`;
 - triggers only pull_request, push, workflow_dispatch, merge_group, and schedule; a timed
@@ -61,7 +71,7 @@ import re
 import shutil
 import subprocess
 import time
-from collections.abc import Mapping, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -118,6 +128,15 @@ HOSTED_RUNNERS = frozenset(
 )
 FORBIDDEN_WORDS = re.compile(r"secrets|vars|inputs|credentials|environment", re.IGNORECASE)
 KEPT_CREDENTIALS_LINE = re.compile(r"^ +persist-credentials: false *$")
+LIST_ITEM_KEY = re.compile(r":(?:\s|$)")
+ANCHOR_MARKS = ("&", "*")
+# Characters Python's splitlines() breaks a line at while YAML does not, or that YAML readers treat differently, so a
+# comment holding one could end the block under a key early.
+UNREAD_CHARACTERS = re.compile("[\x00-\x08\x0b\x0c\x0e-\x1f\x7f\x85\u2028\u2029\ufeff]")
+EMPTY_FLOW_MAPPING = "{}"
+TOP_LEVEL_LIST_PROBLEM = "a list at the top level, which may be a list of triggers it does not read"
+UNREAD_LIST_KEY_PROBLEM = "a list item with a key it does not read, whose value it would not check"
+UNREAD_CHARACTER_PROBLEM = "a control or line-separator character, which YAML may read another way than this check"
 WITH_KEY_LINES = frozenset({"with:", "- with:"})
 CLOSED_DOUBLE_QUOTED = re.compile(r'^"[^"\\]*"$')
 CLOSED_SINGLE_QUOTED = re.compile(r"^'(?:[^']|'')*'$")
@@ -690,12 +709,34 @@ def _judge_run(run_id: str, github: _GitHub) -> RerunJudgment:
 def find_shape_problems(text: str) -> list[str]:
     """What keeps a workflow file outside the simple shape this module can read whole; empty when it fits."""
     lines = _list_structure_lines(_list_lines(text))
-    problems = [*_list_word_problems(text), *_list_syntax_problems(lines), *_list_duplicate_keys(lines)]
+    problems = [
+        *_list_character_problems(text),
+        *_list_word_problems(text),
+        *_list_syntax_problems(lines, _describe_syntax_problem),
+        *_list_duplicate_keys(lines),
+    ]
 
     if problems:
         return problems
     else:
         return [*_list_trigger_problems(lines), *_list_permission_problems(lines), *_list_job_problems(lines)]
+
+
+def find_start_problems(text: str) -> list[str]:
+    """What keeps another workflow file from showing that it starts only on triggers a re-run cannot cause; empty when
+    it shows that. Its triggers are read only where every line has the shape the line checks read whole, so a start
+    hidden in a flow mapping, an anchor, a tag, or a key written twice is refused rather than missed."""
+    lines = _list_structure_lines(_list_lines(text))
+    problems = [
+        *_list_character_problems(text),
+        *_list_syntax_problems(lines, _describe_start_syntax_problem),
+        *_list_duplicate_keys(lines),
+    ]
+
+    if problems:
+        return problems
+    else:
+        return _list_trigger_problems(lines)
 
 
 def _list_rerun_problems(run_id: str, github: _GitHub) -> list[str]:
@@ -708,13 +749,15 @@ def _list_rerun_problems(run_id: str, github: _GitHub) -> list[str]:
     tip = _read_text_field(branch_ref.get("object"), SHA_FIELD)
     files = _read_workflow_files(tip, github)
     shape_problems = [
-        f"{path}: {problem}" for path, text in sorted(files.items()) for problem in find_shape_problems(text)
+        f"{path}: {problem}"
+        for path, text in sorted(files.items())
+        for problem in (find_shape_problems(text) if path == workflow_path else find_start_problems(text))
     ]
 
-    if shape_problems:
+    if workflow_path not in files:
+        return [f"{workflow_path} is not one of the workflows on {branch}", *shape_problems]
+    elif shape_problems:
         return shape_problems
-    elif workflow_path not in files:
-        return [f"{workflow_path} is not one of the workflows on {branch}"]
     elif _read_file(workflow_path, head, github) != files[workflow_path]:
         return [f"{workflow_path} at the run's commit differs from {branch}, so the file that ran is not known"]
     else:
@@ -913,6 +956,10 @@ def _drop_comment(text: str) -> str:
         return text
 
 
+def _list_character_problems(text: str) -> list[str]:
+    return [UNREAD_CHARACTER_PROBLEM] if UNREAD_CHARACTERS.search(text) else []
+
+
 def _list_word_problems(text: str) -> list[str]:
     raw_lines = text.splitlines()
     searched = [line for index, line in enumerate(raw_lines) if not _keeps_credentials_out(raw_lines, index)]
@@ -941,16 +988,32 @@ def _read_parent_text(raw_lines: list[str], index: int) -> str:
     return parents[0] if parents else ""
 
 
-def _list_syntax_problems(lines: list[_Line]) -> list[str]:
-    problems = [(line.number, _describe_syntax_problem(line)) for line in lines]
+def _list_syntax_problems(lines: list[_Line], describe: Callable[[_Line], str]) -> list[str]:
+    problems = [(line.number, describe(line)) for line in lines]
 
     return [f"line {number}: {problem}" for number, problem in problems if problem]
 
 
+def _read_line_value(line: _Line) -> str:
+    """The value after a line's key, or a list item's text after its dashes."""
+    match = KEY_LINE.match(line.text)
+
+    return (match.group(3) or "") if match else LIST_ITEM_MARKS.sub("", line.text).strip()
+
+
 def _describe_syntax_problem(line: _Line) -> str:
+    return _describe_line_problem(line, False)
+
+
+def _describe_start_syntax_problem(line: _Line) -> str:
+    """The line checks with an empty flow mapping allowed, since it holds nothing that could start the file."""
+    return _describe_line_problem(line, True)
+
+
+def _describe_line_problem(line: _Line, allows_empty_mapping: bool) -> str:
     text = line.text
     match = KEY_LINE.match(text)
-    value = (match.group(3) or "") if match else LIST_ITEM_MARKS.sub("", text).strip()
+    value = _read_line_value(line)
 
     if TAB in line.raw:
         return "a tab"
@@ -964,16 +1027,28 @@ def _describe_syntax_problem(line: _Line) -> str:
         return "a document marker"
     elif QUOTED_KEY.match(text) or text.startswith(MERGE_KEY):
         return "a quoted or merge key"
-    elif ALIAS_OR_ANCHOR.search(text):
+    elif ALIAS_OR_ANCHOR.search(text) or value.startswith(ANCHOR_MARKS):
         return "an anchor or alias"
-    elif value.startswith("{"):
+    elif value.startswith("{") and not (allows_empty_mapping and value == EMPTY_FLOW_MAPPING):
         return "a flow mapping"
     elif value.startswith("[") and not PLAIN_FLOW_SEQUENCE.match(value):
         return "a flow sequence with more than plain words"
     elif BLOCK_SCALAR.match(value) and not (match and match.group(2) == RUN_KEY and match.group(1).count("-") <= 1):
         return "a multi-line value outside run"
-    elif match is None and not text.startswith(LIST_ITEM):
+    elif line.indent == 0 and text.startswith(LIST_ITEM):
+        return TOP_LEVEL_LIST_PROBLEM
+    elif match is None:
+        return _describe_unkeyed_problem(text, value)
+    else:
+        return ""
+
+
+def _describe_unkeyed_problem(text: str, value: str) -> str:
+    """A line KEY_LINE does not read: only a list item whose text holds no key is read whole."""
+    if not text.startswith(LIST_ITEM):
         return "a line that is not a key or a list item"
+    elif not value.startswith((DOUBLE_QUOTE, SINGLE_QUOTE)) and LIST_ITEM_KEY.search(value):
+        return UNREAD_LIST_KEY_PROBLEM
     else:
         return ""
 
@@ -1010,8 +1085,12 @@ def _list_trigger_problems(lines: list[_Line]) -> list[str]:
 
     if value is None:
         return ["it has no top-level on"]
+    elif value and children:
+        return ["it has both a value and lines under on, which YAML reads as one value"]
     elif value:
         triggers = [word.strip() for word in value.strip("[]").split(",")]
+    elif not children:
+        return ["it lists no trigger it reads under on"]
     else:
         triggers = [_read_trigger(line) for line in children if line.indent == min(child.indent for child in children)]
     return [f"it starts on {trigger}" for trigger in triggers if trigger not in ALLOWED_TRIGGERS]
