@@ -17,7 +17,7 @@ from typing import NamedTuple
 from secret_text import MASK_MARK_PATTERN, MASK_PREFIX, list_record_spans
 
 MASKED_ANSWER = "[masked: answer to a question about a secret]"
-_MASK = "[masked]"
+MASK = "[masked]"
 # Marks an earlier masking left are written as stand-ins while the label rules run: each ASCII character of the mark
 # becomes the character this far into the last private-use plane, which no rule reads as a space or a value's end,
 # so a mark stays one word of the same length (reviews of the plan, 2026-12-23).
@@ -35,10 +35,10 @@ _PRIVATE_PLANES_PATTERN = re.compile("[\U000f0000-\U0010ffff]")
 _FIRST_PRIVATE_BLOCK = 0xF0000 // _ASCII_END
 _PRIVATE_BLOCK_END = 0x110000 // _ASCII_END
 _MARK_PATTERN = re.compile(
-    f"{re.escape(MASKED_ANSWER)}|{re.escape(_MASK)}|{MASK_MARK_PATTERN.pattern}|{re.escape(_HANDED_MARK)}"
+    f"{re.escape(MASKED_ANSWER)}|{re.escape(MASK)}|{MASK_MARK_PATTERN.pattern}|{re.escape(_HANDED_MARK)}"
 )
 _WHOLE_MARKS = frozenset({MASKED_ANSWER.translate(_STAND_IN_TABLE)})
-_SHORT_MARKS = frozenset({_MASK.translate(_STAND_IN_TABLE), _HANDED_MARK.translate(_STAND_IN_TABLE), _HANDED_MARK})
+_SHORT_MARKS = frozenset({MASK.translate(_STAND_IN_TABLE), _HANDED_MARK.translate(_STAND_IN_TABLE), _HANDED_MARK})
 _MARK_OPENING = MASK_PREFIX[0].translate(_STAND_IN_TABLE)
 _MARK_CLOSING = ">".translate(_STAND_IN_TABLE)
 _SECRET_WORDS = (
@@ -390,12 +390,40 @@ def mask_prose(text: str) -> str:
     protected = _protect_marks(text)
 
     if protected is None:
-        return _MASK
+        return MASK
     else:
         spans = _list_first_spans(text)
-        masked = _mask_with_spans(protected.text, spans, len(text)) if spans else _mask_steps(protected.text)
 
-        return _restore_marks(masked, protected)
+        if spans:
+            return _write_marks(text, _trace_masked_spans(protected.text, spans, len(text)))
+        else:
+            return _restore_marks(_mask_steps(protected.text), protected)
+
+
+def list_masked_spans(text: str) -> list[tuple[int, int]]:
+    """The parts of text that mask_prose writes as marks, as non-empty (start, end) places in order, one for each mark
+    it adds, so _write_marks(text, list_masked_spans(text)) == mask_prose(text). They never overlap but may touch,
+    where two marks stand side by side. The second brain reads them to put back the quotes and line breaks a mark
+    took with a secret, where it had to guess (plan-knowhow-stage3b-redo, 2026-12-31)."""
+    protected = _protect_marks(text)
+
+    if protected is None:
+        return [(0, len(text))]
+    else:
+        return _trace_masked_spans(protected.text, _list_first_spans(text), len(text))
+
+
+def _write_marks(text: str, spans: list[tuple[int, int]]) -> str:
+    """The text with each span, given in order and apart, written as one mark."""
+    parts: list[str] = []
+    last = 0
+
+    for start, end in spans:
+        parts.append(text[last:start])
+        parts.append(MASK)
+        last = end
+    parts.append(text[last:])
+    return "".join(parts)
 
 
 def asks_for_secret(question: str) -> bool:
@@ -456,11 +484,14 @@ class _ProtectedText(NamedTuple):
 
 
 class _Traced(NamedTuple):
-    """A text the steps changed, with the place in the original text of each character, or _INSERTED for a mark a
-    step wrote."""
+    """A text the steps changed, with the place in the original text of each character it kept, or for each
+    character of a mark a step wrote, _INSERTED less the first place the mark hid. Every character thus stands for
+    a run of the original text that starts at its place and ends where the next one's starts (length, the original
+    text's, for the last), and the runs follow each other with no gap."""
 
     text: str
     origins: list[int]
+    length: int
 
 
 def _mask_steps(text: str) -> str:
@@ -469,43 +500,55 @@ def _mask_steps(text: str) -> str:
     return text
 
 
-def _mask_with_spans(text: str, spans: list[tuple[int, int]], length: int) -> str:
+def _trace_masked_spans(text: str, spans: list[tuple[int, int]], length: int) -> list[tuple[int, int]]:
     """Runs the steps keeping each character's original place, then masks every character they left whose place is
     in a first span, joined with the marks next to it, so the output hides at least what the steps and the shared
     rules each hide, and the steps still read a label inside a value a shared rule found (review of the code,
-    2026-12-23). A text with no first span takes the same steps without the places."""
-    traced = _Traced(text, list(range(length)))
-    hidden = bytearray(length + 1)
+    2026-12-23). mask_prose takes the same steps without the places for a text with no first span."""
+    traced = _Traced(text, list(range(length)), length)
+    hidden = bytearray(length) + bytes([_WRITTEN_MARK]) * (length + 1)
 
-    hidden[_INSERTED] = _WRITTEN_MARK
     for pattern, decide in _list_mask_steps():
         traced = _replace(traced, pattern, decide)
     for start, end in spans:
         hidden[start:end] = bytes([_HIDDEN]) * (end - start)
-    return "".join(_list_first_span_parts(traced, hidden))
+    return _list_marked_runs(traced, hidden)
 
 
-def _list_first_span_parts(traced: _Traced, hidden: bytearray) -> list[str]:
+def _list_marked_runs(traced: _Traced, hidden: bytearray) -> list[tuple[int, int]]:
     """A first span's characters become one mark, joined with a step's mark right before or after them; two marks
     the steps wrote side by side stay as they were. Each output character's state is read through its original
-    place, the last byte of hidden standing for a mark a step wrote (_INSERTED is -1), and the runs of one state are
-    found at once."""
+    place, the bytes of hidden after length standing for the marks a step wrote, whose places are below zero, and
+    the runs of one state are found at once. A mark hides from the place its first character stands for to the
+    place of the next character that is not joined with it."""
     states = bytes(map(hidden.__getitem__, traced.origins))
-    parts: list[str] = []
+    marked: list[tuple[int, int]] = []
+    opened: int | None = None
     last = _SHOWN
 
     for run in _STATE_RUN.finditer(states):
         state = run.group()[0]
+        first_place = _read_place(traced.origins[run.start()])
 
         if state == _SHOWN:
-            parts.append(traced.text[run.start() : run.end()])
+            marked.extend([] if opened is None else [(opened, first_place)])
+            opened = None
         elif state == _HIDDEN:
-            parts.append(_MASK if last == _SHOWN else "")
+            opened = first_place if opened is None else opened
         else:
-            marks = (run.end() - run.start()) // len(_MASK)
-            parts.append(_MASK * (marks - 1 if last == _HIDDEN else marks))
+            starts = [_read_place(origin) for origin in traced.origins[run.start() : run.end() : len(MASK)]]
+            new_marks = starts[1:] if last == _HIDDEN else starts
+
+            marked.extend((start, end) for start, end in zip([opened, *new_marks], new_marks) if start is not None)
+            opened = new_marks[-1] if new_marks else opened
         last = state
-    return parts
+    marked.extend([] if opened is None else [(opened, traced.length)])
+    return marked
+
+
+def _read_place(origin: int) -> int:
+    """The first place in the original text that a traced character stands for."""
+    return origin if origin >= 0 else _INSERTED - origin
 
 
 def _list_first_spans(text: str) -> list[tuple[int, int]]:
@@ -597,7 +640,7 @@ def _list_mask_steps() -> tuple[tuple[re.Pattern[str], _Decider], ...]:
 
 def _replace_text(text: str, pattern: re.Pattern[str], decide: _Decider) -> str:
     if decide is _mask_whole:
-        return pattern.sub(_MASK, text)
+        return pattern.sub(MASK, text)
     else:
         return pattern.sub(_LabelRenderer(decide).render, text)
 
@@ -619,23 +662,28 @@ def _replace(traced: _Traced, pattern: re.Pattern[str], decide: _Decider) -> _Tr
     else:
         parts.append(traced.text[last:])
         origins.extend(traced.origins[last:])
-        return _Traced("".join(parts), origins)
+        return _Traced("".join(parts), origins, traced.length)
 
 
 def _add_pieces(traced: _Traced, pieces: tuple[_Piece, ...], parts: list[str], origins: list[int]) -> None:
     for piece in _list_written_pieces(pieces):
-        if piece is not None:
+        if piece.rule is not None:
             parts.append(traced.text[piece.start : piece.end])
             origins.extend(traced.origins[piece.start : piece.end])
         else:
-            parts.append(_MASK)
-            origins.extend([_INSERTED] * len(_MASK))
+            parts.append(MASK)
+            origins.extend([_INSERTED - _read_first_place(traced, piece.start)] * len(MASK))
 
 
-def _list_written_pieces(pieces: tuple[_Piece, ...]) -> list[_Piece | None]:
-    """The pieces a span is written as: each shown piece, and None for one mark in place of each run of masked ones."""
+def _read_first_place(traced: _Traced, index: int) -> int:
+    return _read_place(traced.origins[index]) if index < len(traced.origins) else traced.length
+
+
+def _list_written_pieces(pieces: tuple[_Piece, ...]) -> list[_Piece]:
+    """The pieces a span is written as: each shown piece, and the first masked piece of each run of masked ones,
+    which is written as one mark."""
     return [
-        piece if piece.rule is not None else None
+        piece
         for index, piece in enumerate(pieces)
         if piece.rule is not None or index == 0 or pieces[index - 1].rule is not None
     ]
@@ -722,7 +770,8 @@ def _reads_context(found: re.Match[str]) -> bool:
 
 def _render(found: re.Match[str], pieces: tuple[_Piece, ...]) -> str:
     return "".join(
-        found.string[piece.start : piece.end] if piece is not None else _MASK for piece in _list_written_pieces(pieces)
+        found.string[piece.start : piece.end] if piece.rule is not None else MASK
+        for piece in _list_written_pieces(pieces)
     )
 
 
@@ -987,7 +1036,7 @@ def _is_markdown_link(found: re.Match[str]) -> bool:
     if (
         len(value) > _LONGEST_NAME
         or _MARKDOWN_LINK_MIDDLE not in value
-        or _MASK in value
+        or MASK in value
         or _MARK_CHARACTER_PATTERN.search(value) is not None
         or _LABEL_WORD.search(value) is not None
     ):
