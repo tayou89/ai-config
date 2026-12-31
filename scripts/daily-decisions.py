@@ -654,8 +654,9 @@ def _make_body_page(listing: dict[str, Any], url: str) -> dict[str, Any]:
 
 
 def _run_masters(options: argparse.Namespace) -> int:
-    """The tab each master's notice goes to, found by the tool rather than by the run, so a title that changed is
-    still found under the earlier titles its entry keeps (decision 2026-12-23)."""
+    """The tab each master's notice goes to, found by the tool rather than by the run, by the title its project's role
+    list gives, so a title that changed is still found under the earlier titles that list keeps (decision 2026-12-23;
+    2026-12-31)."""
     try:
         entries = read_master_entries(options.notes / REPORT_FOLDER_NAME / MASTERS_FILE_NAME)
     except MasterListError as error:
