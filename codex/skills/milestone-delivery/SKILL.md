@@ -4,9 +4,6 @@ description: Milestone workflow for a project whose rules explicitly adopt miles
 ---
 
 <!-- Adapted from skills/milestone-delivery/SKILL.md at f232ae20f762841d8a35223b3df71a0de49f2a7e -->
-<!-- Left out or changed on purpose (audited 2026-11-24):
-- "Milestone report" keeps the report in the project's report folder and points at knowledge-vault "Read only": Codex only reads the vault (user decision, 2026-11-13).
--->
 
 # Milestone Delivery
 

@@ -34,6 +34,8 @@ CHANGED_LINE = "- A rule the Claude copy gained.\n"
 GENERATED_NOTICE = "<!-- Generated from shared-rules/rule-writing.md by scripts/sync-shared-rules.py -->\n\n"
 UNLISTED_MESSAGE = "is adapted by hand"
 REFERENCE_LINE = "- An example the Claude copy keeps apart.\n"
+RECORDS_PATH = "codex/skill-adaptations.md"
+RECORD_LINE = "- A part left out on purpose, and why.\n"
 GIT_PREFIX = "GIT_"
 GIT_SETTINGS = {
     "GIT_CONFIG_GLOBAL": os.devnull,
@@ -46,6 +48,10 @@ GIT_SETTINGS = {
 EXIT_PASSED = 0
 EXIT_STALE = 1
 EXIT_UNUSABLE = 2
+
+
+def record_section(name: str) -> str:
+    return f"## {name}\n\n{RECORD_LINE}\n"
 
 
 class CodexSkillFixture:
@@ -63,6 +69,9 @@ class CodexSkillFixture:
             self.write(f"skills/{name}/SKILL.md", f"---\nname: {name}\n---\n\n# {name}\n\n- A shared rule.\n")
             self.write(f"codex/skills/{name}/SKILL.md", f"---\nname: {name}\n---\n\n# {name}\n\n- A Codex rule.\n")
         self.write(CLAUDE_REFERENCE_PATH, "# Examples\n\n" + REFERENCE_LINE)
+        self.write(
+            RECORDS_PATH, "# Records\n\n" + "".join(record_section(name) for name in check_codex_skills.ADAPTED_SKILLS)
+        )
         self.run_git("init", "-q")
 
     def write(self, relative: str, text: str) -> None:
@@ -210,7 +219,7 @@ class CheckCodexSkillsTest(unittest.TestCase):
 
         self.assertEqual(stale.returncode, EXIT_STALE)
         self.assertIn(f"{CODEX_SKILL_PATH} was adapted from an older {CLAUDE_SKILL_PATH}", stale.stderr)
-        self.assertIn("record in the copy what it leaves out or changes on purpose", stale.stderr)
+        self.assertIn(f"record under its heading in {RECORDS_PATH} what it leaves out", stale.stderr)
         self.assertEqual(accept.returncode, EXIT_PASSED, accept.stderr)
         self.assertEqual(accepted.returncode, EXIT_PASSED, accepted.stderr)
 
@@ -221,6 +230,38 @@ class CheckCodexSkillsTest(unittest.TestCase):
 
         self.assertEqual(result.returncode, EXIT_PASSED, result.stderr)
         self.assertIn("+" + CHANGED_LINE, result.stdout)
+
+    def test_show_names_the_record_section(self) -> None:
+        self.accept_all()
+        self.fixture.append(CLAUDE_SKILL_PATH, CHANGED_LINE)
+        result = self.fixture.run(SHOW_OPTION, CHANGED_SKILL)
+
+        self.assertIn(f'under "## {CHANGED_SKILL}" in {RECORDS_PATH}', result.stdout)
+
+    def test_missing_record_section_fails(self) -> None:
+        self.accept_all()
+        self.fixture.write(RECORDS_PATH, self.fixture.read(RECORDS_PATH).replace(record_section(CHANGED_SKILL), ""))
+        result = self.fixture.run()
+
+        self.assertEqual(result.returncode, EXIT_STALE)
+        self.assertIn(f'{RECORDS_PATH} has no "## {CHANGED_SKILL}" section', result.stderr)
+
+    def test_repeated_and_unlisted_record_sections_fail(self) -> None:
+        self.accept_all()
+        self.fixture.append(RECORDS_PATH, record_section(CHANGED_SKILL) + record_section("removed-skill"))
+        result = self.fixture.run()
+
+        self.assertEqual(result.returncode, EXIT_STALE)
+        self.assertIn(f'{RECORDS_PATH} has more than one "## {CHANGED_SKILL}" section', result.stderr)
+        self.assertIn(f'{RECORDS_PATH} has a "## removed-skill" section for a copy missing', result.stderr)
+
+    def test_missing_records_file_is_unusable(self) -> None:
+        self.accept_all()
+        self.fixture.remove(RECORDS_PATH)
+        result = self.fixture.run()
+
+        self.assertEqual(result.returncode, EXIT_UNUSABLE)
+        self.assertIn(f"{RECORDS_PATH} is missing", result.stderr)
 
     def test_show_without_changes_says_so(self) -> None:
         self.accept_all()

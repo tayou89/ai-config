@@ -12,10 +12,12 @@ permissions and tools differ, so they cannot be generated (user decision,
 front matter, the git blob of every Claude source file it was adapted from:
 the skill's SKILL.md and each file under its references/ folder. When a
 Claude source changes, the commit check stops until the same change decides
-what the Codex copy needs, records in the copy what it leaves out or
-changes on purpose and why, and records the new blobs with --accept. The
-check verifies the recorded sources and that every copy is listed, not that
-the adaptation or its record of differences is complete. A Codex skill that
+what the Codex copy needs, records under the skill's heading in
+codex/skill-adaptations.md what it leaves out or changes on purpose and
+why, and records the new blobs with --accept. The check verifies the
+recorded sources, that every copy is listed, and that
+codex/skill-adaptations.md has one section for each listed copy, not that the
+adaptation or its record of differences is complete. A Codex skill that
 shares a Claude skill's name or carries an `Adapted from` comment, and is
 neither one scripts/sync-shared-rules.py generates nor a third-party copy
 with its own license file, is adapted by hand, and the check fails until it
@@ -23,8 +25,9 @@ is listed here, so a new copy cannot drift unchecked.
 
 Exit codes:
     0  every copy names its current sources, or --show or --accept finished
-    1  a Claude source changed after its copy was adapted, or a copy adapted
-       by hand is not listed here
+    1  a Claude source changed after its copy was adapted, a copy adapted by
+       hand is not listed here, or codex/skill-adaptations.md lacks a section
+       for a listed copy, repeats one, or has one for a copy not listed
     2  a copy has no usable adaptation comment, or a source cannot be read
 """
 
@@ -61,8 +64,10 @@ _CODEX_SKILLS_DIRECTORY = _ROOT / "codex" / "skills"
 _SYNC_SCRIPT = _ROOT / "scripts" / "sync-shared-rules.py"
 _SYNC_MODULE_NAME = "sync_shared_rules"
 _LICENSE_PREFIX = "LICENSE"
+_RECORDS_PATH = _ROOT / "codex" / "skill-adaptations.md"
 _SKILL_FILE = "SKILL.md"
 _REFERENCES_DIRECTORY = "references"
+_RECORD_HEADING_PATTERN = re.compile(r"^## (?P<name>.+?)[ \t]*$", re.MULTILINE)
 _MARKER_PATTERN = re.compile(r"^<!-- Adapted from (?P<sources>.+) -->$", re.MULTILINE)
 _SOURCE_PATTERN = re.compile(r"^(?P<path>.+?) at (?P<blob>[0-9a-f]{40})$")
 _MARKER_TEMPLATE = "<!-- Adapted from {sources} -->"
@@ -74,12 +79,21 @@ _FRONT_MATTER_SEARCH_START = len(_FRONT_MATTER_START) - 1
 _ENCODING = "utf-8"
 _STALE_MESSAGE = (
     "{copy} was adapted from an older {path}: run `python3 scripts/check-codex-skills.py --show {name}`,"
-    " port what applies to Codex, record in the copy what it leaves out or changes on purpose and why, then run it with `--accept {name}`"
+    " port what applies to Codex, record under its heading in {records} what it leaves out or changes on purpose and why, then run it with `--accept {name}`"
 )
 _UNLISTED_MESSAGE = (
     "{copy} is adapted by hand from a Claude skill but missing from ADAPTED_SKILLS in"
-    " scripts/check-codex-skills.py: add it there, then run it with `--accept`"
+    " scripts/check-codex-skills.py: add it there and a section for it in {records}, then run it with `--accept`"
 )
+_MISSING_RECORD_MESSAGE = (
+    '{records} has no "## {name}" section: record there what {copy} leaves out or changes on purpose and why'
+)
+_REPEATED_RECORD_MESSAGE = '{records} has more than one "## {name}" section: merge them'
+_UNLISTED_RECORD_MESSAGE = (
+    '{records} has a "## {name}" section for a copy missing from ADAPTED_SKILLS: remove it or list the copy'
+)
+_MISSING_RECORDS_MESSAGE = "{records} is missing: it records what each adapted copy leaves out or changes on purpose"
+_SHOW_RECORD_MESSAGE = 'Record what {copy} leaves out or changes on purpose, and why, under "## {name}" in {records}.'
 _PASSED_MESSAGE = "OK: every adapted Codex skill names its current Claude sources"
 _CURRENT_MESSAGE = "{copy} already names its current Claude sources"
 _ACCEPTED_MESSAGE = "RECORDED: {copy} now names its current Claude sources"
@@ -118,11 +132,15 @@ def _parse_options(arguments: Sequence[str]) -> argparse.Namespace:
 
 def _check_all() -> int:
     failures = [
-        _STALE_MESSAGE.format(copy=_describe_copy(name), path=path, name=name)
+        _STALE_MESSAGE.format(copy=_describe_copy(name), path=path, name=name, records=_describe_records())
         for name in ADAPTED_SKILLS
         for path in _find_stale_paths(name)
     ]
-    failures += [_UNLISTED_MESSAGE.format(copy=_describe_copy(name)) for name in _find_unlisted_copies()]
+    failures += [
+        _UNLISTED_MESSAGE.format(copy=_describe_copy(name), records=_describe_records())
+        for name in _find_unlisted_copies()
+    ]
+    failures += _find_record_failures()
 
     if failures:
         print("Codex skill check failed:\n" + "\n".join(f"  - {failure}" for failure in failures), file=sys.stderr)
@@ -142,6 +160,7 @@ def _show_changes(name: str) -> int:
             new = _read_file_lines(_ROOT / path)
 
             sys.stdout.writelines(difflib.unified_diff(old, new, f"adapted/{path}", f"current/{path}"))
+        print(_SHOW_RECORD_MESSAGE.format(copy=_describe_copy(name), name=name, records=_describe_records()))
     else:
         print(_CURRENT_MESSAGE.format(copy=_describe_copy(name)))
     return _EXIT_PASSED
@@ -197,6 +216,35 @@ def _parse_source(entry: str, copy: Path) -> tuple[str, str]:
         return (match.group("path"), match.group("blob"))
     else:
         raise UnusableCopyError(f"{copy.relative_to(_ROOT)} has an unreadable adaptation entry: {entry}")
+
+
+def _find_record_failures() -> list[str]:
+    records = _describe_records()
+    names = _read_record_names()
+    missing = [
+        _MISSING_RECORD_MESSAGE.format(records=records, name=name, copy=_describe_copy(name))
+        for name in ADAPTED_SKILLS
+        if name not in names
+    ]
+    repeated = [
+        _REPEATED_RECORD_MESSAGE.format(records=records, name=name)
+        for name in sorted(set(names))
+        if names.count(name) > 1
+    ]
+    unlisted = [
+        _UNLISTED_RECORD_MESSAGE.format(records=records, name=name)
+        for name in sorted(set(names))
+        if name not in ADAPTED_SKILLS
+    ]
+
+    return missing + repeated + unlisted
+
+
+def _read_record_names() -> list[str]:
+    if _RECORDS_PATH.is_file():
+        return _RECORD_HEADING_PATTERN.findall(_RECORDS_PATH.read_text(encoding=_ENCODING))
+    else:
+        raise UnusableCopyError(_MISSING_RECORDS_MESSAGE.format(records=_describe_records()))
 
 
 def _find_unlisted_copies() -> list[str]:
@@ -276,6 +324,10 @@ def _find_copy(name: str) -> Path:
 
 def _describe_copy(name: str) -> str:
     return _find_copy(name).relative_to(_ROOT).as_posix()
+
+
+def _describe_records() -> str:
+    return _RECORDS_PATH.relative_to(_ROOT).as_posix()
 
 
 if __name__ == "__main__":

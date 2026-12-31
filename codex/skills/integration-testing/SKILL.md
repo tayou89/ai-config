@@ -4,13 +4,6 @@ description: Run authorized integration or runtime tests with external services,
 ---
 
 <!-- Adapted from skills/integration-testing/SKILL.md at 9dd77ae94dcc89d7a9a9ff9a9ccb55e6f1e9647b -->
-<!-- Left out or changed on purpose (audited 2026-11-24):
-- The opening authorization line: Codex permissions (codex/MIGRATION.md, "Repeated plan/build/commit approvals").
-- Section 1 probes only the endpoints the test needs, through authorized checks, and does not treat a blocked ping as down; section 4 fixes other repositories only within their own authorized scope: codex/MIGRATION.md, "Runtime test probes and remote fixes".
-- Section 8 runs a bounded soak test only when it is in scope, and section 11 applies only the specific labeled test stash instead of popping one at session start: codex/MIGRATION.md, "Mandatory soak tests and automatic test-stash pop".
-- Section 13 pauses and inspects on user concern instead of reverting at once, keeping files that may hold concurrent work: codex/MIGRATION.md, "Automatic stashing, rebase aborts, and cleanup".
-- Section 11 documents test patches in AGENTS.md, the Codex instruction file, where Claude uses CLAUDE.md.
--->
 
 # Integration Testing Rules
 

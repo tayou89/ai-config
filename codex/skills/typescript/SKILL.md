@@ -4,14 +4,6 @@ description: Apply personal TypeScript and TSX conventions for type safety, modu
 ---
 
 <!-- Adapted from skills/typescript/SKILL.md at 0189c48684504bf7a4095d653cbf016a71bb0d7a, skills/typescript/references/examples-and-procedures.md at baf1863c778a24cf97a93dbb19afa1a98dd8654d -->
-<!-- Left out or changed on purpose (audited 2026-11-24):
-- The opening authorization line, and the scope paragraph that covers TSX, uses the installed toolchain, and lets typescript-migration lead on behavior preservation: Codex permissions and codex/MIGRATION.md, "Clarified Technical Assumptions".
-- The "JavaScript and TypeScript" rules stay in code-style: its references/javascript-and-typescript.md holds them, with "Imports at File Top Only" in its SKILL.md. This skill's reference examples sit beside their rules.
-- "Build Quality" adjusts a lint rule only for a demonstrated false positive, "Source and Build Artifacts" checks the build before treating a .js file as generated, and "ESModule Syntax" checks the real module output: codex/MIGRATION.md, "Clarified Technical Assumptions".
-- "Build Procedure" runs an output build within authorized scope instead of asking each time: codex/MIGRATION.md, "Repeated plan/build/commit approvals".
-- "Generic Variance — Plan-Time Check" is a shorter Codex wording of the same rule and its reference example (codex/MIGRATION.md, "Clarified Technical Assumptions").
-- "Honest Nullability + Guard Narrowing" narrows with guards that keep valid falsy values, which "Nullish Checks" requires.
--->
 
 # TypeScript Rules
 

@@ -4,11 +4,6 @@ description: Create or update GitHub PRs whose body opens with what changed and 
 ---
 
 <!-- Adapted from skills/pr-create/SKILL.md at 36de5243bbcb42ed79163ca0b349d1e0bd171de9 -->
-<!-- Left out or changed on purpose (audited 2026-11-24):
-- The opening authorization line, and section 4 reuses an existing authorization outside guarded repositories instead of always showing the body first: Codex permissions (codex/MIGRATION.md, "Repeated plan/build/commit approvals").
-- The opening and section 5 work through the GitHub connector, CLI, or browser and pass the body as a file, not a heredoc: Codex reaches GitHub through whichever of these is connected, and a file keeps the body's newlines out of shell quoting.
-- Section 6 attaches the pull request to the Codex task where that tool exists, and applies the reviewers, labels, or milestone the user asked for instead of asking about them: a Codex adaptation from 2026-10-28 with no recorded reason beyond reusing authorization (codex/MIGRATION.md, "Repeated plan/build/commit approvals").
--->
 
 # PR Creation Workflow
 
