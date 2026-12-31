@@ -69,6 +69,37 @@ jobs:
 """
 
 
+DEPLOY = """on:
+  push:
+    branches: [main]
+    paths:
+      - "site/**"
+  workflow_dispatch:
+permissions: {}
+concurrency:
+  group: pages
+  cancel-in-progress: false
+jobs:
+  deploy:
+    if: ${{ github.ref == 'refs/heads/main' }}
+    runs-on: ubuntu-latest
+    permissions:
+      pages: write
+      id-token: write
+    environment:
+      name: github-pages
+      url: ${{ steps.deployment.outputs.page_url }}
+    env:
+      KEY: ${{ secrets.DEPLOY_KEY }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/deploy-pages@v5
+"""
+DEPLOY_FILE = ".github/workflows/pages.yml"
+
+
 class JudgeClock:
     """Stands in for the judge's time module: its monotonic clock moves only when a test moves it, so the time the
     reads before a slow one take on a slow computer never uses up the judgment's shared time and decides which limit a
@@ -178,6 +209,12 @@ class ShapeTest(unittest.TestCase):
             "tagged value": replace_line("      - run: |\n          echo {a: 1} &anchor", '      - run: !!str "echo"'),
             "local tag": replace_line("  contents: read", "  contents: !level read"),
             "tag in a flow sequence": replace_line("    runs-on: ubuntu-24.04", "    runs-on: [!!str ubuntu-24.04]"),
+            "trigger list at the top level": replace_line("on:\n  pull_request:\n  push:\n    branches: [main]", "on:\n- pull_request_target"),
+            "line separator ending permissions early": replace_line("  contents: read", "  contents: read #\x0crun: |\n  pull-requests: write"),
+            "anchor with a dot": replace_line("    runs-on: ubuntu-24.04", "    env: &.j\n      A: b\n    runs-on: ubuntu-24.04"),
+            "alias with a dot": replace_line("    runs-on: ubuntu-24.04", "    env: *.j\n    runs-on: ubuntu-24.04"),
+            "anchor with a letter outside ASCII": replace_line("    runs-on: ubuntu-24.04", "    env: &잡\n      A: b\n    runs-on: ubuntu-24.04"),
+            "escape behind an unread list key": replace_line("    runs-on: ubuntu-24.04", '    runs-on: ubuntu-24.04\n    strategy:\n      matrix:\n        include:\n          - a/b: "${{ secr\\u0065ts.X }}"'),
             "double-quoted value over two lines": replace_line("      - run: |\n          echo {a: 1} &anchor", '      - run: "echo\n          \\x41"'),
             "double-quoted value with an escape on a continued line": replace_line("      - run: |\n          echo {a: 1} &anchor", '      - run: "echo a\n          b"'),
             "single-quoted value over two lines": replace_line("      - run: |\n          echo {a: 1} &anchor", "      - run: 'echo\n          a'"),
@@ -186,6 +223,64 @@ class ShapeTest(unittest.TestCase):
         for name, text in cases.items():
             with self.subTest(name):
                 self.assertNotEqual(workflow_rerun.find_shape_problems(text), [], text)
+
+
+class StartShapeTest(unittest.TestCase):
+    """Another workflow than the run's own is read only for whether a re-run may start it."""
+
+    def test_files_that_start_only_on_their_own_triggers_pass(self) -> None:
+        cases = {
+            "deploy on push": DEPLOY,
+            "simple": SIMPLE,
+            "flow trigger list": "on: [push, workflow_dispatch]\njobs:\n  a:\n    runs-on: self-hosted\n",
+            "empty flow mapping after a comment": DEPLOY.replace("permissions: {}", "permissions: {} # none"),
+        }
+
+        for name, text in cases.items():
+            with self.subTest(name):
+                self.assertEqual(workflow_rerun.find_start_problems(text), [])
+
+    def test_files_a_rerun_may_start_or_it_cannot_read_are_refused(self) -> None:
+        on_push = "on:\n  push:\n"
+        cases = {
+            "follows a workflow": DEPLOY.replace("  workflow_dispatch:", "  workflow_run:\n    workflows: [checks]"),
+            "check run": DEPLOY.replace("  workflow_dispatch:", "  check_run:"),
+            "check suite in a flow list": "on: [push, check_suite]\njobs:\n",
+            "called workflow": DEPLOY.replace("  workflow_dispatch:", "  workflow_call:"),
+            "trigger in a flow mapping": "on: {workflow_run: {}}\njobs:\n",
+            "flow mapping with content": DEPLOY.replace("permissions: {}", "permissions: {on: workflow_run}"),
+            "empty flow mapping with an anchor": DEPLOY.replace("permissions: {}", "permissions: &none {}"),
+            "trigger by alias": "x: &start\n  workflow_run:\non: *start\njobs:\n",
+            "merge key": "<<: {}\n" + on_push,
+            "quoted on": '"on":\n  workflow_run:\n' + on_push,
+            "on written twice": on_push + "on:\n  workflow_run:\n",
+            "no on": "jobs:\n  a:\n    runs-on: ubuntu-latest\n",
+            "tab": on_push.replace("  push:", "\tpush:"),
+            "tagged on": "on: !!str push\n",
+            "multi-line value outside run": DEPLOY.replace("permissions: {}", "description: |\n  on: push"),
+            "nothing under on": "on:\njobs:\n  a:\n    runs-on: ubuntu-latest\n",
+            "a value and lines under on": "on: push\n  - check_suite\njobs:\n",
+            "empty flow mapping as a top-level list item": "on: push\n- {}\njobs:\n",
+        }
+
+        for name, text in cases.items():
+            with self.subTest(name):
+                self.assertNotEqual(workflow_rerun.find_start_problems(text), [], text)
+
+    def test_each_new_line_rule_refuses_on_its_own(self) -> None:
+        """Each case passes every other check, so only the named rule refuses it (second review, 2026-12-31)."""
+        follower = "on:\n  push:\n  check_suite:\njobs:\n"
+        cases = {
+            "trigger list at the top level": ("on: push\n- check_suite\njobs:\n", "a list at the top level"),
+            "unread key in a list item": ("on: push\njobs:\n  a:\n    steps:\n      - a b: c\n", "a key it does not read"),
+            "line separator in a comment": (follower.replace("  push:", "  push: #\u2028env:"), "line-separator"),
+            "form feed in a comment": (follower.replace("  push:", "  push: #\x0cenv:"), "line-separator"),
+            "next line mark in a comment": (follower.replace("  push:", "  push: #\x85env:"), "line-separator"),
+        }
+
+        for name, (text, reason) in cases.items():
+            with self.subTest(name):
+                self.assertIn(reason, " ".join(workflow_rerun.find_start_problems(text)))
 
 
 class WorldTestCase(unittest.TestCase):
@@ -238,14 +333,31 @@ class JudgeTest(WorldTestCase):
 
         self.assertTrue(judgment.allowed, judgment.reasons)
 
-    def test_refuses_when_another_workflow_of_the_repository_does_not_fit(self) -> None:
-        deploy = replace_line("  contents: read", "  contents: write")
-        head = self.push_files({CHECKS_FILE: REAL_WORKFLOW, ".github/workflows/deploy.yml": deploy})
+    def test_allows_a_run_beside_a_workflow_that_deploys_only_on_its_own_triggers(self) -> None:
+        """A re-run repeats only its own run, so a deploy that starts on a push stays out of it (personal-website,
+        2026-12-31)."""
+        head = self.push_files({CHECKS_FILE: REAL_WORKFLOW, DEPLOY_FILE: DEPLOY})
+        self.record_run(head)
+        judgment = self.judge()
+
+        self.assertTrue(judgment.allowed, judgment.reasons)
+
+    def test_refuses_beside_a_workflow_a_rerun_may_start(self) -> None:
+        follower = DEPLOY.replace("  workflow_dispatch:", "  workflow_run:\n    workflows: [checks]")
+        head = self.push_files({CHECKS_FILE: REAL_WORKFLOW, DEPLOY_FILE: follower})
         self.record_run(head)
         judgment = self.judge()
 
         self.assertFalse(judgment.allowed)
-        self.assertIn("deploy.yml", " ".join(judgment.reasons))
+        self.assertIn(f"{DEPLOY_FILE}: it starts on workflow_run", judgment.reasons)
+
+    def test_refuses_a_rerun_of_the_deploying_workflow_itself(self) -> None:
+        head = self.push_files({CHECKS_FILE: REAL_WORKFLOW, DEPLOY_FILE: DEPLOY})
+        self.record_run(head, DEPLOY_FILE)
+        judgment = self.judge()
+
+        self.assertFalse(judgment.allowed)
+        self.assertIn(f"{DEPLOY_FILE}: it mentions environment", judgment.reasons)
 
     def test_refuses_when_the_run_file_differs_from_the_default_branch(self) -> None:
         self.push_files({CHECKS_FILE: REAL_WORKFLOW})
@@ -359,6 +471,13 @@ class CommandTest(WorldTestCase):
     def judge_line(self, line: str, environment: dict[str, str] | None = None) -> list[Any]:
         """Judged in the environment the test runs in, as the guards pass theirs, with `environment` added."""
         return workflow_rerun.judge_rerun_calls(line, self.expand(line), {**os.environ, **(environment or {})})
+
+    def test_allows_a_rerun_beside_a_workflow_that_deploys_only_on_its_own_triggers(self) -> None:
+        """The guards' own path for personal-website's case of 2026-12-31: a check re-run beside a Pages deploy."""
+        head = self.push_files({CHECKS_FILE: REAL_WORKFLOW, DEPLOY_FILE: DEPLOY})
+
+        self.record_run(head)
+        self.assert_allowed(RERUN_LINE)
 
     def assert_allowed(self, line: str) -> None:
         judgments = self.judge_line(line)

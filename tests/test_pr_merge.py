@@ -522,6 +522,24 @@ class MergeTest(unittest.TestCase):
                 "ended startup_failure before any job ran",
                 False,
             ),
+            "ended before the required check started": (
+                [make_run(8, conclusion="failure")],
+                [],
+                "ended failure before any job ran",
+                False,
+            ),
+            "a started check still running beside a run that ended before any job": (
+                [settled, make_run(8, conclusion="failure")],
+                [make_check(run_id=7, run_attempt=1, status="in_progress", conclusion=None)],
+                "ended failure before any job ran",
+                True,
+            ),
+            "failed jobs left the required job unmade": (
+                [make_run(7, conclusion="failure")],
+                [make_check(run_id=7, run_attempt=1, name="layout", conclusion="failure")],
+                None,
+                False,
+            ),
         }
 
         for word, (runs, checks, refusal, waits) in cases.items():
@@ -1528,6 +1546,60 @@ class RerunGateTest(unittest.TestCase):
         lint = make_check(name="lint", conclusion="cancelled")
 
         self.recover(make_pull_request([CANCELLED_CHECK, lint], "OPEN"), ["checks", "lint"], [self.check, None])
+
+    def judge_before_pause(self, judgment: workflow_rerun.RerunJudgment) -> tuple[Any, Any, str]:
+        stderr = io.StringIO()
+
+        with (
+            mock.patch.object(pr_merge, "find_unacquired_check", return_value=self.check),
+            mock.patch.object(pr_merge, "judge_rerun", return_value=judgment) as judge,
+            mock.patch.object(pr_merge, "pause_and_rerun") as pause,
+            mock.patch.object(pr_merge, "view_pull_request", return_value=self.waiting),
+            contextlib.redirect_stderr(stderr),
+        ):
+            pr_merge.recover_unacquired_checks(self.root, self.waiting, ["checks"], self.make_limit(600), False)
+        return judge, pause, stderr.getvalue()
+
+    def test_a_workflow_it_cannot_vouch_for_refuses_the_rerun_before_the_pause(self) -> None:
+        reason = "deploy.yml: it starts on workflow_run"
+        judge, pause, stderr = self.judge_before_pause(workflow_rerun.RerunJudgment(False, (reason,)))
+
+        judge.assert_called_once()
+        pause.assert_not_called()
+        self.assertEqual(self.clock.slept_seconds, 0)
+        self.assertIn(reason, stderr)
+
+    def test_a_refusal_before_the_pause_follows_a_head_that_moved_meanwhile(self) -> None:
+        moved = make_pull_request([CANCELLED_CHECK], "OPEN", head="other")
+        refusal = workflow_rerun.RerunJudgment(False, ("deploy.yml: it starts on workflow_run",))
+
+        with (
+            mock.patch.object(pr_merge, "find_unacquired_check", return_value=self.check),
+            mock.patch.object(pr_merge, "judge_rerun", return_value=refusal),
+            mock.patch.object(pr_merge, "view_pull_request", return_value=moved),
+            contextlib.redirect_stderr(io.StringIO()),
+        ):
+            recovery = pr_merge.recover_unacquired_checks(
+                self.root, self.waiting, ["checks"], self.make_limit(600), False
+            )
+        self.assertTrue(recovery.waits_again)
+        self.assertEqual(recovery.pull_request, moved)
+
+    def test_workflows_it_vouches_for_go_on_to_the_pause(self) -> None:
+        judge, pause, _ = self.judge_before_pause(workflow_rerun.RerunJudgment(True, ()))
+
+        judge.assert_called_once_with(str(RUN_ID), self.root, mock.ANY)
+        pause.assert_called_once()
+
+    def test_a_wait_too_short_for_the_pause_judges_nothing(self) -> None:
+        with (
+            mock.patch.object(pr_merge, "find_unacquired_check", return_value=self.check),
+            mock.patch.object(pr_merge, "judge_rerun") as judge,
+            mock.patch.object(pr_merge, "pause_and_rerun") as pause,
+        ):
+            pr_merge.recover_unacquired_checks(self.root, self.waiting, ["checks"], self.make_limit(60), False)
+        judge.assert_not_called()
+        pause.assert_called_once()
 
     def test_two_cancelled_checks_of_one_run_are_left_to_the_session(self) -> None:
         lint = make_check(name="lint", conclusion="cancelled")
