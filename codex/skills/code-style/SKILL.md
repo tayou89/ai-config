@@ -4,13 +4,6 @@ description: Apply personal coding conventions when writing or editing code, inc
 ---
 
 <!-- Adapted from skills/code-style/SKILL.md at 65082feb644d5c2670f5b42bad4e73dbc58f044b, skills/code-style/references/examples-and-procedures.md at 86b52fc6d0fcc2da1b73a7af0090c7a42569045e -->
-<!-- Left out or changed on purpose (audited 2026-11-24):
-- The opening authorization line, and the scope paragraph that limits syntax rules to languages that have them and leaves unrelated code alone: Codex permissions and codex/MIGRATION.md, "Clarified Technical Assumptions".
-- The rules JavaScript and TypeScript share, apart from "Imports at File Top Only", sit in this skill's references/javascript-and-typescript.md rather than in typescript, which Codex loads for TypeScript only.
-- "File Top Structure" makes type aliases and interfaces one section, "Direct Method Reference for Callbacks" keeps receiver binding, and "Await Only Thenables" keeps intentional background work: codex/MIGRATION.md, "Clarified Technical Assumptions".
-- "Avoid Redundant State Checks" allows only value-returning early returns, which "No Early Void Return / Guard Throw" requires.
-- "Post-Change Verification" uses the linter already installed and reuses an existing authorization for an output build: codex/MIGRATION.md, "Clarified Technical Assumptions" and "Repeated plan/build/commit approvals".
--->
 
 # Coding Style Rules
 

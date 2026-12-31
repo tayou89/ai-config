@@ -4,12 +4,6 @@ description: Read, never write, the user's central knowledge vault (cross-projec
 ---
 
 <!-- Adapted from skills/knowledge-vault/SKILL.md at 2d59b6f148bf205bce6606f116c60ef890824927 -->
-<!-- Left out or changed on purpose (audited 2026-12-31):
-- The opening line says how Codex receives the variable (its config.toml shell environment), which Claude gets from its own settings.
-- "Read only" comes first and replaces "Writing"'s edit-lock line: Codex only reads the vault (user decision, 2026-11-13); the lesson lines are kept.
-- "Reading" says which sections of the vault's CLAUDE.md are for the vault's own sessions, since Codex never writes there.
-- A place the vault has not registered is told to the user when Codex has no way to message the vault's session.
--->
 
 # Knowledge Vault
 

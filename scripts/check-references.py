@@ -55,8 +55,9 @@ AGENTS.md that a Claude file imports are read by both tools, so a skill they nam
 exist for one of them, and the AGENTS.md may quote a section of either
 tool's skill or rule. A skill from an enabled plugin counts as the tool's
 skill, but its sections cannot be read here. A skill folder with its own
-license file is an unchanged third-party copy and is not checked, and
-fenced code is example text, not a reference. A project nested in this
+license file holds a third-party copy, whose words stay the upstream's, so
+only its links are checked, since a split copy names the reference files
+its sections moved to; fenced code is example text, not a reference. A project nested in this
 repository is checked as part of it, so a path its files name in code
 counts from this repository's root, and `AGENTS.md "Heading"` always means
 codex/global-instructions.md.
@@ -229,7 +230,7 @@ def _run_git(command: tuple[str, ...]) -> subprocess.CompletedProcess[str]:
 
 
 def _is_excluded_document(document: Path) -> bool:
-    return document.is_relative_to(_SOURCE_DIRECTORY) or _is_third_party_copy(document)
+    return document.is_relative_to(_SOURCE_DIRECTORY)
 
 
 def _is_third_party_copy(document: Path) -> bool:
@@ -261,15 +262,20 @@ def _find_tools(document: Path, loaded: frozenset[Path]) -> tuple[_Tool, ...]:
 
 def _find_document_problems(document: Path, loaded: frozenset[Path]) -> list[_Problem]:
     text = _blank_fences(_read_text(document))
-    tools = _find_tools(document, loaded)
+    link_problems = _find_link_problems(document, text)
 
-    return (
-        _find_link_problems(document, text)
-        + _find_section_problems(document, text, tools)
-        + _find_file_section_problems(document, text)
-        + _find_skill_problems(document, text, tools)
-        + _find_path_problems(document, text)
-    )
+    if _is_third_party_copy(document):
+        return link_problems
+    else:
+        tools = _find_tools(document, loaded)
+
+        return (
+            link_problems
+            + _find_section_problems(document, text, tools)
+            + _find_file_section_problems(document, text)
+            + _find_skill_problems(document, text, tools)
+            + _find_path_problems(document, text)
+        )
 
 
 def _is_scheduled_task(document: Path) -> bool:
@@ -373,8 +379,11 @@ def _find_path_problems(document: Path, text: str) -> list[_Problem]:
 def _read_imports(documents: list[Path]) -> _ImportGraph:
     loaded: set[Path] = set()
     problems: dict[_Problem, None] = {}
+    roots = (
+        document for document in documents if _is_claude_instruction(document) and not _is_third_party_copy(document)
+    )
 
-    for root in (document for document in documents if _is_claude_instruction(document)):
+    for root in roots:
         visited: set[Path] = set()
 
         problems.update(dict.fromkeys(_follow_imports(root, 0, visited)))

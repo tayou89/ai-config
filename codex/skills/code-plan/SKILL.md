@@ -4,15 +4,6 @@ description: Prepare evidence-based plans for substantial features, structural c
 ---
 
 <!-- Adapted from skills/code-plan/SKILL.md at e1552b704b36635a59e45015825e4275a3540d95, skills/code-plan/references/plan-checks.md at 531c3f98e950d3d6886954fe0392fe5bb7628bba, skills/code-plan/references/plan-files.md at b46fdeb6f137deca63d58b664435922ea4ec526e -->
-<!-- Left out or changed on purpose (audited 2026-11-24):
-- The opening authorization line, and sections 7 and 9 reuse existing answers instead of asking again: Codex permissions (codex/MIGRATION.md, "Repeated plan/build/commit approvals"). Section 10 also asks to confirm the commit is your own and unpushed before amending, which Claude's commit wrapper checks.
-- Section 1 uses the project's plan folder or plans/ and leaves global Git ignore settings to the shared install: codex/MIGRATION.md, "claude-plans/ plus global Git ignore changes".
-- Section 3 names typescript for .ts only: the Codex code-style keeps the rules JavaScript and TypeScript share.
-- Section 3b adds how a review applies the check, since Codex reviews plans and installs nothing (user decision, 2026-11-24).
-- Section 3c says "command guards and approval reviews": Codex has no shell guard hook (codex/MIGRATION.md, "Claude commit wrapper and PreToolUse hooks").
-- Section 9 lets work that does not depend on the halted design go on, and section 12 names the session's status record instead of memory alone: Codex wording kept on restoring the Claude text (user decision, 2026-11-24).
-- Section 4a item 5 points at the root-cause principle in the global instructions, where Codex keeps the work principles.
--->
 
 # Plan Workflow
 

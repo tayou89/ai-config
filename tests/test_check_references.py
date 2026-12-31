@@ -35,6 +35,13 @@ BROKEN_LINK = "link to missing file gone.md"
 BROKEN_LINK_LINE = "See [gone](gone.md).\n"
 MISSING_IMPORT_LINE = "@gone.md\n"
 CODEX_ONLY_READ_LINE = "\nRead `only-codex` first.\n"
+VENDOR_SKILL = "skills/vendor"
+CODEX_VENDOR_SKILL = "codex/skills/vendor"
+LICENSE_TEXT = "MIT\n"
+VENDOR_UNCHECKED_TEXT = (
+    'Read `vendor-tools` first, as `vendor-guide` "Setup" and CLAUDE.md "Missing" say, then run `scripts/gone.py`.\n'
+)
+VENDOR_REFERENCE_LINK_LINE = "See [the part](references/part.md).\n"
 PROJECT_CLAUDE_PATH = ".claude/CLAUDE.md"
 CLAUDE_GLOBAL_PATH = "global-instructions.md"
 IGNORED_FOLDER_RULE = "worktrees/\n"
@@ -235,10 +242,28 @@ class CheckReferencesTest(unittest.TestCase):
         self.fixture.write("scheduled-tasks/weekly/SKILL.md", 'Follow `code-plan` "Plan Location".\n')
         self.assert_reported('scheduled-tasks/weekly/SKILL.md:1: `code-plan` has no section "Plan Location"')
 
-    def test_third_party_copy_is_not_checked(self) -> None:
-        self.fixture.write("skills/vendor/SKILL.md", "See [their file](missing.md).\n")
-        self.fixture.write("skills/vendor/LICENSE", "MIT\n")
+    def test_third_party_copy_is_checked_only_for_links(self) -> None:
+        """A licensed copy keeps the upstream's words, which may name skills, sections, paths, and imports this
+        repository lacks, so only its links are checked, in either tool's copy and its reference files."""
+        for skill in (VENDOR_SKILL, CODEX_VENDOR_SKILL):
+            self.fixture.write(f"{skill}/SKILL.md", VENDOR_UNCHECKED_TEXT + VENDOR_REFERENCE_LINK_LINE)
+            self.fixture.write(f"{skill}/references/part.md", VENDOR_UNCHECKED_TEXT)
+            self.fixture.write(f"{skill}/CLAUDE.md", MISSING_IMPORT_LINE)
+            self.fixture.write(f"{skill}/LICENSE", LICENSE_TEXT)
         self.assert_passes()
+
+    def test_broken_link_in_a_third_party_copy_is_reported(self) -> None:
+        for skill in (VENDOR_SKILL, CODEX_VENDOR_SKILL):
+            self.fixture.write(f"{skill}/SKILL.md", BROKEN_LINK_LINE)
+            self.fixture.write(f"{skill}/references/part.md", BROKEN_LINK_LINE)
+        self.fixture.write(f"{VENDOR_SKILL}/LICENSE", LICENSE_TEXT)
+        self.fixture.write(f"{CODEX_VENDOR_SKILL}/LICENSE.txt", LICENSE_TEXT)
+        result = self.fixture.run()
+
+        self.assertEqual(result.returncode, 1, result.stdout)
+        for skill in (VENDOR_SKILL, CODEX_VENDOR_SKILL):
+            for document in ("SKILL.md", "references/part.md"):
+                self.assertIn(f"{skill}/{document}:1: {BROKEN_LINK}", result.stderr)
 
     def test_missing_repository_path_is_reported(self) -> None:
         self.fixture.append(CLAUDE_GLOBAL_PATH, "\nRun `scripts/gone.py --check`.\n")
@@ -433,9 +458,10 @@ class CheckReferencesTest(unittest.TestCase):
         self.assert_reported('AGENTS.md:6: `only-codex` has no section "Missing part"')
 
     def test_skill_folder_with_a_license_folder_is_still_checked(self) -> None:
-        self.fixture.write("skills/local-copy/SKILL.md", BROKEN_LINK_LINE)
+        """A folder named like a license file is data, so the skill beside it is checked in full, not for links only."""
+        self.fixture.write("skills/local-copy/SKILL.md", "Read `missing-skill` first.\n")
         self.fixture.write("skills/local-copy/LICENSE-data/notes.txt", "data\n")
-        self.assert_reported(f"skills/local-copy/SKILL.md:1: {BROKEN_LINK}")
+        self.assert_reported("skills/local-copy/SKILL.md:1: `missing-skill` names no skill")
 
 
 if __name__ == "__main__":

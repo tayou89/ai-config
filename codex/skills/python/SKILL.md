@@ -4,11 +4,6 @@ description: Apply personal Python conventions for PEP 8 naming, formatter-owned
 ---
 
 <!-- Adapted from skills/python/SKILL.md at 8cddc862fcca16165789a80d0cfde8b73f3c7222 -->
-<!-- Left out or changed on purpose (audited 2026-11-24):
-- The opening paragraph adds the installed-toolchain line, and "Tooling" limits uv add and uvx to authorized scope: codex/MIGRATION.md, "Applied", says the Codex copy adds the authorization preamble.
-- The JavaScript rules point to code-style's references/javascript-and-typescript.md instead of typescript, and the overrides heading says "Overrides of code-style": the Codex code-style keeps the rules JavaScript and TypeScript share there, with "Imports at File Top Only" in its SKILL.md.
-- "Mis-declared sync functions" keeps intentional background work as it is and demotes an async def only when the public return contract allows: codex/MIGRATION.md, "Applied" and "Clarified Technical Assumptions".
--->
 
 # Python Rules
 
