@@ -137,6 +137,7 @@ class VaultWeeklyTest(unittest.TestCase):
         end_check = json.loads((self._control / "uv-arguments.json").read_text(encoding="utf-8"))
 
         self.assertTrue(arguments[1].startswith('<scheduled-task name="second-brain-weekly">\n이번 주 점검을 하세요.'))
+        self.assertIn(str(vault_weekly._INSTRUCTIONS_FILE), arguments[arguments.index("--append-system-prompt") + 1])
         self.assertEqual(end_check[-3:], ["is-closed", "--run", session[:8]])
         self.assertIn("Weekly check", self._git(self._origin, "log", "--format=%s", "main"))
         self.assertFalse(self._worktree.exists())
@@ -233,6 +234,7 @@ class VaultWeeklyTest(unittest.TestCase):
         arguments = json.loads((self._control / "claude-arguments.json").read_text(encoding="utf-8"))
 
         self.assertEqual(arguments[1], vault_weekly._REHEARSAL_PROMPT)
+        self.assertNotIn("--append-system-prompt", arguments)
         self.assertFalse((self._control / "uv-arguments.json").exists())
         self.assertFalse(self._worktree.exists())
 
