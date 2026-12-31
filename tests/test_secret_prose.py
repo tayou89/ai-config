@@ -9,6 +9,7 @@ import hashlib
 import importlib.util
 import json
 import os
+import random
 import stat
 import subprocess
 import sys
@@ -40,6 +41,10 @@ NESTED_DEPTH = 600
 STAND_IN = chr(0x100000)
 INCOMPLETE_EXIT_CODE = 3
 REMASK_SECONDS = 60
+HEX_RUN = "0123456789abcdef" * 2
+HANDED_MARK = "\x01"
+SPAN_SEED = 20261231
+SPAN_SAMPLES = 2000
 VALUE = make_fake(12, 5)
 API_KEY = "sk-" + make_fake(40, 2)
 MASKED_ONCE = {
@@ -79,6 +84,32 @@ DOES_NOT_ASK = (
     "secret_text.py를 고칠까요?",
     "max_tokens를 늘릴까요?",
     "입력 토큰 단가를 볼까요?",
+)
+SPAN_PARTS = (
+    "password=",
+    "토큰은 ",
+    "비밀번호를 ",
+    "비밀값",
+    "Bearer ",
+    "token",
+    ": ",
+    '"',
+    "'",
+    "“",
+    "”",
+    "\n",
+    " ",
+    "그리고 ",
+    "12k토큰",
+    "{",
+    "}",
+    VALUE,
+    API_KEY,
+    HEX_RUN,
+    MASK,
+    HANDED_MARK,
+    ANGLE_MARK,
+    CAPTURE_ADDRESS,
 )
 
 
@@ -212,6 +243,73 @@ class MaskProseTest(unittest.TestCase):
         for name, text in texts.items():
             with self.subTest(text=name):
                 time_budget.run_within_processor_budget(self, partial(_mask_both_ways, text), SLOW_SECONDS * 2)
+                time_budget.run_within_processor_budget(
+                    self, partial(secret_prose.list_masked_spans, text), SLOW_SECONDS
+                )
+
+
+class MaskedSpansTest(unittest.TestCase):
+    """The parts the masking writes as marks, which the second brain reads to put back the quotes and line breaks a
+    mark took with a secret (plan-knowhow-stage3b-redo, 2026-12-31)."""
+
+    def test_writing_a_mark_over_each_span_gives_the_masking(self) -> None:
+        for text in _list_span_texts():
+            with self.subTest(text=text):
+                _check_spans_contract(self, text)
+
+    def test_random_texts_keep_the_contract(self) -> None:
+        generator = random.Random(SPAN_SEED)
+
+        for _ in range(SPAN_SAMPLES):
+            text = "".join(generator.choice(SPAN_PARTS) for _ in range(generator.randrange(1, 10)))
+
+            with self.subTest(text=text):
+                _check_spans_contract(self, text)
+
+    def test_a_span_holds_the_quote_and_line_break_a_mark_took(self) -> None:
+        quoted = f'"Bearer {VALUE}" 끝'
+        broken = f"Bearer\n{VALUE} 끝"
+
+        self.assertEqual(_read_spans(quoted), [f'Bearer {VALUE}"'])
+        self.assertEqual(_read_spans(broken), [f"Bearer\n{VALUE}"])
+
+    def test_marks_joined_or_written_over_keep_the_contract(self) -> None:
+        texts = {
+            "a later step masks over an earlier step's mark": f"비밀번호 값은 password{VALUE} 끝",
+            "a step's mark joins a shared rule's span": f"비밀번호는 Bearer {VALUE}",
+            "the text holds stand-in characters": f"{STAND_IN} {ANGLE_MARK} password={VALUE}",
+        }
+
+        for name, text in texts.items():
+            with self.subTest(text=name):
+                _check_spans_contract(self, text)
+                self.assertEqual(len(secret_prose.list_masked_spans(text)), 1)
+
+    def test_a_text_using_every_free_block_is_one_span(self) -> None:
+        blocks = range(secret_prose._FIRST_PRIVATE_BLOCK, secret_prose._PRIVATE_BLOCK_END)
+        text = "".join(chr(block * secret_prose._ASCII_END) for block in blocks)
+
+        self.assertEqual(secret_prose.list_masked_spans(text), [(0, len(text))])
+
+    def test_two_marks_side_by_side_are_two_spans(self) -> None:
+        text = HEX_RUN + "비밀값" + HANDED_MARK
+
+        self.assertEqual(secret_prose.list_masked_spans(text), [(0, len(HEX_RUN)), (len(HEX_RUN), len(text))])
+
+    def test_prose_and_earlier_marks_have_no_span(self) -> None:
+        for text in [*PROSE, secret_prose.MASKED_ANSWER, f"dbPassword: {ANGLE_MARK}", f"access{MASK} 그대로"]:
+            with self.subTest(text=text):
+                self.assertEqual(secret_prose.list_masked_spans(text), [])
+
+    def test_question_log_hands_the_spans_over(self) -> None:
+        question_log = _load_module("question_log", SCRIPTS_DIRECTORY / "question_log.py")
+        text = f"password={VALUE}"
+
+        self.assertEqual(question_log.SECRET_MARK, MASK)
+        self.assertEqual(
+            secret_prose._write_marks(text, question_log.find_secret_spans(text)),
+            question_log.mask_secrets(text),
+        )
 
 
 class AsksForSecretTest(unittest.TestCase):
@@ -370,6 +468,36 @@ class RemaskTest(unittest.TestCase):
             check=False,
             timeout=REMASK_SECONDS,
         )
+
+
+def _list_span_texts() -> list[str]:
+    return [
+        *MASKED_ONCE,
+        *PROSE,
+        f"password={API_KEY}",
+        f"주소 {CAPTURE_ADDRESS} 봄",
+        f'{{"secret":"{VALUE}","note":"plain"}}',
+        f"토큰 {ANGLE_MARK} 받음",
+        f"Mypassword{MASK}{VALUE}",
+        f"비밀번호는 {VALUE}\n다음 줄",
+    ]
+
+
+def _check_spans_contract(test: unittest.TestCase, text: str) -> None:
+    spans = secret_prose.list_masked_spans(text)
+
+    test.assertEqual(secret_prose._write_marks(text, spans), secret_prose.mask_prose(text))
+    test.assertTrue(_are_ordered_and_apart(spans, len(text)))
+
+
+def _are_ordered_and_apart(spans: list[tuple[int, int]], length: int) -> bool:
+    return all(0 <= start < end <= length for start, end in spans) and all(
+        spans[index][1] <= spans[index + 1][0] for index in range(len(spans) - 1)
+    )
+
+
+def _read_spans(text: str) -> list[str]:
+    return [text[start:end] for start, end in secret_prose.list_masked_spans(text)]
 
 
 def _mask_both_ways(text: str) -> None:

@@ -64,7 +64,7 @@ def _read_module_folder(module: Any) -> Path:
 
 _reload_masking_modules()
 
-from secret_prose import MASKED_ANSWER, asks_for_secret, mask_prose
+from secret_prose import MASK, MASKED_ANSWER, asks_for_secret, list_masked_spans, mask_prose
 
 LOG_DIRECTORY = Path.home() / ".claude" / "question-log"
 NOTES_DIRECTORY = Path.home() / "Documents" / "session-notes"
@@ -232,9 +232,12 @@ _STOP_WORDS = frozenset(
 # The masking rules this file uses, as the first 16 hex digits of the SHA-256 of secret_prose.py, secret_text.py,
 # and secret_files.py in that order. The second brain dates its masked copies by this file's own bytes, so a change to
 # those rules must change this line too; a test checks that it does (plan-mask-merge, 2026-12-23).
-PROSE_RULES_DIGEST = "0d0ce00107d94259"
-# The name the hooks and the second brain call.
+PROSE_RULES_DIGEST = "93fec69b6514e1fa"
+# The names the hooks and the second brain call. The second brain also reads the spans and the mark to put back the
+# quotes and line breaks a mark took with a secret, which it had to guess (plan-knowhow-stage3b-redo, 2026-12-31).
 mask_secrets = mask_prose
+find_secret_spans = list_masked_spans
+SECRET_MARK = MASK
 
 
 def _check_masking_place() -> None:
