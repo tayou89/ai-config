@@ -98,6 +98,11 @@ _RUNNING_RECORD_FILE = "running.json"
 _NO_WAIT_SECONDS = 0.0
 _LOCK_POLL_SECONDS = 0.05
 _INTERRUPTED_PREFIX = "interrupted-"
+_INSTRUCTIONS_NOTE = (
+    "The weekly run's instructions arrive as the first prompt and are kept in {path}; after the conversation is"
+    " summarized, read that file again with the file-reading tool before going on, rather than searching the"
+    " conversation records."
+)
 _STARTED_AT_KEY = "started_at"
 _RUN_ID_KEY = "run_id"
 _PROCESS_KEY = "process"
@@ -301,6 +306,7 @@ def _run_claude(session: str, options: _RunOptions) -> int | None:
         _EFFORT,
         "--disallowedTools",
         *_DENIED_TOOLS,
+        *_make_instruction_note(options),
     ]
     previous_handlers = {number: signal.getsignal(number) for number in _STOP_SIGNALS}
     process: subprocess.Popen[bytes] | None = None
@@ -371,6 +377,15 @@ def _make_prompt(options: _RunOptions) -> str:
         return _REHEARSAL_PROMPT
     else:
         return f'<scheduled-task name="{_TASK_NAME}">\n{_read_instructions()}\n</scheduled-task>'
+
+
+def _make_instruction_note(options: _RunOptions) -> list[str]:
+    """A summary keeps the system prompt but may drop the first prompt, and the 2026-12-28 run, after losing it, searched
+    its own conversation record with commands the don't-ask mode refused."""
+    if options.rehearsal:
+        return []
+    else:
+        return ["--append-system-prompt", _INSTRUCTIONS_NOTE.format(path=_INSTRUCTIONS_FILE)]
 
 
 def _read_instructions() -> str:
