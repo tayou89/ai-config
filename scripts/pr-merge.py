@@ -28,7 +28,9 @@ name, among every job of each run's latest attempt, and every such job
 must have succeeded. It reads every page of those records, and reads them
 again while they change under the reading. A run still going, or one whose
 newest attempt GitHub has not listed jobs for yet, is waited for, and a run
-that ended badly before any job ran is refused. Checks and statuses from
+that ended badly before any job ran is refused; --wait does not wait for a
+required check that has not started once a run on the head finished without
+passing (2026-12-31). Checks and statuses from
 outside GitHub Actions cannot be read that way, so it also refuses a pull
 request whose merge state GitHub reports as having a check or status that
 has not passed, as blocked by the repository's rules, as behind the base,
@@ -89,8 +91,10 @@ other required check passed, and no other job ended without passing. A key
 that cannot read that annotation, as a fine-grained key cannot, leaves the
 check to the session. Since the shortage lasts minutes, it pauses 2, 5,
 then 10 minutes before the re-runs, outside the integration lock unless the
-caller holds it, and ends a pause early when the pull request changes.
-Inside the lock it reads those again, has
+caller holds it, and ends a pause early when the pull request changes; it has
+workflow_rerun.py judge the workflows before the pause too, so a re-run it
+cannot vouch for is refused at once (2026-12-31). Inside the lock it reads
+those again, has
 workflow_rerun.py judge the workflows as they are then, and records the
 request in the shared Git folder (pr-merge-reruns.json) before sending it,
 so the sessions sharing this clone ask once per head, check, and attempt,
@@ -892,7 +896,7 @@ def recover_unacquired_checks(
         shared = list_shared_run_problems(eligible)
 
         if len(eligible) == len(names) and not shared:
-            return pause_and_rerun(root, pull_request, eligible, required, limit, holds_lock)
+            return judge_and_pause(root, pull_request, eligible, required, limit, holds_lock)
         elif shared:
             print_problems(NOT_RERUN_HEADING, shared)
             return Recovery(pull_request, False)
@@ -931,6 +935,27 @@ def list_shared_run_problems(checks: Sequence[CancelledCheck]) -> list[str]:
     ]
 
 
+def judge_and_pause(
+    root: Path,
+    pull_request: PullRequest,
+    checks: Sequence[CancelledCheck],
+    required: Sequence[str],
+    limit: WaitLimit,
+    holds_lock: bool,
+) -> Recovery:
+    """Judge the workflows before the pause too, so a repository whose re-run workflow_rerun.py cannot vouch for is
+    refused at once rather than after minutes of pause (personal-website, 2026-12-31: a Pages deploy file made every
+    re-run there wait 2 minutes, then refused); the judgment inside the lock after the pause still decides. A wait too
+    short for the pause is left to pause_and_rerun to report, judging nothing."""
+    refusals = list_workflow_refusals(root, checks, limit) if is_pause_within_wait(checks, limit) else []
+
+    if refusals:
+        print_problems(NOT_RERUN_HEADING, refusals)
+        return read_recovery_after_refusal(pull_request, required)
+    else:
+        return pause_and_rerun(root, pull_request, checks, required, limit, holds_lock)
+
+
 def pause_and_rerun(
     root: Path,
     pull_request: PullRequest,
@@ -941,9 +966,9 @@ def pause_and_rerun(
 ) -> Recovery:
     """Pause before asking, longer at each attempt, since the runner shortage lasts minutes, and ask only when the
     pull request still shows the same cancelled checks once the pause ends."""
-    pause_seconds = RERUN_DELAY_SECONDS[max(check.attempt for check in checks) - FIRST_ATTEMPT]
+    pause_seconds = read_pause_seconds(checks)
 
-    if limit.read_seconds_left() > pause_seconds:
+    if is_pause_within_wait(checks, limit):
         latest = pause_before_rerun(pull_request, required, time.monotonic() + pause_seconds, limit)
 
         return rerun_after_pause(root, pull_request, latest, checks, required, limit, holds_lock)
@@ -952,6 +977,14 @@ def pause_and_rerun(
             NOT_RERUN_HEADING, [f"the wait ends before the {pause_seconds:.0f}-second pause before the re-run"]
         )
         return Recovery(pull_request, False)
+
+
+def read_pause_seconds(checks: Sequence[CancelledCheck]) -> float:
+    return RERUN_DELAY_SECONDS[max(check.attempt for check in checks) - FIRST_ATTEMPT]
+
+
+def is_pause_within_wait(checks: Sequence[CancelledCheck], limit: WaitLimit) -> bool:
+    return limit.read_seconds_left() > read_pause_seconds(checks)
 
 
 def pause_before_rerun(
@@ -1195,13 +1228,20 @@ def list_rerun_problems(
     limit: WaitLimit,
 ) -> list[str]:
     """The checks again, then the workflows judged now, since another merge may have changed them while this waited."""
-    deadline = min(limit.deadline, time.monotonic() + RERUN_JUDGMENT_SECONDS)
     problems = [
         f"{check.name!r}: {problem}" for check in checks for problem in list_check_problems_again(head, check, asked)
     ]
+
+    return problems or list_workflow_refusals(root, checks, limit)
+
+
+def list_workflow_refusals(root: Path, checks: Sequence[CancelledCheck], limit: WaitLimit) -> list[str]:
+    """workflow_rerun.py's reasons against re-running the checks' workflow runs, judged on the workflows as they are
+    now; empty when it allows every one."""
+    deadline = min(limit.deadline, time.monotonic() + RERUN_JUDGMENT_SECONDS)
     run_ids = sorted({check.run_id for check in checks})
 
-    return problems or [reason for run_id in run_ids for reason in judge_rerun(str(run_id), root, deadline).reasons]
+    return [reason for run_id in run_ids for reason in judge_rerun(str(run_id), root, deadline).reasons]
 
 
 def list_check_problems_again(head: str, check: CancelledCheck, asked: Sequence[str]) -> list[str]:
@@ -1658,10 +1698,24 @@ def is_waiting_for_checks(pull_request: PullRequest, required: Sequence[str]) ->
 
 
 def is_waiting_for_required_checks(pull_request: PullRequest, required: Sequence[str]) -> bool:
+    """A required check that has not finished, or one not started while no finished run that did not pass explains it.
+
+    A finished run starts no job later unless someone re-runs it, which is_waiting_for_runs then waits for, so a
+    required check it would have held never appears, and the merge step refuses the head anyway, for that run or its
+    jobs; such as a run GitHub ended before any job, which the spending cap may also cause (not seen live), or one whose
+    failed first jobs left the required job unmade (review of personal-website's checks split, 2026-12-31: --wait would
+    wait out its 120 minutes)."""
     entries = [entry for entry in pull_request.checks if read_check_name(entry) in required]
     started = {read_check_name(entry) for entry in entries}
+    is_missing = not set(required) <= started
 
-    return not set(required) <= started or not all(is_finished(entry) for entry in entries)
+    return (is_missing and not has_finished_unpassed_run(pull_request)) or not all(
+        is_finished(entry) for entry in entries
+    )
+
+
+def has_finished_unpassed_run(pull_request: PullRequest) -> bool:
+    return any(is_finished(run) and not is_github_passing(run) for run in pull_request.runs)
 
 
 def is_waiting_for_runs(pull_request: PullRequest) -> bool:
