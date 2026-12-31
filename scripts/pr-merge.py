@@ -152,7 +152,7 @@ from integration_commands import (
     run_required,
 )
 from integration_lock import DEFAULT_WAIT_SECONDS, LockTimeoutError, hold_integration_lock
-from project_rules import list_not_main_role_titles, list_role_titles
+from project_rules import read_master_titles
 from reverted_lines import RevertedChange, find_reverted_changes
 from workflow_policy import (
     NO_ORIGINAL_CHECKOUT_MESSAGE,
@@ -1513,11 +1513,10 @@ def read_repository_name(url: str) -> str:
 
 
 def read_master_title(root: Path) -> str:
-    """The project's one main role title, which the project master holds; with several or none, the master is named
-    by role."""
-    titles = sorted(list_role_titles(root) - list_not_main_role_titles(root))
+    """The project master's current title from its role list; without one, the master is named by role."""
+    titles = read_master_titles(root)
 
-    return titles[0] if len(titles) == 1 else DEFAULT_OWNER
+    return titles.current if titles is not None else DEFAULT_OWNER
 
 
 def report_automatic_deletion(branch: str) -> None:
