@@ -243,6 +243,7 @@ RUNTIME_SCRIPTS = (
     "plain_files.py",
     "patch_files.py",
     "tool_protocol.py",
+    "command_deadline.py",
     "hook_failure.py",
     "back-reference-hook.py",
     "bulletin_lines.py",

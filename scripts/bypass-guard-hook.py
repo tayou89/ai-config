@@ -1740,6 +1740,7 @@ _SAFETY_SCRIPTS = frozenset(
         "check-commit",
         "claude-commit",
         "command_calls",
+        "command_deadline",
         "command_reading",
         "commit_arguments",
         "dialog_relay",
