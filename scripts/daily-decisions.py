@@ -64,6 +64,7 @@ from pathlib import Path
 from typing import Any
 
 from atomic_write import replace_file
+from command_deadline import run_within
 from decision_mail import (
     Mail,
     MailKind,
@@ -1665,14 +1666,7 @@ def _list_pull_requests(repository: _Repository, today: datetime.date) -> list[d
             "--json",
             _PULL_REQUEST_FIELDS,
         ]
-        result = subprocess.run(
-            command,
-            capture_output=True,
-            text=True,
-            encoding=_ENCODING,
-            timeout=_GH_TIMEOUT_SECONDS,
-            check=False,
-        )
+        result = run_within(command, _GH_TIMEOUT_SECONDS, text=True, encoding=_ENCODING)
 
         return _parse_pull_requests(result.stdout) if result.returncode == 0 else f"gh exited {result.returncode}"
     except subprocess.TimeoutExpired:

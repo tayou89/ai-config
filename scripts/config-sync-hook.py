@@ -29,6 +29,7 @@ import time
 from pathlib import Path
 from typing import Any, NamedTuple
 
+from command_deadline import run_group_within
 from tool_protocol import ToolProtocol, print_answer, select_protocol
 
 
@@ -171,15 +172,12 @@ def _read_check_result(checkout: Path, config_directory: Path) -> _Notice | None
 def _run_install_check(checkout: Path, options: list[str], deadline: float) -> subprocess.CompletedProcess[str]:
     environment = {**os.environ, "GIT_TERMINAL_PROMPT": "0", "GCM_INTERACTIVE": "never"}
 
-    return subprocess.run(
+    return run_group_within(
         [sys.executable, "-I", "-X", "utf8", str(checkout / _INSTALL_SCRIPT), *options],
+        max(deadline - time.monotonic(), 0.1),
         stdin=subprocess.DEVNULL,
-        capture_output=True,
-        text=True,
         encoding="utf-8",
-        timeout=max(deadline - time.monotonic(), 0.1),
         env=environment,
-        check=False,
     )
 
 

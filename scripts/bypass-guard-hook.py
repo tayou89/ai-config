@@ -57,6 +57,7 @@ try:
         reads_program_from_stdin,
         reads_remote_program_input,
     )
+    from command_deadline import run_within
     from command_reading import (
         CODE_INTERPRETERS,
         REMOTE_ORIGIN_PREFIX,
@@ -5518,14 +5519,12 @@ def _changes_safety_files(call: CommandCall, merge_index: int) -> bool:
 def _list_pull_request_files(cwd: str | None, selection: list[str]) -> list[str] | None:
     """The files a pull request changes, as GitHub lists them, or None when gh cannot answer in time."""
     try:
-        result = subprocess.run(
+        result = run_within(
             [_GH_PROGRAM, *_PULL_REQUEST_FILES_ARGUMENTS, *selection],
+            _PULL_REQUEST_TIMEOUT_SECONDS,
+            text=True,
             cwd=cwd,
             stdin=subprocess.DEVNULL,
-            capture_output=True,
-            text=True,
-            timeout=_PULL_REQUEST_TIMEOUT_SECONDS,
-            check=False,
         )
 
         return result.stdout.splitlines() if result.returncode == _EXIT_SUCCESS else None

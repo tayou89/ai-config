@@ -77,6 +77,7 @@ from pathlib import Path
 from typing import Any
 from urllib.parse import quote, urlparse
 
+from command_deadline import run_within
 from shell_command import CommandCall, is_disk_remote, is_own_github_owner
 
 RUN_PATH = "repos/{repository}/actions/runs/{run}"
@@ -530,16 +531,7 @@ def _run_program(
         raise _ReadError(f"the time for reading {source} ran out")
     else:
         try:
-            return subprocess.run(
-                command,
-                cwd=cwd,
-                stdin=subprocess.DEVNULL,
-                capture_output=True,
-                text=True,
-                encoding=ENCODING,
-                timeout=seconds,
-                check=False,
-            )
+            return run_within(command, seconds, text=True, cwd=cwd, stdin=subprocess.DEVNULL, encoding=ENCODING)
         except (OSError, subprocess.TimeoutExpired) as error:
             raise _ReadError(f"{' '.join([os.path.basename(command[0]), *command[1:]])}: {error}") from error
 

@@ -181,7 +181,21 @@ from dataclasses import dataclass, replace
 from enum import Enum, auto
 from functools import cached_property
 from pathlib import Path, PurePath, PurePosixPath
-from typing import Any, Callable, Dict, FrozenSet, Iterator, List, Mapping, Protocol, Sequence, Set, TextIO, Tuple
+from typing import (
+    Any,
+    Callable,
+    Dict,
+    FrozenSet,
+    Iterator,
+    List,
+    Mapping,
+    Protocol,
+    Sequence,
+    Set,
+    TextIO,
+    Tuple,
+    TypeVar,
+)
 
 if sys.platform != "win32":
     import fcntl
@@ -610,6 +624,13 @@ MARKETPLACE_OPTION = "--marketplace"
 # catch-up and 25 in the session-start hook, so it gets the login shell probe's 5.
 TOOL_READ_SECONDS = 30.0
 TOOL_VERSION_SECONDS = 5.0
+# A fetch or ls-remote of this repository's remote gets integration_commands.COMMAND_TIMEOUT_SECONDS, the merge
+# tools' limit for the same GitHub reads.
+GIT_NETWORK_SECONDS = 120.0
+WAIT_SLICE_SECONDS = 2.0
+STOP_GRACE_SECONDS = 2.0
+_SLEEP_COUNTING_CLOCK: int | None = getattr(time, "CLOCK_BOOTTIME", getattr(time, "CLOCK_MONOTONIC", None))
+_Output = TypeVar("_Output", str, bytes)
 TOML_TOP_LEVEL_KEY = re.compile(r"^\s*([A-Za-z0-9_-]+)\s*=")
 DIFF_PREVIEW_LINES = 40
 CODEX_RULES_DIRECTORY = "rules"
@@ -1142,20 +1163,103 @@ class KeyOwnership:
         return key in self.keys or any(key == table or key.startswith(table + ".") for table in self.tables)
 
 
+# A copy of command_deadline.py's waiting, since this installer reads no other module of the checkout (see
+# INTEGRATION_LOCK_FILE); tests/test_command_deadline.py holds the two copies to the same text.
+def read_sleep_counting_seconds() -> float:
+    if _SLEEP_COUNTING_CLOCK is None:
+        return time.monotonic()
+    else:
+        return time.clock_gettime(_SLEEP_COUNTING_CLOCK)
+
+
+def communicate_within(process: subprocess.Popen[_Output], seconds: float | None) -> tuple[_Output, _Output]:
+    """Popen.communicate with its limit in sleep-counting seconds: each wait lasts at most WAIT_SLICE_SECONDS of
+    awake time, so a limit that passed while the computer slept ends the command within seconds of waking. It takes no
+    input: after a timed-out wait CPython cannot send the rest of it (3.9.6 and 3.12.16 hang or raise ValueError)."""
+    if seconds is None:
+        return process.communicate()
+    else:
+        end = read_sleep_counting_seconds() + seconds
+        output = _communicate_slice(process, end, seconds)
+
+        while output is None:
+            output = _communicate_slice(process, end, seconds)
+        return output
+
+
+def _end_command(process: subprocess.Popen[Any]) -> None:
+    """Ask the command to stop before killing it: git ends the git-remote-https it started when asked, but leaves it
+    running when killed (tested 2027-01-01). The kill and the wait run even if a second interruption comes."""
+    try:
+        process.terminate()
+        with suppress(subprocess.TimeoutExpired):
+            process.wait(timeout=STOP_GRACE_SECONDS)
+    finally:
+        process.kill()
+        process.wait()
+
+
+def _communicate_slice(
+    process: subprocess.Popen[_Output],
+    end: float,
+    seconds: float,
+) -> tuple[_Output, _Output] | None:
+    """One short wait: the output once the command ended, None while time is left, TimeoutExpired once it is not."""
+    left = end - read_sleep_counting_seconds()
+
+    try:
+        return process.communicate(timeout=max(0.0, min(left, WAIT_SLICE_SECONDS)))
+    except subprocess.TimeoutExpired as error:
+        if read_sleep_counting_seconds() < end:
+            return None
+        else:
+            raise subprocess.TimeoutExpired(process.args, seconds, error.output, error.stderr) from None
+
+
 def run_command(arguments: Sequence[str], timeout: float | None = None) -> "subprocess.CompletedProcess[str]":
     """Each command gets the install lock this run holds, if any, so a command still writing after its installer was
-    killed, such as a plugin install, keeps the next install waiting until it ends too."""
+    killed, such as a plugin install, keeps the next install waiting until it ends too. A command with a time limit
+    counts any time this computer slept and stays in this run's process group, so a step runner that ends the group
+    ends it too (review, 2027-01-01)."""
     locks = find_held_locks()
+    environment = make_locked_environment(os.environ) if locks else None
 
-    return subprocess.run(
+    if timeout is None:
+        return subprocess.run(
+            list(arguments),
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            pass_fds=locks,
+            env=environment,
+        )
+    else:
+        return run_timed_command(arguments, timeout, locks, environment)
+
+
+def run_timed_command(
+    arguments: Sequence[str],
+    timeout: float,
+    locks: Sequence[int],
+    environment: dict[str, str] | None,
+) -> subprocess.CompletedProcess[str]:
+    """Past its limit a command is asked to stop before it is killed: git then ends the git-remote-https it started,
+    which would otherwise keep the lock it inherited (tested 2027-01-01)."""
+    with subprocess.Popen(
         list(arguments),
-        capture_output=True,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
         text=True,
         encoding="utf-8",
-        timeout=timeout,
         pass_fds=locks,
-        env=make_locked_environment(os.environ) if locks else None,
-    )
+        env=environment,
+    ) as process:
+        try:
+            output, error_output = communicate_within(process, timeout)
+        except BaseException:
+            _end_command(process)
+            raise
+    return subprocess.CompletedProcess(list(arguments), process.returncode, output, error_output)
 
 
 def run_isolated_command(arguments: Sequence[str], timeout: float) -> subprocess.CompletedProcess[str]:
@@ -1206,7 +1310,7 @@ def run_in_own_group(arguments: Sequence[str], timeout: float | None, stderr: in
         env=environment,
     ) as process:
         try:
-            output, error_output = process.communicate(timeout=timeout)
+            output, error_output = communicate_within(process, timeout)
         finally:
             if is_group_alive(process):
                 end_process_group(process, ISOLATED_END_GRACE_SECONDS, ISOLATED_END_GRACE_SECONDS)
@@ -2707,7 +2811,11 @@ def holds_commit_after_fetching(run: Runner, repository: str, tip: str, commit: 
     if is_ancestor(run, repository, commit, tip):
         return True
     else:
-        fetch = run(["git", "-C", repository, "fetch", "--quiet", DEFAULT_REMOTE])
+        fetch = run_within_limit(
+            run,
+            ["git", "-C", repository, "fetch", "--quiet", DEFAULT_REMOTE],
+            GIT_NETWORK_SECONDS,
+        )
 
         return fetch.returncode == 0 and is_ancestor(run, repository, commit, tip)
 
@@ -2771,7 +2879,11 @@ def make_head_repair_step(repository: str) -> str:
 
 def read_remote_head_branch(run: Runner, repository: str) -> str:
     """Ask the remote first, since its default branch can change; else use the remote HEAD recorded at clone time."""
-    asked = run(["git", "-C", repository, "ls-remote", "--symref", DEFAULT_REMOTE, "HEAD"])
+    asked = run_within_limit(
+        run,
+        ["git", "-C", repository, "ls-remote", "--symref", DEFAULT_REMOTE, "HEAD"],
+        GIT_NETWORK_SECONDS,
+    )
     lines = [line for line in asked.stdout.splitlines() if line.startswith(SYMBOLIC_REF_PREFIX)]
     named = [line[len(SYMBOLIC_REF_PREFIX) :].split()[0] for line in lines]
 
@@ -2911,7 +3023,7 @@ def check_branch_lookup_answered(result: subprocess.CompletedProcess[str], repos
 def fetch_reviewed_branch(run: Runner, source: Path) -> None:
     """A checkout compares with origin as it is now; the fetch updates the source's record of origin, as any fetch
     there does."""
-    fetch = run(["git", "-C", str(source), "fetch", "--quiet", DEFAULT_REMOTE])
+    fetch = run_within_limit(run, ["git", "-C", str(source), "fetch", "--quiet", DEFAULT_REMOTE], GIT_NETWORK_SECONDS)
 
     if fetch.returncode != 0:
         print(f"Could not fetch {DEFAULT_REMOTE}, so this compares with its default branch as fetched last.")
@@ -5028,7 +5140,7 @@ def run_from_upstream(
     the commit comes from the source repository, so a clone of a task worktree installs main, not the task branch."""
     source = find_source_repository(run, repository_root)
     repository = str(source)
-    fetch = run(["git", "-C", repository, "fetch", "--quiet", DEFAULT_REMOTE])
+    fetch = run_within_limit(run, ["git", "-C", repository, "fetch", "--quiet", DEFAULT_REMOTE], GIT_NETWORK_SECONDS)
     name, tip = read_default_branch(run, repository)
 
     check_recorded_default_branch(run, repository, name)
@@ -5121,7 +5233,7 @@ def check_install_source(options: Options, is_copy: bool) -> None:
             fetch_reviewed_branch(run_command, source)
         check_reviewed_source(run_command, REPOSITORY_ROOT, source, is_copy)
     else:
-        run_command(["git", "-C", str(REPOSITORY_ROOT), "fetch", "--quiet"])
+        run_within_limit(run_command, ["git", "-C", str(REPOSITORY_ROOT), "fetch", "--quiet"], GIT_NETWORK_SECONDS)
         check_repository_clean(run_command, REPOSITORY_ROOT)
         check_repository_up_to_date(run_command, REPOSITORY_ROOT)
 
@@ -5561,7 +5673,7 @@ def run_grouped_step(arguments: Sequence[str], seconds: float, lock_descriptor: 
     )
 
     try:
-        output, errors = process.communicate(timeout=seconds)
+        output, errors = communicate_within(process, seconds)
     except subprocess.TimeoutExpired:
         is_empty = end_process_group(process, END_GRACE_SECONDS)
         output, errors = read_remaining_output(process)

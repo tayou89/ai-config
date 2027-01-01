@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import ast
 import fcntl
 import importlib
 import itertools
@@ -19,10 +20,11 @@ from pathlib import Path
 from typing import Any
 from unittest import mock
 
-from workflow_world import SCRIPTS_DIRECTORY, add_scripts_path
+from workflow_world import SCRIPTS_DIRECTORY, add_scripts_path, load_script
 
 add_scripts_path()
 command_deadline = importlib.import_module("command_deadline")
+install = load_script("install")
 ENCODING = "utf-8"
 SHORT_SLICE_SECONDS = 0.1
 READINGS_BEFORE_SLEEP = 2
@@ -43,6 +45,10 @@ GROUP_CALLER = "import sys; sys.path.insert(0, sys.argv[1]); import command_dead
 READY_LIMIT_SECONDS = 15
 START_WAIT_SECONDS = 10.0
 START_POLL_SECONDS = 0.05
+COPIED_FUNCTIONS = frozenset(
+    {"read_sleep_counting_seconds", "communicate_within", "_end_command", "_communicate_slice"}
+)
+COPIED_CONSTANTS = frozenset({"WAIT_SLICE_SECONDS", "STOP_GRACE_SECONDS", "_SLEEP_COUNTING_CLOCK", "_Output"})
 
 
 def is_alive(pid: int) -> bool:
@@ -370,3 +376,57 @@ class RunGroupWithinTest(unittest.TestCase):
     def _assert_command_gone_with_its_lock(self) -> None:
         self.assertFalse(is_alive(int(self.pid_path.read_text())))
         self.assertTrue(is_lock_free(self.lock_path))
+
+
+class InstallCopyTest(unittest.TestCase):
+    """install.py runs alone and reads no other module, so it keeps a copy of the waiting; the copy stays the same."""
+
+    def test_install_keeps_the_same_waiting(self) -> None:
+        copied = read_copied_parts("install.py")
+
+        self.assertEqual(set(copied), COPIED_FUNCTIONS | COPIED_CONSTANTS)
+        self.assertEqual(copied, read_copied_parts("command_deadline.py"))
+
+
+class InstallGroupedStepTest(unittest.TestCase):
+    """install.py's own step runner waits with the copy, so a step past its limit while the computer slept is cut off."""
+
+    def test_a_grouped_step_past_its_limit_during_sleep_is_cut_off(self) -> None:
+        read_jumping_seconds = make_jumping_clock(install.read_sleep_counting_seconds)
+
+        with (
+            mock.patch.object(install, "WAIT_SLICE_SECONDS", SHORT_SLICE_SECONDS),
+            mock.patch.object(install, "read_sleep_counting_seconds", read_jumping_seconds),
+        ):
+            result = install.run_grouped_step(["sleep", "30"], 120, None)
+        self.assertTrue(result.timed_out)
+        self.assertTrue(result.group_empty)
+
+
+def read_copied_parts(file_name: str) -> dict[str, str]:
+    """Each copied definition's syntax tree by name, so a difference in layout or comments does not count and a
+    definition missing from either file does."""
+    source = (SCRIPTS_DIRECTORY / file_name).read_text(encoding=ENCODING)
+    found: dict[str, str] = {}
+
+    for node in ast.parse(source).body:
+        name = read_definition_name(node)
+
+        if name in COPIED_FUNCTIONS | COPIED_CONSTANTS:
+            found[name] = ast.dump(node)
+    return found
+
+
+def read_definition_name(node: ast.stmt) -> str:
+    if isinstance(node, ast.FunctionDef):
+        return node.name
+    elif isinstance(node, ast.Assign) and isinstance(node.targets[0], ast.Name):
+        return node.targets[0].id
+    elif isinstance(node, ast.AnnAssign) and isinstance(node.target, ast.Name):
+        return node.target.id
+    else:
+        return ""
+
+
+if __name__ == "__main__":
+    unittest.main()
