@@ -94,6 +94,10 @@ OWNER_WORDS = "owns it and may still work there"
 HEAD_LOG_PATH = Path("logs") / "HEAD"
 WORKTREES_PATH = Path(".claude") / "worktrees"
 MERGE_WAIT = ["--wait", "--poll-seconds", "0.05"]
+BASE_READ = ("git", "ls-remote")
+PULL_REQUEST_LIST = ("gh", "list")
+TASK_BRANCH_READ = ("git", "refs/heads/task-a")
+NO_STUCK_COMMAND = ("git", "no-such-word")
 RESTORE_LIST_LINE = "Restore list: "
 CHECK_ORDER = ("list_process_problems", "list_orca_problems", "read_integration", "list_file_problems", "remove")
 LS_FILES = "ls-files"
@@ -1811,6 +1815,73 @@ class CleanupPatternTest(unittest.TestCase):
         entries = cleanup.parse_status_entries(b" R new\0old\0R  moved\0source\0C  copy\0origin\nal\0?? other\0")
 
         self.assertEqual(entries, [(b" R", b"new"), (b"R ", b"moved"), (b"C ", b"copy"), (b"??", b"other")])
+
+
+class CleanupUnknownAnswerTest(unittest.TestCase):
+    def setUp(self) -> None:
+        folder = os.getcwd()
+        self.cleanup_world = CleanupWorld(PULL_REQUEST_POLICY)
+        self.world = self.cleanup_world.world
+
+        self.addCleanup(self.world.close)
+        self.worktree, _ = self.cleanup_world.make_task(1, "task-a")
+        try:
+            merged = merge_on_test_time(self, self.world, self.worktree, SleepClock())
+        finally:
+            os.chdir(folder)
+        self.assertEqual(merged.returncode, 0, merged.stderr)
+
+    def test_a_query_without_answer_before_removal_removes_nothing(self) -> None:
+        for stuck in (BASE_READ, PULL_REQUEST_LIST):
+            with self.subTest(stuck=stuck):
+                returncode, output = self._run_cleanup_with_stuck(stuck)
+
+                self.assertEqual(returncode, EXIT_COMMAND_FAILED, output)
+                self.assertIn("got no answer within", output)
+                self.assertTrue(self.worktree.exists())
+                self.assertTrue(self.cleanup_world.has_branch("task-a"))
+
+    def test_a_branch_check_without_answer_after_removal_keeps_the_github_branch(self) -> None:
+        returncode, output = self._run_cleanup_with_stuck(TASK_BRANCH_READ)
+
+        self.assertEqual(returncode, 0, output)
+        self.assertFalse(self.worktree.exists())
+        self.assertTrue(self.cleanup_world.has_remote_branch("task-a"))
+        self.assertIn("could not be checked", output)
+        self.assertNotIn("--force-with-lease", output)
+
+    def test_the_same_cleanup_without_a_stuck_query_removes_the_worktree(self) -> None:
+        returncode, output = self._run_cleanup_with_stuck(NO_STUCK_COMMAND)
+
+        self.assertEqual(returncode, 0, output)
+        self.assertFalse(self.worktree.exists())
+        self.assertIn("--force-with-lease", output)
+
+    def _run_cleanup_with_stuck(self, stuck: tuple[str, str]) -> tuple[int, str]:
+        program, word = stuck
+        cleanup = load_script("worktree-cleanup")
+        commands = sys.modules[cleanup.run_command.__module__]
+        real = commands.run_within
+        stdout = io.StringIO()
+        stderr = io.StringIO()
+
+        def run_or_stop(arguments: Sequence[str], seconds: float | None, **options: Any) -> Any:
+            if arguments[0] == program and any(argument.endswith(word) for argument in arguments):
+                raise subprocess.TimeoutExpired(list(arguments), seconds or 0)
+            else:
+                return real(arguments, seconds, **options)
+
+        self.addCleanup(os.chdir, os.getcwd())
+        os.chdir(self.world.root)
+        with (
+            mock.patch.dict(os.environ, self.world.environment, clear=True),
+            mock.patch.object(commands, "run_within", run_or_stop),
+            self.world.answer_gh_in_process(),
+            contextlib.redirect_stdout(stdout),
+            contextlib.redirect_stderr(stderr),
+        ):
+            returncode = cleanup.main([str(self.worktree)])
+        return returncode, stdout.getvalue() + stderr.getvalue()
 
 
 if __name__ == "__main__":

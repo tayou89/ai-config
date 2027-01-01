@@ -58,6 +58,18 @@ NOT_EXECUTABLE_MODE = 0o644
 CHECK_RAN_MARK = "check-ran"
 REFUSING_HOOK = "#!/bin/sh\necho the original checkout's check ran >&2\nexit 1\n"
 MARKING_HOOK = f"#!/bin/sh\ntouch {CHECK_RAN_MARK}\n"
+NETWORK_WORDS = frozenset({"clone", "fetch", "ls-remote", "pull", "push"})
+NO_PROCESS_GROUPS_REASON = "uses process groups and the sleep command"
+MODULE_LEVEL = "<module>"
+RUNNER_TAKING_FUNCTIONS = ("clone_commit", "has_commit_after_fetching")
+LIMITED_NETWORK_FUNCTIONS = (
+    "fetch_if_stale",
+    "holds_commit_after_fetching",
+    "read_remote_head_branch",
+    "fetch_reviewed_branch",
+    "run_from_upstream",
+    "check_install_source",
+)
 PLAIN_HOOK_TEXT = "#!/bin/sh\n"
 SCRIPT_HOOK = "another tool's hook"
 LINK_HOOK = "a link to a marked file"
@@ -3784,7 +3796,7 @@ class FromUpstreamTest(unittest.TestCase):
     def test_a_failed_clone_leaves_no_copy(self):
         calls: list[list[str]] = []
 
-        def run(arguments: Sequence[str]) -> subprocess.CompletedProcess[str]:
+        def run(arguments: Sequence[str], timeout: float | None = None) -> subprocess.CompletedProcess[str]:
             is_clone = list(arguments[:2]) == ["git", "clone"]
 
             calls.append(list(arguments))
@@ -4470,7 +4482,7 @@ class ReviewedSourceTest(CheckoutRepositoriesTestCase):
         self._assert_stops(clone, install.EXIT_COMMAND_FAILED, "leads back")
 
     def test_a_status_git_cannot_read_stops(self):
-        def run(arguments: Sequence[str]) -> subprocess.CompletedProcess[str]:
+        def run(arguments: Sequence[str], timeout: float | None = None) -> subprocess.CompletedProcess[str]:
             return subprocess.CompletedProcess(arguments, 128, stdout="", stderr="not a repository")
 
         with self.assertRaises(install.InstallError) as raised:
@@ -4548,7 +4560,7 @@ class ReviewedSourceTest(CheckoutRepositoriesTestCase):
         answer = subprocess.CompletedProcess([], 128, "", "fatal: broken")
 
         with self.assertRaises(install.InstallError) as raised:
-            install.is_upstream_copy(lambda arguments: answer, copy)
+            install.is_upstream_copy(lambda arguments, timeout=None: answer, copy)
         self.assertEqual(raised.exception.exit_code, install.EXIT_COMMAND_FAILED)
 
     def test_a_folder_that_is_no_copy_asks_git_nothing(self) -> None:
@@ -5724,6 +5736,96 @@ class ReleaseOnWait(io.StringIO):
             self._release()
             self.released = True
         return super().write(text)
+
+
+class InstallNetworkTest(unittest.TestCase):
+    @unittest.skipIf(sys.platform == "win32", NO_PROCESS_GROUPS_REASON)
+    def test_a_timed_command_stays_in_this_process_group(self) -> None:
+        result = install.run_command([sys.executable, "-c", "import os; print(os.getpgrp())"], 5)
+
+        self.assertEqual(int(result.stdout), os.getpgrp())
+
+    @unittest.skipIf(sys.platform == "win32", NO_PROCESS_GROUPS_REASON)
+    def test_a_timed_command_past_its_limit_is_stopped(self) -> None:
+        with mock.patch.object(install, "WAIT_SLICE_SECONDS", 0.1), self.assertRaises(subprocess.TimeoutExpired):
+            install.run_command(["sleep", "30"], 0.5)
+
+    def test_a_fetch_without_answer_reads_as_failed(self) -> None:
+        limits: list[float | None] = []
+        output = io.StringIO()
+
+        def run_stuck(arguments: Sequence[str], timeout: float | None = None) -> subprocess.CompletedProcess[str]:
+            limits.append(timeout)
+            raise subprocess.TimeoutExpired(list(arguments), timeout or 0)
+
+        with redirect_stdout(output):
+            install.fetch_reviewed_branch(run_stuck, Path("/nowhere"))
+        self.assertEqual(limits, [install.GIT_NETWORK_SECONDS])
+        self.assertIn("Could not fetch", output.getvalue())
+
+    def test_every_fetch_and_remote_read_has_a_limit(self) -> None:
+        """Four fetches and one remote read had no limit before 2027-01-01; a new one without a limit fails here. The
+        two left take their runner from the caller: has_commit_after_fetching's only caller passes a Deadline's, and
+        clone_commit clones this computer's checkout. A command list built before the call is not seen, so install.py
+        keeps writing each one in the call."""
+        tree = ast.parse(INSTALL_SCRIPT.read_text(encoding="utf-8"))
+        reader = NetworkCallReader()
+
+        reader.visit(tree)
+        self.assertEqual(sorted(reader.limited), sorted(LIMITED_NETWORK_FUNCTIONS))
+        self.assertEqual(sorted(reader.unlimited), sorted(RUNNER_TAKING_FUNCTIONS))
+        self.assertEqual(read_runner_arguments(tree, "has_commit_after_fetching"), ["deadline.run"])
+
+
+class NetworkCallReader(ast.NodeVisitor):
+    """The functions holding a git fetch or remote read, as limited (120 seconds or a Deadline) or not."""
+
+    def __init__(self) -> None:
+        self.functions: list[str] = []
+        self.limited: list[str] = []
+        self.unlimited: list[str] = []
+
+    def visit_FunctionDef(self, node: ast.FunctionDef | ast.AsyncFunctionDef) -> None:
+        self.functions.append(node.name)
+        self.generic_visit(node)
+        self.functions.pop()
+
+    visit_AsyncFunctionDef = visit_FunctionDef
+
+    def visit_Call(self, node: ast.Call) -> None:
+        arguments = [*node.args, *(keyword.value for keyword in node.keywords)]
+
+        if any(is_network_arguments(argument) for argument in arguments):
+            found = self.limited if is_limited_call(node) else self.unlimited
+
+            found.append(self.functions[-1] if self.functions else MODULE_LEVEL)
+        self.generic_visit(node)
+
+
+def is_network_arguments(node: ast.expr) -> bool:
+    if isinstance(node, (ast.List, ast.Tuple)):
+        words = [element.value for element in node.elts if isinstance(element, ast.Constant)]
+
+        return bool(words) and words[0] == "git" and any(word in NETWORK_WORDS for word in words)
+    else:
+        return False
+
+
+def is_limited_call(node: ast.Call) -> bool:
+    if isinstance(node.func, ast.Name) and node.func.id == "run_within_limit":
+        return ast.unparse(node.args[-1]) == "GIT_NETWORK_SECONDS"
+    elif isinstance(node.func, ast.Attribute) and isinstance(node.func.value, ast.Call):
+        return ast.unparse(node.func.value.func) == "Deadline"
+    else:
+        return False
+
+
+def read_runner_arguments(tree: ast.Module, function: str) -> list[str]:
+    return [
+        ast.unparse(node.args[0])
+        for node in ast.walk(tree)
+        if isinstance(node, ast.Call) and ast.unparse(node.func) == function
+    ]
 
 
 if __name__ == "__main__":

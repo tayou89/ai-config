@@ -139,6 +139,8 @@ from integration_commands import (
     REMOTE,
     REMOTE_REF_PREFIX,
     CommandError,
+    CommandStartError,
+    CommandStoppedError,
     NotReadyError,
     announce_wait,
     git,
@@ -150,6 +152,7 @@ from integration_commands import (
     read_worktree_root,
     run_command,
     run_required,
+    run_script,
 )
 from integration_lock import DEFAULT_WAIT_SECONDS, LockTimeoutError, hold_integration_lock
 from project_rules import read_master_titles
@@ -186,6 +189,7 @@ SETTLING_MERGE_STATES = (UNSTABLE_MERGE_STATE, BLOCKED_MERGE_STATE, UNKNOWN_MERG
 GATE_PATHS = (POLICY_FILE, ".github/workflows/", ".githooks/", "scripts/check-commit.py", "scripts/install.py")
 CONFIRM_ATTEMPTS = 6
 CONFIRM_DELAY_SECONDS = 2.0
+MERGE_RERUN_NOTE = "running this again reads GitHub's state first and does not merge twice"
 MERGEABLE = "MERGEABLE"
 UPDATE_BRANCH_PATH = "repos/{{owner}}/{{repo}}/pulls/{number}/update-branch"
 REPOSITORY_PATH = "repos/{owner}/{repo}"
@@ -654,18 +658,8 @@ def merge_when_ready(root: Path, pull_request: PullRequest) -> MergeResult:
             raise NotReadyError(problems)
         else:
             warn_about_gate_changes(root, pull_request)
-            run_required(
-                [
-                    "gh",
-                    "pr",
-                    "merge",
-                    str(pull_request.number),
-                    "--squash",
-                    "--match-head-commit",
-                    pull_request.head_commit,
-                ],
-            )
-            merge_commit = confirm_merge(root, view_pull_request(str(pull_request.number)))
+            send_merge(pull_request)
+            merge_commit = confirm_merge(root, read_sent_merge(pull_request))
             warn_if_base_moved(root, merge_commit, base_tip)
             return MergeResult(pull_request, merge_commit)
 
@@ -1256,22 +1250,28 @@ def list_check_problems_again(head: str, check: CancelledCheck, asked: Sequence[
 
 
 def send_rerun(root: Path, head: str, check: CancelledCheck, limit: WaitLimit) -> bool:
+    key = make_rerun_key(head, check.name, check.attempt)
+
     if not limit.has_time_left():
         print(f"Not re-running {check.name!r}: {WAIT_OVER}.")
         return False
-    elif save_rerun_record(root, make_rerun_key(head, check.name, check.attempt)):
-        return post_rerun(check)
+    elif save_rerun_record(root, key):
+        return post_rerun(root, check, key)
     else:
         return False
 
 
-def post_rerun(check: CancelledCheck) -> bool:
+def post_rerun(root: Path, check: CancelledCheck, key: str) -> bool:
     try:
         run_required(["gh", "api", RERUN_PATH.format(job=check.job_id), "--method", "POST"])
         print(
             f"GitHub cancelled {check.name!r} because no hosted runner took it; re-running it ({check.attempt} of at most {MAX_RERUNS} re-runs, job {check.job_id})."
         )
         return True
+    except CommandStartError as error:
+        print(f"Asking GitHub to re-run {check.name!r} could not start ({error}), so nothing was sent.")
+        remove_rerun_record(root, key)
+        return False
     except CommandError as error:
         print(f"Asking GitHub to re-run {check.name!r} failed ({error}); it may or may not have started, so it is not asked again.")
         return False
@@ -1302,16 +1302,27 @@ def read_rerun_record(root: Path) -> list[str]:
 def save_rerun_record(root: Path, key: str) -> bool:
     """Add the request before it is sent, so a lost answer still counts; False, with the reason, when it cannot."""
     try:
-        path = read_common_git_directory(root) / RERUN_RECORD_FILE
-        keys = [*read_rerun_record(root), key][-MAX_RERUN_RECORDS:]
-        temporary = path.with_name(f"{path.name}.{os.getpid()}")
-
-        temporary.write_text(json.dumps(keys, indent=1), encoding=ENCODING)
-        os.replace(temporary, path)
+        write_rerun_record(root, [*read_rerun_record(root), key][-MAX_RERUN_RECORDS:])
         return True
     except (OSError, CommandError) as error:
         print(f"Not re-running the cancelled check: could not record the request ({error}).")
         return False
+
+
+def remove_rerun_record(root: Path, key: str) -> None:
+    """A request that could not start sent nothing, so its record goes and the next run may ask again."""
+    try:
+        write_rerun_record(root, [kept for kept in read_rerun_record(root) if kept != key])
+    except (OSError, CommandError) as error:
+        print(f"Could not take the unsent re-run out of the record ({error}), so this clone does not ask for it again.")
+
+
+def write_rerun_record(root: Path, keys: list[str]) -> None:
+    path = read_common_git_directory(root) / RERUN_RECORD_FILE
+    temporary = path.with_name(f"{path.name}.{os.getpid()}")
+
+    temporary.write_text(json.dumps(keys, indent=1), encoding=ENCODING)
+    os.replace(temporary, path)
 
 
 def wait_after_rerun(
@@ -1536,7 +1547,7 @@ def run_branch_sweep(root: Path) -> None:
     arguments = [sys.executable, str(SWEEP_SCRIPT), "--after-merge", "--lock-wait", str(SWEEP_LOCK_WAIT_SECONDS)]
 
     try:
-        result = run_command(arguments, root)
+        result = run_script(arguments, root)
     except CommandError as error:
         print(f"Branch sweep stopped ({error}); the next merge sweeps again.")
     else:
@@ -1564,6 +1575,43 @@ def describe_check(entry: dict[str, Any]) -> str:
         return str(entry.get(STATUS_FIELD) or "not started")
 
 
+def send_merge(pull_request: PullRequest) -> None:
+    """A merge command stopped before it answered may have merged on GitHub, and so may one whose connection broke
+    after GitHub took it; the next run reads the state first (merge_when_ready), so it finishes that merge instead of
+    making a second one. One that could not start did nothing, so its error stays as it was."""
+    arguments = [
+        "gh",
+        "pr",
+        "merge",
+        str(pull_request.number),
+        "--squash",
+        "--match-head-commit",
+        pull_request.head_commit,
+    ]
+
+    try:
+        run_required(arguments)
+    except CommandStartError:
+        raise
+    except CommandStoppedError as error:
+        raise CommandStoppedError(
+            f"{error}. Whether GitHub merged {pull_request.url} is not known; {MERGE_RERUN_NOTE}",
+        ) from error
+    except CommandError as error:
+        raise CommandError(
+            f"{error}. If the connection broke rather than GitHub refusing the merge, GitHub may have merged {pull_request.url} all the same; {MERGE_RERUN_NOTE}",
+        ) from error
+
+
+def read_sent_merge(pull_request: PullRequest) -> PullRequest:
+    try:
+        return view_pull_request(str(pull_request.number))
+    except CommandError as error:
+        raise CommandError(
+            f"GitHub accepted the merge command for {pull_request.url}, but reading it back failed ({error}); {MERGE_RERUN_NOTE}",
+        ) from error
+
+
 def confirm_merge(root: Path, pull_request: PullRequest) -> str:
     """Wait until the fetched base branch contains the merge commit, so the next integration sees it."""
     if pull_request.state != MERGED_STATE or not pull_request.merge_commit:
@@ -1572,14 +1620,26 @@ def confirm_merge(root: Path, pull_request: PullRequest) -> str:
         merge_commit = pull_request.merge_commit
 
         for _ in range(CONFIRM_ATTEMPTS):
-            git(root, "fetch", "--quiet", REMOTE, pull_request.base)
-            if is_ancestor(root, merge_commit, REMOTE_REF_PREFIX + pull_request.base):
+            if has_merge_after_fetching(root, pull_request, merge_commit):
                 return merge_commit
-            time.sleep(CONFIRM_DELAY_SECONDS)
+            else:
+                time.sleep(CONFIRM_DELAY_SECONDS)
         raise CommandError(
             f"GitHub reports {pull_request.url} as merged, but {pull_request.base} on {REMOTE} does not contain "
             f"{shorten_commit(merge_commit)} yet; run this again to finish",
         )
+
+
+def has_merge_after_fetching(root: Path, pull_request: PullRequest, merge_commit: str) -> bool:
+    """GitHub already reports the pull request as merged here, so a read that fails says so, and that a rerun only
+    finishes."""
+    try:
+        git(root, "fetch", "--quiet", REMOTE, pull_request.base)
+        return is_ancestor(root, merge_commit, REMOTE_REF_PREFIX + pull_request.base)
+    except CommandError as error:
+        raise CommandError(
+            f"GitHub reports {pull_request.url} as merged, but reading {pull_request.base} from {REMOTE} failed ({error}); running this again only finishes it and does not merge again",
+        ) from error
 
 
 def warn_about_gate_changes(root: Path, pull_request: PullRequest) -> None:

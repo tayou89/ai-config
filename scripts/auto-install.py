@@ -52,6 +52,7 @@ from pathlib import Path
 from typing import Any, TextIO
 
 from bulletin_lines import BULLETIN_PATH, add_bulletin_line
+from command_deadline import communicate_within, run_within
 from launch_agents import (
     LAUNCHCTL_COMMAND,
     MINIMUM_PYTHON_TEXT,
@@ -672,16 +673,14 @@ def remove_stale_git_locks(clone: Path) -> list[str]:
 
 def run_git(arguments: Sequence[str], environment: Mapping[str, str]) -> subprocess.CompletedProcess[str]:
     try:
-        return subprocess.run(
-            list(arguments),
-            capture_output=True,
+        return run_within(
+            arguments,
+            GIT_SECONDS,
             text=True,
             encoding="utf-8",
             errors="replace",
-            timeout=GIT_SECONDS,
             env=dict(environment),
             stdin=subprocess.DEVNULL,
-            check=False,
         )
     except subprocess.TimeoutExpired:
         return subprocess.CompletedProcess(list(arguments), 124, "", f"it took longer than {GIT_SECONDS:.0f} seconds")
@@ -702,7 +701,7 @@ def run_step(arguments: Sequence[str], environment: Mapping[str, str]) -> StepRe
     )
 
     try:
-        output, errors = process.communicate(timeout=INSTALL_SECONDS)
+        output, errors = communicate_within(process, INSTALL_SECONDS)
     except subprocess.TimeoutExpired:
         is_empty = end_process_group(process, END_GRACE_SECONDS)
         output, errors = read_remaining_output(process)

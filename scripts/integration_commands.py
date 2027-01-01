@@ -13,6 +13,8 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Literal, overload
 
+from command_deadline import run_group_within, run_within
+
 EXIT_DONE = 0
 EXIT_NOT_READY = 2
 EXIT_NO_POLICY = 3
@@ -55,10 +57,20 @@ _ENVIRONMENT_SEPARATOR = b"\0"
 _VARIABLE_SEPARATOR = "="
 _DELETED_TIP = re.compile(r"\(was ([0-9a-f]+)\)")
 _LARGEST_PROCESS_ID = 2**31 - 1
+_RUN_ERRORS = (subprocess.TimeoutExpired, OSError, UnicodeDecodeError)
 
 
 class CommandError(Exception):
     """A gh or git command failed, could not start, or answered something the tool cannot use."""
+
+
+class CommandStartError(CommandError):
+    """A command could not start, so it did nothing."""
+
+
+class CommandStoppedError(CommandError):
+    """A command was stopped before it answered, past its time limit or by a signal, so what it did is not known; a
+    caller whose command changes something says so (pr-merge.send_merge)."""
 
 
 class NotReadyError(Exception):
@@ -74,6 +86,21 @@ def run_command(arguments: Sequence[str], cwd: Path | None = None) -> subprocess
     return _run_process(arguments, cwd, text=True)
 
 
+def run_script(arguments: Sequence[str], cwd: Path | None = None) -> subprocess.CompletedProcess[str]:
+    """run_command for a script that starts commands of its own: past the limit its whole process group is ended, so no
+    command it started outlives it holding a lock (review, 2027-01-01)."""
+    try:
+        return run_group_within(
+            arguments,
+            COMMAND_TIMEOUT_SECONDS,
+            cwd=cwd,
+            stdin=subprocess.DEVNULL,
+            encoding=ENCODING,
+        )
+    except _RUN_ERRORS as error:
+        raise _make_run_error(arguments, error) from error
+
+
 def run_binary_command(arguments: Sequence[str], cwd: Path | None = None) -> subprocess.CompletedProcess[bytes]:
     """Like run_command with the output left as bytes, since text mode turns a carriage return into a newline."""
     return _run_process(arguments, cwd, text=False)
@@ -84,8 +111,12 @@ def run_required(arguments: Sequence[str], cwd: Path | None = None) -> str:
 
     if result.returncode == 0:
         return result.stdout.strip()
+    elif result.returncode < 0:
+        raise CommandStoppedError(
+            f"`{' '.join(arguments)}` was stopped before it answered: {_describe_failure(result)}",
+        )
     else:
-        raise CommandError(f"`{' '.join(arguments)}` failed: {result.stderr.strip() or result.stdout.strip()}")
+        raise CommandError(f"`{' '.join(arguments)}` failed: {_describe_failure(result)}")
 
 
 def read_json(arguments: Sequence[str], cwd: Path | None = None) -> Any:
@@ -137,7 +168,7 @@ def is_ancestor_checked(root: Path, commit: str, ref: str) -> bool:
     elif result.returncode == 1:
         return False
     else:
-        raise CommandError(f"Git could not tell whether {commit[:12]} is in {ref}: {result.stderr.strip()}")
+        raise CommandError(f"Git could not tell whether {commit[:12]} is in {ref}: {_describe_failure(result)}")
 
 
 def delete_local_branch(root: Path, branch: str, tip: str) -> str:
@@ -152,7 +183,7 @@ def delete_local_branch(root: Path, branch: str, tip: str) -> str:
     if result.returncode == 0:
         return _check_deleted_tip(root, branch, tip, removed)
     else:
-        raise CommandError(result.stderr.strip() or result.stdout.strip())
+        raise CommandError(_describe_failure(result))
 
 
 def _check_deleted_tip(root: Path, branch: str, tip: str, removed: str) -> str:
@@ -512,17 +543,37 @@ def _run_process(arguments: Sequence[str], cwd: Path | None, text: bool) -> subp
     """Text output is decoded as UTF-8, and output that is not raises CommandError, so the caller asks rather than the
     hook failing (review, 2026-12-11); bytes output stays as the command wrote it."""
     try:
-        return subprocess.run(
-            list(arguments),
-            cwd=cwd,
-            capture_output=True,
-            text=text,
-            encoding=ENCODING if text else None,
-            timeout=COMMAND_TIMEOUT_SECONDS,
-            check=False,
+        return run_within(arguments, COMMAND_TIMEOUT_SECONDS, text=text, cwd=cwd, encoding=ENCODING if text else None)
+    except _RUN_ERRORS as error:
+        raise _make_run_error(arguments, error) from error
+
+
+def _make_run_error(
+    arguments: Sequence[str], error: subprocess.TimeoutExpired | OSError | UnicodeDecodeError
+) -> CommandError:
+    command = " ".join(arguments)
+
+    if isinstance(error, subprocess.TimeoutExpired):
+        return CommandStoppedError(
+            f"`{command}` got no answer within {COMMAND_TIMEOUT_SECONDS} seconds, counting any time this computer slept, so it was stopped",
         )
-    except (OSError, subprocess.TimeoutExpired, UnicodeDecodeError) as error:
-        raise CommandError(f"`{' '.join(arguments)}` could not run: {error}") from error
+    elif isinstance(error, OSError):
+        return CommandStartError(f"`{command}` could not run: {error}")
+    else:
+        return CommandError(f"`{command}` wrote output that is not {ENCODING}: {error}")
+
+
+def _describe_failure(result: subprocess.CompletedProcess[str]) -> str:
+    """What a failed command said; one that said nothing still leaves its exit code or signal (2027-01-01: `failed: `
+    with nothing after)."""
+    said = result.stderr.strip() or result.stdout.strip()
+
+    if said:
+        return said
+    elif result.returncode < 0:
+        return f"stopped by signal {-result.returncode} with no message"
+    else:
+        return f"exit {result.returncode} with no message"
 
 
 def _is_inside(folder: Path, worktree: Path) -> bool:

@@ -941,7 +941,7 @@ class SessionProcessesTest(unittest.TestCase):
 
     def test_processes_that_cannot_be_listed_raise(self) -> None:
         with (
-            patch.object(integration_commands.subprocess, "run", side_effect=OSError("no ps")),
+            patch.object(integration_commands, "run_within", side_effect=OSError("no ps")),
             self.assertRaises(integration_commands.CommandError),
         ):
             session_lineage.list_session_processes(SESSION_ID)

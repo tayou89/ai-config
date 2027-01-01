@@ -11,6 +11,7 @@ import subprocess
 import sys
 import tempfile
 import time
+import types
 import unittest
 from collections.abc import Sequence
 from dataclasses import dataclass, replace
@@ -23,12 +24,14 @@ from workflow_world import BASE, PASSED_CHECK, RECORDS_FOLDER, REPOSITORY_ROOT, 
 pr_merge = load_script("pr-merge")
 integration_lock = load_script("integration_lock")
 workflow_rerun = sys.modules[pr_merge.judge_rerun.__module__]
+integration_commands = sys.modules[pr_merge.run_required.__module__]
 
 POLICY = {"mode": "pull-request", "base": BASE, "requiredChecks": ["checks"]}
 EXIT_MERGED = 0
 EXIT_NOT_READY = 2
 EXIT_NO_POLICY = 3
 EXIT_COMMAND_FAILED = 4
+EARLIER_RERUN = "b" * 40 + " checks"
 RUNNING_CHECK = {**PASSED_CHECK, "status": "in_progress", "conclusion": None}
 FAST_WAIT = ["--wait", "--poll-seconds", "0.05"]
 TASKS_FILE = "tasks.md"
@@ -1775,6 +1778,135 @@ class AttemptStateTest(unittest.TestCase):
     def test_a_failed_read_ends_the_wait(self) -> None:
         with mock.patch.object(pr_merge, "view_pull_request", side_effect=pr_merge.CommandError("down")):
             self.assertEqual(pr_merge.read_attempt_state(self.waiting, [self.check])[1], pr_merge.AttemptWait.READ_FAILED)
+
+
+class SharedRunnerTest(unittest.TestCase):
+    def test_a_command_past_its_limit_is_stopped_and_says_so(self) -> None:
+        with (
+            mock.patch.object(integration_commands, "COMMAND_TIMEOUT_SECONDS", 0.5),
+            self.assertRaises(integration_commands.CommandStoppedError) as raised,
+        ):
+            integration_commands.run_command(["sleep", "5"])
+        self.assertIn("got no answer within 0.5 seconds, counting any time this computer slept", str(raised.exception))
+
+    def test_a_command_stopped_by_a_signal_is_stopped(self) -> None:
+        with self.assertRaises(integration_commands.CommandStoppedError) as raised:
+            integration_commands.run_required(["sh", "-c", "echo partial >&2; kill -TERM $$"])
+        self.assertIn("stopped before it answered: partial", str(raised.exception))
+
+    def test_a_silent_failure_names_its_exit_code(self) -> None:
+        with self.assertRaises(integration_commands.CommandError) as raised:
+            integration_commands.run_required(["sh", "-c", "exit 3"])
+        self.assertNotIsInstance(raised.exception, integration_commands.CommandStoppedError)
+        self.assertIn("exit 3 with no message", str(raised.exception))
+
+    def test_a_command_that_cannot_start_is_a_start_error(self) -> None:
+        with self.assertRaises(integration_commands.CommandStartError):
+            integration_commands.run_command(["/no/such/program"])
+
+    def test_output_that_is_not_text_says_so(self) -> None:
+        with self.assertRaises(integration_commands.CommandError) as raised:
+            integration_commands.run_command(["printf", "\\377"])
+        self.assertNotIsInstance(raised.exception, integration_commands.CommandStartError)
+        self.assertIn("wrote output that is not utf-8", str(raised.exception))
+
+
+class RerunStartTest(unittest.TestCase):
+    def test_a_rerun_request_that_could_not_start_leaves_no_record(self) -> None:
+        folder = tempfile.TemporaryDirectory()
+        root = Path(folder.name)
+        check = pr_merge.CancelledCheck(name="checks", job_id=1, run_id=2, attempt=1)
+        limit = pr_merge.WaitLimit(deadline=time.monotonic() + 60, poll_seconds=1)
+        not_started = integration_commands.CommandStartError("`gh api` could not run")
+        output = io.StringIO()
+
+        self.addCleanup(folder.cleanup)
+        subprocess.run(["git", "init", "--quiet", str(root)], check=True)
+        pr_merge.save_rerun_record(root, EARLIER_RERUN)
+        with mock.patch.object(pr_merge, "run_required", side_effect=not_started), contextlib.redirect_stdout(output):
+            self.assertFalse(pr_merge.send_rerun(root, "a" * 40, check, limit))
+        self.assertIn("could not start", output.getvalue())
+        self.assertNotIn("may or may not have started", output.getvalue())
+        self.assertEqual(pr_merge.read_rerun_record(root), [EARLIER_RERUN])
+
+
+class MergeMessageTest(unittest.TestCase):
+    pull_request = types.SimpleNamespace(
+        number=7,
+        url="https://github.com/o/r/pull/7",
+        head_commit="a" * 40,
+        base="main",
+        state="MERGED",
+        merge_commit="b" * 40,
+    )
+
+    def test_a_stopped_merge_command_says_the_merge_is_unknown(self) -> None:
+        stopped = integration_commands.CommandStoppedError("`gh pr merge` got no answer")
+
+        with (
+            mock.patch.object(pr_merge, "run_required", side_effect=stopped),
+            self.assertRaises(integration_commands.CommandStoppedError) as raised,
+        ):
+            pr_merge.send_merge(self.pull_request)
+        self.assertIn("is not known; running this again reads", str(raised.exception))
+
+    def test_a_merge_command_that_answered_a_failure_keeps_its_words(self) -> None:
+        refused = integration_commands.CommandError("`gh pr merge` failed: head moved")
+
+        with (
+            mock.patch.object(pr_merge, "run_required", side_effect=refused),
+            self.assertRaises(integration_commands.CommandError) as raised,
+        ):
+            pr_merge.send_merge(self.pull_request)
+        self.assertNotIsInstance(raised.exception, integration_commands.CommandStoppedError)
+        self.assertTrue(str(raised.exception).startswith("`gh pr merge` failed: head moved. "))
+        self.assertIn("rather than GitHub refusing the merge, GitHub may have merged", str(raised.exception))
+
+    def test_a_merge_command_that_could_not_start_keeps_its_error(self) -> None:
+        not_started = integration_commands.CommandStartError("`gh pr merge` could not run: no gh")
+
+        with (
+            mock.patch.object(pr_merge, "run_required", side_effect=not_started),
+            self.assertRaises(integration_commands.CommandStartError) as raised,
+        ):
+            pr_merge.send_merge(self.pull_request)
+        self.assertIs(raised.exception, not_started)
+
+    def test_a_failed_read_after_the_merge_command_says_it_was_accepted(self) -> None:
+        failed = integration_commands.CommandStoppedError("`gh pr view` got no answer")
+
+        with (
+            mock.patch.object(pr_merge, "view_pull_request", side_effect=failed),
+            self.assertRaises(integration_commands.CommandError) as raised,
+        ):
+            pr_merge.read_sent_merge(self.pull_request)
+        self.assertIn("GitHub accepted the merge command", str(raised.exception))
+
+    def test_a_failed_read_of_a_merged_base_says_it_is_merged(self) -> None:
+        failed = integration_commands.CommandStoppedError("`git` got no answer")
+
+        for name in ("git", "is_ancestor"):
+            with (
+                self.subTest(name=name),
+                mock.patch.object(pr_merge, "git", return_value=""),
+                mock.patch.object(pr_merge, name, side_effect=failed),
+                self.assertRaises(integration_commands.CommandError) as raised,
+            ):
+                pr_merge.confirm_merge(Path(), self.pull_request)
+            self.assertIn("as merged, but reading main from origin failed", str(raised.exception))
+            self.assertIn("only finishes it and does not merge again", str(raised.exception))
+
+
+class BranchSweepTest(unittest.TestCase):
+    def test_the_sweep_runs_as_a_script_whose_group_is_ended_whole(self) -> None:
+        finished = subprocess.CompletedProcess(["sweep"], 0, "", "")
+
+        with (
+            mock.patch.object(pr_merge, "run_script", return_value=finished) as run_script,
+            contextlib.redirect_stdout(io.StringIO()),
+        ):
+            pr_merge.run_branch_sweep(Path())
+        run_script.assert_called_once()
 
 
 if __name__ == "__main__":

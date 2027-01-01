@@ -4,6 +4,7 @@ those answers match the shim's, and that a crash of the double fails the test.""
 
 from __future__ import annotations
 
+import importlib
 import json
 import os
 import shutil
@@ -17,8 +18,19 @@ from typing import Any
 from unittest import mock
 
 import github_double
-from workflow_world import BASE, BIN_FOLDER, ENCODING, EXECUTABLE_MODE, GH_PROGRAM, PATH_VARIABLE, WorkflowWorld
+from workflow_world import (
+    BASE,
+    BIN_FOLDER,
+    ENCODING,
+    EXECUTABLE_MODE,
+    GH_PROGRAM,
+    PATH_VARIABLE,
+    WorkflowWorld,
+    add_scripts_path,
+)
 
+add_scripts_path()
+command_deadline = importlib.import_module("command_deadline")
 POLICY = {"mode": "pull-request", "base": BASE, "requiredChecks": ["checks"]}
 VIEW_CALL = [GH_PROGRAM, "pr", "view", "1", "--json", "number,state,headRefName"]
 REF_CALL = [GH_PROGRAM, "api", "repos/{owner}/{repo}/git/ref/heads/main", "--jq", ".object.sha"]
@@ -26,6 +38,7 @@ MISSING_CALL = [GH_PROGRAM, "api", "repos/{owner}/{repo}/no-such-path"]
 CAPTURED: dict[str, Any] = {"capture_output": True}
 TEXT: dict[str, Any] = {**CAPTURED, "text": True, "encoding": ENCODING}
 OTHER_GH = "#!/bin/sh\necho other\n"
+TIMEOUT_SECONDS = 120
 
 
 class AnswerGhInProcessTest(unittest.TestCase):
@@ -72,6 +85,32 @@ class AnswerGhInProcessTest(unittest.TestCase):
                 self.assertEqual(text.returncode, shim.returncode)
                 self.assertEqual((text.stdout, text.stderr), (shim.stdout, shim.stderr))
                 self.assertEqual(raw.stdout, shim.stdout.encode(ENCODING))
+
+    def test_answers_a_call_through_the_sleep_counting_runner(self) -> None:
+        """The tools run gh through command_deadline.run_within, which subprocess.run never sees (review,
+        2027-01-01)."""
+        with self.in_world() as main:
+            answer = command_deadline.run_within(VIEW_CALL, TIMEOUT_SECONDS, text=True, encoding=ENCODING)
+        shim = self.run_shim(VIEW_CALL, **TEXT)
+
+        self.assertTrue(main.called)
+        self.assertEqual((answer.returncode, answer.stdout, answer.stderr), (shim.returncode, shim.stdout, shim.stderr))
+
+    def test_a_group_run_or_a_run_with_its_own_options_still_runs_the_shim(self) -> None:
+        own_options: dict[str, dict[str, Any]] = {
+            "environment": {"env": self.world.environment},
+            "errors": {"errors": "strict"},
+        }
+
+        with self.in_world() as main:
+            answer = command_deadline.run_group_within(VIEW_CALL, TIMEOUT_SECONDS)
+        self.assertFalse(main.called)
+        self.assertEqual(answer.returncode, 0)
+        for name, options in own_options.items():
+            with self.subTest(name), self.in_world() as main:
+                answer = command_deadline.run_within(VIEW_CALL, TIMEOUT_SECONDS, text=True, **options)
+                self.assertFalse(main.called)
+                self.assertEqual(answer.returncode, 0)
 
     def test_a_failing_answer_keeps_its_exit_code_and_message(self) -> None:
         answer, answered_here = self.run_in_world(MISSING_CALL, **TEXT)

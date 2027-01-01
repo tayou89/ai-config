@@ -181,7 +181,21 @@ from dataclasses import dataclass, replace
 from enum import Enum, auto
 from functools import cached_property
 from pathlib import Path, PurePath, PurePosixPath
-from typing import Any, Callable, Dict, FrozenSet, Iterator, List, Mapping, Protocol, Sequence, Set, TextIO, Tuple
+from typing import (
+    Any,
+    Callable,
+    Dict,
+    FrozenSet,
+    Iterator,
+    List,
+    Mapping,
+    Protocol,
+    Sequence,
+    Set,
+    TextIO,
+    Tuple,
+    TypeVar,
+)
 
 if sys.platform != "win32":
     import fcntl
@@ -243,6 +257,7 @@ RUNTIME_SCRIPTS = (
     "plain_files.py",
     "patch_files.py",
     "tool_protocol.py",
+    "command_deadline.py",
     "hook_failure.py",
     "back-reference-hook.py",
     "bulletin_lines.py",
@@ -609,6 +624,21 @@ MARKETPLACE_OPTION = "--marketplace"
 # catch-up and 25 in the session-start hook, so it gets the login shell probe's 5.
 TOOL_READ_SECONDS = 30.0
 TOOL_VERSION_SECONDS = 5.0
+# A fetch or ls-remote of this repository's remote gets integration_commands.COMMAND_TIMEOUT_SECONDS, the merge
+# tools' limit for the same GitHub reads.
+GIT_NETWORK_SECONDS = 120.0
+WAIT_SLICE_SECONDS = 2.0
+STOP_GRACE_SECONDS = 2.0
+_GROUP_POLL_SECONDS = 0.05
+_REAP_SECONDS = 5.0
+_PROCESS_LIST_COMMAND = ("ps", "-A", "-o", "pid=,ppid=,lstart=")
+# Reading the process table takes milliseconds; a ps past this is killed, and ending goes on without it.
+_PROCESS_LIST_SECONDS = 5.0
+_PROCESS_LIST_ENCODING = "utf-8"
+_PROCESS_LIST_ERRORS = "replace"
+_PROCESS_LIST_LOCALE = {"LC_ALL": "C"}
+_SLEEP_COUNTING_CLOCK: int | None = getattr(time, "CLOCK_BOOTTIME", getattr(time, "CLOCK_MONOTONIC", None))
+_Output = TypeVar("_Output", str, bytes)
 TOML_TOP_LEVEL_KEY = re.compile(r"^\s*([A-Za-z0-9_-]+)\s*=")
 DIFF_PREVIEW_LINES = 40
 CODEX_RULES_DIRECTORY = "rules"
@@ -1141,20 +1171,217 @@ class KeyOwnership:
         return key in self.keys or any(key == table or key.startswith(table + ".") for table in self.tables)
 
 
+# A copy of command_deadline.py's waiting, since this installer reads no other module of the checkout (see
+# INTEGRATION_LOCK_FILE); tests/test_command_deadline.py holds the two copies to the same text.
+def read_sleep_counting_seconds() -> float:
+    if _SLEEP_COUNTING_CLOCK is None:
+        return time.monotonic()
+    else:
+        return time.clock_gettime(_SLEEP_COUNTING_CLOCK)
+
+
+def communicate_within(process: subprocess.Popen[_Output], seconds: float | None) -> tuple[_Output, _Output]:
+    """Popen.communicate with its limit in sleep-counting seconds: each wait lasts at most WAIT_SLICE_SECONDS of
+    awake time, so a limit that passed while the computer slept ends the command within seconds of waking. It takes no
+    input: after a timed-out wait CPython cannot send the rest of it (3.9.6 and 3.12.16 hang or raise ValueError)."""
+    if seconds is None:
+        return process.communicate()
+    else:
+        end = read_sleep_counting_seconds() + seconds
+        output = _communicate_slice(process, end, seconds)
+
+        while output is None:
+            output = _communicate_slice(process, end, seconds)
+        return output
+
+
+def _end_command(process: subprocess.Popen[Any]) -> None:
+    """Ask the command and the processes it started to stop, then kill what is left of them and wait until they are
+    gone: git 2.54.0 ended the git-remote-https it started when asked, but from 2.54.1 (git commit 8b44deebaf, a
+    revert) it leaves it running, holding its connection and any lock it inherited, and git run in a process group of
+    its own would no longer end with its caller's group. The processes it started are read once while the command is
+    still unreaped, so its number cannot have been given to another process, and each is killed only while it keeps the
+    start it had then, as psutil's process tree recipe does; one started after the read is not reached. The kill and
+    the wait on the command run even if a second interruption comes (review, 2027-01-02)."""
+    started: dict[int, str] = {}
+
+    try:
+        if process.poll() is None:
+            started = _read_started_processes(process.pid)
+            _terminate_processes(started)
+            process.terminate()
+            _wait_for_command_end(process, started, read_sleep_counting_seconds() + STOP_GRACE_SECONDS)
+    finally:
+        process.kill()
+        process.wait()
+        _wait_for_processes_gone(_kill_matching_processes(started), read_sleep_counting_seconds() + _REAP_SECONDS)
+
+
+def _read_started_processes(pid: int) -> dict[int, str]:
+    """Each process below the command, with its start as ps shows it, or none when ps cannot answer."""
+    rows = _read_process_rows()
+    children: dict[int, list[int]] = {}
+    found: dict[int, str] = {}
+    frontier = [pid]
+
+    for child, (parent, _) in rows.items():
+        children.setdefault(parent, []).append(child)
+    while frontier:
+        current = frontier.pop()
+
+        for child in children.get(current, []):
+            if child not in found and child != pid:
+                found[child] = rows[child][1]
+                frontier.append(child)
+    return found
+
+
+def _terminate_processes(started: dict[int, str]) -> None:
+    """The request goes right after the read, so no number can have been given to another process in between."""
+    for pid in started:
+        _signal_process(pid, signal.SIGTERM)
+
+
+def _wait_for_command_end(process: subprocess.Popen[Any], started: dict[int, str], end: float) -> None:
+    """The processes it started get the same grace as the command, since git ends at once on the request while its
+    helper may still be ending."""
+    with suppress(subprocess.TimeoutExpired):
+        process.wait(timeout=STOP_GRACE_SECONDS)
+    _wait_for_processes_gone(list(started), end)
+
+
+def _kill_matching_processes(started: dict[int, str]) -> list[int]:
+    alive = {pid: start for pid, start in started.items() if _is_process_alive(pid)}
+    killed: list[int] = []
+
+    if alive:
+        rows = _read_process_rows()
+
+        for pid, start in alive.items():
+            row = rows.get(pid)
+
+            if row is not None and row[1] == start:
+                _signal_process(pid, signal.SIGKILL)
+                killed.append(pid)
+    return killed
+
+
+def _signal_process(pid: int, signal_number: int) -> None:
+    """A process that ended or passed to another user since the read is no longer the command's to end."""
+    with suppress(ProcessLookupError, PermissionError):
+        os.kill(pid, signal_number)
+
+
+def _wait_for_processes_gone(pids: Sequence[int], end: float) -> None:
+    """A killed process holds the lock it inherited until it is gone."""
+    while any(_is_process_alive(pid) for pid in pids):
+        if read_sleep_counting_seconds() < end:
+            time.sleep(_GROUP_POLL_SECONDS)
+        else:
+            break
+
+
+def _is_process_alive(pid: int) -> bool:
+    try:
+        os.kill(pid, 0)
+    except (ProcessLookupError, PermissionError):
+        return False
+    else:
+        return True
+
+
+def _read_process_rows() -> dict[int, tuple[int, str]]:
+    """Every process's parent and start in the C locale, so the start reads the same on macOS and Linux and decodes
+    in any locale, or none where ps is missing, fails, or prints rows it cannot read."""
+    try:
+        listing = subprocess.run(
+            _PROCESS_LIST_COMMAND,
+            stdin=subprocess.DEVNULL,
+            capture_output=True,
+            text=True,
+            encoding=_PROCESS_LIST_ENCODING,
+            errors=_PROCESS_LIST_ERRORS,
+            env={**os.environ, **_PROCESS_LIST_LOCALE},
+            timeout=_PROCESS_LIST_SECONDS,
+            check=True,
+        ).stdout
+        rows = [_read_process_row(line) for line in listing.splitlines() if line.strip()]
+
+        return {row[0]: row[1] for row in rows if row is not None}
+    except (OSError, subprocess.SubprocessError, ValueError):
+        return {}
+
+
+def _read_process_row(line: str) -> tuple[int, tuple[int, str]] | None:
+    parts = line.split(None, 2)
+
+    if len(parts) == 3 and parts[0].isdigit() and parts[1].isdigit():
+        return int(parts[0]), (int(parts[1]), parts[2].strip())
+    else:
+        return None
+
+
+def _communicate_slice(
+    process: subprocess.Popen[_Output],
+    end: float,
+    seconds: float,
+) -> tuple[_Output, _Output] | None:
+    """One short wait: the output once the command ended, None while time is left, TimeoutExpired once it is not."""
+    left = end - read_sleep_counting_seconds()
+
+    try:
+        return process.communicate(timeout=max(0.0, min(left, WAIT_SLICE_SECONDS)))
+    except subprocess.TimeoutExpired as error:
+        if read_sleep_counting_seconds() < end:
+            return None
+        else:
+            raise subprocess.TimeoutExpired(process.args, seconds, error.output, error.stderr) from None
+
+
 def run_command(arguments: Sequence[str], timeout: float | None = None) -> "subprocess.CompletedProcess[str]":
     """Each command gets the install lock this run holds, if any, so a command still writing after its installer was
-    killed, such as a plugin install, keeps the next install waiting until it ends too."""
+    killed, such as a plugin install, keeps the next install waiting until it ends too. A command with a time limit
+    counts any time this computer slept and stays in this run's process group, so a step runner that ends the group
+    ends it too (review, 2027-01-01)."""
     locks = find_held_locks()
+    environment = make_locked_environment(os.environ) if locks else None
 
-    return subprocess.run(
+    if timeout is None:
+        return subprocess.run(
+            list(arguments),
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            pass_fds=locks,
+            env=environment,
+        )
+    else:
+        return run_timed_command(arguments, timeout, locks, environment)
+
+
+def run_timed_command(
+    arguments: Sequence[str],
+    timeout: float,
+    locks: Sequence[int],
+    environment: dict[str, str] | None,
+) -> subprocess.CompletedProcess[str]:
+    """Past its limit the command and the processes it started are asked to stop before they are killed, so a
+    git-remote-https that git leaves running does not keep the lock it inherited (_end_command)."""
+    with subprocess.Popen(
         list(arguments),
-        capture_output=True,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
         text=True,
         encoding="utf-8",
-        timeout=timeout,
         pass_fds=locks,
-        env=make_locked_environment(os.environ) if locks else None,
-    )
+        env=environment,
+    ) as process:
+        try:
+            output, error_output = communicate_within(process, timeout)
+        except BaseException:
+            _end_command(process)
+            raise
+    return subprocess.CompletedProcess(list(arguments), process.returncode, output, error_output)
 
 
 def run_isolated_command(arguments: Sequence[str], timeout: float) -> subprocess.CompletedProcess[str]:
@@ -1205,7 +1432,7 @@ def run_in_own_group(arguments: Sequence[str], timeout: float | None, stderr: in
         env=environment,
     ) as process:
         try:
-            output, error_output = process.communicate(timeout=timeout)
+            output, error_output = communicate_within(process, timeout)
         finally:
             if is_group_alive(process):
                 end_process_group(process, ISOLATED_END_GRACE_SECONDS, ISOLATED_END_GRACE_SECONDS)
@@ -2706,7 +2933,11 @@ def holds_commit_after_fetching(run: Runner, repository: str, tip: str, commit: 
     if is_ancestor(run, repository, commit, tip):
         return True
     else:
-        fetch = run(["git", "-C", repository, "fetch", "--quiet", DEFAULT_REMOTE])
+        fetch = run_within_limit(
+            run,
+            ["git", "-C", repository, "fetch", "--quiet", DEFAULT_REMOTE],
+            GIT_NETWORK_SECONDS,
+        )
 
         return fetch.returncode == 0 and is_ancestor(run, repository, commit, tip)
 
@@ -2770,7 +3001,11 @@ def make_head_repair_step(repository: str) -> str:
 
 def read_remote_head_branch(run: Runner, repository: str) -> str:
     """Ask the remote first, since its default branch can change; else use the remote HEAD recorded at clone time."""
-    asked = run(["git", "-C", repository, "ls-remote", "--symref", DEFAULT_REMOTE, "HEAD"])
+    asked = run_within_limit(
+        run,
+        ["git", "-C", repository, "ls-remote", "--symref", DEFAULT_REMOTE, "HEAD"],
+        GIT_NETWORK_SECONDS,
+    )
     lines = [line for line in asked.stdout.splitlines() if line.startswith(SYMBOLIC_REF_PREFIX)]
     named = [line[len(SYMBOLIC_REF_PREFIX) :].split()[0] for line in lines]
 
@@ -2910,7 +3145,7 @@ def check_branch_lookup_answered(result: subprocess.CompletedProcess[str], repos
 def fetch_reviewed_branch(run: Runner, source: Path) -> None:
     """A checkout compares with origin as it is now; the fetch updates the source's record of origin, as any fetch
     there does."""
-    fetch = run(["git", "-C", str(source), "fetch", "--quiet", DEFAULT_REMOTE])
+    fetch = run_within_limit(run, ["git", "-C", str(source), "fetch", "--quiet", DEFAULT_REMOTE], GIT_NETWORK_SECONDS)
 
     if fetch.returncode != 0:
         print(f"Could not fetch {DEFAULT_REMOTE}, so this compares with its default branch as fetched last.")
@@ -5027,7 +5262,7 @@ def run_from_upstream(
     the commit comes from the source repository, so a clone of a task worktree installs main, not the task branch."""
     source = find_source_repository(run, repository_root)
     repository = str(source)
-    fetch = run(["git", "-C", repository, "fetch", "--quiet", DEFAULT_REMOTE])
+    fetch = run_within_limit(run, ["git", "-C", repository, "fetch", "--quiet", DEFAULT_REMOTE], GIT_NETWORK_SECONDS)
     name, tip = read_default_branch(run, repository)
 
     check_recorded_default_branch(run, repository, name)
@@ -5120,7 +5355,7 @@ def check_install_source(options: Options, is_copy: bool) -> None:
             fetch_reviewed_branch(run_command, source)
         check_reviewed_source(run_command, REPOSITORY_ROOT, source, is_copy)
     else:
-        run_command(["git", "-C", str(REPOSITORY_ROOT), "fetch", "--quiet"])
+        run_within_limit(run_command, ["git", "-C", str(REPOSITORY_ROOT), "fetch", "--quiet"], GIT_NETWORK_SECONDS)
         check_repository_clean(run_command, REPOSITORY_ROOT)
         check_repository_up_to_date(run_command, REPOSITORY_ROOT)
 
@@ -5560,7 +5795,7 @@ def run_grouped_step(arguments: Sequence[str], seconds: float, lock_descriptor: 
     )
 
     try:
-        output, errors = process.communicate(timeout=seconds)
+        output, errors = communicate_within(process, seconds)
     except subprocess.TimeoutExpired:
         is_empty = end_process_group(process, END_GRACE_SECONDS)
         output, errors = read_remaining_output(process)

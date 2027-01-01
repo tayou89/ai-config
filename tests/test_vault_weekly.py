@@ -464,5 +464,19 @@ class InstructionsTest(unittest.TestCase):
             self.assertEqual(vault_weekly._read_instructions(), "")
 
 
+class WeeklyCleanupRunnerTest(unittest.TestCase):
+    """The weekly run ends the cleanup tool's whole group, so no command the tool started outlives it."""
+
+    def test_the_weekly_cleanup_runs_as_a_script_whose_group_is_ended_whole(self) -> None:
+        finished = subprocess.CompletedProcess(["worktree-cleanup.py"], 0, "", "")
+
+        with (
+            mock.patch.object(vault_weekly, "run_group_within", return_value=finished) as run_group_within,
+            contextlib.redirect_stdout(io.StringIO()),
+        ):
+            vault_weekly._run_cleanup_tool()
+        run_group_within.assert_called_once()
+
+
 if __name__ == "__main__":
     unittest.main()

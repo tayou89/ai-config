@@ -40,6 +40,7 @@ from types import FrameType
 
 from atomic_write import replace_file
 from bulletin_lines import BULLETIN_PATH, add_bulletin_line, make_minute_stamp
+from command_deadline import run_group_within, run_within
 from integration_lock import LockTimeoutError, hold_file_lock
 
 _HOME = Path.home()
@@ -624,17 +625,14 @@ def _run_cleanup_tool() -> subprocess.CompletedProcess[str] | str:
     arguments = [sys.executable, str(_CLEANUP_TOOL), str(_WORKTREE_DIRECTORY)]
 
     try:
-        result = subprocess.run(
+        result = run_group_within(
             arguments,
+            _CLEANUP_LIMIT_SECONDS,
             cwd=_VAULT_DIRECTORY,
             env={**_BATCH_SSH, **os.environ, **_NON_INTERACTIVE_GIT},
             stdin=subprocess.DEVNULL,
-            capture_output=True,
-            text=True,
             encoding=_ENCODING,
             errors="replace",
-            timeout=_CLEANUP_LIMIT_SECONDS,
-            check=False,
         )
     except subprocess.TimeoutExpired:
         return f"정리 도구가 {_CLEANUP_LIMIT_SECONDS}초 안에 끝나지 않음"
@@ -758,15 +756,8 @@ def _run_git(
     command = ["git", *arguments] if local else ["git", "-C", str(folder), *arguments]
     environment = {**_BATCH_SSH, **os.environ, **_NON_INTERACTIVE_GIT}
 
-    return subprocess.run(
-        command,
-        cwd=folder if local else None,
-        env=environment,
-        stdin=subprocess.DEVNULL,
-        capture_output=True,
-        text=True,
-        timeout=timeout,
-        check=False,
+    return run_within(
+        command, timeout, text=True, cwd=folder if local else None, env=environment, stdin=subprocess.DEVNULL
     )
 
 

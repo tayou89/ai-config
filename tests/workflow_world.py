@@ -54,6 +54,12 @@ ENCODING_OPTION = "encoding"
 STDIN_OPTION = "stdin"
 TEXT_OPTION = "text"
 TIMEOUT_OPTION = "timeout"
+ENV_OPTION = "env"
+ERRORS_OPTION = "errors"
+PASS_FDS_OPTION = "pass_fds"
+RUN_WITHIN_OPTIONS = frozenset(
+    {CWD_OPTION, ENV_OPTION, STDIN_OPTION, TEXT_OPTION, ENCODING_OPTION, ERRORS_OPTION, PASS_FDS_OPTION}
+)
 IN_PROCESS_OPTIONS = frozenset(
     {
         CAPTURE_OUTPUT_OPTION,
@@ -122,6 +128,28 @@ class WorkflowWorld:
     def _normalize_newlines(text: str) -> str:
         """Text mode of subprocess.run reads every line ending as a newline."""
         return text.replace("\r\n", "\n").replace("\r", "\n")
+
+    @staticmethod
+    def _make_run_options(seconds: float | None, options: dict[str, Any]) -> dict[str, Any] | None:
+        """The subprocess.run options a command_deadline.run_within call stands for, or None when it passes one the
+        shim must see (an environment, a decoding choice, open files) or starts a group of its own; run_within always
+        passes every one of them."""
+        if (
+            options.keys() == RUN_WITHIN_OPTIONS
+            and options[ENV_OPTION] is None
+            and options[ERRORS_OPTION] is None
+            and options[PASS_FDS_OPTION] in ((), [])
+        ):
+            return {
+                CAPTURE_OUTPUT_OPTION: True,
+                CWD_OPTION: options[CWD_OPTION],
+                STDIN_OPTION: options[STDIN_OPTION],
+                TEXT_OPTION: options[TEXT_OPTION],
+                ENCODING_OPTION: options[ENCODING_OPTION],
+                TIMEOUT_OPTION: seconds,
+            }
+        else:
+            return None
 
     @staticmethod
     def _is_plain_gh_call(arguments: Any) -> bool:
@@ -278,15 +306,20 @@ class WorkflowWorld:
 
         The shim on PATH starts a Python process for every call, most of the merge tool tests' time (2,102 calls took
         about 95 of their 162 seconds, measured 2026-12-21); github_double.main answers the same arguments from the
-        same state, folder, and environment. Only a call this can answer as the shim would is answered here: plain
-        text arguments, the subprocess.run options the tools use (captured output, no check, no input but none or
-        DEVNULL, UTF-8, a positive timeout, a folder), this world's unchanged shim first on PATH and its state folder
-        in the environment, and no answer delay that a timeout could cut short; every other call runs the shim as a
-        process. A crash of the double fails the test when the block ends, even when the code under test caught it.
-        It changes the working folder and standard output of the whole process during a call, so use it only where
-        one thread runs the tool.
+        same state, folder, and environment. Calls through command_deadline.run_within, which the tools use since
+        2027-01-01, are answered too, read as the subprocess.run call they stand for (without this, every such call
+        ran the shim, and a crash of the double went unseen). Only a call this can answer as the shim would is
+        answered here: plain text arguments, the subprocess.run options the tools use (captured output, no check, no
+        input but none or DEVNULL, UTF-8, a positive timeout, a folder), this world's unchanged shim first on PATH and
+        its state folder in the environment, and no answer delay that a timeout could cut short; every other call runs
+        the shim as a process. A crash of the double fails the test when the block ends, even when the code under test
+        caught it. It changes the working folder and standard output of the whole process during a call, so use it only
+        where one thread runs the tool.
         """
+        add_scripts_path()
+        deadline = importlib.import_module("command_deadline")
         real_run = subprocess.run
+        real_run_ending_with = deadline._run_ending_with
         crashes: list[Exception] = []
 
         def run(arguments: Any, *positional: Any, **options: Any) -> Any:
@@ -295,7 +328,22 @@ class WorkflowWorld:
             else:
                 return real_run(arguments, *positional, **options)
 
-        with mock.patch.object(subprocess, "run", run):
+        def run_ending_with(arguments: Any, seconds: float | None, end: Any, options: dict[str, Any]) -> Any:
+            run_options = self._make_run_options(seconds, options)
+
+            if (
+                end is deadline._end_command
+                and run_options is not None
+                and self._is_answered_in_process(arguments, (), run_options)
+            ):
+                return self._answer_gh(list(arguments), run_options, crashes)
+            else:
+                return real_run_ending_with(arguments, seconds, end, options)
+
+        with (
+            mock.patch.object(subprocess, "run", run),
+            mock.patch.object(deadline, "_run_ending_with", run_ending_with),
+        ):
             try:
                 yield
             finally:

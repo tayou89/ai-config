@@ -13,15 +13,21 @@ import os
 import subprocess
 import sys
 import tempfile
+import time
 import unittest
 from pathlib import Path
 from typing import Any
+from unittest import mock
 
+from workflow_world import load_script
+
+config_sync_hook = load_script("config-sync-hook")
 REPOSITORY_ROOT = Path(__file__).resolve().parent.parent
 HOOK_SCRIPT = REPOSITORY_ROOT / "scripts" / "config-sync-hook.py"
 REPORT = "Only on this computer:\n  - settings.json: extraKnownMarketplaces.added-here"
 DIFFERENCES_FOUND = 7
 DAY_SECONDS = 24 * 60 * 60
+CHECK_SECONDS_LEFT = 25
 SESSION_START = {"hook_event_name": "SessionStart", "source": "startup"}
 NOTICE_TAG = "[CONFIG SYNC]"
 STAND_IN_SCRIPT = """import sys
@@ -312,6 +318,17 @@ class ConfigSyncHookTest(unittest.TestCase):
             env=environment,
             check=False,
         )
+
+
+class InstallCheckRunnerTest(unittest.TestCase):
+    """The hook ends the install check's whole group, so no command the check started outlives it."""
+
+    def test_the_install_check_runs_as_a_script_whose_group_is_ended_whole(self) -> None:
+        finished = subprocess.CompletedProcess(["install.py"], 0, "", "")
+
+        with mock.patch.object(config_sync_hook, "run_group_within", return_value=finished) as run_group_within:
+            config_sync_hook._run_install_check(Path("/nowhere"), ["--check"], time.monotonic() + CHECK_SECONDS_LEFT)
+        run_group_within.assert_called_once()
 
 
 if __name__ == "__main__":
