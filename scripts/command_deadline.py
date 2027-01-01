@@ -21,6 +21,12 @@ WAIT_SLICE_SECONDS = 2.0
 STOP_GRACE_SECONDS = 2.0
 _GROUP_POLL_SECONDS = 0.05
 _REAP_SECONDS = 5.0
+_PROCESS_LIST_COMMAND = ("ps", "-A", "-o", "pid=,ppid=,lstart=")
+# Reading the process table takes milliseconds; a ps past this is killed, and ending goes on without it.
+_PROCESS_LIST_SECONDS = 5.0
+_PROCESS_LIST_ENCODING = "utf-8"
+_PROCESS_LIST_ERRORS = "replace"
+_PROCESS_LIST_LOCALE = {"LC_ALL": "C"}
 _SLEEP_COUNTING_CLOCK: int | None = getattr(time, "CLOCK_BOOTTIME", getattr(time, "CLOCK_MONOTONIC", None))
 _Output = TypeVar("_Output", str, bytes)
 _HAS_PROCESS_GROUPS = hasattr(os, "killpg")
@@ -169,15 +175,129 @@ def communicate_within(process: subprocess.Popen[_Output], seconds: float | None
 
 
 def _end_command(process: subprocess.Popen[Any]) -> None:
-    """Ask the command to stop before killing it: git ends the git-remote-https it started when asked, but leaves it
-    running when killed (tested 2027-01-01). The kill and the wait run even if a second interruption comes."""
+    """Ask the command and the processes it started to stop, then kill what is left of them and wait until they are
+    gone: git 2.54.0 ended the git-remote-https it started when asked, but from 2.54.1 (git commit 8b44deebaf, a
+    revert) it leaves it running, holding its connection and any lock it inherited, and git run in a process group of
+    its own would no longer end with its caller's group. The processes it started are read once while the command is
+    still unreaped, so its number cannot have been given to another process, and each is killed only while it keeps the
+    start it had then, as psutil's process tree recipe does; one started after the read is not reached. The kill and
+    the wait on the command run even if a second interruption comes (review, 2027-01-02)."""
+    started: dict[int, str] = {}
+
     try:
-        process.terminate()
-        with suppress(subprocess.TimeoutExpired):
-            process.wait(timeout=STOP_GRACE_SECONDS)
+        if process.poll() is None:
+            started = _read_started_processes(process.pid)
+            _terminate_processes(started)
+            process.terminate()
+            _wait_for_command_end(process, started, read_sleep_counting_seconds() + STOP_GRACE_SECONDS)
     finally:
         process.kill()
         process.wait()
+        _wait_for_processes_gone(_kill_matching_processes(started), read_sleep_counting_seconds() + _REAP_SECONDS)
+
+
+def _read_started_processes(pid: int) -> dict[int, str]:
+    """Each process below the command, with its start as ps shows it, or none when ps cannot answer."""
+    rows = _read_process_rows()
+    children: dict[int, list[int]] = {}
+    found: dict[int, str] = {}
+    frontier = [pid]
+
+    for child, (parent, _) in rows.items():
+        children.setdefault(parent, []).append(child)
+    while frontier:
+        current = frontier.pop()
+
+        for child in children.get(current, []):
+            if child not in found and child != pid:
+                found[child] = rows[child][1]
+                frontier.append(child)
+    return found
+
+
+def _terminate_processes(started: dict[int, str]) -> None:
+    """The request goes right after the read, so no number can have been given to another process in between."""
+    for pid in started:
+        _signal_process(pid, signal.SIGTERM)
+
+
+def _wait_for_command_end(process: subprocess.Popen[Any], started: dict[int, str], end: float) -> None:
+    """The processes it started get the same grace as the command, since git ends at once on the request while its
+    helper may still be ending."""
+    with suppress(subprocess.TimeoutExpired):
+        process.wait(timeout=STOP_GRACE_SECONDS)
+    _wait_for_processes_gone(list(started), end)
+
+
+def _kill_matching_processes(started: dict[int, str]) -> list[int]:
+    alive = {pid: start for pid, start in started.items() if _is_process_alive(pid)}
+    killed: list[int] = []
+
+    if alive:
+        rows = _read_process_rows()
+
+        for pid, start in alive.items():
+            row = rows.get(pid)
+
+            if row is not None and row[1] == start:
+                _signal_process(pid, signal.SIGKILL)
+                killed.append(pid)
+    return killed
+
+
+def _signal_process(pid: int, signal_number: int) -> None:
+    """A process that ended or passed to another user since the read is no longer the command's to end."""
+    with suppress(ProcessLookupError, PermissionError):
+        os.kill(pid, signal_number)
+
+
+def _wait_for_processes_gone(pids: Sequence[int], end: float) -> None:
+    """A killed process holds the lock it inherited until it is gone."""
+    while any(_is_process_alive(pid) for pid in pids):
+        if read_sleep_counting_seconds() < end:
+            time.sleep(_GROUP_POLL_SECONDS)
+        else:
+            break
+
+
+def _is_process_alive(pid: int) -> bool:
+    try:
+        os.kill(pid, 0)
+    except (ProcessLookupError, PermissionError):
+        return False
+    else:
+        return True
+
+
+def _read_process_rows() -> dict[int, tuple[int, str]]:
+    """Every process's parent and start in the C locale, so the start reads the same on macOS and Linux and decodes
+    in any locale, or none where ps is missing, fails, or prints rows it cannot read."""
+    try:
+        listing = subprocess.run(
+            _PROCESS_LIST_COMMAND,
+            stdin=subprocess.DEVNULL,
+            capture_output=True,
+            text=True,
+            encoding=_PROCESS_LIST_ENCODING,
+            errors=_PROCESS_LIST_ERRORS,
+            env={**os.environ, **_PROCESS_LIST_LOCALE},
+            timeout=_PROCESS_LIST_SECONDS,
+            check=True,
+        ).stdout
+        rows = [_read_process_row(line) for line in listing.splitlines() if line.strip()]
+
+        return {row[0]: row[1] for row in rows if row is not None}
+    except (OSError, subprocess.SubprocessError, ValueError):
+        return {}
+
+
+def _read_process_row(line: str) -> tuple[int, tuple[int, str]] | None:
+    parts = line.split(None, 2)
+
+    if len(parts) == 3 and parts[0].isdigit() and parts[1].isdigit():
+        return int(parts[0]), (int(parts[1]), parts[2].strip())
+    else:
+        return None
 
 
 def _end_command_group(process: subprocess.Popen[Any]) -> None:

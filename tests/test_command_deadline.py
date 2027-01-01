@@ -43,12 +43,42 @@ IGNORE_STOP = "trap '' TERM; "
 # A caller that runs the command through command_deadline, so a test can end the caller's group from outside.
 GROUP_CALLER = "import sys; sys.path.insert(0, sys.argv[1]); import command_deadline; command_deadline.run_within(['sh', '-c', sys.argv[2]], 120, text=True)"
 READY_LIMIT_SECONDS = 15
+MISSING_PROGRAM = "/nonexistent/ps"
+LONG_SLEEP = ("sleep", "30")
 START_WAIT_SECONDS = 10.0
 START_POLL_SECONDS = 0.05
 COPIED_FUNCTIONS = frozenset(
-    {"read_sleep_counting_seconds", "communicate_within", "_end_command", "_communicate_slice"}
+    {
+        "read_sleep_counting_seconds",
+        "communicate_within",
+        "_end_command",
+        "_read_started_processes",
+        "_terminate_processes",
+        "_wait_for_command_end",
+        "_kill_matching_processes",
+        "_wait_for_processes_gone",
+        "_is_process_alive",
+        "_signal_process",
+        "_read_process_rows",
+        "_read_process_row",
+        "_communicate_slice",
+    }
 )
-COPIED_CONSTANTS = frozenset({"WAIT_SLICE_SECONDS", "STOP_GRACE_SECONDS", "_SLEEP_COUNTING_CLOCK", "_Output"})
+COPIED_CONSTANTS = frozenset(
+    {
+        "WAIT_SLICE_SECONDS",
+        "STOP_GRACE_SECONDS",
+        "_GROUP_POLL_SECONDS",
+        "_REAP_SECONDS",
+        "_PROCESS_LIST_SECONDS",
+        "_PROCESS_LIST_COMMAND",
+        "_PROCESS_LIST_ENCODING",
+        "_PROCESS_LIST_ERRORS",
+        "_PROCESS_LIST_LOCALE",
+        "_SLEEP_COUNTING_CLOCK",
+        "_Output",
+    }
+)
 
 
 def is_alive(pid: int) -> bool:
@@ -96,6 +126,11 @@ def end_if_running(process: subprocess.Popen[Any]) -> None:
     if process.poll() is None:
         process.kill()
         process.wait()
+
+
+def start_ignoring_stop(ready: Path) -> subprocess.Popen[bytes]:
+    """The command makes `ready` only once it ignores the request to stop."""
+    return subprocess.Popen(["sh", "-c", f"{IGNORE_STOP}: > {shlex.quote(str(ready))}; exec sleep 30"])
 
 
 def end_group_if_running(process: subprocess.Popen[Any]) -> None:
@@ -208,7 +243,7 @@ class RunWithinTest(unittest.TestCase):
         started = time.monotonic()
 
         with self.assertRaises(subprocess.TimeoutExpired) as raised:
-            command_deadline.run_within(["sleep", "30"], 0.5, text=True)
+            command_deadline.run_within(LONG_SLEEP, 0.5, text=True)
         self.assertLess(time.monotonic() - started, 5)
         self.assertEqual(raised.exception.timeout, 0.5)
 
@@ -220,12 +255,13 @@ class RunWithinTest(unittest.TestCase):
             mock.patch.object(command_deadline, "read_sleep_counting_seconds", read_jumping_seconds),
             self.assertRaises(subprocess.TimeoutExpired),
         ):
-            command_deadline.run_within(["sleep", "30"], 120, text=True)
+            command_deadline.run_within(LONG_SLEEP, 120, text=True)
         self.assertLess(time.monotonic() - started, 5)
 
     def test_git_past_its_limit_leaves_no_helper(self) -> None:
         """The clock jumps only once git's helper has connected, so a slow start cannot end git before the helper
-        exists (review, 2027-01-01)."""
+        exists (review, 2027-01-01). git 2.54.0 ends its helper itself; later versions leave it to _end_command, as
+        git 2.56.1 did on GitHub's runner (2027-01-01)."""
         server = SilentServer()
         environment = {
             **os.environ,
@@ -265,6 +301,68 @@ class RunWithinTest(unittest.TestCase):
         self.assertTrue(seen)
         self.assertTrue(all(is_gone_within_a_while(pid) for pid in seen))
 
+    def test_a_command_past_its_limit_leaves_no_process_it_started(self) -> None:
+        """A shell asked to stop leaves the command it waits on running, as git from 2.54.1 leaves git-remote-https, so
+        the processes a command started are ended with it, and one that ignores the request is killed and gone when
+        the runner returns."""
+        for name, stop in (("asked", ""), ("ignoring", IGNORE_STOP)):
+            with self.subTest(name):
+                child_pid = self._run_past_limit_leaving_child(name, stop)
+
+                self.assertFalse(is_alive(child_pid))
+
+    def test_a_process_number_given_to_a_new_process_is_left_alone(self) -> None:
+        process = subprocess.Popen(LONG_SLEEP)
+
+        self.addCleanup(end_if_running, process)
+        command_deadline._kill_matching_processes({process.pid: "another start"})
+        with self.assertRaises(subprocess.TimeoutExpired):
+            process.wait(timeout=SHORT_SLICE_SECONDS)
+        started = command_deadline._read_started_processes(os.getpid())
+
+        command_deadline._kill_matching_processes({process.pid: started[process.pid]})
+        self.assertEqual(process.wait(timeout=START_WAIT_SECONDS), -signal.SIGKILL)
+
+    def test_an_ended_command_is_not_looked_up_again(self) -> None:
+        """Its number may already belong to another process."""
+        process = subprocess.Popen(["true"])
+
+        process.wait()
+        with mock.patch.object(command_deadline, "_read_started_processes") as read:
+            command_deadline._end_command(process)
+        read.assert_not_called()
+
+    def test_an_interruption_while_reading_the_processes_still_kills(self) -> None:
+        ready = self.folder / "ready"
+        process = start_ignoring_stop(ready)
+
+        self.addCleanup(end_if_running, process)
+        self.assertTrue(is_file_made_within_a_while(ready))
+        with (
+            mock.patch.object(command_deadline, "_read_started_processes", side_effect=KeyboardInterrupt),
+            self.assertRaises(KeyboardInterrupt),
+        ):
+            command_deadline._end_command(process)
+        self.assertEqual(process.returncode, -signal.SIGKILL)
+
+    def test_a_process_list_keeps_only_the_rows_it_can_read(self) -> None:
+        cases: tuple[tuple[str, tuple[str, ...], dict[int, tuple[int, str]]], ...] = (
+            ("missing", (MISSING_PROGRAM,), {}),
+            ("header and short rows", ("printf", "PID PPID STARTED\\n12 x\\n"), {}),
+            ("undecodable", ("printf", "12 1 \\377\\n"), {12: (1, "\ufffd")}),
+        )
+
+        for name, command, expected in cases:
+            with self.subTest(name), mock.patch.object(command_deadline, "_PROCESS_LIST_COMMAND", command):
+                self.assertEqual(command_deadline._read_process_rows(), expected)
+
+    def test_a_missing_process_list_still_ends_the_command(self) -> None:
+        with (
+            mock.patch.object(command_deadline, "_PROCESS_LIST_COMMAND", (MISSING_PROGRAM,)),
+            self.assertRaises(subprocess.TimeoutExpired),
+        ):
+            command_deadline.run_within(LONG_SLEEP, SHORT_SLICE_SECONDS, text=True)
+
     def test_an_interruption_stops_the_command(self) -> None:
         real: Callable[[], float] = command_deadline.read_sleep_counting_seconds
         calls = iter(range(1_000_000))
@@ -280,12 +378,12 @@ class RunWithinTest(unittest.TestCase):
             mock.patch.object(command_deadline, "_end_command", wraps=command_deadline._end_command) as ended,
             self.assertRaises(KeyboardInterrupt),
         ):
-            command_deadline.run_within(["sleep", "30"], 120, text=True)
+            command_deadline.run_within(LONG_SLEEP, 120, text=True)
         self.assertIsNotNone(ended.call_args.args[0].returncode)
 
     def test_a_second_interruption_while_stopping_still_kills(self) -> None:
         ready = self.folder / "ready"
-        process = subprocess.Popen(["sh", "-c", f"{IGNORE_STOP}: > {shlex.quote(str(ready))}; exec sleep 30"])
+        process = start_ignoring_stop(ready)
 
         self.addCleanup(end_if_running, process)
         self.assertTrue(is_file_made_within_a_while(ready))
@@ -310,6 +408,29 @@ class RunWithinTest(unittest.TestCase):
         os.killpg(outer.pid, signal.SIGTERM)
         outer.wait()
         self.assertTrue(is_gone_within_a_while(int(pid_file.read_text())))
+
+    def _run_past_limit_leaving_child(self, name: str, stop: str) -> int:
+        """The child writes its number only once it ignores the request, so the clock jumps after that."""
+        child_path = self.folder / f"{name}.pid"
+        child = READY_COMMAND.format(stop=stop, pid=shlex.quote(str(child_path)))
+        script = f"sh -c {shlex.quote(child)} & wait"
+        real_clock: Callable[[], float] = command_deadline.read_sleep_counting_seconds
+        readings = itertools.count()
+
+        def read_clock_jumping_once_started() -> float:
+            return real_clock() + (SLEPT_SECONDS if next(readings) > 0 and child_path.exists() else 0)
+
+        def kill_left_child() -> None:
+            with suppress(ProcessLookupError, PermissionError, FileNotFoundError):
+                os.kill(int(child_path.read_text()), signal.SIGKILL)
+
+        self.addCleanup(kill_left_child)
+        with (
+            mock.patch.object(command_deadline, "read_sleep_counting_seconds", read_clock_jumping_once_started),
+            self.assertRaises(subprocess.TimeoutExpired),
+        ):
+            command_deadline.run_within(["sh", "-c", script], READY_LIMIT_SECONDS, text=True)
+        return int(child_path.read_text())
 
 
 class RunGroupWithinTest(unittest.TestCase):
@@ -398,7 +519,7 @@ class InstallGroupedStepTest(unittest.TestCase):
             mock.patch.object(install, "WAIT_SLICE_SECONDS", SHORT_SLICE_SECONDS),
             mock.patch.object(install, "read_sleep_counting_seconds", read_jumping_seconds),
         ):
-            result = install.run_grouped_step(["sleep", "30"], 120, None)
+            result = install.run_grouped_step(LONG_SLEEP, 120, None)
         self.assertTrue(result.timed_out)
         self.assertTrue(result.group_empty)
 
